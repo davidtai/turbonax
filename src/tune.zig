@@ -1,0 +1,116 @@
+//! The tuning table: the kernel config each GEMM call takes, keyed by machine, operand kind and shape. The rows come
+//! from the slot-shape bench (`suite.benchShapes`), which prints one `TUNE` line a (kind, N, K, rows) with its best
+//! checked config; a row is added here by hand from such a line, with the run it came from named in its comment.
+//!
+//! The machine key is the GPU architecture string MLX reports (`applegpu_g17d`, ...). `pick` takes, in order:
+//!   1. the row of this machine, kind, N and K with the largest `m_min` at or below the call's rows;
+//!   2. this machine's default row for the kind (N = K = 0), the same way;
+//!   3. `fallback` (any NAX machine without rows).
+
+const std = @import("std");
+
+/// The operand kinds of the library's GEMM.
+pub const Kind = enum { int8, bf16 };
+
+/// One kernel config (src/kernels/gemm.metal's defines).
+pub const Config = struct {
+    /// 0: device tensors with the library's K loop; 1: a K loop of `bk`-deep slices.
+    mode: c_int = 0,
+    bm: c_int,
+    bn: c_int,
+    nsg: c_int,
+    /// MODE 1's slice depth (K must be a multiple of it); unused by MODE 0.
+    bk: c_int = 64,
+    /// Tile groups (or blocks) of 2^swz.
+    swz: c_int = 3,
+    /// Blocks of 2^swz x 2^swz tiles instead of groups of 2^swz tile rows.
+    two: bool = false,
+};
+
+pub const Row = struct {
+    arch: []const u8,
+    kind: Kind,
+    /// 0 with `k` 0: the machine's default for the kind.
+    n: c_int = 0,
+    k: c_int = 0,
+    /// The fewest rows a call has for this row to apply.
+    m_min: c_int = 0,
+    cfg: Config,
+};
+
+/// The config of a NAX machine with no rows here: a middle tile that every measured format ran well.
+pub const fallback: Config = .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 };
+
+/// The rows. M5 Ultra (`applegpu_g17d`), macOS 27.2.1: the square-size winners of the format sweep (every config
+/// checked against float64, GPU-timestamp medians of 11 reps): int8 236.0 TOP/s at 8192^3 (256 x 128, 16 simdgroups,
+/// row-major tiles), 190.8 at 4096^3 (2D blocks of 8 x 8 tiles of 64 x 128, 8 simdgroups); bf16 128.9 TFLOP/s at 8192^3
+/// (64 x 128, 4 simdgroups, groups of 8 tile rows), 121.7 at 4096^3 (2D blocks of 8 x 8 tiles of 64 x 128). The
+/// per-shape rows of the slot-shape bench go above these defaults.
+pub const rows = [_]Row{
+    .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } },
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .m_min = 8192, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3 } },
+};
+
+/// The config a call takes (see the file comment).
+pub fn pick(table: []const Row, arch: []const u8, kind: Kind, m: c_int, n: c_int, k: c_int) Config {
+    if (best(table, arch, kind, m, n, k)) |c| return c;
+    if (best(table, arch, kind, m, 0, 0)) |c| return c;
+    return fallback;
+}
+
+fn best(table: []const Row, arch: []const u8, kind: Kind, m: c_int, n: c_int, k: c_int) ?Config {
+    var out: ?Config = null;
+    var at: c_int = -1;
+    for (table) |r| {
+        if (r.kind != kind or r.n != n or r.k != k or r.m_min > m or r.m_min <= at) continue;
+        if (!std.mem.eql(u8, r.arch, arch)) continue;
+        out = r.cfg;
+        at = r.m_min;
+    }
+    return out;
+}
+
+/// The configs the slot-shape bench and the correctness suite run: the format sweep's device-tensor configs (the
+/// threadgroup-staged ones never won a size there).
+pub const candidates = [_]Config{
+    .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 0 },
+    .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3 },
+    .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true },
+    .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
+    .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3 },
+    .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true },
+    .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 0 },
+    .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 },
+    .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3, .two = true },
+    .{ .bm = 128, .bn = 128, .nsg = 16, .swz = 0 },
+    .{ .bm = 128, .bn = 128, .nsg = 16, .swz = 3 },
+    .{ .bm = 128, .bn = 128, .nsg = 16, .swz = 3, .two = true },
+    .{ .bm = 128, .bn = 256, .nsg = 16, .swz = 0 },
+    .{ .bm = 128, .bn = 256, .nsg = 16, .swz = 3 },
+    .{ .bm = 128, .bn = 256, .nsg = 16, .swz = 3, .two = true },
+    .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 },
+    .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 3 },
+    .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 3, .two = true },
+    .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 2, .two = true },
+    .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 2, .two = true },
+    .{ .mode = 1, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3 },
+    .{ .mode = 1, .bm = 128, .bn = 256, .nsg = 16, .bk = 64, .swz = 3 },
+};
+
+test "turbonax tune: a shape row beats the default, the largest m_min at or below the rows wins, other machines fall back" {
+    const t = [_]Row{
+        .{ .arch = "g", .kind = .int8, .cfg = .{ .bm = 1, .bn = 1, .nsg = 1 } },
+        .{ .arch = "g", .kind = .int8, .m_min = 4096, .cfg = .{ .bm = 2, .bn = 2, .nsg = 2 } },
+        .{ .arch = "g", .kind = .int8, .n = 576, .k = 6144, .cfg = .{ .bm = 3, .bn = 3, .nsg = 3 } },
+        .{ .arch = "g", .kind = .int8, .n = 576, .k = 6144, .m_min = 2048, .cfg = .{ .bm = 4, .bn = 4, .nsg = 4 } },
+    };
+    try std.testing.expectEqual(@as(c_int, 1), pick(&t, "g", .int8, 1024, 2048, 6144).bm);
+    try std.testing.expectEqual(@as(c_int, 2), pick(&t, "g", .int8, 8192, 2048, 6144).bm);
+    try std.testing.expectEqual(@as(c_int, 3), pick(&t, "g", .int8, 1024, 576, 6144).bm);
+    try std.testing.expectEqual(@as(c_int, 4), pick(&t, "g", .int8, 16384, 576, 6144).bm);
+    try std.testing.expectEqual(fallback.bm, pick(&t, "g", .bf16, 1024, 576, 6144).bm);
+    try std.testing.expectEqual(fallback.bm, pick(&t, "h", .int8, 1024, 576, 6144).bm);
+    try std.testing.expectEqual(@as(usize, 22), candidates.len);
+}

@@ -1,0 +1,40 @@
+TurboNAX
+Copyright (c) 2026 David Tai
+
+TurboNAX as a whole is distributed under the MIT License (see LICENSE). It
+incorporates or is derived from the material listed below, which remains under
+its own license. Those licenses continue to apply to those portions.
+
+--------------------------------------------------------------------------------
+CommunityServe, glm53 plugin
+Copyright (c) 2026 CommunityServe
+Licensed under the MIT License.
+
+src/kernels/sat_gemm.metal, src/kernels/sat_peak.metal, src/sweep.zig and
+src/gputime.zig are adapted from the glm53 plugin's format-saturation
+microbench (src/kernels/sat_gemm.metal, src/kernels/sat_peak.metal,
+src/sat_gpu_tests.zig) and its GPU profiler (src/gpuprof.zig), by the same
+author.
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+The int8 GEMM's output formula (one f32 scale an x row and a w row, applied
+after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its edge-tile
+store (element by element; full tiles through the destination tensor) follow
+mlx-serve's W8A8 GEMM (src/sdk/blocks/dit/w8a8.zig and
+src/kernels/dit/w8a8_*.metal), so that the two give the same bits. No source
+is copied. `sdk.mlx` follows the shape of mlx-serve's mlx-c bindings
+(src/mlx/ffi.zig); the consumer supplies them.
+
+--------------------------------------------------------------------------------
+MLX
+https://github.com/ml-explore/mlx
+Copyright (c) 2023-2025 Apple Inc.
+Licensed under the MIT License.
+
+MLX compiles and launches every kernel here as a custom Metal kernel. TurboNAX
+contains no MLX source.

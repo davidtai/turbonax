@@ -1,0 +1,198 @@
+//! TurboNAX: dense GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops), with a
+//! kernel config a shape and machine (src/tune.zig). Two entry points, both y = x . w^T with the weight stored [N, K]:
+//!
+//!   - `gemmI8`: int8 x int8, the sums in int32 (exact), each output scaled once: y[m, n] = T(float(sum) * xs[m] *
+//!     ws[n]) in that order, with one f32 scale an x row (`xs` [M]) and a w row (`ws` [N]).
+//!   - `gemmBf16`: bf16 x bf16, the sums in f32, y = T(sum).
+//!
+//! T is bf16, f16 or f32. M is any row count (one pipeline serves every M); N is any width; K is a multiple of 64.
+//! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
+//!
+//! Imports: `sdk`, from the consumer: `sdk.mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares
+//! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`. mlx-serve's plugin kit root has both, so a
+//! plugin passes the kit's root module as `sdk`.
+
+const std = @import("std");
+const sdk = @import("sdk");
+const mlx = sdk.mlx;
+const sources = @import("sources.zig");
+
+pub const tune = @import("tune.zig");
+pub const gputime = @import("gputime.zig");
+pub const host = @import("host.zig");
+pub const arrays = @import("arrays.zig");
+pub const suite = @import("suite.zig");
+pub const sweep = @import("sweep.zig");
+
+pub const Kind = tune.Kind;
+pub const Config = tune.Config;
+
+/// The deepest K taken: 65536 x 128^2 = 2^30, so no int32 sum can overflow, whatever the int8 values.
+pub const max_k: c_int = 65536;
+
+/// Whether this machine has the matrix units these kernels are written for (the consumer's gate).
+pub fn nax() bool {
+    return sdk.mlx_device.naxAvailable();
+}
+
+var arch_buf: [128]u8 = undefined;
+var arch_len: ?usize = null;
+
+/// The machine key of the tuning table: the GPU architecture string MLX reports ("" when it reports none).
+pub fn machine() []const u8 {
+    if (arch_len) |n| return arch_buf[0..n];
+    arch_len = 0;
+    var dev = mlx.mlx_device{ .ctx = null };
+    if (mlx.mlx_get_default_device(&dev) != 0) return "";
+    defer _ = mlx.mlx_device_free(dev);
+    var info = mlx.mlx_device_info_new();
+    defer _ = mlx.mlx_device_info_free(info);
+    if (mlx.mlx_device_info_get(&info, dev) != 0) return "";
+    var cstr: [*:0]const u8 = undefined;
+    if (mlx.mlx_device_info_get_string(&cstr, info, "architecture") != 0) return "";
+    const a = std.mem.span(cstr);
+    if (a.len > arch_buf.len) return "";
+    @memcpy(arch_buf[0..a.len], a);
+    arch_len = a.len;
+    return arch_buf[0..a.len];
+}
+
+/// The config `gemmI8` / `gemmBf16` take for this machine and shape.
+pub fn configFor(kind: Kind, m: c_int, n: c_int, k: c_int) Config {
+    return tune.pick(&tune.rows, machine(), kind, m, n, k);
+}
+
+/// y[M, N] = T(float(sum_k xq[m, k] * wq[n, k]) * xs[m] * ws[n]): `xq` int8 [M, K], `xs` f32 [M], `wq` int8 [N, K],
+/// `ws` f32 [N]; `out` bf16, f16 or f32.
+pub fn gemmI8(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const d = try dims(xq, wq);
+    return gemmWith(.int8, configFor(.int8, d.m, d.n, d.k), xq, wq, xs, ws, out, s);
+}
+
+/// y[M, N] = T(sum_k x[m, k] * w[n, k]) in f32: `x` bf16 [M, K], `w` bf16 [N, K]; `out` bf16, f16 or f32.
+pub fn gemmBf16(x: mlx.mlx_array, w: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const d = try dims(x, w);
+    return gemmWith(.bf16, configFor(.bf16, d.m, d.n, d.k), x, w, null, null, out, s);
+}
+
+const Dims = struct { m: c_int, n: c_int, k: c_int };
+
+fn dims(x: mlx.mlx_array, w: mlx.mlx_array) error{TurboNaxBadShape}!Dims {
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    if (xs.len != 2 or ws.len != 2 or xs[1] != ws[1]) return error.TurboNaxBadShape;
+    return .{ .m = xs[0], .n = ws[0], .k = xs[1] };
+}
+
+/// Why `gemmWith` refuses a call, or null when it takes it.
+pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
+    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
+    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
+    if (cfg.mode != 0 and cfg.mode != 1) return "the config's mode must be 0 or 1";
+    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16) return "the config is out of range";
+    if (cfg.mode == 1 and @rem(d.k, cfg.bk) != 0) return "K must be a multiple of the config's slice depth";
+    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
+    const want: mlx.mlx_dtype = if (kind == .int8) .int8 else .bfloat16;
+    if (mlx.mlx_array_dtype(x) != want or mlx.mlx_array_dtype(w) != want) return "x and w must be int8 (gemmI8) or bf16 (gemmBf16)";
+    if (kind == .int8) {
+        const a = xs orelse return "gemmI8 needs xs and ws";
+        const b = ws orelse return "gemmI8 needs xs and ws";
+        const sa = mlx.getShape(a);
+        const sb = mlx.getShape(b);
+        if (sa.len != 1 or sa[0] != d.m or sb.len != 1 or sb[0] != d.n) return "xs must be [M] and ws [N]";
+        if (mlx.mlx_array_dtype(a) != .float32 or mlx.mlx_array_dtype(b) != .float32) return "xs and ws must be f32";
+    }
+    return null;
+}
+
+/// The threadgroups of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads it).
+pub fn threadgroups(cfg: Config, m: c_int, n: c_int) c_int {
+    const tm = ceilDiv(m, cfg.bm);
+    const tn = ceilDiv(n, cfg.bn);
+    const g = @min(@as(c_int, 1) << @intCast(cfg.swz), tm);
+    if (cfg.two) {
+        const gc = @min(@as(c_int, 1) << @intCast(cfg.swz), tn);
+        return ceilDiv(tm, g) * g * ceilDiv(tn, gc) * gc;
+    }
+    return ceilDiv(tm, g) * g * tn;
+}
+
+fn ceilDiv(a: c_int, b: c_int) c_int {
+    return @divTrunc(a + b - 1, b);
+}
+
+/// One GEMM with an explicit config (the benches and tests; `gemmI8` and `gemmBf16` pick theirs from the table).
+/// `xs` and `ws` are gemmI8's scales (null for bf16). Refuses by name (`refusal`) with error.TurboNaxBadShape.
+pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusal(kind, cfg, x, w, xs, ws, out)) |why| {
+        std.debug.print("turbonax: refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const d = try dims(x, w);
+    const kern = try kernelFor(kind, cfg);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const osh = [_]c_int{ d.m, d.n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, threadgroups(cfg, d.m, d.n) * cfg.nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const ins_buf = [4]mlx.mlx_array{ x, w, xs orelse x, ws orelse w };
+    const ins: []const mlx.mlx_array = if (kind == .int8) ins_buf[0..4] else ins_buf[0..2];
+    const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
+// ── the kernel of each (kind, config), made once a process ──
+
+const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
+var made: [256]Made = undefined;
+var n_made: usize = 0;
+
+/// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
+pub fn defines(a: std.mem.Allocator, kind: Kind, cfg: Config) ![]u8 {
+    const i8k = kind == .int8;
+    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n", .{
+        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two),
+    });
+}
+
+/// The kernel's name: one name a text (MLX caches its libraries by name).
+pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}", .{
+        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "",
+    }, 0);
+}
+
+fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
+    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg)) return e.kernel;
+    if (n_made == made.len) return error.TurboNaxTooManyKernels;
+    const a = std.heap.c_allocator;
+    const defs = try defines(a, kind, cfg);
+    defer a.free(defs);
+    const src = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ defs, sources.gemm }, 0);
+    defer a.free(src);
+    const name = try kernelName(a, kind, cfg);
+    defer a.free(name);
+    const in8 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
+    const ins: []const [*:0]const u8 = if (kind == .int8) in8[0..4] else in8[0..2];
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, sources.header, true, false);
+    if (k.ctx == null) return error.TurboNaxKernelRefused;
+    made[n_made] = .{ .kind = kind, .cfg = cfg, .kernel = k };
+    n_made += 1;
+    return k;
+}
