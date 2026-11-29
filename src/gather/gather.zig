@@ -1939,9 +1939,6 @@ fn caseStagedPlantedMismatch() !void {
     try std.testing.expect(!try arraysEqual(want, bad, s));
 }
 
-/// Milliseconds a call: four calls evaluated together, median of 7 after one warm round, today's and the staged
-}
-
 /// A routing dump's calls (deepseek_v41's `DSV41_ROUTE_DUMP`): each record u32 rows, picks a row, experts and pairs,
 /// then the pairs' experts (sorted) and their rows.
 pub const RouteDump = struct {
