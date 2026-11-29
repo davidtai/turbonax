@@ -18,11 +18,9 @@ const mlx = sdk.mlx;
 const sources = @import("sources.zig");
 
 pub const tune = @import("tune.zig");
-pub const gputime = @import("gputime.zig");
 pub const host = @import("host.zig");
 pub const arrays = @import("arrays.zig");
 pub const suite = @import("suite.zig");
-pub const sweep = @import("sweep.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
@@ -127,7 +125,7 @@ fn ceilDiv(a: i64, b: i64) i64 {
     return @divTrunc(a + b - 1, b);
 }
 
-/// One GEMM with an explicit config (the benches and tests; `gemmI8` and `gemmBf16` pick theirs from the table).
+/// One GEMM with an explicit config (a consumer's benches and the tests; `gemmI8` and `gemmBf16` pick theirs from the table).
 /// `xs` and `ws` are gemmI8's scales (null for bf16). Refuses by name (`refusal`) with error.TurboNaxBadShape.
 pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusal(kind, cfg, x, w, xs, ws, out)) |why| {

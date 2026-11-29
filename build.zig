@@ -8,9 +8,9 @@
 //!         .imports = &.{.{ .name = "sdk", .module = kit_root }} });
 //!     consumer.addImport("turbonax", nax);
 //!
-//! The tests and benches need a NAX GPU and MLX linked, so a consumer builds them over its own `sdk` with `testModule`
-//! (src/tests.zig, every GPU test named `gpu-nax: ...`), or names `turbonax.suite` and `turbonax.sweep`'s functions
-//! in its own test binary (Zig runs only the tests of a binary's root module). `zig build test` here runs the MLX-free
+//! The correctness tests need a NAX GPU and MLX linked, so a consumer builds them over its own `sdk` with `testModule`
+//! (src/tests.zig, every GPU test named `gpu-nax: ...`), or names `turbonax.suite`'s functions in its own test binary
+//! (Zig runs only the tests of a binary's root module). `zig build test` here runs the MLX-free
 //! tests (src/tune.zig, src/host.zig), which need no `sdk`.
 const std = @import("std");
 

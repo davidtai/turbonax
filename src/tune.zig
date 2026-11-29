@@ -1,6 +1,6 @@
 //! The tuning table: the kernel config each GEMM call takes, keyed by machine, operand kind and shape. The rows come
-//! from the slot-shape bench (`suite.benchShapes`), which prints one `TUNE` line a (kind, N, K, rows) with its best
-//! checked config; a row is added here by hand from such a line, with the run it came from named in its comment.
+//! from a consumer's slot-shape bench, which prints one `TUNE` line a (kind, N, K, rows) with its best checked config;
+//! a row is added here by hand from such a line, with the run it came from named in its comment.
 //!
 //! The machine key is the GPU architecture string MLX reports (`applegpu_g17d`, ...). `pick` takes, in order:
 //!   1. the row of this machine, kind, N and K with the largest `m_min` at or below the call's rows;

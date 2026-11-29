@@ -6,19 +6,10 @@ const host = @import("host.zig");
 
 const Elem = host.Elem;
 
-/// An MLX array of `buf` (a copy): [rows, cols] of bf16, half or int8; the other formats as [rows, bytes a row] uint8.
+/// An MLX array of `buf` (a copy): [rows, cols] of bf16 or int8.
 pub fn array(k: Elem, buf: []const u8, rows: usize, cols: usize) mlx.mlx_array {
-    const sh = [_]c_int{ @intCast(rows), @intCast(switch (k) {
-        .bf16, .f16, .i8 => cols,
-        else => cols * host.bitsOf(k) / 8,
-    }) };
-    const dt: mlx.mlx_dtype = switch (k) {
-        .bf16 => .bfloat16,
-        .f16 => .float16,
-        .i8 => .int8,
-        else => .uint8,
-    };
-    return mlx.mlx_array_new_data(buf.ptr, &sh, sh.len, dt);
+    const sh = [_]c_int{ @intCast(rows), @intCast(cols) };
+    return mlx.mlx_array_new_data(buf.ptr, &sh, sh.len, if (k == .bf16) .bfloat16 else .int8);
 }
 
 /// An MLX f32 vector of `buf` (a copy).

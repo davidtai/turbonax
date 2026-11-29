@@ -7,8 +7,7 @@ table keyed by machine and shape.
 
 This is version 0.1.0, the first release (2026-11-28). On 2026-11-29 the library's correctness tests passed on one
 M5 Ultra, through its first consumer (the GLM-5.3 plugin of CommunityServe). Its tuning table has only square-size
-defaults. With them, the int8 GEMM is slower than mlx-serve's W8A8 GEMM at most of that plugin's shapes. See "Open
-items".
+defaults, and no speed against mlx-serve's W8A8 GEMM has been measured yet. See "Open items".
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
 Apple GPUs. Like TurboEXL3, it is one Zig module that imports an `sdk` module from its consumer.
@@ -48,7 +47,7 @@ TurboNAX 0.1.0 has none of these parts:
 
 On the M5 Ultra, the compute ceiling of int8 × int8 is 260.2 TOP/s, twice the 130.6 TFLOP/s of bf16. The ceilings of
 fp8 and fp4 are at the bf16 rate or below. So TurboNAX has an int8 GEMM and a bf16 GEMM, and no fp8 or fp4 GEMM. The
-fp8 and fp4 formats stay in the format sweep, as measurements.
+fp8 and fp4 rates in the table below are measurements only.
 
 ## Requirements
 
@@ -61,13 +60,9 @@ fp8 and fp4 formats stay in the format sweep, as measurements.
 ## Measured format rates
 
 We measured each operand format's `matmul2d` rate on one Apple M5 Ultra with macOS 27.2.1. The GEMM columns are from
-2026-11-28, and the compute ceilings from 2026-11-29. The table measures the format-sweep kernels, `src/kernels/sat_gemm.metal` and `src/kernels/sat_peak.metal`. It does not measure
-`gemmI8` or `gemmBf16`. The sweep's int8 GEMM writes int32 sums and applies no scales.
-
-The GEMM sweep ran from the test harness of the GLM-5.3 prefill work, before it moved into this repository. The
-`gpu-nax: sat` tests run the same kernels with the same timing. Their operands come from a CPU random generator
-instead of MLX's, and they do not have the MLX quantized-matmul rows. Their runs are not in this table. The compute
-ceilings come from this repository's `gpu-nax: peak` code, run through the GLM-5.3 plugin's tests.
+2026-11-28, and the compute ceilings from 2026-11-29. The table measures our format-sweep kernels, which live in our
+bench harness and not in this library. It does not measure `gemmI8` or `gemmBf16`. The sweep's int8 GEMM writes
+int32 sums and applies no scales.
 
 Each value is the median of 11 timed runs of the best checked config at that size, in TFLOP/s (TOP/s for the integer
 formats).
@@ -186,26 +181,22 @@ The machine key is the GPU architecture string that MLX reports. The table now h
 These rows come from square shapes. A large or non-square call can get a poor config. For example, the bf16 row for
 8192 rows and above is the config family that fell to 42.5 at 16384³.
 
-The slot-shape bench, `suite.benchShapes`, fills the table with rows for real shapes. The consumer supplies the
-shapes (N, K) and the row counts. The bench runs every candidate config on each shape and row count. It prints one
-`TUNE` line for each, with the best checked config. We add such a line to the table by hand, with a comment that
-names its run.
+A consumer's slot-shape bench fills the table with rows for real shapes. It runs every candidate config
+(`tune.candidates`) on each of the consumer's shapes (N, K) and row counts, and prints one `TUNE` line for each, with
+the best checked config. We add such a line to the table by hand, with a comment that names its run.
 
 ## Tests
 
 The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer builds them over its own `sdk` with
 `testModule` in `build.zig`, then links MLX (`libmlx`, `libmlxc`) and Metal. Zig runs only the tests of a binary's
-root module. So a consumer can also call the functions of `turbonax.suite` and `turbonax.sweep` from its own tests.
+root module. So a consumer can also call the functions of `turbonax.suite` from its own tests.
 `zig build test` in this repository runs the tests that need no MLX: the table's choice rule and the host references.
 
 Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one skips.
 
-| test | what it checks or measures |
+| test | what it checks |
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
-| `gpu-nax: bench int8 square`, `gpu-nax: bench bf16 square` | every candidate config at N = K = 4096 and 8192, each with M = 4096 and 8192, against MLX's bf16 matmul; one `TUNE` line for each point |
-| `gpu-nax: sat 01 bf16` to `gpu-nax: sat 10 mxfp4`, `gpu-nax: sat 11 mlx` | the format sweep, and MLX's bf16 matmul at the same sizes |
-| `gpu-nax: peak 01 bf16` to `gpu-nax: peak 10 mxfp4` | the compute ceiling of each format |
 
 The correctness tests use these bounds:
 
@@ -220,21 +211,18 @@ The correctness tests use these bounds:
 |---|---|
 | `src/root.zig` | the entry points, the shape limits, the kernel cache, and the machine key |
 | `src/tune.zig` | the tuning table, its choice rule, and the candidate configs |
-| `src/kernels/gemm.metal` | the library's GEMM kernel |
-| `src/kernels/sat_gemm.metal`, `src/kernels/sat_peak.metal` | the format sweep's GEMM and the compute-ceiling kernel |
+| `src/kernels/gemm.metal`, `src/kernels/reduce.metal` | the library's GEMM kernel, and the split-K pass that adds its K slices |
 | `src/kernels/header.metal`, `src/sources.zig` | the kernels' header (the tensor ops include), and the embedded Metal texts |
-| `src/suite.zig` | the correctness tests and the slot-shape bench, as functions |
-| `src/sweep.zig` | the format sweep and the compute ceiling, as functions |
+| `src/suite.zig` | the correctness tests, as functions |
 | `src/tests.zig` | the package's test root |
 | `src/host.zig`, `src/arrays.zig` | random operands and the CPU references; their MLX arrays |
-| `src/gputime.zig` | GPU timestamps of each command buffer, for the benches |
 
 ## Open items
 
 | item | what closes it |
 |---|---|
-| With the square-size defaults, `gemmI8` was faster than mlx-serve's W8A8 GEMM in only 13 of 50 GLM-5.3 cells (10 shapes × 5 row counts). | Rows for real shapes in the table, and a new comparison run. |
-| The table has no rows for real shapes. The slot-shape bench's warm-up (2 runs) is too short for its small shapes: its times for a config disagree with the same config's times in the comparison test by up to 1.8×. | A time-based warm-up in the bench, then a new bench run and its `TUNE` lines in `src/tune.zig`. |
+| No speed against mlx-serve's W8A8 GEMM is measured yet. The first comparison (GLM-5.3's 10 shapes × 5 row counts) ran inside a job that compiled beside it. | Rows for real shapes in the table, then the comparison in a measured job. |
+| The table has no rows for real shapes. The first slot-shape bench and comparison ran inside a job that compiled beside them, so their times are not measurements. | A slot-shape bench in a measured job (nothing building beside it), and its `TUNE` lines in `src/tune.zig`. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
 | Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |
@@ -246,8 +234,6 @@ The correctness tests use these bounds:
 - [mlx-serve](https://github.com/ddalcu/mlx-serve) (David Dalcu, MIT) defines the mlx-c bindings that `sdk.mlx`
   follows. Its plugin kit supplies them to a plugin. The int8 entry point follows the output formula and the edge-tile
   store of mlx-serve's W8A8 GEMM.
-- The format sweep, the compute-ceiling test, and the GPU timestamps started in the GLM-5.3 plugin of CommunityServe
-  (MIT).
 - [TurboEXL3](https://github.com/davidtai/turboexl3) gave the package layout and the `sdk` contract.
 
 ## License

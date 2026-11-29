@@ -6,17 +6,6 @@ incorporates or is derived from the material listed below, which remains under
 its own license. Those licenses continue to apply to those portions.
 
 --------------------------------------------------------------------------------
-CommunityServe, glm53 plugin
-Copyright (c) 2026 CommunityServe
-Licensed under the MIT License.
-
-src/kernels/sat_gemm.metal, src/kernels/sat_peak.metal, src/sweep.zig and
-src/gputime.zig are adapted from the glm53 plugin's format-saturation
-microbench (src/kernels/sat_gemm.metal, src/kernels/sat_peak.metal,
-src/sat_gpu_tests.zig) and its GPU profiler (src/gpuprof.zig), by the same
-author.
-
---------------------------------------------------------------------------------
 mlx-serve
 https://github.com/ddalcu/mlx-serve
 Copyright (c) 2026 David Dalcu
