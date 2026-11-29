@@ -16,7 +16,9 @@
 //!   the weighted pair: the same products, the bf16 sigmoid table and the rounded activation, the row weight on it:
 //!   4 x 2^-8 of |silu(g) u| beside the carried bounds, then 2^-7 of the result.
 //! Planted controls each must reject: the experts shifted by one, the routing (or row) weight of the next pair, the row
-//! map one token late, the scattered output read in sorted order. A plant passes only when most checked outputs fail.
+//! map one token late, the scattered output read in sorted order. A plant passes only when most checked outputs fail;
+//! for the routed gate+up, most of the outputs it moves past both bounds, and it must move at least a quarter of them
+//! (the routed calls take x at 2^-6 so the gates and ups mostly sit inside the SwiGLU limit, unsaturated).
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -134,8 +136,9 @@ fn sampleCol(i: usize, j: usize, n: usize) usize {
     return (j * 131 + i * 17) % n;
 }
 
-/// Outputs past the bound, and outputs checked.
-const Tally = struct { miss: usize = 0, checked: usize = 0 };
+/// Outputs past the bound, and outputs checked. A routed plant checks only the outputs it can move (`sampled` the
+/// outputs looked at): where the planted reference differs from the true one by more than both bounds.
+const Tally = struct { miss: usize = 0, checked: usize = 0, sampled: usize = 0 };
 
 fn expectClean(t: Tally, what: []const u8, fmt: []const u8, tokens: usize) !void {
     if (t.miss != 0) std.debug.print("[gather-f64-fp4] {s} {s} tokens={d}: {d} of {d} checked outputs past the bound\n", .{ what, fmt, tokens, t.miss, t.checked });
@@ -143,6 +146,8 @@ fn expectClean(t: Tally, what: []const u8, fmt: []const u8, tokens: usize) !void
 }
 
 fn expectCaught(t: Tally, what: []const u8, fmt: []const u8, tokens: usize) !void {
+    if (t.sampled > 0 and t.checked * 4 < t.sampled) std.debug.print("[gather-f64-fp4] {s} {s} tokens={d}: the plant moves only {d} of {d} outputs past the bounds\n", .{ what, fmt, tokens, t.checked, t.sampled });
+    try std.testing.expect(t.sampled == 0 or t.checked * 4 >= t.sampled);
     if (t.miss * 2 < t.checked) std.debug.print("[gather-f64-fp4] {s} {s} tokens={d}: the plant failed only {d} of {d}\n", .{ what, fmt, tokens, t.miss, t.checked });
     try std.testing.expect(t.miss * 2 >= t.checked);
 }
@@ -185,33 +190,49 @@ fn expertOf(h: HostCall, p: usize, plant: Plant) usize {
 }
 
 /// The routed gate+up `[pairs, 1, inter]` (`moe_act` over the fused bank's gate rows then up rows).
-fn routedTally(gu: HostBank, h: HostCall, y_arr: mlx.mlx_array, plant: Plant) !Tally {
-    const y = try bf16s(y_arr);
+const Ref = struct { want: f64, bound: f64 };
+
+/// Pair p's output at `col` through expert `e` with routing weight `w`, and its bound.
+fn routedRef(gu: HostBank, h: HostCall, p: usize, e: usize, w: f64, col: usize) Ref {
     const n = gu.n / 2;
     const hidden: usize = @intCast(ds.hidden);
     const lim: f64 = ds.limit;
+    const x = h.x + @as(usize, h.map[p]) * hidden;
+    const sg: f64 = if (h.gsc) |v| bf(v[e]) else 1;
+    const su: f64 = if (h.usc) |v| bf(v[e]) else 1;
+    const dg = gu.dot(e, col, x);
+    const du = gu.dot(e, n + col, x);
+    var g = sg * dg.v;
+    var u = su * du.v;
+    const eg = sg * (e_w * dg.mag + r8 * @abs(dg.v)) + 2 * r8 * @abs(g);
+    const eu = su * (e_w * du.mag + r8 * @abs(du.v)) + 2 * r8 * @abs(u);
+    g = @min(g, lim);
+    u = std.math.clamp(u, -lim, lim);
+    const want = silu(g) * u * w;
+    return .{ .want = want, .bound = @abs(w) * (1.1 * eg * (@abs(u) + eu) + @abs(silu(g)) * eu) + 2 * r8 * @abs(want) + 1e-6 };
+}
+
+/// The routed gate+up's checked outputs against the reference `plant` gives. A plant counts only the outputs it moves
+/// past both bounds: where the activation saturates (silu of a gate far below zero, a clamped gate and up) the planted
+/// reference can sit within the true one's bound, and no check can see the plant there.
+fn routedTally(gu: HostBank, h: HostCall, y_arr: mlx.mlx_array, plant: Plant) !Tally {
+    const y = try bf16s(y_arr);
+    const n = gu.n / 2;
     var t: Tally = .{};
     for (0..NS) |i| {
         const p = sampleRow(i, h.pairs);
         const e = expertOf(h, p, plant);
-        const x = h.x + @as(usize, h.map[p]) * hidden;
-        const sg: f64 = if (h.gsc) |v| bf(v[e]) else 1;
-        const su: f64 = if (h.usc) |v| bf(v[e]) else 1;
         const w: f64 = h.rw[if (plant == .next_weight) (p + 1) % h.pairs else p];
         for (0..NC) |j| {
             const col = sampleCol(i, j, n);
-            const dg = gu.dot(e, col, x);
-            const du = gu.dot(e, n + col, x);
-            var g = sg * dg.v;
-            var u = su * du.v;
-            const eg = sg * (e_w * dg.mag + r8 * @abs(dg.v)) + 2 * r8 * @abs(g);
-            const eu = su * (e_w * du.mag + r8 * @abs(du.v)) + 2 * r8 * @abs(u);
-            g = @min(g, lim);
-            u = std.math.clamp(u, -lim, lim);
-            const want = silu(g) * u * w;
-            const bound = @abs(w) * (1.1 * eg * (@abs(u) + eu) + @abs(silu(g)) * eu) + 2 * r8 * @abs(want) + 1e-6;
+            const r = routedRef(gu, h, p, e, w, col);
+            if (plant != .none) {
+                t.sampled += 1;
+                const tr = routedRef(gu, h, p, expertOf(h, p, .none), h.rw[p], col);
+                if (!(@abs(r.want - tr.want) > r.bound + tr.bound)) continue;
+            }
             t.checked += 1;
-            if (!(@abs(bf(y[p * n + col]) - want) <= bound)) t.miss += 1;
+            if (!(@abs(bf(y[p * n + col]) - r.want) <= r.bound)) t.miss += 1;
         }
     }
     return t;
@@ -242,6 +263,20 @@ fn freeOut(a: mlx.mlx_array) void {
     _ = mlx.mlx_array_free(a);
 }
 
+/// `a` (bf16) times `f`, a power of two, in bf16: exact (no value here is near bf16's range ends). Evaluated.
+fn scaledBf16(a: mlx.mlx_array, f: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const k = mlx.mlx_array_new_float(f);
+    defer _ = mlx.mlx_array_free(k);
+    var kb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kb);
+    try mlx.check(mlx.mlx_astype(&kb, k, .bfloat16, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_multiply(&out, a, kb, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
 /// The routed gate+up (seg/db and staged) and the row-mapped gather over the fused bank, both formats.
 fn caseServedGateUp() !void {
     try requireNax();
@@ -255,14 +290,20 @@ fn caseServedGateUp() !void {
             defer c.deinit();
             const h = try HostCall.of(c, f.scaled);
             const scales: gather.ExpertScales = if (f.scaled) .{ .gate = c.esc[0], .up = c.esc[1] } else .{};
-            const segdb = (try gather.sortedGateUpRouted(c.x, c.map, b.gu.w, b.gu.sc, b.gu.bi, c.ids, c.route, ds.limit, scales, 4, f.group, true, true, s)) orelse return error.KernelDeclinedTestShape;
+            // The routed calls take x at 2^-6 (exact in bf16): the random banks' products would put most gates and ups
+            // far past the SwiGLU limit, where the epilogue saturates and neither the bound nor a plant sees anything.
+            const xr = try scaledBf16(c.x, 1.0 / 64.0, s);
+            defer freeOut(xr);
+            var hr = h;
+            hr.x = try bf16s(xr);
+            const segdb = (try gather.sortedGateUpRouted(xr, c.map, b.gu.w, b.gu.sc, b.gu.bi, c.ids, c.route, ds.limit, scales, 4, f.group, true, true, s)) orelse return error.KernelDeclinedTestShape;
             defer freeOut(segdb);
-            const staged = (try gather.sortedGateUpRoutedStaged(c.x, c.map, b.gu.w, b.gu.sc, b.gu.bi, c.ids, c.route, ds.limit, scales, 4, f.group, true, true, s)) orelse return error.KernelDeclinedTestShape;
+            const staged = (try gather.sortedGateUpRoutedStaged(xr, c.map, b.gu.w, b.gu.sc, b.gu.bi, c.ids, c.route, ds.limit, scales, 4, f.group, true, true, s)) orelse return error.KernelDeclinedTestShape;
             defer freeOut(staged);
             for ([_]mlx.mlx_array{ segdb, staged }, [_][]const u8{ "routed gate+up seg/db", "routed gate+up staged" }) |y, what| {
-                try expectClean(try routedTally(gu, h, y, .none), what, f.name, tokens);
-                try expectCaught(try routedTally(gu, h, y, .shifted), what, f.name, tokens);
-                try expectCaught(try routedTally(gu, h, y, .next_weight), what, f.name, tokens);
+                try expectClean(try routedTally(gu, hr, y, .none), what, f.name, tokens);
+                try expectCaught(try routedTally(gu, hr, y, .shifted), what, f.name, tokens);
+                try expectCaught(try routedTally(gu, hr, y, .next_weight), what, f.name, tokens);
             }
             const mapped = (try gather.sortedGatherMappedPrompt(c.x, c.map, b.gu.w, b.gu.sc, b.gu.bi, c.ids, 4, f.group, true, true, s)) orelse return error.KernelDeclinedTestShape;
             defer freeOut(mapped);

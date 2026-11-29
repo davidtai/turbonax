@@ -4,13 +4,16 @@
 //! The lane kernels (NARROW, COOP; MLX's layout or the tiled one, 1..128 rows) never round a weight: per group they run
 //! P = x . codes through matmul2d (each product exact in f32) and form C = s P + b XS in f32, XS the row's sum over the
 //! group, the groups and K slices summed in f32. Their reference is sum_k x_k (s q_k + b) in float64 with s, b the bf16
-//! scales and biases (MLX's f32 dequantize). Bound, with M' = sum_k |x_k| (|s q_k| + |b|) (the magnitudes the s P and
-//! b XS terms carry):
+//! scales and biases and q the codes, decoded on the host from the packed words (each row one little-endian bit stream).
+//! Not MLX's dequantize: affine dequantize computes s q + b in the scales' dtype (bf16) and only then casts to the asked
+//! dtype (mlx/ops.cpp `dequantize`: astype(affine_dequantize(...))), a bf16 rounding a weight the kernel never makes.
+//! Bound, with M' = sum_k |x_k| (|s q_k| + |b|) (the magnitudes the s P and b XS terms carry):
 //!   |y - r| <= 2^-8 |r| + 2 K u M',
 //! 2^-8 the bf16 output, u = 2^-24 (the f32 sums, n u doubled).
 //!
 //! A tiled weight past 128 rows takes PREFILL (MLX's NAX qmm with the tiled addressing), which stages each weight as
-//! bf16(float(q) * s + b) and sums bf16 x times bf16 w in f32. Its reference uses the weights rounded to bf16; bound,
+//! bf16(float(q) * s + b) and sums bf16 x times bf16 w in f32. Its reference uses those weights, f32 s q + b rounded to
+//! bf16 on the host; bound,
 //! with m = sum_k |x_k w_k| and t the largest term:
 //!   |y - r| <= 2^-8 |r| + 2 K u m + 2^-7 t,
 //! 2^-7 t for a weight whose bf16 rounding falls the other way (one f32 ulp between the kernel's dequantize and MLX's).
@@ -59,8 +62,9 @@ fn randBf16(rows: usize, cols: usize, sd: f32, seed: u64, s: mlx.mlx_stream) !ml
     return a;
 }
 
-/// A quantized bank [N, K] (evaluated, so `tileInPlace` can re-order its buffers) and its values on the host: the f32
-/// dequantize (`w`), the weights rounded to bf16 (`w16`, PREFILL's staging) and |s q| + |b| per weight (`amp`).
+/// A quantized bank [N, K] (evaluated, so `tileInPlace` can re-order its buffers) and its values on the host from its
+/// codes, scales and biases: s q + b computed in float64 and rounded once to f32 (`w`, within 2^-24 of it), the weights
+/// PREFILL stages (`w16`: bf16 of the f32 s q + b) and |s q| + |b| per weight (`amp`).
 const Bank = struct {
     a: [3]mlx.mlx_array,
     w: []f32,
@@ -81,22 +85,32 @@ const Bank = struct {
             try mlx.check(mlx.mlx_vector_array_get(x, qv, i));
             try mlx.check(mlx.mlx_array_eval(x.*));
         }
-        var d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(d);
-        try mlx.check(mlx.mlx_dequantize(&d, a[0], a[1], a[2], mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, .{ .value = .float32, .has_value = true }, s));
-        const w = try readF32(d, s);
-        errdefer gpa.free(w);
+        const sh = try readF32(a[1], s);
+        defer gpa.free(sh);
         const bh = try readF32(a[2], s);
         defer gpa.free(bh);
+        const words = (mlx.mlx_array_data_uint32(a[0]) orelse return error.NoHostData)[0 .. n * k * bits / 32];
+        const w = try gpa.alloc(f32, n * k);
+        errdefer gpa.free(w);
         const w16 = try gpa.alloc(f32, w.len);
         errdefer gpa.free(w16);
         const amp = try gpa.alloc(f32, w.len);
         const groups = k / gs;
+        const row_words = k * bits / 32;
         for (0..n) |j| for (0..k) |kk| {
             const at = j * k + kk;
-            const b = bh[j * groups + kk / gs];
-            w16[at] = bf16(w[at]);
-            amp[at] = @abs(w[at] - b) + @abs(b);
+            // Code kk of row j: bits [kk bits, kk bits + bits) of the row's little-endian stream.
+            const bit = kk * bits;
+            const lo: u64 = words[j * row_words + bit / 32];
+            const hi: u64 = if (bit / 32 + 1 < row_words) words[j * row_words + bit / 32 + 1] else 0;
+            const q: f64 = @floatFromInt(((lo | (hi << 32)) >> @intCast(bit % 32)) & ((@as(u64, 1) << @intCast(bits)) - 1));
+            const sc: f64 = sh[j * groups + kk / gs];
+            const b: f64 = bh[j * groups + kk / gs];
+            w[at] = @floatCast(sc * q + b);
+            const sf: f32 = @floatCast(sc);
+            const bfv: f32 = @floatCast(b);
+            w16[at] = bf16(@as(f32, @floatCast(q)) * sf + bfv);
+            amp[at] = @floatCast(@abs(sc * q) + @abs(b));
         };
         return .{ .a = a, .w = w, .w16 = w16, .amp = amp };
     }
