@@ -70,3 +70,23 @@ test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and wit
 test "gpu-nax: w8a8 tile matches gemmI8" {
     try nax.suite.w8a8MatchesGemmI8();
 }
+
+// qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
+test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {
+    try nax.qmv_nax2.suite.testFormFor();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2: a CPU-stream call declines" {
+    try nax.qmv_nax2.suite.testCpuStreamDeclines();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2: every real Bonsai projection shape routes at verify width" {
+    try nax.qmv_nax2.suite.testBonsaiShapesRoute();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)" {
+    try nax.qmv_nax2.suite.testNarrowVsStock();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: row tiling holds across and past a 16-row block" {
+    try nax.qmv_nax2.suite.testNarrowRowTiling();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant" {
+    try nax.qmv_nax2.suite.testHalfDequantBits();
+}

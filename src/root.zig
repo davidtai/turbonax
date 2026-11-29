@@ -34,6 +34,10 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
 pub const narrow = @import("narrow/narrow.zig");
+/// The verify GEMM's NAX m16 tile over affine banks (src/linear/).
+pub const vqmm_nax = @import("linear/vqmm_nax.zig");
+/// The 2-bit few-row NAX GEMM of Prism packs at verify widths 6 to 16 (src/qmm/).
+pub const qmv_nax2 = @import("qmm/qmv_nax2.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

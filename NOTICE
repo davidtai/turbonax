@@ -27,6 +27,13 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     (Copyright (c) 2023-2025 Apple Inc., MIT License) by way of TurboEXL3's copy.
   * src/narrow/: deepseek_v41's indexer head-weight GEMM (from
     src/plugins/deepseek_v41/kernels/idx_wproj.metal), its K a template argument.
+  * src/qmm/qmv_nax2.zig: the 2-bit few-row NAX GEMM of Prism packs (from
+    src/sdk/blocks/qmm/qmv_nax2.zig), after Layr-Labs/mlxfast-bonsai2-27b-engine
+    (MIT): its `qmm_m16_block` fragment mapping, the 256-k weight line exchanged
+    with `simd_shuffle`, the dequantize-into-the-right-operand arrangement and the
+    two-slice reduction, transcribed into a JIT kernel.
+  * src/linear/vqmm_nax.zig: the verify GEMM's NAX m16 tile (from
+    src/sdk/blocks/linear/verify_qmm_nax.zig), whose body is MTPLX's (below).
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.
@@ -54,3 +61,16 @@ MLX compiles and launches every kernel here as a custom Metal kernel.
 src/gather/gather_qmm_nax_header.metal adapts the NAX matmul fragment and MMA
 helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
 License).
+
+--------------------------------------------------------------------------------
+MTPLX
+https://github.com/youssofal/mtplx
+Copyright 2026 Youssof Altoukhi
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+
+src/linear/vqmm_nax.metal is the body of MTPLX's `_build_kernel_m16_nax_ktmpl`
+(`mtplx/nax_verify.py`), as mlx-serve ported it. MTPLX's NOTICE: "This product
+includes Metal kernel code adapted from dflash-mlx
+(https://github.com/bstnxbt/dflash-mlx), Copyright dflash-mlx contributors,
+licensed under the Apache License 2.0." Preferred attribution: Powered by MTPLX
+by Youssof Altoukhi, https://github.com/youssofal/mtplx.
