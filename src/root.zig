@@ -34,6 +34,8 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
 pub const narrow = @import("narrow/narrow.zig");
+/// The gathers against float64 at DeepSeek-V4.1's served shapes in both fp4 formats (NVFP4 with per-expert scales, MXFP4), with planted controls (src/gather/).
+pub const gather_fp4_f64 = @import("gather/reference_fp4.zig");
 /// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
 pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
 /// The NAX prefill attention against float64, with planted controls (src/attention/).
