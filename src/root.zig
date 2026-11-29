@@ -34,6 +34,20 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
 pub const narrow = @import("narrow/narrow.zig");
+/// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
+pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
+/// The NAX prefill attention against float64, with planted controls (src/attention/).
+pub const nax_attention_f64 = @import("attention/nax_attention_f64.zig");
+/// The lane decode attention against float64, with planted controls (src/attention/).
+pub const lane_attn_f64 = @import("attention/lane_attn_f64.zig");
+/// The 32-column GEMM against float64, with planted controls (src/narrow/).
+pub const narrow_f64 = @import("narrow/narrow_f64.zig");
+/// MLX's fused NAX GEMM against float64, with planted controls (src/mlx_gemm/).
+pub const mlx_gemm_f64 = @import("mlx_gemm/mlx_gemm_f64.zig");
+/// The verify GEMM's NAX m16 tile against float64, with planted controls (src/linear/).
+pub const vqmm_nax_f64 = @import("linear/vqmm_nax_f64.zig");
+/// The lane GEMM against float64, with planted controls (src/qmm/).
+pub const lane_qmm_f64 = @import("qmm/lane_qmm_f64.zig");
 /// The gathered MoE GEMM and fused gate+up on the matrix units over a consumer's weight-row decoder (GGUF's gather_nax) (src/decoded_gather/).
 pub const decoded_gather = @import("decoded_gather/decoded_gather.zig");
 /// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).

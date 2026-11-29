@@ -194,3 +194,38 @@ test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 
 test "gpu-nax: decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail" {
     try nax.decoded_gather.suite.testFloat64();
 }
+
+// lane_qmm_f64's tests (qmm/lane_qmm_f64.zig, by name).
+test "gpu-nax: lane_qmm_f64: the lane GEMM matches float64 at 4, 5, 6 and 8 bits (1, 5, 33, 128 rows; COOP and NARROW; tiled in place, lane and PREFILL calls); the next column, a late row and a dropped group fail" {
+    try nax.lane_qmm_f64.suite.testFloat64();
+}
+
+// vqmm_nax_f64's tests (linear/vqmm_nax_f64.zig, by name).
+test "gpu-nax: vqmm_nax_f64: the NAX m16 verify tile matches float64 at 4, 5, 6 and 8 bits (groups 32, 64, 128); the next column, a late row and a dropped K-chunk partial fail" {
+    try nax.vqmm_nax_f64.suite.testFloat64();
+}
+
+// mlx_gemm_f64's tests (mlx_gemm/mlx_gemm_f64.zig, by name).
+test "gpu-nax: mlx_gemm_f64: MLX's fused NAX GEMM matches float64 at deepseek_v41's router (f32 and bf16 MMA, single and blocked sums) and wo_a group shapes; the next column, a late row and a dropped K block fail" {
+    try nax.mlx_gemm_f64.suite.testFloat64();
+}
+
+// narrow_f64's tests (narrow/narrow_f64.zig, by name).
+test "gpu-nax: narrow_f64: the 32-column GEMM matches float64 at K 5,120 and 1,024 (f32 and bf16 out, a partial row tile); the next head, a late row and a dropped K step fail" {
+    try nax.narrow_f64.suite.testFloat64();
+}
+
+// lane_attn_f64's tests (attention/lane_attn_f64.zig, by name).
+test "gpu-nax: lane_attn_f64: the lane decode attention matches float64 on chains (600 keys through strided views, 24 keys) and a tree (150 and 10 committed keys); the next kv head, a row without its newest key and a node without its own row fail" {
+    try nax.lane_attn_f64.suite.testFloat64();
+}
+
+// nax_attention_f64's tests (attention/nax_attention_f64.zig, by name).
+test "gpu-nax: nax_attention_f64: the NAX prefill attention matches float64 at 192/128 and 128/128 (causal with a cached prefix, a band of 8 with sinks, a band of 128 with sinks at GQA 4); the next kv head, a band one key wider and dropped sinks fail" {
+    try nax.nax_attention_f64.suite.testFloat64();
+}
+
+// int8_attn_f64's tests (dit/int8_attn_f64.zig, by name).
+test "gpu-nax: int8_attn_f64: the int8 attention matches float64 over its own Q/K codes and V's per-channel codes, within P's int8 rounding (GQA 4 with a ragged block, MHA over whole blocks); the next kv head and keys shifted by one against the values fail" {
+    try nax.int8_attn_f64.suite.testFloat64();
+}
