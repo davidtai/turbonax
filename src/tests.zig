@@ -90,3 +90,20 @@ test "gpu-nax: qmv_nax2: qmv_nax2 narrow: row tiling holds across and past a 16-
 test "gpu-nax: qmv_nax2: qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant" {
     try nax.qmv_nax2.suite.testHalfDequantBits();
 }
+
+// lane_qmm's tests (qmm/lane_qmm.zig, by name).
+test "gpu-nax: lane_qmm: lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size" {
+    try nax.lane_qmm.suite.testPromptWidthPlanCaches();
+}
+test "gpu-nax: lane_qmm: lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one" {
+    try nax.lane_qmm.suite.testRowsEqualOneRow();
+}
+test "gpu-nax: lane_qmm: lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view" {
+    try nax.lane_qmm.suite.testPrefillMlxBits();
+}
+test "gpu-nax: lane_qmm: lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits" {
+    try nax.lane_qmm.suite.testInt8Prefill();
+}
+test "gpu-nax: lane_qmm: lane_qmm: releasing one model's tiled weights keeps another's" {
+    try nax.lane_qmm.suite.testReleaseKeepsOthers();
+}

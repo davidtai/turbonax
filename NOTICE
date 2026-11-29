@@ -32,6 +32,8 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     (MIT): its `qmm_m16_block` fragment mapping, the 256-k weight line exchanged
     with `simd_shuffle`, the dequantize-into-the-right-operand arrangement and the
     two-slice reduction, transcribed into a JIT kernel.
+  * src/qmm/lane_qmm.zig: the row-exact lane GEMM (from src/sdk/blocks/qmm/lane_qmm.zig),
+    after TensorFold's `lane_qmm.py` and `lane_widen.py` (below).
   * src/linear/vqmm_nax.zig: the verify GEMM's NAX m16 tile (from
     src/sdk/blocks/linear/verify_qmm_nax.zig), whose body is MTPLX's (below).
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
@@ -74,3 +76,13 @@ includes Metal kernel code adapted from dflash-mlx
 (https://github.com/bstnxbt/dflash-mlx), Copyright dflash-mlx contributors,
 licensed under the Apache License 2.0." Preferred attribution: Powered by MTPLX
 by Youssof Altoukhi, https://github.com/youssofal/mtplx.
+
+--------------------------------------------------------------------------------
+TensorFold
+https://github.com/ashhart/TensorFold
+Copyright (c) 2026 TensorFold contributors
+Licensed under the MIT License.
+
+src/qmm/lane_qmm.zig and its kernels port the row-exact tensor-unit lane matmul of
+TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, by way
+of mlx-serve.
