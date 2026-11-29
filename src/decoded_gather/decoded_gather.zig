@@ -26,8 +26,8 @@ const mlx = sdk.mlx;
 pub const NAX_INCLUDE = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
 /// The threadgroup tile and output stage, first in the source.
 pub const BUF = "threadgroup float buf[128 * (2 * UNIT + 8) / 2];\n";
-pub const BODY: [:0]const u8 = @embedFile("gather_nax.metal");
-pub const BODY_GU: [:0]const u8 = @embedFile("gather_nax_gu.metal");
+pub const BODY = @embedFile("gather_nax.metal");
+pub const BODY_GU = @embedFile("gather_nax_gu.metal");
 pub const INPUTS = [_][*:0]const u8{ "x", "w", "offs", "tiles" };
 pub const INPUTS_GU = [_][*:0]const u8{ "x", "wg", "wu", "offs", "tiles", "wts", "lim" };
 /// Rows per tile.

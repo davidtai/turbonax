@@ -15,8 +15,8 @@ const mlx = sdk.mlx;
 
 /// The matmul2d header (MetalPerformancePrimitives and the simdgroup headers), shared with the consumer's QSA score
 /// sheet.
-pub const HEADER: [:0]const u8 = @embedFile("qsa_score_header.metal");
-pub const SOURCE: [:0]const u8 = @embedFile("qkv_mpp.metal");
+pub const HEADER = @embedFile("qsa_score_header.metal");
+pub const SOURCE = @embedFile("qkv_mpp.metal");
 
 pub const PAGE: c_int = 32;
 pub const MAX_SPLITS: c_int = 128;

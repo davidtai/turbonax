@@ -171,7 +171,7 @@ fn runPlain(n: usize, k: usize, bits: u32, gs: u32, seed: u64) !void {
     const bank = try Bank.init(n, k, bits, gs, seed, s);
     defer bank.deinit();
     for ([_]usize{ 1, 5, 33, 128 }, 0..) |rows, ri| {
-        const x = try randBf16(rows, k, 1.0, seed + 10 + ri, s);
+        const x = try randBf16(rows, k, 1.0, seed + 10 + @as(u64, ri), s);
         defer _ = mlx.mlx_array_free(x);
         const ya = (try lane.qmm(x, bank.a[0], bank.a[1], bank.a[2], bits, gs, s)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(ya);
@@ -188,7 +188,7 @@ fn runTiled(n: usize, k: usize, bits: u32, lane_rows: usize, prompt_rows: usize,
     defer lane.release(OWNER);
     try std.testing.expect(try lane.tileInPlace(OWNER, bank.a[0], bank.a[1], bank.a[2], bits, 64, &.{}, s) > 0);
     for ([_]usize{ lane_rows, prompt_rows }, [_]Path{ .lane, .prefill }, 0..) |rows, path, ri| {
-        const x = try randBf16(rows, k, 1.0, seed + 20 + ri, s);
+        const x = try randBf16(rows, k, 1.0, seed + 20 + @as(u64, ri), s);
         defer _ = mlx.mlx_array_free(x);
         const ya = (try lane.qmm(x, bank.a[0], bank.a[1], bank.a[2], bits, 64, s)) orelse return error.KernelDeclined;
         defer _ = mlx.mlx_array_free(ya);
