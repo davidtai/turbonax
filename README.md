@@ -5,8 +5,10 @@ ops, such as `matmul2d` from Metal Performance Primitives, run on these units. M
 does the same. MLX launches the kernels as custom Metal kernels. TurboNAX picks a kernel config for each GEMM from a
 table keyed by machine and shape.
 
-This is version 0.1.0, the first release (2026-11-28). The library kernels and their tests are written, but they have
-not run yet. The format table below comes from the format-sweep kernels, which did run. See "Open items".
+This is version 0.1.0, the first release (2026-11-28). On 2026-11-29 the library's correctness tests passed on one
+M5 Ultra, through its first consumer (the GLM-5.3 plugin of CommunityServe). Its tuning table has only square-size
+defaults. With them, the int8 GEMM is slower than mlx-serve's W8A8 GEMM at most of that plugin's shapes. See "Open
+items".
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
 Apple GPUs. Like TurboEXL3, it is one Zig module that imports an `sdk` module from its consumer.
@@ -28,8 +30,9 @@ A call outside these limits fails with `error.TurboNaxBadShape`. The function `r
 or null for a call that it takes. `gemmWith` also prints the reason to stderr.
 
 The int8 entry point uses one scale for each row of x and one for each row of w. It applies both scales once, after
-the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. So the two are designed to give the
-same output bits. The test `gpu-g53: nax vs w8a8` in the consumer checks this; it has not run yet.
+the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. On 2026-11-29 the consumer's test
+`gpu-g53: nax vs w8a8` compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
+rows. Every bf16 output had the same bits.
 
 ## What it does not do
 
@@ -43,7 +46,7 @@ TurboNAX 0.1.0 has none of these parts:
 
 ## Why int8
 
-On the M5 Ultra, the compute ceiling of int8 × int8 is 258.8 TOP/s, twice the 129.5 TFLOP/s of bf16. The ceilings of
+On the M5 Ultra, the compute ceiling of int8 × int8 is 260.2 TOP/s, twice the 130.6 TFLOP/s of bf16. The ceilings of
 fp8 and fp4 are at the bf16 rate or below. So TurboNAX has an int8 GEMM and a bf16 GEMM, and no fp8 or fp4 GEMM. The
 fp8 and fp4 formats stay in the format sweep, as measurements.
 
@@ -57,30 +60,30 @@ fp8 and fp4 formats stay in the format sweep, as measurements.
 
 ## Measured format rates
 
-We measured each operand format's `matmul2d` rate on one Apple M5 Ultra with macOS 27.2.1, on 2026-11-28. The table
-measures the format-sweep kernels, `src/kernels/sat_gemm.metal` and `src/kernels/sat_peak.metal`. It does not measure
+We measured each operand format's `matmul2d` rate on one Apple M5 Ultra with macOS 27.2.1. The GEMM columns are from
+2026-11-28, and the compute ceilings from 2026-11-29. The table measures the format-sweep kernels, `src/kernels/sat_gemm.metal` and `src/kernels/sat_peak.metal`. It does not measure
 `gemmI8` or `gemmBf16`. The sweep's int8 GEMM writes int32 sums and applies no scales.
 
-The sweep ran from the test harness of the GLM-5.3 prefill work, before it moved into this repository. The
-`gpu-nax: sat` and `gpu-nax: peak` tests run the same kernels with the same timing. Their operands come from a CPU
-random generator instead of MLX's, and they do not have the MLX quantized-matmul rows. Their runs are not in this
-table.
+The GEMM sweep ran from the test harness of the GLM-5.3 prefill work, before it moved into this repository. The
+`gpu-nax: sat` tests run the same kernels with the same timing. Their operands come from a CPU random generator
+instead of MLX's, and they do not have the MLX quantized-matmul rows. Their runs are not in this table. The compute
+ceilings come from this repository's `gpu-nax: peak` code, run through the GLM-5.3 plugin's tests.
 
 Each value is the median of 11 timed runs of the best checked config at that size, in TFLOP/s (TOP/s for the integer
 formats).
 
 | operands | compute ceiling | GEMM 4096³ | GEMM 8192³ | 8192³ / ceiling | GEMM 16384³ |
 |---|---:|---:|---:|---:|---:|
-| bf16 × bf16 | 129.5 | 121.7 | 128.9 | 99.5% | 42.5 |
-| half × half | 129.5 | 121.9 | 128.1 | 98.9% | 42.4 |
-| int8 × int8 | 258.8 | 190.8 | 236.0 | 91.2% | 138.1 |
-| int8 × int4 | 244.1 | 160.5 | 202.6 | 83.0% | 196.8 |
-| half × fp4 (e2m1) | 128.0 | 123.9 | 125.4 | 98.0% | 124.3 |
-| fp4 × fp4 | 107.9 | 111.1 | 113.7 | 105.4% | 114.9 |
-| fp8 e4m3 × e4m3 | 129.8 | 125.9 | 128.8 | 99.2% | 126.3 |
-| fp8 e5m2 × e5m2 | 129.7 | 127.6 | 128.8 | 99.3% | 126.5 |
-| half × MXFP4 | 111.8 | 92.6 | 92.3 | 82.6% | 86.9 |
-| MXFP4 × MXFP4 | 79.7 | 70.6 | 71.9 | 90.2% | 72.2 |
+| bf16 × bf16 | 130.6 | 121.7 | 128.9 | 98.7% | 42.5 |
+| half × half | 130.6 | 121.9 | 128.1 | 98.1% | 42.4 |
+| int8 × int8 | 260.2 | 190.8 | 236.0 | 90.7% | 138.1 |
+| int8 × int4 | 245.2 | 160.5 | 202.6 | 82.6% | 196.8 |
+| half × fp4 (e2m1) | 129.1 | 123.9 | 125.4 | 97.1% | 124.3 |
+| fp4 × fp4 | 108.3 | 111.1 | 113.7 | 105.0% | 114.9 |
+| fp8 e4m3 × e4m3 | 130.6 | 125.9 | 128.8 | 98.6% | 126.3 |
+| fp8 e5m2 × e5m2 | 130.6 | 127.6 | 128.8 | 98.6% | 126.5 |
+| half × MXFP4 | 112.4 | 92.6 | 92.3 | 82.1% | 86.9 |
+| MXFP4 × MXFP4 | 79.9 | 70.6 | 71.9 | 90.0% | 72.2 |
 | MLX bf16 matmul (reference) | Not measured | 111.8 | 123.1 | Not measured | 95.9 |
 
 Four results need a note:
@@ -88,9 +91,10 @@ Four results need a note:
 - At 16384³ the bf16, half and int8 GEMMs fall to 33–59% of their 8192³ rate. half × MXFP4 falls 5.9%. MLX's bf16
   matmul holds 95.9 at this size, so the drop is in the sweep's kernels. We have not found the cause.
 - The fp4 × fp4 GEMM is faster than its compute ceiling. So, for this format, the ceiling test is not an upper bound.
-- The compute ceilings ran only 64 loop iterations each. The harness meant to run between 256 and 2048, but its
-  iteration count overflowed a 32-bit integer and fell to its floor of 64. The timed run also holds one tile load and
-  the store of 2048 output tiles. So the ceilings can be low. TurboNAX's `gpu-nax: peak` tests have the fix.
+  The ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
+- The first ceiling run, in the GLM-5.3 harness, ran only 64 loop iterations a config, because its iteration count
+  overflowed a 32-bit integer. The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to
+  0.9% above the first run.
 - The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
   formats.
 
@@ -99,8 +103,8 @@ Four results need a note:
 - **GEMM rate.** Each format's GEMM ran over a sweep of 22 to 27 configs. The configs vary the tile shape, the
   simdgroup count, the K step, device or threadgroup-staged loads, and the tile order. Every config ran at
   M = N = K = 4096 and 8192. The five best configs at 8192 also ran at 16384.
-- **Compute ceiling.** Each threadgroup loads one tile pair once. Then it runs the same tensor op 64 times into one
-  accumulator and stores the result once. The test ran one `matmul2d` over the threadgroup tile, or one smaller
+- **Compute ceiling.** Each threadgroup loads one tile pair once. Then it runs the same tensor op 256 to 2048 times
+  into one accumulator and stores the result once. The timed run includes that one load and store. The test ran one `matmul2d` over the threadgroup tile, or one smaller
   `matmul2d` for each simdgroup, at 4 to 16 simdgroups, on 2048 threadgroups. The MX forms read their operands and
   scales from device memory on every iteration.
 - **Correctness.** Every timed config was checked against a float64 product on the CPU. The GEMM check covers all
@@ -229,11 +233,10 @@ The correctness tests use these bounds:
 
 | item | what closes it |
 |---|---|
-| The library kernels (`gemmI8`, `gemmBf16`) have not been built or run. | The first run of the correctness tests and the benches. |
-| The table has no rows for real shapes. | A slot-shape bench run, and its `TUNE` lines added to `src/tune.zig`. |
-| The bit identity with mlx-serve's W8A8 GEMM is not tested yet. | A run of the consumer's `gpu-g53: nax vs w8a8`. |
+| With the square-size defaults, `gemmI8` was faster than mlx-serve's W8A8 GEMM in only 13 of 50 GLM-5.3 cells (10 shapes × 5 row counts). | Rows for real shapes in the table, and a new comparison run. |
+| The table has no rows for real shapes. The slot-shape bench's warm-up (2 runs) is too short for its small shapes: its times for a config disagree with the same config's times in the comparison test by up to 1.8×. | A time-based warm-up in the bench, then a new bench run and its `TUNE` lines in `src/tune.zig`. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
-| The compute ceilings in the table ran 64 iterations, and fp4 × fp4 beats its ceiling. | A run of `gpu-nax: peak` with the fixed iteration count. |
+| fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
 | Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |
 
 ## Credits
