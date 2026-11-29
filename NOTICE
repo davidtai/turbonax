@@ -32,6 +32,9 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     (MIT): its `qmm_m16_block` fragment mapping, the 256-k weight line exchanged
     with `simd_shuffle`, the dequantize-into-the-right-operand arrangement and the
     two-slice reduction, transcribed into a JIT kernel.
+  * src/qmm/qmm_int8.zig: the opt-in int8 prefill of 2-bit Prism packs (from
+    src/sdk/blocks/qmm/qmm_int8.zig), after Layr-Labs/mlxfast-bonsai2-27b-engine (MIT):
+    its register-staged prompt matmul and factored ternary epilogue.
   * src/qmm/lane_qmm.zig: the row-exact lane GEMM (from src/sdk/blocks/qmm/lane_qmm.zig),
     after TensorFold's `lane_qmm.py` and `lane_widen.py` (below).
   * src/linear/vqmm_nax.zig: the verify GEMM's NAX m16 tile (from

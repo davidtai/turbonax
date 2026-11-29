@@ -107,3 +107,32 @@ test "gpu-nax: lane_qmm: lane_qmm: int8 prefill on a tiled weight is the int8 ac
 test "gpu-nax: lane_qmm: lane_qmm: releasing one model's tiled weights keeps another's" {
     try nax.lane_qmm.suite.testReleaseKeepsOthers();
 }
+
+// qmm_int8's tests (qmm/qmm_int8.zig, by name).
+test "gpu-nax: qmm_int8: qmm_int8: error stays within a small multiple of stock at prompt width" {
+    try nax.qmm_int8.suite.testErrorVsStock();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a failing kernel test leaves no latch for the next test" {
+    try nax.qmm_int8.suite.testNoLatchLeft();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)" {
+    try nax.qmm_int8.suite.testWidthEdge();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a row count that is not a whole tile keeps the bar" {
+    try nax.qmm_int8.suite.testRowsEdge();
+}
+test "gpu-nax: qmm_int8: qmm_int8: sibling projections of one activation quantize it once" {
+    try nax.qmm_int8.suite.testQuantizeOnce();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a CPU-stream call declines" {
+    try nax.qmm_int8.suite.testCpuStreamDeclines();
+}
+test "gpu-nax: qmm_int8: qmm_int8: declines below its row floor" {
+    try nax.qmm_int8.suite.testRowFloor();
+}
+test "gpu-nax: qmm_int8: qmm_int8: the fused rotation equals rotating first, bit for bit" {
+    try nax.qmm_int8.suite.testFusedRotationBits();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a fresh cache derives its own constants for a reused weight handle" {
+    try nax.qmm_int8.suite.testFreshCacheConstants();
+}
