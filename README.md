@@ -25,6 +25,14 @@ T is bf16, f16 or f32. M can be any row count. N can be any width. K must be a m
 This limit keeps every int32 sum below 2^31, with room to spare. The first call for each config, N, K and T compiles a
 Metal pipeline. Later calls with any M reuse it.
 
+A third entry point, `batched.bmmBf16`, runs one bf16 GEMM a batch for many batches in one launch, the batches on the
+grid's z axis: y[b] = x[b] · w[b], f32 sums, T(sum), the products MLX's batched matmul takes (only each sum's order
+differs). It reads every operand through its strides, so a strided view goes in without a copy: for example the heads
+of a projection's output as x, and a slice of a stacked per-head weight as w. x is [B, M, K] or [1, B, M, K]; w is
+[B, N, K] (`.nk`, y = x · wᵀ) or [B, K, N] (`.kn`, y = x · w); y is [B, M, N] (`.bmn`) or [M, B × N] (`.mbn`, each
+row's batches side by side, as a following projection reads them). B is at most 1024; K is a multiple of 64. Its
+configs come from `tune.bmm_rows`; it takes no split-K, because the batches fill the grid.
+
 A call outside these limits fails with `error.TurboNaxBadShape`. The function `refusal` returns the reason in words,
 or null for a call that it takes. `gemmWith` also prints the reason to stderr.
 
@@ -199,6 +207,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | test | what it checks |
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
+| `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both layouts and both output layouts), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
 
 The correctness tests use these bounds:
 
@@ -216,6 +225,8 @@ The correctness tests use these bounds:
 | `src/kernels/gemm.metal`, `src/kernels/reduce.metal` | the library's GEMM kernel, and the split-K pass that adds its K slices |
 | `src/kernels/header.metal`, `src/sources.zig` | the kernels' header (the tensor ops include), and the embedded Metal texts |
 | `src/suite.zig` | the correctness tests, as functions |
+| `src/batched/batched.zig`, `src/batched/bmm.metal` | the batched GEMM over strided views, and its kernel |
+| `src/batched/batched_f64.zig` | the batched GEMM's correctness test against float64, as a function |
 | `src/tests.zig` | the package's test root |
 | `src/host.zig`, `src/arrays.zig` | random operands and the CPU references; their MLX arrays |
 

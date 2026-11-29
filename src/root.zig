@@ -21,6 +21,10 @@ pub const tune = @import("tune.zig");
 pub const host = @import("host.zig");
 pub const arrays = @import("arrays.zig");
 pub const suite = @import("suite.zig");
+/// Batched bf16 GEMMs over strided views, the batches on the grid's z (src/batched/).
+pub const batched = @import("batched/batched.zig");
+/// The batched GEMM against float64 through a consumer's views, with planted controls (src/batched/).
+pub const batched_f64 = @import("batched/batched_f64.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

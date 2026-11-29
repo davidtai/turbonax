@@ -16,3 +16,6 @@ test "gpu-nax: gemm int8 correct" {
 test "gpu-nax: gemm bf16 correct" {
     try nax.suite.correctness(.bf16);
 }
+test "gpu-nax: bmm bf16 correct" {
+    try nax.batched_f64.correctness();
+}

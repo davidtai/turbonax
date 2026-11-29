@@ -160,6 +160,12 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .bf16, .m_min = 8192, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3 } },
 };
 
+/// The batched GEMM's rows (src/batched/batched.zig, kind bf16; N and K the weight's), above the default below. Filled
+/// from a consumer's batched slot-shape bench, as `rows` is.
+pub const bmm_rows = [_]Row{
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 } },
+};
+
 /// The config a call takes (see the file comment).
 pub fn pick(table: []const Row, arch: []const u8, kind: Kind, m: c_int, n: c_int, k: c_int) Config {
     if (best(table, arch, kind, m, n, k)) |c| return c;
