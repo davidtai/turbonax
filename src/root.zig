@@ -32,6 +32,8 @@ pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
+/// The 32-column GEMM (src/narrow/).
+pub const narrow = @import("narrow/narrow.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

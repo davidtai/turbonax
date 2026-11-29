@@ -25,6 +25,8 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     kernel (from src/plugins/deepseek_v41/prompt/gate_gemm.zig and its kernels),
     whose .metal texts port MLX's steel_gemm_fused_nax.h and gemm_nax.h
     (Copyright (c) 2023-2025 Apple Inc., MIT License) by way of TurboEXL3's copy.
+  * src/narrow/: deepseek_v41's indexer head-weight GEMM (from
+    src/plugins/deepseek_v41/kernels/idx_wproj.metal), its K a template argument.
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.
