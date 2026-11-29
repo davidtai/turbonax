@@ -7,8 +7,9 @@
 //!     with random scales each output is within one unit in the last place of its type of T(float(sum) * xs * ws)
 //!     computed on the CPU in f32 (the count of bit-exact ones printed). bf16: within 1e-3 of the sum of the terms'
 //!     magnitudes, plus the output type's rounding, of the float64 product.
-//!   - `benchShapes(kind, shapes, rows)`: every candidate config at every (shape, rows), 2 warm-ups then 11 timed
-//!     reps (GPU timestamps, each rep its own evaluation), median and best, the last rep's output checked at 64 sampled
+//!   - `benchShapes(kind, shapes, rows)`: every candidate config at every (shape, rows), a warm-up (`warm`: at least 20
+//!     untimed runs and 200 ms of GPU time) then 11 timed reps (GPU timestamps, each rep its own evaluation), median and
+//!     best, the last rep's output checked at 64 sampled
 //!     outputs; MLX's bf16 matmul at the same shape beside; the best checked config printed as a `TUNE` line for
 //!     src/tune.zig.
 
@@ -137,10 +138,17 @@ fn verify(o: *const Ops, y: mlx.mlx_array, dt: mlx.mlx_dtype, all: bool, samples
 }
 
 fn cfgText(buf: []u8, cfg: Config) []const u8 {
-    return std.fmt.bufPrint(buf, "[{s} {d}x{d} sg{d} bk{d} swz{d}{s}]", .{
-        if (cfg.mode == 0) "device" else "device-kloop", cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) " 2d" else "",
+    return std.fmt.bufPrint(buf, "[{s} {d}x{d} sg{d} bk{d} swz{d}{s} split{d}]", .{
+        if (cfg.mode == 0) "device" else "device-kloop", cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) " 2d" else "", cfg.split,
     }) catch "[?]";
 }
+
+/// The warm-up before every timed set: untimed runs until at least `warm_min` have run and the GPU has been busy
+/// `warm_ns` (at most `warm_max` runs). Two warm-ups were too few at small shapes: the GPU had idled through the
+/// pipeline compile, and a config's times came out up to 1.8x slower than in a warm run.
+pub const warm_min: usize = 20;
+pub const warm_ns: f64 = 200e6;
+pub const warm_max: usize = 5000;
 
 fn dtName(dt: mlx.mlx_dtype) []const u8 {
     return switch (dt) {
@@ -276,12 +284,19 @@ fn mlxRef(o: *const Ops, s: mlx.mlx_stream) !Timing {
     try mlx.check(mlx.mlx_array_eval(xb));
     try mlx.check(mlx.mlx_array_eval(wb));
     var ts: [11]f64 = undefined;
-    for (0..2 + ts.len) |r| {
+    var warm: f64 = 0;
+    var wr: usize = 0;
+    while (wr < warm_min or (warm < warm_ns and wr < warm_max)) : (wr += 1) {
         var y = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_matmul(&y, xb, wt, s));
-        const ns = try gpuNs(y);
-        if (r >= 2) ts[r - 2] = ns;
+        warm += try gpuNs(y);
+    }
+    for (&ts) |*slot| {
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_matmul(&y, xb, wt, s));
+        slot.* = try gpuNs(y);
     }
     return timing(&ts);
 }
@@ -297,7 +312,7 @@ pub fn benchShapes(kind: Kind, tag: []const u8, shapes: []const Shape, rows: []c
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const arch = lib.machine();
-    std.debug.print("gpu-nax bench {s} {s}: machine {s}; {d} configs; 2 warm-ups, median of 11 GPU-timestamp reps\n", .{ tag, @tagName(kind), arch, tune.candidates.len });
+    std.debug.print("gpu-nax bench {s} {s}: machine {s}; {d} configs; a warm-up of at least {d} runs and {d:.0} ms GPU time, then the median of 11 GPU-timestamp reps\n", .{ tag, @tagName(kind), arch, tune.candidates.len, warm_min, warm_ns / 1e6 });
     var all_checked = true;
     for (shapes) |sh| for (rows) |m| {
         var o = try Ops.init(kind, @intCast(m), @intCast(sh.n), @intCast(sh.k), 7000 + @as(u64, @intCast(m)), false);
@@ -315,12 +330,18 @@ pub fn benchShapes(kind: Kind, tag: []const u8, shapes: []const Shape, rows: []c
             var ts: [11]f64 = undefined;
             var verdict: ?Verdict = null;
             const ran = blk: {
-                for (0..2 + ts.len) |r| {
+                var warm: f64 = 0;
+                var wr: usize = 0;
+                while (wr < warm_min or (warm < warm_ns and wr < warm_max)) : (wr += 1) {
                     const y = o.run(cfg, .bfloat16, s) catch break :blk false;
                     defer _ = mlx.mlx_array_free(y);
-                    const ns = gpuNs(y) catch break :blk false;
-                    if (r >= 2) ts[r - 2] = ns;
-                    if (r == 1 + ts.len) verdict = verify(&o, y, .bfloat16, false, 64, 7500 + ci);
+                    warm += gpuNs(y) catch break :blk false;
+                }
+                for (0..ts.len) |r| {
+                    const y = o.run(cfg, .bfloat16, s) catch break :blk false;
+                    defer _ = mlx.mlx_array_free(y);
+                    ts[r] = gpuNs(y) catch break :blk false;
+                    if (r == ts.len - 1) verdict = verify(&o, y, .bfloat16, false, 64, 7500 + ci);
                 }
                 break :blk true;
             };
@@ -345,8 +366,8 @@ pub fn benchShapes(kind: Kind, tag: []const u8, shapes: []const Shape, rows: []c
             std.debug.print("gpu-nax bench {s} {s} {s} [{d} x {d}] x {d} rows BEST {s}: median {d:.3} ms {d:.1} T/s ({d:.2}x MLX bf16); table pick {s}\n", .{
                 tag, @tagName(kind), sh.name, sh.n, sh.k, m, cfgText(&cb, c), best_t / 1e6, ops / best_t / 1e3, ref.med / best_t, if (std.meta.eql(c, lib.configFor(kind, m, sh.n, sh.k))) "agrees" else "differs",
             });
-            std.debug.print("TUNE .{{ .arch = \"{s}\", .kind = .{s}, .n = {d}, .k = {d}, .m_min = {d}, .cfg = .{{ .mode = {d}, .bm = {d}, .bn = {d}, .nsg = {d}, .bk = {d}, .swz = {d}, .two = {s} }} }}, // {s} {s}\n", .{
-                arch, @tagName(kind), sh.n, sh.k, m, c.mode, c.bm, c.bn, c.nsg, c.bk, c.swz, if (c.two) "true" else "false", tag, sh.name,
+            std.debug.print("TUNE .{{ .arch = \"{s}\", .kind = .{s}, .n = {d}, .k = {d}, .m_min = {d}, .cfg = .{{ .mode = {d}, .bm = {d}, .bn = {d}, .nsg = {d}, .bk = {d}, .swz = {d}, .two = {s}, .split = {d} }} }}, // {s} {s}\n", .{
+                arch, @tagName(kind), sh.n, sh.k, m, c.mode, c.bm, c.bn, c.nsg, c.bk, c.swz, if (c.two) "true" else "false", c.split, tag, sh.name,
             });
         }
     };

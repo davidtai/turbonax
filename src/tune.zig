@@ -25,6 +25,10 @@ pub const Config = struct {
     swz: c_int = 3,
     /// Blocks of 2^swz x 2^swz tiles instead of groups of 2^swz tile rows.
     two: bool = false,
+    /// Split-K: K cut into `split` slices, the threadgroups slice-major (every tile of slice 0, then of slice 1, ...),
+    /// each slice's sums stored apart, then one pass adds the slices and applies the epilogue. int8 sums add exactly in
+    /// int32, so the bits do not change; bf16's f32 sums change order. 1: no split.
+    split: c_int = 1,
 };
 
 pub const Row = struct {
@@ -97,6 +101,25 @@ pub const candidates = [_]Config{
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 2, .two = true },
     .{ .mode = 1, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3 },
     .{ .mode = 1, .bm = 128, .bn = 256, .nsg = 16, .bk = 64, .swz = 3 },
+    // 64-deep K steps on 64 x 128 tiles (w8a8's own structure) and on 128 x 128 and 256 x 64 tiles.
+    .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0 },
+    .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3 },
+    .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = true },
+    .{ .mode = 1, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 0 },
+    .{ .mode = 1, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true },
+    .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0 },
+    .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3 },
+    // 256 x 64 tiles with the library's K loop.
+    .{ .bm = 256, .bn = 64, .nsg = 8, .swz = 0 },
+    .{ .bm = 256, .bn = 64, .nsg = 8, .swz = 3 },
+    .{ .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = true },
+    .{ .bm = 256, .bn = 64, .nsg = 16, .swz = 3 },
+    // Split-K, slice-major (for the large cells, where the 256 x 128 family collapses at 8192-16384 rows).
+    .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .split = 2 },
+    .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .split = 4 },
+    .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0, .split = 2 },
+    .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0, .split = 4 },
+    .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3, .two = true, .split = 2 },
 };
 
 test "turbonax tune: a shape row beats the default, the largest m_min at or below the rows wins, other machines fall back" {
@@ -112,5 +135,5 @@ test "turbonax tune: a shape row beats the default, the largest m_min at or belo
     try std.testing.expectEqual(@as(c_int, 4), pick(&t, "g", .int8, 16384, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "g", .bf16, 1024, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "h", .int8, 1024, 576, 6144).bm);
-    try std.testing.expectEqual(@as(usize, 22), candidates.len);
+    try std.testing.expectEqual(@as(usize, 38), candidates.len);
 }

@@ -90,8 +90,12 @@ pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: 
     if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
     if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
     if (cfg.mode != 0 and cfg.mode != 1) return "the config's mode must be 0 or 1";
-    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16) return "the config is out of range";
-    if (cfg.mode == 1 and @rem(d.k, cfg.bk) != 0) return "K must be a multiple of the config's slice depth";
+    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
+    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
+    if (cfg.mode == 1 and @rem(@divTrunc(d.k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
+    if (threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
+    if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
+    if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
     const want: mlx.mlx_dtype = if (kind == .int8) .int8 else .bfloat16;
     if (mlx.mlx_array_dtype(x) != want or mlx.mlx_array_dtype(w) != want) return "x and w must be int8 (gemmI8) or bf16 (gemmBf16)";
@@ -106,19 +110,20 @@ pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: 
     return null;
 }
 
-/// The threadgroups of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads it).
-pub fn threadgroups(cfg: Config, m: c_int, n: c_int) c_int {
+/// The threadgroups of one K slice of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads
+/// it), in i64 so that the refusal's size check cannot overflow.
+pub fn threadgroups(cfg: Config, m: c_int, n: c_int) i64 {
     const tm = ceilDiv(m, cfg.bm);
     const tn = ceilDiv(n, cfg.bn);
-    const g = @min(@as(c_int, 1) << @intCast(cfg.swz), tm);
+    const g = @min(@as(i64, 1) << @intCast(cfg.swz), tm);
     if (cfg.two) {
-        const gc = @min(@as(c_int, 1) << @intCast(cfg.swz), tn);
+        const gc = @min(@as(i64, 1) << @intCast(cfg.swz), tn);
         return ceilDiv(tm, g) * g * ceilDiv(tn, gc) * gc;
     }
     return ceilDiv(tm, g) * g * tn;
 }
 
-fn ceilDiv(a: c_int, b: c_int) c_int {
+fn ceilDiv(a: i64, b: i64) i64 {
     return @divTrunc(a + b - 1, b);
 }
 
@@ -133,15 +138,45 @@ pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs:
     const kern = try kernelFor(kind, cfg);
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    const osh = [_]c_int{ d.m, d.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, threadgroups(cfg, d.m, d.n) * cfg.nsg * 32, 1, 1));
+    const split = cfg.split > 1;
+    const acc: mlx.mlx_dtype = if (kind == .int8) .int32 else .float32;
+    // Split-K: the GEMM's output is the [split * M, N] slice sums; `reduce` adds them and applies the epilogue.
+    const osh = [_]c_int{ d.m * cfg.split, d.n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, if (split) acc else out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
     const ins_buf = [4]mlx.mlx_array{ x, w, xs orelse x, ws orelse w };
-    const ins: []const mlx.mlx_array = if (kind == .int8) ins_buf[0..4] else ins_buf[0..2];
+    const ins: []const mlx.mlx_array = if (kind == .int8 and !split) ins_buf[0..4] else ins_buf[0..2];
+    const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    if (!split) return y;
+    defer _ = mlx.mlx_array_free(y);
+    return reduce(kind, y, xs, ws, d.m, d.n, cfg.split, out, s);
+}
+
+/// The split-K pass (kernels/reduce.metal): y[m, n] = epilogue(sum over s of part[s * M + m, n]).
+fn reduce(kind: Kind, part: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, m: c_int, n: c_int, split: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const kern = try reduceKernel(kind);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const osh = [_]c_int{ m, n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
+    const total: i64 = @as(i64, m) * n; // refusal() bounds it
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(@divTrunc(total + 255, 256) * 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S", split));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const ins_buf = [3]mlx.mlx_array{ part, xs orelse part, ws orelse part };
+    const ins: []const mlx.mlx_array = if (kind == .int8) ins_buf[0..3] else ins_buf[0..1];
     const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -150,6 +185,28 @@ pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs:
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
+}
+
+var reduce_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+
+fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
+    const slot = &reduce_kernels[@intFromEnum(kind)];
+    if (slot.*) |k| return k;
+    const a = std.heap.c_allocator;
+    const i8k = kind == .int8;
+    const src = try std.fmt.allocPrintSentinel(a, "#define TACC {s}\n#define INT8 {d}\n{s}", .{ if (i8k) "int32_t" else "float", @intFromBool(i8k), sources.reduce }, 0);
+    defer a.free(src);
+    const in8 = [_][*:0]const u8{ "part", "xs", "ws" };
+    const ins: []const [*:0]const u8 = if (i8k) in8[0..3] else in8[0..1];
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new(if (i8k) "turbonax_reduce_int8" else "turbonax_reduce_bf16", iv, ov, src.ptr, "", true, false);
+    if (k.ctx == null) return error.TurboNaxKernelRefused;
+    slot.* = k;
+    return k;
 }
 
 // ── the kernel of each (kind, config), made once a process ──
@@ -161,15 +218,15 @@ var n_made: usize = 0;
 /// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
 pub fn defines(a: std.mem.Allocator, kind: Kind, cfg: Config) ![]u8 {
     const i8k = kind == .int8;
-    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n", .{
-        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two),
+    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
+        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
     });
 }
 
 /// The kernel's name: one name a text (MLX caches its libraries by name).
 pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
-    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}", .{
-        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "",
+    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
+        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
     }, 0);
 }
 
@@ -184,7 +241,7 @@ fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
     const name = try kernelName(a, kind, cfg);
     defer a.free(name);
     const in8 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
-    const ins: []const [*:0]const u8 = if (kind == .int8) in8[0..4] else in8[0..2];
+    const ins: []const [*:0]const u8 = if (kind == .int8 and cfg.split == 1) in8[0..4] else in8[0..2];
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);

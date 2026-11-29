@@ -5,6 +5,8 @@
 pub const header = @embedFile("kernels/header.metal");
 /// The library's GEMM (src/root.zig).
 pub const gemm = @embedFile("kernels/gemm.metal");
+/// The split-K pass (src/root.zig).
+pub const reduce = @embedFile("kernels/reduce.metal");
 /// The format sweep's GEMM (src/sweep.zig).
 pub const sat_gemm = @embedFile("kernels/sat_gemm.metal");
 /// The compute-only ceiling (src/sweep.zig).
