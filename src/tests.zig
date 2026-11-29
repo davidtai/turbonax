@@ -144,3 +144,23 @@ test "gpu-nax: lane_attn: lane_attn: every window row equals the one-row step at
 test "gpu-nax: lane_attn: lane_attn: a tree node equals the one-row step over its own path's keys" {
     try nax.lane_attn.suite.testTreeNodeEqualsPath();
 }
+
+// int8_attn's tests (dit/int8_attn.zig, by name).
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (GQA, ragged length)" {
+    try nax.int8_attn.suite.testGqaRagged();
+}
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (MHA, whole blocks)" {
+    try nax.int8_attn.suite.testMhaWholeBlocks();
+}
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (fewer queries than keys)" {
+    try nax.int8_attn.suite.testFewerQueries();
+}
+test "gpu-nax: int8_attn: int8 attention reads a v wider than q (a LoRA-adapted v_proj comes out f32) as the same values" {
+    try nax.int8_attn.suite.testWideV();
+}
+test "gpu-nax: int8_attn: int8 attention heads: a batch of f16 rows equals sdpa row for row, in sdpa's layout and dtype" {
+    try nax.int8_attn.suite.testHeadsBatch();
+}
+test "gpu-nax: int8_attn: int8 attention declines where the matrix unit is absent, so a default-on machine without NAX keeps sdpa" {
+    try nax.int8_attn.suite.testDeclinesWithoutNax();
+}
