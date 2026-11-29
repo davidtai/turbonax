@@ -242,3 +242,53 @@ pub fn correctness(kind: Kind) !void {
     }
     try std.testing.expect(ok);
 }
+
+/// The w8a8 tile (src/w8a8/) against the library's int8 GEMM: the same bits at DeepSeek-V4.1's PF_INT8 reductions
+/// (K 1280, 2304, 5120, 8192) on both of its tile heights (rows below and from 8,192), edges off every tile, and every
+/// output within the int8 bound of the host reference; the plant (x's rows one late) misses.
+pub fn w8a8MatchesGemmI8() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var ok = true;
+    const shapes = [_][3]usize{ .{ 300, 192, 1280 }, .{ 129, 256, 5120 }, .{ 1500, 64, 2304 }, .{ 8200, 128, 8192 } };
+    for (shapes, 0..) |sh, si| {
+        var o = try Ops.init(.int8, sh[0], sh[1], sh[2], 600 + si, false);
+        defer o.deinit();
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+            const tile = try lib.w8a8.gemm(o.x, o.xs.?, o.w, o.ws.?, dt, false, s);
+            defer _ = mlx.mlx_array_free(tile);
+            const ref = try lib.gemmI8(o.x, o.xs.?, o.w, o.ws.?, dt, s);
+            defer _ = mlx.mlx_array_free(ref);
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, tile, ref, false, s));
+            try mlx.check(mlx.mlx_array_eval(eq));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            var lb: [64]u8 = undefined;
+            const label = std.fmt.bufPrint(&lb, "w8a8 tile {d} rows", .{sh[0]}) catch "w8a8 tile";
+            const checked = evalCheck(label, &o, tile, dt, sh[0] < 2048, 512, false);
+            std.debug.print("gpu-nax w8a8 tile {d}x{d}x{d} out {s}: the same bits as gemmI8 -> {s}\n", .{ sh[0], sh[1], sh[2], dtName(dt), if (same) "yes" else "NO" });
+            ok = same and checked and ok;
+        }
+    }
+    // The plant: x's rows one late, checked against the true operands.
+    var p = try Ops.init(.int8, 300, 192, 1280, 700, false);
+    defer p.deinit();
+    const row = host.sizeOf(.i8, 1, p.k);
+    const shifted = try gpa.alloc(u8, p.xh.len);
+    defer gpa.free(shifted);
+    @memcpy(shifted[0 .. shifted.len - row], p.xh[row..]);
+    @memcpy(shifted[shifted.len - row ..], p.xh[0..row]);
+    const xp = arrays.array(.i8, shifted, p.m, p.k);
+    defer _ = mlx.mlx_array_free(xp);
+    const yp = try lib.w8a8.gemm(xp, p.xs.?, p.w, p.ws.?, .bfloat16, false, s);
+    defer _ = mlx.mlx_array_free(yp);
+    try mlx.check(mlx.mlx_array_eval(yp));
+    const v = verify(&p, yp, .bfloat16, true, 0, 0);
+    const caught = v.bad > v.n / 2;
+    std.debug.print("gpu-nax w8a8 tile plant (x rows one late): {d} of {d} outside the bound -> {s}\n", .{ v.bad, v.n, if (caught) "caught" else "MISSED" });
+    try std.testing.expect(ok and caught);
+}

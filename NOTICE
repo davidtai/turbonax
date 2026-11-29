@@ -11,13 +11,32 @@ https://github.com/ddalcu/mlx-serve
 Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
-The int8 GEMM's output formula (one f32 scale an x row and a w row, applied
-after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its edge-tile
-store (element by element; full tiles through the destination tensor) follow
-mlx-serve's W8A8 GEMM (src/sdk/blocks/dit/w8a8.zig and
-src/kernels/dit/w8a8_*.metal), so that the two give the same bits. No source
-is copied. `sdk.mlx` follows the shape of mlx-serve's mlx-c bindings
-(src/mlx/ffi.zig); the consumer supplies them.
+The library GEMM's int8 output formula (one f32 scale an x row and a w row,
+applied after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its
+edge-tile store (element by element; full tiles through the destination
+tensor) follow mlx-serve's W8A8 GEMM, so that the two give the same bits.
+`sdk.mlx` follows the shape of mlx-serve's mlx-c bindings (src/mlx/ffi.zig);
+the consumer supplies them.
+
+Moved from mlx-serve (MIT), unchanged but for their imports:
+  * src/w8a8/: the W8A8 int8 tile GEMM and its plain and SwiGLU epilogues
+    (from src/sdk/blocks/dit/w8a8.zig and src/kernels/dit/w8a8_*.metal).
+  * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
+    and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
+    below under oMLX.
+
+--------------------------------------------------------------------------------
+oMLX, by jundot
+https://github.com/jundot/omlx
+Copyright oMLX contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+
+src/gather/ (each file marked SPDX-License-Identifier: Apache-2.0 where it
+carries the port): the segmented sorted NAX gather_qmm tile scan and affine
+matmul schedules, with row-mapped inputs and the paired gate/up SwiGLU
+epilogue, ported by mlx-serve from `omlx/patches/m5_gather_qmm_nax.py` at
+d6b2b92. The fp4 formats, the per-expert scales, the routed epilogue and the
+staged schedule were added in mlx-serve.
 
 --------------------------------------------------------------------------------
 MLX
@@ -25,5 +44,7 @@ https://github.com/ml-explore/mlx
 Copyright (c) 2023-2025 Apple Inc.
 Licensed under the MIT License.
 
-MLX compiles and launches every kernel here as a custom Metal kernel. TurboNAX
-contains no MLX source.
+MLX compiles and launches every kernel here as a custom Metal kernel.
+src/gather/gather_qmm_nax_header.metal adapts the NAX matmul fragment and MMA
+helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
+License).

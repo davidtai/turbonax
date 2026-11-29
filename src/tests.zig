@@ -8,6 +8,7 @@ const nax = @import("root.zig");
 test {
     _ = @import("tune.zig");
     _ = @import("host.zig");
+    _ = @import("digests.zig");
 }
 
 test "gpu-nax: gemm int8 correct" {
@@ -15,4 +16,57 @@ test "gpu-nax: gemm int8 correct" {
 }
 test "gpu-nax: gemm bf16 correct" {
     try nax.suite.correctness(.bf16);
+}
+
+// The gathers' tests (src/gather/gather.zig, by name).
+test "gpu-nax: gather: staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one" {
+    try nax.gather.suite.testStagedGateUpSchedule();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: a failed canary keeps an earlier op's latch and drops its own" {
+    try nax.gather.suite.testCanaryLatch();
+}
+test "gpu-nax: gather: segmented NAX sorted gather planner selects measured shape classes" {
+    try nax.gather.suite.testPlanner();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches MLX on ragged expert runs" {
+    try nax.gather.suite.testRaggedRuns();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches stock across Flash Next and quantization shapes" {
+    try nax.gather.suite.testMatchesStock();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)" {
+    try nax.gather.suite.testMatchesStockFp4();
+}
+test "gpu-nax: gather: segmented NAX sorted gather row map and paired SwiGLU match composed projections" {
+    try nax.gather.suite.testRowMapAndPaired();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits" {
+    try nax.gather.suite.testFusedGateUpBank();
+}
+test "gpu-nax: gather: segmented NAX paired SwiGLU with per-expert scales matches the split path (NVFP4 GLM-5.3 Pro and Flash Next shapes, MXFP4)" {
+    try nax.gather.suite.testPairedExpertScales();
+}
+test "gpu-nax: gather: segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN" {
+    try nax.gather.suite.testEveryFp4Code();
+}
+test "gpu-nax: gather: segmented NAX paired SwiGLU refuses scales it cannot bind" {
+    try nax.gather.suite.testPairedRefusesScales();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit" {
+    try nax.gather.suite.testWeightedPaired();
+}
+test "gpu-nax: gather: staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)" {
+    try nax.gather.suite.testStagedMatchesSegDb();
+}
+test "gpu-nax: gather: staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ" {
+    try nax.gather.suite.testStagedPlantedMismatch();
+}
+test "gpu-nax: gather: the sorted and row-mapped gathers match float64 on every format; shifted experts and a late row map fail" {
+    try nax.gather_f64.testFloat64Gathers();
+}
+test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and with NVFP4 per-expert scales; shifted experts and a dropped scale fail" {
+    try nax.gather_f64.testFloat64Paired();
+}
+test "gpu-nax: w8a8 tile matches gemmI8" {
+    try nax.suite.w8a8MatchesGemmI8();
 }

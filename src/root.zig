@@ -1,5 +1,7 @@
-//! TurboNAX: dense GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops), with a
-//! kernel config a shape and machine (src/tune.zig). Two entry points, both y = x . w^T with the weight stored [N, K]:
+//! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
+//! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/). The two
+//! dense entry points, both y = x . w^T with the weight stored [N, K]:
 //!
 //!   - `gemmI8`: int8 x int8, the sums in int32 (exact), each output scaled once: y[m, n] = T(float(sum) * xs[m] *
 //!     ws[n]) in that order, with one f32 scale an x row (`xs` [M]) and a w row (`ws` [N]).
@@ -9,8 +11,10 @@
 //! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
 //!
 //! Imports: `sdk`, from the consumer: `sdk.mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares
-//! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`. mlx-serve's plugin kit root has both, so a
-//! plugin passes the kit's root module as `sdk`.
+//! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`; `gather` also reads `sdk.log` and
+//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, and for the tests its SwiGLU
+//! references; mlx-serve's `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the
+//! kit's root module as `sdk`.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -21,6 +25,10 @@ pub const tune = @import("tune.zig");
 pub const host = @import("host.zig");
 pub const arrays = @import("arrays.zig");
 pub const suite = @import("suite.zig");
+pub const gather = @import("gather/gather.zig");
+/// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
+pub const gather_f64 = @import("gather/reference.zig");
+pub const w8a8 = @import("w8a8/w8a8.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
