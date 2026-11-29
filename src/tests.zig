@@ -136,3 +136,11 @@ test "gpu-nax: qmm_int8: qmm_int8: the fused rotation equals rotating first, bit
 test "gpu-nax: qmm_int8: qmm_int8: a fresh cache derives its own constants for a reused weight handle" {
     try nax.qmm_int8.suite.testFreshCacheConstants();
 }
+
+// lane_attn's tests (attention/lane_attn.zig, by name).
+test "gpu-nax: lane_attn: lane_attn: every window row equals the one-row step at its position, and matches MLX's sdpa" {
+    try nax.lane_attn.suite.testWindowRowsEqualOneRow();
+}
+test "gpu-nax: lane_attn: lane_attn: a tree node equals the one-row step over its own path's keys" {
+    try nax.lane_attn.suite.testTreeNodeEqualsPath();
+}

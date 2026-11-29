@@ -87,5 +87,6 @@ Copyright (c) 2026 TensorFold contributors
 Licensed under the MIT License.
 
 src/qmm/lane_qmm.zig and its kernels port the row-exact tensor-unit lane matmul of
-TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, by way
-of mlx-serve.
+TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, and
+src/attention/lane_attn.zig the lane/stream attention of `lane_attention.py` and
+`stream_attention.py`, by way of mlx-serve.

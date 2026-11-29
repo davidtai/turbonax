@@ -34,6 +34,8 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
 pub const narrow = @import("narrow/narrow.zig");
+/// Decode attention with the one-row step's bits on every row (src/attention/).
+pub const lane_attn = @import("attention/lane_attn.zig");
 /// The opt-in, lossy int8-activation prefill of 2-bit Prism packs (src/qmm/).
 pub const qmm_int8 = @import("qmm/qmm_int8.zig");
 /// The row-exact lane GEMM (4, 5, 6 and 8 bits, 1 to 128 rows, the tiled weight's prompt and int8 prefill) (src/qmm/).
