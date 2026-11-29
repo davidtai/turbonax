@@ -1,6 +1,7 @@
 //! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
 //! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
-//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/). The two
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `mlx_gemm`
+//! MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The two
 //! dense entry points, both y = x . w^T with the weight stored [N, K]:
 //!
 //!   - `gemmI8`: int8 x int8, the sums in int32 (exact), each output scaled once: y[m, n] = T(float(sum) * xs[m] *
@@ -12,8 +13,8 @@
 //!
 //! Imports: `sdk`, from the consumer: `sdk.mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares
 //! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`; `gather` also reads `sdk.log` and
-//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, and for the tests its SwiGLU
-//! references; mlx-serve's `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the
+//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, MLX's steel headers, and for the tests
+//! its SwiGLU references; mlx-serve's `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the
 //! kit's root module as `sdk`.
 
 const std = @import("std");
@@ -29,6 +30,8 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
+/// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
+pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
