@@ -164,3 +164,23 @@ test "gpu-nax: int8_attn: int8 attention heads: a batch of f16 rows equals sdpa 
 test "gpu-nax: int8_attn: int8 attention declines where the matrix unit is absent, so a default-on machine without NAX keeps sdpa" {
     try nax.int8_attn.suite.testDeclinesWithoutNax();
 }
+
+// nax_attention's tests (attention/nax_attention.zig, by name).
+test "gpu-nax: nax_attention: nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and sunk prefill track fp32 attention" {
+    try nax.nax_attention.suite.testTracksFp32();
+}
+test "gpu-nax: nax_attention: nax attention 192/128: key-range passes reproduce one dispatch bit for bit" {
+    try nax.nax_attention.suite.testPassesBits();
+}
+test "gpu-nax: nax_attention: nax attention: a long causal prefill splits into ~8k-key passes, a window never does" {
+    try nax.nax_attention.suite.testPassSplit();
+}
+test "gpu-nax: nax_attention: nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and offset keys included" {
+    try nax.nax_attention.suite.testInt8QkTracksFp32();
+}
+test "gpu-nax: nax_attention: nax attention 256 int8 QK: verify widths decline" {
+    try nax.nax_attention.suite.testInt8QkVerifyDeclines();
+}
+test "gpu-nax: nax_attention: int8 Q/K quantizers: codes and scales of both attention kernels are pinned bit for bit" {
+    try nax.nax_attention.suite.testQuantizersPinned();
+}
