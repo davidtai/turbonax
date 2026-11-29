@@ -168,8 +168,10 @@ that the row applies to. The row gives one kernel config. A call uses the first 
 2. the machine's default row for the kind (N = K = 0), chosen the same way;
 3. a fallback config (128 × 128 tiles, 8 simdgroups).
 
-The machine key is the GPU architecture string that MLX reports. The table now holds four default rows for
-`applegpu_g17d`, the key we expect on the M5 Ultra. They are the square-size winners of the format sweep:
+The machine key is the GPU architecture string that MLX reports (`applegpu_g17d` on the M5 Ultra). For that key the
+table holds 100 rows for real shapes: GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16, each the
+best checked config of a measured slot-shape bench (2026-11-29). Most of them take 256 × 64 tiles with 8 simdgroups.
+Below them are four default rows, the square-size winners of the format sweep:
 
 | kind | M | config | rate in the sweep |
 |---|---|---|---:|
@@ -178,8 +180,8 @@ The machine key is the GPU architecture string that MLX reports. The table now h
 | bf16 | below 8192 | 64 × 128 tiles, 4 simdgroups, 8 × 8 tile blocks | 121.7 at 4096³ |
 | bf16 | 8192 and above | 64 × 128 tiles, 4 simdgroups, groups of 8 tile rows | 128.9 at 8192³ |
 
-These rows come from square shapes. A large or non-square call can get a poor config. For example, the bf16 row for
-8192 rows and above is the config family that fell to 42.5 at 16384³.
+A shape without its own rows takes these defaults. They come from square shapes, so a large or non-square call can
+get a poor config.
 
 A consumer's slot-shape bench fills the table with rows for real shapes. It runs every candidate config
 (`tune.candidates`) on each of the consumer's shapes (N, K) and row counts, and prints one `TUNE` line for each, with
@@ -221,8 +223,8 @@ The correctness tests use these bounds:
 
 | item | what closes it |
 |---|---|
-| No speed against mlx-serve's W8A8 GEMM is measured yet. The first comparison (GLM-5.3's 10 shapes × 5 row counts) ran inside a job that compiled beside it. | Rows for real shapes in the table, then the comparison in a measured job. |
-| The table has no rows for real shapes. The first slot-shape bench and comparison ran inside a job that compiled beside them, so their times are not measurements. | A slot-shape bench in a measured job (nothing building beside it), and its `TUNE` lines in `src/tune.zig`. |
+| Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table (measured, nothing building beside it): the same output bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10. | A kernel change for those 10 cells; more table rows don't close them. |
+| Only GLM-5.3's shapes have rows. | A consumer's slot-shape bench for its own shapes. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
 | Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |
