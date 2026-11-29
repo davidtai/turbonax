@@ -45,6 +45,8 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
   * src/attention/qkv_mpp.zig: the packed-KV matmul2d attention (from
     src/sdk/blocks/attention/kv_quant_attn.zig and src/kernels/attention/qkv_mpp.metal,
     qsa_score_header.metal), after Inco Splash's q8 attention tile (below).
+  * src/decoded_gather/: the gathered MoE GEMM and fused gate+up over a consumer's
+    weight-row decoder (from src/sdk/quant/gguf/metal/kernels/gather_nax*.metal).
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.

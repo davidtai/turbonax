@@ -189,3 +189,8 @@ test "gpu-nax: nax_attention: int8 Q/K quantizers: codes and scales of both atte
 test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail" {
     try nax.qkv_mpp.suite.testFloat64();
 }
+
+// decoded_gather's tests (decoded_gather/decoded_gather.zig, by name).
+test "gpu-nax: decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail" {
+    try nax.decoded_gather.suite.testFloat64();
+}
