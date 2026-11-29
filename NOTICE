@@ -42,6 +42,9 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     after TensorFold's `lane_qmm.py` and `lane_widen.py` (below).
   * src/linear/vqmm_nax.zig: the verify GEMM's NAX m16 tile (from
     src/sdk/blocks/linear/verify_qmm_nax.zig), whose body is MTPLX's (below).
+  * src/attention/qkv_mpp.zig: the packed-KV matmul2d attention (from
+    src/sdk/blocks/attention/kv_quant_attn.zig and src/kernels/attention/qkv_mpp.metal,
+    qsa_score_header.metal), after Inco Splash's q8 attention tile (below).
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.
@@ -100,3 +103,13 @@ src/qmm/lane_qmm.zig and its kernels port the row-exact tensor-unit lane matmul 
 TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, and
 src/attention/lane_attn.zig the lane/stream attention of `lane_attention.py` and
 `stream_attention.py`, by way of mlx-serve.
+
+--------------------------------------------------------------------------------
+Inco Splash
+https://github.com/incoai/splash
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+
+src/attention/qkv_mpp.metal follows the structure of Splash's q8 attention tile
+(runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
+the MetalPerformancePrimitives tensor op with an online softmax and split-KV
+partials, re-implemented by mlx-serve over MLX's affine group-quantized cache.

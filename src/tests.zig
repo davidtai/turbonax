@@ -184,3 +184,8 @@ test "gpu-nax: nax_attention: nax attention 256 int8 QK: verify widths decline" 
 test "gpu-nax: nax_attention: int8 Q/K quantizers: codes and scales of both attention kernels are pinned bit for bit" {
     try nax.nax_attention.suite.testQuantizersPinned();
 }
+
+// qkv_mpp's tests (attention/qkv_mpp.zig, by name).
+test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail" {
+    try nax.qkv_mpp.suite.testFloat64();
+}

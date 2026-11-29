@@ -34,6 +34,8 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
 pub const narrow = @import("narrow/narrow.zig");
+/// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).
+pub const qkv_mpp = @import("attention/qkv_mpp.zig");
 /// The NAX prefill attention (q/k 192 or 128, v 128; hd-256 int8 QK), MLX's steel attention by way of oMLX (src/attention/).
 pub const nax_attention = @import("attention/nax_attention.zig");
 /// The media DiTs' int8 attention, SageAttention's recipe (src/dit/).
