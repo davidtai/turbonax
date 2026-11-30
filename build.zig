@@ -11,13 +11,13 @@
 //! The correctness tests need a NAX GPU and MLX linked, so a consumer builds them over its own `sdk` with `testModule`
 //! (src/tests.zig, every GPU test named `gpu-nax: ...`), or names `turbonax.suite`'s functions in its own test binary
 //! (Zig runs only the tests of a binary's root module). `zig build test` here runs the MLX-free
-//! tests (src/tune.zig, src/host.zig, src/digests.zig), which need no `sdk`.
+//! tests (src/tune.zig, src/host.zig, src/digests.zig, src/w8a8/w8a8_block_f64.zig), which need no `sdk`.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, the kernel digests)");
+    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, the kernel digests, the int8 formats' oracle)");
     for ([_][]const u8{ "tune", "host", "digests" }) |name| {
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
         const run = b.addRunArtifact(t);
@@ -25,6 +25,9 @@ pub fn build(b: *std.Build) void {
         run.setCwd(b.path("."));
         step.dependOn(&run.step);
     }
+    // The int8 formats' host oracle (src/w8a8/w8a8_block_f64.zig): MLX-free, its synthetic float64 test.
+    const f64t = b.addTest(.{ .name = "w8a8_block_f64", .root_module = b.createModule(.{ .root_source_file = b.path("src/w8a8/w8a8_block_f64.zig"), .target = target, .optimize = optimize }) });
+    step.dependOn(&b.addRunArtifact(f64t).step);
 }
 
 /// The test root module (src/tests.zig) over the consumer's `sdk`, for a consumer's build.zig:

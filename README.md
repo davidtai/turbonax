@@ -66,6 +66,15 @@ against MLX's gather; a canary that fails turns that class off.
 bits (the test `gpu-nax: w8a8 tile matches gemmI8`), on one tile shape a row count (BM 128 x BN 64 below 8,192
 rows, 64 x 128 from there), with a plain and a SwiGLU epilogue.
 
+### The int8 formats' oracle (`turbonax.w8a8_block_f64`)
+
+`src/w8a8/w8a8_block_f64.zig` computes the formats of [docs/int8-formats.md](docs/int8-formats.md) on the host, to
+the bit, with no MLX: the names and their code forms, the H<h> rotation, the F, E and L quantizers (the codes, scales
+and offsets a conforming quantizer gives), the R, B, B/R and L folds in the reference order or a split-K order, and the
+benchmark's arm list (`armsFor`). Its `study` takes a consumer's host operands (an input and an exact weight) and gives
+each arm's relative l2 and max error against their float64 product, the worst 1% of rows, the L clamp's reach and
+int32 overflows, and the planted controls that must fail.
+
 ## What it does not do
 
 TurboNAX has none of these parts:
@@ -227,7 +236,9 @@ the best checked config. We add such a line to the table by hand, with a comment
 The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer builds them over its own `sdk` with
 `testModule` in `build.zig`, then links MLX (`libmlx`, `libmlxc`) and Metal. Zig runs only the tests of a binary's
 root module. So a consumer can also call the functions of `turbonax.suite` from its own tests.
-`zig build test` in this repository runs the tests that need no MLX: the table's choice rule and the host references.
+`zig build test` in this repository runs the tests that need no MLX: the table's choice rule, the host references and
+the int8 formats' oracle (`w8a8_block_f64: ...`: the names, the rotation's known answers, the quantizers' bounds, the
+folds against their exact sums, the L budget, and four plants that must fail).
 
 Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one skips.
 

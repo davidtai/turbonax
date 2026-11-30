@@ -34,6 +34,9 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
+/// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (names, the H<h> rotation, the F, E and L
+/// quantizers, the R, B, B/R and L folds, the arm list), and their float64 study with planted controls (src/w8a8/).
+pub const w8a8_block_f64 = @import("w8a8/w8a8_block_f64.zig");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
