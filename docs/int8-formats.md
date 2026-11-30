@@ -8,10 +8,10 @@ maintainers of TurboNAX and its consumers. We mark a format "design" when no ker
 
 We name an int8 GEMM format with three terms: `<element>-<rotation>-<scale>`. For example, `I8-H256-RF` means int8
 values after a 256-point Hadamard rotation, with one f32 scale per row. A name fixes every step, from the input values
-to the output bits. The one freedom is the order in which the `B` rows add their K-blocks in f32 (rule 2). One format
-is served today,
-`I8-H256-RF`. The block-scaled formats `B` and `L` are designs for DeepSeek-V4.1. Inkling 2's grouped experts run two
-`B` formats in a draft mlx-serve branch. Not all of today's code follows the exact steps yet, and the section
+to the output bits. The one freedom is the order in which the `B` rows add their K-blocks in f32 (rule 2). We
+standardize four format families: row-scaled, block f32, block e8m0 and two-level. We benchmark them against each other
+and against the GEMMs that DeepSeek-V4.1 serves in its MXFP4 mode. One format is served today, `I8-H256-RF`; the other
+three are designs. Inkling 2's grouped experts run two block-f32 formats in a draft mlx-serve branch. Not all of today's code follows the exact steps yet, and the section
 "Conformance" lists where it differs. For published formats such as OCP MXINT8, the section "Published names" gives
 the nearest of our names.
 
@@ -170,16 +170,38 @@ U(K) ≥ 0.
 | 5,120 | 4 |
 | 8,192 | 4 |
 
-## Formats
+## The four standard formats
+
+We standardize four int8 GEMM formats. Each is one family of names. The benchmark below fixes one block size b for each
+of the three block families. Until then, every b in 32, 64 and 128 is a candidate, with the rotation size equal to b.
+
+| Family | Name | Scale | Fold | State |
+|---|---|---|---|---|
+| 1. Row-scaled | `I8-H256-RF` | One f32 scale per row on both sides. | One int32 sum over all of K, one scale at the end. | Served (see "Formats in use"). |
+| 2. Block f32 | `I8-H<b>-B<b>F` | One f32 scale per row per K-block. | An f32 fold per block. | Design. |
+| 3. Block e8m0 | `I8-H<b>-B<b>E` | One power-of-two scale per row per K-block. At b = 32 this is rotated MXINT8. | An f32 fold per block. | Design. |
+| 4. Two-level | `I8-H<b>-L<b>X<ux>W<uw>` | One f32 scale per row, times a power-of-two offset per K-block. | An int32 shift-add per block, one scale at the end. | Design. The benchmark also fixes ux and uw. |
+
+### The benchmark
+
+The four formats are compared with each other and with the GEMMs that DeepSeek-V4.1 serves today in its MXFP4 mode:
+the mxfp8 dense trunk projections (MLX's mxfp8 `quantized_matmul`) and the MXFP4 routed-expert GEMM. Every arm runs at
+DeepSeek-V4.1's real shapes and prefill row counts, and reports two numbers.
+
+- **Speed:** the GEMM time and its rate against the machine's int8 or bf16 floor, from llm-test-infra's `race: int8`
+  (the one timing harness). The time of each format's quantizers is reported beside it.
+- **Accuracy:** the relative l2 and max error against the float64 product of the bf16 input and the exact pack weight,
+  on inputs captured from a served prompt.
+
+The results choose b, ux and uw for families 2 to 4. A format that serves a model is then decided by that model's
+standard A/B and its KLD, as for any lossy option.
+
+## Formats in use
 
 | Name | What it is | State |
 |---|---|---|
 | `I8-H256-RF` | One f32 scale per row on both sides; one int32 sum over all of K. | Served. Its weight quantizer does not conform yet (see "Conformance"). mlx-serve's W8A8 tile computes the GEMM, with `gemmI8`'s bits. The TurboNAX port replaces that tile with `turbonax.w8a8`. User: mlx-serve's media DiT W8A8, on by default with NAX and 64 GiB of RAM. An unreleased DeepSeek-V4.1 option, `MLX_SERVE_DSV41_PF_INT8` (in an open mlx-serve pull request), also uses it. |
-| `I8-R0-B128F` (gate/up), `I8-R0-B64F` (down) | Inkling 2's grouped experts: unrotated, an f32 scale per block, its own kernel `w8a8_gqmm`. | In a draft mlx-serve branch. Its quantizer does not conform yet. |
-| `I8-H128-B128F` | An f32 scale per 128-value block on both sides. | Design, recommended for DeepSeek-V4.1's prefill GEMMs. |
-| `I8-H64-B64F` | The same at block 64. | Design, under study. |
-| `I8-H32-B32F`, `I8-H32-B32E` | The same at block 32. With e8m0 scales it is rotated MXINT8. | Design, not planned for NAX: at block 32 the fold costs too much against the matrix units. |
-| `I8-H128-L128X<ux>W<uw>`, `I8-H64-L64X<ux>W<uw>` | A row scale times power-of-two block offsets, folded in int32. | Design, under study. The study picks ux and uw. |
+| `I8-R0-B128F` (gate/up), `I8-R0-B64F` (down) | Inkling 2's grouped experts: unrotated, an f32 scale per block, its own kernel `w8a8_gqmm`. Family 2 without the rotation. | In a draft mlx-serve branch. Its quantizer does not conform yet. |
 
 A result names its composition. We quote a KLD or perplexity figure only for the composition that we measured, for
 example "DeepSeek-V4.1-1017 MXFP4 lossy, PF_INT8 level-4 projections, `I8-H256-RF`".
