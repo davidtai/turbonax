@@ -7,3 +7,5 @@ pub const header = @embedFile("kernels/header.metal");
 pub const gemm = @embedFile("kernels/gemm.metal");
 /// The split-K pass (src/root.zig).
 pub const reduce = @embedFile("kernels/reduce.metal");
+/// The block fold on per-SIMD-group MMAs, layout S (src/root.zig `gemmI8Block`, config mode 3).
+pub const fold = @embedFile("w8a8/w8a8_fold.metal");

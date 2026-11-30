@@ -74,6 +74,9 @@ test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and wit
 test "gpu-nax: w8a8 tile matches gemmI8" {
     try nax.suite.w8a8MatchesGemmI8();
 }
+test "gpu-nax: gemmI8Block: B, B/R and L folds (F and E scales, b 32, 64, 128) give the oracle's bits on layouts C and S (full and edge tiles, ping-pong, split-K, one row); x rows one late, the next block's scales and L without shifts fail; the refusals" {
+    try nax.suite.blockCorrectness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

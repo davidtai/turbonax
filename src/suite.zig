@@ -292,3 +292,275 @@ pub fn w8a8MatchesGemmI8() !void {
     std.debug.print("gpu-nax w8a8 tile plant (x rows one late): {d} of {d} outside the bound -> {s}\n", .{ v.bad, v.n, if (caught) "caught" else "MISSED" });
     try std.testing.expect(ok and caught);
 }
+
+// ── the block folds (gemmI8Block) ──
+
+const bf64 = @import("w8a8/w8a8_block_f64.zig");
+
+/// One block-format GEMM's operands: random codes, scales and offsets in the oracle's layouts (`bf64.randomQuant`), on
+/// the host and as MLX arrays.
+const BlockOps = struct {
+    f: bf64.Format,
+    m: usize,
+    n: usize,
+    k: usize,
+    xq: bf64.Quant,
+    wq: bf64.Quant,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    ox: ?mlx.mlx_array,
+    ow: ?mlx.mlx_array,
+
+    fn init(f: bf64.Format, m: usize, n: usize, k: usize, seed: u64) !BlockOps {
+        var xq = try bf64.randomQuant(gpa, f, .x, m, k, seed);
+        errdefer xq.deinit(gpa);
+        var wq = try bf64.randomQuant(gpa, f, .w, n, k, seed + 1);
+        errdefer wq.deinit(gpa);
+        const nb: c_int = @intCast(k / f.b);
+        const mi: c_int = @intCast(m);
+        const ni: c_int = @intCast(n);
+        var o: BlockOps = .{ .f = f, .m = m, .n = n, .k = k, .xq = xq, .wq = wq, .x = arrays.array(.i8, std.mem.sliceAsBytes(xq.q), m, k), .w = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k), .xs = undefined, .ws = undefined, .ox = null, .ow = null };
+        switch (f.scale) {
+            .block => {
+                o.xs = scales(&xq, &.{ nb, mi }, f.t == .e);
+                o.ws = if (f.wrow) scales(&wq, &.{ni}, f.t == .e) else scales(&wq, &.{ nb, ni }, f.t == .e);
+            },
+            .two => {
+                o.xs = scales(&xq, &.{mi}, false);
+                o.ws = scales(&wq, &.{ni}, false);
+                o.ox = mlx.mlx_array_new_data(xq.o.ptr, &[_]c_int{ nb, mi }, 2, .uint8);
+                if (f.uw != 0) o.ow = mlx.mlx_array_new_data(wq.o.ptr, &[_]c_int{ nb, ni }, 2, .uint8);
+            },
+            .row => return error.NotABlockFormat,
+        }
+        return o;
+    }
+
+    /// A Quant's scales as an MLX array of `shape`: the f32 values, or the e8m0 codes (uint8).
+    fn scales(q: *const bf64.Quant, shape: []const c_int, codes: bool) mlx.mlx_array {
+        return if (codes)
+            mlx.mlx_array_new_data(q.c.ptr, shape.ptr, @intCast(shape.len), .uint8)
+        else
+            mlx.mlx_array_new_data(q.s.ptr, shape.ptr, @intCast(shape.len), .float32);
+    }
+
+    fn deinit(o: *BlockOps) void {
+        for ([_]?mlx.mlx_array{ o.x, o.w, o.xs, o.ws, o.ox, o.ow }) |a| if (a) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        o.xq.deinit(gpa);
+        o.wq.deinit(gpa);
+    }
+
+    fn run(o: *const BlockOps, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+        return lib.gemmI8Block(o.x, o.w, o.xs, o.ws, o.ox, o.ow, cfg, out, s);
+    }
+};
+
+fn outOf(dt: mlx.mlx_dtype) bf64.Out {
+    return switch (dt) {
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        else => .f32,
+    };
+}
+
+/// The checked outputs: every row of a call up to 64 rows, else rows 0 .. 7, every 7th row and the last 70 (the edge
+/// tile and the tile before it); every column.
+fn blockRowChecked(m: usize, i: usize) bool {
+    return m <= 64 or i < 8 or i % 7 == 0 or i + 70 >= m;
+}
+
+const BlockTally = struct { n: usize = 0, bad: usize = 0, first_bad: ?[2]usize = null };
+
+/// `y` against the oracle's fold of `xq` and `wq` (format `f`, the kernel's split order), rounded to T: each output
+/// must have the oracle's bits. `plant` re-folds with a planted control instead (the check must then miss most outputs).
+fn blockTally(f: bf64.Format, xq: *const bf64.Quant, wq: *const bf64.Quant, y: mlx.mlx_array, dt: mlx.mlx_dtype, slices: usize, plant: bf64.Plant) BlockTally {
+    var t: BlockTally = .{};
+    for (0..xq.rows) |i| {
+        if (!blockRowChecked(xq.rows, i)) continue;
+        for (0..wq.rows) |j| {
+            const want = bf64.roundOut(outOf(dt), bf64.fold(f, xq, i, wq, j, plant, slices).y);
+            const got = arrays.outAt(y, dt, i * wq.rows + j);
+            t.n += 1;
+            if (!(got == want)) {
+                t.bad += 1;
+                if (t.first_bad == null) t.first_bad = .{ i, j };
+            }
+        }
+    }
+    return t;
+}
+
+fn blockCfgText(buf: []u8, cfg: Config) []const u8 {
+    return std.fmt.bufPrint(buf, "[{s} {d}x{d} sg{d} swz{d}{s} split{d}{s}]", .{
+        if (cfg.mode == 3) "layout S" else "layout C", cfg.bm, cfg.bn, cfg.nsg, cfg.swz, if (cfg.two) " 2d" else "", cfg.split, if (cfg.ping) " ping-pong" else "",
+    }) catch "[?]";
+}
+
+/// The kernel numerics the suite covers: B (F and E) at b 32, 64, 128; B/R (F at 128, E at 64); L (ux 3, uw 2) at b 32,
+/// 64, 128 and L with uw = 0 at 128. The rotation is the caller's and does not reach the kernel, so h is b here.
+const block_formats = [_]bf64.Format{
+    .{ .h = 32, .scale = .block, .b = 32 },
+    .{ .h = 64, .scale = .block, .b = 64 },
+    .{ .h = 128, .scale = .block, .b = 128 },
+    .{ .h = 32, .scale = .block, .t = .e, .b = 32 },
+    .{ .h = 64, .scale = .block, .t = .e, .b = 64 },
+    .{ .h = 128, .scale = .block, .t = .e, .b = 128 },
+    .{ .h = 128, .scale = .block, .b = 128, .wrow = true },
+    .{ .h = 64, .scale = .block, .t = .e, .b = 64, .wrow = true },
+    .{ .h = 32, .scale = .two, .b = 32, .ux = 3, .uw = 2 },
+    .{ .h = 64, .scale = .two, .b = 64, .ux = 3, .uw = 2 },
+    .{ .h = 128, .scale = .two, .b = 128, .ux = 3, .uw = 2 },
+    .{ .h = 128, .scale = .two, .b = 128, .ux = 5, .uw = 0 },
+};
+
+/// gemmI8Block against the oracle's formula of each fold mode (w8a8_block_f64.fold): every block format above on every
+/// block candidate (layout C with and without ping-pong and split-K, layout S), on full tiles (256 x 256 x 512), edge
+/// tiles (300 x 200 x 2304 on layout C, 300 x 256 x 2304 on layout S: K 2,304 is Inkling's) and a one-row call (1 x 128
+/// x 128, whose scale inputs MLX binds `constant`), bf16, f16 and f32 out: every checked output has the oracle's bits
+/// (B in the kernel's order: the reference order, or the split's). Combinations a config refuses by name (an odd block
+/// count with ping-pong, layout S off 128 columns) are printed and skipped; each format must run on both layouts. The
+/// plants must miss most outputs: x's rows one late, B at the next block's scales, L without its shifts. The refusals
+/// by name.
+pub fn blockCorrectness() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    std.debug.print("gpu-nax block: machine {s}\n", .{lib.machine()});
+    var ok = true;
+    const Shape = struct { m: usize, n: usize, k: usize, dt: mlx.mlx_dtype, s_only: bool, c_only: bool };
+    const shapes = [_]Shape{
+        .{ .m = 256, .n = 256, .k = 512, .dt = .float32, .s_only = false, .c_only = false },
+        .{ .m = 300, .n = 200, .k = 2304, .dt = .bfloat16, .s_only = false, .c_only = true },
+        .{ .m = 300, .n = 256, .k = 2304, .dt = .float16, .s_only = true, .c_only = false },
+        .{ .m = 1, .n = 128, .k = 128, .dt = .float32, .s_only = false, .c_only = false },
+    };
+    for (block_formats, 0..) |f, fi| {
+        var ran = [2]bool{ false, false };
+        var nb_buf: [64]u8 = undefined;
+        const fname = f.name(&nb_buf);
+        for (shapes, 0..) |sh, si| {
+            var o = try BlockOps.init(f, sh.m, sh.n, sh.k, 0x5000 + 16 * fi + si);
+            defer o.deinit();
+            for (tune.block_candidates) |base| {
+                if ((sh.s_only and base.mode != 3) or (sh.c_only and base.mode != 2)) continue;
+                const cfg = tune.withFormat(base, f).?;
+                var cb: [96]u8 = undefined;
+                const ct = blockCfgText(&cb, cfg);
+                if (lib.refusalBlock(cfg, o.x, o.w, o.xs, o.ws, o.ox, o.ow, sh.dt)) |why| {
+                    std.debug.print("gpu-nax block {s} {s} {d}x{d}x{d}: skipped (refused: {s})\n", .{ fname, ct, sh.m, sh.n, sh.k, why });
+                    continue;
+                }
+                const y = o.run(cfg, sh.dt, s) catch {
+                    std.debug.print("gpu-nax block {s} {s} {d}x{d}x{d}: FAILED to launch\n", .{ fname, ct, sh.m, sh.n, sh.k });
+                    ok = false;
+                    continue;
+                };
+                defer _ = mlx.mlx_array_free(y);
+                mlx.check(mlx.mlx_array_eval(y)) catch {
+                    std.debug.print("gpu-nax block {s} {s} {d}x{d}x{d}: FAILED to run (the MLX message above)\n", .{ fname, ct, sh.m, sh.n, sh.k });
+                    ok = false;
+                    continue;
+                };
+                const t = blockTally(f, &o.xq, &o.wq, y, sh.dt, @intCast(cfg.split), .none);
+                const pass = t.bad == 0 and t.n > 0;
+                ran[@intFromBool(cfg.mode == 3)] = ran[@intFromBool(cfg.mode == 3)] or pass;
+                std.debug.print("gpu-nax block {s} {s} {d}x{d}x{d} out {s}: {d} outputs checked, {d} without the oracle's bits -> {s}\n", .{ fname, ct, sh.m, sh.n, sh.k, dtName(sh.dt), t.n, t.bad, if (pass) "ok" else "FAIL" });
+                if (t.first_bad) |fb| std.debug.print("gpu-nax block {s}:   first miss at ({d}, {d})\n", .{ fname, fb[0], fb[1] });
+                ok = pass and ok;
+            }
+        }
+        if (!(ran[0] and ran[1])) {
+            std.debug.print("gpu-nax block {s}: did not pass on both layouts (C {}, S {}) -> FAIL\n", .{ fname, ran[0], ran[1] });
+            ok = false;
+        }
+    }
+    ok = (try blockPlants(s)) and ok;
+    ok = (try blockRefusals()) and ok;
+    try std.testing.expect(ok);
+}
+
+/// The plants: on a correct output, the check must miss most outputs when the operands or the formula are wrong.
+fn blockPlants(s: mlx.mlx_stream) !bool {
+    var ok = true;
+    const fb: bf64.Format = .{ .h = 128, .scale = .block, .b = 128 };
+    const fl: bf64.Format = .{ .h = 128, .scale = .two, .b = 128, .ux = 3, .uw = 2 };
+    for ([_]bf64.Format{ fb, fl }) |f| {
+        var o = try BlockOps.init(f, 300, 200, 2304, 0x5F00 + f.ux);
+        defer o.deinit();
+        const cfg = tune.withFormat(tune.block_fallback, f).?;
+        // x's rows one late (row i holds row i + 1), checked against the true codes
+        const row = o.k;
+        const bytes = std.mem.sliceAsBytes(o.xq.q);
+        const shifted = try gpa.alloc(u8, bytes.len);
+        defer gpa.free(shifted);
+        @memcpy(shifted[0 .. shifted.len - row], bytes[row..]);
+        @memcpy(shifted[shifted.len - row ..], bytes[0..row]);
+        const xp = arrays.array(.i8, shifted, o.m, o.k);
+        defer _ = mlx.mlx_array_free(xp);
+        const yp = try lib.gemmI8Block(xp, o.w, o.xs, o.ws, o.ox, o.ow, cfg, .float32, s);
+        defer _ = mlx.mlx_array_free(yp);
+        try mlx.check(mlx.mlx_array_eval(yp));
+        const p1 = blockTally(f, &o.xq, &o.wq, yp, .float32, 1, .none);
+        // the formula wrong: B at the next block's scales; L without its shifts
+        const y = try o.run(cfg, .float32, s);
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const plant: bf64.Plant = if (f.scale == .block) .next_block_scale else .no_shift;
+        const p2 = blockTally(f, &o.xq, &o.wq, y, .float32, 1, plant);
+        var nb_buf: [64]u8 = undefined;
+        const c1 = p1.bad * 2 > p1.n;
+        const c2 = p2.bad * 2 > p2.n;
+        std.debug.print("gpu-nax block plants {s}: x rows one late {d} of {d} missed -> {s}; {s} {d} of {d} missed -> {s}\n", .{ f.name(&nb_buf), p1.bad, p1.n, if (c1) "caught" else "MISSED", @tagName(plant), p2.bad, p2.n, if (c2) "caught" else "MISSED" });
+        ok = c1 and c2 and ok;
+    }
+    return ok;
+}
+
+/// The refusals, by name: K off the block, an odd block count with ping-pong, too many sums a thread, layout S off 128
+/// columns, f32 scales on an e8m0 config, L on B's operands, row-major scales, and a good call taken.
+fn blockRefusals() !bool {
+    const f: bf64.Format = .{ .h = 128, .scale = .block, .b = 128 };
+    var o = try BlockOps.init(f, 64, 200, 1152, 0x5E00);
+    defer o.deinit();
+    const c = tune.withFormat(tune.block_fallback, f).?;
+    var ping = c;
+    ping.ping = true; // 1152 / 128 = 9 blocks
+    var wide = c;
+    wide.bm = 128;
+    wide.bn = 128;
+    wide.nsg = 4; // 128 sums a thread
+    var lay_s = c;
+    lay_s.mode = 3;
+    lay_s.swz = 0;
+    var e = c;
+    e.e8m0 = true;
+    var l = c;
+    l.fold = 2;
+    const xs_rows = mlx.mlx_array_new_data(o.xq.s.ptr, &[_]c_int{ 64, 9 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(xs_rows);
+    var kb = c;
+    kb.fb = 256;
+    const why = [_]?[]const u8{
+        lib.refusalBlock(kb, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(ping, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(wide, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(lay_s, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(e, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(l, o.x, o.w, o.xs, o.ws, null, null, .bfloat16),
+        lib.refusalBlock(c, o.x, o.w, xs_rows, o.ws, null, null, .bfloat16),
+    };
+    const good = lib.refusalBlock(c, o.x, o.w, o.xs, o.ws, null, null, .bfloat16);
+    const labels = [_][]const u8{ "K-block 256", "ping-pong on 9 blocks", "128 sums a thread", "layout S at N 200", "f32 scales on e8m0", "L on B's operands", "row-major xs" };
+    var ok = good == null;
+    for (why, labels) |w, lbl| {
+        std.debug.print("gpu-nax block refusals: {s}: {s}\n", .{ lbl, w orelse "TAKEN" });
+        ok = ok and w != null;
+    }
+    std.debug.print("gpu-nax block refusals: a good call: {s}\n", .{good orelse "taken"});
+    return ok;
+}

@@ -50,6 +50,25 @@ rows. Every bf16 output had the same bits.
 and quantizes both operands. mlx-serve's W8A8 path uses `I8-H256-RF`, with the differences that the file's
 "Conformance" section lists. That file is the one definition of every int8 format name, its rotation and its mapping to published names.
 
+### The block folds (`gemmI8Block`)
+
+`gemmI8Block` computes the block folds of [docs/int8-formats.md](docs/int8-formats.md) on int8 operands that the caller
+rotated and quantized: `B` (an f32 scale a row a K-block, f32 or e8m0 codes: families 2 and 3), the split `B/R`, and
+`L` (an f32 row scale and a power-of-two offset a K-block, folded in int32: family 4), at K-blocks of 32, 64 and 128.
+Each block runs as one exact int32 sum; at its end the fold adds it into the thread's accumulator. Per-block scales,
+codes and offsets are block-major ([K / b, M] and [K / b, N]). `tune.withFormat(cfg, format)` sets a config's fold
+from a format; `blockConfigFor` gives the table's tile (`tune.block_rows`, not measured yet). Two layouts:
+
+- **Layout C** (config mode 2, `src/kernels/gemm.metal` MODE 2): the cooperative tile of `gemmI8`, one `multiply`
+  run a block (no reset), the block's scales staged in threadgroup memory, double-buffered, optional ping-pong between
+  two destination tensors, and split-K (each slice folds its blocks in order, then the slices add in order).
+- **Layout S** (config mode 3, `src/w8a8/w8a8_fold.metal`): the dense form of mlx-serve's grouped int8 kernel
+  `w8a8_gqmm`: a 64 x 128 tile of 8 SIMD groups, each with its own 16 x 64 x 32 MMA, the weights and their block scales
+  staged in threadgroup memory, double-buffered. N must be a multiple of 128.
+
+In the reference order (no split) every output has the bits of `w8a8_block_f64.fold`; a split gives that function's
+split order. `refusalBlock` names each refusal. The offsets of `L` must keep the L budget (the quantizer's clamp).
+
 ### The gathered GEMMs (`turbonax.gather`)
 
 `src/gather/` holds the NAX gathers that mlx-serve served from its own tree until 2026-11-29, moved unchanged but for
@@ -247,6 +266,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both weight layouts and both output layouts, at N 512 or 256 and at N 200, off every tile width), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views, and once with an f16 output; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits, every output in the bound; a plant (x rows one late) |
+| `gpu-nax: gemmI8Block: ...` | every block fold (B and B/R with f32 and e8m0 scales, L with and without weight offsets, b 32, 64, 128) on every block candidate (layout C with ping-pong and split-K, layout S), on full and edge tiles and a one-row call: every checked output has the oracle's bits (`w8a8_block_f64.fold`); plants (x rows one late, the next block's scales, L without shifts); the refusals |
 | `gpu-nax: gather: ...` (14) | the gathers' tests as mlx-serve ran them: bit for bit against MLX's gather and the composed projections, every fp4 code, NaN rows, the per-expert scales, the staged schedule at DeepSeek-V4.1's experts, a planted plan mismatch, the planner, the canary latch |
 | `gpu-nax: gather: ... float64 ...` (2) | the sorted, row-mapped and paired gathers against float64 on every format and with NVFP4 per-expert scales; plants (experts shifted by one, a late row map, a dropped scale) |
 
