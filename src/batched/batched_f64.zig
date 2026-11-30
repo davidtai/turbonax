@@ -43,7 +43,7 @@ fn bf(buf: []const u8, i: usize) f64 {
 }
 
 fn bf16Array(buf: []const u8, shape: []const c_int) mlx.mlx_array {
-    return mlx.mlx_array_new_data(buf.ptr, shape.ptr, shape.len, .bfloat16);
+    return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .bfloat16);
 }
 
 fn slice3(a: mlx.mlx_array, start: [3]c_int, stop: [3]c_int, s: mlx.mlx_stream) !mlx.mlx_array {
