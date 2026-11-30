@@ -9,7 +9,7 @@
 //!   - `gemmBf16`: bf16 x bf16, the sums in f32, y = T(sum).
 //!   - `gemmI8Block`: int8 x int8 with a fold every K-block (docs/int8-formats.md's `B`, `B/R` and `L` folds): the
 //!     block-scaled formats, on gemm.metal's cooperative tile (config mode 2) or w8a8_fold.metal's per-SIMD-group MMAs
-//!     (mode 3).
+//!     (mode 3; N a multiple of 64).
 //!
 //! T is bf16, f16 or f32. M is any row count (one pipeline serves every M); N is any width; K is a multiple of 64.
 //! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
@@ -299,7 +299,7 @@ pub fn gemmI8Block(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: ml
     const osh = [_]c_int{ d.m * cfg.split, d.n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, if (split) part else out));
     if (cfg.mode == 3) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(d.n, 128) * 256, @intCast(ceilDiv(d.m, 64)), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(ceilDiv(d.n, 128) * 256), @intCast(ceilDiv(d.m, 64)), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FB", cfg.fb));
     } else {
@@ -345,8 +345,8 @@ pub fn refusalBlock(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx
     if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), cfg.fb) != 0) return "K / split must be a multiple of the K-block";
     if (cfg.mode == 3) {
         if (cfg.bm != 64 or cfg.bn != 128 or cfg.nsg != 8 or cfg.split != 1 or cfg.ping or cfg.two) return "layout S is one 64 x 128 tile of 8 SIMD groups, no split, no ping-pong";
-        if (@rem(d.n, 128) != 0) return "layout S needs N a multiple of 128";
-        if (ceilDiv(d.m, 64) > std.math.maxInt(c_int) or @as(i64, @divExact(d.n, 128)) * 256 > std.math.maxInt(c_int)) return "the grid is too large";
+        if (@rem(d.n, 64) != 0) return "layout S needs N a multiple of 64";
+        if (ceilDiv(d.m, 64) > std.math.maxInt(c_int) or ceilDiv(d.n, 128) * 256 > std.math.maxInt(c_int)) return "the grid is too large";
     } else {
         if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
         if (@rem(cfg.bm * cfg.bn, 32 * cfg.nsg) != 0) return "the tile must split evenly over the threads";
@@ -423,6 +423,129 @@ fn reduceWrow(part: mlx.mlx_array, ws: mlx.mlx_array, e8m0: bool, m: c_int, n: c
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
+}
+
+// ── the formats' quantizer ──
+
+/// One operand quantized by `quantizeI8`: the codes `q` int8 [rows, K]; `s` the scales (per block, block-major
+/// [K / b, rows], or per row [rows]: f32, or uint8 e8m0 codes for E; L: the stored f32 row scale [rows]); `o` L's
+/// uint8 offsets [K / b, rows]. The caller frees them (`deinit`).
+pub const QuantI8 = struct {
+    q: mlx.mlx_array,
+    s: mlx.mlx_array,
+    o: ?mlx.mlx_array = null,
+
+    pub fn deinit(qa: *QuantI8) void {
+        _ = mlx.mlx_array_free(qa.q);
+        _ = mlx.mlx_array_free(qa.s);
+        if (qa.o) |a| _ = mlx.mlx_array_free(a);
+    }
+};
+
+/// Why `quantizeI8` refuses, or null.
+pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
+    const sh = mlx.getShape(x);
+    if (sh.len != 2 or sh[0] < 1) return "x must be [M, K] with M at least 1";
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != .bfloat16 and dt != .float32) return "x must be bf16 or f32";
+    if (sh[1] < 64 or @rem(sh[1], 64) != 0 or sh[1] > max_k) return "K must be a multiple of 64 from 64 to 65536";
+    if (f.unclamped) return "an unclamped L is the study's only";
+    if (f.h > 256) return "the rotation must be at most 256";
+    if (f.invalid(@intCast(sh[1]))) |why| return why;
+    return null;
+}
+
+/// One side of format `f` quantized on the GPU, by the standard's steps (the rotation, then F, E or L), with the codes
+/// and scales of `w8a8_block_f64.quantize` bit for bit: `x` [M, K] bf16 or f32 (activations: side x; weights: side w,
+/// which takes the per-row scale of a `B/R` name and the weight limit uw of an `L` name). Refuses by name
+/// (`refusalQuant`) with error.TurboNaxBadShape.
+pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f64.Side, s: mlx.mlx_stream) !QuantI8 {
+    if (refusalQuant(x, f)) |why| {
+        std.debug.print("turbonax: refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const sh = mlx.getShape(x);
+    const m = sh[0];
+    const k = sh[1];
+    const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
+    const b: c_int = if (per_row) 0 else @intCast(f.b);
+    const qe = f.scale != .two and f.t == .e;
+    const ql = f.scale == .two;
+    const u: c_int = @intCast(if (side == .x) f.ux else f.uw);
+    const kern = try quantKernel(qe, ql, mlx.mlx_array_dtype(x) == .float32);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const qsh = [_]c_int{ m, k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &qsh, qsh.len, .int8));
+    const nb: c_int = if (b == 0) 1 else @divExact(k, b);
+    const ssh_block = [_]c_int{ nb, m };
+    const ssh_row = [_]c_int{m};
+    const s_dt: mlx.mlx_dtype = if (qe) .uint8 else .float32;
+    if (b == 0 or ql) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh_row, ssh_row.len, s_dt)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh_block, ssh_block.len, s_dt));
+    if (ql) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh_block, ssh_block.len, .uint8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", @intCast(f.h)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "B", b));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "U", u));
+    const invb: u32 = if (f.h == 0) 0 else @bitCast(w8a8_block_f64.invSqrt(f.h));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INVB", @bitCast(invb)));
+    const ins = [2]mlx.mlx_array{ x, try signTable(k) };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
+    var out: QuantI8 = .{ .q = mlx.mlx_array_new(), .s = mlx.mlx_array_new() };
+    try mlx.check(mlx.mlx_vector_array_get(&out.q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.s, ov, 1));
+    if (ql) {
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&o, ov, 2));
+        out.o = o;
+    }
+    return out;
+}
+
+var quant_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+
+fn quantKernel(qe: bool, ql: bool, f32_in: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &quant_kernels[@as(usize, @intFromBool(qe)) | @as(usize, @intFromBool(ql)) << 1 | @as(usize, @intFromBool(f32_in)) << 2];
+    if (slot.*) |k| return k;
+    const a = std.heap.c_allocator;
+    const src = try std.fmt.allocPrintSentinel(a, "#define QE {d}\n#define QL {d}\n{s}", .{ @intFromBool(qe), @intFromBool(ql), sources.quant }, 0);
+    defer a.free(src);
+    const name = try std.fmt.allocPrintSentinel(a, "turbonax_quant_{s}_e{d}_l{d}", .{ if (f32_in) "f32" else "bf16", @intFromBool(qe), @intFromBool(ql) }, 0);
+    defer a.free(name);
+    const names = [_][*:0]const u8{ "x", "sgn" };
+    const outs3 = [_][*:0]const u8{ "q", "s", "o" };
+    const iv = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs3, if (ql) 3 else 2);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, w8a8.HEADER, true, false);
+    if (k.ctx == null) return error.TurboNaxKernelRefused;
+    slot.* = k;
+    return k;
+}
+
+const SignTable = struct { k: c_int, a: mlx.mlx_array };
+var sign_tables: [16]SignTable = undefined;
+var n_sign_tables: usize = 0;
+
+/// σ[k] for k < K as f32 ±1 (the rotation's signs, from splitmix64), made once a K a process.
+fn signTable(k: c_int) !mlx.mlx_array {
+    for (sign_tables[0..n_sign_tables]) |t| if (t.k == k) return t.a;
+    if (n_sign_tables == sign_tables.len) return error.TurboNaxTooManyKernels;
+    const a = std.heap.c_allocator;
+    const v = try a.alloc(f32, @intCast(k));
+    defer a.free(v);
+    for (v, 0..) |*x, i| x.* = w8a8_block_f64.sign(i);
+    const arr = mlx.mlx_array_new_data(v.ptr, &[_]c_int{k}, 1, .float32);
+    sign_tables[n_sign_tables] = .{ .k = k, .a = arr };
+    n_sign_tables += 1;
+    return arr;
 }
 
 // ── the kernel of each (kind, config), made once a process ──

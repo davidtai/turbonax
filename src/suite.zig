@@ -419,10 +419,11 @@ const block_formats = [_]bf64.Format{
 
 /// gemmI8Block against the oracle's formula of each fold mode (w8a8_block_f64.fold): every block format above on every
 /// block candidate (layout C with and without ping-pong and split-K, layout S), on full tiles (256 x 256 x 512), edge
-/// tiles (300 x 200 x 2304 on layout C, 300 x 256 x 2304 on layout S: K 2,304 is Inkling's) and a one-row call (1 x 128
+/// tiles (300 x 200 x 2304 on layout C, 300 x 320 x 2304 on layout S: a last tile of 64 columns, as Inkling's w6 8,640
+/// and q4 6,592; K 2,304 is Inkling's), Inkling's o (N 2,304, K 3,072) at 8 rows, and a one-row call (1 x 128
 /// x 128, whose scale inputs MLX binds `constant`), bf16, f16 and f32 out: every checked output has the oracle's bits
 /// (B in the kernel's order: the reference order, or the split's). Combinations a config refuses by name (an odd block
-/// count with ping-pong, layout S off 128 columns) are printed and skipped; each format must run on both layouts. The
+/// count with ping-pong, layout S off 64 columns) are printed and skipped; each format must run on both layouts. The
 /// plants must miss most outputs: x's rows one late, B at the next block's scales, L without its shifts. The refusals
 /// by name.
 pub fn blockCorrectness() !void {
@@ -436,7 +437,8 @@ pub fn blockCorrectness() !void {
     const shapes = [_]Shape{
         .{ .m = 256, .n = 256, .k = 512, .dt = .float32, .s_only = false, .c_only = false },
         .{ .m = 300, .n = 200, .k = 2304, .dt = .bfloat16, .s_only = false, .c_only = true },
-        .{ .m = 300, .n = 256, .k = 2304, .dt = .float16, .s_only = true, .c_only = false },
+        .{ .m = 300, .n = 320, .k = 2304, .dt = .float16, .s_only = true, .c_only = false },
+        .{ .m = 8, .n = 2304, .k = 3072, .dt = .bfloat16, .s_only = false, .c_only = false },
         .{ .m = 1, .n = 128, .k = 128, .dt = .float32, .s_only = false, .c_only = false },
     };
     for (block_formats, 0..) |f, fi| {
@@ -555,7 +557,7 @@ fn blockRefusals() !bool {
         lib.refusalBlock(c, o.x, o.w, xs_rows, o.ws, null, null, .bfloat16),
     };
     const good = lib.refusalBlock(c, o.x, o.w, o.xs, o.ws, null, null, .bfloat16);
-    const labels = [_][]const u8{ "K-block 256", "ping-pong on 9 blocks", "128 sums a thread", "layout S at N 200", "f32 scales on e8m0", "L on B's operands", "row-major xs" };
+    const labels = [_][]const u8{ "K-block 256", "ping-pong on 9 blocks", "128 sums a thread", "layout S at N 200 (not a multiple of 64)", "f32 scales on e8m0", "L on B's operands", "row-major xs" };
     var ok = good == null;
     for (why, labels) |w, lbl| {
         std.debug.print("gpu-nax block refusals: {s}: {s}\n", .{ lbl, w orelse "TAKEN" });
@@ -563,4 +565,116 @@ fn blockRefusals() !bool {
     }
     std.debug.print("gpu-nax block refusals: a good call: {s}\n", .{good orelse "taken"});
     return ok;
+}
+
+// ── the formats' quantizer (quantizeI8) ──
+
+/// Host rows for the quantizer's test: normal values with one 256-value region 3 times hotter (its place varies by
+/// row), a 1000x spike in row 1, a zero K-block in row 2, subnormal and tiny values in row 3, ties in row 4 (values on
+/// half steps survive the rotation only unrotated, so the R0 names see them).
+fn quantRows(m: usize, k: usize, seed: u64) ![]f32 {
+    const v = try gpa.alloc(f32, m * k);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (0..m) |i| for (0..k) |c| {
+        const hot = (c / 256) == (i % @max(k / 256, 1));
+        v[i * k + c] = host.bf16Value(host.bf16Bits(r.floatNorm(f32) * (if (hot) @as(f32, 3) else 1)));
+    };
+    if (m > 4) {
+        v[1 * k + 17] = 1000;
+        @memset(v[2 * k + 128 ..][0..128], 0);
+        for (v[3 * k ..][0..k], 0..) |*x, c| x.* = if (c % 3 == 0) @bitCast(@as(u32, 0x00000100)) else x.* * 1e-30;
+        for (v[4 * k ..][0..k], 0..) |*x, c| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(c % 255)) - 127)) * 0.5 + 0.25;
+    }
+    return v;
+}
+
+/// The GPU quantizer of `f` (side `side`) on `vals` against `w8a8_block_f64.quantize`: the codes, the scales (or e8m0
+/// codes) and L's offsets, every one bit for bit. Returns the count of differing values.
+fn quantCheck(f: bf64.Format, side: bf64.Side, vals: []const f32, m: usize, k: usize, as_f32: bool, rotate_ref: bool, s: mlx.mlx_stream) !usize {
+    var want = try bf64.quantize(gpa, f, side, vals, m, k, rotate_ref);
+    defer want.deinit(gpa);
+    const x32 = mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x32);
+    var x = x32;
+    var xb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xb);
+    if (!as_f32) {
+        try mlx.check(mlx.mlx_astype(&xb, x32, .bfloat16, s));
+        x = xb;
+    }
+    var got = try lib.quantizeI8(x, f, side, s);
+    defer got.deinit();
+    try mlx.check(mlx.mlx_array_eval(got.q));
+    try mlx.check(mlx.mlx_array_eval(got.s));
+    var bad: usize = 0;
+    const q = (mlx.mlx_array_data_int8(got.q) orelse return error.NoHostData)[0 .. m * k];
+    for (q, want.q) |a, b| bad += @intFromBool(a != b);
+    if (f.t == .e and f.scale != .two) {
+        const c = (mlx.mlx_array_data_uint8(got.s) orelse return error.NoHostData)[0..want.c.len];
+        for (c, want.c) |a, b| bad += @intFromBool(a != b);
+    } else {
+        const sc = (mlx.mlx_array_data_float32(got.s) orelse return error.NoHostData)[0..want.s.len];
+        for (sc, want.s) |a, b| bad += @intFromBool(@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)));
+    }
+    if (got.o) |o| {
+        try mlx.check(mlx.mlx_array_eval(o));
+        const ov = (mlx.mlx_array_data_uint8(o) orelse return error.NoHostData)[0..want.o.len];
+        for (ov, want.o) |a, b| bad += @intFromBool(a != b);
+    }
+    return bad;
+}
+
+/// quantizeI8 against the oracle's quantizer, bit for bit: every arm of `w8a8_block_f64.armsFor` at Inkling's K (1,152,
+/// 2,304, 3,072) on both sides (a split name's weight side per row, L's weight side at uw), bf16 and f32 input, on rows
+/// with uneven blocks, a spike, a zero block, subnormals and ties; one row of K 64. The plant (the reference without
+/// its rotation) must differ in most codes. The refusals by name.
+pub fn quantCorrectness() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var ok = true;
+    var ab: [32]bf64.Format = undefined;
+    for ([_]usize{ 1152, 2304, 3072 }, 0..) |k, ki| {
+        const m = 37;
+        const vals = try quantRows(m, k, 0x6000 + ki);
+        defer gpa.free(vals);
+        for (bf64.armsFor(k, false, &ab)) |f| for ([_]bf64.Side{ .x, .w }) |side| for ([_]bool{ false, true }) |as_f32| {
+            const bad = try quantCheck(f, side, vals, m, k, as_f32, true, s);
+            var nb: [64]u8 = undefined;
+            std.debug.print("gpu-nax quant {s} side {s} K {d} {s} in: {d} values differ from the oracle -> {s}\n", .{ f.name(&nb), @tagName(side), k, if (as_f32) "f32" else "bf16", bad, if (bad == 0) "ok" else "FAIL" });
+            ok = bad == 0 and ok;
+        };
+    }
+    {
+        const one = try quantRows(1, 64, 0x6100);
+        defer gpa.free(one);
+        const f: bf64.Format = .{ .h = 32, .scale = .block, .b = 32 };
+        const bad = try quantCheck(f, .x, one, 1, 64, false, true, s);
+        std.debug.print("gpu-nax quant one row K 64: {d} values differ -> {s}\n", .{ bad, if (bad == 0) "ok" else "FAIL" });
+        ok = bad == 0 and ok;
+    }
+    {
+        const vals = try quantRows(37, 2304, 0x6200);
+        defer gpa.free(vals);
+        const f: bf64.Format = .{ .h = 128, .scale = .block, .b = 128 };
+        const bad = try quantCheck(f, .x, vals, 37, 2304, false, false, s);
+        const caught = bad * 2 > 37 * 2304;
+        std.debug.print("gpu-nax quant plant (the reference unrotated): {d} values differ -> {s}\n", .{ bad, if (caught) "caught" else "MISSED" });
+        ok = caught and ok;
+    }
+    {
+        const vals = try quantRows(4, 1152, 0x6300);
+        defer gpa.free(vals);
+        const x = mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ 4, 1152 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x);
+        const h256 = lib.refusalQuant(x, .{ .h = 256, .scale = .row });
+        const unc = lib.refusalQuant(x, .{ .h = 128, .scale = .two, .b = 128, .unclamped = true });
+        const over = lib.refusalQuant(x, .{ .h = 128, .scale = .two, .b = 128, .ux = 6, .uw = 1 });
+        const good = lib.refusalQuant(x, .{ .h = 128, .scale = .two, .b = 128, .ux = 4, .uw = 2 });
+        std.debug.print("gpu-nax quant refusals: H256 at K 1152: {s}; unclamped L: {s}; ux + uw past U(1152) = 6: {s}; a good call: {s}\n", .{ h256 orelse "TAKEN", unc orelse "TAKEN", over orelse "TAKEN", good orelse "taken" });
+        ok = h256 != null and unc != null and over != null and good == null and ok;
+    }
+    try std.testing.expect(ok);
 }

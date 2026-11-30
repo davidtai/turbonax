@@ -77,6 +77,9 @@ test "gpu-nax: w8a8 tile matches gemmI8" {
 test "gpu-nax: gemmI8Block: B, B/R and L folds (F and E scales, b 32, 64, 128) give the oracle's bits on layouts C and S (full and edge tiles, ping-pong, split-K, one row); x rows one late, the next block's scales and L without shifts fail; the refusals" {
     try nax.suite.blockCorrectness();
 }
+test "gpu-nax: quantizeI8: every benchmark arm's quantizer (H<h> rotation, F, E and L) at K 1152, 2304 and 3072 on both sides, bf16 and f32 in, gives the oracle's codes, scales and offsets bit for bit; the reference unrotated fails; the refusals" {
+    try nax.suite.quantCorrectness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

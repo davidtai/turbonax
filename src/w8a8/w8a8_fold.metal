@@ -13,12 +13,13 @@
 // int8 in, int32 out, one per SIMD group (execution_simdgroup): while one SIMD group folds, the others issue MMAs. Lane
 // (fm, fn) holds rows fm and fm + 8, columns 16 n + fn .. + 3 (n = 0 .. 3) of its SIMD group's 16 x 64.
 // Template ints: N, K, FB. Defines: FOLD, WROW, SCE. Inputs: x, w, xs, ws (FOLD 2: ox, and ow unless WROW). Grid:
-// (N / 128 x 256, ceil(M / 64)), threadgroup 256. N is a multiple of 128 and K of 64. The scale and offset inputs are
+// (ceil(N / 128) x 256, ceil(M / 64)), threadgroup 256. N is a multiple of 64 (a last tile of 64 columns runs half its
+// SIMD groups: Inkling 2's w6 8,640 and q4 6,592) and K of 64. The scale and offset inputs are
 // only indexed, never cast or passed on, so they work in either address space MLX binds (an input under 8 elements is
 // bound `constant`).
 constexpr int BM = 64, BN = 128, BK = 64, BKP = BK + 16, KS = K / BK;
 constexpr int GPS = FB < BK ? BK / FB : 1; // blocks that end in one 64-deep step (2 at FB 32)
-static_assert(K % BK == 0 && K % FB == 0 && N % BN == 0 && (FB % BK == 0 || BK % FB == 0) && FB >= 32, "the shapes");
+static_assert(K % BK == 0 && K % FB == 0 && N % 64 == 0 && (FB % BK == 0 || BK % FB == 0) && FB >= 32, "the shapes");
 #if SCE
 #define TNX_SC(v) (uint(v) < 7u ? 0.0f : as_type<float>((uint(v) - 6u) << 23))
 #else
@@ -43,7 +44,7 @@ tss_t wsv[GPS];
 #endif
 const int rs = 16 * int(sgid / 2);
 const int cs = 64 * int(sgid % 2);
-const bool live = rs < tile_rows;
+const bool live = rs < tile_rows && n0 + cs < N;
 const short qid = short(lane >> 2);
 const short fm = short((qid & 4) | ((lane >> 1) & 3));
 const short fn = short(((qid & 2) | (lane & 1)) * 4);
@@ -52,9 +53,9 @@ const int xb = m0 + min(rs + int(fm) + 8, tile_rows - 1);
 const device int8_t* pa = x + size_t(xa) * K + fn;
 const device int8_t* pb = x + size_t(xb) * K + fn;
 // Thread tid copies 32 bytes of the tile's weight row tid / 2 each step; threads below BN fetch that row's scales.
-const device int8_t* wsrc = w + (size_t(n0) + tid / 2) * K + (tid % 2) * 32;
+const device int8_t* wsrc = w + size_t(min(n0 + int(tid / 2), N - 1)) * K + (tid % 2) * 32;
 threadgroup int8_t* wdst = Ws + (tid / 2) * BKP + (tid % 2) * 32;
-const size_t wcol = size_t(n0) + min(tid, uint(BN - 1));
+const size_t wcol = size_t(min(n0 + int(min(tid, uint(BN - 1))), N - 1));
 uint4 wr0 = uint4(0), wr1 = uint4(0);
 // Step s's blocks: those ending in it (FB >= 64: one when (s + 1) * 64 is a multiple of FB; FB 32: two), the first g0.
 #define TNX_ENDS(s) (FB <= BK || (((s) + 1) * BK) % FB == 0)
