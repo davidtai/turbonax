@@ -159,7 +159,8 @@ for (int kb = 0; kb < KS; kb++) {
 #if WROW
             acc[8 * n + e] = fma(float(ct_c[8 * n + e]), xg[e / 4], acc[8 * n + e]);
 #else
-            acc[8 * n + e] = fma(float(ct_c[8 * n + e]), xg[e / 4] * w4[e % 4], acc[8 * n + e]);
+            const float sp = xg[e / 4] * w4[e % 4]; // flushed below 2^-126 (the standard's rule)
+            acc[8 * n + e] = fma(float(ct_c[8 * n + e]), abs(sp) < FLT_MIN ? 0.0f * sp : sp, acc[8 * n + e]);
 #endif
             ct_c[8 * n + e] = 0;
           }

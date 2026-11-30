@@ -22,7 +22,7 @@ constexpr int SPG = (NSEG + NSG - 1) / NSG;
 constexpr int LG = B == 0 ? 32 : 32 * B / SG; // the lanes of one scale block in a segment
 static_assert(K % SG == 0 && (B == 0 || K % B == 0) && (H == 0 || K % H == 0), "the shapes");
 static_assert(QL == 0 || B > 0, "L needs a block");
-constexpr float FLOOR_S = as_type<float>(0x1E3CE508u);
+constexpr float FLOOR_S = 1e-20f; // the f32 0x1E3CE508
 const int m = int(threadgroup_position_in_grid.x);
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;

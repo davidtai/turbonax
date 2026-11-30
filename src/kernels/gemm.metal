@@ -113,7 +113,11 @@ for (int i = 0; i < CAP; ++i) acc[i] = 0;
 #if FOLD == 1 && WROW
 #define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] = metal::fma(float(c[i_]), sx[p_][ids_[1]], acc[i_])
 #elif FOLD == 1
-#define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] = metal::fma(float(c[i_]), sx[p_][ids_[1]] * sw[p_][ids_[0]], acc[i_])
+// The scale product flushed to zero below 2^-126 (the standard's rule), whatever the GPU does with subnormals.
+#define TNX_FOLD_ONE(c, i_, ids_, p_) do { \
+    const float sp_ = sx[p_][ids_[1]] * sw[p_][ids_[0]]; \
+    acc[i_] = metal::fma(float(c[i_]), abs(sp_) < FLT_MIN ? 0.0f * sp_ : sp_, acc[i_]); \
+  } while (0)
 #elif WROW
 #define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] += c[i_] * int(1u << uint(sx[p_][ids_[1]]))
 #else

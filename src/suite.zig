@@ -571,7 +571,8 @@ fn blockRefusals() !bool {
 
 /// Host rows for the quantizer's test: normal values with one 256-value region 3 times hotter (its place varies by
 /// row), a 1000x spike in row 1, a zero K-block in row 2, subnormal and tiny values in row 3, ties in row 4 (values on
-/// half steps survive the rotation only unrotated, so the R0 names see them).
+/// half steps survive the rotation only unrotated, so the R0 names see them). Every value is a bf16 value, so the
+/// bf16 and f32 runs quantize the same values.
 fn quantRows(m: usize, k: usize, seed: u64) ![]f32 {
     const v = try gpa.alloc(f32, m * k);
     var prng = std.Random.DefaultPrng.init(seed);
@@ -583,7 +584,8 @@ fn quantRows(m: usize, k: usize, seed: u64) ![]f32 {
     if (m > 4) {
         v[1 * k + 17] = 1000;
         @memset(v[2 * k + 128 ..][0..128], 0);
-        for (v[3 * k ..][0..k], 0..) |*x, c| x.* = if (c % 3 == 0) @bitCast(@as(u32, 0x00000100)) else x.* * 1e-30;
+        // bf16 values (the bf16 runs cast the f32 input): the bf16 subnormal 2^-133 and normal values times 1e-30
+        for (v[3 * k ..][0..k], 0..) |*x, c| x.* = if (c % 3 == 0) @bitCast(@as(u32, 0x00010000)) else host.bf16Value(host.bf16Bits(x.* * 1e-30));
         for (v[4 * k ..][0..k], 0..) |*x, c| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(c % 255)) - 127)) * 0.5 + 0.25;
     }
     return v;

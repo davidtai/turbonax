@@ -551,7 +551,7 @@ fn signTable(k: c_int) !mlx.mlx_array {
 // ── the kernel of each (kind, config), made once a process ──
 
 const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
-var made: [256]Made = undefined;
+var made: [1024]Made = undefined;
 var n_made: usize = 0;
 
 /// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
