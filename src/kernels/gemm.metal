@@ -131,7 +131,7 @@ for (int i = 0; i < CAP; ++i) acc[i] = 0;
       TNX_FOLD_ONE(c, i_, ids_, p_); \
     } \
   } while (0)
-#define TNX_RUN(c, g) op.run(tA.template slice<FB, BM>((g) * FB, 0), tB.template slice<FB, BN>((g) * FB, 0), c)
+#define TNX_RUN(c, g) do { auto sa_ = tA.template slice<FB, BM>((g) * FB, 0); auto sb_ = tB.template slice<FB, BN>((g) * FB, 0); op.run(sa_, sb_, c); } while (0)
 TNX_STAGE(0);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 #if PING
