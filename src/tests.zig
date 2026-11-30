@@ -8,6 +8,7 @@ const nax = @import("root.zig");
 test {
     _ = @import("tune.zig");
     _ = @import("host.zig");
+    _ = @import("digests.zig");
 }
 
 test "gpu-nax: gemm int8 correct" {
@@ -18,4 +19,227 @@ test "gpu-nax: gemm bf16 correct" {
 }
 test "gpu-nax: bmm bf16 correct" {
     try nax.batched_f64.correctness();
+}
+
+// The gathers' tests (src/gather/gather.zig, by name).
+test "gpu-nax: gather: staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one" {
+    try nax.gather.suite.testStagedGateUpSchedule();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: a failed canary keeps an earlier op's latch and drops its own" {
+    try nax.gather.suite.testCanaryLatch();
+}
+test "gpu-nax: gather: segmented NAX sorted gather planner selects measured shape classes" {
+    try nax.gather.suite.testPlanner();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches MLX on ragged expert runs" {
+    try nax.gather.suite.testRaggedRuns();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches stock across Flash Next and quantization shapes" {
+    try nax.gather.suite.testMatchesStock();
+}
+test "gpu-nax: gather: segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)" {
+    try nax.gather.suite.testMatchesStockFp4();
+}
+test "gpu-nax: gather: segmented NAX sorted gather row map and paired SwiGLU match composed projections" {
+    try nax.gather.suite.testRowMapAndPaired();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits" {
+    try nax.gather.suite.testFusedGateUpBank();
+}
+test "gpu-nax: gather: segmented NAX paired SwiGLU with per-expert scales matches the split path (NVFP4 GLM-5.3 Pro and Flash Next shapes, MXFP4)" {
+    try nax.gather.suite.testPairedExpertScales();
+}
+test "gpu-nax: gather: segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN" {
+    try nax.gather.suite.testEveryFp4Code();
+}
+test "gpu-nax: gather: segmented NAX paired SwiGLU refuses scales it cannot bind" {
+    try nax.gather.suite.testPairedRefusesScales();
+}
+test "gpu-nax: gather: segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit" {
+    try nax.gather.suite.testWeightedPaired();
+}
+test "gpu-nax: gather: staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)" {
+    try nax.gather.suite.testStagedMatchesSegDb();
+}
+test "gpu-nax: gather: staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ" {
+    try nax.gather.suite.testStagedPlantedMismatch();
+}
+test "gpu-nax: gather: the sorted and row-mapped gathers match float64 on every format; shifted experts and a late row map fail" {
+    try nax.gather_f64.testFloat64Gathers();
+}
+test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and with NVFP4 per-expert scales; shifted experts and a dropped scale fail" {
+    try nax.gather_f64.testFloat64Paired();
+}
+test "gpu-nax: w8a8 tile matches gemmI8" {
+    try nax.suite.w8a8MatchesGemmI8();
+}
+
+// qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
+test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {
+    try nax.qmv_nax2.suite.testFormFor();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2: a CPU-stream call declines" {
+    try nax.qmv_nax2.suite.testCpuStreamDeclines();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2: every real Bonsai projection shape routes at verify width" {
+    try nax.qmv_nax2.suite.testBonsaiShapesRoute();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)" {
+    try nax.qmv_nax2.suite.testNarrowVsStock();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: row tiling holds across and past a 16-row block" {
+    try nax.qmv_nax2.suite.testNarrowRowTiling();
+}
+test "gpu-nax: qmv_nax2: qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant" {
+    try nax.qmv_nax2.suite.testHalfDequantBits();
+}
+
+// lane_qmm's tests (qmm/lane_qmm.zig, by name).
+test "gpu-nax: lane_qmm: lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size" {
+    try nax.lane_qmm.suite.testPromptWidthPlanCaches();
+}
+test "gpu-nax: lane_qmm: lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one" {
+    try nax.lane_qmm.suite.testRowsEqualOneRow();
+}
+test "gpu-nax: lane_qmm: lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view" {
+    try nax.lane_qmm.suite.testPrefillMlxBits();
+}
+test "gpu-nax: lane_qmm: lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits" {
+    try nax.lane_qmm.suite.testInt8Prefill();
+}
+test "gpu-nax: lane_qmm: lane_qmm: releasing one model's tiled weights keeps another's" {
+    try nax.lane_qmm.suite.testReleaseKeepsOthers();
+}
+
+// qmm_int8's tests (qmm/qmm_int8.zig, by name).
+test "gpu-nax: qmm_int8: qmm_int8: error stays within a small multiple of stock at prompt width" {
+    try nax.qmm_int8.suite.testErrorVsStock();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a failing kernel test leaves no latch for the next test" {
+    try nax.qmm_int8.suite.testNoLatchLeft();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)" {
+    try nax.qmm_int8.suite.testWidthEdge();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a row count that is not a whole tile keeps the bar" {
+    try nax.qmm_int8.suite.testRowsEdge();
+}
+test "gpu-nax: qmm_int8: qmm_int8: sibling projections of one activation quantize it once" {
+    try nax.qmm_int8.suite.testQuantizeOnce();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a CPU-stream call declines" {
+    try nax.qmm_int8.suite.testCpuStreamDeclines();
+}
+test "gpu-nax: qmm_int8: qmm_int8: declines below its row floor" {
+    try nax.qmm_int8.suite.testRowFloor();
+}
+test "gpu-nax: qmm_int8: qmm_int8: the fused rotation equals rotating first, bit for bit" {
+    try nax.qmm_int8.suite.testFusedRotationBits();
+}
+test "gpu-nax: qmm_int8: qmm_int8: a fresh cache derives its own constants for a reused weight handle" {
+    try nax.qmm_int8.suite.testFreshCacheConstants();
+}
+
+// lane_attn's tests (attention/lane_attn.zig, by name).
+test "gpu-nax: lane_attn: lane_attn: every window row equals the one-row step at its position, and matches MLX's sdpa" {
+    try nax.lane_attn.suite.testWindowRowsEqualOneRow();
+}
+test "gpu-nax: lane_attn: lane_attn: a tree node equals the one-row step over its own path's keys" {
+    try nax.lane_attn.suite.testTreeNodeEqualsPath();
+}
+
+// int8_attn's tests (dit/int8_attn.zig, by name).
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (GQA, ragged length)" {
+    try nax.int8_attn.suite.testGqaRagged();
+}
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (MHA, whole blocks)" {
+    try nax.int8_attn.suite.testMhaWholeBlocks();
+}
+test "gpu-nax: int8_attn: int8 attention equals sdpa within quantization error (fewer queries than keys)" {
+    try nax.int8_attn.suite.testFewerQueries();
+}
+test "gpu-nax: int8_attn: int8 attention reads a v wider than q (a LoRA-adapted v_proj comes out f32) as the same values" {
+    try nax.int8_attn.suite.testWideV();
+}
+test "gpu-nax: int8_attn: int8 attention heads: a batch of f16 rows equals sdpa row for row, in sdpa's layout and dtype" {
+    try nax.int8_attn.suite.testHeadsBatch();
+}
+test "gpu-nax: int8_attn: int8 attention declines where the matrix unit is absent, so a default-on machine without NAX keeps sdpa" {
+    try nax.int8_attn.suite.testDeclinesWithoutNax();
+}
+
+// nax_attention's tests (attention/nax_attention.zig, by name).
+test "gpu-nax: nax_attention: nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and sunk prefill track fp32 attention" {
+    try nax.nax_attention.suite.testTracksFp32();
+}
+test "gpu-nax: nax_attention: nax attention 192/128: key-range passes reproduce one dispatch bit for bit" {
+    try nax.nax_attention.suite.testPassesBits();
+}
+test "gpu-nax: nax_attention: nax attention: a long causal prefill splits into ~8k-key passes, a window never does" {
+    try nax.nax_attention.suite.testPassSplit();
+}
+test "gpu-nax: nax_attention: nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and offset keys included" {
+    try nax.nax_attention.suite.testInt8QkTracksFp32();
+}
+test "gpu-nax: nax_attention: nax attention 256 int8 QK: verify widths decline" {
+    try nax.nax_attention.suite.testInt8QkVerifyDeclines();
+}
+test "gpu-nax: nax_attention: int8 Q/K quantizers: codes and scales of both attention kernels are pinned bit for bit" {
+    try nax.nax_attention.suite.testQuantizersPinned();
+}
+
+// qkv_mpp's tests (attention/qkv_mpp.zig, by name).
+test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail" {
+    try nax.qkv_mpp.suite.testFloat64();
+}
+
+// decoded_gather's tests (decoded_gather/decoded_gather.zig, by name).
+test "gpu-nax: decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail" {
+    try nax.decoded_gather.suite.testFloat64();
+}
+
+// lane_qmm_f64's tests (qmm/lane_qmm_f64.zig, by name).
+test "gpu-nax: lane_qmm_f64: the lane GEMM matches float64 at 4, 5, 6 and 8 bits (1, 5, 33, 128 rows; COOP and NARROW; tiled in place, lane and PREFILL calls); the next column, a late row and a dropped group fail" {
+    try nax.lane_qmm_f64.suite.testFloat64();
+}
+
+// vqmm_nax_f64's tests (linear/vqmm_nax_f64.zig, by name).
+test "gpu-nax: vqmm_nax_f64: the NAX m16 verify tile matches float64 at 4, 5, 6 and 8 bits (groups 32, 64, 128); the next column, a late row and a dropped K-chunk partial fail" {
+    try nax.vqmm_nax_f64.suite.testFloat64();
+}
+
+// mlx_gemm_f64's tests (mlx_gemm/mlx_gemm_f64.zig, by name).
+test "gpu-nax: mlx_gemm_f64: MLX's fused NAX GEMM matches float64 at deepseek_v41's router (f32 and bf16 MMA, single and blocked sums) and wo_a group shapes; the next column, a late row and a dropped K block fail" {
+    try nax.mlx_gemm_f64.suite.testFloat64();
+}
+
+// narrow_f64's tests (narrow/narrow_f64.zig, by name).
+test "gpu-nax: narrow_f64: the 32-column GEMM matches float64 at K 5,120 and 1,024 (f32 and bf16 out, a partial row tile); the next head, a late row and a dropped K step fail" {
+    try nax.narrow_f64.suite.testFloat64();
+}
+
+// lane_attn_f64's tests (attention/lane_attn_f64.zig, by name).
+test "gpu-nax: lane_attn_f64: the lane decode attention matches float64 on chains (600 keys through strided views, 24 keys) and a tree (150 and 10 committed keys); the next kv head, a row without its newest key and a node without its own row fail" {
+    try nax.lane_attn_f64.suite.testFloat64();
+}
+
+// nax_attention_f64's tests (attention/nax_attention_f64.zig, by name).
+test "gpu-nax: nax_attention_f64: the NAX prefill attention matches float64 at 192/128 and 128/128 (causal with a cached prefix, a band of 8 with sinks, a band of 128 with sinks at GQA 4); the next kv head, a band one key wider and dropped sinks fail" {
+    try nax.nax_attention_f64.suite.testFloat64();
+}
+
+// int8_attn_f64's tests (dit/int8_attn_f64.zig, by name).
+test "gpu-nax: int8_attn_f64: the int8 attention matches float64 over its own Q/K codes and V's per-channel codes, within P's int8 rounding (GQA 4 with a ragged block, MHA over whole blocks); the next kv head and keys shifted by one against the values fail" {
+    try nax.int8_attn_f64.suite.testFloat64();
+}
+
+// gather_fp4_f64's tests (gather/reference_fp4.zig, by name).
+test "gpu-nax: gather_fp4_f64: the routed gate+up (seg/db and staged) and the row-mapped gather match float64 at DeepSeek-V4.1's served shapes in NVFP4 (per-expert scales) and MXFP4; shifted experts, the next pair's weight and a late row map fail" {
+    try nax.gather_fp4_f64.suite.testServedGateUp();
+}
+test "gpu-nax: gather_fp4_f64: the down (seg/db, staged, PF_DOWN_BK32 tile) and the down scattered to token order match float64 at DeepSeek-V4.1's served shapes in NVFP4 and MXFP4; shifted experts and the sorted-order read of a scatter fail" {
+    try nax.gather_fp4_f64.suite.testServedDown();
+}
+test "gpu-nax: gather_fp4_f64: the weighted paired SwiGLU (two banks and a fused bank, limit 0 and 1) matches float64 in NVFP4 and MXFP4; shifted experts and the next row's weight fail" {
+    try nax.gather_fp4_f64.suite.testWeightedPaired();
 }

@@ -10,6 +10,7 @@
         "build.zig.zon",
         "src",
         "LICENSE",
+        "LICENSE-APACHE-2.0",
         "NOTICE",
         "README.md",
     },

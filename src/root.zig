@@ -1,5 +1,8 @@
-//! TurboNAX: dense GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops), with a
-//! kernel config a shape and machine (src/tune.zig). Two entry points, both y = x . w^T with the weight stored [N, K]:
+//! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
+//! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `mlx_gemm`
+//! MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The two
+//! dense entry points, both y = x . w^T with the weight stored [N, K]:
 //!
 //!   - `gemmI8`: int8 x int8, the sums in int32 (exact), each output scaled once: y[m, n] = T(float(sum) * xs[m] *
 //!     ws[n]) in that order, with one f32 scale an x row (`xs` [M]) and a w row (`ws` [N]).
@@ -9,8 +12,10 @@
 //! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
 //!
 //! Imports: `sdk`, from the consumer: `sdk.mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares
-//! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`. mlx-serve's plugin kit root has both, so a
-//! plugin passes the kit's root module as `sdk`.
+//! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`; `gather` also reads `sdk.log` and
+//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, MLX's steel headers, and for the tests
+//! its SwiGLU references; mlx-serve's `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the
+//! kit's root module as `sdk`.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -25,6 +30,48 @@ pub const suite = @import("suite.zig");
 pub const batched = @import("batched/batched.zig");
 /// The batched GEMM against float64 through a consumer's views, with planted controls (src/batched/).
 pub const batched_f64 = @import("batched/batched_f64.zig");
+pub const gather = @import("gather/gather.zig");
+/// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
+pub const gather_f64 = @import("gather/reference.zig");
+pub const w8a8 = @import("w8a8/w8a8.zig");
+/// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
+pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
+/// The 32-column GEMM (src/narrow/).
+pub const narrow = @import("narrow/narrow.zig");
+/// The gathers against float64 at DeepSeek-V4.1's served shapes in both fp4 formats (NVFP4 with per-expert scales, MXFP4), with planted controls (src/gather/).
+pub const gather_fp4_f64 = @import("gather/reference_fp4.zig");
+/// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
+pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
+/// The NAX prefill attention against float64, with planted controls (src/attention/).
+pub const nax_attention_f64 = @import("attention/nax_attention_f64.zig");
+/// The lane decode attention against float64, with planted controls (src/attention/).
+pub const lane_attn_f64 = @import("attention/lane_attn_f64.zig");
+/// The 32-column GEMM against float64, with planted controls (src/narrow/).
+pub const narrow_f64 = @import("narrow/narrow_f64.zig");
+/// MLX's fused NAX GEMM against float64, with planted controls (src/mlx_gemm/).
+pub const mlx_gemm_f64 = @import("mlx_gemm/mlx_gemm_f64.zig");
+/// The verify GEMM's NAX m16 tile against float64, with planted controls (src/linear/).
+pub const vqmm_nax_f64 = @import("linear/vqmm_nax_f64.zig");
+/// The lane GEMM against float64, with planted controls (src/qmm/).
+pub const lane_qmm_f64 = @import("qmm/lane_qmm_f64.zig");
+/// The gathered MoE GEMM and fused gate+up on the matrix units over a consumer's weight-row decoder (GGUF's gather_nax) (src/decoded_gather/).
+pub const decoded_gather = @import("decoded_gather/decoded_gather.zig");
+/// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).
+pub const qkv_mpp = @import("attention/qkv_mpp.zig");
+/// The NAX prefill attention (q/k 192 or 128, v 128; hd-256 int8 QK), MLX's steel attention by way of oMLX (src/attention/).
+pub const nax_attention = @import("attention/nax_attention.zig");
+/// The media DiTs' int8 attention, SageAttention's recipe (src/dit/).
+pub const int8_attn = @import("dit/int8_attn.zig");
+/// Decode attention with the one-row step's bits on every row (src/attention/).
+pub const lane_attn = @import("attention/lane_attn.zig");
+/// The opt-in, lossy int8-activation prefill of 2-bit Prism packs (src/qmm/).
+pub const qmm_int8 = @import("qmm/qmm_int8.zig");
+/// The row-exact lane GEMM (4, 5, 6 and 8 bits, 1 to 128 rows, the tiled weight's prompt and int8 prefill) (src/qmm/).
+pub const lane_qmm = @import("qmm/lane_qmm.zig");
+/// The verify GEMM's NAX m16 tile over affine banks (src/linear/).
+pub const vqmm_nax = @import("linear/vqmm_nax.zig");
+/// The 2-bit few-row NAX GEMM of Prism packs at verify widths 6 to 16 (src/qmm/).
+pub const qmv_nax2 = @import("qmm/qmv_nax2.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

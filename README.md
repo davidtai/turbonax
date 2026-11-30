@@ -1,6 +1,7 @@
 # TurboNAX
 
-TurboNAX is a Zig library of dense GEMM kernels for the matrix units of Apple's M5-class GPUs. Apple's Metal tensor
+TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs: dense GEMMs, and the
+gathered (expert-indexed) GEMMs of mixture-of-experts layers. Apple's Metal tensor
 ops, such as `matmul2d` from Metal Performance Primitives, run on these units. MLX calls the units NAX, and this README
 does the same. MLX launches the kernels as custom Metal kernels. TurboNAX picks a kernel config for each GEMM from a
 table keyed by machine and shape.
@@ -45,15 +46,29 @@ the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. O
 `gpu-g53: nax vs w8a8` compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
 rows. Every bf16 output had the same bits.
 
+### The gathered GEMMs (`turbonax.gather`)
+
+`src/gather/` holds the NAX gathers that mlx-serve served from its own tree until 2026-11-29, moved unchanged but for
+their imports: the sorted gather, the row-mapped gather, the paired gate/up with its SwiGLU epilogues (a clamp limit,
+per-row weights, NVFP4 per-expert scales, DeepSeek-V4.1's routed epilogue), and the staged schedule with its
+token-order down scatter. Every format: affine 2, 3, 4 and 8 bits at groups of 32, 64 and 128, MXFP4 and NVFP4. A
+kernel takes the format as its group size (`GS`), never as a second kernel. Each entry returns null where it does not
+take a call, and its caller runs MLX's own gather there. The first call of each kernel and shape class runs a canary
+against MLX's gather; a canary that fails turns that class off.
+
+### The W8A8 tile (`turbonax.w8a8`)
+
+`src/w8a8/` holds mlx-serve's W8A8 int8 GEMM, moved unchanged: the same formula and order as `gemmI8`, so the same
+bits (the test `gpu-nax: w8a8 tile matches gemmI8`), on one tile shape a row count (BM 128 x BN 64 below 8,192
+rows, 64 x 128 from there), with a plain and a SwiGLU epilogue.
+
 ## What it does not do
 
-TurboNAX 0.1.0 has none of these parts:
+TurboNAX has none of these parts:
 
 - a kernel that quantizes bf16 activations to int8 (the caller supplies x and xs);
 - a rotation of the operands before quantization, such as a Hadamard transform;
-- GEMV kernels for decode rows;
-- the gathered GEMMs of mixture-of-experts layers;
-- fused epilogues, such as SwiGLU.
+- GEMV kernels for decode rows.
 
 ## Why int8
 
@@ -128,12 +143,16 @@ Four results need a note:
 ## Using it
 
 TurboNAX is one Zig module, `turbonax`, with its root at `src/root.zig`. Besides `std`, it imports one module that the
-consumer supplies, `sdk`. The `sdk` module must have two members:
+consumer supplies, `sdk`. The `sdk` module must have these members:
 
 - `sdk.mlx` holds the mlx-c bindings, as mlx-serve's `mlx/ffi.zig` declares them, with `check` and `getShape`.
 - `sdk.mlx_device` holds `naxAvailable()`, the test for a NAX GPU.
+- `sdk.log` (`info`, `warn`) and `sdk.nax_host`, which the gathers read: `fp4_scale_header` (the consumer's one fp4
+  and fp8 scale decode, MLX's reads, which every gather kernel prefixes), `sigmoidTable` (the paired gather's bf16
+  sigmoid table), and for the tests `clampedSwiGLU`, `fusedSwiGLU` and `slow_tests`. mlx-serve's is
+  `src/sdk/nax_host.zig`.
 
-The root module of the mlx-serve plugin kit has both members. So an mlx-serve plugin passes the kit's root module as
+The root module of the mlx-serve plugin kit has all of them. So an mlx-serve plugin passes the kit's root module as
 `sdk`. Pin the package by commit and hash in `build.zig.zon`:
 
 ```zig
@@ -212,6 +231,11 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both weight layouts and both output layouts, at N 512 or 256 and at N 200, off every tile width), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views, and once with an f16 output; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
+| `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits, every output in the bound; a plant (x rows one late) |
+| `gpu-nax: gather: ...` (14) | the gathers' tests as mlx-serve ran them: bit for bit against MLX's gather and the composed projections, every fp4 code, NaN rows, the per-expert scales, the staged schedule at DeepSeek-V4.1's experts, a planted plan mismatch, the planner, the canary latch |
+| `gpu-nax: gather: ... float64 ...` (2) | the sorted, row-mapped and paired gathers against float64 on every format and with NVFP4 per-expert scales; plants (experts shifted by one, a late row map, a dropped scale) |
+
+`zig build test` here also checks `src/digests.txt`: the sha256 of every .metal file under `src/`.
 
 The correctness tests use these bounds:
 
@@ -228,6 +252,9 @@ The correctness tests use these bounds:
 | `src/tune.zig` | the tuning table, its choice rule, and the candidate configs |
 | `src/kernels/gemm.metal`, `src/kernels/reduce.metal` | the library's GEMM kernel, and the split-K pass that adds its K slices |
 | `src/kernels/header.metal`, `src/sources.zig` | the kernels' header (the tensor ops include), and the embedded Metal texts |
+| `src/gather/` | the gathered MoE GEMMs (`gather.zig`, seven .metal files) and their float64 tests (`reference.zig`) |
+| `src/w8a8/` | the W8A8 int8 tile GEMM and its epilogues |
+| `src/digests.txt`, `src/digests.zig` | the kernel texts' sha256 and their test |
 | `src/suite.zig` | the correctness tests, as functions |
 | `src/batched/batched.zig`, `src/batched/bmm.metal` | the batched GEMM over strided views, and its kernel |
 | `src/batched/batched_f64.zig` | the batched GEMM's correctness test against float64, as a function |
