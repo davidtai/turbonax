@@ -184,8 +184,9 @@ of the three block families. Until then, every b in 32, 64 and 128 is a candidat
 
 ### The benchmark
 
-The four formats are compared with each other and with the GEMMs that Inkling 2 Mini serves today: its MXFP8 trunk
-projections and its NVFP4 experts. Inkling's pack is small enough to hold every format's weights at once, experts
+The four formats are compared with each other and with the GEMMs that Inkling 2 Mini serves today: its trunk
+projections (affine 8-bit with group 64 in the 8-bit pack, bf16 in the release) and its routed experts (NVFP4, and
+MXFP8 in layers 20 to 23). Inkling's pack is small enough to hold every format's weights at once, experts
 included. Every arm runs at Inkling's real shapes, on operands and routing captured from a served prompt, and reports
 two numbers.
 
