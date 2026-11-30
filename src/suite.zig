@@ -608,7 +608,12 @@ fn quantCheck(f: bf64.Format, side: bf64.Side, vals: []const f32, m: usize, k: u
     try mlx.check(mlx.mlx_array_eval(got.q));
     try mlx.check(mlx.mlx_array_eval(got.s));
     var bad: usize = 0;
-    const q = (mlx.mlx_array_data_int8(got.q) orelse return error.NoHostData)[0 .. m * k];
+    // the codes widened to int32 (the consumer's bindings read no int8 data)
+    var q32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q32);
+    try mlx.check(mlx.mlx_astype(&q32, got.q, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(q32));
+    const q = (mlx.mlx_array_data_int32(q32) orelse return error.NoHostData)[0 .. m * k];
     for (q, want.q) |a, b| bad += @intFromBool(a != b);
     if (f.t == .e and f.scale != .two) {
         const c = (mlx.mlx_array_data_uint8(got.s) orelse return error.NoHostData)[0..want.c.len];
