@@ -33,9 +33,9 @@ of a projection's output as x, and a slice of a stacked per-head weight as w. x 
 row's batches side by side, as a following projection reads them). B is at most 1024; K is a multiple of 64. Its
 configs come from `tune.bmm_rows`; it takes no split-K, because the batches fill the grid.
 On GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows, M5 Ultra, 2026-11-30), the table's configs ran 1.47× to
-1.59× MLX's batched matmul on the same views for attend_wk (K 192, N 512: 75% to 79% of the compute floor), and 1.60×
-to 2.02× MLX's batched matmul plus the transpose copy its output needs for w_v (K 512, N 256, written as [M, 64 × 256]:
-82% to 93% of the compute floor).
+1.59× MLX's batched matmul on the same views for attend_wk (K 192, N 512: 74.6% to 78.9% of the compute floor), and
+1.60× to 2.02× MLX's batched matmul plus the transpose copy its output needs for w_v (K 512, N 256, written as
+[M, 64 × 256]: 81.7% to 93.4% of the compute floor). The compute floor is the GEMM's FLOPs at 130.6 TFLOP/s.
 
 A call outside these limits fails with `error.TurboNaxBadShape`. The function `refusal` returns the reason in words,
 or null for a call that it takes. `gemmWith` also prints the reason to stderr.
@@ -211,7 +211,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | test | what it checks |
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
-| `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both layouts and both output layouts), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
+| `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both weight layouts and both output layouts, at N 512 or 256 and at N 200, off every tile width), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views, and once with an f16 output; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
 
 The correctness tests use these bounds:
 

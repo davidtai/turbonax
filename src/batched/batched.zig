@@ -10,7 +10,8 @@
 //!
 //! M is any row count (one pipeline serves every M); N and K are the weight's (K a multiple of 64); B up to 1024.
 //! `bmmBf16` takes its kernel config from the tuning table (src/tune.zig's `bmm_rows`); `bmmWith` takes one given.
-//! An operand's strides must fit in int32 (any view of an array under 2^31 elements does).
+//! An operand's row and column strides must be from 0 to 2^31 - 1 (bmm.metal reads them as int; any view of an array
+//! under 2^31 elements has such strides); `refusal` checks them as MLX reports them.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -76,7 +77,17 @@ pub fn refusal(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, wl: WLayout, out
     if (@as(i64, d.b) * d.m * d.n > std.math.maxInt(c_int)) return "B x M x N is too large";
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return "x and w must be bf16";
+    if (!innerStridesFit(x) or !innerStridesFit(w)) return "x's and w's last two strides must be from 0 to 2^31 - 1";
     return null;
+}
+
+/// Whether an array's last two strides (bmm.metal's int row and column strides; its batch stride is 64-bit) fit.
+fn innerStridesFit(a: mlx.mlx_array) bool {
+    const nd = mlx.mlx_array_ndim(a);
+    if (nd < 2) return false;
+    const st = mlx.mlx_array_strides(a)[nd - 2 .. nd];
+    for (st) |v| if (v > std.math.maxInt(c_int)) return false;
+    return true;
 }
 
 /// One batched GEMM with an explicit config (a consumer's benches and the tests; `bmmBf16` picks from the table).
