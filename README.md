@@ -32,6 +32,10 @@ of a projection's output as x, and a slice of a stacked per-head weight as w. x 
 [B, N, K] (`.nk`, y = x · wᵀ) or [B, K, N] (`.kn`, y = x · w); y is [B, M, N] (`.bmn`) or [M, B × N] (`.mbn`, each
 row's batches side by side, as a following projection reads them). B is at most 1024; K is a multiple of 64. Its
 configs come from `tune.bmm_rows`; it takes no split-K, because the batches fill the grid.
+On GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows, M5 Ultra, 2026-11-30), the table's configs ran 1.47× to
+1.59× MLX's batched matmul on the same views for attend_wk (K 192, N 512: 75% to 79% of the compute floor), and 1.60×
+to 2.02× MLX's batched matmul plus the transpose copy its output needs for w_v (K 512, N 256, written as [M, 64 × 256]:
+82% to 93% of the compute floor).
 
 A call outside these limits fails with `error.TurboNaxBadShape`. The function `refusal` returns the reason in words,
 or null for a call that it takes. `gemmWith` also prints the reason to stderr.
