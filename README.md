@@ -46,6 +46,10 @@ the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. O
 `gpu-g53: nax vs w8a8` compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
 rows. Every bf16 output had the same bits.
 
+`gemmI8` computes the `RF` fold of [docs/int8-formats.md](docs/int8-formats.md), for any rotation. The caller rotates
+and quantizes both operands. mlx-serve's W8A8 path uses `I8-H256-RF`, with the differences that the file's
+"Conformance" section lists. That file is the one definition of every int8 format name, its rotation and its mapping to published names.
+
 ### The gathered GEMMs (`turbonax.gather`)
 
 `src/gather/` holds the NAX gathers that mlx-serve served from its own tree until 2026-11-29, moved unchanged but for
