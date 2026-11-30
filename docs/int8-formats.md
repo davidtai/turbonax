@@ -10,7 +10,7 @@ We name an int8 GEMM format with three terms: `<element>-<rotation>-<scale>`. Fo
 values after a 256-point Hadamard rotation, with one f32 scale per row. A name fixes every step, from the input values
 to the output bits. The one freedom is the order in which the `B` rows add their K-blocks in f32 (rule 2). We
 standardize four format families: row-scaled, block f32, block e8m0 and two-level. We benchmark them against each other
-and against the GEMMs that DeepSeek-V4.1 serves in its MXFP4 mode. One format is served today, `I8-H256-RF`; the other
+and against the GEMMs that Inkling 2 Mini serves. One format is served today, `I8-H256-RF`; the other
 three are designs. Inkling 2's grouped experts run two block-f32 formats in a draft mlx-serve branch. Not all of today's code follows the exact steps yet, and the section
 "Conformance" lists where it differs. For published formats such as OCP MXINT8, the section "Published names" gives
 the nearest of our names.
@@ -184,12 +184,14 @@ of the three block families. Until then, every b in 32, 64 and 128 is a candidat
 
 ### The benchmark
 
-The four formats are compared with each other and with the GEMMs that DeepSeek-V4.1 serves today in its MXFP4 mode:
-the mxfp8 dense trunk projections (MLX's mxfp8 `quantized_matmul`) and the MXFP4 routed-expert GEMM. Every arm runs at
-DeepSeek-V4.1's real shapes and prefill row counts, and reports two numbers.
+The four formats are compared with each other and with the GEMMs that Inkling 2 Mini serves today: its MXFP8 trunk
+projections and its NVFP4 experts. Inkling's pack is small enough to hold every format's weights at once, experts
+included. Every arm runs at Inkling's real shapes, on operands and routing captured from a served prompt, and reports
+two numbers.
 
 - **Speed:** the GEMM time and its rate against the machine's int8 or bf16 floor, from llm-test-infra's `race: int8`
-  (the one timing harness). The time of each format's quantizers is reported beside it.
+  (the one timing harness), on the races in `microbench/races/inkling2.zig`. The time of each format's quantizers is
+  reported beside it.
 - **Accuracy:** the relative l2 and max error against the float64 product of the bf16 input and the exact pack weight,
   on inputs captured from a served prompt.
 
