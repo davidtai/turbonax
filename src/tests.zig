@@ -77,10 +77,10 @@ test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and wit
 test "gpu-nax: w8a8 tile matches gemmI8" {
     try nax.suite.w8a8MatchesGemmI8();
 }
-test "gpu-nax: gemmI8Block: B, B/R and L folds (F and E scales, b 32, 64, 128) give the oracle's bits on layouts C and S (full and edge tiles, ping-pong, split-K, one row); x rows one late, the next block's scales and L without shifts fail; the refusals" {
+test "gpu-nax: gemmI8Block: HINT8 (B256F) and B / B/R folds (b 32, 64, 128, 256) give the oracle's bits on layouts C and S (full and edge tiles, 128x64 sg8, split-K, one row); x rows one late and the next block's scales fail; the refusals" {
     try nax.suite.blockCorrectness();
 }
-test "gpu-nax: quantizeI8: every benchmark arm's quantizer (H<h> rotation, F, E and L) at K 1152, 2304 and 3072 on both sides, bf16 and f32 in, gives the oracle's codes, scales and offsets bit for bit; the reference unrotated fails; the refusals" {
+test "gpu-nax: quantizeI8: HINT8 and every benchmark arm's quantizer (H<h> rotation, F) at K 1152, 2304 and 3072 on both sides, bf16 and f32 in, gives the oracle's codes and scales bit for bit; the reference unrotated fails; the refusals" {
     try nax.suite.quantCorrectness();
 }
 

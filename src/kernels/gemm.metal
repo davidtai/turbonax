@@ -6,7 +6,7 @@
 //   INT8 1     y = T(float(acc) * xs[m] * ws[n]) (one f32 scale an x row and a w row); INT8 0: y = T(acc);
 //   MODE 0     device tensors, the library's own K loop (one run over the whole K, or the whole K slice);
 //   MODE 1     device tensors, a K loop of BK-deep slices (multiply_accumulate);
-//   MODE 2     a block fold (gemmI8Block, below): FOLD (1 B, 2 L), FB (the K-block), WROW, SCE, PING;
+//   MODE 2     a block fold (gemmI8Block, below): FB (the K-block: 32, 64, 128 or 256), WROW;
 //   SWZ        tiles in groups of 2^SWZ tile rows (consecutive threadgroups share w's rows: cache reuse);
 //   ORDER2D 1  tiles in blocks of 2^SWZ x 2^SWZ, the blocks row-major, each block's tiles column-major;
 //   SPLIT S    S > 1: split-K. The threadgroups run slice-major (every tile of K slice 0, then of slice 1, ...); each
@@ -52,23 +52,22 @@ const int cols = min(BN, N - n0);
 tensor<device TX, dextents<int32_t, 2>, tensor_inline> tA((device TX*)x + size_t(m0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, rows), array<int32_t, 2>({1, K}));
 tensor<device TX, dextents<int32_t, 2>, tensor_inline> tB((device TX*)w + size_t(n0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, cols), array<int32_t, 2>({1, K}));
 #if MODE == 2
-// MODE 2 (gemmI8Block; the numerics are docs/int8-formats.md's folds): K in FB-deep blocks, one `multiply` run a
-// block (it overwrites the destination, so no reset), then the block's fold into the thread's accumulator `acc`:
-//   FOLD 1 (B): acc = fma(float(C_g), xs[g, m] * ws[g, n], acc) in f32, g in order, y = T(acc); WROW (B/R):
-//               acc = fma(float(C_g), xs[g, m], acc), y = T(acc * ws[n]); SCE: the scales are e8m0 codes (uint8),
-//               value 2^(c - 133), 0 for c < 7;
-//   FOLD 2 (L): acc += C_g * 2^(ox[g, m] + ow[g, n]) in int32 (WROW: ox only), y = T((float(acc) * xs[m]) * ws[n]),
-//               xs [M] and ws [N] the stored row scales.
-// Per-block scales, codes and offsets are block-major ([K / FB, M], [K / FB, N]). Each block's BM + BN of them for
-// the tile are staged in threadgroup memory, double-buffered: block g + 1's load while block g runs and folds. PING:
-// two destination tensors in turn, block g + 1's MMAs issued before block g's fold (KL / FB even). SPLIT > 1: each K
-// slice folds its own blocks from 0 and stores acc ([SPLIT * M, N], f32 or int32); kernels/reduce.metal adds the slices
-// in order and applies the epilogue. The scale and offset inputs are only indexed, never cast or passed on, so they
-// work in either address space MLX binds (an input under 8 elements is bound `constant`).
+// MODE 2 (gemmI8Block; the numerics are docs/int8-formats.md's B and B/R folds): K in FB-deep blocks (FB in 32, 64,
+// 128, 256), one `multiply` run a block (it overwrites the destination, so no reset), then the block's fold into the
+// thread's f32 accumulator `acc`:
+//   B (WROW 0):   acc = fma(float(C_g), xs[g, m] * ws[g, n], acc), g in order, y = T(acc);
+//   B/R (WROW 1): acc = fma(float(C_g), xs[g, m], acc), y = T(acc * ws[n]).
+// Per-block scales are block-major ([K / FB, M], [K / FB, N]), f32. Up to SG_B blocks of the tile's scales (all NB
+// blocks at once when NB <= 16, else chunks of 8) are staged together in threadgroup memory with coalesced flat loads,
+// so NB <= 16 needs one prologue barrier and zero barriers in the K loop. SPLIT > 1: each K slice folds its own blocks
+// from 0 and stores acc ([SPLIT * M, N] f32); kernels/reduce.metal adds the slices in order and applies the epilogue.
+// The scale inputs are only indexed, never cast or passed on, so they work in either address space MLX binds (an input
+// under 8 elements is bound `constant`).
 constexpr int NB = KL / FB;
 constexpr int NT = NSG * 32;
 constexpr int CAP = BM * BN / NT;
-static_assert(KL % FB == 0 && (PING == 0 || NB % 2 == 0), "the fold's blocks");
+constexpr int SG_B = NB <= 16 ? NB : 8;
+static_assert(KL % FB == 0, "the fold's blocks");
 const int tid = int(simdgroup_index_in_threadgroup) * 32 + int(thread_index_in_simdgroup);
 const size_t kb0 = size_t(ks) * NB;
 constexpr auto desc = matmul2d_descriptor(BM, BN, FB, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -76,133 +75,82 @@ matmul2d<desc, execution_simdgroups<NSG>> op;
 auto a0 = tA.template slice<FB, BM>(0, 0);
 auto b0 = tB.template slice<FB, BN>(0, 0);
 auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
-// The used elements of the op's destinations (c0, c1, and the T or TPART ones below share its map: src/mpp_layout.zig);
-// a capacity past CAP poisons the outputs (src/mpp.metal).
+// The used elements of the op's destinations (c0 and the T or float ones below share its map: src/mpp_layout.zig);
+// a capacity past CAP poisons the outputs (src/mpp.metal). When all CAP elements are held (every NSG <= 16 tile),
+// `all_held` takes the unpredicated TNX_FOR_ALL_IN fast path inside the K loop.
 bool over = false;
 const ulong hm = tnx_held_mask<CAP>(c0, over);
-#if PING
-auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
-#endif
-#if SCE
-#define TNX_SC(v) (uint(v) < 7u ? 0.0f : as_type<float>((uint(v) - 6u) << 23))
-#else
-#define TNX_SC(v) float(v)
-#endif
-#if FOLD == 1
+const bool all_held = (hm == TNX_FULL_MASK(CAP));
 float acc[CAP];
-threadgroup float sx[2][BM];
+threadgroup float sx[SG_B][BM];
 #if !WROW
-threadgroup float sw[2][BN];
-#endif
-#define TNX_X(i) TNX_SC(xs[i])
-#define TNX_W(i) TNX_SC(ws[i])
-#else
-int acc[CAP];
-threadgroup uchar sx[2][BM];
-#if !WROW
-threadgroup uchar sw[2][BN];
-#endif
-#define TNX_X(i) ox[i]
-#define TNX_W(i) ow[i]
+threadgroup float sw[SG_B][BN];
 #endif
 #pragma clang loop unroll(full)
-for (int i = 0; i < CAP; ++i) acc[i] = 0;
+for (int i = 0; i < CAP; ++i) acc[i] = 0.0f;
 #if WROW
-#define TNX_STAGE_W(g)
+#define TNX_FOLD_ONE(i_, r_, n_, b_) acc[i_] = metal::fma(float(c0[i_]), sx[b_][r_], acc[i_])
 #else
-#define TNX_STAGE_W(g) for (int i_ = tid; i_ < BN; i_ += NT) sw[(g) & 1][i_] = TNX_W((kb0 + size_t(g)) * size_t(N) + size_t(min(n0 + i_, N - 1)));
+#define TNX_FOLD_ONE(i_, r_, n_, b_) acc[i_] = metal::fma(float(c0[i_]), sx[b_][r_] * sw[b_][n_], acc[i_])
 #endif
-#define TNX_STAGE(g) do { \
-    for (int i_ = tid; i_ < BM; i_ += NT) sx[(g) & 1][i_] = TNX_X((kb0 + size_t(g)) * size_t(M) + size_t(min(m0 + i_, M - 1))); \
-    TNX_STAGE_W(g) \
-  } while (0)
-#if FOLD == 1 && WROW
-#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] = metal::fma(float(c[i_]), sx[p_][r_], acc[i_])
-#elif FOLD == 1
-// The scale product flushed to zero below 2^-126 (the standard's rule), whatever the GPU does with subnormals.
-#define TNX_FOLD_ONE(c, i_, r_, n_, p_) do { \
-    const float sp_ = sx[p_][r_] * sw[p_][n_]; \
-    acc[i_] = metal::fma(float(c[i_]), abs(sp_) < FLT_MIN ? 0.0f * sp_ : sp_, acc[i_]); \
-  } while (0)
-#elif WROW
-#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] += c[i_] * int(1u << uint(sx[p_][r_]))
-#else
-#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] += c[i_] * int(1u << (uint(sx[p_][r_]) + uint(sw[p_][n_])))
-#endif
-#define TNX_FOLD(c, g) do { \
-    const int p_ = (g) & 1; \
-    _Pragma("clang loop unroll(full)") \
-    TNX_FOR_HELD_IN(hm, CAP, c, i_, r_, n_) TNX_FOLD_ONE(c, i_, r_, n_, p_); \
-  } while (0)
-#define TNX_RUN(c, g) do { auto sa_ = tA.template slice<FB, BM>((g) * FB, 0); auto sb_ = tB.template slice<FB, BN>((g) * FB, 0); op.run(sa_, sb_, c); } while (0)
-TNX_STAGE(0);
-threadgroup_barrier(mem_flags::mem_threadgroup);
-#if PING
-TNX_RUN(c0, 0);
-for (int g = 0; g < NB; g += 2) {
-  TNX_STAGE(g + 1);
-  TNX_RUN(c1, g + 1);
-  TNX_FOLD(c0, g);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (g + 2 < NB) {
-    TNX_STAGE(g + 2);
-    TNX_RUN(c0, g + 2);
+for (int g0 = 0; g0 < NB; g0 += SG_B) {
+  if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int cnt = min(SG_B, NB - g0);
+  for (int idx = tid; idx < cnt * BM; idx += NT) {
+    const int b = idx / BM;
+    const int r = idx % BM;
+    sx[b][r] = float(xs[(kb0 + size_t(g0 + b)) * size_t(M) + size_t(min(m0 + r, M - 1))]);
   }
-  TNX_FOLD(c1, g + 1);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-#else
-for (int g = 0; g < NB; ++g) {
-  TNX_RUN(c0, g);
-  if (g + 1 < NB) TNX_STAGE(g + 1);
-  TNX_FOLD(c0, g);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
+#if !WROW
+  for (int idx = tid; idx < cnt * BN; idx += NT) {
+    const int b = idx / BN;
+    const int col = idx % BN;
+    sw[b][col] = float(ws[(kb0 + size_t(g0 + b)) * size_t(N) + size_t(min(n0 + col, N - 1))]);
+  }
 #endif
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int b = 0; b < cnt; ++b) {
+    const int g = g0 + b;
+    auto sa = tA.template slice<FB, BM>(g * FB, 0);
+    auto sb = tB.template slice<FB, BN>(g * FB, 0);
+    op.run(sa, sb, c0);
+    if (all_held) {
+#pragma clang loop unroll(full)
+      TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, b);
+    } else {
+#pragma clang loop unroll(full)
+      TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, b);
+    }
+  }
+}
 #if SPLIT > 1
-// The slice's acc, at rows ks * M + m of y ([SPLIT * M, N] of f32 (FOLD 1) or int32 (FOLD 2)).
-#if FOLD == 1
-typedef float TPART;
-#else
-typedef int32_t TPART;
-#endif
-auto pT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), TPART>();
+// The slice's acc, at rows ks * M + m of y ([SPLIT * M, N] of f32).
+auto pT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
 #pragma clang loop unroll(full)
 TNX_FOR_HELD_IN_V(hm, CAP, i) pT[i] = acc[i];
-// A capacity past CAP: every partial poisoned (NaN for f32; INT_MIN for int32, which has no NaN).
-#if FOLD == 1
 if (over) TNX_FOR_HELD_V(pT, i) pT[i] = TNX_NAN;
-#else
-if (over) TNX_FOR_HELD_V(pT, i) pT[i] = as_type<int32_t>(0x80000000u);
-#endif
 const size_t base = size_t(ks) * size_t(M) * N;
 if (rows == BM && cols == BN) {
-  tensor<device TPART, dextents<int32_t, 2>, tensor_inline> tP((device TPART*)y + base + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> tP((device float*)y + base + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
   pT.store(tP);
 } else {
   TNX_FOR_HELD(pT, i, r, c) {
     const int n = n0 + c;
     const int m = m0 + r;
-    if (m < M && n < N) ((device TPART*)y)[base + size_t(m) * N + n] = pT[i];
+    if (m < M && n < N) ((device float*)y)[base + size_t(m) * N + n] = pT[i];
   }
 }
 #else
 auto dT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), T>();
-#if FOLD == 1 && !WROW
+#if !WROW
 #pragma clang loop unroll(full)
 TNX_FOR_HELD_IN_V(hm, CAP, i) dT[i] = T(acc[i]);
-#elif FOLD == 1
-#pragma clang loop unroll(full)
-TNX_FOR_HELD_IN(hm, CAP, dT, i, r, c) {
-  const int n = min(n0 + c, N - 1);
-  dT[i] = T(acc[i] * TNX_SC(ws[n]));
-}
 #else
 #pragma clang loop unroll(full)
 TNX_FOR_HELD_IN(hm, CAP, dT, i, r, c) {
+  (void)r;
   const int n = min(n0 + c, N - 1);
-  const int m = min(m0 + r, M - 1);
-  dT[i] = T(float(acc[i]) * xs[m] * ws[n]);
+  dT[i] = T(acc[i] * float(ws[n]));
 }
 #endif
 if (over) TNX_FOR_HELD_V(dT, i) dT[i] = T(TNX_NAN);

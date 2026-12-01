@@ -18,8 +18,8 @@
 //! and four plants must fail: a duplicated coordinate, a capacity bound one too small, the SwiGLU layout one column
 //! late, and the fragment layout with its row and column lane bits swapped.
 //!
-//! The ops: the 38 gemm candidates (int8 and bf16; tune.candidates), the block-fold tiles (tune.block_candidates at
-//! b 32, 64, 128), the batched GEMM's (tune.candidates and tune.bmm_rows, both weight layouts), w8a8's two tiles,
+//! The ops: the 40 gemm candidates (int8 and bf16; tune.candidates), the block-fold tiles (tune.block_candidates at
+//! b 32, 64, 128, 256), the batched GEMM's (tune.candidates and tune.bmm_rows, both weight layouts), w8a8's two tiles,
 //! lane_qmm's COOP tile (16 and 32 rows, groups 32, 64, 128), and mlx-serve core's int8 expert and trunk GEMMs
 //! (w8a8_gqmm_coop's 8-, 16- and 32-simdgroup run heights, w8a8_ik's two tiles), with their CAP.
 
@@ -119,7 +119,7 @@ pub fn launched(l: *List) void {
     for (tune.candidates) |c| l.tile("gemm bf16", c, .bf16_f32, true);
     for (tune.block_candidates) |c| {
         if (c.mode != 2) continue; // mode 3 (w8a8_fold) runs one-simdgroup 16 x 64 x 32 ops at hand coordinates
-        for ([_]c_int{ 32, 64, 128 }) |fb| for ([_][]const u8{ "float", "bfloat", "half" }) |t2|
+        for ([_]c_int{ 32, 64, 128, 256 }) |fb| for ([_][]const u8{ "float", "bfloat", "half" }) |t2|
             l.add(.{ .who = "gemm block fold", .bm = c.bm, .bn = c.bn, .bk = fb, .nsg = c.nsg, .types = .i8_i32, .dt2 = t2, .cap = @divExact(c.bm * c.bn, 32 * c.nsg) });
     }
     for ([_]bool{ true, false }) |tr| {

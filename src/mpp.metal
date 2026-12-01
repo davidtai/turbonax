@@ -82,6 +82,15 @@ inline ulong tnx_held_mask(thread C& c, thread bool& over) {
         for (const auto i##_ids = (c).get_multidimensional_index(i); i##_go; i##_go = false) \
           for (const int col = int(i##_ids[0]), row = int(i##_ids[1]); i##_go; i##_go = false)
 
+// TNX_FULL_MASK(CAP) and TNX_FOR_ALL_IN(CAP, c, i, row, col): fast path of TNX_FOR_HELD_IN ONLY under
+// `if (hm == TNX_FULL_MASK(CAP))`, where every element 0 .. CAP - 1 is known valid so no per-element mask check runs.
+#define TNX_FULL_MASK(CAP) ((CAP) == 64 ? ~0ul : ((1ul << (CAP)) - 1ul))
+#define TNX_FOR_ALL_IN(CAP, c, i, row, col)                                                 \
+  for (short i = 0; i < short(CAP); ++i)                                                    \
+    for (bool i##_go = true; i##_go; i##_go = false)                                        \
+      for (const auto i##_ids = (c).get_multidimensional_index(i); i##_go; i##_go = false)  \
+        for (const int col = int(i##_ids[0]), row = int(i##_ids[1]); i##_go; i##_go = false)
+
 // TNX_FOR_HELD_IN_V(hm, CAP, i) body: elements 0 .. CAP - 1 with their bit of hm set, for a value-only body.
 #define TNX_FOR_HELD_IN_V(hm, CAP, i) \
   for (short i = 0; i < short(CAP); ++i) \

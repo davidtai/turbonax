@@ -50,29 +50,35 @@ rows. Every bf16 output had the same bits.
 and quantizes both operands. mlx-serve's W8A8 path uses `I8-H256-RF`, with the differences that the file's
 "Conformance" section lists. That file is the one definition of every int8 format name, its rotation and its mapping to published names.
 
-### The block folds (`gemmI8Block`)
+### The block folds (`gemmI8Block`) and `HINT8`
 
-`gemmI8Block` computes the block folds of [docs/int8-formats.md](docs/int8-formats.md) on int8 operands that the caller
-rotated and quantized: `B` (an f32 scale a row a K-block, f32 or e8m0 codes: families 2 and 3), the split `B/R`, and
-`L` (an f32 row scale and a power-of-two offset a K-block, folded in int32: family 4), at K-blocks of 32, 64 and 128.
-Each block runs as one exact int32 sum; at its end the fold adds it into the thread's accumulator. Per-block scales,
-codes and offsets are block-major ([K / b, M] and [K / b, N]). `tune.withFormat(cfg, format)` sets a config's fold
-from a format; `blockConfigFor` gives the table's tile (`tune.block_rows`, not measured yet). Two layouts:
+`HINT8` (`turbonax.hint8Format(K)` / `w8a8_block_f64.Format.hint8(K)`, [docs/int8-formats.md](docs/int8-formats.md)) is
+256-block integer quantization (or layer width when K <= 256) with Hadamard rotation: `I8-H256-B256F` when K > 256 and
+256 divides K, `I8-H<K>-RF` when K <= 256 is a power of two, and `I8-H<b>-B<b>F` at the largest power-of-two b <= 256
+dividing K otherwise.
 
-- **Layout C** (config mode 2, `src/kernels/gemm.metal` MODE 2): the cooperative tile of `gemmI8`, one `multiply`
-  run a block (no reset), the block's scales staged in threadgroup memory, double-buffered, optional ping-pong between
-  two destination tensors, and split-K (each slice folds its blocks in order, then the slices add in order).
+`gemmI8Block` computes the `B` and `B/R` block folds of [docs/int8-formats.md](docs/int8-formats.md) on int8 operands
+that the caller rotated and quantized: an f32 scale a row a K-block (`B`, or activation block scales with per-row
+weight scales `B/R`), at K-blocks of 32, 64, 128 and 256. Each block runs as one exact int32 sum; at its end the fold
+adds it into the thread's f32 accumulator. Per-block scales are block-major ([K / b, M] and [K / b, N]).
+`tune.withFormat(cfg, format)` sets a config's fold from a format; `blockConfigFor` gives the table's tile
+(`tune.block_rows`). Two layouts:
+
+- **Layout C** (config mode 2, `src/kernels/gemm.metal` MODE 2): the cooperative tile of `gemmI8` (including 128 x 64
+  at 8 SIMD groups = 32 accumulators a thread), one `multiply` run a block (no reset), multi-block scale staging in
+  threadgroup memory (one prologue barrier and zero in-loop barriers up to 16 K-blocks), and split-K (each slice folds
+  its blocks in order, then the slices add in order).
 - **Layout S** (config mode 3, `src/w8a8/w8a8_fold.metal`): the dense form of mlx-serve's grouped int8 kernel
   `w8a8_gqmm`: a 64 x 128 tile of 8 SIMD groups, each with its own 16 x 64 x 32 MMA, the weights and their block scales
   staged in threadgroup memory, double-buffered. N must be a multiple of 64 (a last tile of 64 columns runs half its
   SIMD groups).
 
 In the reference order (no split) every output has the bits of `w8a8_block_f64.fold`; a split gives that function's
-split order. `refusalBlock` names each refusal. The offsets of `L` must keep the L budget (the quantizer's clamp).
+split order. `refusalBlock` names each refusal.
 
 `quantizeI8(x, format, side)` is the formats' quantizer on the GPU (`src/w8a8/w8a8_quant.metal`, one row a
-threadgroup): the H<h> rotation, then the F, E or L steps, from a bf16 or f32 operand, with the codes, scales and
-offsets of `w8a8_block_f64.quantize` bit for bit, in `gemmI8Block`'s layouts (and `gemmI8`'s for a row-scaled name).
+threadgroup): the H<h> rotation, then the F quantizer, from a bf16 or f32 operand, with the codes and f32 scales of
+`w8a8_block_f64.quantize` bit for bit, in `gemmI8Block`'s layouts (and `gemmI8`'s for a row-scaled name).
 It stands alone, so its time is an upper bound on a quantizer fused into the kernel that writes the operand.
 
 ### The gathered GEMMs (`turbonax.gather`)
@@ -94,18 +100,17 @@ rows, 64 x 128 from there), with a plain and a SwiGLU epilogue.
 ### The int8 formats' oracle (`turbonax.w8a8_block_f64`)
 
 `src/w8a8/w8a8_block_f64.zig` computes the formats of [docs/int8-formats.md](docs/int8-formats.md) on the host, to
-the bit, with no MLX: the names and their code forms, the H<h> rotation, the F, E and L quantizers (the codes, scales
-and offsets a conforming quantizer gives), the R, B, B/R and L folds in the reference order or a split-K order, and the
-benchmark's arm list (`armsFor`). Its `study` takes a consumer's host operands (an input and an exact weight) and gives
-each arm's relative l2 and max error against their float64 product, the worst 1% of rows, the L clamp's reach and
-int32 overflows, and the planted controls that must fail.
+the bit, with no MLX: `HINT8` (`Format.hint8(K)`), the names and their code forms, the H<h> rotation, the F quantizer
+(the codes and f32 scales a conforming quantizer gives), the R, B and B/R folds in the reference order or a split-K
+order, and the benchmark's arm list (`armsFor`). Its `study` takes a consumer's host operands (an input and an exact
+weight) and gives each arm's relative l2 and max error against their float64 product, the worst 1% of rows, and the
+planted controls that must fail.
 
 ## What it does not do
 
 TurboNAX has none of these parts:
 
 - a quantizer fused into another kernel (`quantizeI8` is a standalone pass);
-- a rotation of the operands before quantization, such as a Hadamard transform;
 - GEMV kernels for decode rows.
 
 ## Why int8
@@ -262,8 +267,8 @@ The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer bui
 `testModule` in `build.zig`, then links MLX (`libmlx`, `libmlxc`) and Metal. Zig runs only the tests of a binary's
 root module. So a consumer can also call the functions of `turbonax.suite` from its own tests.
 `zig build test` in this repository runs the tests that need no MLX: the table's choice rule, the host references and
-the int8 formats' oracle (`w8a8_block_f64: ...`: the names, the rotation's known answers, the quantizers' bounds, the
-folds against their exact sums, the L budget, and four plants that must fail).
+the int8 formats' oracle (`w8a8_block_f64: ...`: `HINT8`, the names, the rotation's known answers, the quantizers'
+bounds, the folds against their exact sums, and three plants that must fail).
 
 Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one skips.
 
@@ -272,8 +277,8 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views (64 heads: the heads of a projection's output times a slice of a stacked weight, both weight layouts and both output layouts, at N 512 or 256 and at N 200, off every tile width), every candidate config at an edge and a full row count, every output of four batches; the table's path at 1 and 4098 rows, its float64 distance no larger than 1.1 × MLX's batched matmul's on the same views, and once with an f16 output; two wrong inputs the check must reject (x rows moved by one, the weight slice one row late); the refusals |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits, every output in the bound; a plant (x rows one late) |
-| `gpu-nax: quantizeI8: ...` | every benchmark arm's quantizer at K 1,152, 2,304 and 3,072 on both sides, bf16 and f32 in, on uneven rows, a spike, a zero block, subnormals and ties: the oracle's codes, scales and offsets bit for bit; a plant (the reference unrotated); the refusals |
-| `gpu-nax: gemmI8Block: ...` | every block fold (B and B/R with f32 and e8m0 scales, L with and without weight offsets, b 32, 64, 128) on every block candidate (layout C with ping-pong and split-K, layout S), on full and edge tiles and a one-row call: every checked output has the oracle's bits (`w8a8_block_f64.fold`); plants (x rows one late, the next block's scales, L without shifts); the refusals |
+| `gpu-nax: quantizeI8: ...` | `HINT8` and every benchmark arm's quantizer at K 1,152, 2,304 and 3,072 on both sides, bf16 and f32 in, on uneven rows, a spike, a zero block, subnormals and ties: the oracle's codes and f32 scales bit for bit; a plant (the reference unrotated); the refusals |
+| `gpu-nax: gemmI8Block: ...` | `HINT8` (`B256F`) and every `B` / `B/R` block fold (b 32, 64, 128, 256) on every block candidate (layout C including 128 × 64 sg8 and split-K, layout S), on full and edge tiles and a one-row call: every checked output has the oracle's bits (`w8a8_block_f64.fold`); plants (x rows one late, the next block's scales); the refusals |
 | `gpu-nax: gather: ...` (14) | the gathers' tests as mlx-serve ran them: bit for bit against MLX's gather and the composed projections, every fp4 code, NaN rows, the per-expert scales, the staged schedule at DeepSeek-V4.1's experts, a planted plan mismatch, the planner, the canary latch |
 | `gpu-nax: gather: ... float64 ...` (2) | the sorted, row-mapped and paired gathers against float64 on every format and with NVFP4 per-expert scales; plants (experts shifted by one, a late row map, a dropped scale) |
 

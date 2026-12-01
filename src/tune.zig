@@ -31,17 +31,13 @@ pub const Config = struct {
     /// each slice's sums stored apart, then one pass adds the slices and applies the epilogue. int8 sums add exactly in
     /// int32, so the bits do not change; bf16's f32 sums change order. 1: no split.
     split: c_int = 1,
-    /// Modes 2 and 3, the format's fold (docs/int8-formats.md; numerics, set from the format by `withFormat`): 1 `B`
-    /// (an f32 fold a K-block), 2 `L` (an int32 shift-add a K-block); 0 for modes 0 and 1.
+    /// Modes 2 and 3, the format's fold (docs/int8-formats.md; set from the format by `withFormat`): 1 `B` / `B/R`
+    /// (an f32 fold a K-block); 0 for modes 0 and 1.
     fold: c_int = 0,
-    /// The K-block b of the fold (32, 64 or 128).
+    /// The K-block b of the fold (32, 64, 128 or 256).
     fb: c_int = 0,
-    /// `B<b><t>/R<t>`: the weights scaled per row (`L`: uw = 0, no weight offsets).
+    /// `B<b>F/RF`: the weights scaled per row.
     wrow: bool = false,
-    /// `B`'s scales are e8m0 codes (uint8).
-    e8m0: bool = false,
-    /// Mode 2: two destination tensors in turn, so block g + 1's MMAs can run while block g folds (K / split / fb even).
-    ping: bool = false,
 };
 
 /// `cfg`'s tile with the fold of format `f` (whose rotation is the caller's), or null when `f` has no fold (`R`).
@@ -51,13 +47,7 @@ pub fn withFormat(cfg: Config, f: @import("w8a8/w8a8_block_f64.zig").Format) ?Co
         .row => return null,
         .block => {
             c.fold = 1;
-            c.e8m0 = f.t == .e;
             c.wrow = f.wrow;
-        },
-        .two => {
-            c.fold = 2;
-            c.e8m0 = false;
-            c.wrow = f.uw == 0;
         },
     }
     c.fb = @intCast(f.b);
@@ -186,6 +176,13 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // o_proj
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 8192, .cfg = .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // o_proj
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 16384, .cfg = .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // o_proj
+    // Inkling 2 Mini's trunk projections at 8,192 rows (2026-12-01, M5 Ultra, llm-test-infra race-m1-20261201T013409Z,
+    // median of 11 GPU-timestamp reps): w6 241.1 TOP/s (92.7% floor), q4 238.9 (91.8%), k/v 206.5 (79.4%), o 229.1 (88.1%).
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 kdyn/vdyn
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
@@ -215,30 +212,31 @@ pub const bmm_rows = [_]Row{
 
 /// The block-fold rows (`gemmI8Block`'s tile, kind int8, N and K the weight's), apart from the same-bits rows above:
 /// a fold changes the output bits, so a fold tile is never a `gemmI8` row. Filled from the race (llm-test-infra
-/// `races/inkling2.zig`), as `rows` is; none measured yet.
+/// `races/inkling2.zig`), as `rows` is.
 pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
 };
 
 /// The fold tile of a NAX machine with no block rows: 32 accumulators a thread, room for the f32 sums beside them.
-pub const block_fallback: Config = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3 };
+pub const block_fallback: Config = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 };
 
-/// The fold tiles the race and the suite run (`withFormat` adds the fold). Layout C (mode 2) on the tile shapes the
-/// int8 candidates already run, at most 64 accumulators a thread (32 with ping-pong, which holds three arrays), and
+/// The fold tiles the race and the suite run (`withFormat` adds the fold). Layout C (mode 2) on the cooperative tile
+/// shapes at 32 or 64 accumulators a thread (including 128 x 64 at 8 simdgroups = 32 accumulators a thread), plus
 /// split-K; layout S (mode 3). The fold-free arm of each is mode 1 with bk = fb on the same tile (the same MMA stream,
 /// one int32 sum: `gemmWith`).
 pub const block_candidates = [_]Config{
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 4, .swz = 3 }, // 64 a thread
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3 }, // 32
-    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true },
-    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .ping = true },
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true }, // 32
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 4, .swz = 3 }, // 64
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 }, // 32
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true }, // 32
     .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 8, .swz = 3 }, // 64
     .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 16, .swz = 3 }, // 32
-    .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 16, .swz = 3, .ping = true },
     .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3 }, // 64
     .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 16, .swz = 3 }, // 32
-    .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 16, .swz = 3, .ping = true },
-    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .split = 2 },
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .split = 2 }, // 32
     .{ .mode = 3, .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
 };
 
@@ -270,6 +268,8 @@ pub const candidates = [_]Config{
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3 },
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true },
+    .{ .bm = 128, .bn = 64, .nsg = 8, .swz = 3 },
+    .{ .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 0 },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3, .two = true },
@@ -320,24 +320,22 @@ test "turbonax tune: a shape row beats the default, the largest m_min at or belo
     try std.testing.expectEqual(@as(c_int, 4), pick(&t, "g", .int8, 16384, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "g", .bf16, 1024, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "h", .int8, 1024, 576, 6144).bm);
-    try std.testing.expectEqual(@as(usize, 38), candidates.len);
+    try std.testing.expectEqual(@as(usize, 40), candidates.len);
     for (candidates) |c| try std.testing.expectEqual(@as(c_int, 0), c.fold);
 }
 
-test "turbonax tune: a fold tile takes its format's fold (B, B/R, E, L, L with uw 0), a row-scaled format none; every block candidate keeps 64 accumulators a thread or fewer (32 with ping-pong)" {
+test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R), a row-scaled format none; every block candidate keeps 64 accumulators a thread or fewer" {
     const F = @import("w8a8/w8a8_block_f64.zig").Format;
     const t = block_fallback;
-    const b = withFormat(t, F{ .h = 128, .scale = .block, .b = 128 }).?;
-    try std.testing.expect(b.fold == 1 and b.fb == 128 and !b.wrow and !b.e8m0);
-    const br = withFormat(t, F{ .h = 128, .scale = .block, .t = .e, .b = 64, .wrow = true }).?;
-    try std.testing.expect(br.fold == 1 and br.fb == 64 and br.wrow and br.e8m0);
-    const l = withFormat(t, F{ .h = 32, .scale = .two, .b = 32, .ux = 3, .uw = 2 }).?;
-    try std.testing.expect(l.fold == 2 and l.fb == 32 and !l.wrow);
-    try std.testing.expect(withFormat(t, F{ .h = 32, .scale = .two, .b = 32, .ux = 5 }).?.wrow);
+    const h8 = withFormat(t, F.hint8(2304).?).?;
+    try std.testing.expect(h8.fold == 1 and h8.fb == 256 and !h8.wrow);
+    const br = withFormat(t, F{ .h = 256, .scale = .block, .b = 256, .wrow = true }).?;
+    try std.testing.expect(br.fold == 1 and br.fb == 256 and br.wrow);
+    try std.testing.expect(withFormat(t, F.hint8(256).?) == null);
     try std.testing.expect(withFormat(t, F{ .h = 256, .scale = .row }) == null);
     for (block_candidates) |c| {
         const cap = @divExact(c.bm * c.bn, 32 * c.nsg);
-        try std.testing.expect(cap <= (if (c.ping) @as(c_int, 32) else 64));
+        try std.testing.expect(cap <= 64);
         try std.testing.expect(c.mode == 2 or c.mode == 3);
     }
 }
