@@ -369,7 +369,7 @@ pub fn testLayouts() !void {
         std.debug.print("gpu-nax mpp layout {s} {d}x{d}x{d} sg{d} {s}{s}{s}{s}{s}: capacity {d}..{d} (CAP {d}), {d} used of {d}, {d} spare, {d} outside, {d} twice: outputs {s}, CAP {s}{s}{s}{s}{s} -> {s}\n", .{
             op.who,                                       op.bm,                   op.bn,         op.bk,     op.nsg,  @tagName(op.types), if (op.trans_r) "" else " w[k,n]", if (op.macc) " macc" else "", if (op.dt2 != null) " +" else "", op.dt2 orelse "",
             c.cap_min,                                    c.cap_max,               op.cap,        c.used,    @as(usize, @intCast(op.bm * op.bn)), c.spare, c.outside, c.dups, yes(bij), yes(fits),
-            if (op.dt2 != null) ", second map " else "", if (op.dt2 != null) yes(map2) else "", if (op.hand == .swiglu4) ", SwiGLU runs of 4 " else "", if (op.hand == .swiglu4) yes(hand) else "", "", if (good) "ok" else "FAIL",
+            if (op.dt2 != null) ", second map " else "", if (op.dt2 != null) yes(map2) else "", if (op.hand == .swiglu4) ", SwiGLU runs of 4 " else "", if (op.hand == .swiglu4) yes(hand) else "", if (good) "ok" else "FAIL",
         });
         if (!good) {
             ok = false;
