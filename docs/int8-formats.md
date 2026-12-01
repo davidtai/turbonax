@@ -7,7 +7,7 @@ maintainers of TurboNAX and its consumers. We mark a format "design" when no ker
 ## Summary
 
 We name an int8 GEMM format with three terms: `<element>-<rotation>-<scale>`. For example, `I8-H256-RF` means int8
-values after a 256-point Hadamard rotation, with one f32 scale per row. A name fixes every step, from the input values
+values after a 256-point Hadamard rotation, with one f32 scale per row; its short name is HINT8 (see "Short names"). A name fixes every step, from the input values
 to the output bits. The one freedom is the order in which the `B` rows add their K-blocks in f32 (rule 2). We
 standardize four format families: row-scaled, block f32, block e8m0 and two-level. We benchmark them against each other
 and against the GEMMs that Inkling 2 Mini serves. One format is served today, `I8-H256-RF`; the other
@@ -59,6 +59,18 @@ A name is valid only when the fold table ("How the blocks combine") has a row fo
 
 In code identifiers and switch values, names are lowercase with underscores, and a split scale replaces the slash with
 an underscore. For example, `I8-H128-B128F/RF` is `i8_h128_b128f_rf`, and `I8-H128-L128X3W2` is `i8_h128_l128x3w2`.
+
+### Short names
+
+A short name is an alias for exactly one name, for charts, cards and titles. A short name never replaces the name in a
+definition, a test or a result's composition.
+
+| Short name | Name | Meaning |
+|---|---|---|
+| HINT8 | `I8-H256-RF` | Hadamard INT8: int8 values after a 256-point Hadamard rotation, one f32 scale per row on both sides. |
+
+A blocked variant takes the block as a suffix, for example HINT8-B128 for `I8-H128-B128F`, once that format has a row
+here.
 
 ## Rules
 
@@ -177,7 +189,7 @@ of the three block families. Until then, every b in 32, 64 and 128 is a candidat
 
 | Family | Name | Scale | Fold | State |
 |---|---|---|---|---|
-| 1. Row-scaled | `I8-H256-RF` | One f32 scale per row on both sides. | One int32 sum over all of K, one scale at the end. | Served (see "Formats in use"). |
+| 1. Row-scaled | `I8-H256-RF` (HINT8) | One f32 scale per row on both sides. | One int32 sum over all of K, one scale at the end. | Served (see "Formats in use"). |
 | 2. Block f32 | `I8-H<b>-B<b>F` | One f32 scale per row per K-block. | An f32 fold per block. | Design. |
 | 3. Block e8m0 | `I8-H<b>-B<b>E` | One power-of-two scale per row per K-block. At b = 32 this is rotated MXINT8. | An f32 fold per block. | Design. |
 | 4. Two-level | `I8-H<b>-L<b>X<ux>W<uw>` | One f32 scale per row, times a power-of-two offset per K-block. | An int32 shift-add per block, one scale at the end. | Design. The benchmark also fixes ux and uw. |
