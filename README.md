@@ -293,7 +293,8 @@ The correctness tests use these bounds:
 | `src/root.zig` | the entry points, the shape limits, the kernel cache, and the machine key |
 | `src/tune.zig` | the tuning table, its choice rule, and the candidate configs |
 | `src/kernels/gemm.metal`, `src/kernels/reduce.metal` | the library's GEMM kernel, and the split-K pass that adds its K slices |
-| `src/kernels/header.metal`, `src/sources.zig` | the kernels' header (the tensor ops include), and the embedded Metal texts |
+| `src/mpp.metal`, `src/sources.zig` | the one header of every tensor-op kernel (the tensor ops include and the held-element rule: `tnx_held`, `tnx_held_mask`, `TNX_FOR_HELD`), and the embedded Metal texts |
+| `src/mpp_layout.zig`, `src/mpp_layout.metal` | the layout test: every launched (descriptor, simdgroups, types) against this OS's MPP map |
 | `src/gather/` | the gathered MoE GEMMs (`gather.zig`, seven .metal files) and their float64 tests (`reference.zig`) |
 | `src/w8a8/` | the W8A8 int8 tile GEMM and its epilogues |
 | `src/digests.txt`, `src/digests.zig` | the kernel texts' sha256 and their test |

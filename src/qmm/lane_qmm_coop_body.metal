@@ -6,7 +6,7 @@
     auto b = tB.slice(g * GS, n0);
 #endif
     op.run(a, b, P);
-    for (int i = 0; i < CAP; i++) {
+    TNX_FOR_HELD_IN_V(hm, CAP, i) {
 #if TILED
       const vec<bfloat, 2> sb = as_type<vec<bfloat, 2>>(((const device uint*)(g < KG / 2 ? ST : BT))[size_t(g % (KG / 2)) * NTOT + R0 + n0 + ecol[i]]);
 #else
@@ -29,7 +29,7 @@
       if (TMR > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   if (slice == 0)
-    for (int i = 0; i < CAP; i++) {
+    TNX_FOR_HELD_IN_V(hm, CAP, i) {
       const int m = rb + erow[i], n = n0 + ecol[i];
-      if (m < M) Y[m * N + n] = static_cast<bfloat>(C[i]);
+      if (m < M) Y[m * N + n] = static_cast<bfloat>(over ? TNX_NAN : C[i]);
     }

@@ -21,6 +21,9 @@ test "gpu-nax: gemm bf16 correct" {
 test "gpu-nax: bmm bf16 correct" {
     try nax.batched_f64.correctness();
 }
+test "gpu-nax: mpp layout: every launched matmul2d op's destination map on this OS: the used elements are its M x N outputs once each, the capacity fits the kernel's CAP, a second destination type has the same map, the SwiGLU and 16x32x16 fragment hand layouts are MPP's; a duplicated coordinate, a short CAP, a late SwiGLU run and a swapped fragment map fail" {
+    try nax.mpp_layout.testLayouts();
+}
 
 // The gathers' tests (src/gather/gather.zig, by name).
 test "gpu-nax: gather: staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one" {

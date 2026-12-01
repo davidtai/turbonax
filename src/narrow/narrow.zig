@@ -12,7 +12,7 @@ const mlx = sdk.mlx;
 const A = mlx.mlx_array;
 
 /// The tensor ops' header (Metal Performance Primitives), and the kernel.
-pub const HEADER = @embedFile("../w8a8/mpp_tensor_ops.metal");
+pub const HEADER = @embedFile("../mpp.metal");
 pub const SOURCE = @embedFile("gemm_n32.metal");
 /// The columns the kernel's layout serves, and the K step it needs (8 simdgroups x 32).
 pub const n: c_int = 32;

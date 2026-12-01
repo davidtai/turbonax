@@ -52,7 +52,7 @@ fn naxHere() bool {
 
 /// `#include` for the tensor-op primitives; the JIT compiles at Metal 4 on a
 /// macOS 26 host, which is the only place `formFor` lets this route run.
-pub const HEADER = kernelSource("mpp_tensor.metal");
+pub const HEADER = kernelSource("../mpp.metal");
 
 /// 9..16 activation rows, one 64-column block per threadgroup: simdgroups
 /// (0, 1) take its low 32 columns and (2, 3) its high 32, each pair splitting

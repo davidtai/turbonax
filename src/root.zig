@@ -78,6 +78,8 @@ pub const lane_qmm = @import("qmm/lane_qmm.zig");
 pub const vqmm_nax = @import("linear/vqmm_nax.zig");
 /// The 2-bit few-row NAX GEMM of Prism packs at verify widths 6 to 16 (src/qmm/).
 pub const qmv_nax2 = @import("qmm/qmv_nax2.zig");
+/// The MPP layout test: every launched (descriptor, simdgroups, types) against this OS's MPP map (src/mpp.metal's rule).
+pub const mpp_layout = @import("mpp_layout.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

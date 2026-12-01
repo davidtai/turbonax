@@ -11,7 +11,7 @@ tensor<device int8_t, dextents<int, 2>, tensor_inline> B((device int8_t*)wq + (s
 auto a0 = A.template slice<64, BM>(0, 0);
 auto b0 = B.template slice<64, BN>(0, 0);
 auto cT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
-for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0;
+TNX_FOR_HELD_V(cT, i) cT[i] = 0;
 for (int k0 = 0; k0 < K; k0 += 64) {
   auto a = A.template slice<64, BM>(k0, 0);
   auto b = B.template slice<64, BN>(k0, 0);

@@ -26,7 +26,7 @@ const TILES_PER_GROUP: c_int = 16;
 /// Simdgroups a TAIL threadgroup loads its gathered key/value tiles with (the first alone computes).
 const TAIL_SG: c_int = 4;
 
-pub const HEADER = kernelSource("mpp_tensor_ops.metal");
+pub const HEADER = kernelSource("../mpp.metal");
 
 // The committed prefix's whole tiles [0, L), every window row seeing all of them.
 pub const PARTIAL = kernelSource("lane_attn_partial.metal");

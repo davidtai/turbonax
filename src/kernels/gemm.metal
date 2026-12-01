@@ -13,7 +13,9 @@
 //              stores its slice's raw sums (TACC) to y[slice * M + m, n], and kernels/reduce.metal adds the slices and
 //              applies the epilogue.
 // The grid is padded to whole groups (blocks); a threadgroup past the last tile returns at once. A tile past M or N
-// (an edge tile) stores element by element; a full tile stores through the destination tensor.
+// (an edge tile) stores element by element; a full tile stores through the destination tensor. Every read of a
+// destination element as an output or a coordinate follows src/mpp.metal's rule (TNX_FOR_HELD: MPP may leave elements
+// of a thread unused).
 using namespace mpp::tensor_ops;
 const int M = x_shape[0];
 constexpr int TN = (N + BN - 1) / BN;
@@ -74,6 +76,10 @@ matmul2d<desc, execution_simdgroups<NSG>> op;
 auto a0 = tA.template slice<FB, BM>(0, 0);
 auto b0 = tB.template slice<FB, BN>(0, 0);
 auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+// The used elements of the op's destinations (c0, c1, and the T or TPART ones below share its map: src/mpp_layout.zig);
+// a capacity past CAP poisons the outputs (src/mpp.metal).
+bool over = false;
+const ulong hm = tnx_held_mask<CAP>(c0, over);
 #if PING
 auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
 #endif
@@ -111,25 +117,22 @@ for (int i = 0; i < CAP; ++i) acc[i] = 0;
     TNX_STAGE_W(g) \
   } while (0)
 #if FOLD == 1 && WROW
-#define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] = metal::fma(float(c[i_]), sx[p_][ids_[1]], acc[i_])
+#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] = metal::fma(float(c[i_]), sx[p_][r_], acc[i_])
 #elif FOLD == 1
 // The scale product flushed to zero below 2^-126 (the standard's rule), whatever the GPU does with subnormals.
-#define TNX_FOLD_ONE(c, i_, ids_, p_) do { \
-    const float sp_ = sx[p_][ids_[1]] * sw[p_][ids_[0]]; \
+#define TNX_FOLD_ONE(c, i_, r_, n_, p_) do { \
+    const float sp_ = sx[p_][r_] * sw[p_][n_]; \
     acc[i_] = metal::fma(float(c[i_]), abs(sp_) < FLT_MIN ? 0.0f * sp_ : sp_, acc[i_]); \
   } while (0)
 #elif WROW
-#define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] += c[i_] * int(1u << uint(sx[p_][ids_[1]]))
+#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] += c[i_] * int(1u << uint(sx[p_][r_]))
 #else
-#define TNX_FOLD_ONE(c, i_, ids_, p_) acc[i_] += c[i_] * int(1u << (uint(sx[p_][ids_[1]]) + uint(sw[p_][ids_[0]])))
+#define TNX_FOLD_ONE(c, i_, r_, n_, p_) acc[i_] += c[i_] * int(1u << (uint(sx[p_][r_]) + uint(sw[p_][n_])))
 #endif
 #define TNX_FOLD(c, g) do { \
     const int p_ = (g) & 1; \
     _Pragma("clang loop unroll(full)") \
-    for (uint16_t i_ = 0; i_ < CAP; ++i_) { \
-      const auto ids_ = c.get_multidimensional_index(i_); \
-      TNX_FOLD_ONE(c, i_, ids_, p_); \
-    } \
+    TNX_FOR_HELD_IN(hm, CAP, c, i_, r_, n_) TNX_FOLD_ONE(c, i_, r_, n_, p_); \
   } while (0)
 #define TNX_RUN(c, g) do { auto sa_ = tA.template slice<FB, BM>((g) * FB, 0); auto sb_ = tB.template slice<FB, BN>((g) * FB, 0); op.run(sa_, sb_, c); } while (0)
 TNX_STAGE(0);
@@ -164,43 +167,52 @@ typedef float TPART;
 typedef int32_t TPART;
 #endif
 auto pT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), TPART>();
-for (uint16_t i = 0; i < CAP; ++i) pT[i] = acc[i];
+#pragma clang loop unroll(full)
+TNX_FOR_HELD_IN_V(hm, CAP, i) pT[i] = acc[i];
+// A capacity past CAP: every partial poisoned (NaN for f32; INT_MIN for int32, which has no NaN).
+#if FOLD == 1
+if (over) TNX_FOR_HELD_V(pT, i) pT[i] = TNX_NAN;
+#else
+if (over) TNX_FOR_HELD_V(pT, i) pT[i] = as_type<int32_t>(0x80000000u);
+#endif
 const size_t base = size_t(ks) * size_t(M) * N;
 if (rows == BM && cols == BN) {
   tensor<device TPART, dextents<int32_t, 2>, tensor_inline> tP((device TPART*)y + base + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
   pT.store(tP);
 } else {
-  for (uint16_t i = 0; i < CAP; ++i) {
-    auto ids = pT.get_multidimensional_index(i);
-    const int n = n0 + int(ids[0]);
-    const int m = m0 + int(ids[1]);
+  TNX_FOR_HELD(pT, i, r, c) {
+    const int n = n0 + c;
+    const int m = m0 + r;
     if (m < M && n < N) ((device TPART*)y)[base + size_t(m) * N + n] = pT[i];
   }
 }
 #else
 auto dT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), T>();
-for (uint16_t i = 0; i < CAP; ++i) {
 #if FOLD == 1 && !WROW
-  dT[i] = T(acc[i]);
+#pragma clang loop unroll(full)
+TNX_FOR_HELD_IN_V(hm, CAP, i) dT[i] = T(acc[i]);
 #elif FOLD == 1
-  auto ids = dT.get_multidimensional_index(i);
-  const int n = min(n0 + int(ids[0]), N - 1);
+#pragma clang loop unroll(full)
+TNX_FOR_HELD_IN(hm, CAP, dT, i, r, c) {
+  const int n = min(n0 + c, N - 1);
   dT[i] = T(acc[i] * TNX_SC(ws[n]));
-#else
-  auto ids = dT.get_multidimensional_index(i);
-  const int n = min(n0 + int(ids[0]), N - 1);
-  const int m = min(m0 + int(ids[1]), M - 1);
-  dT[i] = T(float(acc[i]) * xs[m] * ws[n]);
-#endif
 }
+#else
+#pragma clang loop unroll(full)
+TNX_FOR_HELD_IN(hm, CAP, dT, i, r, c) {
+  const int n = min(n0 + c, N - 1);
+  const int m = min(m0 + r, M - 1);
+  dT[i] = T(float(acc[i]) * xs[m] * ws[n]);
+}
+#endif
+if (over) TNX_FOR_HELD_V(dT, i) dT[i] = T(TNX_NAN);
 if (rows == BM && cols == BN) {
   tensor<device T, dextents<int32_t, 2>, tensor_inline> tC((device T*)y + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
   dT.store(tC);
 } else {
-  for (uint16_t i = 0; i < CAP; ++i) {
-    auto ids = dT.get_multidimensional_index(i);
-    const int n = n0 + int(ids[0]);
-    const int m = m0 + int(ids[1]);
+  TNX_FOR_HELD(dT, i, r, c) {
+    const int n = n0 + c;
+    const int m = m0 + r;
     if (m < M && n < N) y[size_t(m) * N + n] = dT[i];
   }
 }
@@ -220,7 +232,7 @@ matmul2d<desc, execution_simdgroups<NSG>> op;
 auto a0 = tA.template slice<BK, BM>(0, 0);
 auto b0 = tB.template slice<BK, BN>(0, 0);
 auto cT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), TACC>();
-for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0;
+TNX_FOR_HELD_V(cT, i) cT[i] = 0;
 for (int kb = 0; kb < KL / BK; ++kb) {
   auto sa = tA.template slice<BK, BM>(kb * BK, 0);
   auto sb = tB.template slice<BK, BN>(kb * BK, 0);
@@ -237,32 +249,29 @@ if (rows == BM && cols == BN) {
   tensor<device TACC, dextents<int32_t, 2>, tensor_inline> tP((device TACC*)y + base + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
   cT.store(tP);
 } else {
-  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-    auto ids = cT.get_multidimensional_index(i);
-    const int n = n0 + int(ids[0]);
-    const int m = m0 + int(ids[1]);
+  TNX_FOR_HELD(cT, i, r, c) {
+    const int n = n0 + c;
+    const int m = m0 + r;
     if (m < M && n < N) ((device TACC*)y)[base + size_t(m) * N + n] = cT[i];
   }
 }
 #else
-for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
 #if INT8
-  auto ids = cT.get_multidimensional_index(i);
-  const int n = min(n0 + int(ids[0]), N - 1);
-  const int m = min(m0 + int(ids[1]), M - 1);
+TNX_FOR_HELD(cT, i, r, c) {
+  const int n = min(n0 + c, N - 1);
+  const int m = min(m0 + r, M - 1);
   dT[i] = T(float(cT[i]) * xs[m] * ws[n]);
-#else
-  dT[i] = T(cT[i]);
-#endif
 }
+#else
+TNX_FOR_HELD_V(cT, i) dT[i] = T(cT[i]);
+#endif
 if (rows == BM && cols == BN) {
   tensor<device T, dextents<int32_t, 2>, tensor_inline> tC((device T*)y + size_t(m0) * N + n0, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, N}));
   dT.store(tC);
 } else {
-  for (uint16_t i = 0; i < dT.get_capacity(); ++i) {
-    auto ids = dT.get_multidimensional_index(i);
-    const int n = n0 + int(ids[0]);
-    const int m = m0 + int(ids[1]);
+  TNX_FOR_HELD(dT, i, r, c) {
+    const int n = n0 + c;
+    const int m = m0 + r;
     if (m < M && n < N) y[size_t(m) * N + n] = dT[i];
   }
 }

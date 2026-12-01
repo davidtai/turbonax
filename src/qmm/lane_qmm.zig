@@ -26,7 +26,7 @@ inline fn kernelSource(comptime name: []const u8) @TypeOf(@embedFile(name)) {
 
 pub const MAX_ROWS = 128;
 
-pub const HEADER = kernelSource("mpp_tensor_ops.metal");
+pub const HEADER = kernelSource("../mpp.metal");
 
 // XS (a row's sum over a group) is summed in the kernel in a fixed order per
 // row: lane 2r + h adds half h of row r, and the two halves join low + high.
