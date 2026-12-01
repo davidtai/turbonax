@@ -83,6 +83,12 @@ test "gpu-nax: gemmI8Block: HINT8 (B256F) and B / B/R folds (b 32, 64, 128, 256)
 test "gpu-nax: quantizeI8: HINT8 and every benchmark arm's quantizer (H<h> rotation, F) at K 1152, 2304 and 3072 on both sides, bf16 and f32 in, gives the oracle's codes and scales bit for bit; the reference unrotated fails; the refusals" {
     try nax.suite.quantCorrectness();
 }
+test "hint8_gemv: f64 reference and orthogonality oracle" {
+    try nax.hint8_gemv.suite.hostOracle();
+}
+test "gpu-nax: hint8_gemv" {
+    try nax.suite.gemvHint8Correctness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

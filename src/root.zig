@@ -37,6 +37,8 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
+/// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal) (src/w8a8/hint8_gemv.zig).
+pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8/w8a8_block_f64.zig");
@@ -503,6 +505,21 @@ fn signTable(k: c_int) !mlx.mlx_array {
     sign_tables[n_sign_tables] = .{ .k = k, .a = arr };
     n_sign_tables += 1;
     return arr;
+}
+
+// ── HINT8 decode GEMV (M = 1..16) ──
+
+/// Why `gemvHint8` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return hint8_gemv.refusal(x, wq, ws, out);
+}
+
+/// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal): rotates `x [M, K]` (bf16 or f32) in f32
+/// without quantizing activations, then multiplies against pre-rotated HINT8 weights `wq [N, K]` int8 and
+/// scales `ws` (`[K / B, N]` or `[N]` f32) to `y [M, N]` (`out`: bf16, f16 or f32). Refuses by name
+/// (`refusalGemvHint8`) with `error.TurboNaxBadShape`.
+pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8(x, wq, ws, out, s);
 }
 
 // ── the kernel of each (kind, config), made once a process ──

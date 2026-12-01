@@ -662,3 +662,9 @@ pub fn quantCorrectness() !void {
     }
     try std.testing.expect(ok);
 }
+
+/// Native HINT8 decode GEMV (`gemvHint8`) against float64 reference across M = 1, 4, 8 (plus 16 and edge),
+/// K = 64, 128, 1152, 2304, 3072, N = 64, 1024, 2304, bf16/f32 inputs and outputs, with planted corruptions and refusals.
+pub fn gemvHint8Correctness() !void {
+    return lib.hint8_gemv.suite.gemvHint8Correctness();
+}

@@ -1,0 +1,682 @@
+//! Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal): rotates `x [M, K]` (bf16 or f32) in f32 via
+//! `splitmix64` signs + radix-2 FWHT (`invSqrt(H_BLK)`) without quantizing activations, then streams pre-rotated
+//! HINT8 weights `wq [N, K]` int8 via coalesced `uint4` loads and multiplies by `ws` (`[K / B, N]` f32 block-major,
+//! or `[N]` f32 when `B == K`).
+//!
+//! Imports from the consumer's `sdk`: `mlx`, `mlx_device`.
+
+const std = @import("std");
+const sdk = @import("sdk");
+const mlx = sdk.mlx;
+const bf64 = @import("w8a8_block_f64.zig");
+const host = @import("../host.zig");
+const arrays = @import("../arrays.zig");
+
+pub const SOURCE = @embedFile("hint8_gemv.metal");
+const SRC_STEP1: [*:0]const u8 = "#define HINT8_STEP 1\n" ++ SOURCE;
+const SRC_STEP2: [*:0]const u8 = "#define HINT8_STEP 2\n" ++ SOURCE;
+
+pub const max_m: c_int = 16;
+pub const max_k: c_int = 65536;
+
+var rot_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+    const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const kern = mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, "", true, false);
+    if (kern.ctx == null) return error.TurboNaxKernelRefused;
+    return kern;
+}
+
+fn rotKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
+    const slot = &rot_kernels[@intFromBool(f32_in)];
+    if (slot.*) |kern| return kern;
+    const kern = try newKernel(if (f32_in) "tnx_hint8_rot_f32" else "tnx_hint8_rot_bf16", &.{"x"}, &.{"x_rot"}, SRC_STEP1);
+    slot.* = kern;
+    return kern;
+}
+
+fn gemvKernel() !mlx.mlx_fast_metal_kernel {
+    if (gemv_kernel) |kern| return kern;
+    const kern = try newKernel("tnx_hint8_gemv", &.{ "x_rot", "wq", "ws" }, &.{"y"}, SRC_STEP2);
+    gemv_kernel = kern;
+    return kern;
+}
+
+/// Why `gemvHint8` refuses a call, or null when it takes it.
+pub fn refusal(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    const xs = mlx.getShape(x);
+    const wqs = mlx.getShape(wq);
+    if (xs.len != 2 or wqs.len != 2 or xs[1] != wqs[1]) return "x and wq must be [M, K] and [N, K]";
+    const m = xs[0];
+    const n = wqs[0];
+    const k = xs[1];
+    if (m < 1 or m > max_m) return "M must be 1 to 16";
+    if (n < 1) return "N must be at least 1";
+    if (k < 64 or @rem(k, 64) != 0 or k > max_k) return "K must be a multiple of 64 from 64 to 65536";
+    const f = bf64.Format.hint8(@intCast(k)) orelse return "K has no HINT8 format";
+    if (f.h != 64 and f.h != 128 and f.h != 256) return "HINT8 block size must be 64, 128 or 256";
+    const xdt = mlx.mlx_array_dtype(x);
+    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
+    if (mlx.mlx_array_dtype(wq) != .int8) return "wq must be int8";
+    if (mlx.mlx_array_dtype(ws) != .float32) return "ws must be f32";
+    const wss = mlx.getShape(ws);
+    switch (f.scale) {
+        .row => {
+            if (wss.len != 1 or wss[0] != n) return "ws must be [N] when K <= 256";
+        },
+        .block => {
+            const nb = @divExact(k, @as(c_int, @intCast(f.b)));
+            if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [K / B, N]";
+        },
+    }
+    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
+    return null;
+}
+
+fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const kern = try rotKernel(mlx.mlx_array_dtype(x) == .float32);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, .float32));
+    const nb = @divExact(k, h_blk);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(nb + 3, 4) * 128, m, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H_BLK", h_blk));
+    const invb: u32 = @bitCast(bf64.invSqrt(@intCast(h_blk)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INVB", @bitCast(invb)));
+    const ins = [_]mlx.mlx_array{x};
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var x_rot = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(x_rot);
+    try mlx.check(mlx.mlx_vector_array_get(&x_rot, ov, 0));
+    return x_rot;
+}
+
+fn runGemv(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, h_blk: c_int, is_row: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const kern = try gemvKernel();
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + 7, 8) * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B_BLK", h_blk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IS_ROW", is_row));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out));
+    const ins = [_]mlx.mlx_array{ x_rot, wq, ws };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
+/// Native HINT8 decode GEMV (`M = 1..16`): `x` [M, K] bf16 or f32 (unrotated), `wq` [N, K] int8 (pre-rotated HINT8
+/// codes), `ws` [K / B, N] f32 (or [N] f32 when `K == B`); `out` bf16, f16 or f32. The caller frees the returned array.
+pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusal(x, wq, ws, out)) |why| {
+        std.debug.print("turbonax: gemvHint8 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x);
+    const wqs = mlx.getShape(wq);
+    const m = xs[0];
+    const n = wqs[0];
+    const k = xs[1];
+    const f = bf64.Format.hint8(@intCast(k)).?;
+    const h_blk: c_int = @intCast(f.h);
+    const is_row: c_int = @intFromBool(f.scale == .row);
+    const x_rot = try rotateX(x, m, k, h_blk, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return runGemv(x_rot, wq, ws, m, n, h_blk, is_row, out, s);
+}
+
+// ── MLX-free host oracle & GPU correctness tests ──
+
+fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    std.debug.print("[mlx] {s}\n", .{std.mem.span(text)});
+}
+
+fn fwht64(row: []f64, h: u32) void {
+    const hh: usize = h;
+    var base: usize = 0;
+    while (base < row.len) : (base += hh) {
+        const blk = row[base..][0..hh];
+        var bit: usize = 1;
+        while (bit < hh) : (bit <<= 1) {
+            for (0..hh) |idx| {
+                if (idx & bit != 0) continue;
+                const p = blk[idx];
+                const r = blk[idx + bit];
+                blk[idx] = p + r;
+                blk[idx + bit] = p - r;
+            }
+        }
+    }
+    const c = 1.0 / @sqrt(@as(f64, @floatFromInt(h)));
+    for (row) |*v| v.* *= c;
+}
+
+/// Forward H_h * D in float64.
+fn rotateRowF64(row: []f64, h: u32, with_signs: bool) void {
+    if (with_signs) {
+        for (row, 0..) |*v, idx| v.* *= bf64.sign(idx);
+    }
+    fwht64(row, h);
+}
+
+/// Inverse (H_h * D)^T = D * H_h in float64.
+fn unrotateRowF64(row: []f64, h: u32) void {
+    fwht64(row, h);
+    for (row, 0..) |*v, idx| v.* *= bf64.sign(idx);
+}
+
+fn fillNormalBf16F32(buf: []f32, seed: u64, as_bf16: bool) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    for (buf) |*v| {
+        const val = rng.floatNorm(f32);
+        v.* = if (as_bf16) host.bf16Value(host.bf16Bits(val)) else val;
+    }
+}
+
+const RefVals = struct {
+    ref: []f64,
+    mag: []f64,
+
+    fn deinit(rv: *RefVals, a: std.mem.Allocator) void {
+        a.free(rv.ref);
+        a.free(rv.mag);
+    }
+};
+
+fn computeF64Ref(a: std.mem.Allocator, f: bf64.Format, x_vals: []const f32, m: usize, wq: *const bf64.Quant) !RefVals {
+    const k = wq.k;
+    const n = wq.rows;
+    const ref = try a.alloc(f64, m * n);
+    errdefer a.free(ref);
+    const mag = try a.alloc(f64, m * n);
+    errdefer a.free(mag);
+    const x_rot = try a.alloc(f64, m * k);
+    defer a.free(x_rot);
+    for (0..m) |mi| {
+        const dst = x_rot[mi * k ..][0..k];
+        const src = x_vals[mi * k ..][0..k];
+        for (dst, src) |*d, v| d.* = v;
+        rotateRowF64(dst, f.h, true);
+    }
+    const nb = wq.nb;
+    const bsize = wq.b;
+    const V = 8;
+    for (0..m) |mi| {
+        const xr = x_rot[mi * k ..][0..k];
+        for (0..n) |ni| {
+            const wr = wq.q[ni * k ..][0..k];
+            var acc: f64 = 0;
+            var msum: f64 = 0;
+            for (0..nb) |bi| {
+                const ws_val: f64 = wq.scaleAt(ni, bi);
+                var bacc: @Vector(V, f64) = @splat(0);
+                var bmag: @Vector(V, f64) = @splat(0);
+                var c: usize = 0;
+                const off = bi * bsize;
+                while (c + V <= bsize) : (c += V) {
+                    const xv: @Vector(V, f64) = xr[off + c ..][0..V].*;
+                    const qv: @Vector(V, i8) = wr[off + c ..][0..V].*;
+                    var wv: @Vector(V, f64) = undefined;
+                    inline for (0..V) |vi| wv[vi] = @floatFromInt(qv[vi]);
+                    const prod = xv * wv;
+                    bacc += prod;
+                    bmag += @abs(prod);
+                }
+                acc += @reduce(.Add, bacc) * ws_val;
+                msum += @reduce(.Add, bmag) * @abs(ws_val);
+            }
+            ref[mi * n + ni] = acc;
+            mag[mi * n + ni] = msum;
+        }
+    }
+    return .{ .ref = ref, .mag = mag };
+}
+
+fn relL2(got: []const f64, ref: []const f64) f64 {
+    var err_sq: f64 = 0;
+    var ref_sq: f64 = 0;
+    for (got, ref) |g, r| {
+        const d = g - r;
+        err_sq += d * d;
+        ref_sq += r * r;
+    }
+    return if (ref_sq > 0) @sqrt(err_sq / ref_sq) else @sqrt(err_sq);
+}
+
+fn runHostOracle() !void {
+    const ta = std.testing.allocator;
+    const ks = [_]usize{ 64, 128, 256, 1152, 2304, 3072 };
+    const m: usize = 4;
+    const n: usize = 8;
+
+    for (ks, 0..) |k, ki| {
+        const f = bf64.Format.hint8(k) orelse return error.InvalidHint8K;
+        const x_vals = try ta.alloc(f32, m * k);
+        defer ta.free(x_vals);
+        const w_orig = try ta.alloc(f32, n * k);
+        defer ta.free(w_orig);
+        fillNormalBf16F32(x_vals, 0xA100 + ki, true);
+        fillNormalBf16F32(w_orig, 0xB200 + ki, false);
+
+        var wq = try bf64.quantize(ta, f, .w, w_orig, n, k, true);
+        defer wq.deinit(ta);
+
+        // Unrotated dequantized weight in f64: D * H_h * (s_w * q_w).
+        const w_deq = try ta.alloc(f64, n * k);
+        defer ta.free(w_deq);
+        for (0..n) |ni| {
+            const row_deq = w_deq[ni * k ..][0..k];
+            for (0..k) |ci| {
+                const bi = ci / wq.b;
+                row_deq[ci] = @as(f64, @floatFromInt(wq.q[ni * k + ci])) * wq.scaleAt(ni, bi);
+            }
+            unrotateRowF64(row_deq, f.h);
+        }
+
+        // Unrotated dot product x . w_dequant in f64, and unquantized x . w_orig in f64.
+        const dot_unrot = try ta.alloc(f64, m * n);
+        defer ta.free(dot_unrot);
+        const dot_orig = try ta.alloc(f64, m * n);
+        defer ta.free(dot_orig);
+        for (0..m) |mi| {
+            for (0..n) |ni| {
+                var s_deq: f64 = 0;
+                var s_orig: f64 = 0;
+                for (0..k) |ci| {
+                    const xv: f64 = x_vals[mi * k + ci];
+                    s_deq += xv * w_deq[ni * k + ci];
+                    s_orig += xv * @as(f64, w_orig[ni * k + ci]);
+                }
+                dot_unrot[mi * n + ni] = s_deq;
+                dot_orig[mi * n + ni] = s_orig;
+            }
+        }
+
+        // Exact f64 rotated dot product: (H_h D x) . (s_w * q_w).
+        var rv_f64 = try computeF64Ref(ta, f, x_vals, m, &wq);
+        defer rv_f64.deinit(ta);
+        const l2_ortho = relL2(rv_f64.ref, dot_unrot);
+        try std.testing.expect(l2_ortho < 1e-12);
+
+        // f32 rotated dot product (matching kernel's f32 rotation precision).
+        const dot_rot_f32 = try ta.alloc(f64, m * n);
+        defer ta.free(dot_rot_f32);
+        const x_rot32 = try ta.alloc(f32, k);
+        defer ta.free(x_rot32);
+        for (0..m) |mi| {
+            @memcpy(x_rot32, x_vals[mi * k ..][0..k]);
+            bf64.rotateRow(x_rot32, f.h);
+            for (0..n) |ni| {
+                var acc: f64 = 0;
+                for (0..wq.nb) |bi| {
+                    var bsum: f64 = 0;
+                    const off = bi * wq.b;
+                    for (0..wq.b) |ci| {
+                        bsum += @as(f64, x_rot32[off + ci]) * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
+                    }
+                    acc += bsum * wq.scaleAt(ni, bi);
+                }
+                dot_rot_f32[mi * n + ni] = acc;
+            }
+        }
+        const l2_f32 = relL2(dot_rot_f32, dot_unrot);
+        const l2_orig = relL2(dot_rot_f32, dot_orig);
+        try std.testing.expect(l2_f32 < 1e-5);
+        try std.testing.expect(l2_orig < 0.02);
+
+        // Planted corruptions at K = 2304 (block-scaled) and K = 128 (row-scaled).
+        if (k == 2304 or k == 128) {
+            const bad = try ta.alloc(f64, m * n);
+            defer ta.free(bad);
+
+            // 1. Planted sign corruption: drop splitmix64 signs on x rotation.
+            const x_nosign = try ta.alloc(f64, k);
+            defer ta.free(x_nosign);
+            for (0..m) |mi| {
+                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
+                rotateRowF64(x_nosign, f.h, false);
+                for (0..n) |ni| {
+                    var acc: f64 = 0;
+                    for (0..wq.nb) |bi| {
+                        var bsum: f64 = 0;
+                        const off = bi * wq.b;
+                        for (0..wq.b) |ci| bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
+                        acc += bsum * wq.scaleAt(ni, bi);
+                    }
+                    bad[mi * n + ni] = acc;
+                }
+            }
+            try std.testing.expect(relL2(bad, dot_unrot) > 0.5);
+
+            // 2. Planted scale corruption: wrong block / row scale index.
+            for (0..m) |mi| {
+                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
+                rotateRowF64(x_nosign, f.h, true);
+                for (0..n) |ni| {
+                    var acc: f64 = 0;
+                    for (0..wq.nb) |bi| {
+                        var bsum: f64 = 0;
+                        const off = bi * wq.b;
+                        for (0..wq.b) |ci| bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
+                        const wrong_s = if (wq.nb > 1) wq.scaleAt(ni, (bi + 1) % wq.nb) else wq.scaleAt((ni + 1) % n, 0);
+                        acc += bsum * wrong_s;
+                    }
+                    bad[mi * n + ni] = acc;
+                }
+            }
+            try std.testing.expect(relL2(bad, dot_unrot) > 0.1);
+
+            // 3. Planted off-by-one corruption in wq K indexing.
+            for (0..m) |mi| {
+                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
+                rotateRowF64(x_nosign, f.h, true);
+                for (0..n) |ni| {
+                    var acc: f64 = 0;
+                    for (0..wq.nb) |bi| {
+                        var bsum: f64 = 0;
+                        const off = bi * wq.b;
+                        for (0..wq.b) |ci| {
+                            const shifted = (off + ci + 1) % k;
+                            bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + shifted]));
+                        }
+                        acc += bsum * wq.scaleAt(ni, bi);
+                    }
+                    bad[mi * n + ni] = acc;
+                }
+            }
+            try std.testing.expect(relL2(bad, dot_unrot) > 0.5);
+        }
+    }
+}
+
+const Metrics = struct {
+    rel_l2: f64,
+    max_abs: f64,
+    max_ref: f64,
+    bound_misses: usize,
+    count: usize,
+};
+
+fn evalMetrics(y: mlx.mlx_array, out_dt: mlx.mlx_dtype, rv: *const RefVals, k: usize) Metrics {
+    var err_sq: f64 = 0;
+    var ref_sq: f64 = 0;
+    var max_abs: f64 = 0;
+    var max_ref: f64 = 0;
+    var misses: usize = 0;
+    const u = std.math.pow(f64, 2, -24);
+    const out_eps: f64 = switch (out_dt) {
+        .float32 => 0.0,
+        .float16 => std.math.pow(f64, 2, -10),
+        else => std.math.pow(f64, 2, -7),
+    };
+    for (0..rv.ref.len) |idx| {
+        const got = arrays.outAt(y, out_dt, idx);
+        const r = rv.ref[idx];
+        const diff = @abs(got - r);
+        err_sq += diff * diff;
+        ref_sq += r * r;
+        max_abs = @max(max_abs, diff);
+        max_ref = @max(max_ref, @abs(r));
+        const bound = 8.0 * @as(f64, @floatFromInt(k)) * u * rv.mag[idx] + out_eps * @abs(r) + 1e-6;
+        if (!(diff <= bound)) misses += 1;
+    }
+    return .{
+        .rel_l2 = if (ref_sq > 0) @sqrt(err_sq / ref_sq) else @sqrt(err_sq),
+        .max_abs = max_abs,
+        .max_ref = max_ref,
+        .bound_misses = misses,
+        .count = rv.ref.len,
+    };
+}
+
+fn checkCase(m: usize, n: usize, k: usize, x_f32: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+    const a = std.heap.c_allocator;
+    const f = bf64.Format.hint8(k) orelse return error.InvalidHint8K;
+    const x_vals = try a.alloc(f32, m * k);
+    defer a.free(x_vals);
+    const w_orig = try a.alloc(f32, n * k);
+    defer a.free(w_orig);
+    fillNormalBf16F32(x_vals, seed, !x_f32);
+    fillNormalBf16F32(w_orig, seed + 1, false);
+
+    var wq = try bf64.quantize(a, f, .w, w_orig, n, k, true);
+    defer wq.deinit(a);
+
+    var rv = try computeF64Ref(a, f, x_vals, m, &wq);
+    defer rv.deinit(a);
+
+    const x_f32_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32_arr);
+    var x_arr = x_f32_arr;
+    var x_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf16);
+    if (!x_f32) {
+        try mlx.check(mlx.mlx_astype(&x_bf16, x_f32_arr, .bfloat16, s));
+        x_arr = x_bf16;
+    }
+
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_shape_row = [_]c_int{@intCast(n)};
+    const ws_shape_blk = [_]c_int{ @intCast(wq.nb), @intCast(n) };
+    const ws_arr = if (f.scale == .row)
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_row, 1, .float32)
+    else
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_blk, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const y = try gemvHint8(x_arr, w_arr, ws_arr, out_dt, s);
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+
+    const met = evalMetrics(y, out_dt, &rv, k);
+    const l2_lim: f64 = switch (out_dt) {
+        .float32 => 1e-4,
+        .float16 => 2e-3,
+        else => 5e-3,
+    };
+    const pass = met.bound_misses == 0 and met.rel_l2 <= l2_lim;
+    const out_name = switch (out_dt) {
+        .bfloat16 => "bf16",
+        .float16 => "f16",
+        else => "f32",
+    };
+    if (!pass) {
+        std.debug.print("gpu-nax hint8_gemv {d}x{d}x{d} in={s} out={s}: rel_l2={e:.3} max_abs={e:.3} max_ref={e:.3} misses={d}/{d} -> FAIL\n", .{
+            m, n, k, if (x_f32) "f32" else "bf16", out_name, met.rel_l2, met.max_abs, met.max_ref, met.bound_misses, met.count,
+        });
+    }
+    return pass;
+}
+
+fn checkPlantsAndRefusals(s: mlx.mlx_stream) !bool {
+    const a = std.heap.c_allocator;
+    var ok = true;
+
+    // Planted corruptions on GPU at M = 4, N = 64, K = 2304.
+    {
+        const m: usize = 4;
+        const n: usize = 64;
+        const k: usize = 2304;
+        const f = bf64.Format.hint8(k).?;
+        const x_vals = try a.alloc(f32, m * k);
+        defer a.free(x_vals);
+        const w_orig = try a.alloc(f32, n * k);
+        defer a.free(w_orig);
+        fillNormalBf16F32(x_vals, 0xC100, true);
+        fillNormalBf16F32(w_orig, 0xC200, false);
+
+        var wq = try bf64.quantize(a, f, .w, w_orig, n, k, true);
+        defer wq.deinit(a);
+        var rv = try computeF64Ref(a, f, x_vals, m, &wq);
+        defer rv.deinit(a);
+
+        const x_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_arr);
+        const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k);
+        defer _ = mlx.mlx_array_free(w_arr);
+        const ws_arr = mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{ @intCast(wq.nb), @intCast(n) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ws_arr);
+
+        // Plant 1: x rows shifted by 1.
+        const x_shift = try a.alloc(f32, m * k);
+        defer a.free(x_shift);
+        @memcpy(x_shift[0 .. (m - 1) * k], x_vals[k..]);
+        @memcpy(x_shift[(m - 1) * k ..], x_vals[0..k]);
+        const xs_arr = mlx.mlx_array_new_data(x_shift.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(xs_arr);
+        const y_p1 = try gemvHint8(xs_arr, w_arr, ws_arr, .float32, s);
+        defer _ = mlx.mlx_array_free(y_p1);
+        try mlx.check(mlx.mlx_array_eval(y_p1));
+        const m1 = evalMetrics(y_p1, .float32, &rv, k);
+        ok = ok and (m1.rel_l2 > 0.5);
+
+        // Plant 2: scales shifted by 1 block.
+        const ws_shift = try a.alloc(f32, wq.s.len);
+        defer a.free(ws_shift);
+        @memcpy(ws_shift[0 .. (wq.nb - 1) * n], wq.s[n..]);
+        @memcpy(ws_shift[(wq.nb - 1) * n ..], wq.s[0..n]);
+        const wss_arr = mlx.mlx_array_new_data(ws_shift.ptr, &[_]c_int{ @intCast(wq.nb), @intCast(n) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wss_arr);
+        const y_p2 = try gemvHint8(x_arr, w_arr, wss_arr, .float32, s);
+        defer _ = mlx.mlx_array_free(y_p2);
+        try mlx.check(mlx.mlx_array_eval(y_p2));
+        const m2 = evalMetrics(y_p2, .float32, &rv, k);
+        ok = ok and (m2.rel_l2 > 0.1);
+
+        // Plant 3: unrotated weights (rotate = false).
+        var wq_unrot = try bf64.quantize(a, f, .w, w_orig, n, k, false);
+        defer wq_unrot.deinit(a);
+        const wu_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq_unrot.q), n, k);
+        defer _ = mlx.mlx_array_free(wu_arr);
+        const wsu_arr = mlx.mlx_array_new_data(wq_unrot.s.ptr, &[_]c_int{ @intCast(wq_unrot.nb), @intCast(n) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wsu_arr);
+        const y_p3 = try gemvHint8(x_arr, wu_arr, wsu_arr, .float32, s);
+        defer _ = mlx.mlx_array_free(y_p3);
+        try mlx.check(mlx.mlx_array_eval(y_p3));
+        const m3 = evalMetrics(y_p3, .float32, &rv, k);
+        ok = ok and (m3.rel_l2 > 0.5);
+    }
+
+    // Refusal checks by name.
+    {
+        const zeros_f32 = try a.alloc(f32, 17 * 1152);
+        defer a.free(zeros_f32);
+        @memset(zeros_f32, 0);
+        const zeros_i8 = try a.alloc(u8, 64 * 1152);
+        defer a.free(zeros_i8);
+        @memset(zeros_i8, 0);
+
+        const x_ok = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 4, 1152 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_ok);
+        const x_m17 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 17, 1152 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_m17);
+        const x_k100 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 4, 100 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_k100);
+        const x_i8 = arrays.array(.i8, zeros_i8[0 .. 4 * 1152], 4, 1152);
+        defer _ = mlx.mlx_array_free(x_i8);
+
+        const w_ok = arrays.array(.i8, zeros_i8[0 .. 64 * 1152], 64, 1152);
+        defer _ = mlx.mlx_array_free(w_ok);
+        const w_k100 = arrays.array(.i8, zeros_i8[0 .. 64 * 100], 64, 100);
+        defer _ = mlx.mlx_array_free(w_k100);
+        const w_f32 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 64, 1152 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(w_f32);
+
+        const ws_ok = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 9, 64 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ws_ok);
+        const ws_row = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{64}, 1, .float32);
+        defer _ = mlx.mlx_array_free(ws_row);
+
+        const x_r128 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 4, 128 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_r128);
+        const w_r128 = arrays.array(.i8, zeros_i8[0 .. 64 * 128], 64, 128);
+        defer _ = mlx.mlx_array_free(w_r128);
+        const ws_blk128 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 1, 64 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ws_blk128);
+
+        var ws_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_bf16);
+        try mlx.check(mlx.mlx_astype(&ws_bf16, ws_ok, .bfloat16, s));
+
+        ok = ok and (refusal(x_m17, w_ok, ws_ok, .bfloat16) != null);
+        ok = ok and (refusal(x_k100, w_k100, ws_row, .bfloat16) != null);
+        ok = ok and (refusal(x_i8, w_ok, ws_ok, .bfloat16) != null);
+        ok = ok and (refusal(x_ok, w_f32, ws_ok, .bfloat16) != null);
+        ok = ok and (refusal(x_ok, w_ok, ws_row, .bfloat16) != null);
+        ok = ok and (refusal(x_r128, w_r128, ws_blk128, .bfloat16) != null);
+        ok = ok and (refusal(x_ok, w_ok, ws_bf16, .bfloat16) != null);
+        ok = ok and (refusal(x_ok, w_ok, ws_ok, .int32) != null);
+        ok = ok and (refusal(x_ok, w_ok, ws_ok, .bfloat16) == null);
+        ok = ok and (refusal(x_r128, w_r128, ws_row, .float32) == null);
+    }
+
+    return ok;
+}
+
+fn runGemvHint8Correctness() !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var ok = true;
+    const ms = [_]usize{ 1, 4, 8 };
+    const ks = [_]usize{ 64, 128, 1152, 2304, 3072 };
+    const ns = [_]usize{ 64, 1024, 2304 };
+    const outs = [_]mlx.mlx_dtype{ .bfloat16, .float32 };
+
+    var idx: u64 = 0;
+    for (ms) |m| {
+        for (ks) |k| {
+            for (ns) |n| {
+                for (outs) |out_dt| {
+                    ok = (try checkCase(m, n, k, false, out_dt, 0xD000 + idx * 4, s)) and ok;
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    // f32 input coverage, M = 16 ceiling, f16 output, and edge/small-N (constant address space) coverage.
+    ok = (try checkCase(1, 64, 64, true, .float32, 0xE001, s)) and ok;
+    ok = (try checkCase(4, 1024, 1152, true, .bfloat16, 0xE002, s)) and ok;
+    ok = (try checkCase(8, 2304, 2304, true, .float32, 0xE003, s)) and ok;
+    ok = (try checkCase(16, 1024, 2304, false, .bfloat16, 0xE004, s)) and ok;
+    ok = (try checkCase(16, 64, 128, true, .float32, 0xE005, s)) and ok;
+    ok = (try checkCase(3, 200, 1152, false, .float16, 0xE006, s)) and ok;
+    ok = (try checkCase(1, 1, 64, false, .float32, 0xE007, s)) and ok;
+
+    ok = (try checkPlantsAndRefusals(s)) and ok;
+    std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals -> {s}\n", .{
+        idx, if (ok) "ok" else "FAIL",
+    });
+    try std.testing.expect(ok);
+}
+
+pub const suite = struct {
+    pub const hostOracle = runHostOracle;
+    pub const gemvHint8Correctness = runGemvHint8Correctness;
+};
