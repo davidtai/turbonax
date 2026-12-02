@@ -342,12 +342,31 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     return runGemv(x_rot, wq, ws, xs[0], wqs[0], @intCast(f.h), is_row, out, s);
 }
 
-/// Single-launch fused HINT8 decode GEMV (`M = 1..16`): rotates `x` [M, K] (bf16 or f32) in TG SRAM via `splitmix64`
-/// signs + FWHT(`h_blk`) and streams `wq` [N, K] int8 + `ws` (`[K / B, N]` or `[N]`) f32; `out` bf16, f16 or f32.
+/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x` [M, K] (bf16 or f32) via `rotateHint8X` and streams
+/// `wq` [N, K] int8 + `ws` (`[K / B, N]` or `[N]`) f32 through the zero-barrier STEP=2 kernel; `out` bf16, f16 or f32.
 /// Caller frees the returned array.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusal(x, wq, ws, out)) |why| {
         std.debug.print("turbonax: gemvHint8 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x);
+    const wqs = mlx.getShape(wq);
+    const m = xs[0];
+    const n = wqs[0];
+    const k = xs[1];
+    const f = bf64.Format.hint8(@intCast(k)).?;
+    const h_blk: c_int = @intCast(f.h);
+    const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
+    const x_rot = try rotateHint8X(x, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return runGemv(x_rot, wq, ws, m, n, h_blk, is_row, out, s);
+}
+
+/// Experimental single-launch fused HINT8 decode GEMV (`M = 1..16`, TG SRAM FWHT per B-block).
+pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusal(x, wq, ws, out)) |why| {
+        std.debug.print("turbonax: gemvHint8Fused refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
     const xs = mlx.getShape(x);
