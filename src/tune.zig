@@ -178,30 +178,41 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 16384, .cfg = .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // o_proj
     // Inkling 2 Mini, Vision, DFlash2, and lm_head across M = 16..8192+ (M5 Ultra NAX, padded and unpadded widths):
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6 (padded)
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6 (padded)
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4 (padded)
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4 (padded)
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kv
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 kv
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kv
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 k/v
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k/v
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k/v
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 k+kd/v+vd
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // inkling2 k+kd/v+vd
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 16, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 4 } }, // inkling2 kd/vd
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 kd/vd
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kd/vd
@@ -244,8 +255,9 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 sel
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 sel
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
@@ -448,12 +460,16 @@ test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R
 test "turbonax tune: every row in rows and block_rows satisfies K/split alignment and picks expected Inkling2/Vision/DFlash2 configs" {
     const F = @import("w8a8/w8a8_block_f64.zig").Format;
     for (rows) |row_entry| {
+        const rc = row_entry.cfg;
+        try std.testing.expect(rc.mode == 0 or rc.mode == 1);
+        try std.testing.expect(rc.fold == 0);
+        try std.testing.expect(rc.bm >= 16 and rc.bn >= 16 and rc.nsg >= 1 and rc.swz >= 0 and rc.swz <= 8 and rc.bk >= 16 and rc.split >= 1 and rc.split <= 16);
         if (row_entry.k > 0) {
-            try std.testing.expect(@rem(row_entry.k, row_entry.cfg.split) == 0);
-            const k_slice = @divExact(row_entry.k, row_entry.cfg.split);
+            try std.testing.expect(@rem(row_entry.k, rc.split) == 0);
+            const k_slice = @divExact(row_entry.k, rc.split);
             try std.testing.expect(@rem(k_slice, 64) == 0);
-            if (row_entry.cfg.mode == 1) {
-                try std.testing.expect(@rem(k_slice, row_entry.cfg.bk) == 0);
+            if (rc.mode == 1) {
+                try std.testing.expect(@rem(k_slice, rc.bk) == 0);
             }
         }
     }
@@ -479,26 +495,45 @@ test "turbonax tune: every row in rows and block_rows satisfies K/split alignmen
         const c32 = pick(&rows, arch, .int8, 32, w6_n, 2304);
         try std.testing.expect(c32.bm == 64 and c32.bn == 128 and c32.nsg == 4 and c32.swz == 0 and c32.split == 1);
         const c256 = pick(&rows, arch, .int8, 256, w6_n, 2304);
-        try std.testing.expect(c256.bm == 128 and c256.bn == 64 and c256.nsg == 8 and c256.swz == 3 and c256.split == 1);
+        try std.testing.expect(c256.bm == 128 and c256.bn == 128 and c256.nsg == 8 and c256.swz == 3 and c256.split == 1);
         const c2048 = pick(&rows, arch, .int8, 2048, w6_n, 2304);
-        try std.testing.expect(c2048.bm == 256 and c2048.bn == 64 and c2048.nsg == 8 and c2048.swz == 3 and c2048.split == 1);
+        try std.testing.expect(c2048.bm == 256 and c2048.bn == 128 and c2048.nsg == 16 and c2048.swz == 3 and c2048.split == 1);
+        const c8192 = pick(&rows, arch, .int8, 8192, w6_n, 2304);
+        try std.testing.expect(c8192.bm == 256 and c8192.bn == 128 and c8192.nsg == 16 and c8192.swz == 0 and c8192.split == 1);
     }
     // Inkling 2 q4 (padded and unpadded)
     for ([_]c_int{ 6592, 6552 }) |q4_n| {
         const q32 = pick(&rows, arch, .int8, 32, q4_n, 2304);
         try std.testing.expect(q32.bm == 64 and q32.bn == 128 and q32.nsg == 4 and q32.swz == 0 and q32.split == 1);
         const q256 = pick(&rows, arch, .int8, 256, q4_n, 2304);
-        try std.testing.expect(q256.bm == 128 and q256.bn == 64 and q256.nsg == 8 and q256.swz == 3 and q256.split == 1);
+        try std.testing.expect(q256.bm == 128 and q256.bn == 128 and q256.nsg == 8 and q256.swz == 3 and q256.split == 1);
         const q2048 = pick(&rows, arch, .int8, 2048, q4_n, 2304);
-        try std.testing.expect(q2048.bm == 256 and q2048.bn == 64 and q2048.nsg == 8 and q2048.swz == 3 and q2048.split == 1);
+        try std.testing.expect(q2048.bm == 256 and q2048.bn == 128 and q2048.nsg == 16 and q2048.swz == 3 and q2048.split == 1);
+        const q8192 = pick(&rows, arch, .int8, 8192, q4_n, 2304);
+        try std.testing.expect(q8192.bm == 256 and q8192.bn == 128 and q8192.nsg == 16 and q8192.swz == 0 and q8192.split == 1);
     }
+    // Inkling 2 kv
+    const kv256 = pick(&rows, arch, .int8, 256, 2048, 2304);
+    try std.testing.expect(kv256.bm == 64 and kv256.bn == 128 and kv256.nsg == 8 and kv256.swz == 3 and kv256.two and kv256.split == 1);
+    const kv1024 = pick(&rows, arch, .int8, 1024, 2048, 2304);
+    try std.testing.expect(kv1024.bm == 128 and kv1024.bn == 128 and kv1024.nsg == 8 and kv1024.swz == 3 and kv1024.two and kv1024.split == 1);
+    const kv2048 = pick(&rows, arch, .int8, 2048, 2048, 2304);
+    try std.testing.expect(kv2048.bm == 256 and kv2048.bn == 128 and kv2048.nsg == 16 and kv2048.swz == 3 and kv2048.split == 1);
+    const kv8192 = pick(&rows, arch, .int8, 8192, 2048, 2304);
+    try std.testing.expect(kv8192.bm == 256 and kv8192.bn == 128 and kv8192.nsg == 16 and kv8192.swz == 0 and kv8192.split == 1);
     // Inkling 2 v+vd
     const vvd32 = pick(&rows, arch, .int8, 32, 1056, 2304);
     try std.testing.expect(vvd32.bm == 64 and vvd32.bn == 128 and vvd32.nsg == 4 and vvd32.swz == 0 and vvd32.split == 2);
     const vvd256 = pick(&rows, arch, .int8, 256, 1056, 2304);
     try std.testing.expect(vvd256.bm == 128 and vvd256.bn == 64 and vvd256.nsg == 8 and vvd256.swz == 3 and vvd256.split == 2);
+    const vvd1024 = pick(&rows, arch, .int8, 1024, 1056, 2304);
+    try std.testing.expect(vvd1024.bm == 128 and vvd1024.bn == 64 and vvd1024.nsg == 8 and vvd1024.swz == 3 and vvd1024.split == 1);
     const vvd2048 = pick(&rows, arch, .int8, 2048, 1056, 2304);
-    try std.testing.expect(vvd2048.bm == 128 and vvd2048.bn == 64 and vvd2048.nsg == 8 and vvd2048.swz == 3 and vvd2048.split == 1);
+    try std.testing.expect(vvd2048.bm == 256 and vvd2048.bn == 64 and vvd2048.nsg == 8 and vvd2048.swz == 3 and vvd2048.split == 1);
+    const vvd4096 = pick(&rows, arch, .int8, 4096, 1056, 2304);
+    try std.testing.expect(vvd4096.bm == 256 and vvd4096.bn == 128 and vvd4096.nsg == 16 and vvd4096.swz == 3 and vvd4096.split == 1);
+    const vvd8192 = pick(&rows, arch, .int8, 8192, 1056, 2304);
+    try std.testing.expect(vvd8192.bm == 256 and vvd8192.bn == 128 and vvd8192.nsg == 16 and vvd8192.swz == 0 and vvd8192.split == 1);
     // Inkling 2 kd/vd
     for ([_]c_int{ 32, 64 }) |kd_n| {
         const kd32 = pick(&rows, arch, .int8, 32, kd_n, 2304);
@@ -513,8 +548,12 @@ test "turbonax tune: every row in rows and block_rows satisfies K/split alignmen
     try std.testing.expect(o32.bm == 64 and o32.bn == 128 and o32.nsg == 4 and o32.swz == 0 and o32.split == 1);
     const o256 = pick(&rows, arch, .int8, 256, 2304, 3072);
     try std.testing.expect(o256.bm == 128 and o256.bn == 64 and o256.nsg == 8 and o256.swz == 3 and o256.split == 1);
+    const o1024 = pick(&rows, arch, .int8, 1024, 2304, 3072);
+    try std.testing.expect(o1024.bm == 256 and o1024.bn == 64 and o1024.nsg == 8 and o1024.swz == 3 and o1024.split == 1);
     const o2048 = pick(&rows, arch, .int8, 2048, 2304, 3072);
-    try std.testing.expect(o2048.bm == 256 and o2048.bn == 64 and o2048.nsg == 8 and o2048.swz == 0 and o2048.split == 1);
+    try std.testing.expect(o2048.bm == 256 and o2048.bn == 128 and o2048.nsg == 16 and o2048.swz == 3 and o2048.split == 1);
+    const o8192 = pick(&rows, arch, .int8, 8192, 2304, 3072);
+    try std.testing.expect(o8192.bm == 256 and o8192.bn == 128 and o8192.nsg == 16 and o8192.swz == 0 and o8192.split == 1);
     // Vision
     const vis32 = pick(&rows, arch, .int8, 32, 3072, 1024);
     try std.testing.expect(vis32.bm == 128 and vis32.bn == 64 and vis32.nsg == 8 and vis32.swz == 0 and vis32.split == 1);
@@ -533,8 +572,12 @@ test "turbonax tune: every row in rows and block_rows satisfies K/split alignmen
     try std.testing.expect(down256.bm == 128 and down256.bn == 64 and down256.split == 2);
     const dfqkv32 = pick(&rows, arch, .int8, 32, 6144, 2304);
     try std.testing.expect(dfqkv32.bm == 64 and dfqkv32.bn == 128 and dfqkv32.split == 1);
+    const lmh256 = pick(&rows, arch, .int8, 256, 201024, 2304);
+    try std.testing.expect(lmh256.bm == 128 and lmh256.bn == 128 and lmh256.nsg == 8 and lmh256.swz == 3 and lmh256.split == 1);
     const lmh2048 = pick(&rows, arch, .int8, 2048, 201024, 2304);
-    try std.testing.expect(lmh2048.bm == 256 and lmh2048.bn == 64 and lmh2048.swz == 3 and lmh2048.split == 1);
+    try std.testing.expect(lmh2048.bm == 256 and lmh2048.bn == 128 and lmh2048.nsg == 16 and lmh2048.swz == 3 and lmh2048.split == 1);
+    const lmh8192 = pick(&rows, arch, .int8, 8192, 201024, 2304);
+    try std.testing.expect(lmh8192.bm == 256 and lmh8192.bn == 128 and lmh8192.nsg == 16 and lmh8192.swz == 0 and lmh8192.split == 1);
     // block_rows tiers + untabled fallback
     const blk32 = pick(&block_rows, arch, .int8, 32, 8640, 2304);
     try std.testing.expect(blk32.mode == 2 and blk32.bm == 128 and blk32.bn == 64 and blk32.swz == 3);

@@ -13,7 +13,8 @@
 //     (LPR = B_BLK / 16 lanes per row, ROWS_SG = 32 / LPR rows per SG -> BN = 4 * ROWS_SG rows/TG):
 //     each LPR-lane group reads a full B_BLK block per iteration via uint4 loads and reduces strictly
 //     via simd_shuffle_xor (0 TG SRAM, 0 barriers, 0% SG imbalance at any K including K=2304).
-//     Template ints: BM (1..16), B_BLK (64, 128, or 256), IS_ROW (0 or 1).
+//     Template ints: BM (1..16), B_BLK (64, 128, or 256).
+//     Preprocessor #define IS_ROW_MODE (0 or 1, injected by hint8_gemv.zig).
 //     Template dtype: TY (bfloat, half, or float).
 //     Grid: (ceil(N / BN) * 128, 1, 1), threadgroup: (128, 1, 1).
 //     Note: `ws` is only ever indexed, never cast to `device`, so MLX binding < 8 elements in
@@ -118,14 +119,14 @@ for (int b = 0; b < nb; ++b) {
   const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
   const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
   const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
-#if !IS_ROW
+#if IS_ROW_MODE == 0
   const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe)]);
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
     const device float4* xp = (const device float4*)(x_rot + size_t(m) * size_t(K) + k);
     const float d = dot(xp[0], w0) + dot(xp[1], w1) + dot(xp[2], w2) + dot(xp[3], w3);
-#if IS_ROW
+#if IS_ROW_MODE != 0
     acc[m] += d;
 #else
     acc[m] = fma(d, w_scale, acc[m]);
@@ -142,12 +143,12 @@ for (int m = 0; m < BM; ++m) {
 }
 
 if (lk == 0 && live_n) {
-#if IS_ROW
+#if IS_ROW_MODE != 0
   const float w_scale = float(ws[n]);
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
-#if IS_ROW
+#if IS_ROW_MODE != 0
     y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
 #else
     y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);

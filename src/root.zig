@@ -549,6 +549,33 @@ pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: ml
     return hint8_gemv.gemvHint8(x, wq, ws, out, s);
 }
 
+// ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
+
+/// Why `quantizeActSmallM` refuses a call, or null when it takes it.
+pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
+    return hint8_gemv.refusalQuantActSmallM(x);
+}
+
+/// Fused single-pass H=256 activation rotation + quantization for `M <= 32` (`x` `[M, K]` bf16 or f32 ->
+/// `QuantI8` with `q [M, K]` int8 and `s` `[M]` f32 when `!block_scaled` or `[M, K / 256]` f32 when `block_scaled`).
+/// Uses the exact `splitmix64` sign table of `w8a8_block_f64` / `quantizeI8` bit for bit.
+pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream) !QuantI8 {
+    const qa = try hint8_gemv.quantizeActSmallM(x, block_scaled, s);
+    return .{ .q = qa.q, .s = qa.s };
+}
+
+/// Why `gemmI8Narrow` refuses a call, or null when it takes it.
+pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return hint8_gemv.refusalGemmI8Narrow(xq, xs, wq, ws, out);
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using Apple NAX `matmul2d(16, 64, 32)`):
+/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
+/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
+pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);
+}
+
 // ── the kernel of each (kind, config), made once a process ──
 
 const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };

@@ -300,6 +300,57 @@ pub fn quantize(a: std.mem.Allocator, f: Format, side: Side, vals: []const f32, 
     return qd;
 }
 
+/// Row-major small-M activation quantization oracle matching `quantizeActSmallM` (`hint8_nax_narrow.metal`):
+/// H=256 rotation using `splitmix64` signs + F quantizer, storing `q` `[num_rows, k_dim]` int8 and `s` either
+/// `[num_rows]` (`!is_block`, `I8-H256-RF`) or row-major `[num_rows, k_dim / 256]` (`is_block`, `I8-H256-B256F`).
+pub fn quantizeActSmallMOracle(alloc: std.mem.Allocator, vals: []const f32, num_rows: usize, k_dim: usize, is_block: bool) !Quant {
+    if (k_dim < 256 or k_dim % 256 != 0) return error.InvalidHint8K;
+    const nb_cnt: usize = if (is_block) k_dim / 256 else 1;
+    const grp_b: usize = if (is_block) 256 else k_dim;
+    const q_buf = try alloc.alloc(i8, num_rows * k_dim);
+    errdefer alloc.free(q_buf);
+    const s_buf = try alloc.alloc(f32, num_rows * nb_cnt);
+    errdefer alloc.free(s_buf);
+    const row_tmp = try alloc.alloc(f32, k_dim);
+    defer alloc.free(row_tmp);
+    for (0..num_rows) |row_i| {
+        @memcpy(row_tmp, vals[row_i * k_dim ..][0..k_dim]);
+        rotateRow(row_tmp, 256);
+        const q_row = q_buf[row_i * k_dim ..][0..k_dim];
+        for (0..nb_cnt) |blk_i| {
+            s_buf[row_i * nb_cnt + blk_i] = quantGroupF(row_tmp[blk_i * grp_b ..][0..grp_b], q_row[blk_i * grp_b ..][0..grp_b]);
+        }
+    }
+    return .{ .rows = num_rows, .k = k_dim, .nb = nb_cnt, .b = grp_b, .q = q_buf, .s = s_buf };
+}
+
+/// Row-major B256F / RF narrow fold oracle matching `gemmI8Narrow` (`hint8_nax_narrow.metal`):
+/// `xs` is `[M]` (RF) or row-major `[M, K/256]` (B256F), `ws` is `[N]` (RF) or row-major `[N, K/256]` (B256F),
+/// accumulating `nsg_cnt` contiguous K-block slices in f32 before summing across slices.
+pub fn foldNarrowRowMajor(xq_in: *const Quant, row_i: usize, wq_in: *const Quant, col_i: usize, is_block: bool, nsg_cnt: usize) f32 {
+    const k_dim = xq_in.k;
+    if (!is_block) {
+        const dot_i32 = dotCodes(xq_in, row_i, wq_in, col_i, 0, k_dim);
+        return (@as(f32, @floatFromInt(dot_i32)) * xq_in.s[row_i]) * wq_in.s[col_i];
+    }
+    const nb_cnt = k_dim / 256;
+    const per_sg = (nb_cnt + nsg_cnt - 1) / nsg_cnt;
+    var tot_acc: f32 = 0;
+    for (0..nsg_cnt) |sg_i| {
+        const g0_idx = sg_i * per_sg;
+        const g1_idx = @min(nb_cnt, g0_idx + per_sg);
+        var sg_acc: f32 = 0;
+        for (g0_idx..g1_idx) |blk_i| {
+            const dot_g: f32 = @floatFromInt(dotCodes(xq_in, row_i, wq_in, col_i, blk_i * 256, 256));
+            const xs_v = xq_in.s[row_i * nb_cnt + blk_i];
+            const ws_v = wq_in.s[col_i * nb_cnt + blk_i];
+            sg_acc = @mulAdd(f32, dot_g, xs_v * ws_v, sg_acc);
+        }
+        tot_acc += sg_acc;
+    }
+    return tot_acc;
+}
+
 // ── the folds ──
 
 /// The output type T.
@@ -831,6 +882,80 @@ fn caseFolds() !void {
     }
 }
 
+fn caseQuantActSmallM() !void {
+    const test_ms = [_]usize{ 1, 7, 16, 17, 32 };
+    const test_ks = [_]usize{ 256, 2304, 3072 };
+    for (test_ms, 0..) |m_cnt, m_seed| {
+        for (test_ks, 0..) |k_cnt, k_seed| {
+            const x_in = try gaussRows(ta, m_cnt, k_cnt, 0x7000 + m_seed * 16 + k_seed, 3);
+            defer ta.free(x_in);
+            // 1. RF (I8-H256-RF): bit-for-bit parity with quantize()
+            {
+                const fmt_rf: Format = .{ .h = 256, .scale = .row };
+                var ref_rf = try quantize(ta, fmt_rf, .x, x_in, m_cnt, k_cnt, true);
+                defer ref_rf.deinit(ta);
+                var got_rf = try quantizeActSmallMOracle(ta, x_in, m_cnt, k_cnt, false);
+                defer got_rf.deinit(ta);
+                try std.testing.expectEqualSlices(i8, ref_rf.q, got_rf.q);
+                for (ref_rf.s, got_rf.s) |rv, gv| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(gv)));
+                }
+            }
+            // 2. B256F (I8-H256-B256F): bit-for-bit parity with quantize() transposed to row-major [M, K/256]
+            {
+                const fmt_blk: Format = .{ .h = 256, .scale = .block, .b = 256 };
+                var ref_blk = try quantize(ta, fmt_blk, .x, x_in, m_cnt, k_cnt, true);
+                defer ref_blk.deinit(ta);
+                var got_blk = try quantizeActSmallMOracle(ta, x_in, m_cnt, k_cnt, true);
+                defer got_blk.deinit(ta);
+                try std.testing.expectEqualSlices(i8, ref_blk.q, got_blk.q);
+                const nb_cnt = k_cnt / 256;
+                for (0..m_cnt) |row_i| {
+                    for (0..nb_cnt) |blk_i| {
+                        const ref_bits: u32 = @bitCast(ref_blk.s[blk_i * m_cnt + row_i]);
+                        const got_bits: u32 = @bitCast(got_blk.s[row_i * nb_cnt + blk_i]);
+                        try std.testing.expectEqual(ref_bits, got_bits);
+                    }
+                }
+            }
+        }
+    }
+    // 3. Narrow fold parity with block/row fold oracle & float64 truth (M = 7, N = 8, K = 3072 -> 12 blocks divisible by 4)
+    {
+        const m_cnt: usize = 7;
+        const n_cnt: usize = 8;
+        const k_cnt: usize = 3072;
+        const x_in = try gaussRows(ta, m_cnt, k_cnt, 0x7100, 1);
+        defer ta.free(x_in);
+        const w_in = try gaussRows(ta, n_cnt, k_cnt, 0x7200, 1);
+        defer ta.free(w_in);
+        var xq_blk = try quantizeActSmallMOracle(ta, x_in, m_cnt, k_cnt, true);
+        defer xq_blk.deinit(ta);
+        var wq_blk = try quantizeActSmallMOracle(ta, w_in, n_cnt, k_cnt, true);
+        defer wq_blk.deinit(ta);
+
+        const fmt_blk: Format = .{ .h = 256, .scale = .block, .b = 256 };
+        var xq_col = try quantize(ta, fmt_blk, .x, x_in, m_cnt, k_cnt, true);
+        defer xq_col.deinit(ta);
+        var wq_col = try quantize(ta, fmt_blk, .w, w_in, n_cnt, k_cnt, true);
+        defer wq_col.deinit(ta);
+
+        for (0..m_cnt) |row_i| {
+            for (0..n_cnt) |col_i| {
+                const narrow_y = foldNarrowRowMajor(&xq_blk, row_i, &wq_blk, col_i, true, 4);
+                const ref_y = fold(fmt_blk, &xq_col, row_i, &wq_col, col_i, .none, 4).y;
+                try std.testing.expectEqual(@as(u32, @bitCast(ref_y)), @as(u32, @bitCast(narrow_y)));
+            }
+        }
+        // Planted control: unrotated quantize fails to match
+        var xq_unrot = try quantize(ta, fmt_blk, .x, x_in, m_cnt, k_cnt, false);
+        defer xq_unrot.deinit(ta);
+        var diffs: usize = 0;
+        for (xq_blk.q, xq_unrot.q) |qa, qb| diffs += @intFromBool(qa != qb);
+        try std.testing.expect(diffs * 2 > xq_blk.q.len);
+    }
+}
+
 fn caseFloat64() !void {
     try caseNames();
     try caseConstants();
@@ -838,6 +963,7 @@ fn caseFloat64() !void {
     try caseQuantizers();
     try caseFolds();
     try caseUneven();
+    try caseQuantActSmallM();
 }
 
 pub const suite = struct {

@@ -89,6 +89,9 @@ test "hint8_gemv: f64 reference and orthogonality oracle" {
 test "gpu-nax: hint8_gemv" {
     try nax.suite.gemvHint8Correctness();
 }
+test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..32 RF/B256F NAX correctness" {
+    try nax.suite.gemmI8NarrowCorrectness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {
