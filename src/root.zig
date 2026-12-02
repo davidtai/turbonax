@@ -541,14 +541,29 @@ pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx
     return hint8_gemv.rotateHint8(x, h_blk, out_dt, s);
 }
 
-/// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` (f32) so shared-input projections rotate once.
+/// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` in `out_dt` so shared-input projections rotate once.
+pub fn rotateHint8XWithDtype(x: mlx.mlx_array, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.rotateHint8XWithDtype(x, out_dt, s);
+}
+
+/// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` (bf16) so shared-input projections rotate once.
 pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8X(x, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (f32) from `rotateHint8X`.
+/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override.
+pub fn gemvHint8PreRotatedWithOpts(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8PreRotatedWithOpts(x_rot, wq, ws, out, row_b_blk_override, s);
+}
+
+/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) from `rotateHint8X`.
 pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8PreRotated(x_rot, wq, ws, out, s);
+}
+
+/// Native HINT8 decode GEMV (`M = 1..16`) with explicit `x_rot_dt` and optional row `B_BLK` override (`64|128|256`).
+pub fn gemvHint8WithOpts(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, x_rot_dt: mlx.mlx_dtype, row_b_blk_override: ?c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8WithOpts(x, wq, ws, out, x_rot_dt, row_b_blk_override, s);
 }
 
 /// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal): rotates `x [M, K]` (bf16 or f32) in f32

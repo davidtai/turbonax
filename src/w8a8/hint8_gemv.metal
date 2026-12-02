@@ -15,7 +15,7 @@
 //     via simd_shuffle_xor (0 TG SRAM, 0 barriers, 0% SG imbalance at any K including K=2304).
 //     Template ints: BM (1..16), B_BLK (64, 128, or 256).
 //     Preprocessor #define IS_ROW_MODE (0 or 1, injected by hint8_gemv.zig).
-//     Template dtype: TY (bfloat, half, or float).
+//     Template dtypes: XT (bfloat, half, or float), TY (bfloat, half, or float).
 //     Grid: (ceil(N / BN) * 128, 1, 1), threadgroup: (128, 1, 1).
 //     Note: `ws` is only ever indexed, never cast to `device`, so MLX binding < 8 elements in
 //     `constant` works cleanly.
@@ -124,8 +124,8 @@ for (int b = 0; b < nb; ++b) {
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
-    const device float4* xp = (const device float4*)(x_rot + size_t(m) * size_t(K) + k);
-    const float d = dot(xp[0], w0) + dot(xp[1], w1) + dot(xp[2], w2) + dot(xp[3], w3);
+    const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
+    const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
 #if IS_ROW_MODE != 0
     acc[m] += d;
 #else
