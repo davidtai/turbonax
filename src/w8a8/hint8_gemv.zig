@@ -19,6 +19,7 @@ const SRC_STEP2: [*:0]const u8 = "#define HINT8_STEP 2\n" ++ SOURCE;
 pub const max_m: c_int = 16;
 pub const max_k: c_int = 65536;
 
+var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -33,6 +34,8 @@ fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
 }
 
 fn rotKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     const slot = &rot_kernels[@intFromBool(f32_in)];
     if (slot.*) |kern| return kern;
     const kern = try newKernel(if (f32_in) "tnx_hint8_rot_f32" else "tnx_hint8_rot_bf16", &.{"x"}, &.{"x_rot"}, SRC_STEP1);
@@ -41,6 +44,8 @@ fn rotKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
 }
 
 fn gemvKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     if (gemv_kernel) |kern| return kern;
     const kern = try newKernel("tnx_hint8_gemv", &.{ "x_rot", "wq", "ws" }, &.{"y"}, SRC_STEP2);
     gemv_kernel = kern;

@@ -101,11 +101,14 @@ pub fn nax() bool {
     return sdk.mlx_device.naxAvailable();
 }
 
+var g_arch_mu: std.c.pthread_mutex_t = .{};
 var arch_buf: [128]u8 = undefined;
 var arch_len: ?usize = null;
 
 /// The machine key of the tuning table: the GPU architecture string MLX reports ("" when it reports none).
 pub fn machine() []const u8 {
+    _ = std.c.pthread_mutex_lock(&g_arch_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_arch_mu);
     if (arch_len) |n| return arch_buf[0..n];
     arch_len = 0;
     var dev = mlx.mlx_device{ .ctx = null };
@@ -254,9 +257,12 @@ fn reduce(kind: Kind, part: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_arra
     return y;
 }
 
+var g_kern_mu: std.c.pthread_mutex_t = .{};
 var reduce_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
 fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const slot = &reduce_kernels[@intFromEnum(kind)];
     if (slot.*) |kern| return kern;
     const a = std.heap.c_allocator;
@@ -368,22 +374,28 @@ pub fn refusalBlock(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx
 
 var reduce_wrow: ?mlx.mlx_fast_metal_kernel = null;
 
+fn reduceWrowKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+    if (reduce_wrow) |kern| return kern;
+    const a = std.heap.c_allocator;
+    const src = try std.fmt.allocPrintSentinel(a, "#define TACC float\n#define INT8 0\n#define WROW 1\n{s}", .{sources.reduce}, 0);
+    defer a.free(src);
+    const names = [_][*:0]const u8{ "part", "ws" };
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const kern = mlx.mlx_fast_metal_kernel_new("turbonax_reduce_wrow", iv, ov, src.ptr, "", true, false);
+    if (kern.ctx == null) return error.TurboNaxKernelRefused;
+    reduce_wrow = kern;
+    return kern;
+}
+
 /// B/R's split-K pass (kernels/reduce.metal with WROW): y = T((sum over s of part[s * M + m, n]) * ws[n]).
 fn reduceWrow(part: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, split: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (reduce_wrow == null) {
-        const a = std.heap.c_allocator;
-        const src = try std.fmt.allocPrintSentinel(a, "#define TACC float\n#define INT8 0\n#define WROW 1\n{s}", .{sources.reduce}, 0);
-        defer a.free(src);
-        const names = [_][*:0]const u8{ "part", "ws" };
-        const outs = [_][*:0]const u8{"y"};
-        const iv = mlx.mlx_vector_string_new_data(&names, names.len);
-        defer _ = mlx.mlx_vector_string_free(iv);
-        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-        defer _ = mlx.mlx_vector_string_free(ov);
-        const kern = mlx.mlx_fast_metal_kernel_new("turbonax_reduce_wrow", iv, ov, src.ptr, "", true, false);
-        if (kern.ctx == null) return error.TurboNaxKernelRefused;
-        reduce_wrow = kern;
-    }
+    const kern = try reduceWrowKernel();
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const osh = [_]c_int{ m, n };
@@ -399,7 +411,7 @@ fn reduceWrow(part: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, split:
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, reduce_wrow.?, iv, c, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
@@ -475,6 +487,8 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
 var quant_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
 fn quantKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const slot = &quant_kernels[@intFromBool(f32_in)];
     if (slot.*) |kern| return kern;
     const names = [_][*:0]const u8{ "x", "sgn" };
@@ -489,12 +503,15 @@ fn quantKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
+var g_sign_mu: std.c.pthread_mutex_t = .{};
 const SignTable = struct { k: c_int, a: mlx.mlx_array };
-var sign_tables: [16]SignTable = undefined;
+var sign_tables: [64]SignTable = undefined;
 var n_sign_tables: usize = 0;
 
 /// σ[k] for k < K as f32 ±1 (the rotation's signs, from splitmix64), made once a K a process.
 fn signTable(k: c_int) !mlx.mlx_array {
+    _ = std.c.pthread_mutex_lock(&g_sign_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_sign_mu);
     for (sign_tables[0..n_sign_tables]) |t| if (t.k == k) return t.a;
     if (n_sign_tables == sign_tables.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
@@ -562,6 +579,8 @@ pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
 }
 
 fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg)) return e.kernel;
     if (n_made == made.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
