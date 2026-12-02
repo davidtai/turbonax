@@ -337,11 +337,15 @@ fn runGemvFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int
     return y;
 }
 
-fn resolveRowBBlk(f: bf64.Format, k: c_int, is_row: bool, row_b_blk_override: ?c_int) c_int {
+fn resolveRowBBlk(f: bf64.Format, m: c_int, k: c_int, is_row: bool, row_b_blk_override: ?c_int) c_int {
     const default_b: c_int = @intCast(f.h);
     if (!is_row) return default_b;
-    const ov = row_b_blk_override orelse return default_b;
-    if ((ov == 64 or ov == 128 or ov == 256) and @rem(k, ov) == 0) return ov;
+    if (row_b_blk_override) |ov| {
+        if ((ov == 64 or ov == 128 or ov == 256) and @rem(k, ov) == 0) return ov;
+    }
+    // For row-scaled HINT8 (`IS_ROW_MODE == 1`) at M >= 4, B_BLK=128 (LPR=8, ROWS_SG=4, BN=16)
+    // doubles row-level parallelism and halves simd reduction hops (lm_head M=8: 701us vs 729us).
+    if (m >= 4 and default_b == 256 and @rem(k, 128) == 0) return 128;
     return default_b;
 }
 
@@ -356,7 +360,7 @@ pub fn gemvHint8PreRotatedWithOpts(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: 
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
-    const b_blk = resolveRowBBlk(f, k, is_row, row_b_blk_override);
+    const b_blk = resolveRowBBlk(f, xs[0], k, is_row, row_b_blk_override);
     return runGemv(x_rot, wq, ws, xs[0], wqs[0], b_blk, @intFromBool(is_row), out, s);
 }
 
@@ -379,7 +383,7 @@ pub fn gemvHint8WithOpts(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
-    const b_blk = resolveRowBBlk(f, k, is_row, row_b_blk_override);
+    const b_blk = resolveRowBBlk(f, m, k, is_row, row_b_blk_override);
     const x_rot = try rotateHint8XWithDtype(x, x_rot_dt, s);
     defer _ = mlx.mlx_array_free(x_rot);
     return runGemv(x_rot, wq, ws, m, n, b_blk, @intFromBool(is_row), out, s);
@@ -808,6 +812,16 @@ fn runHostOracle() !void {
             }
             try std.testing.expect(relL2(bad, dot_unrot) > 0.5);
         }
+    }
+
+    const rf_fmt = bf64.Format.hint8(2304).?;
+    for ([_]c_int{ 1, 2, 3 }) |m_small| {
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_small, 2304, true, null));
+    }
+    for ([_]c_int{ 4, 5, 7, 8 }) |m_med| {
+        try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(rf_fmt, m_med, 2304, true, null));
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, true, 256));
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, false, null));
     }
 }
 
