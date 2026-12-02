@@ -29,7 +29,7 @@ pub const narrow_nsg: c_int = 4;
 pub const max_k: c_int = 65536;
 
 var g_gemv_mu: std.c.pthread_mutex_t = .{};
-var rot_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_gemm_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
@@ -86,12 +86,19 @@ fn narrowQuantKernel(is_block: bool, f32_in: bool) !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn rotKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
+fn rotKernel(in_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &rot_kernels[@intFromBool(f32_in)];
+    const idx: usize = switch (in_dt) {
+        .bfloat16 => 0,
+        .float16 => 1,
+        .float32 => 2,
+        else => return error.TurboNaxBadShape,
+    };
+    const slot = &rot_kernels[idx];
     if (slot.*) |kern| return kern;
-    const kern = try newKernel(if (f32_in) "tnx_hint8_rot_f32" else "tnx_hint8_rot_bf16", &.{"x"}, &.{"x_rot"}, SRC_STEP1);
+    const names = [3][*:0]const u8{ "tnx_hint8_rot_bf16", "tnx_hint8_rot_f16", "tnx_hint8_rot_f32" };
+    const kern = try newKernel(names[idx], &.{"x"}, &.{"x_rot"}, SRC_STEP1);
     slot.* = kern;
     return kern;
 }
@@ -172,6 +179,31 @@ pub fn refusalPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_ar
     return refusalCommon(mlx.getShape(x_rot), wq, ws, out);
 }
 
+/// Why `rotateHint8` refuses a call, or null when it takes it.
+pub fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
+    const xs = mlx.getShape(x);
+    if (xs.len != 2) return "x must be [M, K]";
+    const m = xs[0];
+    const k = xs[1];
+    if (m < 1) return "M must be at least 1";
+    if (h_blk != 64 and h_blk != 128 and h_blk != 256) return "HINT8 block size must be 64, 128 or 256";
+    if (k < h_blk or @rem(k, h_blk) != 0 or k > max_k) return "K must be a multiple of h_blk up to 65536";
+    const xdt = mlx.mlx_array_dtype(x);
+    if (xdt != .bfloat16 and xdt != .float16 and xdt != .float32) return "x must be bf16, f16 or f32";
+    return null;
+}
+
+/// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
+pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusalRotateHint8(x, h_blk)) |why| {
+        std.debug.print("turbonax: rotateHint8 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
+    const xs = mlx.getShape(x);
+    return rotateX(x, xs[0], xs[1], h_blk, out_dt, s);
+}
+
 /// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` (f32) so multiple shared-input projections
 /// can launch `gemvHint8PreRotated` without re-rotating `x`. Caller frees the returned array.
 pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -183,21 +215,22 @@ pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     const m = xs[0];
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
-    return rotateX(x, m, k, @intCast(f.h), s);
+    return rotateX(x, m, k, @intCast(f.h), .float32, s);
 }
 
-fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const kern = try rotKernel(mlx.mlx_array_dtype(x) == .float32);
+fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const kern = try rotKernel(mlx.mlx_array_dtype(x));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, k };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out_dt));
     const nb = @divExact(k, h_blk);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(nb + 3, 4) * 128, m, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H_BLK", h_blk));
     const invb: u32 = @bitCast(bf64.invSqrt(@intCast(h_blk)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INVB", @bitCast(invb)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", out_dt));
     const ins = [_]mlx.mlx_array{x};
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -264,7 +297,7 @@ pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: ml
     const f = bf64.Format.hint8(@intCast(k)).?;
     const h_blk: c_int = @intCast(f.h);
     const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
-    const x_rot = try rotateX(x, m, k, h_blk, s);
+    const x_rot = try rotateX(x, m, k, h_blk, .float32, s);
     defer _ = mlx.mlx_array_free(x_rot);
     return runGemv(x_rot, wq, ws, m, n, h_blk, is_row, out, s);
 }
@@ -1245,8 +1278,90 @@ fn runNarrowCorrectness() !void {
     try std.testing.expect(ok);
 }
 
+fn checkRotateHint8Case(m_cnt: usize, k_cnt: usize, h_blk: usize, x_f32: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+    const a = std.heap.c_allocator;
+    const x_vals = try a.alloc(f32, m_cnt * k_cnt);
+    defer a.free(x_vals);
+    fillNormalBf16F32(x_vals, seed, !x_f32);
+
+    const x_f32_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m_cnt), @intCast(k_cnt) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32_arr);
+    var x_arr = x_f32_arr;
+    var x_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf16);
+    if (!x_f32) {
+        try mlx.check(mlx.mlx_astype(&x_bf16, x_f32_arr, .bfloat16, s));
+        x_arr = x_bf16;
+    }
+
+    const y = try rotateHint8(x_arr, @intCast(h_blk), out_dt, s);
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+
+    const ref_row = try a.alloc(f32, k_cnt);
+    defer a.free(ref_row);
+    var err_sq: f64 = 0;
+    var ref_sq: f64 = 0;
+    const tol: f64 = if (out_dt == .bfloat16) 1e-2 else 1e-5;
+    for (0..m_cnt) |mi| {
+        @memcpy(ref_row, x_vals[mi * k_cnt ..][0..k_cnt]);
+        bf64.rotateRow(ref_row, h_blk);
+        for (0..k_cnt) |ki| {
+            const want = arrays.roundTo(out_dt, ref_row[ki]);
+            const got = arrays.outAt(y, out_dt, mi * k_cnt + ki);
+            const diff = got - want;
+            err_sq += diff * diff;
+            ref_sq += want * want;
+        }
+    }
+    const rel_l2 = if (ref_sq > 0) @sqrt(err_sq / ref_sq) else @sqrt(err_sq);
+    if (rel_l2 > tol) {
+        std.debug.print("gpu-nax rotateHint8 {d}x{d} H={d} in_f32={} out={d}: rel_l2={e:.3} -> FAIL\n", .{
+            m_cnt, k_cnt, h_blk, x_f32, @intFromEnum(out_dt), rel_l2,
+        });
+        return false;
+    }
+    return true;
+}
+
+fn runRotateHint8Correctness() !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var ok = true;
+    for ([_]usize{ 1, 8, 64 }) |m_cnt| {
+        for ([_]struct { k: usize, h: usize }{
+            .{ .k = 1152, .h = 64 },
+            .{ .k = 2304, .h = 256 },
+        }) |kh| {
+            for ([_]bool{ false, true }) |x_f32| {
+                for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |out_dt| {
+                    ok = (try checkRotateHint8Case(m_cnt, kh.k, kh.h, x_f32, out_dt, 0x7000 + m_cnt * 13 + kh.k, s)) and ok;
+                }
+            }
+        }
+    }
+
+    // Refusal checks on M, h_blk, K alignment, dtype.
+    var z: [256]f32 = @splat(0);
+    const x_bad_k = mlx.mlx_array_new_data(&z, &[_]c_int{ 1, 100 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_bad_k);
+    const x_ok = mlx.mlx_array_new_data(&z, &[_]c_int{ 1, 256 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_ok);
+    ok = ok and (refusalRotateHint8(x_bad_k, 64) != null);
+    ok = ok and (refusalRotateHint8(x_ok, 32) != null);
+    ok = ok and (refusalRotateHint8(x_ok, 64) == null);
+    ok = ok and (refusalRotateHint8(x_ok, 256) == null);
+
+    std.debug.print("gpu-nax rotateHint8: M=1/8/64 K=1152/2304 H=64/256 bf16+f32 -> {s}\n", .{if (ok) "ok" else "FAIL"});
+    try std.testing.expect(ok);
+}
+
 pub const suite = struct {
     pub const hostOracle = runHostOracle;
     pub const gemvHint8Correctness = runGemvHint8Correctness;
+    pub const rotateHint8Correctness = runRotateHint8Correctness;
     pub const gemmI8NarrowCorrectness = runNarrowCorrectness;
 };

@@ -669,6 +669,11 @@ pub fn gemvHint8Correctness() !void {
     return lib.hint8_gemv.suite.gemvHint8Correctness();
 }
 
+/// Vector Hadamard transform `rotateHint8` across M = 1, 8, 64, K = 1152/2304, H = 64/256, bf16 and f32.
+pub fn rotateHint8Correctness() !void {
+    return lib.hint8_gemv.suite.rotateHint8Correctness();
+}
+
 /// Narrow M=1..32 INT8xINT8 NAX GEMM (`gemmI8Narrow`) and fused small-M quantizer (`quantizeActSmallM`)
 /// correctness against `w8a8_block_f64` oracle (bit-for-bit quantizer parity + RF/B256F folds, plants, refusals).
 pub fn gemmI8NarrowCorrectness() !void {

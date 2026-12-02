@@ -531,6 +531,16 @@ pub fn refusalGemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, 
     return hint8_gemv.refusal(x, wq, ws, out);
 }
 
+/// Why `rotateHint8` refuses a call, or null when it takes it.
+pub fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
+    return hint8_gemv.refusalRotateHint8(x, h_blk);
+}
+
+/// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
+pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.rotateHint8(x, h_blk, out_dt, s);
+}
+
 /// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` (f32) so shared-input projections rotate once.
 pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8X(x, s);

@@ -1,10 +1,10 @@
 // turbonax_hint8_gemv: native HINT8 decode GEMV (M = 1..16, DRAM-bandwidth optimal).
 //
 // Two-step dispatch from one source via `#define HINT8_STEP 1` or `2`:
-//   Step 1 (`HINT8_STEP == 1`): rotates x [M, K] (bf16 or f32) -> x_rot [M, K] (float) using
-//     splitmix64 signs + radix-2 FWHT butterflies + INVB (f32 nearest 1 / sqrt(H_BLK)), keeping
-//     full float32 precision (zero activation quantization loss).
+//   Step 1 (`HINT8_STEP == 1`): rotates x [M, K] (bf16, f16 or f32) -> x_rot [M, K] (OT: float, bfloat, or half)
+//     using splitmix64 signs + radix-2 FWHT butterflies + INVB (f32 nearest 1 / sqrt(H_BLK)).
 //     Template ints: H_BLK (64, 128, or 256), INVB (f32 bit pattern of invSqrt(H_BLK)).
+//     Template dtype: OT (float, bfloat, or half).
 //     Grid: (ceil(K / (4 * H_BLK)) * 128, M, 1), threadgroup: (128, 1, 1).
 //
 //   Step 2 (`HINT8_STEP == 2`): y[m, n] = TY(sum_b ws[b, n] * sum_{k in b} x_rot[m, k] * float(wq[n, k]))
@@ -78,7 +78,7 @@ for (int r = 0; r < RR; ++r) v[r] *= c;
 
 #pragma clang loop unroll(full)
 for (int r = 0; r < RR; r += 2) {
-  *(device float2*)(x_rot + row + size_t(k0 + r)) = float2(v[r], v[r + 1]);
+  *(device vec<OT, 2>*)(x_rot + row + size_t(k0 + r)) = vec<OT, 2>(OT(v[r]), OT(v[r + 1]));
 }
 
 #elif HINT8_STEP == 2
