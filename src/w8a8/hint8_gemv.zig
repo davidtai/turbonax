@@ -18,6 +18,8 @@ pub const NARROW_SOURCE = @embedFile("hint8_nax_narrow.metal");
 const SRC_STEP1: [*:0]const u8 = "#define HINT8_STEP 1\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP2_BLK: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP2_ROW: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n" ++ SOURCE;
+const SRC_STEP3_BLK: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 0\n" ++ SOURCE;
+const SRC_STEP3_ROW: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_NARROW_RF: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_QUANT_SMALL_RF: [*:0]const u8 = "#define NARROW_OP 2\n#define IS_BLOCK 0\n" ++ NARROW_SOURCE;
@@ -31,6 +33,7 @@ pub const max_k: c_int = 65536;
 var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var fused_gemv_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
 var narrow_gemm_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
@@ -113,6 +116,36 @@ fn gemvKernel(is_row: bool) !mlx.mlx_fast_metal_kernel {
         &.{ "x_rot", "wq", "ws" },
         &.{"y"},
         if (is_row) SRC_STEP2_ROW else SRC_STEP2_BLK,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn fusedGemvKernel(in_dt: mlx.mlx_dtype, is_row: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const dt_idx: usize = switch (in_dt) {
+        .bfloat16 => 0,
+        .float16 => 1,
+        .float32 => 2,
+        else => return error.TurboNaxBadShape,
+    };
+    const slot_idx: usize = (@as(usize, @intFromBool(is_row)) * 3) + dt_idx;
+    const slot = &fused_gemv_kernels[slot_idx];
+    if (slot.*) |kern| return kern;
+    const names = [6][*:0]const u8{
+        "tnx_hint8_gemv_fused_blk_bf16",
+        "tnx_hint8_gemv_fused_blk_f16",
+        "tnx_hint8_gemv_fused_blk_f32",
+        "tnx_hint8_gemv_fused_row_bf16",
+        "tnx_hint8_gemv_fused_row_f16",
+        "tnx_hint8_gemv_fused_row_f32",
+    };
+    const kern = try newKernel(
+        names[slot_idx],
+        &.{ "x", "wq", "ws" },
+        &.{"y"},
+        if (is_row) SRC_STEP3_ROW else SRC_STEP3_BLK,
     );
     slot.* = kern;
     return kern;
@@ -268,6 +301,33 @@ fn runGemv(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int,
     return y;
 }
 
+fn runGemvFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, h_blk: c_int, is_row: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    const kern = try fusedGemvKernel(mlx.mlx_array_dtype(x), is_row != 0);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
+    const lpr = @divExact(h_blk, 16);
+    const bn = 4 * @divExact(32, lpr);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + bn - 1, bn) * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B_BLK", h_blk));
+    const invb: u32 = @bitCast(bf64.invSqrt(@intCast(h_blk)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INVB", @bitCast(invb)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out));
+    const ins = [_]mlx.mlx_array{ x, wq, ws };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
 /// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (f32) from `rotateHint8X`.
 pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusalPreRotated(x_rot, wq, ws, out)) |why| {
@@ -282,8 +342,9 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     return runGemv(x_rot, wq, ws, xs[0], wqs[0], @intCast(f.h), is_row, out, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`): `x` [M, K] bf16 or f32 (unrotated), `wq` [N, K] int8 (pre-rotated HINT8
-/// codes), `ws` [K / B, N] f32 or `[N]` f32 (`I8-H256-RF`); `out` bf16, f16 or f32. The caller frees the returned array.
+/// Single-launch fused HINT8 decode GEMV (`M = 1..16`): rotates `x` [M, K] (bf16 or f32) in TG SRAM via `splitmix64`
+/// signs + FWHT(`h_blk`) and streams `wq` [N, K] int8 + `ws` (`[K / B, N]` or `[N]`) f32; `out` bf16, f16 or f32.
+/// Caller frees the returned array.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusal(x, wq, ws, out)) |why| {
         std.debug.print("turbonax: gemvHint8 refused: {s}\n", .{why});
@@ -297,9 +358,7 @@ pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: ml
     const f = bf64.Format.hint8(@intCast(k)).?;
     const h_blk: c_int = @intCast(f.h);
     const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
-    const x_rot = try rotateX(x, m, k, h_blk, .float32, s);
-    defer _ = mlx.mlx_array_free(x_rot);
-    return runGemv(x_rot, wq, ws, m, n, h_blk, is_row, out, s);
+    return runGemvFused(x, wq, ws, m, n, h_blk, is_row, out, s);
 }
 
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Fused Small-M Quantizer (`quantizeActSmallM`) ──
@@ -792,20 +851,30 @@ fn checkCase(m: usize, n: usize, k: usize, x_f32: bool, force_row: bool, out_dt:
 
     const met = evalMetrics(y, out_dt, &rv, k);
     const met_pre = evalMetrics(y_pre, out_dt, &rv, k);
+    const y_fused_v = try a.alloc(f64, rv.ref.len);
+    defer a.free(y_fused_v);
+    const y_pre_v = try a.alloc(f64, rv.ref.len);
+    defer a.free(y_pre_v);
+    for (0..rv.ref.len) |idx| {
+        y_fused_v[idx] = arrays.outAt(y, out_dt, idx);
+        y_pre_v[idx] = arrays.outAt(y_pre, out_dt, idx);
+    }
+    const agree_l2 = relL2(y_fused_v, y_pre_v);
+    const agree_lim: f64 = if (out_dt == .float32) 1e-5 else 5e-3;
     const l2_lim: f64 = switch (out_dt) {
         .float32 => 1e-4,
         .float16 => 2e-3,
         else => 5e-3,
     };
-    const pass = met.bound_misses == 0 and met.rel_l2 <= l2_lim and met_pre.bound_misses == 0 and met_pre.rel_l2 <= l2_lim;
+    const pass = met.bound_misses == 0 and met.rel_l2 <= l2_lim and met_pre.bound_misses == 0 and met_pre.rel_l2 <= l2_lim and agree_l2 <= agree_lim;
     const out_name = switch (out_dt) {
         .bfloat16 => "bf16",
         .float16 => "f16",
         else => "f32",
     };
     if (!pass) {
-        std.debug.print("gpu-nax hint8_gemv {d}x{d}x{d} in={s} out={s}: rel_l2={e:.3} max_abs={e:.3} max_ref={e:.3} misses={d}/{d} -> FAIL\n", .{
-            m, n, k, if (x_f32) "f32" else "bf16", out_name, met.rel_l2, met.max_abs, met.max_ref, met.bound_misses, met.count,
+        std.debug.print("gpu-nax hint8_gemv {d}x{d}x{d} in={s} out={s}: rel_l2={e:.3} agree_l2={e:.3} max_abs={e:.3} max_ref={e:.3} misses={d}/{d} -> FAIL\n", .{
+            m, n, k, if (x_f32) "f32" else "bf16", out_name, met.rel_l2, agree_l2, met.max_abs, met.max_ref, met.bound_misses, met.count,
         });
     }
     return pass;

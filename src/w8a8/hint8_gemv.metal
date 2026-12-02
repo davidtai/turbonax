@@ -156,4 +156,136 @@ if (lk == 0 && live_n) {
   }
 }
 
+#elif HINT8_STEP == 3
+
+// Single-launch fused rotation + GEMV: rotates each K-block of x[0..BM-1] into TG SRAM
+// (`BM * B_BLK * 4` bytes <= 16 KB) with splitmix64 signs + FWHT, then streams wq and ws.
+// Template ints: BM (1..16), B_BLK (64, 128, or 256), INVB (f32 bit pattern of invSqrt(B_BLK)).
+// Template dtype: TY (bfloat, half, or float).
+constexpr int NSG = 4;
+constexpr int RR = B_BLK / 32;
+constexpr int LPR = B_BLK / 16;
+constexpr int ROWS_SG = 32 / LPR;
+constexpr int BN = NSG * ROWS_SG;
+static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
+static_assert(BM >= 1 && BM <= 16, "BM");
+
+const int N = wq_shape[0];
+const int K = wq_shape[1];
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int row_in_sg = int(lane) / LPR;
+const int lk = int(lane) & (LPR - 1);
+const int n0 = int(threadgroup_position_in_grid.x) * BN;
+const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
+const bool live_n = n < N;
+const int n_safe = min(n, N - 1);
+
+const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
+threadgroup float xs_rot[BM * B_BLK] __attribute__((aligned(16)));
+
+float acc[BM];
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+const float c = as_type<float>(uint(INVB));
+const int nb = K / B_BLK;
+for (int b = 0; b < nb; ++b) {
+  if (b > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (int(sgi) < BM) {
+    const int k0 = b * B_BLK + int(lane) * RR;
+    float sgn[RR];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RR; ++r) {
+      const ulong idx = ulong(k0 + r);
+      ulong z = idx + 0x9E3779B97F4A7C15ul;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+      z = z ^ (z >> 31);
+      sgn[r] = (z & 1ul) == 0ul ? 1.0f : -1.0f;
+    }
+    for (int m = int(sgi); m < BM; m += NSG) {
+      const size_t x_off = size_t(m) * size_t(K) + size_t(k0);
+      float v[RR];
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RR; ++r) {
+        v[r] = float(x[x_off + size_t(r)]) * sgn[r];
+      }
+#pragma clang loop unroll(full)
+      for (int bit = 1; bit < B_BLK; bit <<= 1) {
+        if (bit < RR) {
+#pragma clang loop unroll(full)
+          for (int r = 0; r < RR; ++r) {
+            if ((r & bit) == 0) {
+              const float p = v[r];
+              const float q2 = v[r + bit];
+              v[r] = p + q2;
+              v[r + bit] = p - q2;
+            }
+          }
+        } else {
+          const ushort lb = ushort(bit / RR);
+#pragma clang loop unroll(full)
+          for (int r = 0; r < RR; ++r) {
+            const float o = simd_shuffle_xor(v[r], lb);
+            v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
+          }
+        }
+      }
+      const int tg_off = m * B_BLK + int(lane) * RR;
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RR; ++r) {
+        xs_rot[tg_off + r] = v[r] * c;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int k = b * B_BLK + lk * 16;
+  const uint4 w4 = *(const device uint4*)(w_row + k);
+  const char4 c0 = as_type<char4>(w4.x);
+  const char4 c1 = as_type<char4>(w4.y);
+  const char4 c2 = as_type<char4>(w4.z);
+  const char4 c3 = as_type<char4>(w4.w);
+  const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+  const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+  const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+  const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+  const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe)]);
+#endif
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+    const threadgroup float4* xp = (const threadgroup float4*)(xs_rot + m * B_BLK + lk * 16);
+    const float d = dot(xp[0], w0) + dot(xp[1], w1) + dot(xp[2], w2) + dot(xp[3], w3);
+#if IS_ROW_MODE != 0
+    acc[m] += d;
+#else
+    acc[m] = fma(d, w_scale, acc[m]);
+#endif
+  }
+}
+
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+  for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+    acc[m] += simd_shuffle_xor(acc[m], off);
+  }
+}
+
+if (lk == 0 && live_n) {
+#if IS_ROW_MODE != 0
+  const float w_scale = float(ws[n]);
+#endif
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
+#else
+    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+#endif
+  }
+}
+
 #endif
