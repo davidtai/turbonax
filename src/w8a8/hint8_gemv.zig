@@ -77,14 +77,15 @@ fn refusalCommon(xs: []const c_int, wq: mlx.mlx_array, ws: mlx.mlx_array, out: m
     if (mlx.mlx_array_dtype(wq) != .int8) return "wq must be int8";
     if (mlx.mlx_array_dtype(ws) != .float32) return "ws must be f32";
     const wss = mlx.getShape(ws);
-    switch (f.scale) {
-        .row => {
-            if (wss.len != 1 or wss[0] != n) return "ws must be [N] when K <= 256";
-        },
-        .block => {
-            const nb = @divExact(k, @as(c_int, @intCast(f.b)));
-            if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [K / B, N]";
-        },
+    const is_row_ws = (wss.len == 1 and wss[0] == n);
+    if (!is_row_ws) {
+        switch (f.scale) {
+            .row => return "ws must be [N] when K <= 256",
+            .block => {
+                const nb = @divExact(k, @as(c_int, @intCast(f.b)));
+                if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [N] or [K / B, N]";
+            },
+        }
     }
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
     return null;
@@ -181,11 +182,12 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     const wqs = mlx.getShape(wq);
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
-    return runGemv(x_rot, wq, ws, xs[0], wqs[0], @intCast(f.h), @intFromBool(f.scale == .row), out, s);
+    const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
+    return runGemv(x_rot, wq, ws, xs[0], wqs[0], @intCast(f.h), is_row, out, s);
 }
 
 /// Native HINT8 decode GEMV (`M = 1..16`): `x` [M, K] bf16 or f32 (unrotated), `wq` [N, K] int8 (pre-rotated HINT8
-/// codes), `ws` [K / B, N] f32 (or [N] f32 when `K == B`); `out` bf16, f16 or f32. The caller frees the returned array.
+/// codes), `ws` [K / B, N] f32 or `[N]` f32 (`I8-H256-RF`); `out` bf16, f16 or f32. The caller frees the returned array.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusal(x, wq, ws, out)) |why| {
         std.debug.print("turbonax: gemvHint8 refused: {s}\n", .{why});
@@ -198,7 +200,7 @@ pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: ml
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
     const h_blk: c_int = @intCast(f.h);
-    const is_row: c_int = @intFromBool(f.scale == .row);
+    const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
     const x_rot = try rotateX(x, m, k, h_blk, s);
     defer _ = mlx.mlx_array_free(x_rot);
     return runGemv(x_rot, wq, ws, m, n, h_blk, is_row, out, s);
@@ -509,9 +511,9 @@ fn evalMetrics(y: mlx.mlx_array, out_dt: mlx.mlx_dtype, rv: *const RefVals, k: u
     };
 }
 
-fn checkCase(m: usize, n: usize, k: usize, x_f32: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+fn checkCase(m: usize, n: usize, k: usize, x_f32: bool, force_row: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
     const a = std.heap.c_allocator;
-    const f = bf64.Format.hint8(k) orelse return error.InvalidHint8K;
+    const f = if (force_row) (bf64.Format.hint8Row(k) orelse return error.InvalidHint8K) else (bf64.Format.hint8(k) orelse return error.InvalidHint8K);
     const x_vals = try a.alloc(f32, m * k);
     defer a.free(x_vals);
     const w_orig = try a.alloc(f32, n * k);
@@ -674,6 +676,8 @@ fn checkPlantsAndRefusals(s: mlx.mlx_stream) !bool {
         defer _ = mlx.mlx_array_free(ws_ok);
         const ws_row = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{64}, 1, .float32);
         defer _ = mlx.mlx_array_free(ws_row);
+        const ws_bad_row = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{32}, 1, .float32);
+        defer _ = mlx.mlx_array_free(ws_bad_row);
 
         const x_r128 = mlx.mlx_array_new_data(zeros_f32.ptr, &[_]c_int{ 4, 128 }, 2, .float32);
         defer _ = mlx.mlx_array_free(x_r128);
@@ -690,11 +694,12 @@ fn checkPlantsAndRefusals(s: mlx.mlx_stream) !bool {
         ok = ok and (refusal(x_k100, w_k100, ws_row, .bfloat16) != null);
         ok = ok and (refusal(x_i8, w_ok, ws_ok, .bfloat16) != null);
         ok = ok and (refusal(x_ok, w_f32, ws_ok, .bfloat16) != null);
-        ok = ok and (refusal(x_ok, w_ok, ws_row, .bfloat16) != null);
+        ok = ok and (refusal(x_ok, w_ok, ws_bad_row, .bfloat16) != null);
         ok = ok and (refusal(x_r128, w_r128, ws_blk128, .bfloat16) != null);
         ok = ok and (refusal(x_ok, w_ok, ws_bf16, .bfloat16) != null);
         ok = ok and (refusal(x_ok, w_ok, ws_ok, .int32) != null);
         ok = ok and (refusal(x_ok, w_ok, ws_ok, .bfloat16) == null);
+        ok = ok and (refusal(x_ok, w_ok, ws_row, .bfloat16) == null);
         ok = ok and (refusal(x_r128, w_r128, ws_row, .float32) == null);
     }
 
@@ -718,21 +723,24 @@ fn runGemvHint8Correctness() !void {
         for (ks) |k| {
             for (ns) |n| {
                 for (outs) |out_dt| {
-                    ok = (try checkCase(m, n, k, false, out_dt, 0xD000 + idx * 4, s)) and ok;
+                    ok = (try checkCase(m, n, k, false, false, out_dt, 0xD000 + idx * 4, s)) and ok;
                     idx += 1;
                 }
             }
         }
     }
 
-    // f32 input coverage, M = 16 ceiling, f16 output, and edge/small-N (constant address space) coverage.
-    ok = (try checkCase(1, 64, 64, true, .float32, 0xE001, s)) and ok;
-    ok = (try checkCase(4, 1024, 1152, true, .bfloat16, 0xE002, s)) and ok;
-    ok = (try checkCase(8, 2304, 2304, true, .float32, 0xE003, s)) and ok;
-    ok = (try checkCase(16, 1024, 2304, false, .bfloat16, 0xE004, s)) and ok;
-    ok = (try checkCase(16, 64, 128, true, .float32, 0xE005, s)) and ok;
-    ok = (try checkCase(3, 200, 1152, false, .float16, 0xE006, s)) and ok;
-    ok = (try checkCase(1, 1, 64, false, .float32, 0xE007, s)) and ok;
+    // f32 input coverage, M = 16 ceiling, f16 output, edge/small-N, and full-row I8-H256-RF (K > 256) coverage.
+    ok = (try checkCase(1, 64, 64, true, false, .float32, 0xE001, s)) and ok;
+    ok = (try checkCase(4, 1024, 1152, true, false, .bfloat16, 0xE002, s)) and ok;
+    ok = (try checkCase(8, 2304, 2304, true, false, .float32, 0xE003, s)) and ok;
+    ok = (try checkCase(16, 1024, 2304, false, false, .bfloat16, 0xE004, s)) and ok;
+    ok = (try checkCase(16, 64, 128, true, false, .float32, 0xE005, s)) and ok;
+    ok = (try checkCase(3, 200, 1152, false, false, .float16, 0xE006, s)) and ok;
+    ok = (try checkCase(1, 1, 64, false, false, .float32, 0xE007, s)) and ok;
+    ok = (try checkCase(1, 8600, 2304, false, true, .bfloat16, 0xE008, s)) and ok;
+    ok = (try checkCase(4, 1024, 2304, true, true, .float32, 0xE009, s)) and ok;
+    ok = (try checkCase(16, 2304, 3072, false, true, .bfloat16, 0xE00A, s)) and ok;
 
     ok = (try checkPlantsAndRefusals(s)) and ok;
     std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals -> {s}\n", .{
