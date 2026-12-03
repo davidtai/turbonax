@@ -594,6 +594,18 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
     return .{ .q = qa.q, .s = qa.s };
 }
 
+/// Why `gemmI8NarrowWithOpts` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    return hint8_gemv.refusalGemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg);
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4` using Apple NAX `matmul2d(16, BN, 32)`):
+/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
+/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % BN == 0`.
+pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg, s);
+}
+
 /// Why `gemmI8Narrow` refuses a call, or null when it takes it.
 pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
     return hint8_gemv.refusalGemmI8Narrow(xq, xs, wq, ws, out);

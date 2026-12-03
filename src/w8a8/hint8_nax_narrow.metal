@@ -2,14 +2,14 @@
 // activation quantizer (`NARROW_OP == 2`), and fused M=1..16 rotation+quant+NAX GEMM (`NARROW_OP == 3`).
 //
 // NARROW_OP == 1 (`gemmI8Narrow`, compiled with src/mpp.metal header):
-//   16 x 64 per threadgroup (`NSG` = 2 or 4 simdgroups, default 4) using Apple NAX
-//   `matmul2d(16, 64, 32)` (`execution_simdgroup`, direct int8 x int8 -> int32, ZERO BF16 dequant,
+//   16 x BN (BN = 32 or 64, default 64) per threadgroup (`NSG` = 1, 2 or 4 simdgroups, default 4) using Apple NAX
+//   `matmul2d(16, BN, 32)` (`execution_simdgroup`, direct int8 x int8 -> int32, ZERO BF16 dequant,
 //   ZERO TG weight staging). Weight `B` is read directly from `device` `b_tensor`; activation rows
 //   M = 1..32 are bounds-checked in registers (`live0`, `live1`, zero extra MLX pad kernel).
-//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (1, 2, or 4).
+//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (1, 2, or 4), BN (32 or 64).
 //   Template dtype: T (bfloat, half, float).
-//   Grid: (ceil(M / 16) * (N / 64) * NSG * 32, 1, 1), threadgroup: (NSG * 32, 1, 1).
-//   TG SRAM: (NSG - 1) * 1024 * 4 bytes = 12,288 bytes at NSG=4 (4,096 bytes at NSG=2), 0 weight TG SRAM.
+//   Grid: (ceil(M / 16) * (N / BN) * NSG * 32, 1, 1), threadgroup: (NSG * 32, 1, 1).
+//   TG SRAM: (NSG - 1) * 16 * BN * 4 bytes = 12,288 bytes at BN=64/NSG=4 (6,144 bytes at BN=32/NSG=4).
 //
 // NARROW_OP == 2 (`quantizeActSmallM`, no MPP header):
 //   Fused single-pass H=256 activation rotation + quantization (`x [M, K]` -> `xq [M, K]` int8, `xs` f32)
@@ -74,8 +74,15 @@ constexpr float FLOOR_S = 1e-20f; // the f32 0x1E3CE508
 
 #if NARROW_OP == 1
 
+#ifndef BN
+#define BN 64
+#endif
+
 using namespace mpp::tensor_ops;
 static_assert(NSG == 1 || NSG == 2 || NSG == 4, "NSG");
+static_assert(BN == 32 || BN == 64, "BN");
+constexpr int CAP = (16 * BN) / 32;
+constexpr int TILE_ELEMS = 16 * BN;
 
 const int M = xq_shape[0];
 const int K = xq_shape[1];
@@ -85,7 +92,7 @@ const int tg_id = int(threadgroup_position_in_grid.x);
 const int tm = tg_id % TM;
 const int tn = tg_id / TM;
 const int m0 = tm * 16;
-const int n0 = tn * 64;
+const int n0 = tn * BN;
 if (m0 >= M || n0 >= N) return;
 
 const uint sg = simdgroup_index_in_threadgroup;
@@ -102,21 +109,21 @@ const device int8_t* pa = xq + size_t(live0 ? xr0 : 0) * size_t(K) + fn;
 const device int8_t* pb = xq + size_t(live1 ? xr1 : 0) * size_t(K) + fn;
 
 constexpr auto mm_desc = matmul2d_descriptor(
-    16, 64, 32, false, true, false,
+    16, BN, 32, false, true, false,
     matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<mm_desc, metal::execution_simdgroup> mm;
-using b_extents = extents<int, 32, 64>;
+using b_extents = extents<int, 32, BN>;
 using b_tensor = tensor<device int8_t, b_extents, tensor_inline>;
 auto ct_a = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
 auto ct_c = mm.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
 
 bool over = false;
-const ulong hm = tnx_held_mask<32>(ct_c, over);
-const bool all_held = (hm == TNX_FULL_MASK(32));
+const ulong hm = tnx_held_mask<CAP>(ct_c, over);
+const bool all_held = (hm == TNX_FULL_MASK(CAP));
 
 #pragma clang loop unroll(full)
-TNX_FOR_HELD_IN_V(hm, 32, idx_) ct_c[idx_] = 0;
+TNX_FOR_HELD_IN_V(hm, CAP, idx_) ct_c[idx_] = 0;
 
 #if IS_BLOCK
 
@@ -125,9 +132,9 @@ const int per = (nb + NSG - 1) / NSG;
 const int g0 = int(sg) * per;
 const int g1 = min(nb, g0 + per);
 
-float acc[32];
+float acc[CAP];
 #pragma clang loop unroll(full)
-for (short idx_ = 0; idx_ < 32; ++idx_) acc[idx_] = 0.0f;
+for (short idx_ = 0; idx_ < CAP; ++idx_) acc[idx_] = 0.0f;
 
 for (int g = g0; g < g1; ++g) {
   for (int st = 0; st < 8; ++st) {
@@ -152,7 +159,7 @@ for (int g = g0; g < g1; ++g) {
   }
   if (all_held) {
 #pragma clang loop unroll(full)
-    TNX_FOR_ALL_IN(32, ct_c, idx_, row_, col_) {
+    TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
       const float xsv = (m0 + row_ < M) ? float(xs[size_t(m0 + row_) * size_t(nb) + size_t(g)]) : 0.0f;
       const float wsv = float(ws[size_t(n0 + col_) * size_t(nb) + size_t(g)]);
       acc[idx_] = metal::fma(float(ct_c[idx_]), xsv * wsv, acc[idx_]);
@@ -160,7 +167,7 @@ for (int g = g0; g < g1; ++g) {
     }
   } else {
 #pragma clang loop unroll(full)
-    TNX_FOR_HELD_IN(hm, 32, ct_c, idx_, row_, col_) {
+    TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
       const float xsv = (m0 + row_ < M) ? float(xs[size_t(m0 + row_) * size_t(nb) + size_t(g)]) : 0.0f;
       const float wsv = float(ws[size_t(n0 + col_) * size_t(nb) + size_t(g)]);
       acc[idx_] = metal::fma(float(ct_c[idx_]), xsv * wsv, acc[idx_]);
@@ -170,11 +177,11 @@ for (int g = g0; g < g1; ++g) {
 }
 
 #if NSG > 1
-threadgroup float red[(NSG - 1) * 1024] __attribute__((aligned(16)));
+threadgroup float red[(NSG - 1) * TILE_ELEMS] __attribute__((aligned(16)));
 if (sg > 0) {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 32, idx_) {
-    red[size_t(sg - 1) * 1024 + size_t(idx_) * 32 + lane] = acc[idx_];
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
+    red[size_t(sg - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane] = acc[idx_];
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -182,8 +189,8 @@ if (sg != 0) return;
 #pragma clang loop unroll(full)
 for (int s = 1; s < NSG; ++s) {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 32, idx_) {
-    acc[idx_] += red[size_t(s - 1) * 1024 + size_t(idx_) * 32 + lane];
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
+    acc[idx_] += red[size_t(s - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane];
   }
 }
 #endif
@@ -196,14 +203,14 @@ if (over) {
   }
 } else if (all_held) {
 #pragma clang loop unroll(full)
-  TNX_FOR_ALL_IN(32, ct_c, idx_, row_, col_) {
+  TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
     if (m0 + row_ < M && n0 + col_ < N) {
       y[size_t(m0 + row_) * size_t(N) + size_t(n0 + col_)] = T(acc[idx_]);
     }
   }
 } else {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN(hm, 32, ct_c, idx_, row_, col_) {
+  TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
     if (m0 + row_ < M && n0 + col_ < N) {
       y[size_t(m0 + row_) * size_t(N) + size_t(n0 + col_)] = T(acc[idx_]);
     }
@@ -239,11 +246,11 @@ for (int st = s0; st < s1; ++st) {
 }
 
 #if NSG > 1
-threadgroup int32_t red[(NSG - 1) * 1024] __attribute__((aligned(16)));
+threadgroup int32_t red[(NSG - 1) * TILE_ELEMS] __attribute__((aligned(16)));
 if (sg > 0) {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 32, idx_) {
-    red[size_t(sg - 1) * 1024 + size_t(idx_) * 32 + lane] = ct_c[idx_];
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
+    red[size_t(sg - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane] = ct_c[idx_];
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -251,8 +258,8 @@ if (sg != 0) return;
 #pragma clang loop unroll(full)
 for (int s = 1; s < NSG; ++s) {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 32, idx_) {
-    ct_c[idx_] += red[size_t(s - 1) * 1024 + size_t(idx_) * 32 + lane];
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
+    ct_c[idx_] += red[size_t(s - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane];
   }
 }
 #endif
@@ -265,7 +272,7 @@ if (over) {
   }
 } else if (all_held) {
 #pragma clang loop unroll(full)
-  TNX_FOR_ALL_IN(32, ct_c, idx_, row_, col_) {
+  TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
     if (m0 + row_ < M && n0 + col_ < N) {
       const float val = (float(ct_c[idx_]) * float(xs[m0 + row_])) * float(ws[n0 + col_]);
       y[size_t(m0 + row_) * size_t(N) + size_t(n0 + col_)] = T(val);
@@ -273,7 +280,7 @@ if (over) {
   }
 } else {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN(hm, 32, ct_c, idx_, row_, col_) {
+  TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
     if (m0 + row_ < M && n0 + col_ < N) {
       const float val = (float(ct_c[idx_]) * float(xs[m0 + row_])) * float(ws[n0 + col_]);
       y[size_t(m0 + row_) * size_t(N) + size_t(n0 + col_)] = T(val);

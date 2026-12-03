@@ -20,8 +20,14 @@ const SRC_STEP2_BLK: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 
 const SRC_STEP2_ROW: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_STEP3_BLK: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP3_ROW: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 1\n" ++ SOURCE;
-const SRC_NARROW_RF: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define NSG 4\n" ++ NARROW_SOURCE;
-const SRC_NARROW_BLK: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_RF_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_RF_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_RF_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_RF_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_QUANT_SMALL_RF: [*:0]const u8 = "#define NARROW_OP 2\n#define IS_BLOCK 0\n" ++ NARROW_SOURCE;
 const SRC_QUANT_SMALL_BLK: [*:0]const u8 = "#define NARROW_OP 2\n#define IS_BLOCK 1\n" ++ NARROW_SOURCE;
 
@@ -34,7 +40,7 @@ var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var fused_gemv_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
-var narrow_gemm_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
 fn newKernelWithHeader(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -51,16 +57,39 @@ fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
     return newKernelWithHeader(name, ins, outs, src, "");
 }
 
-fn narrowGemmKernel(is_block: bool) !mlx.mlx_fast_metal_kernel {
+fn narrowGemmKernel(is_block: bool, bn: c_int, nsg: c_int) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &narrow_gemm_kernels[@intFromBool(is_block)];
+    const bn_idx: usize = @intFromBool(bn == 32);
+    const sg_idx: usize = @intFromBool(nsg == 2);
+    const slot_idx: usize = (@as(usize, @intFromBool(is_block)) << 2) | (bn_idx << 1) | sg_idx;
+    const slot = &narrow_gemm_kernels[slot_idx];
     if (slot.*) |kern| return kern;
+    const names = [8][*:0]const u8{
+        "tnx_gemm_i8_narrow_rf_bn64_sg4",
+        "tnx_gemm_i8_narrow_rf_bn64_sg2",
+        "tnx_gemm_i8_narrow_rf_bn32_sg4",
+        "tnx_gemm_i8_narrow_rf_bn32_sg2",
+        "tnx_gemm_i8_narrow_b256f_bn64_sg4",
+        "tnx_gemm_i8_narrow_b256f_bn64_sg2",
+        "tnx_gemm_i8_narrow_b256f_bn32_sg4",
+        "tnx_gemm_i8_narrow_b256f_bn32_sg2",
+    };
+    const srcs = [8][*:0]const u8{
+        SRC_NARROW_RF_64_4,
+        SRC_NARROW_RF_64_2,
+        SRC_NARROW_RF_32_4,
+        SRC_NARROW_RF_32_2,
+        SRC_NARROW_BLK_64_4,
+        SRC_NARROW_BLK_64_2,
+        SRC_NARROW_BLK_32_4,
+        SRC_NARROW_BLK_32_2,
+    };
     const kern = try newKernelWithHeader(
-        if (is_block) "tnx_gemm_i8_narrow_b256f" else "tnx_gemm_i8_narrow_rf",
+        names[slot_idx],
         &.{ "xq", "wq", "xs", "ws" },
         &.{"y"},
-        if (is_block) SRC_NARROW_BLK else SRC_NARROW_RF,
+        srcs[slot_idx],
         HEADER,
     );
     slot.* = kern;
@@ -483,8 +512,10 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
     return .{ .q = q_out, .s = s_out };
 }
 
-/// Why `gemmI8Narrow` refuses a call, or null when it takes it.
-pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+/// Why `gemmI8NarrowWithOpts` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    if (bn != 32 and bn != 64) return "BN must be 32 or 64";
+    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
     const xqs = mlx.getShape(xq);
     const wqs = mlx.getShape(wq);
     if (xqs.len != 2 or wqs.len != 2 or xqs[1] != wqs[1]) return "xq and wq must be [M, K] and [N, K]";
@@ -492,7 +523,7 @@ pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_arr
     const n = wqs[0];
     const k = xqs[1];
     if (m < 1 or m > narrow_max_m) return "M must be 1 to 32";
-    if (n < 64 or @rem(n, 64) != 0) return "N must be a positive multiple of 64";
+    if (n < bn or @rem(n, bn) != 0) return "N must be a positive multiple of BN";
     if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
     if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq and wq must be int8";
     if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs and ws must be f32";
@@ -509,17 +540,22 @@ pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_arr
     }
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
     const tm: i64 = @divTrunc(m + 15, 16);
-    const tn: i64 = @divExact(n, 64);
-    if (tm * tn * narrow_nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
+    const tn: i64 = @divExact(n, bn);
+    if (tm * tn * @as(i64, nsg) * 32 > std.math.maxInt(c_int)) return "the grid is too large";
     return null;
 }
 
-/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using `matmul2d(16, 64, 32)`):
+/// Why `gemmI8Narrow` refuses a call, or null when it takes it.
+pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return refusalGemmI8NarrowWithOpts(xq, xs, wq, ws, out, 64, narrow_nsg);
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4` using Apple NAX `matmul2d(16, BN, 32)`):
 /// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
-/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
+/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % BN == 0`.
 /// Caller frees the returned `[M, N]` array.
-pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalGemmI8Narrow(xq, xs, wq, ws, out)) |why| {
+pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusalGemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg)) |why| {
         std.debug.print("turbonax: gemmI8Narrow refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
@@ -528,15 +564,15 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
     const m = xqs[0];
     const n = wqs[0];
     const is_block = (mlx.getShape(xs).len == 2);
-    const kern = try narrowGemmKernel(is_block);
+    const kern = try narrowGemmKernel(is_block, bn, nsg);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
     const tm: c_int = @divTrunc(m + 15, 16);
-    const tn: c_int = @divExact(n, 64);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tm * tn * narrow_nsg * 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, narrow_nsg * 32, 1, 1));
+    const tn: c_int = @divExact(n, bn);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tm * tn * nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out));
     const ins = [_]mlx.mlx_array{ xq, wq, xs, ws };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -548,6 +584,14 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using `matmul2d(16, 64, 32)`):
+/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
+/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
+/// Caller frees the returned `[M, N]` array.
+pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gemmI8NarrowWithOpts(xq, xs, wq, ws, out, 64, narrow_nsg, s);
 }
 
 // ── MLX-free host oracle & GPU correctness tests ──
@@ -1194,7 +1238,7 @@ fn checkNarrowQuant(m_cnt: usize, k_cnt: usize, is_block: bool, as_f32: bool, se
     return bad == 0;
 }
 
-fn checkNarrowGemm(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+fn checkNarrowGemmOpts(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out_dt: mlx.mlx_dtype, bn: c_int, nsg: c_int, seed: u64, s: mlx.mlx_stream) !bool {
     const alloc = std.heap.c_allocator;
     const x_vals = try alloc.alloc(f32, m_cnt * k_cnt);
     defer alloc.free(x_vals);
@@ -1228,7 +1272,7 @@ fn checkNarrowGemm(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out
         mlx.mlx_array_new_data(wq_host.s.ptr, &ws_row_sh, 1, .float32);
     defer _ = mlx.mlx_array_free(ws_arr);
 
-    const y = try gemmI8Narrow(q_act.q, q_act.s, w_arr, ws_arr, out_dt, s);
+    const y = try gemmI8NarrowWithOpts(q_act.q, q_act.s, w_arr, ws_arr, out_dt, bn, nsg, s);
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_array_eval(y));
 
@@ -1240,7 +1284,7 @@ fn checkNarrowGemm(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out
     for (0..m_cnt) |row_i| {
         const xr = x_vals[row_i * k_cnt ..][0..k_cnt];
         for (0..n_cnt) |col_i| {
-            const want_val = bf64.roundOut(out_kind, bf64.foldNarrowRowMajor(&xq_host, row_i, &wq_host, col_i, is_block, @intCast(narrow_nsg)));
+            const want_val = bf64.roundOut(out_kind, bf64.foldNarrowRowMajor(&xq_host, row_i, &wq_host, col_i, is_block, @intCast(nsg)));
             const got_val = arrays.outAt(y, out_dt, row_i * n_cnt + col_i);
             if (got_val != want_val) bit_bad += 1;
 
@@ -1262,11 +1306,15 @@ fn checkNarrowGemm(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out
     const rel_l2 = if (ref_sq > 0) @sqrt(err_sq / ref_sq) else @sqrt(err_sq);
     const pass = bit_bad == 0 and rel_l2 < 0.03;
     if (!pass) {
-        std.debug.print("gpu-nax gemmI8Narrow {d}x{d}x{d} block={} out={}: bit_bad={d} rel_l2={e:.3} -> FAIL\n", .{
-            m_cnt, n_cnt, k_cnt, is_block, @intFromEnum(out_dt), bit_bad, rel_l2,
+        std.debug.print("gpu-nax gemmI8Narrow {d}x{d}x{d} bn={d} nsg={d} block={} out={}: bit_bad={d} rel_l2={e:.3} -> FAIL\n", .{
+            m_cnt, n_cnt, k_cnt, bn, nsg, is_block, @intFromEnum(out_dt), bit_bad, rel_l2,
         });
     }
     return pass;
+}
+
+fn checkNarrowGemm(m_cnt: usize, n_cnt: usize, k_cnt: usize, is_block: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+    return checkNarrowGemmOpts(m_cnt, n_cnt, k_cnt, is_block, out_dt, 64, narrow_nsg, seed, s);
 }
 
 fn checkNarrowPlantsAndRefusals(s: mlx.mlx_stream) !bool {
@@ -1368,11 +1416,15 @@ fn checkNarrowPlantsAndRefusals(s: mlx.mlx_stream) !bool {
         defer _ = mlx.mlx_array_free(wq_ok);
         const wq_n65 = arrays.array(.i8, zi[0 .. 65 * 256], 65, 256);
         defer _ = mlx.mlx_array_free(wq_n65);
+        const wq_n32 = arrays.array(.i8, zi[0 .. 32 * 256], 32, 256);
+        defer _ = mlx.mlx_array_free(wq_n32);
 
         const xs_rf = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{8}, 1, .float32);
         defer _ = mlx.mlx_array_free(xs_rf);
         const ws_rf = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{64}, 1, .float32);
         defer _ = mlx.mlx_array_free(ws_rf);
+        const ws_rf32 = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{32}, 1, .float32);
+        defer _ = mlx.mlx_array_free(ws_rf32);
         const xs_blk = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{ 8, 1 }, 2, .float32);
         defer _ = mlx.mlx_array_free(xs_blk);
         const ws_blk = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{ 64, 1 }, 2, .float32);
@@ -1389,6 +1441,12 @@ fn checkNarrowPlantsAndRefusals(s: mlx.mlx_stream) !bool {
         ok = ok and (refusalGemmI8Narrow(xq_ok, xs_rf, wq_ok, ws_rf, .int32) != null);
         ok = ok and (refusalGemmI8Narrow(xq_ok, xs_rf, wq_ok, ws_rf, .bfloat16) == null);
         ok = ok and (refusalGemmI8Narrow(xq_ok, xs_blk, wq_ok, ws_blk, .float16) == null);
+
+        ok = ok and (refusalGemmI8NarrowWithOpts(xq_ok, xs_rf, wq_ok, ws_rf, .bfloat16, 48, 4) != null);
+        ok = ok and (refusalGemmI8NarrowWithOpts(xq_ok, xs_rf, wq_ok, ws_rf, .bfloat16, 32, 3) != null);
+        ok = ok and (refusalGemmI8NarrowWithOpts(xq_ok, xs_rf, wq_n32, ws_rf32, .bfloat16, 64, 4) != null);
+        ok = ok and (refusalGemmI8NarrowWithOpts(xq_ok, xs_rf, wq_n32, ws_rf32, .bfloat16, 32, 4) == null);
+        ok = ok and (refusalGemmI8NarrowWithOpts(xq_ok, xs_rf, wq_n32, ws_rf32, .bfloat16, 32, 2) == null);
     }
 
     return ok;
@@ -1427,6 +1485,27 @@ fn runNarrowCorrectness() !void {
     ok = (try checkNarrowGemm(7, 2304, 2304, true, .float16, 0xB002, s)) and ok;
     ok = (try checkNarrowGemm(17, 1024, 3072, false, .float16, 0xB003, s)) and ok;
     ok = (try checkNarrowGemm(32, 2304, 2304, true, .bfloat16, 0xB004, s)) and ok;
+
+    // Test BN=32 (NSG=2/4) and BN=64 (NSG=2) parameterizations bit-for-bit against oracle.
+    for ([_]struct { bn: c_int, nsg: c_int }{
+        .{ .bn = 32, .nsg = 4 },
+        .{ .bn = 32, .nsg = 2 },
+        .{ .bn = 64, .nsg = 2 },
+    }) |cfg| {
+        const n_list = if (cfg.bn == 32) [_]usize{ 32, 64, 2304 } else [_]usize{ 64, 128, 2304 };
+        for ([_]usize{ 1, 7, 8, 16, 17 }) |m_cnt| {
+            for (n_list) |n_cnt| {
+                for ([_]usize{ 256, 2048, 2304 }) |k_cnt| {
+                    if (k_cnt == 256 and cfg.nsg == 4 and (m_cnt == 7 or m_cnt == 17)) continue; // keep matrix compact
+                    for ([_]bool{ false, true }) |is_block| {
+                        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |out_dt| {
+                            ok = (try checkNarrowGemmOpts(m_cnt, n_cnt, k_cnt, is_block, out_dt, cfg.bn, cfg.nsg, 0xC000 + m_cnt * 64 + n_cnt + k_cnt + @as(usize, @intCast(cfg.bn)) + @as(usize, @intCast(cfg.nsg)) + @intFromBool(is_block), s)) and ok;
+                        }
+                    }
+                }
+            }
+        }
+    }
     ok = (try checkNarrowPlantsAndRefusals(s)) and ok;
 
     std.debug.print("gpu-nax hint8_nax_narrow: quantizeActSmallM + gemmI8Narrow (M=1..32, RF/B256F, plants/refusals) -> {s}\n", .{
