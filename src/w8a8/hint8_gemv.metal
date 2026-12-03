@@ -83,10 +83,14 @@ for (int r = 0; r < RR; r += 2) {
 
 #elif HINT8_STEP == 2
 
-constexpr int NSG = 4;
+#ifndef GEMV_NSG
+#define GEMV_NSG 4
+#endif
+constexpr int NSG = GEMV_NSG;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
 constexpr int BN = NSG * ROWS_SG;
+static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -489,18 +493,205 @@ for (int m = 0; m < BM; ++m) {
   }
 }
 
-if (lk == 0 && live_n) {
+  if (lk == 0 && live_n) {
 #if IS_ROW_MODE != 0
-  const float w_scale = float(ws[n]);
+    const float w_scale = float(ws[n]);
+#endif
+#pragma clang loop unroll(full)
+    for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+      y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
+#else
+      y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+#endif
+    }
+  }
+
+#elif HINT8_STEP == 6
+
+  // Coalesced STEP=2-layout LM-head GEMV + block argmax -> OUT_V [BM, NUM_TGS] f32, OUT_I [BM, NUM_TGS] int32.
+  // Each threadgroup owns BN contiguous output rows (1 single coalesced pass over K) and reduces across its BN rows.
+  constexpr int NSG = 4;
+  constexpr int LPR = B_BLK / 16;
+  constexpr int ROWS_SG = 32 / LPR;
+  constexpr int BN = NSG * ROWS_SG;
+  static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
+  static_assert(BM >= 1 && BM <= 16, "BM");
+
+  const int K = wq_shape[1];
+  const int nb = K / B_BLK;
+  const uint sgi = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint tid = thread_position_in_threadgroup.x;
+  const int row_in_sg = int(lane) / LPR;
+  const int lk = int(lane) & (LPR - 1);
+  const int tgid = int(threadgroup_position_in_grid.x);
+  const int n0 = tgid * BN;
+  const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
+  const bool live_n = n < VOCAB;
+  const int n_safe = min(n, VOCAB - 1);
+  const float softcap = as_type<float>(uint(SOFTCAP_BITS));
+  const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
+
+  const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
+
+  float acc[BM];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+  for (int b = 0; b < nb; ++b) {
+    const int k = b * B_BLK + lk * 16;
+    const uint4 w4 = *(const device uint4*)(w_row + k);
+    const char4 c0 = as_type<char4>(w4.x);
+    const char4 c1 = as_type<char4>(w4.y);
+    const char4 c2 = as_type<char4>(w4.z);
+    const char4 c3 = as_type<char4>(w4.w);
+    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+    const int N_TOT = wq_shape[0];
+    const float w_scale = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe)]);
+#endif
+#pragma clang loop unroll(full)
+    for (int m = 0; m < BM; ++m) {
+      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
+      const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+#if IS_ROW_MODE != 0
+      acc[m] += d;
+#else
+      acc[m] = fma(d, w_scale, acc[m]);
+#endif
+    }
+  }
+
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+      acc[m] += simd_shuffle_xor(acc[m], off);
+    }
+  }
+
+  float row_v[BM];
+  int row_i[BM];
+  bool masked = false;
+  if (lk == 0 && live_n) {
+    if constexpr (HAS_MASK != 0) masked = mask[n];
+  }
+  const bool active = (lk == 0) && live_n && !masked;
+#if IS_ROW_MODE != 0
+  const float w_scale = active ? float(ws[n]) : 0.0f;
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
+    float val = -INFINITY;
+    int idx = VOCAB;
+    if (active) {
 #if IS_ROW_MODE != 0
-    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
+      const float raw_v = float(TY(acc[m] * w_scale));
 #else
-    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+      const float raw_v = float(TY(acc[m]));
 #endif
+      const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+      if (!isnan(cval) && cval != -INFINITY) {
+        val = cval;
+        idx = n;
+      }
+    }
+    row_v[m] = val;
+    row_i[m] = idx;
   }
-}
+
+  threadgroup float tg_v[BM * NSG];
+  threadgroup int tg_i[BM * NSG];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+    float bv = row_v[m];
+    int bi = row_i[m];
+#pragma clang loop unroll(full)
+    for (ushort off = ushort(LPR); off < 32u; off <<= 1) {
+      const float ov = simd_shuffle_xor(bv, off);
+      const int oi = simd_shuffle_xor(bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) {
+      tg_v[m * NSG + int(sgi)] = bv;
+      tg_i[m * NSG + int(sgi)] = bi;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < uint(BM)) {
+    const uint m = tid;
+    float gmx = tg_v[m * uint(NSG) + 0u];
+    int gid = tg_i[m * uint(NSG) + 0u];
+#pragma clang loop unroll(full)
+    for (uint s = 1u; s < uint(NSG); ++s) {
+      const float ov = tg_v[m * uint(NSG) + s];
+      const int oi = tg_i[m * uint(NSG) + s];
+      if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
+    }
+    const size_t at = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
+    out_v[at] = gmx;
+    out_i[at] = gid;
+  }
+
+#elif HINT8_STEP == 7
+
+  // Stage-2 reduction of OUT_V [BM, NUM_TGS] + OUT_I [BM, NUM_TGS] -> PMASS [BM, SHARDS, 4] f32.
+  // Grid: (SHARDS * 256, BM, 1), TG: (256, 1, 1).
+  const uint m = threadgroup_position_in_grid.y;
+  const uint shard = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+
+  const uint chunk = (uint(NUM_TGS) + uint(SHARDS) - 1u) / uint(SHARDS);
+  const uint lo = shard * chunk;
+  const uint hi = min(uint(NUM_TGS), lo + chunk);
+  const size_t row_off = size_t(m) * size_t(NUM_TGS);
+
+  float bv = -INFINITY;
+  int bi = VOCAB;
+  for (uint col = lo + tid; col < hi; col += 256u) {
+    const float v = out_v[row_off + col];
+    const int id = out_i[row_off + col];
+    if (v > bv || (v == bv && id < bi)) {
+      bv = v;
+      bi = id;
+    }
+  }
+
+  for (ushort off = 16u; off > 0u; off >>= 1) {
+    const float ov = simd_shuffle_xor(bv, off);
+    const int oi = simd_shuffle_xor(bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+
+  threadgroup float tg_mx[8];
+  threadgroup int tg_id[8];
+  if (lane == 0u) {
+    tg_mx[sg] = bv;
+    tg_id[sg] = bi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    float gmx = tg_mx[0];
+    int gid = tg_id[0];
+    for (uint s = 1u; s < 8u; ++s) {
+      if (tg_mx[s] > gmx || (tg_mx[s] == gmx && tg_id[s] < gid)) {
+        gmx = tg_mx[s];
+        gid = tg_id[s];
+      }
+    }
+    const size_t at = (size_t(m) * size_t(SHARDS) + size_t(shard)) * 4u;
+    pmass[at + 0u] = gmx;
+    pmass[at + 1u] = 0.0f;
+    pmass[at + 2u] = 0.0f;
+    pmass[at + 3u] = as_type<float>(gid);
+  }
 
 #endif

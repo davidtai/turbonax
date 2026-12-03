@@ -551,6 +551,11 @@ pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8X(x, s);
 }
 
+/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override and `NSG` (`2` or `4`).
+pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, wq, ws, out, row_b_blk_override, nsg, s);
+}
+
 /// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override.
 pub fn gemvHint8PreRotatedWithOpts(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8PreRotatedWithOpts(x_rot, wq, ws, out, row_b_blk_override, s);
@@ -598,6 +603,27 @@ pub fn gemvHint8Argmax(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     return hint8_gemv.gemvHint8Argmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
+}
+
+/// Why `gemvHint8BlockArgmax` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8BlockArgmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
+    return hint8_gemv.refusalArgmax(x, wq, ws, out, vocab, shards);
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32.
+pub fn gemvHint8BlockArgmax(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8BlockArgmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
 }
 
 /// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
