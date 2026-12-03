@@ -95,6 +95,12 @@ test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
 test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..32 RF/B256F NAX correctness" {
     try nax.suite.gemmI8NarrowCorrectness();
 }
+test "hint8_nax_narrow: gemmI8NarrowFused host oracle and planted mismatches" {
+    try nax.w8a8.checkNarrowFusedHostOracle();
+}
+test "gpu-nax: hint8_nax_narrow: gemmI8NarrowFused M=1..16 fused rotation+quant+NAX correctness, plants, and refusals" {
+    try nax.w8a8.gemmI8NarrowFusedCorrectness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

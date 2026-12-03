@@ -606,6 +606,17 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
     return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);
 }
 
+/// Why `gemmI8NarrowFused` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return w8a8.refusalGemmI8NarrowFused(x, wq, ws, out);
+}
+
+/// Single-launch fused H=256 rotation + per-256-block INT8 activation quantization + `16 x 64` NAX GEMM
+/// for `1 <= M <= 16` against RF weights (`wq [N, K]` int8, `ws [N]` f32, `K % 256 == 0`, `N % 64 == 0`).
+pub fn gemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return w8a8.gemmI8NarrowFused(x, wq, ws, out, s);
+}
+
 // ── the kernel of each (kind, config), made once a process ──
 
 const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
