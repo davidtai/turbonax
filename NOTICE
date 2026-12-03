@@ -50,6 +50,12 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
   * src/gather/: the gathered MoE GEMMs (from src/sdk/blocks/moe/gather_qmm_nax.zig
     and src/kernels/moe/gather_qmm_nax*.metal), whose oMLX parts are listed
     below under oMLX.
+  * src/inkling2/: Inkling 2 Mini's kernels outside mlx-serve's exact path (from
+    src/plugins/inkling2/kernels/ and src/kernels/qmm/w8a8_gqmm*.metal at
+    ddalcu/mlx-serve#1401, d163e053f), unchanged; i8_rows_entry.metal is new.
+    relative_attention_nax.metal is Stéphane Busso's work (the tensor-unit
+    relative attention read), on MLX's NAX attention loop by way of oMLX's port
+    (below); its SPDX line is kept.
 
 --------------------------------------------------------------------------------
 oMLX, by jundot

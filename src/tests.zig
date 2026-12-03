@@ -9,6 +9,7 @@ test {
     _ = @import("tune.zig");
     _ = @import("host.zig");
     _ = @import("digests.zig");
+    _ = @import("inkling2/inkling2.zig"); // its test: the grouped tiles' shapes and bill (MLX-free)
     _ = @import("w8a8/w8a8_block_f64.zig"); // its test: the formats against their formulas (MLX-free)
 }
 

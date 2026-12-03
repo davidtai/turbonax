@@ -302,6 +302,7 @@ The correctness tests use these bounds:
 | `src/mpp_layout.zig`, `src/mpp_layout.metal` | the layout test: every launched (descriptor, simdgroups, types) against this OS's MPP map |
 | `src/gather/` | the gathered MoE GEMMs (`gather.zig`, seven .metal files) and their float64 tests (`reference.zig`) |
 | `src/w8a8/` | the W8A8 int8 tile GEMM and its epilogues |
+| `src/inkling2/` | Inkling 2 Mini's kernels outside mlx-serve's exact path (moved from mlx-serve, as Metal texts): the tensor-unit relative read, the tiled message gates, the grouped int8 expert GEMM and its epilogues, the int8 Markov fold |
 | `src/digests.txt`, `src/digests.zig` | the kernel texts' sha256 and their test |
 | `src/suite.zig` | the correctness tests, as functions |
 | `src/batched/batched.zig`, `src/batched/bmm.metal` | the batched GEMM over strided views, and its kernel |

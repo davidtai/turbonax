@@ -80,6 +80,8 @@ pub const vqmm_nax = @import("linear/vqmm_nax.zig");
 pub const qmv_nax2 = @import("qmm/qmv_nax2.zig");
 /// The MPP layout test: every launched (descriptor, simdgroups, types) against this OS's MPP map (src/mpp.metal's rule).
 pub const mpp_layout = @import("mpp_layout.zig");
+/// Inkling 2 Mini's kernels outside mlx-serve's exact path, as Metal texts (src/inkling2/), for its accelerator plugin.
+pub const inkling2 = @import("inkling2/inkling2.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
