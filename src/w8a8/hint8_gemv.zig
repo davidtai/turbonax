@@ -457,11 +457,14 @@ fn resolveRowBBlk(f: bf64.Format, m: c_int, n: c_int, k: c_int, is_row: bool, ro
     const default_b: c_int = @intCast(f.h);
     if (!is_row) return default_b;
     if (row_b_blk_override) |ov| {
+        if (ov == -2) {
+            if (m >= 4 and n > 16384 and default_b == 256 and @rem(k, 128) == 0) return 128;
+            return default_b;
+        }
         if ((ov == 64 or ov == 128 or ov == 256) and @rem(k, ov) == 0) return ov;
     }
-    // For wide row-scaled vocab heads (N > 16384) at M >= 4, B_BLK=128 keeps ~9.5K TGs and halves
-    // simd reduction hops, while narrower trunk projections (N <= 16384) need B_BLK=256 (BN=8) for TG occupancy.
-    if (m >= 4 and n > 16384 and default_b == 256 and @rem(k, 128) == 0) return 128;
+    // Wave 43 bit-exact default: use B_BLK=128 (LPR=8, ROWS_SG=4, BN=16) at M >= 4 unless trunk256 (-2) or 64/128/256 is requested.
+    if (m >= 4 and default_b == 256 and @rem(k, 128) == 0) return 128;
     return default_b;
 }
 
@@ -1522,15 +1525,19 @@ fn runGemvHint8Correctness() !void {
     try std.testing.expect(ok);
 }
 
-test "hint8_gemv resolveRowBBlk scopes B_BLK=128 to wide N > 16384 heads" {
+test "hint8_gemv resolveRowBBlk preserves Wave 43 default and supports trunk256 (-2)" {
     const f = bf64.Format.hint8(2304).?;
-    // Trunk widths (N <= 16384): keep B_BLK=256 even at M=8 for full TG occupancy.
-    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 2304, 2304, true, null));
-    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 8640, 2304, true, null));
-    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 16384, 2304, true, null));
-    // Wide vocab head (N > 16384) at M >= 4: use B_BLK=128 unless overridden.
-    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 1, 152064, 2304, true, null));
+    // Default (null): Wave 43 bit-exact B_BLK=128 at M >= 4 across all N.
+    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 1, 2304, 2304, true, null));
+    try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(f, 8, 2304, 2304, true, null));
+    try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(f, 8, 8640, 2304, true, null));
     try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(f, 8, 152064, 2304, true, null));
+    // Opt-in trunk256 (-2): keep B_BLK=256 for N <= 16384, switch to 128 only for N > 16384.
+    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 2304, 2304, true, -2));
+    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 8640, 2304, true, -2));
+    try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 16384, 2304, true, -2));
+    try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(f, 8, 152064, 2304, true, -2));
+    // Explicit overrides.
     try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(f, 8, 152064, 2304, true, 256));
     try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(f, 8, 2304, 2304, true, 128));
 }
