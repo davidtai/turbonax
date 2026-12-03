@@ -288,4 +288,219 @@ if (lk == 0 && live_n) {
   }
 }
 
+#elif HINT8_STEP == 4
+
+// Fused LM-head GEMV + softcap + mask + per-shard argmax -> pmass [BM, SHARDS, 4] f32.
+// Eliminates materializing [BM, VOCAB] logits between Head.forward and greedy accept.
+constexpr int NSG = 4;
+constexpr int LPR = B_BLK / 16;
+constexpr int ROWS_SG = 32 / LPR;
+constexpr int BN = NSG * ROWS_SG;
+static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
+static_assert(BM >= 1 && BM <= 16, "BM");
+
+const int K = wq_shape[1];
+const int nb = K / B_BLK;
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = thread_position_in_threadgroup.x;
+const int row_in_sg = int(lane) / LPR;
+const int lk = int(lane) & (LPR - 1);
+const int shard = int(threadgroup_position_in_grid.x);
+const float softcap = as_type<float>(uint(SOFTCAP_BITS));
+const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
+
+float best_v[BM];
+int best_i[BM];
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) {
+  best_v[m] = -INFINITY;
+  best_i[m] = VOCAB;
+}
+
+const int n_stride = SHARDS * BN;
+for (int n0 = shard * BN; n0 < VOCAB; n0 += n_stride) {
+  const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
+  const bool live_n = n < VOCAB;
+  const int n_safe = min(n, VOCAB - 1);
+  const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
+
+  float acc[BM];
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+  for (int b = 0; b < nb; ++b) {
+    const int k = b * B_BLK + lk * 16;
+    const uint4 w4 = *(const device uint4*)(w_row + k);
+    const char4 c0 = as_type<char4>(w4.x);
+    const char4 c1 = as_type<char4>(w4.y);
+    const char4 c2 = as_type<char4>(w4.z);
+    const char4 c3 = as_type<char4>(w4.w);
+    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+    const int N_TOT = wq_shape[0];
+    const float w_scale = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe)]);
+#endif
+#pragma clang loop unroll(full)
+    for (int m = 0; m < BM; ++m) {
+      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
+      const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+#if IS_ROW_MODE != 0
+      acc[m] += d;
+#else
+      acc[m] = fma(d, w_scale, acc[m]);
+#endif
+    }
+  }
+
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+      acc[m] += simd_shuffle_xor(acc[m], off);
+    }
+  }
+
+  if (lk == 0 && live_n) {
+    bool masked = false;
+    if constexpr (HAS_MASK != 0) masked = mask[n];
+    if (!masked) {
+#if IS_ROW_MODE != 0
+      const float w_scale = float(ws[n]);
+#endif
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+        const float raw_v = float(TY(acc[m] * w_scale));
+#else
+        const float raw_v = float(TY(acc[m]));
+#endif
+        const float val = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+        if (!isnan(val) && val != -INFINITY) {
+          if (val > best_v[m] || (val == best_v[m] && n < best_i[m])) {
+            best_v[m] = val;
+            best_i[m] = n;
+          }
+        }
+      }
+    }
+  }
+}
+
+threadgroup float tg_v[BM * NSG];
+threadgroup int tg_i[BM * NSG];
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) {
+  float bv = best_v[m];
+  int bi = best_i[m];
+#pragma clang loop unroll(full)
+  for (ushort off = ushort(LPR); off < 32u; off <<= 1) {
+    const float ov = simd_shuffle_xor(bv, off);
+    const int oi = simd_shuffle_xor(bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0u) {
+    tg_v[m * NSG + int(sgi)] = bv;
+    tg_i[m * NSG + int(sgi)] = bi;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid < uint(BM)) {
+  const uint m = tid;
+  float gmx = tg_v[m * uint(NSG) + 0u];
+  int gid = tg_i[m * uint(NSG) + 0u];
+#pragma clang loop unroll(full)
+  for (uint s = 1u; s < uint(NSG); ++s) {
+    const float ov = tg_v[m * uint(NSG) + s];
+    const int oi = tg_i[m * uint(NSG) + s];
+    if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
+  }
+  const size_t at = (size_t(m) * size_t(SHARDS) + size_t(shard)) * 4u;
+  pmass[at + 0u] = gmx;
+  pmass[at + 1u] = 0.0f;
+  pmass[at + 2u] = 0.0f;
+  pmass[at + 3u] = as_type<float>(gid);
+}
+
+#elif HINT8_STEP == 5
+
+// Multi-input HINT8 GEMV over up to 3 pre-rotated sources (e.g., k -> x0, v -> x1, q4 -> x2).
+constexpr int NSG = 4;
+constexpr int LPR = B_BLK / 16;
+constexpr int ROWS_SG = 32 / LPR;
+constexpr int BN = NSG * ROWS_SG;
+static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
+static_assert(BM >= 1 && BM <= 16, "BM");
+
+const int N = wq_shape[0];
+const int K = wq_shape[1];
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int row_in_sg = int(lane) / LPR;
+const int lk = int(lane) & (LPR - 1);
+const int n0 = int(threadgroup_position_in_grid.x) * BN;
+const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
+const bool live_n = n < N;
+const int n_safe = min(n, N - 1);
+
+const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
+const device XT* x_src = (n_safe < N0) ? x0 : ((n_safe < N01) ? x1 : x2);
+
+float acc[BM];
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+const int nb = K / B_BLK;
+for (int b = 0; b < nb; ++b) {
+  const int k = b * B_BLK + lk * 16;
+  const uint4 w4 = *(const device uint4*)(w_row + k);
+  const char4 c0 = as_type<char4>(w4.x);
+  const char4 c1 = as_type<char4>(w4.y);
+  const char4 c2 = as_type<char4>(w4.z);
+  const char4 c3 = as_type<char4>(w4.w);
+  const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+  const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+  const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+  const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+  const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe)]);
+#endif
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+    const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_src + size_t(m) * size_t(K) + k);
+    const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+#if IS_ROW_MODE != 0
+    acc[m] += d;
+#else
+    acc[m] = fma(d, w_scale, acc[m]);
+#endif
+  }
+}
+
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+  for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+    acc[m] += simd_shuffle_xor(acc[m], off);
+  }
+}
+
+if (lk == 0 && live_n) {
+#if IS_ROW_MODE != 0
+  const float w_scale = float(ws[n]);
+#endif
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
+#else
+    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+#endif
+  }
+}
+
 #endif

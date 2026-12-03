@@ -579,6 +579,57 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
     return hint8_gemv.gemvHint8Fused(x, wq, ws, out, s);
 }
 
+/// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8Argmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
+    return hint8_gemv.refusalArgmax(x, wq, ws, out, vocab, shards);
+}
+
+/// Fused HINT8 LM-head GEMV + softcap + optional suppress mask + sharded argmax -> `[M, shards, 4]` f32.
+pub fn gemvHint8Argmax(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8Argmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
+}
+
+/// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8PreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    return hint8_gemv.refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
+}
+
+/// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)`.
+pub fn gemvHint8PreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8PreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, s);
+}
+
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.

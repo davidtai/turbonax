@@ -20,6 +20,10 @@ const SRC_STEP2_BLK: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 
 const SRC_STEP2_ROW: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_STEP3_BLK: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP3_ROW: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 1\n" ++ SOURCE;
+const SRC_STEP4_BLK: [*:0]const u8 = "#define HINT8_STEP 4\n#define IS_ROW_MODE 0\n" ++ SOURCE;
+const SRC_STEP4_ROW: [*:0]const u8 = "#define HINT8_STEP 4\n#define IS_ROW_MODE 1\n" ++ SOURCE;
+const SRC_STEP5_BLK: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 0\n" ++ SOURCE;
+const SRC_STEP5_ROW: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_NARROW_RF_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_RF_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_RF_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
@@ -40,6 +44,8 @@ var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var fused_gemv_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
+var argmax_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var multi3_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
@@ -175,6 +181,36 @@ fn fusedGemvKernel(in_dt: mlx.mlx_dtype, is_row: bool) !mlx.mlx_fast_metal_kerne
         &.{ "x", "wq", "ws" },
         &.{"y"},
         if (is_row) SRC_STEP3_ROW else SRC_STEP3_BLK,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn argmaxGemvKernel(is_row: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot = &argmax_gemv_kernels[@intFromBool(is_row)];
+    if (slot.*) |kern| return kern;
+    const kern = try newKernel(
+        if (is_row) "tnx_hint8_gemv_argmax_row" else "tnx_hint8_gemv_argmax_blk",
+        &.{ "x_rot", "wq", "ws", "mask" },
+        &.{"pmass"},
+        if (is_row) SRC_STEP4_ROW else SRC_STEP4_BLK,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn multi3GemvKernel(is_row: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot = &multi3_gemv_kernels[@intFromBool(is_row)];
+    if (slot.*) |kern| return kern;
+    const kern = try newKernel(
+        if (is_row) "tnx_hint8_gemv_multi3_row" else "tnx_hint8_gemv_multi3_blk",
+        &.{ "x0", "x1", "x2", "wq", "ws" },
+        &.{"y"},
+        if (is_row) SRC_STEP5_ROW else SRC_STEP5_BLK,
     );
     slot.* = kern;
     return kern;
@@ -440,6 +476,157 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
     const h_blk: c_int = @intCast(f.h);
     const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
     return runGemvFused(x, wq, ws, m, n, h_blk, is_row, out, s);
+}
+
+/// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
+pub fn refusalArgmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
+    if (refusal(x, wq, ws, out)) |why| return why;
+    if (vocab < 1 or vocab > mlx.getShape(wq)[0]) return "vocab must be 1..N";
+    if (shards < 1 or shards > 4096) return "shards must be 1..4096";
+    return null;
+}
+
+/// Fused HINT8 LM-head GEMV (`M = 1..16`) + softcap + optional suppress mask + sharded argmax -> `[M, shards, 4]` f32.
+pub fn gemvHint8Argmax(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalArgmax(x, wq, ws, out, vocab, shards)) |why| {
+        std.debug.print("turbonax: gemvHint8Argmax refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x);
+    const m = xs[0];
+    const k = xs[1];
+    const f = bf64.Format.hint8(@intCast(k)).?;
+    const is_row = mlx.getShape(ws).len == 1;
+    const b_blk = resolveRowBBlk(f, m, k, is_row, row_b_blk_override);
+    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+
+    var dummy_val: bool = false;
+    const has_mask = mask_opt != null;
+    const mask_arr = mask_opt orelse mlx.mlx_array_new_data(&dummy_val, &.{1}, 1, .bool_);
+    defer if (!has_mask) {
+        _ = mlx.mlx_array_free(mask_arr);
+    };
+    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
+        return error.TurboNaxBadShape;
+    }
+
+    const kern = try argmaxGemvKernel(is_row);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, shards, 4 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, shards * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B_BLK", b_blk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HAS_MASK", @intFromBool(has_mask)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SHARDS", shards));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "VOCAB", vocab));
+    const cap_bits: u32 = if (softcap > 0.0) @bitCast(softcap) else 0;
+    const inv_cap_bits: u32 = if (softcap > 0.0) @bitCast(@as(f32, 1.0) / softcap) else 0;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SOFTCAP_BITS", @bitCast(cap_bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SOFTCAP_BITS", @bitCast(inv_cap_bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", mlx.mlx_array_dtype(x_rot)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out));
+    const ins = [_]mlx.mlx_array{ x_rot, wq, ws, mask_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var pmass = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(pmass);
+    try mlx.check(mlx.mlx_vector_array_get(&pmass, ov, 0));
+    return pmass;
+}
+
+/// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
+pub fn refusalPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    if (refusalPreRotated(x0, wq, ws, out)) |why| return why;
+    const s0 = mlx.getShape(x0);
+    const s1 = mlx.getShape(x1);
+    const s2 = mlx.getShape(x2);
+    if (s1.len != 2 or s2.len != 2 or s1[0] != s0[0] or s1[1] != s0[1] or s2[0] != s0[0] or s2[1] != s0[1]) {
+        return "x0, x1, x2 shapes must match [M, K]";
+    }
+    const dt0 = mlx.mlx_array_dtype(x0);
+    if (mlx.mlx_array_dtype(x1) != dt0 or mlx.mlx_array_dtype(x2) != dt0) return "x0, x1, x2 dtypes must match";
+    const n_tot = mlx.getShape(wq)[0];
+    if (n0 < 0 or n01 < n0 or n01 > n_tot) return "invalid N0 / N01 split";
+    return null;
+}
+
+/// Multi-input pre-rotated HINT8 GEMV reading `x0` for rows `[0, n0)`, `x1` for `[n0, n01)`, `x2` for `[n01, N)`.
+pub fn gemvHint8PreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out)) |why| {
+        std.debug.print("turbonax: gemvHint8PreRotatedMulti3 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x0);
+    const wqs = mlx.getShape(wq);
+    const m = xs[0];
+    const n = wqs[0];
+    const k = xs[1];
+    const f = bf64.Format.hint8(@intCast(k)).?;
+    const is_row = mlx.getShape(ws).len == 1;
+    const b_blk = resolveRowBBlk(f, m, k, is_row, row_b_blk_override);
+    const kern = try multi3GemvKernel(is_row);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
+    const lpr = @divExact(b_blk, 16);
+    const bn = 4 * @divExact(32, lpr);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + bn - 1, bn) * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B_BLK", b_blk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N0", n0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N01", n01));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", mlx.mlx_array_dtype(x0)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out));
+    const ins = [_]mlx.mlx_array{ x0, x1, x2, wq, ws };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
 }
 
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Fused Small-M Quantizer (`quantizeActSmallM`) ──
