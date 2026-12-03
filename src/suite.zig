@@ -679,3 +679,8 @@ pub fn rotateHint8Correctness() !void {
 pub fn gemmI8NarrowCorrectness() !void {
     return lib.hint8_gemv.suite.gemmI8NarrowCorrectness();
 }
+
+/// W8A16 NAX GEMV (`M = 1..16`, single + multi3) correctness against `gemvHint8PreRotated` and `w8a8_block_f64`.
+pub fn gemvHint8W8a16NaxCorrectness() !void {
+    return lib.hint8_gemv.suite.gemvHint8W8a16NaxCorrectness();
+}
