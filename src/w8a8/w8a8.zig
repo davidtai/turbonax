@@ -98,20 +98,31 @@ pub const narrow_fused_nsg: c_int = 4;
 pub const narrow_fused_max_k: c_int = 65536;
 
 var g_narrow_fused_mu: std.c.pthread_mutex_t = .{};
-var narrow_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var narrow_fused_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 
-fn narrowFusedKernel() !mlx.mlx_fast_metal_kernel {
+fn narrowFusedKernel(in_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_narrow_fused_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_narrow_fused_mu);
-    if (narrow_fused_kernel) |kern| return kern;
+    const idx: usize = switch (in_dt) {
+        .bfloat16 => 0,
+        .float16 => 1,
+        .float32 => 2,
+        else => return error.TurboNaxBadShape,
+    };
+    if (narrow_fused_kernels[idx]) |kern| return kern;
+    const names = [3][*:0]const u8{
+        "tnx_gemm_i8_narrow_fused_bf16",
+        "tnx_gemm_i8_narrow_fused_f16",
+        "tnx_gemm_i8_narrow_fused_f32",
+    };
     const kern = try newKernel(
-        "tnx_gemm_i8_narrow_fused",
+        names[idx],
         &.{ "x", "wq", "ws" },
         &.{"y"},
         SRC_NARROW_FUSED,
         HEADER,
     );
-    narrow_fused_kernel = kern;
+    narrow_fused_kernels[idx] = kern;
     return kern;
 }
 
@@ -150,7 +161,7 @@ pub fn gemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
     const wqs = mlx.getShape(wq);
     const m = xsh[0];
     const n = wqs[0];
-    const kern = try narrowFusedKernel();
+    const kern = try narrowFusedKernel(mlx.mlx_array_dtype(x));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, n };
@@ -185,6 +196,7 @@ pub fn foldNarrowFusedOracle(xq_blk: *const bf64.Quant, row_i: usize, wq_rf: *co
     var tot_acc: f32 = 0;
     for (0..nsg_cnt) |sg_i| {
         const g0_idx = sg_i * per_sg;
+        if (g0_idx >= nb_cnt) break;
         const g1_idx = @min(nb_cnt, g0_idx + per_sg);
         var sg_acc: f32 = 0;
         for (g0_idx..g1_idx) |blk_i| {

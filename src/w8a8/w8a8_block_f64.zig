@@ -338,6 +338,7 @@ pub fn foldNarrowRowMajor(xq_in: *const Quant, row_i: usize, wq_in: *const Quant
     var tot_acc: f32 = 0;
     for (0..nsg_cnt) |sg_i| {
         const g0_idx = sg_i * per_sg;
+        if (g0_idx >= nb_cnt) break;
         const g1_idx = @min(nb_cnt, g0_idx + per_sg);
         var sg_acc: f32 = 0;
         for (g0_idx..g1_idx) |blk_i| {
