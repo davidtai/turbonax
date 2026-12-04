@@ -21,6 +21,7 @@ pub const HEADER = @embedFile("../mpp.metal");
 /// A BM x BN output tile per threadgroup (four simdgroups share one tensor op),
 /// K stepped by 64, tiles row-major. The epilogue follows (`EPI_*`).
 pub const GEMM_BODY = @embedFile("w8a8_gemm_body.metal");
+pub const GEMM_OPT_SRC = @embedFile("w8a8_gemm_opt.metal");
 
 /// Full tiles store through the destination tensor; an edge tile stores
 /// element by element, since the tensor store does not clip.
@@ -83,6 +84,76 @@ pub fn gemm(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kp.*.?, iv, try gemmConfig(.{ .m = m, .n = n, .dt = dt, .swiglu = swiglu }), s));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
+    return y;
+}
+
+const GemmOptKey = struct { m: c_int, n: c_int, dt: mlx.mlx_dtype, bm: c_int, bn: c_int, bk: c_int, nsg: c_int, swz: c_int };
+var g_gemm_opt_mu: std.c.pthread_mutex_t = .{};
+var gemm_opt_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gemm_opt_cfg: std.AutoHashMapUnmanaged(GemmOptKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn gemmOptConfig(key: GemmOptKey) !mlx.mlx_fast_metal_kernel_config {
+    if (gemm_opt_cfg.get(key)) |c| return c;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, key.n }, 2, key.dt));
+    const m_tiles = @divTrunc(key.m + key.bm - 1, key.bm);
+    const n_tiles = @divTrunc(key.n + key.bn - 1, key.bn);
+    const nt = key.nsg * 32;
+    if (key.swz > 0) {
+        const n_strips = @divTrunc(n_tiles + key.swz - 1, key.swz);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, m_tiles * key.swz * nt, n_strips, 1));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * nt, m_tiles, 1));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", key.bm));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN", key.bn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BK", key.bk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", key.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SWZ", key.swz));
+    try gemm_opt_cfg.put(std.heap.c_allocator, key, cfg);
+    return cfg;
+}
+
+/// CTA-swizzled 8-SG `matmul2d` W8A8 GEMM (`w8a8_gemm_opt.metal`). Falls back to `gemm` when `K % bk != 0`.
+pub fn gemmOpt(
+    xq: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    dt: mlx.mlx_dtype,
+    bm: c_int,
+    bn: c_int,
+    bk: c_int,
+    nsg: c_int,
+    swz: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const xsh = mlx.getShape(xq);
+    const wsh = mlx.getShape(wq);
+    const m = xsh[0];
+    const k = xsh[1];
+    const n = wsh[0];
+    if (bk <= 0 or @rem(k, bk) != 0) return gemm(xq, xs, wq, ws, dt, false, s);
+    var kern: mlx.mlx_fast_metal_kernel = undefined;
+    var cfg: mlx.mlx_fast_metal_kernel_config = undefined;
+    {
+        _ = std.c.pthread_mutex_lock(&g_gemm_opt_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_gemm_opt_mu);
+        if (gemm_opt_kernel == null) gemm_opt_kernel = try newKernel("msv_w8a8_gemm_opt", &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, GEMM_OPT_SRC, HEADER);
+        kern = gemm_opt_kernel.?;
+        cfg = try gemmOptConfig(.{ .m = m, .n = n, .dt = dt, .bm = bm, .bn = bn, .bk = bk, .nsg = nsg, .swz = swz });
+    }
+    const inputs = [_]mlx.mlx_array{ xq, wq, xs, ws };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kern, iv, cfg, s));
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
     return y;

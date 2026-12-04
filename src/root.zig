@@ -138,6 +138,25 @@ pub fn gemmI8(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.m
     return gemmWith(.int8, configFor(.int8, d.m, d.n, d.k), xq, wq, xs, ws, out, s);
 }
 
+/// Configurable CTA-swizzled dense INT8 GEMM (`w8a8_gemm_opt.metal`). Falls back to `gemmI8` if `K % bk != 0`.
+pub fn gemmI8Opt(
+    xq: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    bm: c_int,
+    bn: c_int,
+    bk: c_int,
+    nsg: c_int,
+    swz: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const d = try dims(xq, wq);
+    if (@rem(d.k, bk) != 0) return gemmI8(xq, xs, wq, ws, out, s);
+    return w8a8.gemmOpt(xq, xs, wq, ws, out, bm, bn, bk, nsg, swz, s);
+}
+
 /// y[M, N] = T(sum_k x[m, k] * w[n, k]) in f32: `x` bf16 [M, K], `w` bf16 [N, K]; `out` bf16, f16 or f32.
 pub fn gemmBf16(x: mlx.mlx_array, w: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const d = try dims(x, w);
