@@ -707,6 +707,58 @@ pub fn gemvHint8W8a16NaxPreRotatedMulti3(
     return hint8_gemv.gemvHint8W8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s);
 }
 
+/// Why `gemvHint8W8a16HwPreRotated` refuses a call, or null when it takes it.
+pub fn refusalW8a16HwPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return hint8_gemv.refusalW8a16HwPreRotated(x_rot, wq, ws, out);
+}
+
+/// Direct hardware `tensor<device bfloat> x tensor<device int8_t> -> float` W8A16 NAX GEMV (`M = 1..16`) over
+/// pre-rotated `x_rot [M, K]` (`bfloat16`), `wq [N, K]` (`int8`), and `ws [N]` (`f32`).
+/// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
+pub fn gemvHint8W8a16HwPreRotated(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    ks: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8W8a16HwPreRotated(x_rot, wq, ws, out, bn, ks, s);
+}
+
+/// Why `gemvHint8W8a16HwPreRotatedMulti3` refuses a call, or null when it takes it.
+pub fn refusalW8a16HwPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    return hint8_gemv.refusalW8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
+}
+
+/// Multi-input direct hardware `bfloat x int8_t -> float` W8A16 NAX GEMV (`M = 1..16`) reading `x0` for `[0, n_split0)`,
+/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
+pub fn gemvHint8W8a16HwPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    ks: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8W8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s);
+}
+
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.

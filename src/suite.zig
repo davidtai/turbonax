@@ -684,3 +684,8 @@ pub fn gemmI8NarrowCorrectness() !void {
 pub fn gemvHint8W8a16NaxCorrectness() !void {
     return lib.hint8_gemv.suite.gemvHint8W8a16NaxCorrectness();
 }
+
+/// Direct hardware `bfloat x int8_t -> float` W8A16 NAX GEMV (`M = 1..16`, single + multi3) correctness.
+pub fn gemvHint8W8a16HwCorrectness() !void {
+    return lib.hint8_gemv.suite.gemvHint8W8a16HwCorrectness();
+}

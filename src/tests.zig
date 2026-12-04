@@ -104,6 +104,9 @@ test "gpu-nax: hint8_nax_narrow: gemmI8NarrowFused M=1..16 fused rotation+quant+
 test "gpu-nax: hint8_w8a16_nax: M=1..16 W8A16 NAX GEMV single + multi3 (bn64/ks2 + bn32/ks4) correctness, plants, and refusals" {
     try nax.suite.gemvHint8W8a16NaxCorrectness();
 }
+test "gpu-nax: hint8_w8a16_hw: M=1..16 direct hw bfloat x int8 NAX GEMV single + multi3 (bn64/ks2 + bn32/ks4) correctness, plants, and refusals" {
+    try nax.suite.gemvHint8W8a16HwCorrectness();
+}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

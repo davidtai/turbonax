@@ -16,6 +16,7 @@ pub const SOURCE = @embedFile("hint8_gemv.metal");
 pub const HEADER = @embedFile("../mpp.metal");
 pub const NARROW_SOURCE = @embedFile("hint8_nax_narrow.metal");
 pub const W8A16_NAX_SOURCE = @embedFile("hint8_w8a16_nax.metal");
+pub const W8A16_HW_SOURCE = @embedFile("hint8_w8a16_hw.metal");
 const SRC_STEP1: [*:0]const u8 = "#define HINT8_STEP 1\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP2_BLK: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP2_ROW: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n" ++ SOURCE;
@@ -44,6 +45,10 @@ const SRC_W8A16_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PE
 const SRC_W8A16_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ W8A16_NAX_SOURCE;
 const SRC_W8A16_M3_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ W8A16_NAX_SOURCE;
 const SRC_W8A16_M3_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ W8A16_NAX_SOURCE;
+const SRC_W8A16_HW_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ W8A16_HW_SOURCE;
+const SRC_W8A16_HW_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ W8A16_HW_SOURCE;
+const SRC_W8A16_HW_M3_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ W8A16_HW_SOURCE;
+const SRC_W8A16_HW_M3_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ W8A16_HW_SOURCE;
 
 pub const max_m: c_int = 16;
 pub const narrow_max_m: c_int = 32;
@@ -62,6 +67,7 @@ var multi3_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var w8a16_nax_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
+var w8a16_hw_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
 fn newKernelWithHeader(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
@@ -792,13 +798,29 @@ pub fn gemvHint8PreRotatedMulti3(
 
 // ── W8A16 NAX GEMV (`M = 1..16`, `bf16` pre-rotated activations x `int8` RF weights) ──
 
-fn w8a16NaxKernel(multi3: bool, bn: c_int, ks: c_int) !mlx.mlx_fast_metal_kernel {
+fn w8a16Kernel(
+    table: *[4]?mlx.mlx_fast_metal_kernel,
+    names: *const [4][*:0]const u8,
+    srcs: *const [4][*:0]const u8,
+    multi3: bool,
+    bn: c_int,
+    ks: c_int,
+) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     const cfg_idx: usize = @intFromBool(bn == 32 and ks == 4);
     const slot_idx: usize = (@as(usize, @intFromBool(multi3)) << 1) | cfg_idx;
-    const slot = &w8a16_nax_kernels[slot_idx];
+    const slot = &table[slot_idx];
     if (slot.*) |kern| return kern;
+    const single_ins = [_][*:0]const u8{ "x_rot", "wq", "ws" };
+    const multi3_ins = [_][*:0]const u8{ "x0", "x1", "x2", "wq", "ws" };
+    const ins: []const [*:0]const u8 = if (multi3) &multi3_ins else &single_ins;
+    const kern = try newKernelWithHeader(names[slot_idx], ins, &.{"y"}, srcs[slot_idx], HEADER);
+    slot.* = kern;
+    return kern;
+}
+
+fn w8a16NaxKernel(multi3: bool, bn: c_int, ks: c_int) !mlx.mlx_fast_metal_kernel {
     const names = [4][*:0]const u8{
         "tnx_hint8_w8a16_nax_bn64_ks2",
         "tnx_hint8_w8a16_nax_bn32_ks4",
@@ -811,19 +833,31 @@ fn w8a16NaxKernel(multi3: bool, bn: c_int, ks: c_int) !mlx.mlx_fast_metal_kernel
         SRC_W8A16_M3_BN64_KS2,
         SRC_W8A16_M3_BN32_KS4,
     };
-    const single_ins = [_][*:0]const u8{ "x_rot", "wq", "ws" };
-    const multi3_ins = [_][*:0]const u8{ "x0", "x1", "x2", "wq", "ws" };
-    const ins: []const [*:0]const u8 = if (multi3) &multi3_ins else &single_ins;
-    const kern = try newKernelWithHeader(names[slot_idx], ins, &.{"y"}, srcs[slot_idx], HEADER);
-    slot.* = kern;
-    return kern;
+    return w8a16Kernel(&w8a16_nax_kernels, &names, &srcs, multi3, bn, ks);
+}
+
+fn w8a16HwKernel(multi3: bool, bn: c_int, ks: c_int) !mlx.mlx_fast_metal_kernel {
+    const names = [4][*:0]const u8{
+        "tnx_hint8_w8a16_hw_bn64_ks2",
+        "tnx_hint8_w8a16_hw_bn32_ks4",
+        "tnx_hint8_w8a16_hw_m3_bn64_ks2",
+        "tnx_hint8_w8a16_hw_m3_bn32_ks4",
+    };
+    const srcs = [4][*:0]const u8{
+        SRC_W8A16_HW_BN64_KS2,
+        SRC_W8A16_HW_BN32_KS4,
+        SRC_W8A16_HW_M3_BN64_KS2,
+        SRC_W8A16_HW_M3_BN32_KS4,
+    };
+    return w8a16Kernel(&w8a16_hw_kernels, &names, &srcs, multi3, bn, ks);
 }
 
 fn validW8a16NaxCfg(bn: c_int, ks: c_int) bool {
     return (bn == 64 and ks == 2) or (bn == 32 and ks == 4);
 }
 
-fn runW8a16Nax(
+fn runW8a16(
+    is_hw: bool,
     ins: []const mlx.mlx_array,
     m: c_int,
     n: c_int,
@@ -833,7 +867,7 @@ fn runW8a16Nax(
     splits: ?[2]c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const kern = try w8a16NaxKernel(splits != null, bn, ks);
+    const kern = if (is_hw) try w8a16HwKernel(splits != null, bn, ks) else try w8a16NaxKernel(splits != null, bn, ks);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, n };
@@ -842,8 +876,10 @@ fn runW8a16Nax(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_tgs * 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out));
-    const max_m_t: c_int = if (m <= 8) 8 else 16;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAX_M", max_m_t));
+    if (!is_hw) {
+        const max_m_t: c_int = if (m <= 8) 8 else 16;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAX_M", max_m_t));
+    }
     if (splits) |sp| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_SPLIT0", sp[0]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_SPLIT1", sp[1]));
@@ -901,7 +937,7 @@ pub fn gemvHint8W8a16NaxPreRotated(
     }
     const xs = mlx.getShape(x_rot);
     const wqs = mlx.getShape(wq);
-    return runW8a16Nax(&.{ x_rot, wq, ws }, xs[0], wqs[0], out, bn, ks, null, s);
+    return runW8a16(false, &.{ x_rot, wq, ws }, xs[0], wqs[0], out, bn, ks, null, s);
 }
 
 /// Why `gemvHint8W8a16NaxPreRotatedMulti3` refuses a call, or null when it takes it.
@@ -956,7 +992,80 @@ pub fn gemvHint8W8a16NaxPreRotatedMulti3(
     }
     const xs = mlx.getShape(x0);
     const wqs = mlx.getShape(wq);
-    return runW8a16Nax(&.{ x0, x1, x2, wq, ws }, xs[0], wqs[0], out, bn, ks, .{ n_split0, n_split1 }, s);
+    return runW8a16(false, &.{ x0, x1, x2, wq, ws }, xs[0], wqs[0], out, bn, ks, .{ n_split0, n_split1 }, s);
+}
+
+/// Why `gemvHint8W8a16HwPreRotated` refuses a call, or null when it takes it.
+pub fn refusalW8a16HwPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return refusalW8a16NaxPreRotated(x_rot, wq, ws, out);
+}
+
+/// Direct hardware `tensor<device bfloat> x tensor<device int8_t> -> float` W8A16 NAX GEMV (`M = 1..16`) over
+/// pre-rotated `x_rot [M, K]` (`bfloat16`), `wq [N, K]` (`int8`), and `ws [N]` (`f32`).
+/// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`. Caller frees the returned `[M, N]` array.
+pub fn gemvHint8W8a16HwPreRotated(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    ks: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!validW8a16NaxCfg(bn, ks)) {
+        std.debug.print("turbonax: gemvHint8W8a16HwPreRotated refused: (bn, ks) must be (64, 2) or (32, 4)\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    if (refusalW8a16HwPreRotated(x_rot, wq, ws, out)) |why| {
+        std.debug.print("turbonax: gemvHint8W8a16HwPreRotated refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x_rot);
+    const wqs = mlx.getShape(wq);
+    return runW8a16(true, &.{ x_rot, wq, ws }, xs[0], wqs[0], out, bn, ks, null, s);
+}
+
+/// Why `gemvHint8W8a16HwPreRotatedMulti3` refuses a call, or null when it takes it.
+pub fn refusalW8a16HwPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    return refusalW8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
+}
+
+/// Multi-input direct hardware `bfloat x int8_t -> float` W8A16 NAX GEMV (`M = 1..16`) reading `x0` for `[0, n_split0)`,
+/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
+/// Caller frees the returned `[M, N]` array.
+pub fn gemvHint8W8a16HwPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    ks: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!validW8a16NaxCfg(bn, ks)) {
+        std.debug.print("turbonax: gemvHint8W8a16HwPreRotatedMulti3 refused: (bn, ks) must be (64, 2) or (32, 4)\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    if (refusalW8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out)) |why| {
+        std.debug.print("turbonax: gemvHint8W8a16HwPreRotatedMulti3 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xs = mlx.getShape(x0);
+    const wqs = mlx.getShape(wq);
+    return runW8a16(true, &.{ x0, x1, x2, wq, ws }, xs[0], wqs[0], out, bn, ks, .{ n_split0, n_split1 }, s);
 }
 
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Fused Small-M Quantizer (`quantizeActSmallM`) ──
@@ -2129,7 +2238,37 @@ fn runRotateHint8Correctness() !void {
     try std.testing.expect(ok);
 }
 
-fn checkW8a16NaxRefusals(s: mlx.mlx_stream) !bool {
+const W8a16Kind = enum { nax, hw };
+
+fn w8a16RefusalSingle(kind: W8a16Kind, x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return switch (kind) {
+        .nax => refusalW8a16NaxPreRotated(x_rot, wq, ws, out),
+        .hw => refusalW8a16HwPreRotated(x_rot, wq, ws, out),
+    };
+}
+
+fn w8a16RefusalMulti3(kind: W8a16Kind, x0: mlx.mlx_array, x1: mlx.mlx_array, x2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, n_split0: c_int, n_split1: c_int, out: mlx.mlx_dtype) ?[]const u8 {
+    return switch (kind) {
+        .nax => refusalW8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out),
+        .hw => refusalW8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out),
+    };
+}
+
+fn w8a16RunSingle(kind: W8a16Kind, x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, ks: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return switch (kind) {
+        .nax => gemvHint8W8a16NaxPreRotated(x_rot, wq, ws, out, bn, ks, s),
+        .hw => gemvHint8W8a16HwPreRotated(x_rot, wq, ws, out, bn, ks, s),
+    };
+}
+
+fn w8a16RunMulti3(kind: W8a16Kind, x0: mlx.mlx_array, x1: mlx.mlx_array, x2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, n_split0: c_int, n_split1: c_int, out: mlx.mlx_dtype, bn: c_int, ks: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return switch (kind) {
+        .nax => gemvHint8W8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s),
+        .hw => gemvHint8W8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s),
+    };
+}
+
+fn checkW8a16Refusals(kind: W8a16Kind, s: mlx.mlx_stream) !bool {
     const a = std.heap.c_allocator;
     const zf = try a.alloc(f32, 17 * 192);
     defer a.free(zf);
@@ -2181,41 +2320,41 @@ fn checkW8a16NaxRefusals(s: mlx.mlx_stream) !bool {
 
     var ok = true;
     // Single refusals.
-    ok = ok and (refusalW8a16NaxPreRotated(x_f32, w_ok, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_m17, w_ok, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_k100, w_k100, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_f32, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_2d, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_bad_len, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_bf16, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_ok, .int32) != null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_ok, .bfloat16) == null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_ok, .float16) == null);
-    ok = ok and (refusalW8a16NaxPreRotated(x_bf16, w_ok, ws_ok, .float32) == null);
+    ok = ok and (w8a16RefusalSingle(kind, x_f32, w_ok, ws_ok, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_m17, w_ok, ws_ok, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_k100, w_k100, ws_ok, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_f32, ws_ok, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_2d, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_bad_len, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_bf16, .bfloat16) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_ok, .int32) != null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_ok, .bfloat16) == null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_ok, .float16) == null);
+    ok = ok and (w8a16RefusalSingle(kind, x_bf16, w_ok, ws_ok, .float32) == null);
 
     // Multi3 refusals.
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_f32, x_bf16, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_f32, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_f32, w_ok, ws_ok, 32, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_m2, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_m2, w_ok, ws_ok, 32, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 0, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 16, 64, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 80, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 32, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 160, .bfloat16) != null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 96, .bfloat16) == null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 64, .bfloat16) == null);
-    ok = ok and (refusalW8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 128, .float32) == null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_f32, x_bf16, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_f32, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_f32, w_ok, ws_ok, 32, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_m2, x_bf16, w_ok, ws_ok, 32, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_m2, w_ok, ws_ok, 32, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 0, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 16, 64, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 80, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 32, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 160, .bfloat16) != null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 96, .bfloat16) == null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 64, .bfloat16) == null);
+    ok = ok and (w8a16RefusalMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 64, 128, .float32) == null);
 
     // Invalid (bn, ks) config rejected.
-    if (gemvHint8W8a16NaxPreRotated(x_bf16, w_ok, ws_ok, .bfloat16, 64, 4, s)) |y_bad| {
+    if (w8a16RunSingle(kind, x_bf16, w_ok, ws_ok, .bfloat16, 64, 4, s)) |y_bad| {
         _ = mlx.mlx_array_free(y_bad);
         ok = false;
     } else |err| {
         ok = ok and (err == error.TurboNaxBadShape);
     }
-    if (gemvHint8W8a16NaxPreRotatedMulti3(x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 96, .bfloat16, 32, 2, s)) |y_bad| {
+    if (w8a16RunMulti3(kind, x_bf16, x_bf16, x_bf16, w_ok, ws_ok, 32, 96, .bfloat16, 32, 2, s)) |y_bad| {
         _ = mlx.mlx_array_free(y_bad);
         ok = false;
     } else |err| {
@@ -2224,7 +2363,8 @@ fn checkW8a16NaxRefusals(s: mlx.mlx_stream) !bool {
     return ok;
 }
 
-fn checkW8a16NaxSingleCase(
+fn checkW8a16SingleCase(
+    kind: W8a16Kind,
     m_cnt: usize,
     n_cnt: usize,
     k_cnt: usize,
@@ -2261,7 +2401,7 @@ fn checkW8a16NaxSingleCase(
     const ws_arr = mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{@intCast(n_cnt)}, 1, .float32);
     defer _ = mlx.mlx_array_free(ws_arr);
 
-    const y_nax = try gemvHint8W8a16NaxPreRotated(x_rot, w_arr, ws_arr, out_dt, bn, ks, s);
+    const y_nax = try w8a16RunSingle(kind, x_rot, w_arr, ws_arr, out_dt, bn, ks, s);
     defer _ = mlx.mlx_array_free(y_nax);
     try mlx.check(mlx.mlx_array_eval(y_nax));
 
@@ -2282,14 +2422,15 @@ fn checkW8a16NaxSingleCase(
     const agree_lim: f64 = if (out_dt == .float32) 1e-4 else 5e-3;
     const pass = met.rel_l2 <= 5e-3 and agree_l2 <= agree_lim;
     if (!pass) {
-        std.debug.print("gpu-nax w8a16_nax {d}x{d}x{d} bn={d} ks={d} out={d}: rel_l2={e:.3} agree_l2={e:.3} -> FAIL\n", .{
-            m_cnt, n_cnt, k_cnt, bn, ks, @intFromEnum(out_dt), met.rel_l2, agree_l2,
+        std.debug.print("gpu-nax w8a16_{s} {d}x{d}x{d} bn={d} ks={d} out={d}: rel_l2={e:.3} agree_l2={e:.3} -> FAIL\n", .{
+            @tagName(kind), m_cnt, n_cnt, k_cnt, bn, ks, @intFromEnum(out_dt), met.rel_l2, agree_l2,
         });
     }
     return pass;
 }
 
-fn checkW8a16NaxMulti3Case(
+fn checkW8a16Multi3Case(
+    kind: W8a16Kind,
     m_cnt: usize,
     n_cnt: usize,
     k_cnt: usize,
@@ -2337,7 +2478,8 @@ fn checkW8a16NaxMulti3Case(
     const ws_arr = mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{@intCast(n_cnt)}, 1, .float32);
     defer _ = mlx.mlx_array_free(ws_arr);
 
-    const y_m3 = try gemvHint8W8a16NaxPreRotatedMulti3(
+    const y_m3 = try w8a16RunMulti3(
+        kind,
         x_rot[0],
         x_rot[1],
         x_rot[2],
@@ -2355,7 +2497,7 @@ fn checkW8a16NaxMulti3Case(
 
     var y_singles: [3]mlx.mlx_array = undefined;
     for (0..3) |xi| {
-        y_singles[xi] = try gemvHint8W8a16NaxPreRotated(x_rot[xi], w_arr, ws_arr, out_dt, bn, ks, s);
+        y_singles[xi] = try w8a16RunSingle(kind, x_rot[xi], w_arr, ws_arr, out_dt, bn, ks, s);
         try mlx.check(mlx.mlx_array_eval(y_singles[xi]));
     }
     defer {
@@ -2377,14 +2519,14 @@ fn checkW8a16NaxMulti3Case(
     const diff_l2 = relL2(got_v, want_v);
     const pass = diff_l2 <= 1e-6;
     if (!pass) {
-        std.debug.print("gpu-nax w8a16_nax_multi3 {d}x{d}x{d} ({d}/{d}) bn={d} ks={d} out={d}: diff_l2={e:.3} -> FAIL\n", .{
-            m_cnt, n_cnt, k_cnt, n_split0, n_split1, bn, ks, @intFromEnum(out_dt), diff_l2,
+        std.debug.print("gpu-nax w8a16_{s}_multi3 {d}x{d}x{d} ({d}/{d}) bn={d} ks={d} out={d}: diff_l2={e:.3} -> FAIL\n", .{
+            @tagName(kind), m_cnt, n_cnt, k_cnt, n_split0, n_split1, bn, ks, @intFromEnum(out_dt), diff_l2,
         });
     }
     return pass;
 }
 
-fn checkW8a16NaxPlants(s: mlx.mlx_stream) !bool {
+fn checkW8a16Plants(kind: W8a16Kind, s: mlx.mlx_stream) !bool {
     const a = std.heap.c_allocator;
     const m_cnt: usize = 4;
     const n_cnt: usize = 64;
@@ -2420,20 +2562,20 @@ fn checkW8a16NaxPlants(s: mlx.mlx_stream) !bool {
     const ws_arr = mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{@intCast(n_cnt)}, 1, .float32);
     defer _ = mlx.mlx_array_free(ws_arr);
 
-    const y_p1 = try gemvHint8W8a16NaxPreRotated(xs_rot, w_arr, ws_arr, .float32, 64, 2, s);
+    const y_p1 = try w8a16RunSingle(kind, xs_rot, w_arr, ws_arr, .float32, 64, 2, s);
     defer _ = mlx.mlx_array_free(y_p1);
     try mlx.check(mlx.mlx_array_eval(y_p1));
     const m1 = evalMetrics(y_p1, .float32, &rv, k_cnt);
     return m1.rel_l2 > 0.5;
 }
 
-fn runW8a16NaxCorrectness() !void {
+fn runW8a16Correctness(kind: W8a16Kind) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     mlx.mlx_set_error_handler(errHandler, null, null);
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 
-    var ok = try checkW8a16NaxRefusals(s);
+    var ok = try checkW8a16Refusals(kind, s);
     const cfgs = [_]struct { bn: c_int, ks: c_int }{
         .{ .bn = 64, .ks = 2 },
         .{ .bn = 32, .ks = 4 },
@@ -2445,22 +2587,30 @@ fn runW8a16NaxCorrectness() !void {
                     if (m_cnt == 9 and n_cnt == 1024 and k_cnt == 1152) continue;
                     for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |out_dt| {
                         if (out_dt == .float16 and n_cnt == 1024) continue;
-                        ok = (try checkW8a16NaxSingleCase(m_cnt, n_cnt, k_cnt, out_dt, cfg.bn, cfg.ks, 0x8100 + m_cnt * 13 + n_cnt + k_cnt, s)) and ok;
+                        ok = (try checkW8a16SingleCase(kind, m_cnt, n_cnt, k_cnt, out_dt, cfg.bn, cfg.ks, 0x8100 + m_cnt * 13 + n_cnt + k_cnt, s)) and ok;
                     }
                 }
             }
         }
         // Edge N=1 (cb=1 OOB when bn=64).
-        ok = (try checkW8a16NaxSingleCase(4, 1, 128, .float32, cfg.bn, cfg.ks, 0x8201, s)) and ok;
+        ok = (try checkW8a16SingleCase(kind, 4, 1, 128, .float32, cfg.bn, cfg.ks, 0x8201, s)) and ok;
         // Multi3 across M=1, 8, 16 and both even/edge N.
         for ([_]usize{ 1, 8, 16 }) |m_cnt| {
-            ok = (try checkW8a16NaxMulti3Case(m_cnt, 192, 2304, 64, 128, .bfloat16, cfg.bn, cfg.ks, 0x8300 + m_cnt, s)) and ok;
-            ok = (try checkW8a16NaxMulti3Case(m_cnt, 200, 128, 32, 96, .float32, cfg.bn, cfg.ks, 0x8400 + m_cnt, s)) and ok;
+            ok = (try checkW8a16Multi3Case(kind, m_cnt, 192, 2304, 64, 128, .bfloat16, cfg.bn, cfg.ks, 0x8300 + m_cnt, s)) and ok;
+            ok = (try checkW8a16Multi3Case(kind, m_cnt, 200, 128, 32, 96, .float32, cfg.bn, cfg.ks, 0x8400 + m_cnt, s)) and ok;
         }
     }
-    ok = (try checkW8a16NaxPlants(s)) and ok;
-    std.debug.print("gpu-nax hint8_w8a16_nax: single + multi3 (bn64/ks2 + bn32/ks4, M=1..16, refusals + plants) -> {s}\n", .{if (ok) "ok" else "FAIL"});
+    ok = (try checkW8a16Plants(kind, s)) and ok;
+    std.debug.print("gpu-nax hint8_w8a16_{s}: single + multi3 (bn64/ks2 + bn32/ks4, M=1..16, refusals + plants) -> {s}\n", .{ @tagName(kind), if (ok) "ok" else "FAIL" });
     try std.testing.expect(ok);
+}
+
+fn runW8a16NaxCorrectness() !void {
+    return runW8a16Correctness(.nax);
+}
+
+fn runW8a16HwCorrectness() !void {
+    return runW8a16Correctness(.hw);
 }
 
 pub const suite = struct {
@@ -2469,4 +2619,5 @@ pub const suite = struct {
     pub const rotateHint8Correctness = runRotateHint8Correctness;
     pub const gemmI8NarrowCorrectness = runNarrowCorrectness;
     pub const gemvHint8W8a16NaxCorrectness = runW8a16NaxCorrectness;
+    pub const gemvHint8W8a16HwCorrectness = runW8a16HwCorrectness;
 };
