@@ -798,6 +798,17 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
     return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);
 }
 
+/// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    return hint8_gemv.refusalGemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, split0, split1, out, bn, nsg);
+}
+
+/// Narrow M=1..32 multi-stream RF INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`):
+/// dispatches rows `[0, split0)` with `(xq0, xs0)`, `[split0, split1)` with `(xq1, xs1)`, `[split1, N)` with `(xq2, xs2)`.
+pub fn gemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, split0, split1, out, bn, nsg, s);
+}
+
 /// Why `gemmI8NarrowFused` refuses a call, or null when it takes it.
 pub fn refusalGemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
     return w8a8.refusalGemmI8NarrowFused(x, wq, ws, out);

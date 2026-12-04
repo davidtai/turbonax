@@ -84,9 +84,14 @@ static_assert(BN == 32 || BN == 64, "BN");
 constexpr int CAP = (16 * BN) / 32;
 constexpr int TILE_ELEMS = 16 * BN;
 
+const int N = wq_shape[0];
+#if defined(NARROW_MULTI3) && NARROW_MULTI3 != 0
+const int M = xq0_shape[0];
+const int K = xq0_shape[1];
+#else
 const int M = xq_shape[0];
 const int K = xq_shape[1];
-const int N = wq_shape[0];
+#endif
 const int TM = (M + 15) / 16;
 const int tg_id = int(threadgroup_position_in_grid.x);
 const int tm = tg_id % TM;
@@ -94,6 +99,10 @@ const int tn = tg_id / TM;
 const int m0 = tm * 16;
 const int n0 = tn * BN;
 if (m0 >= M || n0 >= N) return;
+#if defined(NARROW_MULTI3) && NARROW_MULTI3 != 0
+const device int8_t* xq = (n0 < SPLIT0) ? xq0 : (n0 < SPLIT1 ? xq1 : xq2);
+const device float* xs = (n0 < SPLIT0) ? xs0 : (n0 < SPLIT1 ? xs1 : xs2);
+#endif
 
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;

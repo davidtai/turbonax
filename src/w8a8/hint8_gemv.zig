@@ -35,6 +35,10 @@ const SRC_NARROW_RF_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK
 const SRC_NARROW_RF_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_RF_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_RF_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_M3_RF_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define NARROW_MULTI3 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_M3_RF_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define NARROW_MULTI3 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_M3_RF_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define NARROW_MULTI3 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_M3_RF_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define NARROW_MULTI3 1\n#define IS_BLOCK 0\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
@@ -65,6 +69,7 @@ var block_argmax_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var block_argmax_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var multi3_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+var narrow_multi3_gemm_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var w8a16_nax_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var w8a16_hw_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
@@ -114,6 +119,37 @@ fn narrowGemmKernel(is_block: bool, bn: c_int, nsg: c_int) !mlx.mlx_fast_metal_k
     const kern = try newKernelWithHeader(
         names[slot_idx],
         &.{ "xq", "wq", "xs", "ws" },
+        &.{"y"},
+        srcs[slot_idx],
+        HEADER,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn narrowMulti3GemmKernel(bn: c_int, nsg: c_int) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const bn_idx: usize = @intFromBool(bn == 32);
+    const sg_idx: usize = @intFromBool(nsg == 2);
+    const slot_idx: usize = (bn_idx << 1) | sg_idx;
+    const slot = &narrow_multi3_gemm_kernels[slot_idx];
+    if (slot.*) |kern| return kern;
+    const names = [4][*:0]const u8{
+        "msv_tnx_i8_narrow_m3_bn64_s4",
+        "msv_tnx_i8_narrow_m3_bn64_s2",
+        "msv_tnx_i8_narrow_m3_bn32_s4",
+        "msv_tnx_i8_narrow_m3_bn32_s2",
+    };
+    const srcs = [4][*:0]const u8{
+        SRC_NARROW_M3_RF_64_4,
+        SRC_NARROW_M3_RF_64_2,
+        SRC_NARROW_M3_RF_32_4,
+        SRC_NARROW_M3_RF_32_2,
+    };
+    const kern = try newKernelWithHeader(
+        names[slot_idx],
+        &.{ "xq0", "xq1", "xq2", "wq", "xs0", "xs1", "xs2", "ws" },
         &.{"y"},
         srcs[slot_idx],
         HEADER,
@@ -1218,6 +1254,74 @@ pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_ar
 /// Caller frees the returned `[M, N]` array.
 pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return gemmI8NarrowWithOpts(xq, xs, wq, ws, out, 64, narrow_nsg, s);
+}
+
+/// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    if (bn != 32 and bn != 64) return "BN must be 32 or 64";
+    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
+    const x0s = mlx.getShape(xq0);
+    const x1s = mlx.getShape(xq1);
+    const x2s = mlx.getShape(xq2);
+    const wqs = mlx.getShape(wq);
+    if (x0s.len != 2 or x1s.len != 2 or x2s.len != 2 or wqs.len != 2) return "xq0..2 and wq must be 2D";
+    const m = x0s[0];
+    const k = x0s[1];
+    const n = wqs[0];
+    if (x1s[0] != m or x1s[1] != k or x2s[0] != m or x2s[1] != k or wqs[1] != k) return "xq0..2 must match [M, K] and wq [N, K]";
+    if (m < 1 or m > narrow_max_m) return "M must be 1 to 32";
+    if (n < bn or @rem(n, bn) != 0) return "N must be a positive multiple of BN";
+    if (split0 <= 0 or split1 <= split0 or split1 >= n or @rem(split0, bn) != 0 or @rem(split1, bn) != 0) return "split0/split1 must be strictly increasing positive BN multiples < N";
+    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
+    if (mlx.mlx_array_dtype(xq0) != .int8 or mlx.mlx_array_dtype(xq1) != .int8 or mlx.mlx_array_dtype(xq2) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq0..2 and wq must be int8";
+    if (mlx.mlx_array_dtype(xs0) != .float32 or mlx.mlx_array_dtype(xs1) != .float32 or mlx.mlx_array_dtype(xs2) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs0..2 and ws must be f32";
+    const s0s = mlx.getShape(xs0);
+    const s1s = mlx.getShape(xs1);
+    const s2s = mlx.getShape(xs2);
+    const wss = mlx.getShape(ws);
+    if (s0s.len != 1 or s1s.len != 1 or s2s.len != 1 or wss.len != 1) return "xs0..2 and ws must be 1D (RF)";
+    if (s0s[0] != m or s1s[0] != m or s2s[0] != m or wss[0] != n) return "RF scales must be xs0..2 [M] and ws [N]";
+    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
+    const tm: i64 = @divTrunc(m + 15, 16);
+    const tn: i64 = @divExact(n, bn);
+    if (tm * tn * @as(i64, nsg) * 32 > std.math.maxInt(c_int)) return "the grid is too large";
+    return null;
+}
+
+/// Narrow M=1..32 multi-stream RF INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`):
+/// computes `y[m, n]` using `(xq0, xs0)` for `n < split0`, `(xq1, xs1)` for `split0 <= n < split1`,
+/// and `(xq2, xs2)` for `n >= split1`. Caller frees the returned `[M, N]` array.
+pub fn gemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusalGemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, split0, split1, out, bn, nsg)) |why| {
+        std.debug.print("turbonax: gemmI8NarrowMulti3 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xqs = mlx.getShape(xq0);
+    const wqs = mlx.getShape(wq);
+    const m = xqs[0];
+    const n = wqs[0];
+    const kern = try narrowMulti3GemmKernel(bn, nsg);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const osh = [_]c_int{ m, n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
+    const tm: c_int = @divTrunc(m + 15, 16);
+    const tn: c_int = @divExact(n, bn);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tm * tn * nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLIT0", split0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLIT1", split1));
+    const ins = [_]mlx.mlx_array{ xq0, xq1, xq2, wq, xs0, xs1, xs2, ws };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
 }
 
 // ── MLX-free host oracle & GPU correctness tests ──
