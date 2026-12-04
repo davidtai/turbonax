@@ -759,6 +759,52 @@ pub fn gemvHint8W8a16HwPreRotatedMulti3(
     return hint8_gemv.gemvHint8W8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s);
 }
 
+/// Why `gemvHint8Sgm8` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8Sgm8(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
+    return hint8_gemv.refusalSgm8(x_rot, wq, ws, out);
+}
+
+/// `M = 2..8` 8x8 simdgroup_matrix W8A16 GEMV over pre-rotated `x_rot [M, K]`, RF `wq [N, K]`, and `ws [N]`.
+pub fn gemvHint8Sgm8(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8Sgm8(x_rot, wq, ws, out, s);
+}
+
+/// Why `gemvHint8Sgm8Multi3` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8Sgm8Multi3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    return hint8_gemv.refusalSgm8Multi3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
+}
+
+/// Multi-input `M = 2..8` 8x8 simdgroup_matrix W8A16 GEMV reading `x0` for `[0, n_split0)`,
+/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`.
+pub fn gemvHint8Sgm8Multi3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8Sgm8Multi3(x0, x1, x2, wq, ws, n_split0, n_split1, out, s);
+}
+
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.
