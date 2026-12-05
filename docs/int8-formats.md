@@ -1,7 +1,7 @@
 # Int8 GEMM formats
 
-2026-12-01. This document specifies TurboNAX's int8 GEMM formats and their exact numerics on Apple's M5 matrix units
-(NAX).
+2026-12-01, updated 2026-12-05 for branch `hint8-gemv`. This document specifies TurboNAX's int8 GEMM formats and their
+exact numerics on Apple's M5 matrix units (NAX).
 
 ## Summary
 
@@ -14,8 +14,9 @@ We name an int8 GEMM format with three terms: `<element>-<rotation>-<scale>`.
     no K-loop fold);
   - **`I8-H<b>-B<b>F`** with the largest power of two b ≤ 256 dividing K when 256 does not divide K (for example
     `I8-H128-B128F` at K = 1,152).
-- **`HINT8-RF`** (`I8-H256-RF`) is the full-row-scaled counterpart for K > 256: `H256` rotation in 256-value blocks
-  followed by one f32 scale across the entire row, accumulating in exact int32 over all of K (`gemmI8`).
+- **`HINT8-RF`** is the full-row-scaled counterpart: `I8-H<h>-RF` with h the largest power of two ≤ 256 dividing K
+  (`I8-H256-RF` when 256 divides K). The `H<h>` rotation runs in h-value blocks, followed by one f32 scale across the
+  entire row, accumulating in exact int32 over all of K (`gemmI8`).
 
 Two formats with the same name compute the same math, differing at most in the f32 block summation order of `B` (for
 example under split-K).
@@ -45,7 +46,7 @@ In code identifiers and switch values, names are lowercase with underscores (`i8
 | Short name | Canonical format | Meaning |
 |---|---|---|
 | `HINT8` | `I8-H256-B256F` (or `I8-H<K>-RF` for K ≤ 256; `I8-H<b>-B<b>F` at largest b \| K when 256 ∤ K) | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
-| `HINT8-RF` | `I8-H256-RF` | 256-point Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
+| `HINT8-RF` | `I8-H256-RF` (`I8-H<h>-RF` at the largest h \| K, h ≤ 256, when 256 ∤ K) | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
 
 ## Numerics
 
@@ -99,6 +100,19 @@ K ≤ 65,536). T ∈ {bf16, f16, f32}.
 
 Under split-K (`split > 1`), each K-slice folds its blocks from `+0.0f` in order, and the reduce pass sums the slice
 partials in slice order.
+
+## Kernels with their own layout or order
+
+Two kernel families read these formats with a layout or a sum order that differs from `gemmI8` and `gemmI8Block`.
+
+| Kernel | Operands | Scale layout | Accumulation |
+|---|---|---|---|
+| `gemvHint8*` (`M = 1..16`) | x rotated by `H<h>` but not quantized (bf16 or f32 `x_rot`); w in `HINT8` or `HINT8-RF` | `ws` `[K / b, N]` (block-major) or `[N]` | f32 sums of `x_rot · float(q_w)`; `B<b>F` multiplies each block's sum by `ws[g, n]`; `RF` multiplies the row sum by `ws[n]` once |
+| `quantizeActSmallM` + `gemmI8Narrow*` (`M = 1..32`, K a multiple of 256) | x and w as `I8-H256-RF` or `I8-H256-B256F` | `xs` `[M]` and `ws` `[N]`, or `xs` `[M, K / 256]` and `ws` `[N, K / 256]` (row-major) | `RF` as in the table above; `B256F` splits the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, then adds the slices in order |
+
+`gemvHint8` is a W8A16 product: its output is not the output of an int8 × int8 format, because the activation keeps its
+rotated bf16 or f32 values. `w8a8_block_f64.quantizeActSmallMOracle` and `foldNarrowRowMajor` give the bits of the
+narrow kernels.
 
 ## Conformance notes for existing consumers
 
