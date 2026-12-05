@@ -279,6 +279,8 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
+    // Inkling 2 router ([M >= 1024, 2304] @ [128, 2304]^T): split-K saturates wide NAX cores.
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // router
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
@@ -638,4 +640,11 @@ test "turbonax tune: every row in rows and block_rows satisfies K/split alignmen
     try std.testing.expect(blk2048.mode == 2 and blk2048.bm == 256 and blk2048.bn == 64 and blk2048.swz == 3);
     const blk_fb = pick(&block_rows, arch, .int8, 32, 999, 2304);
     try std.testing.expect(blk_fb.mode == 2 and blk_fb.bm == 64 and blk_fb.bn == 128 and blk_fb.nsg == 8 and blk_fb.swz == 0 and !blk_fb.two);
+    // Inkling 2 bf16 router (n = 128, k = 2304, m >= 1024) vs smaller-M generic fallback
+    const rt512 = pick(&rows, arch, .bf16, 512, 128, 2304);
+    try std.testing.expect(rt512.split == 1 and rt512.bm == 64 and rt512.bn == 128);
+    for ([_]c_int{ 1024, 2048, 13312 }) |rt_m| {
+        const rt = pick(&rows, arch, .bf16, rt_m, 128, 2304);
+        try std.testing.expect(rt.mode == 1 and rt.bm == 64 and rt.bn == 128 and rt.nsg == 4 and rt.bk == 64 and rt.swz == 3 and !rt.two and rt.split == 2);
+    }
 }
