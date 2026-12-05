@@ -138,6 +138,152 @@ pub fn gemmI8(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.m
     return gemmWith(.int8, configFor(.int8, d.m, d.n, d.k), xq, wq, xs, ws, out, s);
 }
 
+/// Why `gemmI8Multi3` refuses a call, or null when it takes it.
+pub fn refusalGemmI8Multi3(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    const d = dims(xq0, wq) catch return "xq0..2 and wq must be [M, K] and [N, K]";
+    const s1 = mlx.getShape(xq1);
+    const s2 = mlx.getShape(xq2);
+    if (s1.len != 2 or s2.len != 2 or s1[0] != d.m or s1[1] != d.k or s2[0] != d.m or s2[1] != d.k) {
+        return "xq0, xq1, xq2 shapes must match [M, K]";
+    }
+    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
+    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
+    if (n_split0 < 0 or n_split1 < n_split0 or n_split1 > d.n) return "invalid n_split0 / n_split1 split";
+    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
+    if (mlx.mlx_array_dtype(xq0) != .int8 or mlx.mlx_array_dtype(xq1) != .int8 or mlx.mlx_array_dtype(xq2) != .int8 or mlx.mlx_array_dtype(wq) != .int8) {
+        return "xq0..2 and wq must be int8";
+    }
+    if (mlx.mlx_array_dtype(xs0) != .float32 or mlx.mlx_array_dtype(xs1) != .float32 or mlx.mlx_array_dtype(xs2) != .float32 or mlx.mlx_array_dtype(ws) != .float32) {
+        return "xs0..2 and ws must be f32";
+    }
+    const ss0 = mlx.getShape(xs0);
+    const ss1 = mlx.getShape(xs1);
+    const ss2 = mlx.getShape(xs2);
+    const ssw = mlx.getShape(ws);
+    if (ss0.len != 1 or ss1.len != 1 or ss2.len != 1 or ssw.len != 1 or ss0[0] != d.m or ss1[0] != d.m or ss2[0] != d.m or ssw[0] != d.n) {
+        return "xs0..2 must be [M] and ws [N]";
+    }
+    return null;
+}
+
+fn gemmI8Multi3Fallback(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    _: c_int,
+    n: c_int,
+    k: c_int,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const xqs = [3]mlx.mlx_array{ xq0, xq1, xq2 };
+    const xss = [3]mlx.mlx_array{ xs0, xs1, xs2 };
+    const bounds = [4]c_int{ 0, n_split0, n_split1, n };
+    var parts: [3]mlx.mlx_array = undefined;
+    var count: usize = 0;
+    errdefer for (0..count) |pi| {
+        _ = mlx.mlx_array_free(parts[pi]);
+    };
+    for (0..3) |i| {
+        const lo = bounds[i];
+        const hi = bounds[i + 1];
+        if (hi <= lo) continue;
+        var w_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_s);
+        try mlx.check(mlx.mlx_slice(&w_s, wq, &[_]c_int{ lo, 0 }, 2, &[_]c_int{ hi, k }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ws_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_s);
+        try mlx.check(mlx.mlx_slice(&ws_s, ws, &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, &[_]c_int{1}, 1, s));
+        parts[count] = try gemmI8(xqs[i], xss[i], w_s, ws_s, out, s);
+        count += 1;
+    }
+    if (count == 1) return parts[0];
+    defer for (0..count) |pi| {
+        _ = mlx.mlx_array_free(parts[pi]);
+    };
+    const vec = mlx.mlx_vector_array_new_data(&parts, count);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var res = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_concatenate_axis(&res, vec, 1, s));
+    return res;
+}
+
+/// Multi-input dense INT8xINT8 NAX GEMM over `(xq0, xs0)` for `[0, n_split0)`, `(xq1, xs1)` for `[n_split0, n_split1)`,
+/// and `(xq2, xs2)` for `[n_split1, N)`. Uses cooperative `MODE 0` `BN=64` NAX tiles when splits align to `BN`,
+/// falling back cleanly to sliced `gemmI8` + axis-1 concat otherwise. Caller frees the returned `[M, N]` array.
+pub fn gemmI8Multi3(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalGemmI8Multi3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n_split0, n_split1, out)) |why| {
+        std.debug.print("turbonax: gemmI8Multi3 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const d = try dims(xq0, wq);
+    var cfg = configFor(.int8, d.m, d.n, d.k);
+    if (cfg.mode != 0 or cfg.split != 1 or @rem(n_split0, cfg.bn) != 0 or @rem(n_split1, cfg.bn) != 0) {
+        if (@rem(n_split0, 64) == 0 and @rem(n_split1, 64) == 0) {
+            cfg = if (d.m <= 512)
+                .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 }
+            else
+                .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 };
+        } else {
+            return gemmI8Multi3Fallback(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n_split0, n_split1, d.m, d.n, d.k, out, s);
+        }
+    }
+    if (threadgroups(cfg, d.m, d.n) * cfg.nsg * 32 > std.math.maxInt(c_int)) return error.TurboNaxBadShape;
+    const kern = try kernelForMulti3(.int8, cfg, true);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const osh = [_]c_int{ d.m, d.n };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(threadgroups(cfg, d.m, d.n) * cfg.nsg * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_SPLIT0", n_split0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_SPLIT1", n_split1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const ins = [_]mlx.mlx_array{ xq0, xq1, xq2, wq, xs0, xs1, xs2, ws };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
 /// Configurable CTA-swizzled dense INT8 GEMM (`w8a8_gemm_opt.metal`). Falls back to `gemmI8` if `K % bk != 0`.
 pub fn gemmI8Opt(
     xq: mlx.mlx_array,
@@ -615,6 +761,11 @@ pub fn gemvM8TgMode() GemvM8TgMode {
     return hint8_gemv.gemvM8TgMode();
 }
 
+/// Opt-in `TNX_GEMV_M8_FAST` mode (`0`: off, `1`: NSG=1 for N<=4096, `2`: half4 dot, `3`: both).
+pub fn gemvM8FastMode() u8 {
+    return hint8_gemv.gemvM8FastMode();
+}
+
 /// Why `gemvHint8WithXRotTG` refuses a call, or null when it takes it.
 pub fn refusalGemvHint8WithXRotTG(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, fused_rot: bool) ?[]const u8 {
     return hint8_gemv.refusalGemvHint8WithXRotTG(x, wq, ws, out, fused_rot);
@@ -1013,47 +1164,67 @@ pub fn gemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
 
 // ── the kernel of each (kind, config), made once a process ──
 
-const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
+const Made = struct { kind: Kind, cfg: Config, multi3: bool = false, kernel: mlx.mlx_fast_metal_kernel };
 var made: [1024]Made = undefined;
 var n_made: usize = 0;
 
 /// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
 pub fn defines(a: std.mem.Allocator, kind: Kind, cfg: Config) ![]u8 {
+    return definesWithMulti3(a, kind, cfg, false);
+}
+
+fn definesWithMulti3(a: std.mem.Allocator, kind: Kind, cfg: Config, multi3: bool) ![]u8 {
     const i8k = kind == .int8;
     if (cfg.mode == 3) return std.fmt.allocPrint(a, "#define WROW {d}\n", .{@intFromBool(cfg.wrow)});
     if (cfg.mode == 2) return std.fmt.allocPrint(a, "#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n#define FB {d}\n#define WROW {d}\n", .{
         cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split, cfg.fb, @intFromBool(cfg.wrow),
     });
-    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
-        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
+    return std.fmt.allocPrint(a, "#define MULTI3 {d}\n#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
+        @intFromBool(multi3), if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
     });
 }
 
 /// The kernel's name: one name a text (MLX caches its libraries by name).
 pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
+    return kernelNameWithMulti3(a, kind, cfg, false);
+}
+
+fn kernelNameWithMulti3(a: std.mem.Allocator, kind: Kind, cfg: Config, multi3: bool) ![:0]u8 {
     if (cfg.mode == 3) return std.fmt.allocPrintSentinel(a, "turbonax_fold_s_b{d}{s}", .{ cfg.fb, if (cfg.wrow) "_wr" else "" }, 0);
     if (cfg.mode == 2) return std.fmt.allocPrintSentinel(a, "turbonax_gemm_fold_m2_{d}x{d}_sg{d}_s{d}{s}_k{d}_b{d}{s}", .{
         cfg.bm, cfg.bn, cfg.nsg, cfg.swz, if (cfg.two) "_2d" else "", cfg.split, cfg.fb, if (cfg.wrow) "_wr" else "",
     }, 0);
-    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
-        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
+    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
+        @tagName(kind), if (multi3) "_m3" else "", cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
     }, 0);
 }
 
 fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
+    return kernelForMulti3(kind, cfg, false);
+}
+
+fn kernelForMulti3(kind: Kind, cfg: Config, multi3: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg)) return e.kernel;
+    for (made[0..n_made]) |e| if (e.kind == kind and e.multi3 == multi3 and std.meta.eql(e.cfg, cfg)) return e.kernel;
     if (n_made == made.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
-    const defs = try defines(a, kind, cfg);
+    const defs = try definesWithMulti3(a, kind, cfg, multi3);
     defer a.free(defs);
     const src = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ defs, if (cfg.mode == 3) sources.fold else sources.gemm }, 0);
     defer a.free(src);
-    const name = try kernelName(a, kind, cfg);
+    const name = try kernelNameWithMulti3(a, kind, cfg, multi3);
     defer a.free(name);
     const in4 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
-    const ins: []const [*:0]const u8 = if (cfg.mode >= 2) in4[0..4] else if (kind == .int8 and cfg.split == 1) in4[0..4] else in4[0..2];
+    const in8 = [_][*:0]const u8{ "xq0", "xq1", "xq2", "wq", "xs0", "xs1", "xs2", "ws" };
+    const ins: []const [*:0]const u8 = if (multi3)
+        in8[0..8]
+    else if (cfg.mode >= 2)
+        in4[0..4]
+    else if (kind == .int8 and cfg.split == 1)
+        in4[0..4]
+    else
+        in4[0..2];
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
@@ -1062,7 +1233,7 @@ fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
     const hdr: [*:0]const u8 = if (cfg.mode == 3) w8a8.HEADER else sources.header;
     const kern = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, hdr, true, false);
     if (kern.ctx == null) return error.TurboNaxKernelRefused;
-    made[n_made] = .{ .kind = kind, .cfg = cfg, .kernel = kern };
+    made[n_made] = .{ .kind = kind, .cfg = cfg, .multi3 = multi3, .kernel = kern };
     n_made += 1;
     return kern;
 }

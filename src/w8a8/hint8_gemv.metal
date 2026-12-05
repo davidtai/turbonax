@@ -20,6 +20,49 @@
 //     Note: `ws` is only ever indexed, never cast to `device`, so MLX binding < 8 elements in
 //     `constant` works cleanly.
 
+#if HINT8_STEP == 2 || HINT8_STEP == 5
+#define TNX_GEMV_DOT16(ptr_, w0_, w1_, w2_, w3_, d_out_) do { \
+  if constexpr (HALF_DOT != 0) { \
+    half4 x0_h_, x1_h_, x2_h_, x3_h_; \
+    if constexpr (sizeof(XT) == 2) { \
+      const device uint4* xu_ = (const device uint4*)(ptr_); \
+      const uint4 u0_ = xu_[0]; \
+      const uint4 u1_ = xu_[1]; \
+      x0_h_ = half4(as_type<vec<XT, 4>>(u0_.xy)); \
+      x1_h_ = half4(as_type<vec<XT, 4>>(u0_.zw)); \
+      x2_h_ = half4(as_type<vec<XT, 4>>(u1_.xy)); \
+      x3_h_ = half4(as_type<vec<XT, 4>>(u1_.zw)); \
+    } else { \
+      const device vec<XT, 4>* xp_ = (const device vec<XT, 4>*)(ptr_); \
+      x0_h_ = half4(xp_[0]); \
+      x1_h_ = half4(xp_[1]); \
+      x2_h_ = half4(xp_[2]); \
+      x3_h_ = half4(xp_[3]); \
+    } \
+    const half hsum_ = dot(x0_h_, (w0_)) + dot(x1_h_, (w1_)) + dot(x2_h_, (w2_)) + dot(x3_h_, (w3_)); \
+    (d_out_) = float(hsum_); \
+  } else { \
+    float4 x0_f_, x1_f_, x2_f_, x3_f_; \
+    if constexpr (sizeof(XT) == 2) { \
+      const device uint4* xu_ = (const device uint4*)(ptr_); \
+      const uint4 u0_ = xu_[0]; \
+      const uint4 u1_ = xu_[1]; \
+      x0_f_ = float4(as_type<vec<XT, 4>>(u0_.xy)); \
+      x1_f_ = float4(as_type<vec<XT, 4>>(u0_.zw)); \
+      x2_f_ = float4(as_type<vec<XT, 4>>(u1_.xy)); \
+      x3_f_ = float4(as_type<vec<XT, 4>>(u1_.zw)); \
+    } else { \
+      const device vec<XT, 4>* xp_ = (const device vec<XT, 4>*)(ptr_); \
+      x0_f_ = float4(xp_[0]); \
+      x1_f_ = float4(xp_[1]); \
+      x2_f_ = float4(xp_[2]); \
+      x3_f_ = float4(xp_[3]); \
+    } \
+    (d_out_) = dot(x0_f_, float4(w0_)) + dot(x1_f_, float4(w1_)) + dot(x2_f_, float4(w2_)) + dot(x3_f_, float4(w3_)); \
+  } \
+} while (0)
+#endif
+
 #if HINT8_STEP == 1
 
 constexpr int NSG = 4;
@@ -89,13 +132,18 @@ for (int r = 0; r < RR; r += 2) {
 #ifndef GEMV_RPL
 #define GEMV_RPL 1
 #endif
+#ifndef GEMV_HALF_DOT
+#define GEMV_HALF_DOT 0
+#endif
 constexpr int NSG = GEMV_NSG;
 constexpr int RPL = GEMV_RPL;
+constexpr int HALF_DOT = GEMV_HALF_DOT;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
 constexpr int BN = NSG * ROWS_SG * RPL;
-static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+static_assert(NSG == 1 || NSG == 2 || NSG == 4, "GEMV_NSG");
 static_assert(RPL == 1 || RPL == 2, "GEMV_RPL");
+static_assert(HALF_DOT == 0 || HALF_DOT == 1, "GEMV_HALF_DOT");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -131,37 +179,18 @@ for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
   if constexpr (RPL == 1) {
     const uint4 w4 = *(const device uint4*)(w_rows[0] + k);
-    const char4 c0 = as_type<char4>(w4.x);
-    const char4 c1 = as_type<char4>(w4.y);
-    const char4 c2 = as_type<char4>(w4.z);
-    const char4 c3 = as_type<char4>(w4.w);
-    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+    const half4 w0 = half4(as_type<char4>(w4.x));
+    const half4 w1 = half4(as_type<char4>(w4.y));
+    const half4 w2 = half4(as_type<char4>(w4.z));
+    const half4 w3 = half4(as_type<char4>(w4.w));
 #if IS_ROW_MODE == 0
     const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
 #endif
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
       const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
-      float4 x0_f, x1_f, x2_f, x3_f;
-      if constexpr (sizeof(XT) == 2) {
-        const device uint4* xu = (const device uint4*)(ptr);
-        const uint4 u0 = xu[0];
-        const uint4 u1 = xu[1];
-        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
-        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
-        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
-        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
-      } else {
-        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-        x0_f = float4(xp[0]);
-        x1_f = float4(xp[1]);
-        x2_f = float4(xp[2]);
-        x3_f = float4(xp[3]);
-      }
-      const float d = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
+      float d;
+      TNX_GEMV_DOT16(ptr, w0, w1, w2, w3, d);
 #if IS_ROW_MODE != 0
       acc[0][m] += d;
 #else
@@ -189,21 +218,7 @@ for (int b = 0; b < nb; ++b) {
       for (int m = 0; m < BM; ++m) {
         const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
         float d;
-        if constexpr (sizeof(XT) == 2) {
-          const device uint4* xu = (const device uint4*)(ptr);
-          const uint4 u0 = xu[0];
-          const uint4 u1 = xu[1];
-          d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
-            + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
-            + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
-            + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
-        } else {
-          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-          d = dot(float4(xp[0]), float4(w0))
-            + dot(float4(xp[1]), float4(w1))
-            + dot(float4(xp[2]), float4(w2))
-            + dot(float4(xp[3]), float4(w3));
-        }
+        TNX_GEMV_DOT16(ptr, w0, w1, w2, w3, d);
 #if IS_ROW_MODE != 0
         acc[r][m] += d;
 #else
@@ -537,13 +552,18 @@ if (tid < uint(BM)) {
 #ifndef GEMV_RPL
 #define GEMV_RPL 1
 #endif
+#ifndef GEMV_HALF_DOT
+#define GEMV_HALF_DOT 0
+#endif
 constexpr int NSG = GEMV_NSG;
 constexpr int RPL = GEMV_RPL;
+constexpr int HALF_DOT = GEMV_HALF_DOT;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
 constexpr int BN = NSG * ROWS_SG * RPL;
-static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+static_assert(NSG == 1 || NSG == 2 || NSG == 4, "GEMV_NSG");
 static_assert(RPL == 1 || RPL == 2, "GEMV_RPL");
+static_assert(HALF_DOT == 0 || HALF_DOT == 1, "GEMV_HALF_DOT");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -582,38 +602,18 @@ for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
   if constexpr (RPL == 1) {
     const uint4 w4 = *(const device uint4*)(w_rows[0] + k);
-    const char4 c0 = as_type<char4>(w4.x);
-    const char4 c1 = as_type<char4>(w4.y);
-    const char4 c2 = as_type<char4>(w4.z);
-    const char4 c3 = as_type<char4>(w4.w);
-    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+    const half4 w0 = half4(as_type<char4>(w4.x));
+    const half4 w1 = half4(as_type<char4>(w4.y));
+    const half4 w2 = half4(as_type<char4>(w4.z));
+    const half4 w3 = half4(as_type<char4>(w4.w));
 #if IS_ROW_MODE == 0
     const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
 #endif
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
-      const size_t x_off = size_t(m) * size_t(K) + k;
-      const device XT* ptr0 = x_srcs[0] + x_off;
-      float4 x0_f, x1_f, x2_f, x3_f;
-      if constexpr (sizeof(XT) == 2) {
-        const device uint4* xu = (const device uint4*)(ptr0);
-        const uint4 u0 = xu[0];
-        const uint4 u1 = xu[1];
-        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
-        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
-        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
-        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
-      } else {
-        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr0);
-        x0_f = float4(xp[0]);
-        x1_f = float4(xp[1]);
-        x2_f = float4(xp[2]);
-        x3_f = float4(xp[3]);
-      }
-      const float d0 = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
+      const device XT* ptr0 = x_srcs[0] + size_t(m) * size_t(K) + k;
+      float d0;
+      TNX_GEMV_DOT16(ptr0, w0, w1, w2, w3, d0);
 #if IS_ROW_MODE != 0
       acc[0][m] += d0;
 #else
@@ -642,21 +642,7 @@ for (int b = 0; b < nb; ++b) {
       for (int m = 0; m < BM; ++m) {
         const device XT* ptr = x_src_r + size_t(m) * size_t(K) + k;
         float d;
-        if constexpr (sizeof(XT) == 2) {
-          const device uint4* xu = (const device uint4*)(ptr);
-          const uint4 u0 = xu[0];
-          const uint4 u1 = xu[1];
-          d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
-            + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
-            + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
-            + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
-        } else {
-          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-          d = dot(float4(xp[0]), float4(w0))
-            + dot(float4(xp[1]), float4(w1))
-            + dot(float4(xp[2]), float4(w2))
-            + dot(float4(xp[3]), float4(w3));
-        }
+        TNX_GEMV_DOT16(ptr, w0, w1, w2, w3, d);
 #if IS_ROW_MODE != 0
         acc[r][m] += d;
 #else
@@ -1287,4 +1273,8 @@ if (lk == 0) {
   }
 }
 
+#endif
+
+#if HINT8_STEP == 2 || HINT8_STEP == 5
+#undef TNX_GEMV_DOT16
 #endif

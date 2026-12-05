@@ -679,6 +679,131 @@ pub fn gemvHint8M8TgCorrectness() !void {
     return lib.hint8_gemv.suite.gemvHint8M8TgCorrectness();
 }
 
+/// Barrier-free `M = 2..8` high-TG / half4-dot (`TNX_GEMV_M8_FAST=1/2/3`) correctness check.
+pub fn gemvHint8M8FastCorrectness() !void {
+    return lib.hint8_gemv.suite.gemvHint8M8FastCorrectness();
+}
+
+fn checkGemmI8Multi3Case(
+    m: usize,
+    n: usize,
+    k: usize,
+    n_split0: c_int,
+    n_split1: c_int,
+    out_dt: mlx.mlx_dtype,
+    seed: u64,
+    s: mlx.mlx_stream,
+) !bool {
+    var o0 = try Ops.init(.int8, m, n, k, seed, false);
+    defer o0.deinit();
+    var o1 = try Ops.init(.int8, m, n, k, seed + 100, false);
+    defer o1.deinit();
+    var o2 = try Ops.init(.int8, m, n, k, seed + 200, false);
+    defer o2.deinit();
+
+    const y_m3 = try lib.gemmI8Multi3(o0.x, o0.xs.?, o1.x, o1.xs.?, o2.x, o2.xs.?, o0.w, o0.ws.?, n_split0, n_split1, out_dt, s);
+    defer _ = mlx.mlx_array_free(y_m3);
+
+    const xqs = [3]mlx.mlx_array{ o0.x, o1.x, o2.x };
+    const xss = [3]mlx.mlx_array{ o0.xs.?, o1.xs.?, o2.xs.? };
+    const bounds = [4]c_int{ 0, n_split0, n_split1, @intCast(n) };
+    var parts: [3]mlx.mlx_array = undefined;
+    var count: usize = 0;
+    defer for (0..count) |pi| {
+        _ = mlx.mlx_array_free(parts[pi]);
+    };
+    for (0..3) |i| {
+        const lo = bounds[i];
+        const hi = bounds[i + 1];
+        if (hi <= lo) continue;
+        var w_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_s);
+        try mlx.check(mlx.mlx_slice(&w_s, o0.w, &[_]c_int{ lo, 0 }, 2, &[_]c_int{ hi, @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ws_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_s);
+        try mlx.check(mlx.mlx_slice(&ws_s, o0.ws.?, &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, &[_]c_int{1}, 1, s));
+        parts[count] = try lib.gemmI8(xqs[i], xss[i], w_s, ws_s, out_dt, s);
+        count += 1;
+    }
+    var y_ref = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_ref);
+    if (count == 1) {
+        y_ref = parts[0];
+        count = 0;
+    } else {
+        const vec = mlx.mlx_vector_array_new_data(&parts, count);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_concatenate_axis(&y_ref, vec, 1, s));
+    }
+
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, y_m3, y_ref, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    std.debug.print("gpu-nax gemmI8Multi3 {d}x{d}x{d} splits=({d},{d}) out={s}: bit-exact -> {s}\n", .{
+        m, n, k, n_split0, n_split1, dtName(out_dt), if (same) "yes" else "NO",
+    });
+    return same;
+}
+
+/// Multi-input dense INT8xINT8 NAX GEMM (`gemmI8Multi3`) bit-exactness against 3x `gemmI8` concatenated along axis 1,
+/// covering Inkling-2 QKV splits (`6592, 7616` of `8640`, `K=2304`), small `M < 8` constant-space scales, unaligned fallback,
+/// planted mismatch, and refusals.
+pub fn gemmI8Multi3Correctness() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var ok = true;
+    for ([_]usize{ 64, 512 }) |m| {
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+            ok = (try checkGemmI8Multi3Case(m, 8640, 2304, 6592, 7616, dt, 0x7100 + m, s)) and ok;
+        }
+    }
+    // Small M (< 8 elements so xs0..2 bind in Metal `constant` space) and unaligned fallback.
+    ok = (try checkGemmI8Multi3Case(4, 256, 128, 64, 192, .bfloat16, 0x7200, s)) and ok;
+    ok = (try checkGemmI8Multi3Case(32, 300, 128, 100, 200, .float32, 0x7300, s)) and ok;
+
+    // Plant: swapping xq1 with xq0 must differ from y_m3.
+    {
+        var o0 = try Ops.init(.int8, 64, 256, 128, 0x7400, false);
+        defer o0.deinit();
+        var o1 = try Ops.init(.int8, 64, 256, 128, 0x7500, false);
+        defer o1.deinit();
+        var o2 = try Ops.init(.int8, 64, 256, 128, 0x7600, false);
+        defer o2.deinit();
+        const y_good = try lib.gemmI8Multi3(o0.x, o0.xs.?, o1.x, o1.xs.?, o2.x, o2.xs.?, o0.w, o0.ws.?, 64, 192, .float32, s);
+        defer _ = mlx.mlx_array_free(y_good);
+        const y_plant = try lib.gemmI8Multi3(o0.x, o0.xs.?, o0.x, o0.xs.?, o2.x, o2.xs.?, o0.w, o0.ws.?, 64, 192, .float32, s);
+        defer _ = mlx.mlx_array_free(y_plant);
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, y_good, y_plant, false, s));
+        try mlx.check(mlx.mlx_array_eval(eq));
+        var same = true;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        ok = ok and !same;
+    }
+
+    // Refusals.
+    {
+        var o = try Ops.init(.int8, 16, 256, 128, 0x7700, false);
+        defer o.deinit();
+        var o_bad = try Ops.init(.int8, 16, 256, 100, 0x7800, false);
+        defer o_bad.deinit();
+        ok = ok and (lib.refusalGemmI8Multi3(o.x, o.xs.?, o.x, o.xs.?, o.x, o.xs.?, o.w, o.ws.?, 64, 192, .bfloat16) == null);
+        ok = ok and (lib.refusalGemmI8Multi3(o_bad.x, o_bad.xs.?, o_bad.x, o_bad.xs.?, o_bad.x, o_bad.xs.?, o_bad.w, o_bad.ws.?, 64, 192, .bfloat16) != null);
+        ok = ok and (lib.refusalGemmI8Multi3(o.x, o.xs.?, o.x, o.xs.?, o.x, o.xs.?, o.w, o.ws.?, 192, 64, .bfloat16) != null);
+        ok = ok and (lib.refusalGemmI8Multi3(o.x, o.xs.?, o.x, o.xs.?, o.x, o.xs.?, o.w, o.ws.?, 64, 192, .int32) != null);
+        ok = ok and (lib.refusalGemmI8Multi3(o.x, o.ws.?, o.x, o.xs.?, o.x, o.xs.?, o.w, o.ws.?, 64, 192, .bfloat16) != null);
+    }
+
+    try std.testing.expect(ok);
+}
+
 /// Vector Hadamard transform `rotateHint8` across M = 1, 8, 64, K = 1152/2304, H = 64/256, bf16 and f32.
 pub fn rotateHint8Correctness() !void {
     return lib.hint8_gemv.suite.rotateHint8Correctness();
