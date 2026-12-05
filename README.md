@@ -41,11 +41,12 @@ the reason in words, or null for a call that it takes. For example, `refusal` co
 The int8 entry point uses one scale for each row of x and one for each row of w. It applies both scales once, after
 the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. The consumer's test
 `gpu-g53: nax vs w8a8` compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
-rows. Every bf16 output had the same bits in all 50 cells. We ran it on 2026-11-29 (UTC) on one M5 Ultra; the log is
-`turbonax-work/nax6/t:gpu-g53: nax vs w8a8.log`.
+rows. Every bf16 output had the same bits in all 50 cells. Source: W8A8 comparison, M5 Ultra, 2026-11-29 (UTC)
+(`gpu-g53: nax vs w8a8`, lab log nax6).
 
-All log paths in this README are relative to the maintainers' workspace folder `OpensourceWTF/`. The logs are not in
-this repository.
+Each number in this README names its source as a label: the measurement, the box class, the date and the tool, with
+the lab log's short name. The lab logs are not in this repository; the maintainers keep the map from each label to
+its log.
 
 `gemmI8` computes the `RF` fold of [docs/int8-formats.md](docs/int8-formats.md), for any rotation. The caller rotates
 and quantizes both operands. mlx-serve's W8A8 path uses `I8-H256-RF`, with the differences that the file's
@@ -75,7 +76,7 @@ GEMM's FLOPs at 130.6 TFLOP/s.
 | attend_wk | 512 | 192 | 1.47× to 1.59× | 74.6% to 78.9% |
 | w_v | 256 | 512 | 1.60× to 2.02× | 81.7% to 93.4% |
 
-We measured these on 2026-11-30 (UTC) on one M5 Ultra. The log is `glm53-work/bmm2-bench.log`.
+Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) (`gpu-g53: nax bmm slots`, lab log bmm2-bench).
 
 ### The block folds (`gemmI8Block`) and `HINT8`
 
@@ -243,10 +244,10 @@ formats).
 | MXFP4 × MXFP4 | 79.9 | 70.6 | 71.9 | 90.0% | 72.2 |
 | MLX bf16 matmul (reference) | Not measured | 111.8 | 123.1 | Not measured | 95.9 |
 
-| columns | date (UTC) | logs |
-|---|---|---|
-| GEMM columns and the MLX row | 2026-11-28 | `glm53-work/pfk/sat3/gpu-g53: sat 01 bf16.log` to `sat 11 mlx.log` |
-| compute ceilings | 2026-11-29 | `turbonax-work/nax3/t:gpu-g53: nax peak 01 bf16.log` to `peak 10 mxfp4.log` |
+| columns | source |
+|---|---|
+| GEMM columns and the MLX row | format sweep, M5 Ultra, 2026-11-28 (UTC) (`gpu-g53: sat 01` to `sat 11`, lab log pfk/sat3) |
+| compute ceilings | compute-ceiling test, M5 Ultra, 2026-11-29 (UTC) (`gpu-g53: nax peak 01` to `peak 10`, lab log nax3 peak) |
 
 Four results need a note:
 
@@ -256,7 +257,7 @@ Four results need a note:
   The ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
 - The first ceiling run ran only 64 loop iterations a config, because its iteration count overflowed a 32-bit
   integer. The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to 0.9% above the first
-  run (`glm53-work/pfk/satpk/`).
+  run (first compute-ceiling test, M5 Ultra, 2026-11-28 (UTC), `gpu-g53: satpk`, lab log pfk/satpk).
 - The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
   formats.
 
@@ -358,14 +359,14 @@ that key:
 
 | table | rows | shapes | source |
 |---|---:|---|---|
-| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, 2026-11-29, `turbonax-work/nax5/nax5-slots-20261129T021042Z/` |
+| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) (`gpu-g53: nax slots`, lab log nax5-slots) |
 | `rows` | 101 | Inkling 2 Mini trunk, vision, DFlash2 and lm_head shapes, and the bf16 router | the table's comments name no run log |
-| `rows` | 4 | the square-size defaults below | the format sweep, `glm53-work/pfk/sat3/` |
-| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched bench, 2026-11-30, `glm53-work/bmm2-bench.log` |
+| `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) (lab log pfk/sat3) |
+| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) (lab log bmm2-bench) |
 | `block_rows` | 40 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | the race in llm-test-infra `races/inkling2.zig` |
 
-The four default rows are the square-size winners of the format sweep (rates in TFLOP/s or TOP/s, from the
-`glm53-work/pfk/sat3/` logs):
+The four default rows are the square-size winners of the format sweep (rates in TFLOP/s or TOP/s; source: format sweep,
+M5 Ultra, 2026-11-28 (UTC), lab log pfk/sat3):
 
 | kind | M | config | rate in the sweep |
 |---|---|---|---:|
@@ -453,7 +454,7 @@ The correctness tests of the dense GEMMs use these bounds:
 | No speed of `gemvHint8`, `gemmI8Narrow` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 101 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
 | The narrow test skips BN 32, NSG 4, K 256 at M 7 and 17 (`src/w8a8/hint8_gemv_test.zig:986`), with no stated reason. | Run those cells, or record why they are out of scope. |
-| Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (`turbonax-work/nax6/t:gpu-g53: nax vs w8a8.log`, 2026-11-29). | A kernel change for those 10 cells; more table rows do not close them. |
+| Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
 | Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |
