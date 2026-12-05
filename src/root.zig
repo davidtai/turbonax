@@ -42,7 +42,7 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
-/// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal) (src/w8a8/hint8_gemv.zig).
+/// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
@@ -562,7 +562,7 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     return hint8_gemv.gemvHint8PreRotated(x_rot, wq, ws, out, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal): rotates `x [M, K]` (bf16 or f32) in f32
+/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x [M, K]` (bf16 or f32) in f32
 /// without quantizing activations, then multiplies against pre-rotated HINT8 weights `wq [N, K]` int8 and
 /// scales `ws` (`[K / B, N]` or `[N]` f32) to `y [M, N]` (`out`: bf16, f16 or f32). Refuses by name
 /// (`refusalGemvHint8`) with `error.TurboNaxBadShape`.

@@ -2,11 +2,13 @@
 // activation quantizer (`NARROW_OP == 2`).
 //
 // NARROW_OP == 1 (`gemmI8Narrow`, compiled with src/mpp.metal header):
-//   16 x BN (BN = 32 or 64, default 64) per threadgroup (`NSG` = 1, 2 or 4 simdgroups, default 4) using Apple NAX
+//   16 x BN (BN = 32 or 64, default 64) per threadgroup (`NSG` = 2 or 4 simdgroups) using Apple NAX
 //   `matmul2d(16, BN, 32)` (`execution_simdgroup`, direct int8 x int8 -> int32, ZERO BF16 dequant,
 //   ZERO TG weight staging). Weight `B` is read directly from `device` `b_tensor`; activation rows
 //   M = 1..32 are bounds-checked in registers (`live0`, `live1`, zero extra MLX pad kernel).
-//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (1, 2, or 4), BN (32 or 64).
+//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (2 or 4), BN (32 or 64).
+//   The host wrapper builds NSG 2 and 4 only (`refusalGemmI8NarrowWithOpts` refuses other values; `gemmI8Narrow`
+//   uses 4). The static_assert below also accepts NSG 1, but no wrapper builds it.
 //   Template dtype: T (bfloat, half, float).
 //   Grid: (ceil(M / 16) * (N / BN) * NSG * 32, 1, 1), threadgroup: (NSG * 32, 1, 1).
 //   TG SRAM: (NSG - 1) * 16 * BN * 4 bytes = 12,288 bytes at BN=64/NSG=4 (6,144 bytes at BN=32/NSG=4).

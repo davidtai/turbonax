@@ -1,4 +1,4 @@
-// turbonax_hint8_gemv: native HINT8 decode GEMV (M = 1..16, DRAM-bandwidth optimal).
+// turbonax_hint8_gemv: native HINT8 decode GEMV (M = 1..16, unquantized activations x int8 weights).
 //
 // Dispatched via `#define HINT8_STEP 1`, `2`, or `5`:
 //   Step 1 (`HINT8_STEP == 1`): rotates x [M, K] (bf16, f16 or f32) -> x_rot [M, K] (OT: float, bfloat, or half)
@@ -16,7 +16,8 @@
 //     via simd_shuffle_xor (0 TG SRAM, 0 barriers, 0% SG imbalance at any K including K=2304).
 //     Template ints: BM (1..16), B_BLK (64, 128, or 256) (and N0, N01 when HINT8_STEP == 5).
 //     Preprocessor #defines: IS_ROW_MODE (0 or 1), GEMV_NSG (2 or 4).
-//     Template dtypes: XT (bfloat, half, or float), TY (bfloat, half, or float).
+//     Template dtypes: XT (bfloat or float: `refusalPreRotated` refuses an f16 `x_rot`, and `gemvHint8`
+//     rotates to bf16), TY (bfloat, half, or float).
 //     Grid: (ceil(N / BN) * GEMV_NSG * 32, 1, 1), threadgroup: (GEMV_NSG * 32, 1, 1).
 //     Note: `ws` is only ever indexed, never cast to `device`, so MLX binding < 8 elements in
 //     `constant` works cleanly.
