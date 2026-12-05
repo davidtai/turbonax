@@ -985,4 +985,306 @@ if (lk == 0) {
     pmass[at + 3u] = as_type<float>(gid);
   }
 
+#elif HINT8_STEP == 8 || HINT8_STEP == 9
+
+// Cooperative TG-SRAM `xs_tg[BM][B_BLK]` SIMT GEMV for M=2..8 (`STEP 8`: single / fused_rot, `STEP 9`: Multi3).
+// Stages x_rot (or fuses splitmix64+FWHT when FUSED_ROT==1) once per B_BLK chunk across all threads,
+// then computes RPL=2..4 rows/lane against fast TG-SRAM `xs_tg`.
+#ifndef GEMV_NSG
+#define GEMV_NSG 4
+#endif
+#ifndef GEMV_RPL
+#define GEMV_RPL 2
+#endif
+#ifndef GEMV_LPR
+#define GEMV_LPR (B_BLK == 64 ? 4 : 8)
+#endif
+#ifndef FUSED_ROT
+#define FUSED_ROT 0
+#endif
+constexpr int NSG = GEMV_NSG;
+constexpr int RPL = GEMV_RPL;
+constexpr int LPR = GEMV_LPR;
+constexpr int H_STEPS = (B_BLK / 16) / LPR;
+constexpr int ROWS_SG = 32 / LPR;
+constexpr int BN = NSG * ROWS_SG * RPL;
+static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+static_assert(RPL == 2 || RPL == 4, "GEMV_RPL");
+static_assert(LPR == 4 || LPR == 8 || LPR == 16, "GEMV_LPR");
+static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
+static_assert(H_STEPS == 1 || H_STEPS == 2, "H_STEPS");
+static_assert(BM >= 2 && BM <= 8, "BM");
+static_assert(!(HINT8_STEP == 9 && FUSED_ROT == 1), "FUSED_ROT unsupported with STEP 9");
+
+const int N = wq_shape[0];
+const int K = wq_shape[1];
+const uint tid = thread_position_in_threadgroup.x;
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int row_in_sg = int(lane) / LPR;
+const int lk = int(lane) & (LPR - 1);
+const int n_tg = int(threadgroup_position_in_grid.x) * BN;
+
+int n_rows[RPL];
+bool live_n[RPL];
+int n_safe[RPL];
+const device int8_t* w_rows[RPL];
+#if HINT8_STEP == 9
+const device XT* x_srcs[RPL];
+#endif
+#pragma clang loop unroll(full)
+for (int r = 0; r < RPL; ++r) {
+  n_rows[r] = n_tg + (int(sgi) * ROWS_SG + row_in_sg) * RPL + r;
+  live_n[r] = n_rows[r] < N;
+  n_safe[r] = min(n_rows[r], N - 1);
+  w_rows[r] = wq + size_t(n_safe[r]) * size_t(K);
+#if HINT8_STEP == 9
+  x_srcs[r] = (n_safe[r] < N0) ? x0 : ((n_safe[r] < N01) ? x1 : x2);
+#endif
+}
+
+#if HINT8_STEP == 9
+const bool same_tg_x = (n_tg + BN <= N0) ||
+                       (n_tg >= N01) ||
+                       (n_tg >= N0 && n_tg + BN <= N01);
+const device XT* x_tg_src = (n_tg < N0) ? x0 : ((n_tg < N01) ? x1 : x2);
+#else
+constexpr bool same_tg_x = true;
+#if !FUSED_ROT
+const device XT* x_tg_src = x_rot;
+#endif
+#endif
+
+float acc[RPL][BM];
+#pragma clang loop unroll(full)
+for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
+}
+
+threadgroup XT xs_tg[BM][B_BLK] __attribute__((aligned(16)));
+constexpr int V_ELEMS = (sizeof(XT) == 2) ? 8 : 4;
+constexpr int U_PER_ROW = B_BLK / V_ELEMS;
+constexpr int total_u = BM * U_PER_ROW;
+const int nb = K / B_BLK;
+
+#if FUSED_ROT
+constexpr int RR = H_BLK / 32;
+constexpr int SUBS = B_BLK / H_BLK;
+static_assert(H_BLK == 64 || H_BLK == 128 || H_BLK == 256, "H_BLK");
+static_assert(B_BLK >= H_BLK && (B_BLK % H_BLK) == 0, "B_BLK % H_BLK == 0");
+const float invb = as_type<float>(uint(INVB));
+#endif
+
+for (int b = 0; b < nb; ++b) {
+  if (same_tg_x) {
+    if (b > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+#if FUSED_ROT
+    for (int idx = int(sgi); idx < BM * SUBS; idx += NSG) {
+      const int xm = idx / SUBS;
+      const int sub = idx & (SUBS - 1);
+      const int k0 = b * B_BLK + sub * H_BLK + int(lane) * RR;
+      const size_t x_off = size_t(xm) * size_t(K) + size_t(k0);
+      float v[RR];
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RR; ++r) {
+        ulong z = ulong(k0 + r) + 0x9E3779B97F4A7C15ul;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+        z = z ^ (z >> 31);
+        const float sgn = (z & 1ul) == 0ul ? 1.0f : -1.0f;
+        v[r] = float(x[x_off + size_t(r)]) * sgn;
+      }
+#pragma clang loop unroll(full)
+      for (int bit = 1; bit < H_BLK; bit <<= 1) {
+        if (bit < RR) {
+#pragma clang loop unroll(full)
+          for (int r = 0; r < RR; ++r) {
+            if ((r & bit) == 0) {
+              const float p = v[r];
+              const float q2 = v[r + bit];
+              v[r] = p + q2;
+              v[r + bit] = p - q2;
+            }
+          }
+        } else {
+          const ushort lb = ushort(bit / RR);
+#pragma clang loop unroll(full)
+          for (int r = 0; r < RR; ++r) {
+            const float o = simd_shuffle_xor(v[r], lb);
+            v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
+          }
+        }
+      }
+      const int tg_k = sub * H_BLK + int(lane) * RR;
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RR; r += 2) {
+        *(threadgroup vec<XT, 2>*)(&xs_tg[xm][tg_k + r]) =
+            vec<XT, 2>(XT(v[r] * invb), XT(v[r + 1] * invb));
+      }
+    }
+#else
+    for (int idx = int(tid); idx < total_u; idx += NSG * 32) {
+      const int xm = idx / U_PER_ROW;
+      const int xk = (idx & (U_PER_ROW - 1)) * V_ELEMS;
+      *(threadgroup uint4*)(&xs_tg[xm][xk]) =
+          *(const device uint4*)(x_tg_src + size_t(xm) * size_t(K) + size_t(b * B_BLK + xk));
+    }
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#if IS_ROW_MODE == 0
+  float w_scales[RPL];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    w_scales[r] = float(ws[size_t(b) * size_t(N) + size_t(n_safe[r])]);
+  }
+  float b_dot[RPL][BM];
+  if constexpr (H_STEPS > 1) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) b_dot[r][m] = 0.0f;
+    }
+  }
+#endif
+
+#pragma clang loop unroll(full)
+  for (int h = 0; h < H_STEPS; ++h) {
+    const int k_loc = h * (LPR * 16) + lk * 16;
+    const int k = b * B_BLK + k_loc;
+    uint4 w4_arr[RPL];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      w4_arr[r] = *(const device uint4*)(w_rows[r] + k);
+    }
+    if (same_tg_x) {
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+        const threadgroup XT* ptr = &xs_tg[m][k_loc];
+        float4 x0_f, x1_f, x2_f, x3_f;
+        if constexpr (sizeof(XT) == 2) {
+          const threadgroup uint4* xu = (const threadgroup uint4*)(ptr);
+          const uint4 u0 = xu[0];
+          const uint4 u1 = xu[1];
+          x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+          x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+          x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+          x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+        } else {
+          const threadgroup vec<XT, 4>* xp = (const threadgroup vec<XT, 4>*)(ptr);
+          x0_f = float4(xp[0]);
+          x1_f = float4(xp[1]);
+          x2_f = float4(xp[2]);
+          x3_f = float4(xp[3]);
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < RPL; ++r) {
+          const uint4 w4 = w4_arr[r];
+          const half4 w0 = half4(as_type<char4>(w4.x));
+          const half4 w1 = half4(as_type<char4>(w4.y));
+          const half4 w2 = half4(as_type<char4>(w4.z));
+          const half4 w3 = half4(as_type<char4>(w4.w));
+          const float d = dot(x0_f, float4(w0))
+            + dot(x1_f, float4(w1))
+            + dot(x2_f, float4(w2))
+            + dot(x3_f, float4(w3));
+#if IS_ROW_MODE != 0
+          acc[r][m] += d;
+#else
+          if constexpr (H_STEPS == 1) {
+            acc[r][m] = fma(d, w_scales[r], acc[r][m]);
+          } else {
+            b_dot[r][m] += d;
+          }
+#endif
+        }
+      }
+    } else {
+#if HINT8_STEP == 9
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RPL; ++r) {
+        const uint4 w4 = w4_arr[r];
+        const half4 w0 = half4(as_type<char4>(w4.x));
+        const half4 w1 = half4(as_type<char4>(w4.y));
+        const half4 w2 = half4(as_type<char4>(w4.z));
+        const half4 w3 = half4(as_type<char4>(w4.w));
+#pragma clang loop unroll(full)
+        for (int m = 0; m < BM; ++m) {
+          const device XT* ptr = x_srcs[r] + size_t(m) * size_t(K) + k;
+          float d;
+          if constexpr (sizeof(XT) == 2) {
+            const device uint4* xu = (const device uint4*)(ptr);
+            const uint4 u0 = xu[0];
+            const uint4 u1 = xu[1];
+            d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
+              + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
+              + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
+              + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
+          } else {
+            const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+            d = dot(float4(xp[0]), float4(w0))
+              + dot(float4(xp[1]), float4(w1))
+              + dot(float4(xp[2]), float4(w2))
+              + dot(float4(xp[3]), float4(w3));
+          }
+#if IS_ROW_MODE != 0
+          acc[r][m] += d;
+#else
+          if constexpr (H_STEPS == 1) {
+            acc[r][m] = fma(d, w_scales[r], acc[r][m]);
+          } else {
+            b_dot[r][m] += d;
+          }
+#endif
+        }
+      }
+#endif
+    }
+  }
+
+#if IS_ROW_MODE == 0
+  if constexpr (H_STEPS > 1) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+        acc[r][m] = fma(b_dot[r][m], w_scales[r], acc[r][m]);
+      }
+    }
+  }
+#endif
+}
+
+#pragma clang loop unroll(full)
+for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+      acc[r][m] += simd_shuffle_xor(acc[r][m], off);
+    }
+  }
+}
+
+if (lk == 0) {
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    if (live_n[r]) {
+#if IS_ROW_MODE != 0
+      const float w_scale = float(ws[n_rows[r]]);
+#endif
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m] * w_scale);
+#else
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m]);
+#endif
+      }
+    }
+  }
+}
+
 #endif

@@ -92,6 +92,9 @@ test "gpu-nax: hint8_gemv" {
 test "gpu-nax: hint8_gemv rpl2 exact parity" {
     try nax.suite.gemvHint8Rpl2Correctness();
 }
+test "gpu-nax: hint8_gemv m8 tg (TNX_GEMV_M8_TG=1/2 nax + simt, M=2/5/8, o_proj/join_qkv/lm_head)" {
+    try nax.suite.gemvHint8M8TgCorrectness();
+}
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }

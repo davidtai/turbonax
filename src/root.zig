@@ -608,6 +608,49 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
     return hint8_gemv.gemvHint8Fused(x, wq, ws, out, s);
 }
 
+pub const GemvM8TgMode = hint8_gemv.GemvM8TgMode;
+
+/// Opt-in `TNX_GEMV_M8_TG` mode (`off`, `nax`, `simt`).
+pub fn gemvM8TgMode() GemvM8TgMode {
+    return hint8_gemv.gemvM8TgMode();
+}
+
+/// Why `gemvHint8WithXRotTG` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8WithXRotTG(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, fused_rot: bool) ?[]const u8 {
+    return hint8_gemv.refusalGemvHint8WithXRotTG(x, wq, ws, out, fused_rot);
+}
+
+/// High-bandwidth `M = 2..8` cooperative TG-SRAM `xs_tg` HINT8 GEMV (pre-rotated or fused rotation).
+pub fn gemvHint8WithXRotTG(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    mode: GemvM8TgMode,
+    fused_rot: bool,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8WithXRotTG(x, wq, ws, out, mode, fused_rot, row_b_blk_override, s);
+}
+
+/// High-bandwidth `M = 2..8` cooperative TG-SRAM `xs_tg` Multi3 HINT8 GEMV over `x0, x1, x2`.
+pub fn gemvHint8TgPreRotatedMulti3(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    mode: GemvM8TgMode,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8TgPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, mode, row_b_blk_override, s);
+}
+
 /// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
 pub fn refusalGemvHint8Argmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
     return hint8_gemv.refusalArgmax(x, wq, ws, out, vocab, shards);

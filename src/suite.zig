@@ -674,6 +674,11 @@ pub fn gemvHint8Rpl2Correctness() !void {
     return lib.hint8_gemv.suite.gemvHint8Rpl2Correctness();
 }
 
+/// High-bandwidth `M = 2..8` cooperative TG-SRAM `xs_tg` (`TNX_GEMV_M8_TG=1/2`) correctness and latency check.
+pub fn gemvHint8M8TgCorrectness() !void {
+    return lib.hint8_gemv.suite.gemvHint8M8TgCorrectness();
+}
+
 /// Vector Hadamard transform `rotateHint8` across M = 1, 8, 64, K = 1152/2304, H = 64/256, bf16 and f32.
 pub fn rotateHint8Correctness() !void {
     return lib.hint8_gemv.suite.rotateHint8Correctness();
