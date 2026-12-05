@@ -983,7 +983,6 @@ pub fn gemmI8NarrowCorrectness() !void {
         for ([_]usize{ 1, 7, 8, 16, 17 }) |m_cnt| {
             for (n_list) |n_cnt| {
                 for ([_]usize{ 256, 2048, 2304 }) |k_cnt| {
-                    if (k_cnt == 256 and cfg.nsg == 4 and (m_cnt == 7 or m_cnt == 17)) continue;
                     for ([_]bool{ false, true }) |is_block| {
                         for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |out_dt| {
                             ok = (try checkNarrowGemmOpts(m_cnt, n_cnt, k_cnt, is_block, out_dt, cfg.bn, cfg.nsg, 0xC000 + m_cnt * 64 + n_cnt + k_cnt + @as(usize, @intCast(cfg.bn)) + @as(usize, @intCast(cfg.nsg)) + @intFromBool(is_block), s)) and ok;
