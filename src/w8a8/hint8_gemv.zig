@@ -62,6 +62,7 @@ var gemv_kernels: [24]?mlx.mlx_fast_metal_kernel = @splat(null);
 var fused_gemv_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
 var argmax_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var block_argmax_gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+var block_argmax_tg_gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var block_argmax_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var multi3_gemv_kernels: [24]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -192,6 +193,13 @@ fn stepFastVariantKernel(
     const kern = try newKernel(names[slot_idx], ins, outs, srcs[slot_idx]);
     slot.* = kern;
     return kern;
+}
+
+fn stepTgKernelSrc(comptime step: u8, comptime is_row: bool, comptime nsg: u8, comptime rpl: u8, comptime use_xs_tg: bool) [*:0]const u8 {
+    return std.fmt.comptimePrint(
+        "#define HINT8_STEP {d}\n#define IS_ROW_MODE {d}\n#define GEMV_NSG {d}\n#define GEMV_RPL {d}\n#define GEMV_USE_XS_TG {d}\n",
+        .{ step, @intFromBool(is_row), nsg, rpl, @intFromBool(use_xs_tg) },
+    ) ++ SOURCE;
 }
 
 fn stepKernelSrc(comptime step: u8, comptime is_row: bool, comptime nsg: u8, comptime rpl: u8) [*:0]const u8 {
@@ -436,6 +444,41 @@ fn blockArgmaxGemvKernelWithOpts(is_row: bool, nsg: c_int, rpl: c_int) !mlx.mlx_
         "tnx_hint8_gemv_bmax_row_nsg2_rpl2",
     };
     return stepVariantKernel(6, names, &block_argmax_gemv_kernels, &.{ "x_rot", "wq", "ws", "mask" }, &.{ "out_v", "out_i" }, is_row, nsg, rpl);
+}
+
+fn blockArgmaxGemvKernelWithOptsTg(is_row: bool, nsg: u32, rpl: u32, use_xs_tg: bool) !mlx.mlx_fast_metal_kernel {
+    if (!use_xs_tg) return blockArgmaxGemvKernelWithOpts(is_row, @intCast(nsg), @intCast(rpl));
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot_idx: usize =
+        (@as(usize, @intFromBool(is_row)) << 2) |
+        (@as(usize, @intFromBool(nsg == 2)) << 1) |
+        @as(usize, @intFromBool(rpl == 2));
+    const slot = &block_argmax_tg_gemv_kernels[slot_idx];
+    if (slot.*) |kern| return kern;
+    const names = [8][*:0]const u8{
+        "tnx_hint8_gemv_bmax_tg_blk",
+        "tnx_hint8_gemv_bmax_tg_blk_rpl2",
+        "tnx_hint8_gemv_bmax_tg_blk_nsg2",
+        "tnx_hint8_gemv_bmax_tg_blk_nsg2_rpl2",
+        "tnx_hint8_gemv_bmax_tg_row",
+        "tnx_hint8_gemv_bmax_tg_row_rpl2",
+        "tnx_hint8_gemv_bmax_tg_row_nsg2",
+        "tnx_hint8_gemv_bmax_tg_row_nsg2_rpl2",
+    };
+    const srcs = comptime blk: {
+        var arr: [8][*:0]const u8 = undefined;
+        for (0..8) |i| {
+            const r_flag = (i & 4) != 0;
+            const n_val: u8 = if ((i & 2) != 0) 2 else 4;
+            const p_val: u8 = if ((i & 1) != 0) 2 else 1;
+            arr[i] = stepTgKernelSrc(6, r_flag, n_val, p_val, true);
+        }
+        break :blk arr;
+    };
+    const kern = try newKernel(names[slot_idx], &.{ "x_rot", "wq", "ws", "mask" }, &.{ "out_v", "out_i" }, srcs[slot_idx]);
+    slot.* = kern;
+    return kern;
 }
 
 fn blockArgmaxReduceKernel() !mlx.mlx_fast_metal_kernel {
@@ -1285,6 +1328,13 @@ pub fn gemvHint8Argmax(
     return pmass;
 }
 
+/// Stage-1 output buffers (`out_v [M, num_tgs]` f32, `out_i [M, num_tgs]` i32) from `STEP == 6`.
+pub const ArgmaxStage1Result = struct {
+    out_v: mlx.mlx_array,
+    out_i: mlx.mlx_array,
+    num_tgs: c_int,
+};
+
 /// Why `gemvHint8PreRotatedArgmaxWithOptsRpl` refuses a call, or null when it takes it.
 pub fn refusalPreRotatedArgmax(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
     if (refusalPreRotated(x_rot, wq, ws, out)) |why| return why;
@@ -1293,9 +1343,20 @@ pub fn refusalPreRotatedArgmax(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.
     return null;
 }
 
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) + per-block argmax
-/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
-pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
+/// Why `gemvHint8PreRotatedArgmaxStage1WithOpts` refuses a call, or null when it takes it.
+pub fn refusalPreRotatedArgmaxStage1(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
+    return refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, 1);
+}
+
+/// Why `gemvHint8BlockArgmaxStage1WithOpts` refuses a call, or null when it takes it.
+pub fn refusalBlockArgmaxStage1(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
+    return refusalArgmax(x, wq, ws, out, vocab, 1);
+}
+
+/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) + per-block argmax
+/// -> `out_v [M, num_tgs]` f32 and `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
+/// Caller frees `out_v` and `out_i`.
+pub fn gemvHint8PreRotatedArgmaxStage1WithOpts(
     x_rot: mlx.mlx_array,
     wq: mlx.mlx_array,
     ws: mlx.mlx_array,
@@ -1303,14 +1364,14 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     vocab: c_int,
     softcap: f32,
     mask_opt: ?mlx.mlx_array,
-    shards: c_int,
     row_b_blk_override: ?c_int,
     nsg: c_int,
     rpl: c_int,
+    use_xs_tg: bool,
     s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    if (refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, shards)) |why| {
-        std.debug.print("turbonax: gemvHint8PreRotatedArgmaxWithOptsRpl refused: {s}\n", .{why});
+) !ArgmaxStage1Result {
+    if (refusalPreRotatedArgmaxStage1(x_rot, wq, ws, out, vocab)) |why| {
+        std.debug.print("turbonax: gemvHint8PreRotatedArgmaxStage1WithOpts refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
     const xs = mlx.getShape(x_rot);
@@ -1338,7 +1399,7 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     const tg_x = use_nsg * 32;
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
 
-    const kern1 = try blockArgmaxGemvKernelWithOpts(is_row, use_nsg, use_rpl);
+    const kern1 = try blockArgmaxGemvKernelWithOptsTg(is_row, @intCast(use_nsg), @intCast(use_rpl), use_xs_tg);
     const cfg1 = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg1);
     const osh_b = [_]c_int{ m, num_tgs };
@@ -1364,12 +1425,57 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     defer _ = mlx.mlx_vector_array_free(ov1);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov1, kern1, iv1, cfg1, s));
     var out_v = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_v);
+    errdefer _ = mlx.mlx_array_free(out_v);
     var out_i = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_i);
+    errdefer _ = mlx.mlx_array_free(out_i);
     try mlx.check(mlx.mlx_vector_array_get(&out_v, ov1, 0));
     try mlx.check(mlx.mlx_vector_array_get(&out_i, ov1, 1));
+    return .{
+        .out_v = out_v,
+        .out_i = out_i,
+        .num_tgs = num_tgs,
+    };
+}
 
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) + per-block argmax
+/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8PreRotatedArgmaxWithOptsTg(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, shards)) |why| {
+        std.debug.print("turbonax: gemvHint8PreRotatedArgmaxWithOptsTg refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const stage1 = try gemvHint8PreRotatedArgmaxStage1WithOpts(
+        x_rot,
+        wq,
+        ws,
+        out,
+        vocab,
+        softcap,
+        mask_opt,
+        row_b_blk_override,
+        nsg,
+        rpl,
+        use_xs_tg,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(stage1.out_v);
+    defer _ = mlx.mlx_array_free(stage1.out_i);
+
+    const m = mlx.getShape(x_rot)[0];
     const kern2 = try blockArgmaxReduceKernel();
     const cfg2 = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg2);
@@ -1378,9 +1484,9 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg2, shards * 256, m, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg2, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg2, "VOCAB", vocab));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg2, "NUM_TGS", num_tgs));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg2, "NUM_TGS", stage1.num_tgs));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg2, "SHARDS", shards));
-    const ins2 = [_]mlx.mlx_array{ out_v, out_i };
+    const ins2 = [_]mlx.mlx_array{ stage1.out_v, stage1.out_i };
     const iv2 = mlx.mlx_vector_array_new_data(&ins2, ins2.len);
     defer _ = mlx.mlx_vector_array_free(iv2);
     var ov2 = mlx.mlx_vector_array_new();
@@ -1390,6 +1496,76 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     errdefer _ = mlx.mlx_array_free(pmass);
     try mlx.check(mlx.mlx_vector_array_get(&pmass, ov2, 0));
     return pmass;
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) + per-block argmax
+/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
+pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return gemvHint8PreRotatedArgmaxWithOptsTg(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, false, s);
+}
+
+/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) + per-block argmax -> `out_v [M, num_tgs]` f32 and
+/// `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`. Caller frees `out_v` and `out_i`.
+pub fn gemvHint8BlockArgmaxStage1WithOpts(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !ArgmaxStage1Result {
+    if (refusalBlockArgmaxStage1(x, wq, ws, out, vocab)) |why| {
+        std.debug.print("turbonax: gemvHint8BlockArgmaxStage1WithOpts refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return gemvHint8PreRotatedArgmaxStage1WithOpts(x_rot, wq, ws, out, vocab, softcap, mask_opt, row_b_blk_override, nsg, rpl, use_xs_tg, s);
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
+/// with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8BlockArgmaxWithOptsTg(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalArgmax(x, wq, ws, out, vocab, shards)) |why| {
+        std.debug.print("turbonax: gemvHint8BlockArgmaxWithOptsTg refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return gemvHint8PreRotatedArgmaxWithOptsTg(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, use_xs_tg, s);
 }
 
 /// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
@@ -1408,13 +1584,7 @@ pub fn gemvHint8BlockArgmaxWithOptsRpl(
     rpl: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (refusalArgmax(x, wq, ws, out, vocab, shards)) |why| {
-        std.debug.print("turbonax: gemvHint8BlockArgmax refused: {s}\n", .{why});
-        return error.TurboNaxBadShape;
-    }
-    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(x_rot);
-    return gemvHint8PreRotatedArgmaxWithOptsRpl(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, s);
+    return gemvHint8BlockArgmaxWithOptsTg(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, false, s);
 }
 
 /// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32.
@@ -3283,6 +3453,224 @@ fn checkRpl2ArgmaxCase(
     return ok;
 }
 
+fn checkBlockArgmaxXsTgParity(s: mlx.mlx_stream) !bool {
+    const a = std.heap.c_allocator;
+    const max_vocab: usize = 131072;
+    const k: usize = 2304;
+    const m_max: usize = 8;
+    const f_blk = bf64.Format.hint8(k) orelse return error.InvalidHint8K;
+    const nb: usize = @divExact(k, f_blk.b);
+
+    const x_host = try a.alloc(f32, m_max * k);
+    defer a.free(x_host);
+    fillNormalBf16F32(x_host, 0xD1000001, true);
+    const x_full_f32 = mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ @intCast(m_max), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_full_f32);
+    var x_full_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_full_bf);
+    try mlx.check(mlx.mlx_astype(&x_full_bf, x_full_f32, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(x_full_bf));
+
+    const w_host = try a.alloc(i8, max_vocab * k);
+    defer a.free(w_host);
+    for (w_host, 0..) |*p, idx| {
+        p.* = @as(i8, @intCast(@as(isize, @intCast((idx * 23 + 11) % 241)) - 120));
+    }
+    const w_full = arrays.array(.i8, std.mem.sliceAsBytes(w_host), max_vocab, k);
+    defer _ = mlx.mlx_array_free(w_full);
+    try mlx.check(mlx.mlx_array_eval(w_full));
+
+    const ws_row_host = try a.alloc(f32, max_vocab);
+    defer a.free(ws_row_host);
+    for (ws_row_host, 0..) |*p, idx| p.* = 0.01 + @as(f32, @floatFromInt(idx % 19)) * 0.0015;
+    const ws_row_full = mlx.mlx_array_new_data(ws_row_host.ptr, &[_]c_int{@intCast(max_vocab)}, 1, .float32);
+    defer _ = mlx.mlx_array_free(ws_row_full);
+    try mlx.check(mlx.mlx_array_eval(ws_row_full));
+
+    const ws_blk_131k_host = try a.alloc(f32, nb * max_vocab);
+    defer a.free(ws_blk_131k_host);
+    for (ws_blk_131k_host, 0..) |*p, idx| p.* = 0.008 + @as(f32, @floatFromInt((idx * 7) % 23)) * 0.0012;
+    const ws_blk_131k = mlx.mlx_array_new_data(ws_blk_131k_host.ptr, &[_]c_int{ @intCast(nb), @intCast(max_vocab) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_blk_131k);
+    try mlx.check(mlx.mlx_array_eval(ws_blk_131k));
+
+    const small_vocab: usize = 999;
+    const ws_blk_999_host = try a.alloc(f32, nb * small_vocab);
+    defer a.free(ws_blk_999_host);
+    for (0..nb) |bi| {
+        @memcpy(
+            ws_blk_999_host[bi * small_vocab .. (bi + 1) * small_vocab],
+            ws_blk_131k_host[bi * max_vocab .. bi * max_vocab + small_vocab],
+        );
+    }
+    const ws_blk_999 = mlx.mlx_array_new_data(ws_blk_999_host.ptr, &[_]c_int{ @intCast(nb), @intCast(small_vocab) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_blk_999);
+    try mlx.check(mlx.mlx_array_eval(ws_blk_999));
+
+    const mask_host = try a.alloc(u8, max_vocab);
+    defer a.free(mask_host);
+    for (mask_host, 0..) |*p, idx| p.* = @intFromBool((idx % 3) == 0);
+    const mask_full = mlx.mlx_array_new_data(mask_host.ptr, &[_]c_int{@intCast(max_vocab)}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_full);
+    try mlx.check(mlx.mlx_array_eval(mask_full));
+
+    var ok = true;
+    const vocabs = [_]usize{ 999, 131072 };
+    const ms = [_]usize{ 2, 4, 8 };
+    const nsgs = [_]c_int{ 2, 4 };
+    const rpls = [_]c_int{ 1, 2 };
+    const shards: c_int = 4;
+
+    for (vocabs) |vocab| {
+        var w_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_s);
+        try mlx.check(mlx.mlx_slice(&w_s, w_full, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(vocab), @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ws_row_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_row_s);
+        try mlx.check(mlx.mlx_slice(&ws_row_s, ws_row_full, &[_]c_int{0}, 1, &[_]c_int{@intCast(vocab)}, 1, &[_]c_int{1}, 1, s));
+        var mask_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask_s);
+        try mlx.check(mlx.mlx_slice(&mask_s, mask_full, &[_]c_int{0}, 1, &[_]c_int{@intCast(vocab)}, 1, &[_]c_int{1}, 1, s));
+        const ws_blk_s = if (vocab == 999) ws_blk_999 else ws_blk_131k;
+        try mlx.check(mlx.mlx_array_eval(w_s));
+        try mlx.check(mlx.mlx_array_eval(ws_row_s));
+        try mlx.check(mlx.mlx_array_eval(mask_s));
+
+        for (ms) |m| {
+            var x_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_s);
+            try mlx.check(mlx.mlx_slice(&x_s, x_full_bf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(m), @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const xr = try rotateHint8XWithDtype(x_s, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(xr);
+
+            for ([_]bool{ false, true }) |is_row| {
+                const ws_arr = if (is_row) ws_row_s else ws_blk_s;
+                for (nsgs) |nsg| {
+                    for (rpls) |rpl| {
+                        // 1. Stage-1 bit-exact parity: (out_v, out_i, num_tgs)
+                        const st_ref = try gemvHint8PreRotatedArgmaxStage1WithOpts(xr, w_s, ws_arr, .bfloat16, @intCast(vocab), 0.0, mask_s, 128, nsg, rpl, false, s);
+                        defer _ = mlx.mlx_array_free(st_ref.out_v);
+                        defer _ = mlx.mlx_array_free(st_ref.out_i);
+                        const st_tg = try gemvHint8PreRotatedArgmaxStage1WithOpts(xr, w_s, ws_arr, .bfloat16, @intCast(vocab), 0.0, mask_s, 128, nsg, rpl, true, s);
+                        defer _ = mlx.mlx_array_free(st_tg.out_v);
+                        defer _ = mlx.mlx_array_free(st_tg.out_i);
+                        try mlx.check(mlx.mlx_array_eval(st_ref.out_v));
+                        try mlx.check(mlx.mlx_array_eval(st_ref.out_i));
+                        try mlx.check(mlx.mlx_array_eval(st_tg.out_v));
+                        try mlx.check(mlx.mlx_array_eval(st_tg.out_i));
+
+                        if (st_ref.num_tgs != st_tg.num_tgs) {
+                            std.debug.print("gpu-nax hint8_gemv xs_tg stage1 num_tgs mismatch m={d} vocab={d} row={} nsg={d} rpl={d}: {} vs {}\n", .{
+                                m, vocab, is_row, nsg, rpl, st_ref.num_tgs, st_tg.num_tgs,
+                            });
+                            ok = false;
+                        } else {
+                            const n_el: usize = m * @as(usize, @intCast(st_ref.num_tgs));
+                            const rv = mlx.mlx_array_data_float32(st_ref.out_v) orelse return error.NoHostData;
+                            const tv = mlx.mlx_array_data_float32(st_tg.out_v) orelse return error.NoHostData;
+                            const ri = mlx.mlx_array_data_int32(st_ref.out_i) orelse return error.NoHostData;
+                            const ti = mlx.mlx_array_data_int32(st_tg.out_i) orelse return error.NoHostData;
+                            for (0..n_el) |idx| {
+                                const rv_bits: u32 = @bitCast(rv[idx]);
+                                const tv_bits: u32 = @bitCast(tv[idx]);
+                                if (rv_bits != tv_bits or ri[idx] != ti[idx]) {
+                                    std.debug.print("gpu-nax hint8_gemv xs_tg stage1 mismatch m={d} vocab={d} row={} nsg={d} rpl={d} idx={d}: ref=({e:.6},{d}) tg=({e:.6},{d}) -> FAIL\n", .{
+                                        m, vocab, is_row, nsg, rpl, idx, rv[idx], ri[idx], tv[idx], ti[idx],
+                                    });
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 2. Full 2-stage pmass bit-exact parity (pmass[0] and pmass[3])
+                        const pm_ref = try gemvHint8PreRotatedArgmaxWithOptsTg(xr, w_s, ws_arr, .bfloat16, @intCast(vocab), 0.0, mask_s, shards, 128, nsg, rpl, false, s);
+                        defer _ = mlx.mlx_array_free(pm_ref);
+                        const pm_tg = try gemvHint8PreRotatedArgmaxWithOptsTg(xr, w_s, ws_arr, .bfloat16, @intCast(vocab), 0.0, mask_s, shards, 128, nsg, rpl, true, s);
+                        defer _ = mlx.mlx_array_free(pm_tg);
+                        try mlx.check(mlx.mlx_array_eval(pm_ref));
+                        try mlx.check(mlx.mlx_array_eval(pm_tg));
+                        const pr = mlx.mlx_array_data_float32(pm_ref) orelse return error.NoHostData;
+                        const pt = mlx.mlx_array_data_float32(pm_tg) orelse return error.NoHostData;
+                        const sh_u: usize = @intCast(shards);
+                        for (0..m) |mi| {
+                            for (0..sh_u) |si| {
+                                const at = (mi * sh_u + si) * 4;
+                                const pv0_r: u32 = @bitCast(pr[at + 0]);
+                                const pv0_t: u32 = @bitCast(pt[at + 0]);
+                                const pi3_r: i32 = @bitCast(pr[at + 3]);
+                                const pi3_t: i32 = @bitCast(pt[at + 3]);
+                                if (pv0_r != pv0_t or pi3_r != pi3_t) {
+                                    std.debug.print("gpu-nax hint8_gemv xs_tg pmass mismatch m={d} vocab={d} row={} nsg={d} rpl={d} row={d} shard={d}: ref=({e:.6},{d}) tg=({e:.6},{d}) -> FAIL\n", .{
+                                        m, vocab, is_row, nsg, rpl, mi, si, pr[at + 0], pi3_r, pt[at + 0], pi3_t,
+                                    });
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also verify unrotated wrappers gemvHint8BlockArgmaxStage1WithOpts + gemvHint8BlockArgmaxWithOptsTg and refusals.
+    {
+        var w_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_s);
+        try mlx.check(mlx.mlx_slice(&w_s, w_full, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 999, @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ws_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_s);
+        try mlx.check(mlx.mlx_slice(&ws_s, ws_row_full, &[_]c_int{0}, 1, &[_]c_int{999}, 1, &[_]c_int{1}, 1, s));
+        var mask_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask_s);
+        try mlx.check(mlx.mlx_slice(&mask_s, mask_full, &[_]c_int{0}, 1, &[_]c_int{999}, 1, &[_]c_int{1}, 1, s));
+        var x_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_s);
+        try mlx.check(mlx.mlx_slice(&x_s, x_full_bf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+        ok = ok and (refusalBlockArgmaxStage1(x_s, w_s, ws_s, .bfloat16, 0) != null);
+        ok = ok and (refusalBlockArgmaxStage1(x_s, w_s, ws_s, .bfloat16, 1000) != null);
+        ok = ok and (refusalBlockArgmaxStage1(x_s, w_s, ws_s, .bfloat16, 999) == null);
+
+        const st_ref = try gemvHint8BlockArgmaxStage1WithOpts(x_s, w_s, ws_s, .bfloat16, 999, 30.0, mask_s, 128, 4, 2, false, s);
+        defer _ = mlx.mlx_array_free(st_ref.out_v);
+        defer _ = mlx.mlx_array_free(st_ref.out_i);
+        const st_tg = try gemvHint8BlockArgmaxStage1WithOpts(x_s, w_s, ws_s, .bfloat16, 999, 30.0, mask_s, 128, 4, 2, true, s);
+        defer _ = mlx.mlx_array_free(st_tg.out_v);
+        defer _ = mlx.mlx_array_free(st_tg.out_i);
+        try mlx.check(mlx.mlx_array_eval(st_ref.out_v));
+        try mlx.check(mlx.mlx_array_eval(st_ref.out_i));
+        try mlx.check(mlx.mlx_array_eval(st_tg.out_v));
+        try mlx.check(mlx.mlx_array_eval(st_tg.out_i));
+        const rv = mlx.mlx_array_data_float32(st_ref.out_v) orelse return error.NoHostData;
+        const tv = mlx.mlx_array_data_float32(st_tg.out_v) orelse return error.NoHostData;
+        const ri = mlx.mlx_array_data_int32(st_ref.out_i) orelse return error.NoHostData;
+        const ti = mlx.mlx_array_data_int32(st_tg.out_i) orelse return error.NoHostData;
+        const n_el: usize = 4 * @as(usize, @intCast(st_ref.num_tgs));
+        for (0..n_el) |idx| {
+            if (@as(u32, @bitCast(rv[idx])) != @as(u32, @bitCast(tv[idx])) or ri[idx] != ti[idx]) ok = false;
+        }
+
+        const pm_ref = try gemvHint8BlockArgmaxWithOptsTg(x_s, w_s, ws_s, .bfloat16, 999, 30.0, mask_s, shards, 128, 4, 2, false, s);
+        defer _ = mlx.mlx_array_free(pm_ref);
+        const pm_tg = try gemvHint8BlockArgmaxWithOptsTg(x_s, w_s, ws_s, .bfloat16, 999, 30.0, mask_s, shards, 128, 4, 2, true, s);
+        defer _ = mlx.mlx_array_free(pm_tg);
+        try mlx.check(mlx.mlx_array_eval(pm_ref));
+        try mlx.check(mlx.mlx_array_eval(pm_tg));
+        const pr = mlx.mlx_array_data_float32(pm_ref) orelse return error.NoHostData;
+        const pt = mlx.mlx_array_data_float32(pm_tg) orelse return error.NoHostData;
+        for (0..4 * @as(usize, @intCast(shards))) |slot| {
+            const at = slot * 4;
+            const pi3_r: i32 = @bitCast(pr[at + 3]);
+            const pi3_t: i32 = @bitCast(pt[at + 3]);
+            if (@as(u32, @bitCast(pr[at + 0])) != @as(u32, @bitCast(pt[at + 0])) or pi3_r != pi3_t) ok = false;
+        }
+    }
+
+    return ok;
+}
+
 fn checkRpl2Parity(s: mlx.mlx_stream) !bool {
     var ok = true;
     const ms = [_]usize{ 1, 4, 8, 12, 16 };
@@ -3364,7 +3752,24 @@ fn checkRpl2Parity(s: mlx.mlx_stream) !bool {
             if (p1[at + 0] != p2[at + 0] or idx1 != idx2) ok = false;
         }
     }
+    ok = (try checkBlockArgmaxXsTgParity(s)) and ok;
     return ok;
+}
+
+fn runBlockArgmaxXsTgCorrectness() !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ok = try checkBlockArgmaxXsTgParity(s);
+    std.debug.print("gpu-nax hint8_gemv block_argmax use_xs_tg exact parity (M=2/4/8, VOCAB=999/131072, IS_ROW=0/1, NSG=2/4, RPL=1/2, mask) -> {s}\n", .{
+        if (ok) "ok" else "FAIL",
+    });
+    try std.testing.expect(ok);
+}
+
+test "gpu-nax: hint8_gemv block_argmax use_xs_tg exact parity" {
+    try runBlockArgmaxXsTgCorrectness();
 }
 
 fn runRpl2Correctness() !void {

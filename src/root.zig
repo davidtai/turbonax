@@ -823,9 +823,56 @@ pub fn gemvHint8Argmax(
     return hint8_gemv.gemvHint8Argmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
 }
 
+/// Stage-1 output buffers (`out_v [M, num_tgs]` f32, `out_i [M, num_tgs]` i32) from `STEP == 6`.
+pub const ArgmaxStage1Result = hint8_gemv.ArgmaxStage1Result;
+
 /// Why `gemvHint8PreRotatedArgmaxWithOptsRpl` refuses a call, or null when it takes it.
 pub fn refusalGemvHint8PreRotatedArgmax(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
     return hint8_gemv.refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, shards);
+}
+
+/// Why `gemvHint8PreRotatedArgmaxStage1WithOpts` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8PreRotatedArgmaxStage1(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
+    return hint8_gemv.refusalPreRotatedArgmaxStage1(x_rot, wq, ws, out, vocab);
+}
+
+/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
+/// -> `out_v [M, num_tgs]` f32 and `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8PreRotatedArgmaxStage1WithOpts(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !ArgmaxStage1Result {
+    return hint8_gemv.gemvHint8PreRotatedArgmaxStage1WithOpts(x_rot, wq, ws, out, vocab, softcap, mask_opt, row_b_blk_override, nsg, rpl, use_xs_tg, s);
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
+/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8PreRotatedArgmaxWithOptsTg(
+    x_rot: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8PreRotatedArgmaxWithOptsTg(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, use_xs_tg, s);
 }
 
 /// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
@@ -845,6 +892,50 @@ pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     return hint8_gemv.gemvHint8PreRotatedArgmaxWithOptsRpl(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, s);
+}
+
+/// Why `gemvHint8BlockArgmaxStage1WithOpts` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8BlockArgmaxStage1(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
+    return hint8_gemv.refusalBlockArgmaxStage1(x, wq, ws, out, vocab);
+}
+
+/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) + per-block argmax -> `out_v [M, num_tgs]` f32 and
+/// `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8BlockArgmaxStage1WithOpts(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !ArgmaxStage1Result {
+    return hint8_gemv.gemvHint8BlockArgmaxStage1WithOpts(x, wq, ws, out, vocab, softcap, mask_opt, row_b_blk_override, nsg, rpl, use_xs_tg, s);
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
+/// with explicit `NSG`, `RPL`, and `use_xs_tg`.
+pub fn gemvHint8BlockArgmaxWithOptsTg(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    use_xs_tg: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8BlockArgmaxWithOptsTg(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, use_xs_tg, s);
 }
 
 /// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32

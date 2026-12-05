@@ -132,6 +132,9 @@ for (int r = 0; r < RR; r += 2) {
 #ifndef GEMV_RPL
 #define GEMV_RPL 1
 #endif
+#ifndef GEMV_USE_XS_TG
+#define GEMV_USE_XS_TG 0
+#endif
 #ifndef GEMV_HALF_DOT
 #define GEMV_HALF_DOT 0
 #endif
@@ -552,6 +555,9 @@ if (tid < uint(BM)) {
 #ifndef GEMV_RPL
 #define GEMV_RPL 1
 #endif
+#ifndef GEMV_USE_XS_TG
+#define GEMV_USE_XS_TG 0
+#endif
 #ifndef GEMV_HALF_DOT
 #define GEMV_HALF_DOT 0
 #endif
@@ -693,6 +699,9 @@ if (lk == 0) {
 #ifndef GEMV_RPL
 #define GEMV_RPL 1
 #endif
+#ifndef GEMV_USE_XS_TG
+#define GEMV_USE_XS_TG 0
+#endif
   constexpr int NSG = GEMV_NSG;
   constexpr int RPL = GEMV_RPL;
   constexpr int LPR = B_BLK / 16;
@@ -735,7 +744,80 @@ if (lk == 0) {
     for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
   }
 
+#if GEMV_USE_XS_TG != 0
+  threadgroup XT xs_tg[BM][B_BLK] __attribute__((aligned(16)));
+  constexpr int V_ELEMS = (sizeof(XT) == 2) ? 8 : 4;
+  constexpr int U_PER_ROW = B_BLK / V_ELEMS;
+  constexpr int total_u = BM * U_PER_ROW;
+  const int bm_rows = x_rot_shape[0];
+#endif
+
   for (int b = 0; b < nb; ++b) {
+#if GEMV_USE_XS_TG != 0
+    if (b > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < total_u; idx += NSG * 32) {
+      const int xm = idx / U_PER_ROW;
+      const int xk = (idx % U_PER_ROW) * V_ELEMS;
+      if (xm < bm_rows && (b * B_BLK + xk + V_ELEMS) <= K) {
+        *(threadgroup uint4*)(&xs_tg[xm][xk]) =
+            *(const device uint4*)(x_rot + size_t(xm) * size_t(K) + size_t(b * B_BLK + xk));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int k_loc = lk * 16;
+    const int k = b * B_BLK + k_loc;
+#if IS_ROW_MODE == 0
+    const int N_TOT = wq_shape[0];
+    float w_scales[RPL];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      w_scales[r] = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[r])]);
+    }
+#endif
+    uint4 w4_arr[RPL];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      w4_arr[r] = *(const device uint4*)(w_rows[r] + k);
+    }
+#pragma clang loop unroll(full)
+    for (int m = 0; m < BM; ++m) {
+      const threadgroup XT* ptr = &xs_tg[m][k_loc];
+      float4 x0_f, x1_f, x2_f, x3_f;
+      if constexpr (sizeof(XT) == 2) {
+        const threadgroup uint4* xu = (const threadgroup uint4*)(ptr);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+      } else {
+        const threadgroup vec<XT, 4>* xp = (const threadgroup vec<XT, 4>*)(ptr);
+        x0_f = float4(xp[0]);
+        x1_f = float4(xp[1]);
+        x2_f = float4(xp[2]);
+        x3_f = float4(xp[3]);
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RPL; ++r) {
+        const uint4 w4 = w4_arr[r];
+        const half4 w0 = half4(as_type<char4>(w4.x));
+        const half4 w1 = half4(as_type<char4>(w4.y));
+        const half4 w2 = half4(as_type<char4>(w4.z));
+        const half4 w3 = half4(as_type<char4>(w4.w));
+        const float d = dot(x0_f, float4(w0))
+          + dot(x1_f, float4(w1))
+          + dot(x2_f, float4(w2))
+          + dot(x3_f, float4(w3));
+#if IS_ROW_MODE != 0
+        acc[r][m] += d;
+#else
+        acc[r][m] = fma(d, w_scales[r], acc[r][m]);
+#endif
+      }
+    }
+#else
     const int k = b * B_BLK + lk * 16;
 #if IS_ROW_MODE == 0
     const int N_TOT = wq_shape[0];
@@ -823,6 +905,7 @@ if (lk == 0) {
         }
       }
     }
+#endif
   }
 
 #pragma clang loop unroll(full)
