@@ -89,35 +89,11 @@ test "hint8_gemv: f64 reference and orthogonality oracle" {
 test "gpu-nax: hint8_gemv" {
     try nax.suite.gemvHint8Correctness();
 }
-test "gpu-nax: hint8_gemv rpl2 exact parity" {
-    try nax.suite.gemvHint8Rpl2Correctness();
-}
-test "gpu-nax: hint8_gemv m8 tg (TNX_GEMV_M8_TG=1/2 nax + simt, M=2/5/8, o_proj/join_qkv/lm_head)" {
-    try nax.suite.gemvHint8M8TgCorrectness();
-}
-test "gpu-nax: hint8_gemv m8 fast (TNX_GEMV_M8_FAST=1/2/3, M=2/5/8, o_proj/join_qkv/lm_head)" {
-    try nax.suite.gemvHint8M8FastCorrectness();
-}
-test "gpu-nax: gemmI8Multi3 (M=64/512, N=8640, K=2304, splits=6592/7616 bit-exact vs 3x gemmI8 + fallback + refusals)" {
-    try nax.suite.gemmI8Multi3Correctness();
-}
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }
 test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..32 RF/B256F NAX correctness" {
     try nax.suite.gemmI8NarrowCorrectness();
-}
-test "hint8_nax_narrow: gemmI8NarrowFused host oracle and planted mismatches" {
-    try nax.w8a8.checkNarrowFusedHostOracle();
-}
-test "gpu-nax: hint8_nax_narrow: gemmI8NarrowFused M=1..16 fused rotation+quant+NAX correctness, plants, and refusals" {
-    try nax.w8a8.gemmI8NarrowFusedCorrectness();
-}
-test "gpu-nax: hint8_w8a16_nax: M=1..16 W8A16 NAX GEMV single + multi3 (bn64/ks2 + bn32/ks4) correctness, plants, and refusals" {
-    try nax.suite.gemvHint8W8a16NaxCorrectness();
-}
-test "gpu-nax: hint8_w8a16_hw: M=1..16 direct hw bfloat x int8 NAX GEMV single + multi3 (bn64/ks2 + bn32/ks4) correctness, plants, and refusals" {
-    try nax.suite.gemvHint8W8a16HwCorrectness();
 }
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).

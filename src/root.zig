@@ -1,8 +1,9 @@
 //! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
 //! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
-//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `mlx_gemm`
-//! MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The dense entry points,
-//! all y = x . w^T with the weight stored [N, K]:
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `hint8_gemv`
+//! the HINT8 decode GEMV, vector Hadamard rotation, and narrow M=1..32 INT8xINT8 NAX GEMMs + small-M quantizer;
+//! `mlx_gemm` MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The dense entry
+//! points, all y = x . w^T with the weight stored [N, K]:
 //!
 //!   - `gemmI8`: int8 x int8, the sums in int32 (exact), each output scaled once: y[m, n] = T(float(sum) * xs[m] *
 //!     ws[n]) in that order, with one f32 scale an x row (`xs` [M]) and a w row (`ws` [N]) (`I8-H256-RF`, `HINT8-RF`).
@@ -10,6 +11,10 @@
 //!   - `gemmI8Block`: int8 x int8 with an f32 fold every K-block of 32, 64, 128 or 256 (`HINT8` = `I8-H256-B256F` for
 //!     K > 256 when 256 | K; docs/int8-formats.md's `B` and `B/R` folds), on gemm.metal's cooperative tile (config mode
 //!     2) or w8a8_fold.metal's per-SIMD-group MMAs (mode 3; N a multiple of 64).
+//!   - `gemvHint8*` / `rotateHint8*`: unquantized-activation W8A16 decode GEMV (`M = 1..16`, single & Multi3) and
+//!     Hadamard rotation (`H = 64, 128, 256`).
+//!   - `quantizeActSmallM` / `gemmI8Narrow*`: fused small-M H=256 quantizer and narrow `16 x BN` INT8xINT8 NAX GEMM
+//!     (`M = 1..32`, RF and B256F).
 //!
 //! T is bf16, f16 or f32. M is any row count (one pipeline serves every M); N is any width; K is a multiple of 64.
 //! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
@@ -136,171 +141,6 @@ pub fn configFor(kind: Kind, m: c_int, n: c_int, k: c_int) Config {
 pub fn gemmI8(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const d = try dims(xq, wq);
     return gemmWith(.int8, configFor(.int8, d.m, d.n, d.k), xq, wq, xs, ws, out, s);
-}
-
-/// Why `gemmI8Multi3` refuses a call, or null when it takes it.
-pub fn refusalGemmI8Multi3(
-    xq0: mlx.mlx_array,
-    xs0: mlx.mlx_array,
-    xq1: mlx.mlx_array,
-    xs1: mlx.mlx_array,
-    xq2: mlx.mlx_array,
-    xs2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-) ?[]const u8 {
-    const d = dims(xq0, wq) catch return "xq0..2 and wq must be [M, K] and [N, K]";
-    const s1 = mlx.getShape(xq1);
-    const s2 = mlx.getShape(xq2);
-    if (s1.len != 2 or s2.len != 2 or s1[0] != d.m or s1[1] != d.k or s2[0] != d.m or s2[1] != d.k) {
-        return "xq0, xq1, xq2 shapes must match [M, K]";
-    }
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (n_split0 < 0 or n_split1 < n_split0 or n_split1 > d.n) return "invalid n_split0 / n_split1 split";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    if (mlx.mlx_array_dtype(xq0) != .int8 or mlx.mlx_array_dtype(xq1) != .int8 or mlx.mlx_array_dtype(xq2) != .int8 or mlx.mlx_array_dtype(wq) != .int8) {
-        return "xq0..2 and wq must be int8";
-    }
-    if (mlx.mlx_array_dtype(xs0) != .float32 or mlx.mlx_array_dtype(xs1) != .float32 or mlx.mlx_array_dtype(xs2) != .float32 or mlx.mlx_array_dtype(ws) != .float32) {
-        return "xs0..2 and ws must be f32";
-    }
-    const ss0 = mlx.getShape(xs0);
-    const ss1 = mlx.getShape(xs1);
-    const ss2 = mlx.getShape(xs2);
-    const ssw = mlx.getShape(ws);
-    if (ss0.len != 1 or ss1.len != 1 or ss2.len != 1 or ssw.len != 1 or ss0[0] != d.m or ss1[0] != d.m or ss2[0] != d.m or ssw[0] != d.n) {
-        return "xs0..2 must be [M] and ws [N]";
-    }
-    return null;
-}
-
-fn gemmI8Multi3Fallback(
-    xq0: mlx.mlx_array,
-    xs0: mlx.mlx_array,
-    xq1: mlx.mlx_array,
-    xs1: mlx.mlx_array,
-    xq2: mlx.mlx_array,
-    xs2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    _: c_int,
-    n: c_int,
-    k: c_int,
-    out: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    const xqs = [3]mlx.mlx_array{ xq0, xq1, xq2 };
-    const xss = [3]mlx.mlx_array{ xs0, xs1, xs2 };
-    const bounds = [4]c_int{ 0, n_split0, n_split1, n };
-    var parts: [3]mlx.mlx_array = undefined;
-    var count: usize = 0;
-    errdefer for (0..count) |pi| {
-        _ = mlx.mlx_array_free(parts[pi]);
-    };
-    for (0..3) |i| {
-        const lo = bounds[i];
-        const hi = bounds[i + 1];
-        if (hi <= lo) continue;
-        var w_s = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(w_s);
-        try mlx.check(mlx.mlx_slice(&w_s, wq, &[_]c_int{ lo, 0 }, 2, &[_]c_int{ hi, k }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        var ws_s = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ws_s);
-        try mlx.check(mlx.mlx_slice(&ws_s, ws, &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, &[_]c_int{1}, 1, s));
-        parts[count] = try gemmI8(xqs[i], xss[i], w_s, ws_s, out, s);
-        count += 1;
-    }
-    if (count == 1) return parts[0];
-    defer for (0..count) |pi| {
-        _ = mlx.mlx_array_free(parts[pi]);
-    };
-    const vec = mlx.mlx_vector_array_new_data(&parts, count);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var res = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_concatenate_axis(&res, vec, 1, s));
-    return res;
-}
-
-/// Multi-input dense INT8xINT8 NAX GEMM over `(xq0, xs0)` for `[0, n_split0)`, `(xq1, xs1)` for `[n_split0, n_split1)`,
-/// and `(xq2, xs2)` for `[n_split1, N)`. Uses cooperative `MODE 0` `BN=64` NAX tiles when splits align to `BN`,
-/// falling back cleanly to sliced `gemmI8` + axis-1 concat otherwise. Caller frees the returned `[M, N]` array.
-pub fn gemmI8Multi3(
-    xq0: mlx.mlx_array,
-    xs0: mlx.mlx_array,
-    xq1: mlx.mlx_array,
-    xs1: mlx.mlx_array,
-    xq2: mlx.mlx_array,
-    xs2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    if (refusalGemmI8Multi3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n_split0, n_split1, out)) |why| {
-        std.debug.print("turbonax: gemmI8Multi3 refused: {s}\n", .{why});
-        return error.TurboNaxBadShape;
-    }
-    const d = try dims(xq0, wq);
-    var cfg = configFor(.int8, d.m, d.n, d.k);
-    if (cfg.mode != 0 or cfg.split != 1 or @rem(n_split0, cfg.bn) != 0 or @rem(n_split1, cfg.bn) != 0) {
-        if (@rem(n_split0, 64) == 0 and @rem(n_split1, 64) == 0) {
-            cfg = if (d.m <= 512)
-                .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 }
-            else
-                .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 };
-        } else {
-            return gemmI8Multi3Fallback(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n_split0, n_split1, d.m, d.n, d.k, out, s);
-        }
-    }
-    if (threadgroups(cfg, d.m, d.n) * cfg.nsg * 32 > std.math.maxInt(c_int)) return error.TurboNaxBadShape;
-    const kern = try kernelForMulti3(.int8, cfg, true);
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    const osh = [_]c_int{ d.m, d.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(threadgroups(cfg, d.m, d.n) * cfg.nsg * 32), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_SPLIT0", n_split0));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_SPLIT1", n_split1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
-    const ins = [_]mlx.mlx_array{ xq0, xq1, xq2, wq, xs0, xs1, xs2, ws };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
-    var y = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
-    return y;
-}
-
-/// Configurable CTA-swizzled dense INT8 GEMM (`w8a8_gemm_opt.metal`). Falls back to `gemmI8` if `K % bk != 0`.
-pub fn gemmI8Opt(
-    xq: mlx.mlx_array,
-    xs: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    bm: c_int,
-    bn: c_int,
-    bk: c_int,
-    nsg: c_int,
-    swz: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    const d = try dims(xq, wq);
-    if (@rem(d.k, bk) != 0) return gemmI8(xq, xs, wq, ws, out, s);
-    return w8a8.gemmOpt(xq, xs, wq, ws, out, bm, bn, bk, nsg, swz, s);
 }
 
 /// y[M, N] = T(sum_k x[m, k] * w[n, k]) in f32: `x` bf16 [M, K], `w` bf16 [N, K]; `out` bf16, f16 or f32.
@@ -600,6 +440,7 @@ pub const QuantI8 = struct {
 pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
     const sh = mlx.getShape(x);
     if (sh.len != 2 or sh[0] < 1) return "x must be [M, K] with M at least 1";
+    if (sh[0] > @divTrunc(std.math.maxInt(c_int), 256)) return "M is too large for the quantization grid";
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float32) return "x must be bf16 or f32";
     if (sh[1] < 64 or @rem(sh[1], 64) != 0 or sh[1] > max_k) return "K must be a multiple of 64 from 64 to 65536";
@@ -696,11 +537,6 @@ pub fn refusalGemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, 
     return hint8_gemv.refusal(x, wq, ws, out);
 }
 
-/// Why `rotateHint8` refuses a call, or null when it takes it.
-pub fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
-    return hint8_gemv.refusalRotateHint8(x, h_blk);
-}
-
 /// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
 pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8(x, h_blk, out_dt, s);
@@ -716,29 +552,14 @@ pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8X(x, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override, `NSG` (`2` or `4`), and `RPL` (`1` or `2`).
-pub fn gemvHint8PreRotatedWithOptsRpl(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, rpl: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedWithOptsRpl(x_rot, wq, ws, out, row_b_blk_override, nsg, rpl, s);
-}
-
-/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override and `NSG` (`2` or `4`).
-pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, wq, ws, out, row_b_blk_override, nsg, s);
-}
-
-/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override.
-pub fn gemvHint8PreRotatedWithOpts(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedWithOpts(x_rot, wq, ws, out, row_b_blk_override, s);
+/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `NSG` (`2` or `4`).
+pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, wq, ws, out, nsg, s);
 }
 
 /// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) from `rotateHint8X`.
 pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8PreRotated(x_rot, wq, ws, out, s);
-}
-
-/// Native HINT8 decode GEMV (`M = 1..16`) with explicit `x_rot_dt` and optional row `B_BLK` override (`64|128|256`).
-pub fn gemvHint8WithOpts(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, x_rot_dt: mlx.mlx_dtype, row_b_blk_override: ?c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8WithOpts(x, wq, ws, out, x_rot_dt, row_b_blk_override, s);
 }
 
 /// Native HINT8 decode GEMV (`M = 1..16`, DRAM-bandwidth optimal): rotates `x [M, K]` (bf16 or f32) in f32
@@ -747,235 +568,6 @@ pub fn gemvHint8WithOpts(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
 /// (`refusalGemvHint8`) with `error.TurboNaxBadShape`.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8(x, wq, ws, out, s);
-}
-
-/// Experimental single-launch fused HINT8 decode GEMV (`M = 1..16`, TG SRAM FWHT per B-block).
-pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Fused(x, wq, ws, out, s);
-}
-
-pub const GemvM8TgMode = hint8_gemv.GemvM8TgMode;
-
-/// Opt-in `TNX_GEMV_M8_TG` mode (`off`, `nax`, `simt`).
-pub fn gemvM8TgMode() GemvM8TgMode {
-    return hint8_gemv.gemvM8TgMode();
-}
-
-/// Opt-in `TNX_GEMV_M8_FAST` mode (`0`: off, `1`: NSG=1 for N<=4096, `2`: half4 dot, `3`: both).
-pub fn gemvM8FastMode() u8 {
-    return hint8_gemv.gemvM8FastMode();
-}
-
-/// Why `gemvHint8WithXRotTG` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8WithXRotTG(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, fused_rot: bool) ?[]const u8 {
-    return hint8_gemv.refusalGemvHint8WithXRotTG(x, wq, ws, out, fused_rot);
-}
-
-/// High-bandwidth `M = 2..8` cooperative TG-SRAM `xs_tg` HINT8 GEMV (pre-rotated or fused rotation).
-pub fn gemvHint8WithXRotTG(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    mode: GemvM8TgMode,
-    fused_rot: bool,
-    row_b_blk_override: ?c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8WithXRotTG(x, wq, ws, out, mode, fused_rot, row_b_blk_override, s);
-}
-
-/// High-bandwidth `M = 2..8` cooperative TG-SRAM `xs_tg` Multi3 HINT8 GEMV over `x0, x1, x2`.
-pub fn gemvHint8TgPreRotatedMulti3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n0: c_int,
-    n01: c_int,
-    out: mlx.mlx_dtype,
-    mode: GemvM8TgMode,
-    row_b_blk_override: ?c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8TgPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, mode, row_b_blk_override, s);
-}
-
-/// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8Argmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
-    return hint8_gemv.refusalArgmax(x, wq, ws, out, vocab, shards);
-}
-
-/// Fused HINT8 LM-head GEMV + softcap + optional suppress mask + sharded argmax -> `[M, shards, 4]` f32.
-pub fn gemvHint8Argmax(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Argmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
-}
-
-/// Stage-1 output buffers (`out_v [M, num_tgs]` f32, `out_i [M, num_tgs]` i32) from `STEP == 6`.
-pub const ArgmaxStage1Result = hint8_gemv.ArgmaxStage1Result;
-
-/// Why `gemvHint8PreRotatedArgmaxWithOptsRpl` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8PreRotatedArgmax(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
-    return hint8_gemv.refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, shards);
-}
-
-/// Why `gemvHint8PreRotatedArgmaxStage1WithOpts` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8PreRotatedArgmaxStage1(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
-    return hint8_gemv.refusalPreRotatedArgmaxStage1(x_rot, wq, ws, out, vocab);
-}
-
-/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
-/// -> `out_v [M, num_tgs]` f32 and `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
-pub fn gemvHint8PreRotatedArgmaxStage1WithOpts(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    use_xs_tg: bool,
-    s: mlx.mlx_stream,
-) !ArgmaxStage1Result {
-    return hint8_gemv.gemvHint8PreRotatedArgmaxStage1WithOpts(x_rot, wq, ws, out, vocab, softcap, mask_opt, row_b_blk_override, nsg, rpl, use_xs_tg, s);
-}
-
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
-/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
-pub fn gemvHint8PreRotatedArgmaxWithOptsTg(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    use_xs_tg: bool,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedArgmaxWithOptsTg(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, use_xs_tg, s);
-}
-
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` + per-block argmax
-/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
-pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedArgmaxWithOptsRpl(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, s);
-}
-
-/// Why `gemvHint8BlockArgmaxStage1WithOpts` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8BlockArgmaxStage1(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int) ?[]const u8 {
-    return hint8_gemv.refusalBlockArgmaxStage1(x, wq, ws, out, vocab);
-}
-
-/// Stage-1 coalesced STEP=6 LM-head GEMV (`M = 1..16`) + per-block argmax -> `out_v [M, num_tgs]` f32 and
-/// `out_i [M, num_tgs]` int32, with explicit `NSG`, `RPL`, and `use_xs_tg`.
-pub fn gemvHint8BlockArgmaxStage1WithOpts(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    use_xs_tg: bool,
-    s: mlx.mlx_stream,
-) !ArgmaxStage1Result {
-    return hint8_gemv.gemvHint8BlockArgmaxStage1WithOpts(x, wq, ws, out, vocab, softcap, mask_opt, row_b_blk_override, nsg, rpl, use_xs_tg, s);
-}
-
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
-/// with explicit `NSG`, `RPL`, and `use_xs_tg`.
-pub fn gemvHint8BlockArgmaxWithOptsTg(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    use_xs_tg: bool,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8BlockArgmaxWithOptsTg(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, use_xs_tg, s);
-}
-
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
-/// with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
-pub fn gemvHint8BlockArgmaxWithOptsRpl(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8BlockArgmaxWithOptsRpl(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, s);
-}
-
-/// Why `gemvHint8BlockArgmax` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8BlockArgmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
-    return hint8_gemv.refusalArgmax(x, wq, ws, out, vocab, shards);
-}
-
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32.
-pub fn gemvHint8BlockArgmax(
-    x: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    vocab: c_int,
-    softcap: f32,
-    mask_opt: ?mlx.mlx_array,
-    shards: c_int,
-    row_b_blk_override: ?c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8BlockArgmax(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, s);
 }
 
 /// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
@@ -992,24 +584,6 @@ pub fn refusalGemvHint8PreRotatedMulti3(
     return hint8_gemv.refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
 }
 
-/// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)` with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
-pub fn gemvHint8Multi3PreRotatedWithOptsNsgRpl(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n0: c_int,
-    n01: c_int,
-    out: mlx.mlx_dtype,
-    row_b_blk_override: ?c_int,
-    nsg: c_int,
-    rpl: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Multi3PreRotatedWithOptsNsgRpl(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, nsg, rpl, s);
-}
-
 /// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)` with explicit `NSG` (`2` or `4`).
 pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     x0: mlx.mlx_array,
@@ -1020,11 +594,10 @@ pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     n0: c_int,
     n01: c_int,
     out: mlx.mlx_dtype,
-    row_b_blk_override: ?c_int,
     nsg: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Multi3PreRotatedWithOptsNsg(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, nsg, s);
+    return hint8_gemv.gemvHint8Multi3PreRotatedWithOptsNsg(x0, x1, x2, wq, ws, n0, n01, out, nsg, s);
 }
 
 /// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)`.
@@ -1037,159 +610,9 @@ pub fn gemvHint8PreRotatedMulti3(
     n0: c_int,
     n01: c_int,
     out: mlx.mlx_dtype,
-    row_b_blk_override: ?c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8PreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, s);
-}
-
-/// Why `gemvHint8W8a16NaxPreRotated` refuses a call, or null when it takes it.
-pub fn refusalW8a16NaxPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    return hint8_gemv.refusalW8a16NaxPreRotated(x_rot, wq, ws, out);
-}
-
-/// W8A16 NAX GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (`bfloat16`), `wq [N, K]` (`int8`), and `ws [N]` (`f32`).
-/// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
-pub fn gemvHint8W8a16NaxPreRotated(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    bn: c_int,
-    ks: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8W8a16NaxPreRotated(x_rot, wq, ws, out, bn, ks, s);
-}
-
-/// Why `gemvHint8W8a16NaxPreRotatedMulti3` refuses a call, or null when it takes it.
-pub fn refusalW8a16NaxPreRotatedMulti3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-) ?[]const u8 {
-    return hint8_gemv.refusalW8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
-}
-
-/// Multi-input W8A16 NAX GEMV (`M = 1..16`) reading `x0` for `[0, n_split0)`, `x1` for `[n_split0, n_split1)`,
-/// and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
-pub fn gemvHint8W8a16NaxPreRotatedMulti3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-    bn: c_int,
-    ks: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8W8a16NaxPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s);
-}
-
-/// Why `gemvHint8W8a16HwPreRotated` refuses a call, or null when it takes it.
-pub fn refusalW8a16HwPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    return hint8_gemv.refusalW8a16HwPreRotated(x_rot, wq, ws, out);
-}
-
-/// Direct hardware `tensor<device bfloat> x tensor<device int8_t> -> float` W8A16 NAX GEMV (`M = 1..16`) over
-/// pre-rotated `x_rot [M, K]` (`bfloat16`), `wq [N, K]` (`int8`), and `ws [N]` (`f32`).
-/// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
-pub fn gemvHint8W8a16HwPreRotated(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    bn: c_int,
-    ks: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8W8a16HwPreRotated(x_rot, wq, ws, out, bn, ks, s);
-}
-
-/// Why `gemvHint8W8a16HwPreRotatedMulti3` refuses a call, or null when it takes it.
-pub fn refusalW8a16HwPreRotatedMulti3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-) ?[]const u8 {
-    return hint8_gemv.refusalW8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
-}
-
-/// Multi-input direct hardware `bfloat x int8_t -> float` W8A16 NAX GEMV (`M = 1..16`) reading `x0` for `[0, n_split0)`,
-/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
-pub fn gemvHint8W8a16HwPreRotatedMulti3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-    bn: c_int,
-    ks: c_int,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8W8a16HwPreRotatedMulti3(x0, x1, x2, wq, ws, n_split0, n_split1, out, bn, ks, s);
-}
-
-/// Why `gemvHint8Sgm8` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8Sgm8(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    return hint8_gemv.refusalSgm8(x_rot, wq, ws, out);
-}
-
-/// `M = 2..8` 8x8 simdgroup_matrix W8A16 GEMV over pre-rotated `x_rot [M, K]`, RF `wq [N, K]`, and `ws [N]`.
-pub fn gemvHint8Sgm8(
-    x_rot: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    out: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Sgm8(x_rot, wq, ws, out, s);
-}
-
-/// Why `gemvHint8Sgm8Multi3` refuses a call, or null when it takes it.
-pub fn refusalGemvHint8Sgm8Multi3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-) ?[]const u8 {
-    return hint8_gemv.refusalSgm8Multi3(x0, x1, x2, wq, ws, n_split0, n_split1, out);
-}
-
-/// Multi-input `M = 2..8` 8x8 simdgroup_matrix W8A16 GEMV reading `x0` for `[0, n_split0)`,
-/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`.
-pub fn gemvHint8Sgm8Multi3(
-    x0: mlx.mlx_array,
-    x1: mlx.mlx_array,
-    x2: mlx.mlx_array,
-    wq: mlx.mlx_array,
-    ws: mlx.mlx_array,
-    n_split0: c_int,
-    n_split1: c_int,
-    out: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    return hint8_gemv.gemvHint8Sgm8Multi3(x0, x1, x2, wq, ws, n_split0, n_split1, out, s);
+    return hint8_gemv.gemvHint8PreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, s);
 }
 
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
@@ -1219,11 +642,6 @@ pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_ar
     return hint8_gemv.gemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg, s);
 }
 
-/// Why `gemmI8Narrow` refuses a call, or null when it takes it.
-pub fn refusalGemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    return hint8_gemv.refusalGemmI8Narrow(xq, xs, wq, ws, out);
-}
-
 /// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using Apple NAX `matmul2d(16, 64, 32)`):
 /// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
 /// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
@@ -1231,91 +649,49 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
     return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);
 }
 
-/// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.
-pub fn refusalGemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
-    return hint8_gemv.refusalGemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, split0, split1, out, bn, nsg);
-}
-
-/// Narrow M=1..32 multi-stream RF INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`):
-/// dispatches rows `[0, split0)` with `(xq0, xs0)`, `[split0, split1)` with `(xq1, xs1)`, `[split1, N)` with `(xq2, xs2)`.
-pub fn gemmI8NarrowMulti3(xq0: mlx.mlx_array, xs0: mlx.mlx_array, xq1: mlx.mlx_array, xs1: mlx.mlx_array, xq2: mlx.mlx_array, xs2: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, split0: c_int, split1: c_int, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    return hint8_gemv.gemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, split0, split1, out, bn, nsg, s);
-}
-
-/// Why `gemmI8NarrowFused` refuses a call, or null when it takes it.
-pub fn refusalGemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    return w8a8.refusalGemmI8NarrowFused(x, wq, ws, out);
-}
-
-/// Single-launch fused H=256 rotation + per-256-block INT8 activation quantization + `16 x 64` NAX GEMM
-/// for `1 <= M <= 16` against RF weights (`wq [N, K]` int8, `ws [N]` f32, `K % 256 == 0`, `N % 64 == 0`).
-pub fn gemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    return w8a8.gemmI8NarrowFused(x, wq, ws, out, s);
-}
-
 // ── the kernel of each (kind, config), made once a process ──
 
-const Made = struct { kind: Kind, cfg: Config, multi3: bool = false, kernel: mlx.mlx_fast_metal_kernel };
+const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
 var made: [1024]Made = undefined;
 var n_made: usize = 0;
 
 /// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
 pub fn defines(a: std.mem.Allocator, kind: Kind, cfg: Config) ![]u8 {
-    return definesWithMulti3(a, kind, cfg, false);
-}
-
-fn definesWithMulti3(a: std.mem.Allocator, kind: Kind, cfg: Config, multi3: bool) ![]u8 {
     const i8k = kind == .int8;
     if (cfg.mode == 3) return std.fmt.allocPrint(a, "#define WROW {d}\n", .{@intFromBool(cfg.wrow)});
     if (cfg.mode == 2) return std.fmt.allocPrint(a, "#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n#define FB {d}\n#define WROW {d}\n", .{
         cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split, cfg.fb, @intFromBool(cfg.wrow),
     });
-    return std.fmt.allocPrint(a, "#define MULTI3 {d}\n#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
-        @intFromBool(multi3), if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
+    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
+        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
     });
 }
 
 /// The kernel's name: one name a text (MLX caches its libraries by name).
 pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
-    return kernelNameWithMulti3(a, kind, cfg, false);
-}
-
-fn kernelNameWithMulti3(a: std.mem.Allocator, kind: Kind, cfg: Config, multi3: bool) ![:0]u8 {
     if (cfg.mode == 3) return std.fmt.allocPrintSentinel(a, "turbonax_fold_s_b{d}{s}", .{ cfg.fb, if (cfg.wrow) "_wr" else "" }, 0);
     if (cfg.mode == 2) return std.fmt.allocPrintSentinel(a, "turbonax_gemm_fold_m2_{d}x{d}_sg{d}_s{d}{s}_k{d}_b{d}{s}", .{
         cfg.bm, cfg.bn, cfg.nsg, cfg.swz, if (cfg.two) "_2d" else "", cfg.split, cfg.fb, if (cfg.wrow) "_wr" else "",
     }, 0);
-    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
-        @tagName(kind), if (multi3) "_m3" else "", cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
+    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
+        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
     }, 0);
 }
 
 fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
-    return kernelForMulti3(kind, cfg, false);
-}
-
-fn kernelForMulti3(kind: Kind, cfg: Config, multi3: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    for (made[0..n_made]) |e| if (e.kind == kind and e.multi3 == multi3 and std.meta.eql(e.cfg, cfg)) return e.kernel;
+    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg)) return e.kernel;
     if (n_made == made.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
-    const defs = try definesWithMulti3(a, kind, cfg, multi3);
+    const defs = try defines(a, kind, cfg);
     defer a.free(defs);
     const src = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ defs, if (cfg.mode == 3) sources.fold else sources.gemm }, 0);
     defer a.free(src);
-    const name = try kernelNameWithMulti3(a, kind, cfg, multi3);
+    const name = try kernelName(a, kind, cfg);
     defer a.free(name);
     const in4 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
-    const in8 = [_][*:0]const u8{ "xq0", "xq1", "xq2", "wq", "xs0", "xs1", "xs2", "ws" };
-    const ins: []const [*:0]const u8 = if (multi3)
-        in8[0..8]
-    else if (cfg.mode >= 2)
-        in4[0..4]
-    else if (kind == .int8 and cfg.split == 1)
-        in4[0..4]
-    else
-        in4[0..2];
+    const ins: []const [*:0]const u8 = if (cfg.mode >= 2 or (kind == .int8 and cfg.split == 1)) in4[0..4] else in4[0..2];
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
@@ -1324,7 +700,7 @@ fn kernelForMulti3(kind: Kind, cfg: Config, multi3: bool) !mlx.mlx_fast_metal_ke
     const hdr: [*:0]const u8 = if (cfg.mode == 3) w8a8.HEADER else sources.header;
     const kern = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, hdr, true, false);
     if (kern.ctx == null) return error.TurboNaxKernelRefused;
-    made[n_made] = .{ .kind = kind, .cfg = cfg, .multi3 = multi3, .kernel = kern };
+    made[n_made] = .{ .kind = kind, .cfg = cfg, .kernel = kern };
     n_made += 1;
     return kern;
 }

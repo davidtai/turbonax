@@ -493,6 +493,7 @@ pub fn truth(a: std.mem.Allocator, ops: Operands) ![]f64 {
 pub fn study(a: std.mem.Allocator, ops: Operands, t: []const f64, arm: Arm) !Result {
     const f = arm.fmt;
     if (f.invalid(ops.k)) |why| {
+        var name_buf: [64]u8 = undefined;
         std.debug.print("w8a8_block_f64 study: {s}: {s}\n", .{ f.name(&name_buf), why });
         return error.InvalidFormat;
     }
@@ -562,8 +563,6 @@ pub fn study(a: std.mem.Allocator, ops: Operands, t: []const f64, arm: Arm) !Res
     res.w_small = smallShare(ws, ops.cols.len, k, if (f.scale == .row or f.wrow) k else f.b);
     return res;
 }
-
-var name_buf: [64]u8 = undefined;
 
 fn smallShare(w: []const f32, rows: usize, k: usize, b: usize) f64 {
     var small: usize = 0;

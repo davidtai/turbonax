@@ -20,8 +20,9 @@
 //!
 //! The ops: the 40 gemm candidates (int8 and bf16; tune.candidates), the block-fold tiles (tune.block_candidates at
 //! b 32, 64, 128, 256), the batched GEMM's (tune.candidates and tune.bmm_rows, both weight layouts), w8a8's two tiles,
-//! lane_qmm's COOP tile (16 and 32 rows, groups 32, 64, 128), and mlx-serve core's int8 expert and trunk GEMMs
-//! (w8a8_gqmm_coop's 8-, 16- and 32-simdgroup run heights, w8a8_ik's two tiles), with their CAP.
+//! hint8_nax_narrow's 16x32 / 16x64 single-simdgroup tiles, lane_qmm's COOP tile (16 and 32 rows, groups 32, 64, 128),
+//! and mlx-serve core's int8 expert and trunk GEMMs (w8a8_gqmm_coop's 8-, 16- and 32-simdgroup run heights,
+//! w8a8_ik's two tiles), with their CAP.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -141,6 +142,9 @@ pub fn launched(l: *List) void {
         l.add(.{ .who = "core coop 8 SG", .bm = bm, .bn = 128, .bk = fg, .nsg = 8, .types = .i8_i32, .cap = @divExact(bm * 128, 256) });
     l.add(.{ .who = "core w8a8_ik TBN 64", .bm = 256, .bn = 64, .bk = 128, .nsg = 16, .types = .i8_i32, .cap = 32 });
     l.add(.{ .who = "core w8a8_ik TBN 128", .bm = 256, .bn = 128, .bk = 128, .nsg = 32, .types = .i8_i32, .cap = 32 });
+    for ([_]c_int{ 32, 64 }) |bn| {
+        l.add(.{ .who = "hint8_nax_narrow", .bm = 16, .bn = bn, .bk = 32, .nsg = 0, .macc = true, .types = .i8_i32, .cap = @divExact(16 * bn, 32) });
+    }
 }
 
 fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {

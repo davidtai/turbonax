@@ -16,15 +16,8 @@
 // (an edge tile) stores element by element; a full tile stores through the destination tensor. Every read of a
 // destination element as an output or a coordinate follows src/mpp.metal's rule (TNX_FOR_HELD: MPP may leave elements
 // of a thread unused).
-#ifndef MULTI3
-#define MULTI3 0
-#endif
 using namespace mpp::tensor_ops;
-#if MULTI3
-const int M = xq0_shape[0];
-#else
 const int M = x_shape[0];
-#endif
 constexpr int TN = (N + BN - 1) / BN;
 const int TM = (M + BM - 1) / BM;
 const int GRP = min(1 << SWZ, TM);
@@ -54,18 +47,10 @@ const int m0 = tm * BM;
 const int n0 = tn * BN;
 const int rows = min(BM, M - m0);
 const int cols = min(BN, N - n0);
-#if MULTI3
-const int src_id = (n0 < N_SPLIT0) ? 0 : ((n0 < N_SPLIT1) ? 1 : 2);
-const device TX* x_ptr = (src_id == 0) ? xq0 : ((src_id == 1) ? xq1 : xq2);
-const device TX* w_ptr = wq;
-#else
-const device TX* x_ptr = x;
-const device TX* w_ptr = w;
-#endif
 // Each tile's tensors start at its own rows and K slice (64-bit offsets; rows K apart): a whole-matrix tensor indexes
 // in int and wraps past 2^31.
-tensor<device TX, dextents<int32_t, 2>, tensor_inline> tA((device TX*)x_ptr + size_t(m0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, rows), array<int32_t, 2>({1, K}));
-tensor<device TX, dextents<int32_t, 2>, tensor_inline> tB((device TX*)w_ptr + size_t(n0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, cols), array<int32_t, 2>({1, K}));
+tensor<device TX, dextents<int32_t, 2>, tensor_inline> tA((device TX*)x + size_t(m0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, rows), array<int32_t, 2>({1, K}));
+tensor<device TX, dextents<int32_t, 2>, tensor_inline> tB((device TX*)w + size_t(n0) * K + size_t(ks) * KL, dextents<int32_t, 2>(KL, cols), array<int32_t, 2>({1, K}));
 #if MODE == 2
 // MODE 2 (gemmI8Block; the numerics are docs/int8-formats.md's B and B/R folds): K in FB-deep blocks (FB in 32, 64,
 // 128, 256), one `multiply` run a block (it overwrites the destination, so no reset), then the block's fold into the
@@ -223,12 +208,7 @@ if (rows == BM && cols == BN) {
 TNX_FOR_HELD(cT, i, r, c) {
   const int n = min(n0 + c, N - 1);
   const int m = min(m0 + r, M - 1);
-#if MULTI3
-  const float xs_val = (src_id == 0) ? xs0[m] : ((src_id == 1) ? xs1[m] : xs2[m]);
-  dT[i] = T(float(cT[i]) * xs_val * ws[n]);
-#else
   dT[i] = T(float(cT[i]) * xs[m] * ws[n]);
-#endif
 }
 #else
 TNX_FOR_HELD_V(cT, i) dT[i] = T(cT[i]);
