@@ -89,6 +89,9 @@ test "hint8_gemv: f64 reference and orthogonality oracle" {
 test "gpu-nax: hint8_gemv" {
     try nax.suite.gemvHint8Correctness();
 }
+test "gpu-nax: hint8_gemv rpl2 exact parity" {
+    try nax.suite.gemvHint8Rpl2Correctness();
+}
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }

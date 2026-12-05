@@ -86,11 +86,16 @@ for (int r = 0; r < RR; r += 2) {
 #ifndef GEMV_NSG
 #define GEMV_NSG 4
 #endif
+#ifndef GEMV_RPL
+#define GEMV_RPL 1
+#endif
 constexpr int NSG = GEMV_NSG;
+constexpr int RPL = GEMV_RPL;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
-constexpr int BN = NSG * ROWS_SG;
+constexpr int BN = NSG * ROWS_SG * RPL;
 static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+static_assert(RPL == 1 || RPL == 2, "GEMV_RPL");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -100,75 +105,107 @@ const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const int row_in_sg = int(lane) / LPR;
 const int lk = int(lane) & (LPR - 1);
-const int n0 = int(threadgroup_position_in_grid.x) * BN;
-const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
-const bool live_n = n < N;
-const int n_safe = min(n, N - 1);
+const int n_tg = int(threadgroup_position_in_grid.x) * BN;
 
-const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
-
-float acc[BM];
+int n_rows[RPL];
+bool live_n[RPL];
+int n_safe[RPL];
+const device int8_t* w_rows[RPL];
 #pragma clang loop unroll(full)
-for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+for (int r = 0; r < RPL; ++r) {
+  n_rows[r] = n_tg + (int(sgi) * ROWS_SG + row_in_sg) * RPL + r;
+  live_n[r] = n_rows[r] < N;
+  n_safe[r] = min(n_rows[r], N - 1);
+  w_rows[r] = wq + size_t(n_safe[r]) * size_t(K);
+}
+
+float acc[RPL][BM];
+#pragma clang loop unroll(full)
+for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
+}
 
 const int nb = K / B_BLK;
 for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
-  const uint4 w4 = *(const device uint4*)(w_row + k);
-  const char4 c0 = as_type<char4>(w4.x);
-  const char4 c1 = as_type<char4>(w4.y);
-  const char4 c2 = as_type<char4>(w4.z);
-  const char4 c3 = as_type<char4>(w4.w);
-  const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-  const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-  const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-  const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+  float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
 #if IS_ROW_MODE == 0
-  const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe)]);
+  float w_scale[RPL];
 #endif
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+    const char4 c0 = as_type<char4>(w4.x);
+    const char4 c1 = as_type<char4>(w4.y);
+    const char4 c2 = as_type<char4>(w4.z);
+    const char4 c3 = as_type<char4>(w4.w);
+    w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+    w_scale[r] = float(ws[size_t(b) * size_t(N) + size_t(n_safe[r])]);
+#endif
+  }
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
     const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
-    float d;
+    float4 x0_f, x1_f, x2_f, x3_f;
     if constexpr (sizeof(XT) == 2) {
       const device uint4* xu = (const device uint4*)(ptr);
       const uint4 u0 = xu[0];
       const uint4 u1 = xu[1];
-      d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
-        + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
-        + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
-        + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+      x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+      x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+      x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+      x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
     } else {
       const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-      d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      x0_f = float4(xp[0]);
+      x1_f = float4(xp[1]);
+      x2_f = float4(xp[2]);
+      x3_f = float4(xp[3]);
     }
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      const float d = dot(x0_f, w0[r]) + dot(x1_f, w1[r]) + dot(x2_f, w2[r]) + dot(x3_f, w3[r]);
 #if IS_ROW_MODE != 0
-    acc[m] += d;
+      acc[r][m] += d;
 #else
-    acc[m] = fma(d, w_scale, acc[m]);
+      acc[r][m] = fma(d, w_scale[r], acc[r][m]);
 #endif
+    }
   }
 }
 
 #pragma clang loop unroll(full)
-for (int m = 0; m < BM; ++m) {
-#pragma clang loop unroll(full)
-  for (ushort off = 1; off < ushort(LPR); off <<= 1) {
-    acc[m] += simd_shuffle_xor(acc[m], off);
-  }
-}
-
-if (lk == 0 && live_n) {
-#if IS_ROW_MODE != 0
-  const float w_scale = float(ws[n]);
-#endif
+for (int r = 0; r < RPL; ++r) {
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+      acc[r][m] += simd_shuffle_xor(acc[r][m], off);
+    }
+  }
+}
+
+if (lk == 0) {
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    if (live_n[r]) {
 #if IS_ROW_MODE != 0
-    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
-#else
-    y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+      const float w_scale = float(ws[n_rows[r]]);
 #endif
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m] * w_scale);
+#else
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m]);
+#endif
+      }
+    }
   }
 }
 
@@ -462,11 +499,16 @@ if (tid < uint(BM)) {
 #ifndef GEMV_NSG
 #define GEMV_NSG 4
 #endif
+#ifndef GEMV_RPL
+#define GEMV_RPL 1
+#endif
 constexpr int NSG = GEMV_NSG;
+constexpr int RPL = GEMV_RPL;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
-constexpr int BN = NSG * ROWS_SG;
+constexpr int BN = NSG * ROWS_SG * RPL;
 static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+static_assert(RPL == 1 || RPL == 2, "GEMV_RPL");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -476,87 +518,153 @@ const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const int row_in_sg = int(lane) / LPR;
 const int lk = int(lane) & (LPR - 1);
-const int n0 = int(threadgroup_position_in_grid.x) * BN;
-const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
-const bool live_n = n < N;
-const int n_safe = min(n, N - 1);
+const int n_tg = int(threadgroup_position_in_grid.x) * BN;
 
-const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
-const device XT* x_src = (n_safe < N0) ? x0 : ((n_safe < N01) ? x1 : x2);
-
-float acc[BM];
+int n_rows[RPL];
+bool live_n[RPL];
+int n_safe[RPL];
+const device int8_t* w_rows[RPL];
+const device XT* x_srcs[RPL];
 #pragma clang loop unroll(full)
-for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+for (int r = 0; r < RPL; ++r) {
+  n_rows[r] = n_tg + (int(sgi) * ROWS_SG + row_in_sg) * RPL + r;
+  live_n[r] = n_rows[r] < N;
+  n_safe[r] = min(n_rows[r], N - 1);
+  w_rows[r] = wq + size_t(n_safe[r]) * size_t(K);
+  x_srcs[r] = (n_safe[r] < N0) ? x0 : ((n_safe[r] < N01) ? x1 : x2);
+}
+const bool same_x_src = (RPL == 1) ? true : (x_srcs[0] == x_srcs[1]);
+
+float acc[RPL][BM];
+#pragma clang loop unroll(full)
+for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
+}
 
 const int nb = K / B_BLK;
 for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
-  const uint4 w4 = *(const device uint4*)(w_row + k);
-  const char4 c0 = as_type<char4>(w4.x);
-  const char4 c1 = as_type<char4>(w4.y);
-  const char4 c2 = as_type<char4>(w4.z);
-  const char4 c3 = as_type<char4>(w4.w);
-  const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-  const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-  const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-  const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+  float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
 #if IS_ROW_MODE == 0
-  const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe)]);
+  float w_scale[RPL];
 #endif
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+    const char4 c0 = as_type<char4>(w4.x);
+    const char4 c1 = as_type<char4>(w4.y);
+    const char4 c2 = as_type<char4>(w4.z);
+    const char4 c3 = as_type<char4>(w4.w);
+    w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+    w_scale[r] = float(ws[size_t(b) * size_t(N) + size_t(n_safe[r])]);
+#endif
+  }
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
-    const device XT* ptr = x_src + size_t(m) * size_t(K) + k;
-    float d;
+    const size_t x_off = size_t(m) * size_t(K) + k;
+    const device XT* ptr0 = x_srcs[0] + x_off;
+    float4 x0_f, x1_f, x2_f, x3_f;
     if constexpr (sizeof(XT) == 2) {
-      const device uint4* xu = (const device uint4*)(ptr);
+      const device uint4* xu = (const device uint4*)(ptr0);
       const uint4 u0 = xu[0];
       const uint4 u1 = xu[1];
-      d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
-        + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
-        + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
-        + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+      x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+      x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+      x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+      x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
     } else {
-      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-      d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr0);
+      x0_f = float4(xp[0]);
+      x1_f = float4(xp[1]);
+      x2_f = float4(xp[2]);
+      x3_f = float4(xp[3]);
     }
+    const float d0 = dot(x0_f, w0[0]) + dot(x1_f, w1[0]) + dot(x2_f, w2[0]) + dot(x3_f, w3[0]);
 #if IS_ROW_MODE != 0
-    acc[m] += d;
+    acc[0][m] += d0;
 #else
-    acc[m] = fma(d, w_scale, acc[m]);
+    acc[0][m] = fma(d0, w_scale[0], acc[0][m]);
 #endif
+    if constexpr (RPL == 2) {
+      float d1;
+      if (same_x_src) {
+        d1 = dot(x0_f, w0[1]) + dot(x1_f, w1[1]) + dot(x2_f, w2[1]) + dot(x3_f, w3[1]);
+      } else {
+        const device XT* ptr1 = x_srcs[1] + x_off;
+        if constexpr (sizeof(XT) == 2) {
+          const device uint4* xu1 = (const device uint4*)(ptr1);
+          const uint4 v0 = xu1[0];
+          const uint4 v1 = xu1[1];
+          d1 = dot(float4(as_type<vec<XT, 4>>(v0.xy)), w0[1])
+            + dot(float4(as_type<vec<XT, 4>>(v0.zw)), w1[1])
+            + dot(float4(as_type<vec<XT, 4>>(v1.xy)), w2[1])
+            + dot(float4(as_type<vec<XT, 4>>(v1.zw)), w3[1]);
+        } else {
+          const device vec<XT, 4>* xp1 = (const device vec<XT, 4>*)(ptr1);
+          d1 = dot(float4(xp1[0]), w0[1]) + dot(float4(xp1[1]), w1[1]) + dot(float4(xp1[2]), w2[1]) + dot(float4(xp1[3]), w3[1]);
+        }
+      }
+#if IS_ROW_MODE != 0
+      acc[1][m] += d1;
+#else
+      acc[1][m] = fma(d1, w_scale[1], acc[1][m]);
+#endif
+    }
   }
 }
 
 #pragma clang loop unroll(full)
-for (int m = 0; m < BM; ++m) {
+for (int r = 0; r < RPL; ++r) {
 #pragma clang loop unroll(full)
-  for (ushort off = 1; off < ushort(LPR); off <<= 1) {
-    acc[m] += simd_shuffle_xor(acc[m], off);
+  for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+      acc[r][m] += simd_shuffle_xor(acc[r][m], off);
+    }
   }
 }
 
-  if (lk == 0 && live_n) {
+if (lk == 0) {
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    if (live_n[r]) {
 #if IS_ROW_MODE != 0
-    const float w_scale = float(ws[n]);
+      const float w_scale = float(ws[n_rows[r]]);
 #endif
 #pragma clang loop unroll(full)
-    for (int m = 0; m < BM; ++m) {
+      for (int m = 0; m < BM; ++m) {
 #if IS_ROW_MODE != 0
-      y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m] * w_scale);
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m] * w_scale);
 #else
-      y[size_t(m) * size_t(N) + size_t(n)] = TY(acc[m]);
+        y[size_t(m) * size_t(N) + size_t(n_rows[r])] = TY(acc[r][m]);
 #endif
+      }
     }
   }
+}
 
 #elif HINT8_STEP == 6
 
   // Coalesced STEP=2-layout LM-head GEMV + block argmax -> OUT_V [BM, NUM_TGS] f32, OUT_I [BM, NUM_TGS] int32.
   // Each threadgroup owns BN contiguous output rows (1 single coalesced pass over K) and reduces across its BN rows.
-  constexpr int NSG = 4;
+#ifndef GEMV_NSG
+#define GEMV_NSG 4
+#endif
+#ifndef GEMV_RPL
+#define GEMV_RPL 1
+#endif
+  constexpr int NSG = GEMV_NSG;
+  constexpr int RPL = GEMV_RPL;
   constexpr int LPR = B_BLK / 16;
   constexpr int ROWS_SG = 32 / LPR;
-  constexpr int BN = NSG * ROWS_SG;
+  constexpr int BN = NSG * ROWS_SG * RPL;
+  static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
+  static_assert(RPL == 1 || RPL == 2, "GEMV_RPL");
   static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
   static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -568,91 +676,132 @@ for (int m = 0; m < BM; ++m) {
   const int row_in_sg = int(lane) / LPR;
   const int lk = int(lane) & (LPR - 1);
   const int tgid = int(threadgroup_position_in_grid.x);
-  const int n0 = tgid * BN;
-  const int n = n0 + int(sgi) * ROWS_SG + row_in_sg;
-  const bool live_n = n < VOCAB;
-  const int n_safe = min(n, VOCAB - 1);
+  const int n_tg = tgid * BN;
   const float softcap = as_type<float>(uint(SOFTCAP_BITS));
   const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
   const bool defer_softcap = (SOFTCAP_BITS != 0) && (softcap > 0.0f);
 
-  const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
-
-  float acc[BM];
+  int n_rows[RPL];
+  bool live_n[RPL];
+  int n_safe[RPL];
+  const device int8_t* w_rows[RPL];
 #pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+  for (int r = 0; r < RPL; ++r) {
+    n_rows[r] = n_tg + (int(sgi) * ROWS_SG + row_in_sg) * RPL + r;
+    live_n[r] = n_rows[r] < VOCAB;
+    n_safe[r] = min(n_rows[r], VOCAB - 1);
+    w_rows[r] = wq + size_t(n_safe[r]) * size_t(K);
+  }
+
+  float acc[RPL][BM];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+#pragma clang loop unroll(full)
+    for (int m = 0; m < BM; ++m) acc[r][m] = 0.0f;
+  }
 
   for (int b = 0; b < nb; ++b) {
     const int k = b * B_BLK + lk * 16;
-    const uint4 w4 = *(const device uint4*)(w_row + k);
-    const char4 c0 = as_type<char4>(w4.x);
-    const char4 c1 = as_type<char4>(w4.y);
-    const char4 c2 = as_type<char4>(w4.z);
-    const char4 c3 = as_type<char4>(w4.w);
-    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+    float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
 #if IS_ROW_MODE == 0
     const int N_TOT = wq_shape[0];
-    const float w_scale = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe)]);
+    float w_scale[RPL];
 #endif
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+      const char4 c0 = as_type<char4>(w4.x);
+      const char4 c1 = as_type<char4>(w4.y);
+      const char4 c2 = as_type<char4>(w4.z);
+      const char4 c3 = as_type<char4>(w4.w);
+      w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+      w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+      w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+      w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+#if IS_ROW_MODE == 0
+      w_scale[r] = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[r])]);
+#endif
+    }
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
       const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
-      float d;
+      float4 x0_f, x1_f, x2_f, x3_f;
       if constexpr (sizeof(XT) == 2) {
         const device uint4* xu = (const device uint4*)(ptr);
         const uint4 u0 = xu[0];
         const uint4 u1 = xu[1];
-        d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
-          + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
-          + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
-          + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
       } else {
         const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-        d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+        x0_f = float4(xp[0]);
+        x1_f = float4(xp[1]);
+        x2_f = float4(xp[2]);
+        x3_f = float4(xp[3]);
       }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < RPL; ++r) {
+        const float d = dot(x0_f, w0[r]) + dot(x1_f, w1[r]) + dot(x2_f, w2[r]) + dot(x3_f, w3[r]);
 #if IS_ROW_MODE != 0
-      acc[m] += d;
+        acc[r][m] += d;
 #else
-      acc[m] = fma(d, w_scale, acc[m]);
+        acc[r][m] = fma(d, w_scale[r], acc[r][m]);
 #endif
+      }
     }
   }
 
 #pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) {
+  for (int r = 0; r < RPL; ++r) {
 #pragma clang loop unroll(full)
-    for (ushort off = 1; off < ushort(LPR); off <<= 1) {
-      acc[m] += simd_shuffle_xor(acc[m], off);
+    for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+      for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+        acc[r][m] += simd_shuffle_xor(acc[r][m], off);
+      }
     }
   }
 
   float row_v[BM];
   int row_i[BM];
-  bool masked = false;
-  if (lk == 0 && live_n) {
-    if constexpr (HAS_MASK != 0) masked = mask[n];
+  bool masked[RPL];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    masked[r] = false;
+    if (lk == 0 && live_n[r]) {
+      if constexpr (HAS_MASK != 0) masked[r] = mask[n_rows[r]];
+    }
   }
-  const bool active = (lk == 0) && live_n && !masked;
 #if IS_ROW_MODE != 0
-  const float w_scale = active ? float(ws[n]) : 0.0f;
+  float w_scale_out[RPL];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < RPL; ++r) {
+    const bool act = (lk == 0) && live_n[r] && !masked[r];
+    w_scale_out[r] = act ? float(ws[n_rows[r]]) : 0.0f;
+  }
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
     float val = -INFINITY;
     int idx = VOCAB;
-    if (active) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPL; ++r) {
+      const bool act = (lk == 0) && live_n[r] && !masked[r];
+      if (act) {
 #if IS_ROW_MODE != 0
-      const float raw_v = float(TY(acc[m] * w_scale));
+        const float raw_v = float(TY(acc[r][m] * w_scale_out[r]));
 #else
-      const float raw_v = float(TY(acc[m]));
+        const float raw_v = float(TY(acc[r][m]));
 #endif
-      const float cval = (SOFTCAP_BITS != 0 && !defer_softcap) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
-      if (!isnan(cval) && cval != -INFINITY) {
-        val = cval;
-        idx = n;
+        const float cval = (SOFTCAP_BITS != 0 && !defer_softcap) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+        if (!isnan(cval) && cval != -INFINITY) {
+          if (cval > val || (cval == val && n_rows[r] < idx)) {
+            val = cval;
+            idx = n_rows[r];
+          }
+        }
       }
     }
     row_v[m] = val;

@@ -669,6 +669,11 @@ pub fn gemvHint8Correctness() !void {
     return lib.hint8_gemv.suite.gemvHint8Correctness();
 }
 
+/// Exact `RPL=2` vs `RPL=1` GPU parity across `M = 1, 4, 8, 12, 16`, even/odd `N`, `NSG=2/4`, single, Multi3, and Argmax.
+pub fn gemvHint8Rpl2Correctness() !void {
+    return lib.hint8_gemv.suite.gemvHint8Rpl2Correctness();
+}
+
 /// Vector Hadamard transform `rotateHint8` across M = 1, 8, 64, K = 1152/2304, H = 64/256, bf16 and f32.
 pub fn rotateHint8Correctness() !void {
     return lib.hint8_gemv.suite.rotateHint8Correctness();

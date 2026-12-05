@@ -20,20 +20,10 @@ pub const W8A16_HW_SOURCE = @embedFile("hint8_w8a16_hw.metal");
 pub const SGM8_SOURCE = @embedFile("hint8_gemv_sgm8.metal");
 pub const SGM8_HEADER: [*:0]const u8 = "#include <metal_simdgroup_matrix>\n";
 const SRC_STEP1: [*:0]const u8 = "#define HINT8_STEP 1\n#define IS_ROW_MODE 0\n" ++ SOURCE;
-const SRC_STEP2_BLK: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n" ++ SOURCE;
-const SRC_STEP2_ROW: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n" ++ SOURCE;
-const SRC_STEP2_BLK_NSG2: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n#define GEMV_NSG 2\n" ++ SOURCE;
-const SRC_STEP2_ROW_NSG2: [*:0]const u8 = "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 2\n" ++ SOURCE;
 const SRC_STEP3_BLK: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP3_ROW: [*:0]const u8 = "#define HINT8_STEP 3\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_STEP4_BLK: [*:0]const u8 = "#define HINT8_STEP 4\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP4_ROW: [*:0]const u8 = "#define HINT8_STEP 4\n#define IS_ROW_MODE 1\n" ++ SOURCE;
-const SRC_STEP5_BLK: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 0\n" ++ SOURCE;
-const SRC_STEP5_ROW: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 1\n" ++ SOURCE;
-const SRC_STEP5_BLK_NSG2: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 0\n#define GEMV_NSG 2\n" ++ SOURCE;
-const SRC_STEP5_ROW_NSG2: [*:0]const u8 = "#define HINT8_STEP 5\n#define IS_ROW_MODE 1\n#define GEMV_NSG 2\n" ++ SOURCE;
-const SRC_STEP6_BLK: [*:0]const u8 = "#define HINT8_STEP 6\n#define IS_ROW_MODE 0\n" ++ SOURCE;
-const SRC_STEP6_ROW: [*:0]const u8 = "#define HINT8_STEP 6\n#define IS_ROW_MODE 1\n" ++ SOURCE;
 const SRC_STEP7: [*:0]const u8 = "#define HINT8_STEP 7\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_NARROW_RF_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_RF_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 0\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
@@ -67,20 +57,58 @@ pub const max_k: c_int = 65536;
 
 var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
-var gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var gemv_nsg2_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var fused_gemv_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
 var argmax_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var block_argmax_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var block_argmax_gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var block_argmax_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var multi3_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var multi3_gemv_nsg2_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var multi3_gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_gemm_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_multi3_gemm_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var w8a16_nax_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var w8a16_hw_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var sgm8_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+
+fn stepKernelSrc(comptime step: u8, comptime is_row: bool, comptime nsg: u8, comptime rpl: u8) [*:0]const u8 {
+    return std.fmt.comptimePrint(
+        "#define HINT8_STEP {d}\n#define IS_ROW_MODE {d}\n#define GEMV_NSG {d}\n#define GEMV_RPL {d}\n",
+        .{ step, @intFromBool(is_row), nsg, rpl },
+    ) ++ SOURCE;
+}
+
+fn stepVariantKernel(
+    comptime step: u8,
+    comptime names: [8][*:0]const u8,
+    table: *[8]?mlx.mlx_fast_metal_kernel,
+    ins: []const [*:0]const u8,
+    outs: []const [*:0]const u8,
+    is_row: bool,
+    nsg: c_int,
+    rpl: c_int,
+) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot_idx: usize =
+        (@as(usize, @intFromBool(is_row)) << 2) |
+        (@as(usize, @intFromBool(nsg == 2)) << 1) |
+        @as(usize, @intFromBool(rpl == 2));
+    const slot = &table[slot_idx];
+    if (slot.*) |kern| return kern;
+    const srcs = comptime blk: {
+        var arr: [8][*:0]const u8 = undefined;
+        for (0..8) |i| {
+            const r_flag = (i & 4) != 0;
+            const n_val: u8 = if ((i & 2) != 0) 2 else 4;
+            const p_val: u8 = if ((i & 1) != 0) 2 else 1;
+            arr[i] = stepKernelSrc(step, r_flag, n_val, p_val);
+        }
+        break :blk arr;
+    };
+    const kern = try newKernel(names[slot_idx], ins, outs, srcs[slot_idx]);
+    slot.* = kern;
+    return kern;
+}
 
 fn newKernelWithHeader(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
@@ -205,31 +233,18 @@ fn rotKernel(in_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn gemvKernelWithNsg(is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    if (nsg == 2) {
-        const slot = &gemv_nsg2_kernels[@intFromBool(is_row)];
-        if (slot.*) |kern| return kern;
-        const kern = try newKernel(
-            if (is_row) "tnx_hint8_gemv_row_nsg2" else "tnx_hint8_gemv_blk_nsg2",
-            &.{ "x_rot", "wq", "ws" },
-            &.{"y"},
-            if (is_row) SRC_STEP2_ROW_NSG2 else SRC_STEP2_BLK_NSG2,
-        );
-        slot.* = kern;
-        return kern;
-    }
-    const slot = &gemv_kernels[@intFromBool(is_row)];
-    if (slot.*) |kern| return kern;
-    const kern = try newKernel(
-        if (is_row) "tnx_hint8_gemv_row" else "tnx_hint8_gemv_blk",
-        &.{ "x_rot", "wq", "ws" },
-        &.{"y"},
-        if (is_row) SRC_STEP2_ROW else SRC_STEP2_BLK,
-    );
-    slot.* = kern;
-    return kern;
+fn gemvKernelWithOpts(is_row: bool, nsg: c_int, rpl: c_int) !mlx.mlx_fast_metal_kernel {
+    const names = [8][*:0]const u8{
+        "tnx_hint8_gemv_blk",
+        "tnx_hint8_gemv_blk_rpl2",
+        "tnx_hint8_gemv_blk_nsg2",
+        "tnx_hint8_gemv_blk_nsg2_rpl2",
+        "tnx_hint8_gemv_row",
+        "tnx_hint8_gemv_row_rpl2",
+        "tnx_hint8_gemv_row_nsg2",
+        "tnx_hint8_gemv_row_nsg2_rpl2",
+    };
+    return stepVariantKernel(2, names, &gemv_kernels, &.{ "x_rot", "wq", "ws" }, &.{"y"}, is_row, nsg, rpl);
 }
 
 fn fusedGemvKernel(in_dt: mlx.mlx_dtype, is_row: bool) !mlx.mlx_fast_metal_kernel {
@@ -277,19 +292,18 @@ fn argmaxGemvKernel(is_row: bool) !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn blockArgmaxGemvKernel(is_row: bool) !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &block_argmax_gemv_kernels[@intFromBool(is_row)];
-    if (slot.*) |kern| return kern;
-    const kern = try newKernel(
-        if (is_row) "tnx_hint8_gemv_bmax_row" else "tnx_hint8_gemv_bmax_blk",
-        &.{ "x_rot", "wq", "ws", "mask" },
-        &.{ "out_v", "out_i" },
-        if (is_row) SRC_STEP6_ROW else SRC_STEP6_BLK,
-    );
-    slot.* = kern;
-    return kern;
+fn blockArgmaxGemvKernelWithOpts(is_row: bool, nsg: c_int, rpl: c_int) !mlx.mlx_fast_metal_kernel {
+    const names = [8][*:0]const u8{
+        "tnx_hint8_gemv_bmax_blk",
+        "tnx_hint8_gemv_bmax_blk_rpl2",
+        "tnx_hint8_gemv_bmax_blk_nsg2",
+        "tnx_hint8_gemv_bmax_blk_nsg2_rpl2",
+        "tnx_hint8_gemv_bmax_row",
+        "tnx_hint8_gemv_bmax_row_rpl2",
+        "tnx_hint8_gemv_bmax_row_nsg2",
+        "tnx_hint8_gemv_bmax_row_nsg2_rpl2",
+    };
+    return stepVariantKernel(6, names, &block_argmax_gemv_kernels, &.{ "x_rot", "wq", "ws", "mask" }, &.{ "out_v", "out_i" }, is_row, nsg, rpl);
 }
 
 fn blockArgmaxReduceKernel() !mlx.mlx_fast_metal_kernel {
@@ -306,31 +320,18 @@ fn blockArgmaxReduceKernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn multi3GemvKernelWithNsg(is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    if (nsg == 2) {
-        const slot = &multi3_gemv_nsg2_kernels[@intFromBool(is_row)];
-        if (slot.*) |kern| return kern;
-        const kern = try newKernel(
-            if (is_row) "tnx_hint8_gemv_multi3_row_nsg2" else "tnx_hint8_gemv_multi3_blk_nsg2",
-            &.{ "x0", "x1", "x2", "wq", "ws" },
-            &.{"y"},
-            if (is_row) SRC_STEP5_ROW_NSG2 else SRC_STEP5_BLK_NSG2,
-        );
-        slot.* = kern;
-        return kern;
-    }
-    const slot = &multi3_gemv_kernels[@intFromBool(is_row)];
-    if (slot.*) |kern| return kern;
-    const kern = try newKernel(
-        if (is_row) "tnx_hint8_gemv_multi3_row" else "tnx_hint8_gemv_multi3_blk",
-        &.{ "x0", "x1", "x2", "wq", "ws" },
-        &.{"y"},
-        if (is_row) SRC_STEP5_ROW else SRC_STEP5_BLK,
-    );
-    slot.* = kern;
-    return kern;
+fn multi3GemvKernelWithOpts(is_row: bool, nsg: c_int, rpl: c_int) !mlx.mlx_fast_metal_kernel {
+    const names = [8][*:0]const u8{
+        "tnx_hint8_gemv_multi3_blk",
+        "tnx_hint8_gemv_multi3_blk_rpl2",
+        "tnx_hint8_gemv_multi3_blk_nsg2",
+        "tnx_hint8_gemv_multi3_blk_nsg2_rpl2",
+        "tnx_hint8_gemv_multi3_row",
+        "tnx_hint8_gemv_multi3_row_rpl2",
+        "tnx_hint8_gemv_multi3_row_nsg2",
+        "tnx_hint8_gemv_multi3_row_nsg2_rpl2",
+    };
+    return stepVariantKernel(5, names, &multi3_gemv_kernels, &.{ "x0", "x1", "x2", "wq", "ws" }, &.{"y"}, is_row, nsg, rpl);
 }
 
 /// Why `rotateHint8X` refuses a call, or null when it takes it.
@@ -466,15 +467,16 @@ fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_d
     return x_rot;
 }
 
-fn runGemv(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, b_blk: c_int, nsg: c_int, is_row: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+fn runGemv(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, b_blk: c_int, nsg: c_int, rpl: c_int, is_row: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const use_nsg: c_int = if (nsg == 2) 2 else 4;
-    const kern = try gemvKernelWithNsg(is_row != 0, use_nsg);
+    const use_rpl: c_int = if (rpl == 2) 2 else 1;
+    const kern = try gemvKernelWithOpts(is_row != 0, use_nsg, use_rpl);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
     const lpr = @divExact(b_blk, 16);
-    const bn = use_nsg * @divExact(32, lpr);
+    const bn = use_nsg * @divExact(32, lpr) * use_rpl;
     const tg_x = use_nsg * 32;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + bn - 1, bn) * tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
@@ -536,8 +538,8 @@ fn resolveRowBBlk(f: bf64.Format, m: c_int, n: c_int, k: c_int, is_row: bool, ro
     return default_b;
 }
 
-/// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override and `NSG` (`2` or `4`).
-pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+/// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override, `NSG` (`2` or `4`), and `RPL` (`1` or `2`).
+pub fn gemvHint8PreRotatedWithOptsRpl(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, rpl: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusalPreRotated(x_rot, wq, ws, out)) |why| {
         std.debug.print("turbonax: gemvHint8PreRotated refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
@@ -548,7 +550,12 @@ pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, w
     const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
     const b_blk = resolveRowBBlk(f, xs[0], wqs[0], k, is_row, row_b_blk_override);
-    return runGemv(x_rot, wq, ws, xs[0], wqs[0], b_blk, nsg, @intFromBool(is_row), out, s);
+    return runGemv(x_rot, wq, ws, xs[0], wqs[0], b_blk, nsg, rpl, @intFromBool(is_row), out, s);
+}
+
+/// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override and `NSG` (`2` or `4`).
+pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, row_b_blk_override: ?c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gemvHint8PreRotatedWithOptsRpl(x_rot, wq, ws, out, row_b_blk_override, nsg, 1, s);
 }
 
 /// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with optional row `B_BLK` override.
@@ -578,7 +585,7 @@ pub fn gemvHint8WithOpts(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
     const b_blk = resolveRowBBlk(f, m, n, k, is_row, row_b_blk_override);
     const x_rot = try rotateHint8XWithDtype(x, x_rot_dt, s);
     defer _ = mlx.mlx_array_free(x_rot);
-    return runGemv(x_rot, wq, ws, m, n, b_blk, 4, @intFromBool(is_row), out, s);
+    return runGemv(x_rot, wq, ws, m, n, b_blk, 4, 1, @intFromBool(is_row), out, s);
 }
 
 /// Native HINT8 decode GEMV (`M = 1..16`): rotates `x` [M, K] (bf16 or f32) via `rotateHint8X` (`bf16` `x_rot`)
@@ -680,9 +687,18 @@ pub fn gemvHint8Argmax(
     return pmass;
 }
 
-/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32.
-pub fn gemvHint8BlockArgmax(
-    x: mlx.mlx_array,
+/// Why `gemvHint8PreRotatedArgmaxWithOptsRpl` refuses a call, or null when it takes it.
+pub fn refusalPreRotatedArgmax(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
+    if (refusalPreRotated(x_rot, wq, ws, out)) |why| return why;
+    if (vocab < 1 or vocab > mlx.getShape(wq)[0]) return "vocab must be 1..N";
+    if (shards < 1 or shards > 4096) return "shards must be 1..4096";
+    return null;
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) + per-block argmax
+/// + stage-2 shard reduce -> `[M, shards, 4]` f32, with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
+pub fn gemvHint8PreRotatedArgmaxWithOptsRpl(
+    x_rot: mlx.mlx_array,
     wq: mlx.mlx_array,
     ws: mlx.mlx_array,
     out: mlx.mlx_dtype,
@@ -691,21 +707,21 @@ pub fn gemvHint8BlockArgmax(
     mask_opt: ?mlx.mlx_array,
     shards: c_int,
     row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (refusalArgmax(x, wq, ws, out, vocab, shards)) |why| {
-        std.debug.print("turbonax: gemvHint8BlockArgmax refused: {s}\n", .{why});
+    if (refusalPreRotatedArgmax(x_rot, wq, ws, out, vocab, shards)) |why| {
+        std.debug.print("turbonax: gemvHint8PreRotatedArgmaxWithOptsRpl refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    const xs = mlx.getShape(x);
+    const xs = mlx.getShape(x_rot);
     const wqs = mlx.getShape(wq);
     const m = xs[0];
     const k = xs[1];
     const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
     const b_blk = resolveRowBBlk(f, m, wqs[0], k, is_row, row_b_blk_override);
-    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(x_rot);
 
     var dummy_val: bool = false;
     const has_mask = mask_opt != null;
@@ -717,18 +733,21 @@ pub fn gemvHint8BlockArgmax(
         return error.TurboNaxBadShape;
     }
 
+    const use_nsg: c_int = if (nsg == 2) 2 else 4;
+    const use_rpl: c_int = if (rpl == 2) 2 else 1;
     const lpr = @divExact(b_blk, 16);
-    const bn = 4 * @divExact(32, lpr);
+    const bn = use_nsg * @divExact(32, lpr) * use_rpl;
+    const tg_x = use_nsg * 32;
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
 
-    const kern1 = try blockArgmaxGemvKernel(is_row);
+    const kern1 = try blockArgmaxGemvKernelWithOpts(is_row, use_nsg, use_rpl);
     const cfg1 = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg1);
     const osh_b = [_]c_int{ m, num_tgs };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg1, &osh_b, osh_b.len, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg1, &osh_b, osh_b.len, .int32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg1, num_tgs * 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg1, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg1, num_tgs * tg_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg1, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg1, "BM", m));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg1, "B_BLK", b_blk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg1, "HAS_MASK", @intFromBool(has_mask)));
@@ -775,6 +794,47 @@ pub fn gemvHint8BlockArgmax(
     return pmass;
 }
 
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32
+/// with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
+pub fn gemvHint8BlockArgmaxWithOptsRpl(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    rpl: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (refusalArgmax(x, wq, ws, out, vocab, shards)) |why| {
+        std.debug.print("turbonax: gemvHint8BlockArgmax refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const x_rot = try rotateHint8XWithDtype(x, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return gemvHint8PreRotatedArgmaxWithOptsRpl(x_rot, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, nsg, rpl, s);
+}
+
+/// Coalesced STEP=2-layout LM-head GEMV (`M = 1..16`) + per-block argmax + stage-2 shard reduce -> `[M, shards, 4]` f32.
+pub fn gemvHint8BlockArgmax(
+    x: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    vocab: c_int,
+    softcap: f32,
+    mask_opt: ?mlx.mlx_array,
+    shards: c_int,
+    row_b_blk_override: ?c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return gemvHint8BlockArgmaxWithOptsRpl(x, wq, ws, out, vocab, softcap, mask_opt, shards, row_b_blk_override, 4, 1, s);
+}
+
 /// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
 pub fn refusalPreRotatedMulti3(
     x0: mlx.mlx_array,
@@ -801,8 +861,8 @@ pub fn refusalPreRotatedMulti3(
 }
 
 /// Multi-input pre-rotated HINT8 GEMV reading `x0` for rows `[0, n0)`, `x1` for `[n0, n01)`, `x2` for `[n01, N)`
-/// with explicit `NSG` (`2` or `4`).
-pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
+/// with explicit `NSG` (`2` or `4`) and `RPL` (`1` or `2`).
+pub fn gemvHint8Multi3PreRotatedWithOptsNsgRpl(
     x0: mlx.mlx_array,
     x1: mlx.mlx_array,
     x2: mlx.mlx_array,
@@ -813,10 +873,11 @@ pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     out: mlx.mlx_dtype,
     row_b_blk_override: ?c_int,
     nsg: c_int,
+    rpl: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out)) |why| {
-        std.debug.print("turbonax: gemvHint8Multi3PreRotatedWithOptsNsg refused: {s}\n", .{why});
+        std.debug.print("turbonax: gemvHint8Multi3PreRotatedWithOptsNsgRpl refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
     const xs = mlx.getShape(x0);
@@ -828,13 +889,14 @@ pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     const is_row = mlx.getShape(ws).len == 1;
     const b_blk = resolveRowBBlk(f, m, n, k, is_row, row_b_blk_override);
     const use_nsg: c_int = if (nsg == 2) 2 else 4;
-    const kern = try multi3GemvKernelWithNsg(is_row, use_nsg);
+    const use_rpl: c_int = if (rpl == 2) 2 else 1;
+    const kern = try multi3GemvKernelWithOpts(is_row, use_nsg, use_rpl);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const osh = [_]c_int{ m, n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, osh.len, out));
     const lpr = @divExact(b_blk, 16);
-    const bn = use_nsg * @divExact(32, lpr);
+    const bn = use_nsg * @divExact(32, lpr) * use_rpl;
     const tg_x = use_nsg * 32;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + bn - 1, bn) * tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
@@ -854,6 +916,24 @@ pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
+}
+
+/// Multi-input pre-rotated HINT8 GEMV reading `x0` for rows `[0, n0)`, `x1` for `[n0, n01)`, `x2` for `[n01, N)`
+/// with explicit `NSG` (`2` or `4`).
+pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return gemvHint8Multi3PreRotatedWithOptsNsgRpl(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, nsg, 1, s);
 }
 
 /// Multi-input pre-rotated HINT8 GEMV reading `x0` for rows `[0, n0)`, `x1` for `[n0, n01)`, `x2` for `[n01, N)`.
@@ -1769,12 +1849,12 @@ fn runHostOracle() !void {
 
     const rf_fmt = bf64.Format.hint8(2304).?;
     for ([_]c_int{ 1, 2, 3 }) |m_small| {
-        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_small, 2304, true, null));
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_small, 2304, 2304, true, null));
     }
     for ([_]c_int{ 4, 5, 7, 8 }) |m_med| {
-        try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(rf_fmt, m_med, 2304, true, null));
-        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, true, 256));
-        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, false, null));
+        try std.testing.expectEqual(@as(c_int, 128), resolveRowBBlk(rf_fmt, m_med, 2304, 2304, true, null));
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, 2304, true, 256));
+        try std.testing.expectEqual(@as(c_int, 256), resolveRowBBlk(rf_fmt, m_med, 2304, 2304, false, null));
     }
 }
 
@@ -2087,7 +2167,8 @@ fn runGemvHint8Correctness() !void {
 
     ok = (try checkPlantsAndRefusals(s)) and ok;
     ok = (try checkMulti3NsgAndArgmaxSoftcap(s)) and ok;
-    std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals + multi3_nsg/argmax -> {s}\n", .{
+    ok = (try checkRpl2Parity(s)) and ok;
+    std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals + multi3_nsg/argmax + rpl2 -> {s}\n", .{
         idx, if (ok) "ok" else "FAIL",
     });
     try std.testing.expect(ok);
@@ -2344,6 +2425,354 @@ test "gpu-nax: hint8_gemv multi3 nsg2 parity and argmax softcap parity" {
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     try std.testing.expect(try checkMulti3NsgAndArgmaxSoftcap(s));
+}
+
+fn checkMaxAbsExact(a_arr: mlx.mlx_array, b_arr: mlx.mlx_array, out_dt: mlx.mlx_dtype, count: usize) struct { max_abs: f64, bad: usize } {
+    var max_abs: f64 = 0.0;
+    var bad: usize = 0;
+    for (0..count) |idx| {
+        const va = arrays.outAt(a_arr, out_dt, idx);
+        const vb = arrays.outAt(b_arr, out_dt, idx);
+        const d = @abs(va - vb);
+        if (std.math.isNan(d)) {
+            bad += 1;
+        } else {
+            max_abs = @max(max_abs, d);
+            if (d != 0.0) bad += 1;
+        }
+    }
+    return .{ .max_abs = max_abs, .bad = bad };
+}
+
+fn checkRpl2SingleCase(
+    m: usize,
+    n: usize,
+    k: usize,
+    x_f32: bool,
+    force_row: bool,
+    row_b_blk_override: ?c_int,
+    out_dt: mlx.mlx_dtype,
+    nsg: c_int,
+    seed: u64,
+    s: mlx.mlx_stream,
+) !bool {
+    const a = std.heap.c_allocator;
+    const f = if (force_row) (bf64.Format.hint8Row(k) orelse return error.InvalidHint8K) else (bf64.Format.hint8(k) orelse return error.InvalidHint8K);
+    const x_vals = try a.alloc(f32, m * k);
+    defer a.free(x_vals);
+    const w_orig = try a.alloc(f32, n * k);
+    defer a.free(w_orig);
+    fillNormalBf16F32(x_vals, seed, !x_f32);
+    fillNormalBf16F32(w_orig, seed + 1, false);
+
+    var wq = try bf64.quantize(a, f, .w, w_orig, n, k, true);
+    defer wq.deinit(a);
+
+    const rot_dt: mlx.mlx_dtype = if (x_f32) .float32 else .bfloat16;
+    const x_f32_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32_arr);
+    const xr = try rotateHint8XWithDtype(x_f32_arr, rot_dt, s);
+    defer _ = mlx.mlx_array_free(xr);
+
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_shape_row = [_]c_int{@intCast(n)};
+    const ws_shape_blk = [_]c_int{ @intCast(wq.nb), @intCast(n) };
+    const ws_arr = if (f.scale == .row)
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_row, 1, .float32)
+    else
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_blk, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const y1 = try gemvHint8PreRotatedWithOptsRpl(xr, w_arr, ws_arr, out_dt, row_b_blk_override, nsg, 1, s);
+    defer _ = mlx.mlx_array_free(y1);
+    const y2 = try gemvHint8PreRotatedWithOptsRpl(xr, w_arr, ws_arr, out_dt, row_b_blk_override, nsg, 2, s);
+    defer _ = mlx.mlx_array_free(y2);
+    try mlx.check(mlx.mlx_array_eval(y1));
+    try mlx.check(mlx.mlx_array_eval(y2));
+
+    const res = checkMaxAbsExact(y2, y1, out_dt, m * n);
+    if (res.bad > 0 or res.max_abs != 0.0) {
+        std.debug.print("gpu-nax hint8_gemv rpl2_single m={d} n={d} k={d} nsg={d} row={} f32={} out={d}: bad={d} max_abs={e:.3} -> FAIL\n", .{
+            m, n, k, nsg, force_row, x_f32, @intFromEnum(out_dt), res.bad, res.max_abs,
+        });
+        return false;
+    }
+    return true;
+}
+
+fn checkRpl2Multi3Case(
+    m: usize,
+    n: usize,
+    n0: usize,
+    n01: usize,
+    k: usize,
+    x_f32: bool,
+    force_row: bool,
+    row_b_blk_override: ?c_int,
+    out_dt: mlx.mlx_dtype,
+    nsg: c_int,
+    seed: u64,
+    s: mlx.mlx_stream,
+) !bool {
+    const a = std.heap.c_allocator;
+    const f = if (force_row) (bf64.Format.hint8Row(k) orelse return error.InvalidHint8K) else (bf64.Format.hint8(k) orelse return error.InvalidHint8K);
+    const x0_vals = try a.alloc(f32, m * k);
+    defer a.free(x0_vals);
+    const x1_vals = try a.alloc(f32, m * k);
+    defer a.free(x1_vals);
+    const x2_vals = try a.alloc(f32, m * k);
+    defer a.free(x2_vals);
+    const w_orig = try a.alloc(f32, n * k);
+    defer a.free(w_orig);
+    fillNormalBf16F32(x0_vals, seed, !x_f32);
+    fillNormalBf16F32(x1_vals, seed + 17, !x_f32);
+    fillNormalBf16F32(x2_vals, seed + 31, !x_f32);
+    fillNormalBf16F32(w_orig, seed + 53, false);
+
+    var wq = try bf64.quantize(a, f, .w, w_orig, n, k, true);
+    defer wq.deinit(a);
+
+    const rot_dt: mlx.mlx_dtype = if (x_f32) .float32 else .bfloat16;
+    const x0_arr = mlx.mlx_array_new_data(x0_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x0_arr);
+    const x1_arr = mlx.mlx_array_new_data(x1_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x1_arr);
+    const x2_arr = mlx.mlx_array_new_data(x2_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x2_arr);
+
+    const xr0 = try rotateHint8XWithDtype(x0_arr, rot_dt, s);
+    defer _ = mlx.mlx_array_free(xr0);
+    const xr1 = try rotateHint8XWithDtype(x1_arr, rot_dt, s);
+    defer _ = mlx.mlx_array_free(xr1);
+    const xr2 = try rotateHint8XWithDtype(x2_arr, rot_dt, s);
+    defer _ = mlx.mlx_array_free(xr2);
+
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_shape_row = [_]c_int{@intCast(n)};
+    const ws_shape_blk = [_]c_int{ @intCast(wq.nb), @intCast(n) };
+    const ws_arr = if (f.scale == .row)
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_row, 1, .float32)
+    else
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_blk, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const y1 = try gemvHint8Multi3PreRotatedWithOptsNsgRpl(xr0, xr1, xr2, w_arr, ws_arr, @intCast(n0), @intCast(n01), out_dt, row_b_blk_override, nsg, 1, s);
+    defer _ = mlx.mlx_array_free(y1);
+    const y2 = try gemvHint8Multi3PreRotatedWithOptsNsgRpl(xr0, xr1, xr2, w_arr, ws_arr, @intCast(n0), @intCast(n01), out_dt, row_b_blk_override, nsg, 2, s);
+    defer _ = mlx.mlx_array_free(y2);
+    try mlx.check(mlx.mlx_array_eval(y1));
+    try mlx.check(mlx.mlx_array_eval(y2));
+
+    const res = checkMaxAbsExact(y2, y1, out_dt, m * n);
+    if (res.bad > 0 or res.max_abs != 0.0) {
+        std.debug.print("gpu-nax hint8_gemv rpl2_multi3 m={d} n={d} ({d}/{d}) k={d} nsg={d} row={} f32={} out={d}: bad={d} max_abs={e:.3} -> FAIL\n", .{
+            m, n, n0, n01, k, nsg, force_row, x_f32, @intFromEnum(out_dt), res.bad, res.max_abs,
+        });
+        return false;
+    }
+    return true;
+}
+
+fn checkRpl2ArgmaxCase(
+    m: usize,
+    n_tot: usize,
+    vocab: usize,
+    k: usize,
+    x_f32: bool,
+    force_row: bool,
+    row_b_blk_override: ?c_int,
+    out_dt: mlx.mlx_dtype,
+    softcap: f32,
+    shards: c_int,
+    with_mask: bool,
+    nsg: c_int,
+    seed: u64,
+    s: mlx.mlx_stream,
+) !bool {
+    const a = std.heap.c_allocator;
+    const f = if (force_row) (bf64.Format.hint8Row(k) orelse return error.InvalidHint8K) else (bf64.Format.hint8(k) orelse return error.InvalidHint8K);
+    const x_vals = try a.alloc(f32, m * k);
+    defer a.free(x_vals);
+    const w_orig = try a.alloc(f32, n_tot * k);
+    defer a.free(w_orig);
+    fillNormalBf16F32(x_vals, seed, !x_f32);
+    fillNormalBf16F32(w_orig, seed + 1, false);
+
+    var wq = try bf64.quantize(a, f, .w, w_orig, n_tot, k, true);
+    defer wq.deinit(a);
+
+    const rot_dt: mlx.mlx_dtype = if (x_f32) .float32 else .bfloat16;
+    const x_f32_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32_arr);
+    const xr = try rotateHint8XWithDtype(x_f32_arr, rot_dt, s);
+    defer _ = mlx.mlx_array_free(xr);
+
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n_tot, k);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_shape_row = [_]c_int{@intCast(n_tot)};
+    const ws_shape_blk = [_]c_int{ @intCast(wq.nb), @intCast(n_tot) };
+    const ws_arr = if (f.scale == .row)
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_row, 1, .float32)
+    else
+        mlx.mlx_array_new_data(wq.s.ptr, &ws_shape_blk, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const mask_u8 = try a.alloc(u8, vocab);
+    defer a.free(mask_u8);
+    @memset(mask_u8, 0);
+    if (with_mask) {
+        for (0..vocab) |ni| {
+            if ((ni % 3) == 0) mask_u8[ni] = 1;
+        }
+        // Keep at least one unmasked token when vocab == 1.
+        if (vocab == 1) mask_u8[0] = 0;
+    }
+    const mask_arr = mlx.mlx_array_new_data(mask_u8.ptr, &[_]c_int{@intCast(vocab)}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+    const mask_opt: ?mlx.mlx_array = if (with_mask) mask_arr else null;
+
+    const pm1 = try gemvHint8PreRotatedArgmaxWithOptsRpl(xr, w_arr, ws_arr, out_dt, @intCast(vocab), softcap, mask_opt, shards, row_b_blk_override, nsg, 1, s);
+    defer _ = mlx.mlx_array_free(pm1);
+    const pm2 = try gemvHint8PreRotatedArgmaxWithOptsRpl(xr, w_arr, ws_arr, out_dt, @intCast(vocab), softcap, mask_opt, shards, row_b_blk_override, nsg, 2, s);
+    defer _ = mlx.mlx_array_free(pm2);
+    try mlx.check(mlx.mlx_array_eval(pm1));
+    try mlx.check(mlx.mlx_array_eval(pm2));
+
+    const p1 = mlx.mlx_array_data_float32(pm1) orelse return error.NoHostData;
+    const p2 = mlx.mlx_array_data_float32(pm2) orelse return error.NoHostData;
+    const sh_u: usize = @intCast(shards);
+    var ok = true;
+    for (0..m) |mi| {
+        var val1: f32 = -std.math.inf(f32);
+        var idx1: i32 = @intCast(vocab);
+        var val2: f32 = -std.math.inf(f32);
+        var idx2: i32 = @intCast(vocab);
+        for (0..sh_u) |si| {
+            const at = (mi * sh_u + si) * 4;
+            const sv1 = p1[at + 0];
+            const si1: i32 = @bitCast(p1[at + 3]);
+            if (sv1 > val1 or (sv1 == val1 and si1 < idx1)) {
+                val1 = sv1;
+                idx1 = si1;
+            }
+            const sv2 = p2[at + 0];
+            const si2: i32 = @bitCast(p2[at + 3]);
+            if (sv2 > val2 or (sv2 == val2 and si2 < idx2)) {
+                val2 = sv2;
+                idx2 = si2;
+            }
+        }
+        const diff = @abs(@as(f64, val2) - @as(f64, val1));
+        if (idx1 != idx2 or std.math.isNan(diff) or diff != 0.0) {
+            std.debug.print("gpu-nax hint8_gemv rpl2_argmax m={d} row={d} vocab={d}/{d} nsg={d} cap={d} mask={} shards={d}: rpl1=({e:.6},{d}) rpl2=({e:.6},{d}) diff={e:.3} -> FAIL\n", .{
+                m, mi, vocab, n_tot, nsg, softcap, with_mask, shards, val1, idx1, val2, idx2, diff,
+            });
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+fn checkRpl2Parity(s: mlx.mlx_stream) !bool {
+    var ok = true;
+    const ms = [_]usize{ 1, 4, 8, 12, 16 };
+    const nsgs = [_]c_int{ 2, 4 };
+
+    // 1. STEP 2 (single pre-rotated GEMV): M = 1, 4, 8, 12, 16; even & odd N; NSG = 2, 4; block & row; bf16 & f32.
+    for (ms) |m| {
+        for (nsgs) |nsg| {
+            ok = (try checkRpl2SingleCase(m, 192, 2304, false, false, null, .bfloat16, nsg, 0xA100 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2SingleCase(m, 199, 2304, false, true, null, .bfloat16, nsg, 0xA200 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2SingleCase(m, 201, 2304, false, true, 256, .float16, nsg, 0xA300 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2SingleCase(m, 33, 1152, true, false, null, .float32, nsg, 0xA400 + m + @as(u64, @intCast(nsg)), s)) and ok;
+        }
+    }
+    ok = (try checkRpl2SingleCase(4, 1, 256, false, true, null, .bfloat16, 4, 0xA501, s)) and ok;
+    ok = (try checkRpl2SingleCase(4, 1, 256, false, false, null, .float32, 2, 0xA502, s)) and ok;
+
+    // 2. STEP 5 (Multi3 pre-rotated GEMV): M = 1, 4, 8, 12, 16; even & odd N and per-head splits; NSG = 2, 4.
+    for (ms) |m| {
+        for (nsgs) |nsg| {
+            ok = (try checkRpl2Multi3Case(m, 192, 64, 128, 2304, false, false, null, .bfloat16, nsg, 0xB100 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2Multi3Case(m, 201, 53, 131, 2304, false, true, null, .bfloat16, nsg, 0xB200 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2Multi3Case(m, 199, 53, 130, 2304, false, true, 256, .float16, nsg, 0xB300 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2Multi3Case(m, 129, 31, 77, 1152, true, false, null, .float32, nsg, 0xB400 + m + @as(u64, @intCast(nsg)), s)) and ok;
+        }
+    }
+    ok = (try checkRpl2Multi3Case(8, 3, 1, 2, 256, false, true, null, .bfloat16, 2, 0xB501, s)) and ok;
+
+    // 3. STEP 6 (Argmax pre-rotated GEMV): M = 1, 4, 8, 12, 16; even & odd vocab (== N_TOT and < N_TOT); NSG = 2, 4; softcap + mask.
+    for (ms) |m| {
+        for (nsgs) |nsg| {
+            const cap: f32 = if ((m % 8) == 0) 30.0 else 0.0;
+            const with_mask = (nsg == 2);
+            ok = (try checkRpl2ArgmaxCase(m, 640, 640, 2304, false, false, null, .bfloat16, cap, 4, with_mask, nsg, 0xC100 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2ArgmaxCase(m, 650, 641, 2304, false, true, null, .bfloat16, 30.0, 4, !with_mask, nsg, 0xC200 + m + @as(u64, @intCast(nsg)), s)) and ok;
+            ok = (try checkRpl2ArgmaxCase(m, 199, 199, 1152, true, false, null, .float32, 0.0, 1, true, nsg, 0xC300 + m + @as(u64, @intCast(nsg)), s)) and ok;
+        }
+    }
+    ok = (try checkRpl2ArgmaxCase(4, 1, 1, 256, false, true, null, .bfloat16, 30.0, 4, true, 4, 0xC401, s)) and ok;
+    // Also verify unrotated wrapper gemvHint8BlockArgmaxWithOptsRpl matches gemvHint8BlockArgmax at M=8, odd vocab.
+    {
+        const a = std.heap.c_allocator;
+        const m: usize = 8;
+        const vocab: usize = 333;
+        const k: usize = 2304;
+        const f = bf64.Format.hint8Row(k).?;
+        const x_vals = try a.alloc(f32, m * k);
+        defer a.free(x_vals);
+        const w_orig = try a.alloc(f32, vocab * k);
+        defer a.free(w_orig);
+        fillNormalBf16F32(x_vals, 0xC501, true);
+        fillNormalBf16F32(w_orig, 0xC502, false);
+        var wq = try bf64.quantize(a, f, .w, w_orig, vocab, k, true);
+        defer wq.deinit(a);
+        const x_f32_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_f32_arr);
+        var x_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf);
+        try mlx.check(mlx.mlx_astype(&x_bf, x_f32_arr, .bfloat16, s));
+        const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), vocab, k);
+        defer _ = mlx.mlx_array_free(w_arr);
+        const ws_arr = mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{@intCast(vocab)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(ws_arr);
+        ok = ok and (refusalPreRotatedArgmax(x_bf, w_arr, ws_arr, .bfloat16, 0, 1) != null);
+        ok = ok and (refusalPreRotatedArgmax(x_bf, w_arr, ws_arr, .bfloat16, @intCast(vocab + 1), 1) != null);
+        ok = ok and (refusalPreRotatedArgmax(x_bf, w_arr, ws_arr, .bfloat16, @intCast(vocab), 4) == null);
+        const pm1 = try gemvHint8BlockArgmax(x_bf, w_arr, ws_arr, .bfloat16, @intCast(vocab), 30.0, null, 1, null, s);
+        defer _ = mlx.mlx_array_free(pm1);
+        const pm2 = try gemvHint8BlockArgmaxWithOptsRpl(x_bf, w_arr, ws_arr, .bfloat16, @intCast(vocab), 30.0, null, 1, null, 4, 2, s);
+        defer _ = mlx.mlx_array_free(pm2);
+        try mlx.check(mlx.mlx_array_eval(pm1));
+        try mlx.check(mlx.mlx_array_eval(pm2));
+        const p1 = mlx.mlx_array_data_float32(pm1) orelse return error.NoHostData;
+        const p2 = mlx.mlx_array_data_float32(pm2) orelse return error.NoHostData;
+        for (0..m) |mi| {
+            const at = mi * 4;
+            const idx1: i32 = @bitCast(p1[at + 3]);
+            const idx2: i32 = @bitCast(p2[at + 3]);
+            if (p1[at + 0] != p2[at + 0] or idx1 != idx2) ok = false;
+        }
+    }
+    return ok;
+}
+
+fn runRpl2Correctness() !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const ok = try checkRpl2Parity(s);
+    std.debug.print("gpu-nax hint8_gemv rpl2: single + multi3 + argmax (M=1/4/8/12/16, even/odd N, NSG=2/4, max_abs==0.0) -> {s}\n", .{
+        if (ok) "ok" else "FAIL",
+    });
+    try std.testing.expect(ok);
+}
+
+test "gpu-nax: hint8_gemv rpl2 exact parity" {
+    try runRpl2Correctness();
 }
 
 test "hint8_gemv resolveRowBBlk preserves Wave 43 default and supports trunk256 (-2)" {
@@ -3153,6 +3582,7 @@ fn runW8a16HwCorrectness() !void {
 pub const suite = struct {
     pub const hostOracle = runHostOracle;
     pub const gemvHint8Correctness = runGemvHint8Correctness;
+    pub const gemvHint8Rpl2Correctness = runRpl2Correctness;
     pub const rotateHint8Correctness = runRotateHint8Correctness;
     pub const gemmI8NarrowCorrectness = runNarrowCorrectness;
     pub const gemvHint8W8a16NaxCorrectness = runW8a16NaxCorrectness;
