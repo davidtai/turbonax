@@ -659,6 +659,23 @@ pub fn refusalGemvHint8PreRotatedMulti3(
     return hint8_gemv.refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
 }
 
+/// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)` with explicit `NSG` (`2` or `4`).
+pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    row_b_blk_override: ?c_int,
+    nsg: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemvHint8Multi3PreRotatedWithOptsNsg(x0, x1, x2, wq, ws, n0, n01, out, row_b_blk_override, nsg, s);
+}
+
 /// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)`.
 pub fn gemvHint8PreRotatedMulti3(
     x0: mlx.mlx_array,

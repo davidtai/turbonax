@@ -128,8 +128,20 @@ for (int b = 0; b < nb; ++b) {
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
-    const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
-    const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+    const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+    float d;
+    if constexpr (sizeof(XT) == 2) {
+      const device uint4* xu = (const device uint4*)(ptr);
+      const uint4 u0 = xu[0];
+      const uint4 u1 = xu[1];
+      d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
+        + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
+        + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
+        + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+    } else {
+      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+      d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+    }
 #if IS_ROW_MODE != 0
     acc[m] += d;
 #else
@@ -313,6 +325,7 @@ const int lk = int(lane) & (LPR - 1);
 const int shard = int(threadgroup_position_in_grid.x);
 const float softcap = as_type<float>(uint(SOFTCAP_BITS));
 const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
+const bool defer_softcap = (SOFTCAP_BITS != 0) && (softcap > 0.0f);
 
 float best_v[BM];
 int best_i[BM];
@@ -350,8 +363,20 @@ for (int n0 = shard * BN; n0 < VOCAB; n0 += n_stride) {
 #endif
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
-      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
-      const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+      float d;
+      if constexpr (sizeof(XT) == 2) {
+        const device uint4* xu = (const device uint4*)(ptr);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
+          + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
+          + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
+          + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+      } else {
+        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+        d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      }
 #if IS_ROW_MODE != 0
       acc[m] += d;
 #else
@@ -382,7 +407,7 @@ for (int n0 = shard * BN; n0 < VOCAB; n0 += n_stride) {
 #else
         const float raw_v = float(TY(acc[m]));
 #endif
-        const float val = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+        const float val = (SOFTCAP_BITS != 0 && !defer_softcap) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
         if (!isnan(val) && val != -INFINITY) {
           if (val > best_v[m] || (val == best_v[m] && n < best_i[m])) {
             best_v[m] = val;
@@ -423,6 +448,7 @@ if (tid < uint(BM)) {
     const int oi = tg_i[m * uint(NSG) + s];
     if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
   }
+  if (defer_softcap && gmx > -INFINITY) gmx = softcap * precise::tanh(gmx * inv_softcap);
   const size_t at = (size_t(m) * size_t(SHARDS) + size_t(shard)) * 4u;
   pmass[at + 0u] = gmx;
   pmass[at + 1u] = 0.0f;
@@ -433,10 +459,14 @@ if (tid < uint(BM)) {
 #elif HINT8_STEP == 5
 
 // Multi-input HINT8 GEMV over up to 3 pre-rotated sources (e.g., k -> x0, v -> x1, q4 -> x2).
-constexpr int NSG = 4;
+#ifndef GEMV_NSG
+#define GEMV_NSG 4
+#endif
+constexpr int NSG = GEMV_NSG;
 constexpr int LPR = B_BLK / 16;
 constexpr int ROWS_SG = 32 / LPR;
 constexpr int BN = NSG * ROWS_SG;
+static_assert(NSG == 2 || NSG == 4, "GEMV_NSG");
 static_assert(B_BLK == 64 || B_BLK == 128 || B_BLK == 256, "B_BLK");
 static_assert(BM >= 1 && BM <= 16, "BM");
 
@@ -475,8 +505,20 @@ for (int b = 0; b < nb; ++b) {
 #endif
 #pragma clang loop unroll(full)
   for (int m = 0; m < BM; ++m) {
-    const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_src + size_t(m) * size_t(K) + k);
-    const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+    const device XT* ptr = x_src + size_t(m) * size_t(K) + k;
+    float d;
+    if constexpr (sizeof(XT) == 2) {
+      const device uint4* xu = (const device uint4*)(ptr);
+      const uint4 u0 = xu[0];
+      const uint4 u1 = xu[1];
+      d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
+        + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
+        + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
+        + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+    } else {
+      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+      d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+    }
 #if IS_ROW_MODE != 0
     acc[m] += d;
 #else
@@ -532,6 +574,7 @@ for (int m = 0; m < BM; ++m) {
   const int n_safe = min(n, VOCAB - 1);
   const float softcap = as_type<float>(uint(SOFTCAP_BITS));
   const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
+  const bool defer_softcap = (SOFTCAP_BITS != 0) && (softcap > 0.0f);
 
   const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
 
@@ -556,8 +599,20 @@ for (int m = 0; m < BM; ++m) {
 #endif
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
-      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
-      const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+      float d;
+      if constexpr (sizeof(XT) == 2) {
+        const device uint4* xu = (const device uint4*)(ptr);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), w0)
+          + dot(float4(as_type<vec<XT, 4>>(u0.zw)), w1)
+          + dot(float4(as_type<vec<XT, 4>>(u1.xy)), w2)
+          + dot(float4(as_type<vec<XT, 4>>(u1.zw)), w3);
+      } else {
+        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+        d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+      }
 #if IS_ROW_MODE != 0
       acc[m] += d;
 #else
@@ -594,7 +649,7 @@ for (int m = 0; m < BM; ++m) {
 #else
       const float raw_v = float(TY(acc[m]));
 #endif
-      const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+      const float cval = (SOFTCAP_BITS != 0 && !defer_softcap) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
       if (!isnan(cval) && cval != -INFINITY) {
         val = cval;
         idx = n;
@@ -633,6 +688,7 @@ for (int m = 0; m < BM; ++m) {
       const int oi = tg_i[m * uint(NSG) + s];
       if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
     }
+    if (defer_softcap && gmx > -INFINITY) gmx = softcap * precise::tanh(gmx * inv_softcap);
     const size_t at = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
     out_v[at] = gmx;
     out_i[at] = gid;
