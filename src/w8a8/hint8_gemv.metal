@@ -129,52 +129,87 @@ for (int r = 0; r < RPL; ++r) {
 const int nb = K / B_BLK;
 for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
-  float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
-#if IS_ROW_MODE == 0
-  float w_scale[RPL];
-#endif
-#pragma clang loop unroll(full)
-  for (int r = 0; r < RPL; ++r) {
-    const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+  if constexpr (RPL == 1) {
+    const uint4 w4 = *(const device uint4*)(w_rows[0] + k);
     const char4 c0 = as_type<char4>(w4.x);
     const char4 c1 = as_type<char4>(w4.y);
     const char4 c2 = as_type<char4>(w4.z);
     const char4 c3 = as_type<char4>(w4.w);
-    w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
 #if IS_ROW_MODE == 0
-    w_scale[r] = float(ws[size_t(b) * size_t(N) + size_t(n_safe[r])]);
+    const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
 #endif
-  }
 #pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) {
-    const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
-    float4 x0_f, x1_f, x2_f, x3_f;
-    if constexpr (sizeof(XT) == 2) {
-      const device uint4* xu = (const device uint4*)(ptr);
-      const uint4 u0 = xu[0];
-      const uint4 u1 = xu[1];
-      x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
-      x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
-      x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
-      x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
-    } else {
-      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-      x0_f = float4(xp[0]);
-      x1_f = float4(xp[1]);
-      x2_f = float4(xp[2]);
-      x3_f = float4(xp[3]);
-    }
-#pragma clang loop unroll(full)
-    for (int r = 0; r < RPL; ++r) {
-      const float d = dot(x0_f, w0[r]) + dot(x1_f, w1[r]) + dot(x2_f, w2[r]) + dot(x3_f, w3[r]);
+    for (int m = 0; m < BM; ++m) {
+      const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+      float4 x0_f, x1_f, x2_f, x3_f;
+      if constexpr (sizeof(XT) == 2) {
+        const device uint4* xu = (const device uint4*)(ptr);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+      } else {
+        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+        x0_f = float4(xp[0]);
+        x1_f = float4(xp[1]);
+        x2_f = float4(xp[2]);
+        x3_f = float4(xp[3]);
+      }
+      const float d = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
 #if IS_ROW_MODE != 0
-      acc[r][m] += d;
+      acc[0][m] += d;
 #else
-      acc[r][m] = fma(d, w_scale[r], acc[r][m]);
+      acc[0][m] = fma(d, w_scale, acc[0][m]);
 #endif
+    }
+  } else {
+    const uint4 w4_0 = *(const device uint4*)(w_rows[0] + k);
+    const uint4 w4_1 = *(const device uint4*)(w_rows[1] + k);
+#if IS_ROW_MODE == 0
+    const float w_scale0 = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
+    const float w_scale1 = float(ws[size_t(b) * size_t(N) + size_t(n_safe[1])]);
+#endif
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      const uint4 w4 = (r == 0) ? w4_0 : w4_1;
+      const half4 w0 = half4(as_type<char4>(w4.x));
+      const half4 w1 = half4(as_type<char4>(w4.y));
+      const half4 w2 = half4(as_type<char4>(w4.z));
+      const half4 w3 = half4(as_type<char4>(w4.w));
+#if IS_ROW_MODE == 0
+      const float w_scale = (r == 0) ? w_scale0 : w_scale1;
+#endif
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+        const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+        float d;
+        if constexpr (sizeof(XT) == 2) {
+          const device uint4* xu = (const device uint4*)(ptr);
+          const uint4 u0 = xu[0];
+          const uint4 u1 = xu[1];
+          d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
+            + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
+            + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
+            + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
+        } else {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+          d = dot(float4(xp[0]), float4(w0))
+            + dot(float4(xp[1]), float4(w1))
+            + dot(float4(xp[2]), float4(w2))
+            + dot(float4(xp[3]), float4(w3));
+        }
+#if IS_ROW_MODE != 0
+        acc[r][m] += d;
+#else
+        acc[r][m] = fma(d, w_scale, acc[r][m]);
+#endif
+      }
     }
   }
 }
@@ -545,75 +580,89 @@ for (int r = 0; r < RPL; ++r) {
 const int nb = K / B_BLK;
 for (int b = 0; b < nb; ++b) {
   const int k = b * B_BLK + lk * 16;
-  float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
-#if IS_ROW_MODE == 0
-  float w_scale[RPL];
-#endif
-#pragma clang loop unroll(full)
-  for (int r = 0; r < RPL; ++r) {
-    const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+  if constexpr (RPL == 1) {
+    const uint4 w4 = *(const device uint4*)(w_rows[0] + k);
     const char4 c0 = as_type<char4>(w4.x);
     const char4 c1 = as_type<char4>(w4.y);
     const char4 c2 = as_type<char4>(w4.z);
     const char4 c3 = as_type<char4>(w4.w);
-    w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
 #if IS_ROW_MODE == 0
-    w_scale[r] = float(ws[size_t(b) * size_t(N) + size_t(n_safe[r])]);
+    const float w_scale = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
 #endif
-  }
 #pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) {
-    const size_t x_off = size_t(m) * size_t(K) + k;
-    const device XT* ptr0 = x_srcs[0] + x_off;
-    float4 x0_f, x1_f, x2_f, x3_f;
-    if constexpr (sizeof(XT) == 2) {
-      const device uint4* xu = (const device uint4*)(ptr0);
-      const uint4 u0 = xu[0];
-      const uint4 u1 = xu[1];
-      x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
-      x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
-      x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
-      x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
-    } else {
-      const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr0);
-      x0_f = float4(xp[0]);
-      x1_f = float4(xp[1]);
-      x2_f = float4(xp[2]);
-      x3_f = float4(xp[3]);
-    }
-    const float d0 = dot(x0_f, w0[0]) + dot(x1_f, w1[0]) + dot(x2_f, w2[0]) + dot(x3_f, w3[0]);
-#if IS_ROW_MODE != 0
-    acc[0][m] += d0;
-#else
-    acc[0][m] = fma(d0, w_scale[0], acc[0][m]);
-#endif
-    if constexpr (RPL == 2) {
-      float d1;
-      if (same_x_src) {
-        d1 = dot(x0_f, w0[1]) + dot(x1_f, w1[1]) + dot(x2_f, w2[1]) + dot(x3_f, w3[1]);
+    for (int m = 0; m < BM; ++m) {
+      const size_t x_off = size_t(m) * size_t(K) + k;
+      const device XT* ptr0 = x_srcs[0] + x_off;
+      float4 x0_f, x1_f, x2_f, x3_f;
+      if constexpr (sizeof(XT) == 2) {
+        const device uint4* xu = (const device uint4*)(ptr0);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
       } else {
-        const device XT* ptr1 = x_srcs[1] + x_off;
-        if constexpr (sizeof(XT) == 2) {
-          const device uint4* xu1 = (const device uint4*)(ptr1);
-          const uint4 v0 = xu1[0];
-          const uint4 v1 = xu1[1];
-          d1 = dot(float4(as_type<vec<XT, 4>>(v0.xy)), w0[1])
-            + dot(float4(as_type<vec<XT, 4>>(v0.zw)), w1[1])
-            + dot(float4(as_type<vec<XT, 4>>(v1.xy)), w2[1])
-            + dot(float4(as_type<vec<XT, 4>>(v1.zw)), w3[1]);
-        } else {
-          const device vec<XT, 4>* xp1 = (const device vec<XT, 4>*)(ptr1);
-          d1 = dot(float4(xp1[0]), w0[1]) + dot(float4(xp1[1]), w1[1]) + dot(float4(xp1[2]), w2[1]) + dot(float4(xp1[3]), w3[1]);
-        }
+        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr0);
+        x0_f = float4(xp[0]);
+        x1_f = float4(xp[1]);
+        x2_f = float4(xp[2]);
+        x3_f = float4(xp[3]);
       }
+      const float d0 = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
 #if IS_ROW_MODE != 0
-      acc[1][m] += d1;
+      acc[0][m] += d0;
 #else
-      acc[1][m] = fma(d1, w_scale[1], acc[1][m]);
+      acc[0][m] = fma(d0, w_scale, acc[0][m]);
 #endif
+    }
+  } else {
+    const uint4 w4_0 = *(const device uint4*)(w_rows[0] + k);
+    const uint4 w4_1 = *(const device uint4*)(w_rows[1] + k);
+#if IS_ROW_MODE == 0
+    const float w_scale0 = float(ws[size_t(b) * size_t(N) + size_t(n_safe[0])]);
+    const float w_scale1 = float(ws[size_t(b) * size_t(N) + size_t(n_safe[1])]);
+#endif
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 2; ++r) {
+      const uint4 w4 = (r == 0) ? w4_0 : w4_1;
+      const half4 w0 = half4(as_type<char4>(w4.x));
+      const half4 w1 = half4(as_type<char4>(w4.y));
+      const half4 w2 = half4(as_type<char4>(w4.z));
+      const half4 w3 = half4(as_type<char4>(w4.w));
+#if IS_ROW_MODE == 0
+      const float w_scale = (r == 0) ? w_scale0 : w_scale1;
+#endif
+      const device XT* x_src_r = (r == 0 || same_x_src) ? x_srcs[0] : x_srcs[1];
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+        const device XT* ptr = x_src_r + size_t(m) * size_t(K) + k;
+        float d;
+        if constexpr (sizeof(XT) == 2) {
+          const device uint4* xu = (const device uint4*)(ptr);
+          const uint4 u0 = xu[0];
+          const uint4 u1 = xu[1];
+          d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
+            + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
+            + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
+            + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
+        } else {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+          d = dot(float4(xp[0]), float4(w0))
+            + dot(float4(xp[1]), float4(w1))
+            + dot(float4(xp[2]), float4(w2))
+            + dot(float4(xp[3]), float4(w3));
+        }
+#if IS_ROW_MODE != 0
+        acc[r][m] += d;
+#else
+        acc[r][m] = fma(d, w_scale, acc[r][m]);
+#endif
+      }
     }
   }
 }
@@ -702,53 +751,90 @@ if (lk == 0) {
 
   for (int b = 0; b < nb; ++b) {
     const int k = b * B_BLK + lk * 16;
-    float4 w0[RPL], w1[RPL], w2[RPL], w3[RPL];
 #if IS_ROW_MODE == 0
     const int N_TOT = wq_shape[0];
-    float w_scale[RPL];
 #endif
-#pragma clang loop unroll(full)
-    for (int r = 0; r < RPL; ++r) {
-      const uint4 w4 = *(const device uint4*)(w_rows[r] + k);
+    if constexpr (RPL == 1) {
+      const uint4 w4 = *(const device uint4*)(w_rows[0] + k);
       const char4 c0 = as_type<char4>(w4.x);
       const char4 c1 = as_type<char4>(w4.y);
       const char4 c2 = as_type<char4>(w4.z);
       const char4 c3 = as_type<char4>(w4.w);
-      w0[r] = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-      w1[r] = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-      w2[r] = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-      w3[r] = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
+      const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+      const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+      const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
+      const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
 #if IS_ROW_MODE == 0
-      w_scale[r] = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[r])]);
+      const float w_scale = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[0])]);
 #endif
-    }
 #pragma clang loop unroll(full)
-    for (int m = 0; m < BM; ++m) {
-      const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
-      float4 x0_f, x1_f, x2_f, x3_f;
-      if constexpr (sizeof(XT) == 2) {
-        const device uint4* xu = (const device uint4*)(ptr);
-        const uint4 u0 = xu[0];
-        const uint4 u1 = xu[1];
-        x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
-        x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
-        x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
-        x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
-      } else {
-        const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
-        x0_f = float4(xp[0]);
-        x1_f = float4(xp[1]);
-        x2_f = float4(xp[2]);
-        x3_f = float4(xp[3]);
-      }
-#pragma clang loop unroll(full)
-      for (int r = 0; r < RPL; ++r) {
-        const float d = dot(x0_f, w0[r]) + dot(x1_f, w1[r]) + dot(x2_f, w2[r]) + dot(x3_f, w3[r]);
+      for (int m = 0; m < BM; ++m) {
+        const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+        float4 x0_f, x1_f, x2_f, x3_f;
+        if constexpr (sizeof(XT) == 2) {
+          const device uint4* xu = (const device uint4*)(ptr);
+          const uint4 u0 = xu[0];
+          const uint4 u1 = xu[1];
+          x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+          x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+          x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+          x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+        } else {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+          x0_f = float4(xp[0]);
+          x1_f = float4(xp[1]);
+          x2_f = float4(xp[2]);
+          x3_f = float4(xp[3]);
+        }
+        const float d = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
 #if IS_ROW_MODE != 0
-        acc[r][m] += d;
+        acc[0][m] += d;
 #else
-        acc[r][m] = fma(d, w_scale[r], acc[r][m]);
+        acc[0][m] = fma(d, w_scale, acc[0][m]);
 #endif
+      }
+    } else {
+      const uint4 w4_0 = *(const device uint4*)(w_rows[0] + k);
+      const uint4 w4_1 = *(const device uint4*)(w_rows[1] + k);
+#if IS_ROW_MODE == 0
+      const float w_scale0 = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[0])]);
+      const float w_scale1 = float(ws[size_t(b) * size_t(N_TOT) + size_t(n_safe[1])]);
+#endif
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 2; ++r) {
+        const uint4 w4 = (r == 0) ? w4_0 : w4_1;
+        const half4 w0 = half4(as_type<char4>(w4.x));
+        const half4 w1 = half4(as_type<char4>(w4.y));
+        const half4 w2 = half4(as_type<char4>(w4.z));
+        const half4 w3 = half4(as_type<char4>(w4.w));
+#if IS_ROW_MODE == 0
+        const float w_scale = (r == 0) ? w_scale0 : w_scale1;
+#endif
+#pragma clang loop unroll(full)
+        for (int m = 0; m < BM; ++m) {
+          const device XT* ptr = x_rot + size_t(m) * size_t(K) + k;
+          float d;
+          if constexpr (sizeof(XT) == 2) {
+            const device uint4* xu = (const device uint4*)(ptr);
+            const uint4 u0 = xu[0];
+            const uint4 u1 = xu[1];
+            d = dot(float4(as_type<vec<XT, 4>>(u0.xy)), float4(w0))
+              + dot(float4(as_type<vec<XT, 4>>(u0.zw)), float4(w1))
+              + dot(float4(as_type<vec<XT, 4>>(u1.xy)), float4(w2))
+              + dot(float4(as_type<vec<XT, 4>>(u1.zw)), float4(w3));
+          } else {
+            const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(ptr);
+            d = dot(float4(xp[0]), float4(w0))
+              + dot(float4(xp[1]), float4(w1))
+              + dot(float4(xp[2]), float4(w2))
+              + dot(float4(xp[3]), float4(w3));
+          }
+#if IS_ROW_MODE != 0
+          acc[r][m] += d;
+#else
+          acc[r][m] = fma(d, w_scale, acc[r][m]);
+#endif
+        }
       }
     }
   }
