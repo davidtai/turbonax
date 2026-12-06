@@ -8,7 +8,7 @@
 //   M = 1..32 are bounds-checked in registers (`live0`, `live1`, zero extra MLX pad kernel).
 //   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (2 or 4), BN (32 or 64).
 //   The host wrapper builds NSG 2 and 4 only (`refusalGemmI8NarrowWithOpts` refuses other values; `gemmI8Narrow`
-//   uses 4). The static_assert below also accepts NSG 1, but no wrapper builds it.
+//   uses 4).
 //   Template dtype: T (bfloat, half, float).
 //   Grid: (ceil(M / 16) * (N / BN) * NSG * 32, 1, 1), threadgroup: (NSG * 32, 1, 1).
 //   TG SRAM: (NSG - 1) * 16 * BN * 4 bytes = 12,288 bytes at BN=64/NSG=4 (6,144 bytes at BN=32/NSG=4).
@@ -71,7 +71,7 @@ constexpr float FLOOR_S = 1e-20f; // the f32 0x1E3CE508
 #endif
 
 using namespace mpp::tensor_ops;
-static_assert(NSG == 1 || NSG == 2 || NSG == 4, "NSG");
+static_assert(NSG == 2 || NSG == 4, "NSG");
 static_assert(BN == 32 || BN == 64, "BN");
 constexpr int CAP = (16 * BN) / 32;
 constexpr int TILE_ELEMS = 16 * BN;
@@ -168,7 +168,6 @@ for (int g = g0; g < g1; ++g) {
   }
 }
 
-#if NSG > 1
 threadgroup float red[(NSG - 1) * TILE_ELEMS] __attribute__((aligned(16)));
 if (sg > 0) {
 #pragma clang loop unroll(full)
@@ -185,7 +184,6 @@ for (int s = 1; s < NSG; ++s) {
     acc[idx_] += red[size_t(s - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane];
   }
 }
-#endif
 
 if (over) {
   TNX_FOR_HELD(ct_c, idx_, row_, col_) {
@@ -237,7 +235,6 @@ for (int st = s0; st < s1; ++st) {
   mm.run(ct_a, tB, ct_c);
 }
 
-#if NSG > 1
 threadgroup int32_t red[(NSG - 1) * TILE_ELEMS] __attribute__((aligned(16)));
 if (sg > 0) {
 #pragma clang loop unroll(full)
@@ -254,7 +251,6 @@ for (int s = 1; s < NSG; ++s) {
     ct_c[idx_] += red[size_t(s - 1) * TILE_ELEMS + size_t(idx_) * 32 + lane];
   }
 }
-#endif
 
 if (over) {
   TNX_FOR_HELD(ct_c, idx_, row_, col_) {

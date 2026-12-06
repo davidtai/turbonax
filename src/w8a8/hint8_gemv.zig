@@ -12,6 +12,7 @@ const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64.zig");
+const lib = @import("../root.zig");
 
 pub const SOURCE = @embedFile("hint8_gemv.metal");
 pub const HEADER = @embedFile("../mpp.metal");
@@ -21,7 +22,7 @@ pub const suite = @import("hint8_gemv_test.zig");
 pub const max_m: c_int = 16;
 pub const narrow_max_m: c_int = 32;
 pub const narrow_nsg: c_int = 4;
-pub const max_k: c_int = 65536;
+const max_k = lib.max_k;
 
 var g_gemv_mu: std.c.pthread_mutex_t = .{};
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };

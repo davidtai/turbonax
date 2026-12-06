@@ -639,6 +639,9 @@ pub fn gemvHint8PreRotatedMulti3(
 
 // ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
 
+/// The most rows `quantizeActSmallM` and `gemmI8Narrow*` take.
+pub const narrow_max_m: c_int = hint8_gemv.narrow_max_m;
+
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.
 pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
     return hint8_gemv.refusalQuantActSmallM(x);
