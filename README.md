@@ -362,10 +362,10 @@ that key:
 | table | rows | shapes | source |
 |---|---:|---|---|
 | `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) (`gpu-g53: nax slots`, lab log nax5-slots) |
-| `rows` | 101 | Inkling 2 Mini trunk, vision, DFlash2 and lm_head shapes, and the bf16 router | the table's comments name no run log |
+| `rows` | 99 | Inkling 2 Mini trunk, vision, DFlash2 and lm_head shapes, and the bf16 router | the table's comments name no run log |
 | `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) (lab log pfk/sat3) |
 | `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) (lab log bmm2-bench) |
-| `block_rows` | 40 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | the race in llm-test-infra `races/inkling2.zig` |
+| `block_rows` | 38 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | the race in llm-test-infra `races/inkling2.zig` |
 
 The four default rows are the square-size winners of the format sweep (rates in TFLOP/s or TOP/s; source: format sweep,
 M5 Ultra, 2026-11-28 (UTC), lab log pfk/sat3):
@@ -456,7 +456,7 @@ The correctness tests of the dense GEMMs use these bounds:
 |---|---|
 | The `hint8_gemv`, `rotateHint8` and `hint8_nax_narrow` GPU tests have not run on this commit. | The gate wave on a NAX box. |
 | No speed of `gemvHint8`, `gemmI8Narrow` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
-| The 101 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
+| The 99 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
 | The narrow test skips BN 32, NSG 4, K 256 at M 7 and 17 (`src/w8a8/hint8_gemv_test.zig:986`), with no stated reason. | Run those cells, or record why they are out of scope. |
 | Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |

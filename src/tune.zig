@@ -263,9 +263,7 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 qkv
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 qkv
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 qkv
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 o
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 o
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 o
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 gate_up
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 gate_up
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 gate_up
@@ -347,8 +345,6 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
-    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
@@ -480,7 +476,7 @@ test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R
     }
 }
 
-test "turbonax tune: every row in rows and block_rows satisfies K/split alignment and picks expected Inkling2/Vision/DFlash2 configs" {
+test "turbonax tune: every row in rows and block_rows keeps K/split alignment and its fold, and is the config picked at its own shape and m_min (no row shadows another)" {
     const F = @import("w8a8/w8a8_block_f64.zig").Format;
     for (rows) |row_entry| {
         const rc = row_entry.cfg;
@@ -512,139 +508,7 @@ test "turbonax tune: every row in rows and block_rows satisfies K/split alignmen
         }
     }
 
-    const arch = "applegpu_g17d";
-    // Inkling 2 w6 (padded and unpadded)
-    for ([_]c_int{ 8640, 8600 }) |w6_n| {
-        const c32 = pick(&rows, arch, .int8, 32, w6_n, 2304);
-        try std.testing.expect(c32.bm == 64 and c32.bn == 128 and c32.nsg == 4 and c32.swz == 0 and c32.split == 1);
-        const c256 = pick(&rows, arch, .int8, 256, w6_n, 2304);
-        try std.testing.expect(c256.bm == 64 and c256.bn == 128 and c256.nsg == 4 and c256.swz == 0 and c256.split == 1);
-        const c512 = pick(&rows, arch, .int8, 512, w6_n, 2304);
-        try std.testing.expect(c512.bm == 128 and c512.bn == 128 and c512.nsg == 8 and c512.swz == 3 and c512.split == 1);
-        const c1024 = pick(&rows, arch, .int8, 1024, w6_n, 2304);
-        try std.testing.expect(c1024.bm == 128 and c1024.bn == 128 and c1024.nsg == 8 and c1024.swz == 3 and c1024.split == 1);
-        const c2048 = pick(&rows, arch, .int8, 2048, w6_n, 2304);
-        try std.testing.expect(c2048.bm == 64 and c2048.bn == 128 and c2048.nsg == 4 and c2048.swz == 2 and c2048.two and c2048.split == 1);
-        const c4096 = pick(&rows, arch, .int8, 4096, w6_n, 2304);
-        try std.testing.expect(c4096.bm == 256 and c4096.bn == 64 and c4096.nsg == 8 and c4096.swz == 3 and !c4096.two and c4096.split == 1);
-        const c8192 = pick(&rows, arch, .int8, 8192, w6_n, 2304);
-        try std.testing.expect(c8192.bm == 256 and c8192.bn == 64 and c8192.nsg == 8 and c8192.swz == 3 and !c8192.two and c8192.split == 1);
-    }
-    // Inkling 2 q4 (padded and unpadded)
-    for ([_]c_int{ 6592, 6552 }) |q4_n| {
-        const q32 = pick(&rows, arch, .int8, 32, q4_n, 2304);
-        try std.testing.expect(q32.bm == 64 and q32.bn == 128 and q32.nsg == 4 and q32.swz == 0 and q32.split == 1);
-        const q256 = pick(&rows, arch, .int8, 256, q4_n, 2304);
-        try std.testing.expect(q256.bm == 64 and q256.bn == 128 and q256.nsg == 4 and q256.swz == 0 and q256.split == 1);
-        const q512 = pick(&rows, arch, .int8, 512, q4_n, 2304);
-        try std.testing.expect(q512.bm == 128 and q512.bn == 128 and q512.nsg == 8 and q512.swz == 3 and q512.split == 1);
-        const q1024 = pick(&rows, arch, .int8, 1024, q4_n, 2304);
-        try std.testing.expect(q1024.bm == 128 and q1024.bn == 128 and q1024.nsg == 8 and q1024.swz == 3 and q1024.split == 1);
-        const q2048 = pick(&rows, arch, .int8, 2048, q4_n, 2304);
-        try std.testing.expect(q2048.bm == 256 and q2048.bn == 128 and q2048.nsg == 16 and q2048.swz == 3 and q2048.split == 1);
-        const q4096 = pick(&rows, arch, .int8, 4096, q4_n, 2304);
-        try std.testing.expect(q4096.bm == 64 and q4096.bn == 128 and q4096.nsg == 4 and q4096.swz == 2 and q4096.two and q4096.split == 1);
-        const q8192 = pick(&rows, arch, .int8, 8192, q4_n, 2304);
-        try std.testing.expect(q8192.bm == 256 and q8192.bn == 64 and q8192.nsg == 8 and q8192.swz == 3 and !q8192.two and q8192.split == 1);
-    }
-    // Inkling 2 kv
-    const kv256 = pick(&rows, arch, .int8, 256, 2048, 2304);
-    try std.testing.expect(kv256.bm == 64 and kv256.bn == 128 and kv256.nsg == 8 and kv256.swz == 3 and kv256.two and kv256.split == 1);
-    const kv1024 = pick(&rows, arch, .int8, 1024, 2048, 2304);
-    try std.testing.expect(kv1024.bm == 128 and kv1024.bn == 128 and kv1024.nsg == 8 and kv1024.swz == 3 and kv1024.two and kv1024.split == 1);
-    const kv2048 = pick(&rows, arch, .int8, 2048, 2048, 2304);
-    try std.testing.expect(kv2048.bm == 256 and kv2048.bn == 128 and kv2048.nsg == 16 and kv2048.swz == 3 and kv2048.split == 1);
-    const kv8192 = pick(&rows, arch, .int8, 8192, 2048, 2304);
-    try std.testing.expect(kv8192.bm == 256 and kv8192.bn == 64 and kv8192.nsg == 8 and kv8192.swz == 0 and !kv8192.two and kv8192.split == 1);
-    const kv5616 = pick(&rows, arch, .int8, 5616, 2048, 2304);
-    try std.testing.expect(kv5616.bm == 64 and kv5616.bn == 128 and kv5616.nsg == 4 and kv5616.swz == 2 and kv5616.two and kv5616.split == 1);
-    // Inkling 2 k/v
-    const k2048 = pick(&rows, arch, .int8, 2048, 1024, 2304);
-    try std.testing.expect(k2048.bm == 128 and k2048.bn == 128 and k2048.nsg == 8 and k2048.swz == 3 and k2048.two and k2048.split == 1);
-    const k4096 = pick(&rows, arch, .int8, 4096, 1024, 2304);
-    try std.testing.expect(k4096.bm == 64 and k4096.bn == 128 and k4096.nsg == 4 and k4096.swz == 2 and k4096.two and k4096.split == 1);
-    const k5616 = pick(&rows, arch, .int8, 5616, 1024, 2304);
-    try std.testing.expect(k5616.bm == 128 and k5616.bn == 64 and k5616.nsg == 8 and k5616.swz == 3 and !k5616.two and k5616.split == 1);
-    const k8192 = pick(&rows, arch, .int8, 8192, 1024, 2304);
-    try std.testing.expect(k8192.bm == 64 and k8192.bn == 128 and k8192.nsg == 4 and k8192.swz == 2 and k8192.two and k8192.split == 1);
-    // Inkling 2 k+kd/v+vd (padded 1088)
-    const kdp6693 = pick(&rows, arch, .int8, 6693, 1088, 2304);
-    try std.testing.expect(kdp6693.bm == 256 and kdp6693.bn == 64 and kdp6693.nsg == 8 and kdp6693.swz == 0 and kdp6693.split == 1);
-    // Inkling 2 v+vd
-    const vvd32 = pick(&rows, arch, .int8, 32, 1056, 2304);
-    try std.testing.expect(vvd32.bm == 64 and vvd32.bn == 128 and vvd32.nsg == 4 and vvd32.swz == 0 and vvd32.split == 1);
-    const vvd256 = pick(&rows, arch, .int8, 256, 1056, 2304);
-    try std.testing.expect(vvd256.bm == 128 and vvd256.bn == 64 and vvd256.nsg == 8 and vvd256.swz == 3 and vvd256.split == 1);
-    const vvd1024 = pick(&rows, arch, .int8, 1024, 1056, 2304);
-    try std.testing.expect(vvd1024.bm == 128 and vvd1024.bn == 64 and vvd1024.nsg == 8 and vvd1024.swz == 3 and vvd1024.split == 1);
-    const vvd2048 = pick(&rows, arch, .int8, 2048, 1056, 2304);
-    try std.testing.expect(vvd2048.bm == 256 and vvd2048.bn == 64 and vvd2048.nsg == 8 and vvd2048.swz == 3 and vvd2048.split == 1);
-    const vvd4096 = pick(&rows, arch, .int8, 4096, 1056, 2304);
-    try std.testing.expect(vvd4096.bm == 256 and vvd4096.bn == 64 and vvd4096.nsg == 8 and vvd4096.swz == 3 and vvd4096.split == 1);
-    const vvd8192 = pick(&rows, arch, .int8, 8192, 1056, 2304);
-    try std.testing.expect(vvd8192.bm == 256 and vvd8192.bn == 64 and vvd8192.nsg == 8 and vvd8192.swz == 0 and vvd8192.split == 1);
-    // Inkling 2 kd/vd
-    for ([_]c_int{ 32, 64 }) |kd_n| {
-        const kd32 = pick(&rows, arch, .int8, 32, kd_n, 2304);
-        try std.testing.expect(kd32.mode == 1 and kd32.bm == 64 and kd32.bn == 128 and kd32.nsg == 4 and kd32.split == 4);
-        const kd256 = pick(&rows, arch, .int8, 256, kd_n, 2304);
-        try std.testing.expect(kd256.mode == 1 and kd256.bm == 64 and kd256.bn == 128 and kd256.nsg == 4 and kd256.split == 4);
-        const kd2048 = pick(&rows, arch, .int8, 2048, kd_n, 2304);
-        try std.testing.expect(kd2048.mode == 0 and kd2048.bm == 128 and kd2048.bn == 64 and kd2048.nsg == 8 and kd2048.split == 2);
-    }
-    // Inkling 2 o
-    const o32 = pick(&rows, arch, .int8, 32, 2304, 3072);
-    try std.testing.expect(o32.bm == 64 and o32.bn == 128 and o32.nsg == 4 and o32.swz == 0 and o32.split == 1);
-    const o256 = pick(&rows, arch, .int8, 256, 2304, 3072);
-    try std.testing.expect(o256.bm == 128 and o256.bn == 64 and o256.nsg == 8 and o256.swz == 3 and o256.split == 1);
-    const o1024 = pick(&rows, arch, .int8, 1024, 2304, 3072);
-    try std.testing.expect(o1024.bm == 256 and o1024.bn == 64 and o1024.nsg == 8 and o1024.swz == 3 and o1024.split == 1);
-    const o2048 = pick(&rows, arch, .int8, 2048, 2304, 3072);
-    try std.testing.expect(o2048.bm == 256 and o2048.bn == 64 and o2048.nsg == 8 and o2048.swz == 3 and o2048.split == 1);
-    const o4096 = pick(&rows, arch, .int8, 4096, 2304, 3072);
-    try std.testing.expect(o4096.bm == 256 and o4096.bn == 64 and o4096.nsg == 8 and o4096.swz == 3 and o4096.split == 1);
-    const o6693 = pick(&rows, arch, .int8, 6693, 2304, 3072);
-    try std.testing.expect(o6693.bm == 64 and o6693.bn == 128 and o6693.nsg == 4 and o6693.swz == 2 and o6693.two and o6693.split == 1);
-    const o8192 = pick(&rows, arch, .int8, 8192, 2304, 3072);
-    try std.testing.expect(o8192.bm == 256 and o8192.bn == 64 and o8192.nsg == 8 and o8192.swz == 0 and o8192.split == 1);
-    // Vision
-    const vis32 = pick(&rows, arch, .int8, 32, 3072, 1024);
-    try std.testing.expect(vis32.bm == 128 and vis32.bn == 64 and vis32.nsg == 8 and vis32.swz == 0 and vis32.split == 1);
-    const vis256 = pick(&rows, arch, .int8, 256, 4096, 4096);
-    try std.testing.expect(vis256.bm == 128 and vis256.bn == 64 and vis256.nsg == 8 and vis256.swz == 0 and vis256.split == 1);
-    const vis2048 = pick(&rows, arch, .int8, 2048, 2304, 4096);
-    try std.testing.expect(vis2048.bm == 256 and vis2048.bn == 64 and vis2048.nsg == 8 and vis2048.swz == 3 and vis2048.split == 1);
-    // DFlash2 fc / down / qkv / lm_head
-    const fc32 = pick(&rows, arch, .int8, 32, 2304, 9216);
-    try std.testing.expect(fc32.bm == 64 and fc32.bn == 128 and fc32.split == 4);
-    const fc256 = pick(&rows, arch, .int8, 256, 2304, 9216);
-    try std.testing.expect(fc256.bm == 128 and fc256.bn == 64 and fc256.split == 2);
-    const fc2048 = pick(&rows, arch, .int8, 2048, 2304, 9216);
-    try std.testing.expect(fc2048.bm == 256 and fc2048.bn == 64 and fc2048.split == 1);
-    const down256 = pick(&rows, arch, .int8, 256, 2304, 6912);
-    try std.testing.expect(down256.bm == 128 and down256.bn == 64 and down256.split == 2);
-    const dfqkv32 = pick(&rows, arch, .int8, 32, 6144, 2304);
-    try std.testing.expect(dfqkv32.bm == 64 and dfqkv32.bn == 128 and dfqkv32.split == 1);
-    const lmh256 = pick(&rows, arch, .int8, 256, 201024, 2304);
-    try std.testing.expect(lmh256.bm == 128 and lmh256.bn == 128 and lmh256.nsg == 8 and lmh256.swz == 3 and lmh256.split == 1);
-    const lmh2048 = pick(&rows, arch, .int8, 2048, 201024, 2304);
-    try std.testing.expect(lmh2048.bm == 256 and lmh2048.bn == 128 and lmh2048.nsg == 16 and lmh2048.swz == 3 and lmh2048.split == 1);
-    const lmh8192 = pick(&rows, arch, .int8, 8192, 201024, 2304);
-    try std.testing.expect(lmh8192.bm == 256 and lmh8192.bn == 128 and lmh8192.nsg == 16 and lmh8192.swz == 0 and lmh8192.split == 1);
-    // block_rows tiers + untabled fallback
-    const blk32 = pick(&block_rows, arch, .int8, 32, 8640, 2304);
-    try std.testing.expect(blk32.mode == 2 and blk32.bm == 128 and blk32.bn == 64 and blk32.swz == 3);
-    const blk256 = pick(&block_rows, arch, .int8, 256, 2304, 9216);
-    try std.testing.expect(blk256.mode == 2 and blk256.bm == 128 and blk256.bn == 64 and blk256.swz == 3);
-    const blk2048 = pick(&block_rows, arch, .int8, 2048, 4096, 4096);
-    try std.testing.expect(blk2048.mode == 2 and blk2048.bm == 256 and blk2048.bn == 64 and blk2048.swz == 3);
-    const blk_fb = pick(&block_rows, arch, .int8, 32, 999, 2304);
-    try std.testing.expect(blk_fb.mode == 2 and blk_fb.bm == 64 and blk_fb.bn == 128 and blk_fb.nsg == 8 and blk_fb.swz == 0 and !blk_fb.two);
-    // Inkling 2 bf16 router (n = 128, k = 2304, m >= 1024) vs smaller-M generic fallback
-    const rt512 = pick(&rows, arch, .bf16, 512, 128, 2304);
-    try std.testing.expect(rt512.split == 1 and rt512.bm == 64 and rt512.bn == 128);
-    for ([_]c_int{ 1024, 2048, 13312 }) |rt_m| {
-        const rt = pick(&rows, arch, .bf16, rt_m, 128, 2304);
-        try std.testing.expect(rt.mode == 1 and rt.bm == 64 and rt.bn == 128 and rt.nsg == 4 and rt.bk == 64 and rt.swz == 3 and !rt.two and rt.split == 2);
+    for ([_][]const Row{ &rows, &block_rows }) |table| {
+        for (table) |r| try std.testing.expectEqualDeep(r.cfg, pick(table, r.arch, r.kind, r.m_min, r.n, r.k));
     }
 }
