@@ -307,8 +307,8 @@ pub const bmm_rows = [_]Row{
 };
 
 /// The block-fold rows (`gemmI8Block`'s tile, kind int8, N and K the weight's), apart from the same-bits rows above:
-/// a fold changes the output bits, so a fold tile is never a `gemmI8` row. Filled from the race (llm-test-infra
-/// `races/inkling2.zig`), as `rows` is.
+/// a fold changes the output bits, so a fold tile is never a `gemmI8` row. Filled from a tile race on the M5 Ultra over
+/// these shapes; its log is not in this repository.
 pub const block_rows = [_]Row{
     // Inkling 2
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },

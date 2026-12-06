@@ -1,7 +1,6 @@
 # Int8 GEMM formats
 
-2026-12-01, updated 2026-12-05 for branch `hint8-gemv`. This document specifies TurboNAX's int8 GEMM formats and their
-exact numerics on Apple's M5 matrix units (NAX).
+This document specifies TurboNAX's int8 GEMM formats and their exact numerics on Apple's M5 matrix units (NAX).
 
 ## Summary
 
