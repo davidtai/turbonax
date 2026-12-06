@@ -457,7 +457,6 @@ The correctness tests of the dense GEMMs use these bounds:
 | The `hint8_gemv`, `rotateHint8` and `hint8_nax_narrow` GPU tests have not run on this commit. | The gate wave on a NAX box. |
 | No speed of `gemvHint8`, `gemmI8Narrow` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 99 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
-| The narrow test skips BN 32, NSG 4, K 256 at M 7 and 17 (`src/w8a8/hint8_gemv_test.zig:986`), with no stated reason. | Run those cells, or record why they are out of scope. |
 | Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |

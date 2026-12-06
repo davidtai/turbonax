@@ -462,8 +462,9 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     return gemvHint8PreRotatedWithOptsNsg(x_rot, wq, ws, out, 4, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x [M, K]` (bf16 or f32) via `rotateHint8X` (`bf16` `x_rot`)
-/// and streams `wq [N, K]` int8 + `ws` (`[K / B, N]` or `[N]`) f32; `out` bf16, f16 or f32.
+/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x [M, K]` (bf16 or f32) via `rotateHint8X`, which rounds `x_rot`
+/// to bf16 (an f32 `x` loses precision there), and streams `wq [N, K]` int8 + `ws` (`[K / B, N]` or `[N]`) f32;
+/// `out` bf16, f16 or f32.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (refusal(x, wq, ws, out)) |why| {
         std.debug.print("turbonax: gemvHint8 refused: {s}\n", .{why});

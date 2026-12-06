@@ -568,10 +568,11 @@ pub fn gemvHint8PreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_
     return hint8_gemv.gemvHint8PreRotated(x_rot, wq, ws, out, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x [M, K]` (bf16 or f32) in f32
-/// without quantizing activations, then multiplies against pre-rotated HINT8 weights `wq [N, K]` int8 and
-/// scales `ws` (`[K / B, N]` or `[N]` f32) to `y [M, N]` (`out`: bf16, f16 or f32). Refuses by name
-/// (`refusalGemvHint8`) with `error.TurboNaxBadShape`.
+/// Native HINT8 decode GEMV (`M = 1..16`): rotates `x [M, K]` (bf16 or f32) in f32 and rounds the rotated `x_rot` to
+/// bf16, without quantizing activations, then multiplies against pre-rotated HINT8 weights `wq [N, K]` int8 and
+/// scales `ws` (`[K / B, N]` or `[N]` f32) to `y [M, N]` (`out`: bf16, f16 or f32). An f32 `x` therefore loses
+/// precision at the bf16 round; to keep an f32 `x_rot`, call `rotateHint8XWithDtype(x, .float32)` and then
+/// `gemvHint8PreRotated`. Refuses by name (`refusalGemvHint8`) with `error.TurboNaxBadShape`.
 pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8(x, wq, ws, out, s);
 }
