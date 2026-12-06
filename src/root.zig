@@ -662,14 +662,16 @@ pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx
 }
 
 /// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4` using Apple NAX `matmul2d(16, BN, 32)`):
-/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
+/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`, row-major: not `quantizeI8`'s
+/// block-major scales, which the shape check cannot tell apart when M or N equals K / 256).
 /// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % BN == 0`.
 pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg, s);
 }
 
 /// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using Apple NAX `matmul2d(16, 64, 32)`):
-/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
+/// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`, row-major, as in
+/// `gemmI8NarrowWithOpts`).
 /// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
 pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);

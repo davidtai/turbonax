@@ -155,7 +155,10 @@ fold:
 | xs [M], ws [N] | `RF`: T(float(sum) × xs[m] × ws[n]) |
 | xs [M, K / 256], ws [N, K / 256] | `B256F`, with row-major scales and NSG slices folded apart, then added in order |
 
-The `B256F` scale layout of this kernel is row-major, not the block-major layout of `gemmI8Block`.
+The `B256F` scale layout of this kernel is row-major, not the block-major layout of `gemmI8Block`, `quantizeI8` and
+the GEMV's `ws`. The refusals check shapes only, so they cannot tell the two layouts apart when M or N equals K / 256
+(for example M 9 at K 2,304): block-major scales passed there give wrong outputs without an error. Pass the narrow
+GEMM only the scales of `quantizeActSmallM` and row-major weight scales.
 `w8a8_block_f64.foldNarrowRowMajor` gives its bits. Both kernels live in `src/w8a8/hint8_nax_narrow.metal`:
 `NARROW_OP` 1 is the GEMM and `NARROW_OP` 2 is the quantizer.
 
