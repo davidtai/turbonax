@@ -151,12 +151,11 @@ fn gemvKernel(multi3: bool, is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel
         "tnx_hint8_gemv_m3_row_nsg2",
     };
     const step: u8 = if (multi3) 5 else 2;
-    const use_nsg: c_int = if (nsg == 2) 2 else 4;
     var def_buf: [128]u8 = undefined;
     const defs = std.fmt.bufPrint(
         &def_buf,
         "#define HINT8_STEP {d}\n#define IS_ROW_MODE {d}\n#define GEMV_NSG {d}\n",
-        .{ step, @intFromBool(is_row), use_nsg },
+        .{ step, @intFromBool(is_row), nsg },
     ) catch unreachable;
     const ins: []const [*:0]const u8 = if (multi3)
         &.{ "x0", "x1", "x2", "wq", "ws" }
@@ -278,6 +277,12 @@ pub fn refusalPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_ar
     return refusalCommon(mlx.getShape(x_rot), wq, ws, out);
 }
 
+/// Why `gemvHint8PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
+pub fn refusalPreRotatedNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int) ?[]const u8 {
+    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
+    return refusalPreRotated(x_rot, wq, ws, out);
+}
+
 /// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
 pub fn refusalPreRotatedMulti3(
     x0: mlx.mlx_array,
@@ -301,6 +306,22 @@ pub fn refusalPreRotatedMulti3(
     const n_tot = mlx.getShape(wq)[0];
     if (n0 < 0 or n01 < n0 or n01 > n_tot) return "invalid N0 / N01 split";
     return null;
+}
+
+/// Why `gemvHint8Multi3PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
+pub fn refusalPreRotatedMulti3Nsg(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    nsg: c_int,
+) ?[]const u8 {
+    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
+    return refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
 }
 
 fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
@@ -388,11 +409,10 @@ fn runGemvCommon(
 ) !mlx.mlx_array {
     const f = bf64.Format.hint8(@intCast(k)).?;
     const b_blk = resolveRowBBlk(f, m, k, is_row);
-    const use_nsg: c_int = if (nsg == 2) 2 else 4;
-    const kern = try gemvKernel(multi3, is_row, use_nsg);
+    const kern = try gemvKernel(multi3, is_row, nsg);
     const lpr = @divExact(b_blk, 16);
-    const bn = use_nsg * @divExact(32, lpr);
-    const tg_x = use_nsg * 32;
+    const bn = nsg * @divExact(32, lpr);
+    const tg_x = nsg * 32;
     const grid_x: i64 = @divTrunc(@as(i64, n) + bn - 1, bn) * tg_x;
     if (grid_x > std.math.maxInt(c_int)) return error.TurboNaxBadShape;
     const int_targs_m3 = [4]IntTArg{
@@ -422,9 +442,10 @@ fn runGemvCommon(
     );
 }
 
-/// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `NSG` (`2` or `4`).
+/// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `NSG` (`2` or `4`;
+/// `refusalPreRotatedNsg` refuses any other value).
 pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalPreRotated(x_rot, wq, ws, out)) |why| {
+    if (refusalPreRotatedNsg(x_rot, wq, ws, out, nsg)) |why| {
         std.debug.print("turbonax: gemvHint8PreRotated refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
@@ -451,7 +472,7 @@ pub fn gemvHint8(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: ml
 }
 
 /// Multi-input pre-rotated HINT8 GEMV reading `x0` for rows `[0, n0)`, `x1` for `[n0, n01)`, `x2` for `[n01, N)`
-/// with explicit `NSG` (`2` or `4`).
+/// with explicit `NSG` (`2` or `4`; `refusalPreRotatedMulti3Nsg` refuses any other value).
 pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     x0: mlx.mlx_array,
     x1: mlx.mlx_array,
@@ -464,7 +485,7 @@ pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     nsg: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out)) |why| {
+    if (refusalPreRotatedMulti3Nsg(x0, x1, x2, wq, ws, n0, n01, out, nsg)) |why| {
         std.debug.print("turbonax: gemvHint8Multi3PreRotatedWithOptsNsg refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }

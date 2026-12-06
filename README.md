@@ -130,9 +130,9 @@ The entry points in `src/w8a8/hint8_gemv.zig`, also exported from `root.zig`, ar
 | `rotateHint8(x, h, dt)` | rotates by an explicit h of 64, 128 or 256; M has no upper limit here |
 | `gemvHint8(x, wq, ws)` | `rotateHint8X`, then `gemvHint8PreRotated` |
 | `gemvHint8PreRotated(x_rot, wq, ws)` | the GEMV over an `x_rot` that the caller rotated once for several weights |
-| `gemvHint8PreRotatedWithOptsNsg(..., nsg)` | the same, with 2 or 4 SIMD groups a threadgroup (4 is the default) |
+| `gemvHint8PreRotatedWithOptsNsg(..., nsg)` | the same, with 2 or 4 SIMD groups a threadgroup (4 is the default); any other count is refused |
 | `gemvHint8PreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01)` | one launch over three inputs: rows [0, n0) read x0, [n0, n01) read x1, the rest read x2 |
-| `gemvHint8Multi3PreRotatedWithOptsNsg(..., nsg)` | the same, with an explicit SIMD-group count |
+| `gemvHint8Multi3PreRotatedWithOptsNsg(..., nsg)` | the same, with an explicit SIMD-group count of 2 or 4 |
 
 The rotation runs in f32 (`src/w8a8/hint8_gemv.metal`, `HINT8_STEP` 1). The GEMV (`HINT8_STEP` 2, and 5 for Multi3)
 reads `x_rot` as bf16 or f32 and accumulates in f32. Row-scaled weights with a 256-value format block use a 128-value

@@ -525,6 +525,14 @@ fn checkPlantsAndRefusals(s: mlx.mlx_stream) !bool {
         ok = ok and (gv.refusal(x_ok, w_ok, ws_ok, .bfloat16) == null);
         ok = ok and (gv.refusal(x_ok, w_ok, ws_row, .bfloat16) == null);
         ok = ok and (gv.refusal(x_r128, w_r128, ws_row, .float32) == null);
+        for ([_]c_int{ 0, 1, 3, 8 }) |bad_nsg| {
+            ok = ok and (gv.refusalPreRotatedNsg(x_ok, w_ok, ws_ok, .bfloat16, bad_nsg) != null);
+            ok = ok and (gv.refusalPreRotatedMulti3Nsg(x_ok, x_ok, x_ok, w_ok, ws_ok, 16, 32, .bfloat16, bad_nsg) != null);
+        }
+        for ([_]c_int{ 2, 4 }) |good_nsg| {
+            ok = ok and (gv.refusalPreRotatedNsg(x_ok, w_ok, ws_ok, .bfloat16, good_nsg) == null);
+            ok = ok and (gv.refusalPreRotatedMulti3Nsg(x_ok, x_ok, x_ok, w_ok, ws_ok, 16, 32, .bfloat16, good_nsg) == null);
+        }
     }
 
     return ok;

@@ -552,7 +552,13 @@ pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.rotateHint8X(x, s);
 }
 
-/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `NSG` (`2` or `4`).
+/// Why `gemvHint8PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8PreRotatedNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int) ?[]const u8 {
+    return hint8_gemv.refusalPreRotatedNsg(x_rot, wq, ws, out, nsg);
+}
+
+/// Native HINT8 decode GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `NSG` (`2` or `4`;
+/// any other value is refused by name).
 pub fn gemvHint8PreRotatedWithOptsNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, wq, ws, out, nsg, s);
 }
@@ -584,7 +590,23 @@ pub fn refusalGemvHint8PreRotatedMulti3(
     return hint8_gemv.refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
 }
 
-/// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)` with explicit `NSG` (`2` or `4`).
+/// Why `gemvHint8Multi3PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
+pub fn refusalGemvHint8Multi3PreRotatedNsg(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    nsg: c_int,
+) ?[]const u8 {
+    return hint8_gemv.refusalPreRotatedMulti3Nsg(x0, x1, x2, wq, ws, n0, n01, out, nsg);
+}
+
+/// Multi-input pre-rotated HINT8 GEMV over `x0 [0..n0)`, `x1 [n0..n01)`, `x2 [n01..N)` with explicit `NSG` (`2` or `4`;
+/// any other value is refused by name).
 pub fn gemvHint8Multi3PreRotatedWithOptsNsg(
     x0: mlx.mlx_array,
     x1: mlx.mlx_array,
