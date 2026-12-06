@@ -389,9 +389,11 @@ The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer bui
 root module. So a consumer can also call the functions of `turbonax.suite` from its own tests.
 
 `zig build test` in this repository runs the tests that need no MLX. They cover the table's choice rule, the host
-references, the kernel digests, and the int8 formats' oracle (`w8a8_block_f64`). The oracle test checks `HINT8`, the
-names, the rotation's known answers and the quantizers' bounds. It also checks the folds against their exact sums,
-and three plants that must fail.
+references, the kernel digests, the int8 formats' oracle (`w8a8_block_f64`), and the HINT8 GEMV's float64 reference
+(`hint8_gemv_f64`). The oracle test checks `HINT8`, the names, the rotation's known answers and the quantizers'
+bounds. It also checks the folds against their exact sums, and three plants that must fail. The GEMV reference test
+checks that the rotated float64 product equals the unrotated one for `HINT8` weights at six K, that the f32 rotation
+stays within 1e-5 of it, and that planted sign, scale and K-index errors fail.
 
 The digest test checks `src/digests.txt`, the sha256 of every .metal file under `src/`. It fails when a kernel text
 changes without its line, or when a .metal file has no line.
@@ -406,10 +408,9 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits; a plant (x rows one late) |
 | `gpu-nax: quantizeI8: ...` | `HINT8` and every benchmark arm's quantizer at K 1,152, 2,304 and 3,072, both sides, bf16 and f32 in: the oracle's codes and scales bit for bit; a plant (the reference unrotated); the refusals |
 | `gpu-nax: gemmI8Block: ...` | `HINT8` (`B256F`) and every `B` and `B/R` fold (b 32, 64, 128, 256) on every block candidate, full and edge tiles and one row: the oracle's bits; plants (x rows one late, the next block's scales); the refusals |
-| `gpu-nax: hint8_gemv` | `gemvHint8` against float64 at M 1, 4 and 8 (plus 3, 7 and 16), K 64 to 3,072, N 1 to 8,600, bf16 and f32 in, bf16, f16 and f32 out, block and row scales; Multi3 at NSG 2 against NSG 4; plants and refusals |
+| `gpu-nax: hint8_gemv` | `gemvHint8` against float64 at M 1, 4 and 8 (plus 3, 7 and 16), K 64 to 3,072, N 1 to 8,600, bf16 and f32 in, bf16, f16 and f32 out, block and row scales; the single-input GEMV and Multi3 at NSG 2 against NSG 4 bit for bit (single input also against float64, M 1 to 16); plants and refusals |
 | `gpu-nax: rotateHint8 (...)` | `rotateHint8` at M 1, 8 and 64, K 1,152 (H 64) and 2,304 (H 256), bf16 and f32 in and out; a refusal |
 | `gpu-nax: hint8_nax_narrow: ...` | `quantizeActSmallM` against its oracle bit for bit (M 1 to 32, K 256 to 3,072); `gemmI8Narrow` against `foldNarrowRowMajor` bit for bit and float64 within 3% relative l2, RF and B256F, BN 32 and 64, NSG 2 and 4; plants and refusals |
-| `hint8_gemv: f64 reference and orthogonality oracle` | host only: the rotated float64 product equals the unrotated one for `HINT8` weights at six K |
 | `gpu-nax: gather: ...` (14) | the gathers' tests as mlx-serve ran them: bit for bit against MLX's gather and the composed projections, every fp4 code, NaN rows, the per-expert scales, the staged schedule, a planted plan mismatch, the planner, the canary latch |
 | `gpu-nax: gather: ... float64 ...` (2), `gpu-nax: gather_fp4_f64: ...` (3) | the gathers against float64 on every format, and at DeepSeek-V4.1's served shapes in NVFP4 and MXFP4; plants |
 | `gpu-nax: qmv_nax2`, `lane_qmm`, `qmm_int8`, `lane_attn`, `int8_attn`, `nax_attention`, `qkv_mpp`, `decoded_gather` | each moved module's own tests, by name, as mlx-serve ran them |
@@ -437,7 +438,8 @@ The correctness tests of the dense GEMMs use these bounds:
 | `src/w8a8/w8a8_block_f64.zig` | the int8 formats' host oracle and study |
 | `src/w8a8/hint8_gemv.zig`, `hint8_gemv.metal` | the HINT8 rotation and decode GEMV |
 | `src/w8a8/hint8_nax_narrow.metal` | `gemmI8Narrow` (`NARROW_OP` 1) and `quantizeActSmallM` (`NARROW_OP` 2) |
-| `src/w8a8/hint8_gemv_test.zig` | the host oracle and GPU tests of `hint8_gemv` |
+| `src/w8a8/hint8_gemv_f64.zig` | the HINT8 GEMV's float64 reference and its MLX-free test |
+| `src/w8a8/hint8_gemv_test.zig` | the GPU tests of `hint8_gemv` |
 | `src/batched/` | the batched GEMM over strided views (`batched.zig`, `bmm.metal`) and its float64 test (`batched_f64.zig`) |
 | `src/gather/` | the gathered MoE GEMMs (`gather.zig`, seven .metal files) and their float64 tests (`reference.zig`, `reference_fp4.zig`) |
 | `src/mlx_gemm/`, `src/narrow/`, `src/decoded_gather/`, `src/linear/`, `src/qmm/`, `src/attention/`, `src/dit/` | the modules moved from mlx-serve (see "Other kernels moved from mlx-serve") and their float64 tests |

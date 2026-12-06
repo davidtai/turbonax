@@ -1,6 +1,6 @@
-//! Host oracle and GPU correctness tests for `hint8_gemv`: vector Hadamard rotation (`rotateHint8*`),
-//! HINT8 decode GEMV (`gemvHint8*`, single & Multi3), small-M quantizer (`quantizeActSmallM`), and narrow
-//! M=1..32 INT8xINT8 NAX GEMM (`gemmI8Narrow*`).
+//! GPU correctness tests for `hint8_gemv`: vector Hadamard rotation (`rotateHint8*`), HINT8 decode GEMV
+//! (`gemvHint8*`, single and Multi3, NSG 2 and 4), small-M quantizer (`quantizeActSmallM`), and narrow M=1..32
+//! INT8xINT8 NAX GEMM (`gemmI8Narrow*`). The GEMV's float64 reference is MLX-free, in `hint8_gemv_f64.zig`.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -9,273 +9,14 @@ const bf64 = @import("w8a8_block_f64.zig");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const gv = @import("hint8_gemv.zig");
+const ref = @import("hint8_gemv_f64.zig");
+const fillNormalBf16F32 = ref.fillNormalBf16F32;
+const RefVals = ref.RefVals;
+const computeF64Ref = ref.computeF64Ref;
+const relL2 = ref.relL2;
 
 fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     std.debug.print("[mlx] {s}\n", .{std.mem.span(text)});
-}
-
-fn fwht64(row: []f64, h: u32) void {
-    const hh: usize = h;
-    var base: usize = 0;
-    while (base < row.len) : (base += hh) {
-        const blk = row[base..][0..hh];
-        var bit: usize = 1;
-        while (bit < hh) : (bit <<= 1) {
-            for (0..hh) |idx| {
-                if (idx & bit != 0) continue;
-                const p = blk[idx];
-                const r = blk[idx + bit];
-                blk[idx] = p + r;
-                blk[idx + bit] = p - r;
-            }
-        }
-    }
-    const c = 1.0 / @sqrt(@as(f64, @floatFromInt(h)));
-    for (row) |*v| v.* *= c;
-}
-
-/// Forward H_h * D in float64.
-fn rotateRowF64(row: []f64, h: u32, with_signs: bool) void {
-    if (with_signs) {
-        for (row, 0..) |*v, idx| v.* *= bf64.sign(idx);
-    }
-    fwht64(row, h);
-}
-
-/// Inverse (H_h * D)^T = D * H_h in float64.
-fn unrotateRowF64(row: []f64, h: u32) void {
-    fwht64(row, h);
-    for (row, 0..) |*v, idx| v.* *= bf64.sign(idx);
-}
-
-fn fillNormalBf16F32(buf: []f32, seed: u64, as_bf16: bool) void {
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rng = prng.random();
-    for (buf) |*v| {
-        const val = rng.floatNorm(f32);
-        v.* = if (as_bf16) host.bf16Value(host.bf16Bits(val)) else val;
-    }
-}
-
-const RefVals = struct {
-    ref: []f64,
-    mag: []f64,
-
-    fn deinit(rv: *RefVals, a: std.mem.Allocator) void {
-        a.free(rv.ref);
-        a.free(rv.mag);
-    }
-};
-
-fn computeF64Ref(a: std.mem.Allocator, f: bf64.Format, x_vals: []const f32, m: usize, wq: *const bf64.Quant) !RefVals {
-    const k = wq.k;
-    const n = wq.rows;
-    const ref = try a.alloc(f64, m * n);
-    errdefer a.free(ref);
-    const mag = try a.alloc(f64, m * n);
-    errdefer a.free(mag);
-    const x_rot = try a.alloc(f64, m * k);
-    defer a.free(x_rot);
-    for (0..m) |mi| {
-        const dst = x_rot[mi * k ..][0..k];
-        const src = x_vals[mi * k ..][0..k];
-        for (dst, src) |*d, v| d.* = v;
-        rotateRowF64(dst, f.h, true);
-    }
-    const nb = wq.nb;
-    const bsize = wq.b;
-    const V = 8;
-    for (0..m) |mi| {
-        const xr = x_rot[mi * k ..][0..k];
-        for (0..n) |ni| {
-            const wr = wq.q[ni * k ..][0..k];
-            var acc: f64 = 0;
-            var msum: f64 = 0;
-            for (0..nb) |bi| {
-                const ws_val: f64 = wq.scaleAt(ni, bi);
-                var bacc: @Vector(V, f64) = @splat(0);
-                var bmag: @Vector(V, f64) = @splat(0);
-                var c: usize = 0;
-                const off = bi * bsize;
-                while (c + V <= bsize) : (c += V) {
-                    const xv: @Vector(V, f64) = xr[off + c ..][0..V].*;
-                    const qv: @Vector(V, i8) = wr[off + c ..][0..V].*;
-                    var wv: @Vector(V, f64) = undefined;
-                    inline for (0..V) |vi| wv[vi] = @floatFromInt(qv[vi]);
-                    const prod = xv * wv;
-                    bacc += prod;
-                    bmag += @abs(prod);
-                }
-                acc += @reduce(.Add, bacc) * ws_val;
-                msum += @reduce(.Add, bmag) * @abs(ws_val);
-            }
-            ref[mi * n + ni] = acc;
-            mag[mi * n + ni] = msum;
-        }
-    }
-    return .{ .ref = ref, .mag = mag };
-}
-
-fn relL2(got: []const f64, ref: []const f64) f64 {
-    var err_sq: f64 = 0;
-    var ref_sq: f64 = 0;
-    for (got, ref) |g, r| {
-        const d = g - r;
-        err_sq += d * d;
-        ref_sq += r * r;
-    }
-    return if (ref_sq > 0) @sqrt(err_sq / ref_sq) else @sqrt(err_sq);
-}
-
-pub fn hostOracle() !void {
-    const ta = std.testing.allocator;
-    const ks = [_]usize{ 64, 128, 256, 1152, 2304, 3072 };
-    const m: usize = 4;
-    const n: usize = 8;
-
-    for (ks, 0..) |k, ki| {
-        const f = bf64.Format.hint8(k) orelse return error.InvalidHint8K;
-        const x_vals = try ta.alloc(f32, m * k);
-        defer ta.free(x_vals);
-        const w_orig = try ta.alloc(f32, n * k);
-        defer ta.free(w_orig);
-        fillNormalBf16F32(x_vals, 0xA100 + ki, true);
-        fillNormalBf16F32(w_orig, 0xB200 + ki, false);
-
-        var wq = try bf64.quantize(ta, f, .w, w_orig, n, k, true);
-        defer wq.deinit(ta);
-
-        // Unrotated dequantized weight in f64: D * H_h * (s_w * q_w).
-        const w_deq = try ta.alloc(f64, n * k);
-        defer ta.free(w_deq);
-        for (0..n) |ni| {
-            const row_deq = w_deq[ni * k ..][0..k];
-            for (0..k) |ci| {
-                const bi = ci / wq.b;
-                row_deq[ci] = @as(f64, @floatFromInt(wq.q[ni * k + ci])) * wq.scaleAt(ni, bi);
-            }
-            unrotateRowF64(row_deq, f.h);
-        }
-
-        const dot_unrot = try ta.alloc(f64, m * n);
-        defer ta.free(dot_unrot);
-        const dot_orig = try ta.alloc(f64, m * n);
-        defer ta.free(dot_orig);
-        for (0..m) |mi| {
-            for (0..n) |ni| {
-                var s_deq: f64 = 0;
-                var s_orig: f64 = 0;
-                for (0..k) |ci| {
-                    const xv: f64 = x_vals[mi * k + ci];
-                    s_deq += xv * w_deq[ni * k + ci];
-                    s_orig += xv * @as(f64, w_orig[ni * k + ci]);
-                }
-                dot_unrot[mi * n + ni] = s_deq;
-                dot_orig[mi * n + ni] = s_orig;
-            }
-        }
-
-        // Exact f64 rotated dot product: (H_h D x) . (s_w * q_w).
-        var rv_f64 = try computeF64Ref(ta, f, x_vals, m, &wq);
-        defer rv_f64.deinit(ta);
-        try std.testing.expect(relL2(rv_f64.ref, dot_unrot) < 1e-12);
-
-        // f32 rotated dot product (matching kernel's f32 rotation precision).
-        const dot_rot_f32 = try ta.alloc(f64, m * n);
-        defer ta.free(dot_rot_f32);
-        const x_rot32 = try ta.alloc(f32, k);
-        defer ta.free(x_rot32);
-        for (0..m) |mi| {
-            @memcpy(x_rot32, x_vals[mi * k ..][0..k]);
-            bf64.rotateRow(x_rot32, f.h);
-            for (0..n) |ni| {
-                var acc: f64 = 0;
-                for (0..wq.nb) |bi| {
-                    var bsum: f64 = 0;
-                    const off = bi * wq.b;
-                    for (0..wq.b) |ci| {
-                        bsum += @as(f64, x_rot32[off + ci]) * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
-                    }
-                    acc += bsum * wq.scaleAt(ni, bi);
-                }
-                dot_rot_f32[mi * n + ni] = acc;
-            }
-        }
-        try std.testing.expect(relL2(dot_rot_f32, dot_unrot) < 1e-5);
-        try std.testing.expect(relL2(dot_rot_f32, dot_orig) < 0.02);
-
-        // Planted corruptions at K = 2304 (block-scaled) and K = 128 (row-scaled).
-        if (k == 2304 or k == 128) {
-            const bad = try ta.alloc(f64, m * n);
-            defer ta.free(bad);
-
-            // 1. Planted sign corruption: drop splitmix64 signs on x rotation.
-            const x_nosign = try ta.alloc(f64, k);
-            defer ta.free(x_nosign);
-            for (0..m) |mi| {
-                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
-                rotateRowF64(x_nosign, f.h, false);
-                for (0..n) |ni| {
-                    var acc: f64 = 0;
-                    for (0..wq.nb) |bi| {
-                        var bsum: f64 = 0;
-                        const off = bi * wq.b;
-                        for (0..wq.b) |ci| bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
-                        acc += bsum * wq.scaleAt(ni, bi);
-                    }
-                    bad[mi * n + ni] = acc;
-                }
-            }
-            try std.testing.expect(relL2(bad, dot_unrot) > 0.5);
-
-            // 2. Planted scale corruption: wrong block / row scale index.
-            for (0..m) |mi| {
-                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
-                rotateRowF64(x_nosign, f.h, true);
-                for (0..n) |ni| {
-                    var acc: f64 = 0;
-                    for (0..wq.nb) |bi| {
-                        var bsum: f64 = 0;
-                        const off = bi * wq.b;
-                        for (0..wq.b) |ci| bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + off + ci]));
-                        const wrong_s = if (wq.nb > 1) wq.scaleAt(ni, (bi + 1) % wq.nb) else wq.scaleAt((ni + 1) % n, 0);
-                        acc += bsum * wrong_s;
-                    }
-                    bad[mi * n + ni] = acc;
-                }
-            }
-            try std.testing.expect(relL2(bad, dot_unrot) > 0.1);
-
-            // 3. Planted off-by-one corruption in wq K indexing.
-            for (0..m) |mi| {
-                for (0..k) |ci| x_nosign[ci] = x_vals[mi * k + ci];
-                rotateRowF64(x_nosign, f.h, true);
-                for (0..n) |ni| {
-                    var acc: f64 = 0;
-                    for (0..wq.nb) |bi| {
-                        var bsum: f64 = 0;
-                        const off = bi * wq.b;
-                        for (0..wq.b) |ci| {
-                            const shifted = (off + ci + 1) % k;
-                            bsum += x_nosign[off + ci] * @as(f64, @floatFromInt(wq.q[ni * k + shifted]));
-                        }
-                        acc += bsum * wq.scaleAt(ni, bi);
-                    }
-                    bad[mi * n + ni] = acc;
-                }
-            }
-            try std.testing.expect(relL2(bad, dot_unrot) > 0.5);
-        }
-    }
-
-    const rf_fmt = bf64.Format.hint8(2304).?;
-    for ([_]c_int{ 1, 2, 3 }) |m_small| {
-        try std.testing.expectEqual(@as(c_int, 256), gv.resolveRowBBlk(rf_fmt, m_small, 2304, true));
-    }
-    for ([_]c_int{ 4, 5, 7, 8 }) |m_med| {
-        try std.testing.expectEqual(@as(c_int, 128), gv.resolveRowBBlk(rf_fmt, m_med, 2304, true));
-        try std.testing.expectEqual(@as(c_int, 256), gv.resolveRowBBlk(rf_fmt, m_med, 2304, false));
-    }
 }
 
 const Metrics = struct {
@@ -634,6 +375,62 @@ fn checkMulti3NsgCase(
     return bad == 0;
 }
 
+/// `gemvHint8PreRotatedWithOptsNsg` at NSG 2 against float64 (relative l2; with an f32 `x_rot`, also every output
+/// within the bound of `evalMetrics`), and bit for bit against NSG 4 and the default `gemvHint8PreRotated`: NSG only
+/// assigns output rows to SIMD groups.
+fn checkSingleNsgCase(m: usize, n: usize, k: usize, x_f32: bool, force_row: bool, out_dt: mlx.mlx_dtype, seed: u64, s: mlx.mlx_stream) !bool {
+    const a = std.heap.c_allocator;
+    const f = if (force_row) (bf64.Format.hint8Row(k) orelse return error.InvalidHint8K) else (bf64.Format.hint8(k) orelse return error.InvalidHint8K);
+    const x_vals = try a.alloc(f32, m * k);
+    defer a.free(x_vals);
+    const w_orig = try a.alloc(f32, n * k);
+    defer a.free(w_orig);
+    fillNormalBf16F32(x_vals, seed, !x_f32);
+    fillNormalBf16F32(w_orig, seed + 1, false);
+
+    var wq = try bf64.quantize(a, f, .w, w_orig, n, k, true);
+    defer wq.deinit(a);
+    var rv = try computeF64Ref(a, f, x_vals, m, &wq);
+    defer rv.deinit(a);
+
+    const x_arr = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_arr);
+    const x_rot = try gv.rotateHint8XWithDtype(x_arr, if (x_f32) .float32 else .bfloat16, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq.q), n, k);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_arr = if (f.scale == .row)
+        mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{@intCast(n)}, 1, .float32)
+    else
+        mlx.mlx_array_new_data(wq.s.ptr, &[_]c_int{ @intCast(wq.nb), @intCast(n) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const y2 = try gv.gemvHint8PreRotatedWithOptsNsg(x_rot, w_arr, ws_arr, out_dt, 2, s);
+    defer _ = mlx.mlx_array_free(y2);
+    const y4 = try gv.gemvHint8PreRotatedWithOptsNsg(x_rot, w_arr, ws_arr, out_dt, 4, s);
+    defer _ = mlx.mlx_array_free(y4);
+    const yd = try gv.gemvHint8PreRotated(x_rot, w_arr, ws_arr, out_dt, s);
+    defer _ = mlx.mlx_array_free(yd);
+    try mlx.check(mlx.mlx_array_eval(y2));
+    try mlx.check(mlx.mlx_array_eval(y4));
+    try mlx.check(mlx.mlx_array_eval(yd));
+
+    var bad: usize = 0;
+    for (0..m * n) |idx| {
+        const v2 = arrays.outAt(y2, out_dt, idx);
+        if (v2 != arrays.outAt(y4, out_dt, idx) or v2 != arrays.outAt(yd, out_dt, idx)) bad += 1;
+    }
+    const met = evalMetrics(y2, out_dt, &rv, k);
+    const l2_lim: f64 = if (out_dt == .float32 and x_f32) 1e-4 else 5e-3;
+    const pass = bad == 0 and (!x_f32 or met.bound_misses == 0) and met.rel_l2 <= l2_lim;
+    if (!pass) {
+        std.debug.print("gpu-nax hint8_gemv nsg2 m={d} n={d} k={d} f32={} row={}: {d} differ from NSG 4, rel_l2={e:.3}, misses={d}/{d} -> FAIL\n", .{
+            m, n, k, x_f32, force_row, bad, met.rel_l2, met.bound_misses, met.count,
+        });
+    }
+    return pass;
+}
+
 pub fn gemvHint8Correctness() !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     mlx.mlx_set_error_handler(errHandler, null, null);
@@ -678,7 +475,13 @@ pub fn gemvHint8Correctness() !void {
         ok = (try checkMulti3NsgCase(m, 200, 53, 131, 2304, false, true, .bfloat16, 0x7200 + m, s)) and ok;
         ok = (try checkMulti3NsgCase(m, 192, 64, 128, 256, true, true, .float32, 0x7300 + m, s)) and ok;
     }
-    std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals + multi3_nsg -> {s}\n", .{
+    for ([_]usize{ 1, 3, 4, 7, 8, 16 }) |m| {
+        ok = (try checkSingleNsgCase(m, 200, 2304, false, true, .bfloat16, 0x7400 + m, s)) and ok;
+        ok = (try checkSingleNsgCase(m, 1088, 2304, false, false, .bfloat16, 0x7500 + m, s)) and ok;
+        ok = (try checkSingleNsgCase(m, 200, 1152, true, true, .float32, 0x7600 + m, s)) and ok;
+        ok = (try checkSingleNsgCase(m, 64, 3072, true, false, .float32, 0x7700 + m, s)) and ok;
+    }
+    std.debug.print("gpu-nax hint8_gemv: {d} grid cases + f32/M=16/edge + plants/refusals + multi3_nsg + single_nsg2 -> {s}\n", .{
         idx, if (ok) "ok" else "FAIL",
     });
     try std.testing.expect(ok);
