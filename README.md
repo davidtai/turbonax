@@ -136,7 +136,9 @@ The entry points in `src/w8a8/hint8_gemv.zig`, also exported from `root.zig`, ar
 
 The rotation runs in f32 (`src/w8a8/hint8_gemv.metal`, `HINT8_STEP` 1). The GEMV (`HINT8_STEP` 2, and 5 for Multi3)
 reads `x_rot` as bf16 or f32 and accumulates in f32. Row-scaled weights with a 256-value format block use a 128-value
-inner block at M ≥ 4 (`resolveRowBBlk`). That choice changes only the f32 sum order.
+inner block at M ≥ 4 (`resolveRowBBlk`), for occupancy. The inner block sets the f32 sum order of each row, so on those
+weights the same row can give different output bits at M ≤ 3 and at M ≥ 4. Block-scaled weights keep the format's
+block at every M.
 
 ### The narrow GEMM and the small-M quantizer (`gemmI8Narrow`, `quantizeActSmallM`)
 
