@@ -7,22 +7,22 @@
 //! capacity, validity and coordinates (src/mpp_layout.metal, through the header's own TNX_FOR_HELD), and the host
 //! checks:
 //!   1. the used elements are exactly the op's BM x BN outputs, each once (unused elements below the capacity are
-//!      allowed and counted as spare: the 32-simdgroup int8 ops have them at some heights);
+//!      allowed and counted as spare: some 32-simdgroup int8 op shapes have them);
 //!   2. the capacity fits the kernel's CAP-sized arrays where it has them (else the kernel would poison its outputs);
 //!   3. a second destination of another element type of the same op (the kernels' T or f32 copy of the int32 sums,
 //!      indexed by the same i) has the same map;
 //!   4. the hand-coded layouts are MPP's: w8a8's SwiGLU epilogue (elements 4j .. 4j + 3 are four adjacent columns of
-//!      one row from a multiple of 4), and the one-simdgroup 16 x 32 x 16 fragments (BaseNAXFrag's map, which the
-//!      sparse attention and the int8 MoE kernels of the glm53 plugin hard-code: left, right and destination, bf16 and
-//!      int8);
+//!      one row from a multiple of 4), and the one-simdgroup 16 x 32 x 16 fragments (BaseNAXFrag's map, which a
+//!      consumer's hand-written one-simdgroup kernels may hard-code: left, right and destination, bf16 and int8);
 //! and four plants must fail: a duplicated coordinate, a capacity bound one too small, the SwiGLU layout one column
 //! late, and the fragment layout with its row and column lane bits swapped.
 //!
 //! The ops: the 40 gemm candidates (int8 and bf16; tune.candidates), the block-fold tiles (tune.block_candidates at
 //! b 32, 64, 128, 256), the batched GEMM's (tune.candidates and tune.bmm_rows, both weight layouts), w8a8's two tiles,
-//! hint8_nax_narrow's 16x32 / 16x64 single-simdgroup tiles, lane_qmm's COOP tile (16 and 32 rows, groups 32, 64, 128),
-//! and mlx-serve core's int8 expert and trunk GEMMs (w8a8_gqmm_coop's 8-, 16- and 32-simdgroup run heights,
-//! w8a8_ik's two tiles), with their CAP.
+//! hint8_nax_narrow's tiles (BM 16 single-simdgroup at BN 32, 64, 128; BM 32 and 64 at 2 or 4 simdgroups) and
+//! lane_qmm's COOP tile (16 and 32 rows, groups 32, 64, 128), with their CAP. Not covered: w8a8_fold's (block mode 3)
+//! one-simdgroup ops at hand coordinates and the hand-coded left-operand layouts of hint8_nax_narrow's BM 16 tile; the
+//! kernels of the other modules (gather, attention, qmm_int8, qmv_nax2) keep their own correctness tests.
 
 const std = @import("std");
 const sdk = @import("sdk");
@@ -132,17 +132,6 @@ pub fn launched(l: *List) void {
         l.add(.{ .who = "w8a8", .bm = bm, .bn = @divExact(8192, bm), .bk = 64, .nsg = 4, .macc = true, .types = .i8_i32, .dt2 = t2, .cap = 64, .hand = .swiglu4 });
     for ([_]c_int{ 1, 2 }) |tmr| for ([_]c_int{ 32, 64, 128 }) |gs|
         l.add(.{ .who = "lane_qmm coop", .bm = 16 * tmr, .bn = 64, .bk = gs, .nsg = 2, .types = .bf16_u4_f32, .cap = 16 * tmr });
-    // mlx-serve core's int8 GEMMs (w8a8_gqmm_coop.metal, w8a8_ik_gemm.metal): int8 x int8 -> int32, multiply.
-    var mr: c_int = 64;
-    while (mr <= 512) : (mr += 64) {
-        if (mr <= 256) l.add(.{ .who = "core coop R form (BM 256)", .bm = mr, .bn = 128, .bk = 64, .nsg = 32, .types = .i8_i32, .cap = 32 });
-        l.add(.{ .who = "core coop R form (BM 512)", .bm = mr, .bn = 128, .bk = 32, .nsg = 32, .types = .i8_i32, .cap = 64 });
-    }
-    for ([_]c_int{ 32, 64, 96, 128 }) |h| l.add(.{ .who = "core coop G90", .bm = h, .bn = 128, .bk = 64, .nsg = 16, .types = .i8_i32, .cap = 32 });
-    for ([_]c_int{ 64, 128 }) |bm| for ([_]c_int{ 64, 128 }) |fg|
-        l.add(.{ .who = "core coop 8 SG", .bm = bm, .bn = 128, .bk = fg, .nsg = 8, .types = .i8_i32, .cap = @divExact(bm * 128, 256) });
-    l.add(.{ .who = "core w8a8_ik TBN 64", .bm = 256, .bn = 64, .bk = 128, .nsg = 16, .types = .i8_i32, .cap = 32 });
-    l.add(.{ .who = "core w8a8_ik TBN 128", .bm = 256, .bn = 128, .bk = 128, .nsg = 32, .types = .i8_i32, .cap = 32 });
     for ([_]c_int{ 32, 64, 128 }) |bn| {
         l.add(.{ .who = "hint8_nax_narrow", .bm = 16, .bn = bn, .bk = 32, .nsg = 0, .macc = true, .types = .i8_i32, .cap = @divExact(16 * bn, 32) });
     }
@@ -300,7 +289,7 @@ fn swiglu4(p: []const i32, threads: usize, late: bool) bool {
     return true;
 }
 
-/// BaseNAXFrag's 16 x 32 x 16 map (glm53's dsa_sparse_nax.metal and moe_i8 kernels): for lane `lane`, slot `s` of
+/// BaseNAXFrag's 16 x 32 x 16 map: for lane `lane`, slot `s` of
 /// record `o` (0 left, 1 right, 2 destination), the (row, column) of the operand as the kernel reads it: left (m, k);
 /// right transposed (QK: n key, k dim) or not (PV: k key, n dim); destination (m, n). `swap` exchanges the lane's row
 /// and column bits (the plant).
@@ -399,7 +388,7 @@ pub fn testLayouts() !void {
         }
     }
 
-    // The one-simdgroup 16 x 32 x 16 fragments (BaseNAXFrag; glm53's served QK and PV, its int8 MoE): left, right and
+    // The one-simdgroup 16 x 32 x 16 fragments (BaseNAXFrag; QK, PV and int8 forms): left, right and
     // destination against the hand map; the int8 map equals the bf16 one; the wider forms' destinations counted.
     const qk: Op = .{ .who = "1-SG QK", .bm = 16, .bn = 32, .bk = 16, .nsg = 0, .trans_r = true, .relaxed = true, .macc = true, .types = .bf16_f32 };
     const pv: Op = .{ .who = "1-SG PV", .bm = 16, .bn = 32, .bk = 16, .nsg = 0, .trans_r = false, .relaxed = true, .macc = true, .types = .half_bf16_f32 };
