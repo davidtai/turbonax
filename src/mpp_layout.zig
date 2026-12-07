@@ -118,6 +118,7 @@ pub const List = struct {
 pub fn launched(l: *List) void {
     for (tune.candidates) |c| l.tile("gemm int8", c, .i8_i32, true);
     for (tune.candidates) |c| l.tile("gemm bf16", c, .bf16_f32, true);
+    for (tune.rows) |r| l.tile("gemm table", r.cfg, if (r.kind == .int8) .i8_i32 else .bf16_f32, true);
     for (tune.block_candidates) |c| {
         if (c.mode != 2) continue; // mode 3 (w8a8_fold) runs one-simdgroup 16 x 64 x 32 ops at hand coordinates
         for ([_]c_int{ 32, 64, 128, 256 }) |fb| for ([_][]const u8{ "float", "bfloat", "half" }) |t2|
@@ -142,8 +143,34 @@ pub fn launched(l: *List) void {
         l.add(.{ .who = "core coop 8 SG", .bm = bm, .bn = 128, .bk = fg, .nsg = 8, .types = .i8_i32, .cap = @divExact(bm * 128, 256) });
     l.add(.{ .who = "core w8a8_ik TBN 64", .bm = 256, .bn = 64, .bk = 128, .nsg = 16, .types = .i8_i32, .cap = 32 });
     l.add(.{ .who = "core w8a8_ik TBN 128", .bm = 256, .bn = 128, .bk = 128, .nsg = 32, .types = .i8_i32, .cap = 32 });
-    for ([_]c_int{ 32, 64 }) |bn| {
+    for ([_]c_int{ 32, 64, 128 }) |bn| {
         l.add(.{ .who = "hint8_nax_narrow", .bm = 16, .bn = bn, .bk = 32, .nsg = 0, .macc = true, .types = .i8_i32, .cap = @divExact(16 * bn, 32) });
+    }
+    for ([_]c_int{ 32, 64 }) |bm| {
+        for ([_]c_int{ 32, 64, 128 }) |bn| {
+            for ([_]c_int{ 2, 4 }) |nsg| {
+                if (bm == 64 and bn == 128 and nsg == 2) continue;
+                const cap = @divExact(bm * bn, nsg * 32);
+                l.add(.{ .who = "hint8_nax_narrow b256f", .bm = bm, .bn = bn, .bk = 256, .nsg = nsg, .macc = false, .types = .i8_i32, .cap = cap });
+                for ([_][]const u8{ "bfloat", "half", "float" }) |t2| {
+                    l.add(.{ .who = "hint8_nax_narrow rf", .bm = bm, .bn = bn, .bk = 0, .nsg = nsg, .macc = false, .types = .i8_i32, .dt2 = t2, .cap = cap });
+                }
+            }
+        }
+    }
+    // w8a8_gather.metal (WG_OP=1/2/3 across WG_BM 16, 32, 64)
+    for ([_]c_int{ 32, 64 }) |bm| {
+        for ([_]c_int{ 64, 128 }) |bk| {
+            l.add(.{ .who = "w8a8_gather gu", .bm = bm, .bn = 128, .bk = bk, .nsg = 4, .macc = true, .types = .i8_i32, .cap = @divExact(bm * 128, 4 * 32) });
+        }
+    }
+    for ([_]bool{ false, true }) |macc| {
+        l.add(.{ .who = "w8a8_gather dn b64f/rf", .bm = 16, .bn = 64, .bk = 32, .nsg = 0, .macc = macc, .types = .i8_i32, .cap = 32 });
+    }
+    for ([_]c_int{ 32, 64 }) |bm| {
+        const cap = @divExact(bm * 64, 4 * 32);
+        l.add(.{ .who = "w8a8_gather dn b64f", .bm = bm, .bn = 64, .bk = 64, .nsg = 4, .macc = false, .types = .i8_i32, .cap = cap });
+        l.add(.{ .who = "w8a8_gather dn rf", .bm = bm, .bn = 64, .bk = 0, .nsg = 4, .macc = false, .types = .i8_i32, .cap = cap });
     }
 }
 
