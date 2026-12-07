@@ -74,9 +74,9 @@ fn dummyGs() !mlx.mlx_array {
 }
 
 /// Why `convertBank` refuses, or null: `w` [E, N, K / 8] (NVFP4) or [E, N, K / 4] u32, `sc` [E, N, K / 16] u8 e4m3
-/// (NVFP4), [E, N, K / 32] u8 ue8m0 (MXFP8) or [E, N, K / g] bf16, f16 or f32 (affine-8, `bi` the same or null); h 256
-/// or 64 dividing K. The retrofit definition (`pack/retrofit.zig`) covers 16-bit affine scales: with f32 scales q * s
-/// may round, so its bits are the kernel's, not the definition's.
+/// (NVFP4), [E, N, K / 32] u8 ue8m0 (MXFP8) or [E, N, K / g] bf16 or f16 (affine-8, `bi` the same or null); h 256
+/// or 64 dividing K. f32 affine scales are refused: the retrofit definition (`pack/retrofit.zig`) covers 16-bit affine
+/// scales only (with f32 scales q * s may round), and the standard refuses what the format does not define.
 pub fn refusalBank(src: BankSource, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ?mlx.mlx_array, k: c_int, h: c_int) ?[]const u8 {
     if (h != 256 and h != 64) return "h must be 256 or 64";
     if (k < h or @rem(k, h) != 0 or k > lib.max_k) return "K must be a multiple of h, up to 65536";
@@ -98,7 +98,8 @@ pub fn refusalBank(src: BankSource, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ?ml
             const g = @divExact(k, ss[2]);
             if (g < 16 or @rem(g, @divExact(h, 32)) != 0) return "affine-8: the group must be at least 16 and a multiple of h / 32";
             const dt = mlx.mlx_array_dtype(sc);
-            if (dt != .bfloat16 and dt != .float16 and dt != .float32) return "affine-8: sc must be bf16, f16 or f32";
+            if (dt == .float32) return "affine-8: f32 scales are outside the retrofit definition (16-bit scales only)";
+            if (dt != .bfloat16 and dt != .float16) return "affine-8: sc must be bf16 or f16";
             if (bi) |b| {
                 const bs = mlx.getShape(b);
                 if (bs.len != 3 or bs[0] != ss[0] or bs[1] != ss[1] or bs[2] != ss[2] or mlx.mlx_array_dtype(b) != dt) return "affine-8: bi must be sc's shape and dtype";
@@ -232,7 +233,7 @@ pub fn linearFormat(k: usize, layout: Layout) ?bf64.Format {
     };
 }
 
-/// Why `convertLinear` refuses, or null: `w` [N, K / 4] u32, `scales` [N, K / g] (bf16, f16 or f32 for affine-8; u8
+/// Why `convertLinear` refuses, or null: `w` [N, K / 4] u32, `scales` [N, K / g] (bf16 or f16 for affine-8, f32 refused; u8
 /// ue8m0 with g 32 for MXFP8), `biases` affine-8 only, `scales`' shape and dtype.
 pub fn refusalLinear(w: mlx.mlx_array, scales: mlx.mlx_array, biases: ?mlx.mlx_array, group_size: usize, mxfp8: bool, layout: Layout) ?[]const u8 {
     const ws = mlx.getShape(w);
@@ -247,8 +248,9 @@ pub fn refusalLinear(w: mlx.mlx_array, scales: mlx.mlx_array, biases: ?mlx.mlx_a
         if (group_size != 32 or mlx.mlx_array_dtype(scales) != .uint8) return "MXFP8: scales must be u8 ue8m0 with group 32";
         if (biases != null) return "MXFP8 takes no biases";
     } else switch (mlx.mlx_array_dtype(scales)) {
-        .bfloat16, .float16, .float32 => {},
-        else => return "affine-8: scales must be bf16, f16 or f32",
+        .bfloat16, .float16 => {},
+        .float32 => return "affine-8: f32 scales are outside the retrofit definition (16-bit scales only)",
+        else => return "affine-8: scales must be bf16 or f16",
     }
     const ss = mlx.getShape(scales);
     if (ss.len != 2 or ss[0] != ws[0] or @as(usize, @intCast(ss[1])) * group_size != cols) return "scales must be [N, K / g]";

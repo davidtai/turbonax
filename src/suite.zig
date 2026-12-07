@@ -1098,8 +1098,15 @@ pub fn convertCorrectness() !void {
         const g8 = convert.refusalBank(.affine8, fx.src.w, fx.src.sc, fx.src.bi, 1152, 64);
         const lin_g64 = convert.refusalLinear(mx.src.w, mx.src.sc, null, 64, true, .row);
         const lin_ok = convert.refusalLinear(mx.src.w, mx.src.sc, null, 32, true, .row);
-        std.debug.print("gpu-nax convert refusals: h 128: {s}; affine-8 g 8: {s}; MXFP8 linear g 64: {s}; MXFP8 linear g 32: {s}\n", .{ h128 orelse "TAKEN", g8 orelse "TAKEN", lin_g64 orelse "TAKEN", lin_ok orelse "taken" });
-        ok = h128 != null and g8 != null and lin_g64 != null and lin_ok == null and ok;
+        // f32 affine scales: outside the retrofit definition, refused by the bank and the linear converter.
+        var f32b = try Fixture.make(.affine8, &.{ 1, 4 }, 1152, 64, .float32, true, 0x7302);
+        defer f32b.free();
+        var f32l = try Fixture.make(.affine8, &.{4}, 1152, 64, .float32, false, 0x7303);
+        defer f32l.free();
+        const bank_f32 = convert.refusalBank(.affine8, f32b.src.w, f32b.src.sc, f32b.src.bi, 1152, 64);
+        const lin_f32 = convert.refusalLinear(f32l.src.w, f32l.src.sc, null, 64, false, .row);
+        std.debug.print("gpu-nax convert refusals: h 128: {s}; affine-8 g 8: {s}; MXFP8 linear g 64: {s}; MXFP8 linear g 32: {s}; affine-8 bank f32 scales: {s}; affine-8 linear f32 scales: {s}\n", .{ h128 orelse "TAKEN", g8 orelse "TAKEN", lin_g64 orelse "TAKEN", lin_ok orelse "taken", bank_f32 orelse "TAKEN", lin_f32 orelse "TAKEN" });
+        ok = h128 != null and g8 != null and lin_g64 != null and lin_ok == null and bank_f32 != null and lin_f32 != null and ok;
     }
     try std.testing.expect(ok);
 }
