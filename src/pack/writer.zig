@@ -1,15 +1,15 @@
-//! A `hint8-rf` pack's writer (the HINT8 standard's rules 20 to 24), MLX-free: the caller converts each tensor (its
+//! A `hint8-rf` pack's writer (docs/int8-formats.md, "The `hint8-rf` pack"), MLX-free: the caller converts each tensor (its
 //! codes and row scales, the source's rows) and names the source tensors each replaces; the writer does the rest.
 //!
 //!     var w = try Writer.init(gpa, src_dir, out_dir);       // reads the source's tensor list; checks out_dir
 //!     defer w.deinit();
 //!     try w.replaceLinear("model.layers.0.attn.q");          // drops .weight, .scales, .biases; refuses another sibling
-//!     try w.addShard("hint8-rf-000.safetensors", &tensors);  // the converted tensors, `<base>.weight` I8, `.scales` F32
+//!     try w.addShard("hint8-rf-000.safetensors", &tensors, &marker); // the converted tensors, `<base>.weight` I8, `.scales` F32
 //!     const done = try w.finish(256, &suffixes, source);     // copies every other tensor, writes the index, config.json
 //!
 //! - Never replaces or removes a file: every output is created new (`wbx`); an output folder inside the source, or one
 //!   that already holds a pack, is refused.
-//! - Every source tensor not replaced is copied byte for byte with its shard's `__metadata__` (rule 24); config.json is
+//! - Every source tensor not replaced is copied byte for byte with its shard's `__metadata__`; config.json is
 //!   the source's with the `hint8_quant` marker added after its last member (its `quantization_config` untouched).
 //! - The pack is whole only once its config.json is written (last).
 //! - A refusal returns `error.Hint8PackRefused` and prints why (`turbonax: pack writer: ...`).
@@ -51,6 +51,8 @@ pub const Writer = struct {
     names: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     /// The source tensors the HINT8-RF tensors replace.
     drop: std.StringHashMapUnmanaged(void) = .empty,
+    /// The HINT8-RF tensor names `addShard` has written.
+    added: std.StringHashMapUnmanaged(void) = .empty,
     out_names: std.ArrayList([]const u8) = .empty,
     out_shards: std.ArrayList([]const u8) = .empty,
     done: Written = .{},
@@ -117,7 +119,8 @@ pub const Writer = struct {
     }
 
     /// Writes `tensors` as the new shard `out_dir/name` (I8 `.weight`, F32 `.scales`), each checked as HINT8-RF by
-    /// rule 24 at its h (`h_of(base)`).
+    /// the pack's recognition rule at its marker h. Refuses a name that the source keeps (name what the tensor replaces
+    /// first: `replaceLinear` or `replaceExact`) or that an earlier shard wrote, so the index names each tensor once.
     pub fn addShard(w: *Writer, name: []const u8, tensors: []const RfTensor, marker: *const rf.Marker) !void {
         const a = w.allocator();
         const adds = try a.alloc(files.Add, 2 * tensors.len);
@@ -133,6 +136,11 @@ pub const Writer = struct {
             }
             adds[2 * i] = .{ .name = try std.fmt.allocPrint(a, "{s}.weight", .{t.base}), .dtype = "I8", .shape = t.codes_shape, .bytes = t.codes };
             adds[2 * i + 1] = .{ .name = try std.fmt.allocPrint(a, "{s}.scales", .{t.base}), .dtype = "F32", .shape = t.scales_shape, .bytes = t.scales };
+            for (adds[2 * i .. 2 * i + 2]) |ad| {
+                if (w.names.contains(ad.name) and !w.drop.contains(ad.name)) return refuse("{s}: the source keeps it; name what it replaces first", .{ad.name});
+                if (w.added.contains(ad.name)) return refuse("{s}: written twice", .{ad.name});
+                for (adds[0 .. 2 * i]) |prev| if (std.mem.eql(u8, prev.name, ad.name)) return refuse("{s}: written twice", .{ad.name});
+            }
         }
         const f = try files.createOut(a, w.out_dir, name);
         var closed = false;
@@ -143,6 +151,7 @@ pub const Writer = struct {
         const wr = try files.writeShard(a, @as(?files.FileIn, null), 0, .{}, &none, adds, f);
         closed = true;
         if (std.c.fclose(f.f) != 0) return error.Hint8PackWrite;
+        for (adds) |ad| try w.added.put(a, ad.name, {});
         const shard = try a.dupe(u8, name);
         for (wr.added) |n| {
             try w.out_names.append(a, n);
@@ -351,4 +360,11 @@ test "pack writer: a source written as a hint8-rf pack and read back: every kept
     try testing.expectError(error.Hint8PackRefused, w2.addShard("x.safetensors", &.{.{ .base = "m.l0.q", .codes = codes[0..192], .codes_shape = &.{ 2, 96 }, .scales = &scales, .scales_shape = &.{2} }}, &mk));
     // A source tensor that does not exist is refused.
     try testing.expectError(error.Hint8PackRefused, w2.replaceExact(&.{"m.l0.nope"}));
+    // A converted tensor whose source tensors are still kept is refused; once replaced, a second shard with the same
+    // tensor is refused, so the index names each tensor once.
+    const q_t = [_]RfTensor{.{ .base = "m.l0.q", .codes = codes, .codes_shape = &.{ 2, 128 }, .scales = &scales, .scales_shape = &.{2} }};
+    try testing.expectError(error.Hint8PackRefused, w2.addShard("y.safetensors", &q_t, &mk));
+    try w2.replaceLinear("m.l0.q");
+    try w2.addShard("y.safetensors", &q_t, &mk);
+    try testing.expectError(error.Hint8PackRefused, w2.addShard("z.safetensors", &q_t, &mk));
 }

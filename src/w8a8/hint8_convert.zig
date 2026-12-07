@@ -7,9 +7,9 @@
 //! - `convertLinear`: a linear `[N, K]` (8-bit affine or MXFP8) to `I8-H<h>-RF` (`.row`) or `I8-H<h>-B<b>F` (`.block`,
 //!   the HINT8 block format at K), `hint8_convert_linear.metal`.
 //!
-//! Each dequantizes a row by `pack/retrofit.zig`'s formulas (the standard's retrofit rows), then multiplies by the
-//! splitmix64 signs, runs the radix-2 FWHT and quantizes as the formats' quantizer does, so its codes and scales are
-//! `retrofit.reference`'s bit for bit (`suite.convertCorrectness`). Imports from the consumer's `sdk`: `mlx`.
+//! Each dequantizes a row by `pack/retrofit.zig`'s formulas (docs/int8-formats.md, "Retrofit sources"), then
+//! multiplies by the splitmix64 signs, runs the radix-2 FWHT and quantizes as the formats' quantizer does, so its codes
+//! and scales are `retrofit.reference`'s bit for bit (`suite.convertCorrectness`). Imports from the consumer's `sdk`: `mlx`.
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
@@ -76,7 +76,7 @@ fn dummyGs() !mlx.mlx_array {
 /// Why `convertBank` refuses, or null: `w` [E, N, K / 8] (NVFP4) or [E, N, K / 4] u32, `sc` [E, N, K / 16] u8 e4m3
 /// (NVFP4), [E, N, K / 32] u8 ue8m0 (MXFP8) or [E, N, K / g] bf16 or f16 (affine-8, `bi` the same or null); h 256
 /// or 64 dividing K. f32 affine scales are refused: the retrofit definition (`pack/retrofit.zig`) covers 16-bit affine
-/// scales only (with f32 scales q * s may round), and the standard refuses what the format does not define.
+/// scales only (with f32 scales q * s may round).
 pub fn refusalBank(src: BankSource, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ?mlx.mlx_array, k: c_int, h: c_int) ?[]const u8 {
     if (h != 256 and h != 64) return "h must be 256 or 64";
     if (k < h or @rem(k, h) != 0 or k > lib.max_k) return "K must be a multiple of h, up to 65536";
@@ -110,12 +110,18 @@ pub fn refusalBank(src: BankSource, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ?ml
 }
 
 /// An expert bank to `I8-H<h>-RF`: codes [E, N, K] int8, scales [E, N] f32 (lazy on `s`; the caller evaluates and
-/// frees). `nsg` overrides the SIMD groups a threadgroup (null: the kernel's own rule). A per-expert global scale of
-/// an NVFP4 source is not applied (it stays the source's multiplier). Refuses by name (`refusalBank`).
+/// frees). `nsg` overrides the SIMD groups a threadgroup, 1 to 32 (null: the kernel's own rule). A per-expert global
+/// scale of an NVFP4 source is not applied (it stays the source's multiplier). Refuses by name (`refusalBank`).
 pub fn convertBank(src: BankSource, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ?mlx.mlx_array, k: c_int, h: c_int, nsg: ?c_int, s: mlx.mlx_stream) !lib.QuantI8 {
     if (refusalBank(src, w, sc, bi, k, h)) |why| {
         std.debug.print("turbonax: convertBank refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
+    }
+    if (nsg) |g| {
+        if (g < 1 or g > 32) {
+            std.debug.print("turbonax: convertBank refused: nsg must be 1 to 32\n", .{});
+            return error.TurboNaxBadShape;
+        }
     }
     const sh = mlx.getShape(w);
     const n_exp = sh[0];
