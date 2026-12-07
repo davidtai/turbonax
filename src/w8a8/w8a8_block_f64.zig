@@ -1,7 +1,7 @@
 //! The int8 GEMM formats of docs/int8-formats.md on the host, to the bit, and their float64 study. MLX-free (std only),
 //! so `zig build test` runs `testFloat64` and any consumer can call `study` on its own operands.
 //!
-//! What it holds, in the standard's order:
+//! What it holds, in docs/int8-formats.md's order:
 //!   - the names: `Format` (`I8-H256-B256F`, `HINT8`), its code form (`i8_h256_b256f`), `Format.hint8(K)`,
 //!     `Format.hint8Row(K)`, `parse`, and the validity rule;
 //!   - the rotation H<h> (splitmix64 signs over all of K, radix-2 butterflies on bits 0 .. log2 h - 1, then one multiply
@@ -61,7 +61,7 @@ pub const Format = struct {
         return .{ .h = h, .scale = .row };
     }
 
-    /// The standard's family (1 row-scaled RF, 2 block-scaled B<b>F), 0 for split or unrotated variants.
+    /// The format's family (1 row-scaled RF, 2 block-scaled B<b>F), 0 for split or unrotated variants.
     pub fn family(f: Format) u8 {
         return switch (f.scale) {
             .row => if (f.h != 0) 1 else 0,
@@ -207,7 +207,7 @@ pub fn invSqrt(h: u32) f32 {
     return std.math.ldexp(rs2, -@divExact(l - 1, 2));
 }
 
-/// H<h> on one row of K values, in place, in f32 (the standard's three steps). h divides row.len.
+/// H<h> on one row of K values, in place, in f32 (docs/int8-formats.md's three steps). h divides row.len.
 pub fn rotateRow(row: []f32, h: u32) void {
     for (row, 0..) |*v, k| v.* *= sign(k);
     const hh: usize = h;

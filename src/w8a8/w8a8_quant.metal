@@ -4,7 +4,7 @@
 //   index bits 0 .. log2 H - 1 in that order, then one multiply by the f32 nearest 1/sqrt(H) (INVB, its bits);
 //   F: s = max(a / 127, 1e-20), q = clamp(rint(v * (1 / s))); a group is a row (B 0) or a K-block of B (32..256).
 // Outputs: q [M, K] int8; s: per block block-major [K / B, M] f32 (B > 0) or per row [M] f32 (B == 0). Divisions are
-// `precise::divide` (correctly rounded, as the standard requires).
+// `precise::divide` (correctly rounded, as docs/int8-formats.md requires).
 // Layout: the row in segments of SG = max(H, B, 32) values (B 0: max(H, 32)); SIMD group g takes segments g, g + 8, ...;
 // lane l holds a segment's values l * RR .. + RR - 1 (RR = SG / 32), so a rotation block and a scale block are lane
 // groups (32 H / SG and 32 B / SG lanes) and reduce by simd_max / simd_shuffle_xor inside them. Template ints: K, H, B, INVB.

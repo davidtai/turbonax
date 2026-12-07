@@ -130,7 +130,28 @@ and scales of those f32 values (`pack/retrofit.zig` `reference`).
   multiplier.
 - The e4m3 NaN codes (0x7F and 0xFF) are outside the definition.
 - With f32 affine scales, `q * s` can round, so the result can depend on whether the compiler fuses the multiply and
-  the add. The converters accept f32 scales, but the definition covers only 16-bit scales.
+  the add. The definition covers only 16-bit scales, and the converters refuse f32 scales.
+
+## The `hint8-rf` pack
+
+A `hint8-rf` pack is a model release whose converted tensors are stored as `I8-H<h>-RF` (`turbonax.pack`, MLX-free).
+
+- **Marker.** The pack's `config.json` is the source's `config.json` with a top-level `hint8_quant` object added after
+  its last member. It has `format` `"hint8-rf"`, `hadamard` (the default h), and `hadamard_by_suffix` (an object from
+  name suffix to h, for the tensors whose h differs). It also has the count of converted tensors and the source
+  release. A tensor's h is the value of the longest `hadamard_by_suffix` key that ends its base name at a `.` boundary,
+  else `hadamard`. Every h is 256 or 64. A marker with a `block_size` is refused. The source's `quantization_config`
+  is not changed.
+- **Recognition.** A converted tensor `<base>` is an I8 `<base>.weight` of shape [N, K] or [E, N, K] with an F32
+  `<base>.scales` of shape [N] or [E, N], and no other sibling. h divides K, and K is at most 133,144. The reader
+  decides this from dtypes and shapes alone. Every other tensor keeps its source form and is read by its source
+  format.
+- **Rows.** A converted tensor holds the source's N rows, unpadded. The loader pads where its kernels tile.
+- **Files.** Converted tensors go in shards of their own. Each source shard is rewritten without the tensors that the
+  converted tensors replace, and every other tensor is copied byte for byte, with the shard's `__metadata__`. The
+  index maps every tensor to its shard. `config.json` is written last, so a pack is whole only when it exists.
+- **Test vectors.** `pack/retrofit.zig` holds `I8-H256-RF` and `I8-H64-RF` rows with their codes, scales and digest.
+  `zig build test` checks them against the retrofit reference ("Retrofit sources").
 
 ## Conformance notes for existing consumers
 

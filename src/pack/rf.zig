@@ -1,13 +1,13 @@
-//! A `hint8-rf` pack's reader (the HINT8 standard's row-scaled form, `I8-H<h>-RF`): its marker and the one rule that
+//! A `hint8-rf` pack's reader (docs/int8-formats.md, "The `hint8-rf` pack"): its marker and the one rule that
 //! tells its tensors from the source's. MLX-free; `zig build test` runs its tests.
 //!
-//! - Marker (rules 21, 22): the top-level `hint8_quant` block with `format` "hint8-rf", `hadamard` the default h and
+//! - Marker: the top-level `hint8_quant` block with `format` "hint8-rf", `hadamard` the default h and
 //!   `hadamard_by_suffix` for the tensors whose h differs; a tensor's h is the value of the longest key that ends its
 //!   base name at a `.` boundary, else `hadamard`. h is 256 or 64; a `block_size` is refused.
-//! - Recognition (Schema v1, rule 24): a HINT8-RF tensor is an I8 `<base>.weight` ([N, K] or [E, N, K]) with an F32
+//! - Recognition: a HINT8-RF tensor is an I8 `<base>.weight` ([N, K] or [E, N, K]) with an F32
 //!   `<base>.scales` of [N] or [E, N] and no other sibling. Every other tensor keeps its source form and is read by
 //!   its source format.
-//! - Rows (rule 23): a HINT8-RF tensor holds the source's N rows, unpadded; the loader pads where its kernels tile.
+//! - Rows: a HINT8-RF tensor holds the source's N rows, unpadded; the loader pads where its kernels tile.
 const std = @import("std");
 
 pub const format = "hint8-rf";
@@ -59,7 +59,7 @@ pub const Parsed = union(enum) {
     refused: []const u8,
 };
 
-/// The marker of a pack's config.json root (rules 21, 22).
+/// The marker of a pack's config.json root.
 pub fn parse(root: std.json.ObjectMap) Parsed {
     const q = root.get("hint8_quant") orelse return .none;
     if (q != .object) return .none;
@@ -101,7 +101,7 @@ pub const Checked = union(enum) {
     refused: []const u8,
 };
 
-/// Rule 24's recognition and rules 22, 23's checks on one base: `w` its `.weight`, `s` its `.scales` (null = absent),
+/// The recognition, h and row checks on one base: `w` its `.weight`, `s` its `.scales` (null = absent),
 /// `other` = it has another sibling (`.biases`), `h` its marker h.
 pub fn check(w: Facts, s: ?Facts, other: bool, h: u32) Checked {
     if (!w.int8) return .source;

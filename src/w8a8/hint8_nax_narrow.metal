@@ -4,7 +4,7 @@
 // NARROW_OP == 1 / 3 (`gemmI8Narrow` / `gemmI8NarrowMulti3`, compiled with src/mpp.metal header):
 //   BM x BN (`BM = 16|32|64`, `BN = 32|64|128`) per threadgroup (`NSG = 2|4` simdgroups, default 4) using Apple NAX
 //   `matmul2d(16, BN, 32)` (`execution_simdgroup`) for `BM = 16` or `matmul2d(BM, BN, ...)` (`execution_simdgroups<NSG>`)
-//   for `BM = 32|64` (direct int8 x int8 -> int32, ZERO BF16 dequant, ZERO TG weight staging). Weight `B` is read
+//   for `BM = 32|64` (direct int8 x int8 -> int32, no bf16 dequantize, no threadgroup weight staging). Weight `B` is read
 //   directly from `device` `b_tensor`; activation rows M = 1..64 are bounds-checked (`live0`/`live1` or `rows`).
 //   Defines: NARROW_OP (1 or 3), IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), BM (16|32|64), BN (32|64|128), NSG (2 or 4).
 //   The host wrapper builds NSG 2 and 4 only (`refusalGemmI8NarrowWithOpts` refuses other values; `gemmI8Narrow`

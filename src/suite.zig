@@ -816,7 +816,7 @@ pub fn rotateHint8Correctness() !void {
     return lib.hint8_gemv.suite.rotateHint8Correctness();
 }
 
-/// Narrow M=1..32 INT8xINT8 NAX GEMM (`gemmI8Narrow`) and fused small-M quantizer (`quantizeActSmallM`)
+/// Narrow M=1..64 INT8xINT8 NAX GEMM (`gemmI8Narrow`, `gemmI8NarrowMulti3`) and small-M quantizer (`quantizeActSmallM`)
 /// correctness against `w8a8_block_f64` oracle (bit-for-bit quantizer parity + RF/B256F folds, plants, refusals).
 pub fn gemmI8NarrowCorrectness() !void {
     return lib.hint8_gemv.suite.gemmI8NarrowCorrectness();
@@ -864,7 +864,7 @@ fn firstRowsF32(x: mlx.mlx_array, total: usize, rows: usize, s: mlx.mlx_stream) 
     return firstRows(f, total, rows, s);
 }
 
-/// The first `rows` rows of a retrofit source dequantized by the standard's retrofit rows (`pack/retrofit.zig`),
+/// The first `rows` rows of a retrofit source dequantized by the retrofit rows (`pack/retrofit.zig`),
 /// [rows, K] f32 (the caller frees it with `gpa`).
 fn retrofitRows(src: RetrofitSource, rows: usize, k: usize, s: mlx.mlx_stream) ![]f32 {
     const wpr: usize = if (src.src == .nvfp4) k / 8 else k / 4;
@@ -905,7 +905,7 @@ fn retrofitRows(src: RetrofitSource, rows: usize, k: usize, s: mlx.mlx_stream) !
 
 /// The count of codes and scales (bit patterns) of a converter's output `got` (codes [.., K], one scale a row for a
 /// row format, block-major [K / b, rows] for a block one) that differ from the retrofit reference: the source's
-/// dequantize by the standard's retrofit rows, then the formats' quantizer (`w8a8_block_f64.quantize`, side w) at
+/// dequantize by the retrofit rows, then the formats' quantizer (`w8a8_block_f64.quantize`, side w) at
 /// `f`, over the first `rows` rows (every row for a block format). A consumer's test calls it on a real layer.
 pub fn retrofitDiff(src: RetrofitSource, got: *const lib.QuantI8, f: bf64.Format, rows: usize, k: usize, s: mlx.mlx_stream) !usize {
     const total = mlx.mlx_array_size(got.q) / k;

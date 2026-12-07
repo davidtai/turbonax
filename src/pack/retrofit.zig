@@ -1,4 +1,4 @@
-//! The retrofit sources' dequantize (the HINT8 standard's retrofit rows): how a row of an NVFP4, MXFP8 or 8-bit affine
+//! The retrofit sources' dequantize (docs/int8-formats.md, "Retrofit sources"): how a row of an NVFP4, MXFP8 or 8-bit affine
 //! source becomes the f32 row that `I8-H<h>-RF` quantizes, exactly as the converters (`hint8_convert`) compute it, and
 //! the reference built on it: this dequantize, then the formats' oracle (`w8a8_block_f64.quantize`). MLX-free; `zig
 //! build test` runs its tests.
@@ -11,7 +11,7 @@
 //!
 //! - A per-tensor or per-expert global scale of the source is not applied: it stays the source's multiplier.
 //! - NaN codes (e4m3 0x7F, 0xFF) are outside the definition and refused.
-//! - Affine-8 with f32 scales is outside the definition (q * s may round there); the converters still take them.
+//! - Affine-8 with f32 scales is outside the definition (q * s may round there); the converters refuse them.
 const std = @import("std");
 const bf64 = @import("../w8a8/w8a8_block_f64.zig");
 
@@ -83,7 +83,7 @@ fn vectorRow(a: std.mem.Allocator, k: usize, seed: i64) ![]f32 {
     return x;
 }
 
-test "pack retrofit: the standard's I8-H256-RF and I8-H64-RF test vectors give its codes, scales and digest" {
+test "pack retrofit: the I8-H256-RF and I8-H64-RF test vectors give their codes, scales and digest" {
     const a = testing.allocator;
     const Case = struct { k: usize, h: u32, seed: i64, scale: u32, head: [16]i8, tail: [8]i8, sum: i64, abs_sum: i64 };
     const cases = [_]Case{

@@ -3,7 +3,7 @@
 //   B (WROW 0):   acc = fma(float(C_g), xs[g, m] * ws[g, n], acc) in f32, g in order, y = T(acc);
 //   B/R (WROW 1): acc = fma(float(C_g), xs[g, m], acc), y = T(acc * ws[n]).
 // Per-block scales are block-major ([K / FB, M], [K / FB, N]), f32; FB is 32, 64, 128 or 256.
-// The body is the dense form of mlx-serve's grouped int8 kernel w8a8_gqmm (Inkling 2, 90c2ba7ba). A threadgroup of 256
+// The body is the dense form of a grouped (MoE) int8 kernel of mlx-serve's Inkling 2 path. A threadgroup of 256
 // threads is 8 SIMD groups: 4 x 16 rows by 2 x 64 columns of a 64 x 128 output tile. Each 64-deep K step stages the
 // tile's int8 weights in threadgroup memory, double-buffered, with the weight scales of each block that ends in the
 // step; a SIMD group reads its rows from device memory into the MMA's left operand. The MMA is 16 x 64 x 32, int8 in,

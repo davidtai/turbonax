@@ -7,7 +7,7 @@
 // get_multidimensional_index are external functions of those inputs). MPPTensorOpsMatMul2d.h: "not all threads and even
 // all elements within a thread need be valid. Use the valid element check". An unused element's index is not an
 // output's coordinate. For example, 32-simdgroup int8 ops of MR x 128 leave elements unused at MR 64, 128, 192, 320 and
-// 448, and none at 256, 384 or 512 (mlx-serve race 1968). So a test that passes proves a layout only at its own shape,
+// 448, and none at 256, 384 or 512. So a test that passes proves a layout only at its own shape,
 // on its own OS.
 //
 // The rule, for every kernel that reads an element of a destination as an output or turns it into a coordinate:
@@ -22,9 +22,6 @@
 // src/mpp_layout.zig checks every launched (descriptor, simdgroups, types) against the MPP map of the OS it runs on:
 // the used elements are exactly the M x N outputs, the capacity fits each kernel's CAP, and each hand-coded layout is
 // MPP's map.
-//
-// mlx-serve core's msv_held and msv_held_mask (src/kernels/qmm/w8a8_src.metal) are this header's tnx_held and
-// tnx_held_mask.
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;

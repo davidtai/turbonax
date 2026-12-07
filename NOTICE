@@ -18,7 +18,9 @@ tensor) follow mlx-serve's W8A8 GEMM, so that the two give the same bits.
 `sdk.mlx` follows the shape of mlx-serve's mlx-c bindings (src/mlx/ffi.zig);
 the consumer supplies them.
 
-Moved from mlx-serve (MIT), unchanged but for their imports:
+Moved from mlx-serve (MIT), unchanged but for their imports (src/w8a8/'s zero fill
+and epilogues, and lane_qmm's COOP tile, also read cooperative destinations through
+src/mpp.metal since the move; their arithmetic and its order are unchanged):
   * src/w8a8/: the W8A8 int8 tile GEMM and its plain and SwiGLU epilogues
     (from src/sdk/blocks/dit/w8a8.zig and src/kernels/dit/w8a8_*.metal).
   * src/mlx_gemm/: deepseek_v41's router GEMM, MLX's fused NAX GEMM as one custom

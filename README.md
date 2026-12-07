@@ -1,8 +1,6 @@
 # TurboNAX
 
-This README describes branch `hint8-gemv-conc`. "We" are the TurboNAX maintainers. TurboNAX is a library for production
-consumers. The HINT8 decode and narrow kernels on this branch are new; "Open items" lists the GPU test run they still
-need.
+"We" are the TurboNAX maintainers. TurboNAX is a library for production consumers.
 
 TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs. Apple's Metal tensor ops,
 such as `matmul2d` from Metal Performance Primitives, run on these units. MLX calls the units NAX, and this README does
@@ -41,14 +39,12 @@ the reason in words, or null for a call that it takes. For example, `refusal` co
 `refusalGemvHint8` covers `gemvHint8`. `gemmWith` and the HINT8 entry points also print the reason to stderr.
 
 The int8 entry point uses one scale for each row of x and one for each row of w. It applies both scales once, after
-the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. The consumer's test
-`gpu-g53: nax vs w8a8` compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
-rows. Every bf16 output had the same bits in all 50 cells. Source: W8A8 comparison, M5 Ultra, 2026-11-29 (UTC)
-(`gpu-g53: nax vs w8a8`, lab log nax6).
+the int32 sum. mlx-serve's W8A8 GEMM uses the same formula and the same order. A consumer's GPU test
+compared the two on the same int8 operands at 10 GLM-5.3 projection shapes and 1,024 to 16,384
+rows. Every bf16 output had the same bits in all 50 cells. Source: W8A8 comparison, M5 Ultra, 2026-11-29 (UTC).
 
-Each number in this README names its source as a label: the measurement, the box class, the date and the tool, with
-the lab log's short name. The lab logs are not in this repository; the maintainers keep the map from each label to
-its log.
+Each number in this README names its source: the measurement, the machine and the date. The run logs are not in this
+repository.
 
 `gemmI8` computes the `RF` fold of [docs/int8-formats.md](docs/int8-formats.md), for any rotation. The caller rotates
 and quantizes both operands. mlx-serve's W8A8 path uses `I8-H256-RF`, with the differences that the file's
@@ -78,7 +74,7 @@ GEMM's FLOPs at 130.6 TFLOP/s.
 | attend_wk | 512 | 192 | 1.47× to 1.59× | 74.6% to 78.9% |
 | w_v | 256 | 512 | 1.60× to 2.02× | 81.7% to 93.4% |
 
-Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) (`gpu-g53: nax bmm slots`, lab log bmm2-bench).
+Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC).
 
 ### The block folds (`gemmI8Block`) and `HINT8`
 
@@ -103,8 +99,8 @@ the end of the block, the fold adds it into the thread's f32 accumulator. Per-bl
 - Layout C (config mode 2, `src/kernels/gemm.metal` MODE 2) uses the cooperative tile of `gemmI8`. It runs one
   `multiply` a block, stages the block scales in threadgroup memory, and supports split-K. With a split, each slice
   folds its blocks in order, and then the slices add in order.
-- Layout S (config mode 3, `src/w8a8/w8a8_fold.metal`) is the dense form of mlx-serve's grouped int8 kernel
-  `w8a8_gqmm`. It uses a 64 × 128 tile of 8 SIMD groups, each with its own 16 × 64 × 32 MMA. N must be a multiple of 64.
+- Layout S (config mode 3, `src/w8a8/w8a8_fold.metal`) is the dense form of a grouped (MoE) int8 kernel
+  of mlx-serve's Inkling 2 path. It uses a 64 × 128 tile of 8 SIMD groups, each with its own 16 × 64 × 32 MMA. N must be a multiple of 64.
 
 In the reference order (no split), every output has the bits of `w8a8_block_f64.fold`. A split gives that function's
 split order. `refusalBlock` names each refusal.
@@ -189,7 +185,8 @@ that fails turns that class off.
 
 ### The W8A8 tile (`turbonax.w8a8`)
 
-`src/w8a8/w8a8.zig` holds mlx-serve's W8A8 int8 GEMM, moved unchanged. It uses the same formula and order as `gemmI8`,
+`src/w8a8/w8a8.zig` holds mlx-serve's W8A8 int8 GEMM. Since the move, its zero fill and epilogues read the destination's
+elements through `src/mpp.metal`'s rule; the arithmetic and its order are unchanged. It uses the same formula and order as `gemmI8`,
 so it gives the same bits (the test `gpu-nax: w8a8 tile matches gemmI8`). It uses one tile shape per row count: BM 128
 × BN 64 below 8,192 rows, and 64 × 128 from 8,192 rows. It has a plain and a SwiGLU epilogue.
 
@@ -221,16 +218,16 @@ A `hint8-rf` pack is a model release whose int8 weights are stored already conve
 tensor `<base>` has `<base>.weight` (I8 codes, the source's rows) and `<base>.scales` (one F32 scale per row). The
 pack's `config.json` adds a top-level `hint8_quant` marker to the source's config. The marker names the format, the
 default h, the h of each name suffix that differs (`hadamard_by_suffix`), the count of converted tensors, and the source
-release. The HINT8 standard's rules 20 to 24 define the pack. The modules below hold the format's code, and the
+release. [docs/int8-formats.md](docs/int8-formats.md) "The `hint8-rf` pack" defines the pack. The modules below hold the format's code, and the
 consumer holds only its own list of tensors.
 
 | module | what it holds |
 |---|---|
-| `pack.rf` | the reader: it parses the marker, gives the h of a tensor name (the longest suffix that matches at a `.` boundary), and checks a tensor pair by its dtypes and shapes alone (rule 24), with the refusals by name |
+| `pack.rf` | the reader: it parses the marker, gives the h of a tensor name (the longest suffix that matches at a `.` boundary), and checks a tensor pair by its dtypes and shapes alone, with the refusals by name |
 | `pack.files` | the safetensors files: header parse, shard copy without the replaced tensors, the index, and the marker's JSON |
 | `pack.writer` | the writer: `Writer.init` reads the source's tensor list, `replaceLinear` and `replaceExact` name the source tensors that a converted tensor replaces, `addShard` writes the converted tensors, and `finish` copies the other tensors byte for byte and writes the index and then `config.json` |
 | `pack.retrofit` | the retrofit sources' dequantize (NVFP4, MXFP8, 8-bit affine; [docs/int8-formats.md](docs/int8-formats.md) "Retrofit sources") and the reference built on it |
-| `hint8_convert` | the GPU converters: `convertBank` (an expert bank [E, N, K] to `I8-H<h>-RF`, h 256 or 64) and `convertLinear` (a linear [N, K] to `I8-H<h>-RF` or to the `HINT8` block format) |
+| `hint8_convert` | the GPU converters: `convertBank` (an expert bank [E, N, K] to `I8-H<h>-RF`, h 256 or 64) and `convertLinear` (a linear [N, K] to `I8-H<h>-RF` at the largest power of two h ≤ 256 dividing K, or to the `HINT8` block format; a `hint8-rf` pack holds only h 256 or 64, so the caller checks h before it writes a converted linear to a pack) |
 
 The writer never replaces or removes a file. It refuses an output folder that is the source, is inside the source, or
 already holds a pack. A consumer calls the same converters when it loads a source release and when it writes a pack, so
@@ -300,8 +297,8 @@ formats).
 
 | columns | source |
 |---|---|
-| GEMM columns and the MLX row | format sweep, M5 Ultra, 2026-11-28 (UTC) (`gpu-g53: sat 01` to `sat 11`, lab log pfk/sat3) |
-| compute ceilings | compute-ceiling test, M5 Ultra, 2026-11-29 (UTC) (`gpu-g53: nax peak 01` to `peak 10`, lab log nax3 peak) |
+| GEMM columns and the MLX row | format sweep, M5 Ultra, 2026-11-28 (UTC) |
+| compute ceilings | compute-ceiling test, M5 Ultra, 2026-11-29 (UTC) |
 
 Four results need a note:
 
@@ -311,7 +308,7 @@ Four results need a note:
   The ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
 - The first ceiling run ran only 64 loop iterations a config, because its iteration count overflowed a 32-bit
   integer. The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to 0.9% above the first
-  run (first compute-ceiling test, M5 Ultra, 2026-11-28 (UTC), `gpu-g53: satpk`, lab log pfk/satpk).
+  run (first compute-ceiling test, M5 Ultra, 2026-11-28 (UTC)).
 - The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
   formats.
 
@@ -356,8 +353,8 @@ consumer supplies, `sdk`. The `sdk` module must have these members:
 | `sdk.nax_host.row_attn` | `lane_attn` |
 | `sdk.nax_host.Scope`, `NaxCliState`, `nax_attention_cli`, `verifyQmmNaxAvailable` | `nax_attention` |
 
-mlx-serve's `nax_host` is `src/sdk/nax_host.zig`. The root module of the mlx-serve plugin kit has all of these
-members. So an mlx-serve plugin passes the kit's root module as `sdk`. Pin the package by commit and hash in
+mlx-serve's `nax_host` is `src/sdk/nax_host.zig`. Not every mlx-serve plugin kit exports it: the kit of mlx-serve's
+main branch does not. Where the kit's root module has all of these members, an mlx-serve plugin passes it as `sdk`. Pin the package by commit and hash in
 `build.zig.zon`:
 
 ```zig
@@ -413,14 +410,14 @@ that key:
 
 | table | rows | shapes | source |
 |---|---:|---|---|
-| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) (`gpu-g53: nax slots`, lab log nax5-slots) |
+| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) |
 | `rows` | 102 | Inkling 2 Mini trunk, vision, DFlash2 and lm_head shapes (two `M ≥ 16384` `q4` rows), and the bf16 router (`m_min` 512 generic, 1024 split-K=2; the small-M split-K=9 config is the named `router_small_m`, outside the table) | a tile race on the M5 Ultra for the 2 `q4` rows (its log is not in this repository); the other 100 name no run log |
-| `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) (lab log pfk/sat3) |
-| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) (lab log bmm2-bench) |
+| `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) |
+| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) |
 | `block_rows` | 38 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
 
 The four default rows are the square-size winners of the format sweep (rates in TFLOP/s or TOP/s; source: format sweep,
-M5 Ultra, 2026-11-28 (UTC), lab log pfk/sat3):
+M5 Ultra, 2026-11-28 (UTC)):
 
 | kind | M | config | rate in the sweep |
 |---|---|---|---:|
@@ -445,7 +442,7 @@ root module. So a consumer can also call the functions of `turbonax.suite` from 
 `zig build test` in this repository runs the tests that need no MLX. They cover the table's choice rule, the host
 references, the kernel digests, the `hint8-rf` pack (`src/pack/`), the int8 formats' oracle (`w8a8_block_f64`), and the
 HINT8 GEMV's float64 reference (`hint8_gemv_f64`). The pack tests check the reader's refusals, write a small source as a
-pack and read it back, and check the standard's `I8-H256-RF` and `I8-H64-RF` test vectors and their digest against the
+pack and read it back, and check the `I8-H256-RF` and `I8-H64-RF` test vectors and their digest against the
 retrofit reference. The oracle test checks `HINT8`, the names, the rotation's known answers and the quantizers'
 bounds. It also checks the folds against their exact sums, and three plants that must fail. The GEMV reference test
 checks that the rotated float64 product equals the unrotated one for `HINT8` weights at six K, that the f32 rotation
@@ -460,7 +457,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views, both weight layouts and both output layouts, every candidate config; the table's path against MLX's float64 distance; two plants; the refusals |
-| `gpu-nax: mpp layout: ...` | every launched `matmul2d` op's destination map on this OS, including `tune.rows`, `hint8_nax_narrow`'s `BM = 16/32/64` tiles; four plants |
+| `gpu-nax: mpp layout: ...` | the destination map on this OS of the `matmul2d` ops that the GEMM tiles launch (`tune.candidates`, `tune.rows`, the block folds' mode 2, the batched GEMM, w8a8, `hint8_nax_narrow`'s `BM = 16/32/64` tiles, lane_qmm's COOP tile; `src/mpp_layout.zig` lists what it does not cover); four plants |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits; a plant (x rows one late) |
 | `gpu-nax: rq reference: ...` | the reference row quantizer (`rq.metal`) against `quantizeI8` at `I8-H256-RF` and the oracle (M 37), and `quantizeActSmallM` RF (M 37 and 64), K 2,304 and 3,072, f32 in: the same codes and scales bit for bit; a plant (one row halved) |
 | `gpu-nax: hint8_convert: ...` | `convertBank` on NVFP4, MXFP8 and 8-bit affine banks (K 2,304 at h 256, K 1,152 at h 64, and one segment at each h) and `convertLinear` on 8-bit affine and MXFP8 linears (`I8-H<h>-RF` at K 256, 1,152, 2,304 and 8,192; the `HINT8` block format at K 1,152 and 2,304): the retrofit reference's codes and scales bit for bit; a plant (an h 256 bank against the h 64 reference); the refusals |
@@ -513,11 +510,10 @@ The correctness tests of the dense GEMMs use these bounds:
 
 | item | what closes it |
 |---|---|
-| The `hint8_gemv`, `rotateHint8`, `hint8_nax_narrow`, `rq reference` and `hint8_convert` GPU tests, and the pack's MLX-free tests, have not run on this commit. | One logged GPU test run on a NAX machine. |
 | The converters have no check against a real model layer in this repository. | A consumer test that calls `suite.retrofitDiff` on one real layer of each converter, with a logged run. |
 | No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 102 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
-| Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |
+| Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC)). | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
 | Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |

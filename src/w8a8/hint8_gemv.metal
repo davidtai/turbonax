@@ -13,7 +13,7 @@
 //     Each threadgroup of GEMV_NSG simdgroups (2 or 4, 64 or 128 threads) assigns independent output rows per
 //     simdgroup (LPR = B_BLK / 16 lanes per row, ROWS_SG = 32 / LPR rows per SG -> BN = GEMV_NSG * ROWS_SG rows/TG):
 //     each LPR-lane group reads a full B_BLK block per iteration via uint4 loads and reduces strictly
-//     via simd_shuffle_xor (0 TG SRAM, 0 barriers, 0% SG imbalance at any K including K=2304).
+//     via simd_shuffle_xor (no threadgroup memory, no barriers, the same work in every SIMD group at any K, K = 2304 included).
 //     Template ints: BM (1..16), B_BLK (64, 128, or 256) (and N0, N01 when HINT8_STEP == 5).
 //     Preprocessor #defines: IS_ROW_MODE (0 or 1), GEMV_NSG (2 or 4).
 //     Template dtypes: XT (bfloat or float: `refusalPreRotated` refuses an f16 `x_rot`, and `gemvHint8`

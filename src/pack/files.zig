@@ -1,4 +1,4 @@
-//! A `hint8-rf` pack's files (the HINT8 standard's rules 21, 23 and 24), MLX-free: the caller gives each HINT8-RF
+//! A `hint8-rf` pack's files (docs/int8-formats.md, "The `hint8-rf` pack"), MLX-free: the caller gives each HINT8-RF
 //! tensor's bytes. `zig build test` runs its tests.
 //! - Source shards are rewritten without the tensors the HINT8-RF tensors replace; every other tensor's dtype, shape
 //!   and bytes are copied unchanged, with the shard's `__metadata__`.
@@ -186,7 +186,7 @@ pub fn writeShard(a: std.mem.Allocator, in: anytype, data_start: u64, src: Heade
 /// A `hadamard_by_suffix` entry: the tensors whose base name ends with `suffix` at a `.` boundary take h `h`.
 pub const Suffix = struct { suffix: []const u8, h: u32 };
 
-/// The `hint8-rf` marker (rule 21): the default h `h` and the suffixes whose h differs.
+/// The `hint8-rf` marker: the default h `h` and the suffixes whose h differs.
 pub fn markerJson(a: std.mem.Allocator, h: u32, suffixes: []const Suffix, quantized: u64, source: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "{ \"format\": ");
@@ -386,7 +386,7 @@ test "pack files: a shard keeps every other tensor's bytes, drops the replaced o
     }
     // Dropped: absent.
     for ([_][]const u8{ "model.llm.layers.0.attn.wq_du.biases", "model.llm.layers.0.mlp.experts.w2_weight", "model.llm.layers.0.mlp.experts.w2_weight_scale" }) |n| try testing.expect(entryOf(out.hdr, n) == null);
-    // Added: their bytes, and rule 24's recognition reads them as HINT8-RF (the marker's h: 256, the down bank 64).
+    // Added: their bytes, and the pack's recognition reads them as HINT8-RF (the marker's h: 256, the down bank 64).
     try testing.expectEqualSlices(u8, lin_q, bytesOf(out, "model.llm.layers.0.attn.wq_du.weight").?);
     try testing.expectEqualSlices(u8, &bank_s, bytesOf(out, "model.llm.layers.0.mlp.experts.w2.scales").?);
     const cfg = try withMarker(a, "{\n  \"model_type\": \"inkling2_loop\",\n  \"quantization_config\": {\"quant_algo\": \"NVFP4\"}\n}\n", try markerJson(a, 256, &.{.{ .suffix = "mlp.experts.w2", .h = 64 }}, 2, "org/release@abc"));
