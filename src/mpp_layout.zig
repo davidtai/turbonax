@@ -158,20 +158,6 @@ pub fn launched(l: *List) void {
             }
         }
     }
-    // w8a8_gather.metal (WG_OP=1/2/3 across WG_BM 16, 32, 64)
-    for ([_]c_int{ 32, 64 }) |bm| {
-        for ([_]c_int{ 64, 128 }) |bk| {
-            l.add(.{ .who = "w8a8_gather gu", .bm = bm, .bn = 128, .bk = bk, .nsg = 4, .macc = true, .types = .i8_i32, .cap = @divExact(bm * 128, 4 * 32) });
-        }
-    }
-    for ([_]bool{ false, true }) |macc| {
-        l.add(.{ .who = "w8a8_gather dn b64f/rf", .bm = 16, .bn = 64, .bk = 32, .nsg = 0, .macc = macc, .types = .i8_i32, .cap = 32 });
-    }
-    for ([_]c_int{ 32, 64 }) |bm| {
-        const cap = @divExact(bm * 64, 4 * 32);
-        l.add(.{ .who = "w8a8_gather dn b64f", .bm = bm, .bn = 64, .bk = 64, .nsg = 4, .macc = false, .types = .i8_i32, .cap = cap });
-        l.add(.{ .who = "w8a8_gather dn rf", .bm = bm, .bn = 64, .bk = 0, .nsg = 4, .macc = false, .types = .i8_i32, .cap = cap });
-    }
 }
 
 fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {

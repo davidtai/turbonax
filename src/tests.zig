@@ -92,9 +92,6 @@ test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
 test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..64 RF/B256F + Multi3 NAX correctness" {
     try nax.suite.gemmI8NarrowCorrectness();
 }
-test "gpu-nax: w8a8_gather: concurrent W8A8 MoE scan + Gate+Up SwiGLU-FWHT-B64F + Down B64F/RF match float64 across M=8/32/64 uniform+skewed and BM=16/32/64" {
-    try nax.w8a8_gather.correctness();
-}
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
 test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {

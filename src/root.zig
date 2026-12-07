@@ -1,7 +1,6 @@
 //! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
 //! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
-//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `w8a8_gather`
-//! concurrent sorted-row W8A8 MoE gather-GEMM kernels (src/w8a8/w8a8_gather.zig); `hint8_gemv`
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `hint8_gemv`
 //! the HINT8 decode GEMV, vector Hadamard rotation, and narrow M=1..64 INT8xINT8 NAX GEMMs + small-M quantizer;
 //! `mlx_gemm` MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The dense entry
 //! points, all y = x . w^T with the weight stored [N, K]:
@@ -43,8 +42,6 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
-/// Concurrent W8A8 MoE gather-GEMM kernels (`scanTiles`, `gateUpSwigluB64f`, `downB64f`, `downRf`) (src/w8a8/w8a8_gather.zig).
-pub const w8a8_gather = @import("w8a8/w8a8_gather.zig");
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F

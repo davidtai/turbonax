@@ -1,8 +1,8 @@
 # TurboNAX
 
 This README describes branch `hint8-gemv-conc`. "We" are the TurboNAX maintainers. TurboNAX is a library for production
-consumers. The HINT8 decode/narrow and concurrent W8A8 MoE kernels on this branch are new; "Open items" lists the GPU
-test run they still need.
+consumers. The HINT8 decode and narrow kernels on this branch are new; "Open items" lists the GPU test run they still
+need.
 
 TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs. Apple's Metal tensor ops,
 such as `matmul2d` from Metal Performance Primitives, run on these units. MLX calls the units NAX, and this README does
@@ -10,8 +10,7 @@ the same. MLX launches every kernel as a custom Metal kernel. TurboNAX picks a k
 table keyed by machine and shape.
 
 The library has dense int8 and bf16 GEMMs, block-scaled int8 GEMMs, a GPU quantizer, HINT8 decode GEMVs (1 to 16 rows),
-small-M narrow int8 GEMMs and quantizer (1 to 64 rows), and concurrent W8A8 MoE gather-GEMM kernels (`w8a8_gather`). It
-also holds the gathered GEMMs of mixture-of-experts layers and other NAX kernels that mlx-serve moved here.
+small-M narrow int8 GEMMs and quantizer (1 to 64 rows). It also holds the gathered GEMMs of mixture-of-experts layers and other NAX kernels that mlx-serve moved here.
 [docs/int8-formats.md](docs/int8-formats.md) defines every int8 format name that the kernels compute.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
@@ -174,19 +173,6 @@ GEMM only the scales of `quantizeActSmallM` and row-major weight scales.
 `w8a8_block_f64.foldNarrowRowMajor` gives its bits (`nsg_slices = nsg` for `BM = 16`, `1` for `BM = 32/64`). The GEMM
 and quantizer kernels live in `src/w8a8/hint8_nax_narrow.metal`: `NARROW_OP` 1 is `gemmI8Narrow`, `NARROW_OP` 2 is
 `quantizeActSmallM`, and `NARROW_OP` 3 is `gemmI8NarrowMulti3`.
-
-### The concurrent W8A8 MoE gathers (`turbonax.w8a8_gather`)
-
-`src/w8a8/w8a8_gather.zig` and `src/w8a8/w8a8_gather.metal` hold sorted-row W8A8 MoE gather-GEMM kernels (`WG_OP` 0 to 3)
-across tile heights `BM = 16, 32, 64` (`recommendBm(pairs, experts)` picks `16` when `pairs / max(experts, 1) < 16` and
-`64` otherwise; override with `TNX_W8A8_MOE_BM=16|32|64`):
-
-| entry point | `WG_OP` | what it does |
-|---|---:|---|
-| `scanTiles(sorted_experts, experts, bm, s)` | 0 | scans sorted `uint32` expert IDs `[pairs]` (`experts ≤ 2048`) into `(tiles [max_tiles, 4] u32, count [1] u32)` with `max_tiles = maxTileCount(pairs, experts, bm)` |
-| `gateUpSwigluB64f(xq, xs, w, ws, tiles, tile_count, rmap, aux, bm, s)` | 1 | gathers RF token inputs (`xq [M_tok, K]`, `xs [M_tok]` via `rmap [pairs]`), multiplies by `[E, 2*inter, K]` (`128 | 2*inter`, `64 | K`), applies per-expert scale `aux[4 + ex]`, interleaved (soft-capped via `aux[0..3]`) SwiGLU, `splitmix64` signs and FWHT-64 into `I8-H64-B64F` `(q [pairs, inter], s [pairs, inter / 64])` (`split2x64` at `BM = 16`; cooperative `execution_simdgroups<4>` with double-buffered A-staging at `BM = 32/64`) |
-| `downB64f(xq, xs, w, ws, tiles, tile_count, out, bm, s)` | 2 | sorted Down GEMM over `I8-H64-B64F` `(xq [pairs, K], xs [pairs, K / 64])` and `[E, N, K]` (`64 | N`, `64 | K`) -> `[pairs, N]` (`bf16`, `f16` or `f32`) |
-| `downRf(xq, xs, w, ws, tiles, tile_count, out, bm, s)` | 3 | sorted Down GEMM over RF `(xq [pairs, K], xs [pairs])` (`64 | N`, `32 | K`) -> `[pairs, N]` (`bf16`, `f16` or `f32`) |
 
 ### The gathered GEMMs (`turbonax.gather`)
 
@@ -373,7 +359,7 @@ The dense GEMM's kernel cache holds 1,024 kernels, one for each kind and config.
 `error.TurboNaxTooManyKernels`. The batched GEMM has its own cache of 256 kernels.
 
 A mutex guards the kernel caches of `root.zig` (the dense GEMMs, the split-K pass and the quantizer), its sign tables
-and its machine key. A mutex also guards the caches of `w8a8`, `w8a8_gather` and `hint8_gemv`. The other modules
+and its machine key. A mutex also guards the caches of `w8a8` and `hint8_gemv`. The other modules
 (`batched`, `gather` and the modules moved from mlx-serve) have no lock. Call those from one thread.
 
 ## The tuning table
@@ -435,14 +421,13 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 |---|---|
 | `gpu-nax: gemm int8 correct`, `gpu-nax: gemm bf16 correct` | every candidate config at a full-tile shape and an edge shape, every output; the table's path; a wrong input that the check must reject (each x row moved by one); the refusals |
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views, both weight layouts and both output layouts, every candidate config; the table's path against MLX's float64 distance; two plants; the refusals |
-| `gpu-nax: mpp layout: ...` | every launched `matmul2d` op's destination map on this OS, including `tune.rows`, `hint8_nax_narrow`'s `BM = 16/32/64` tiles and `w8a8_gather`'s `WG_BM = 16/32/64` tiles; four plants |
+| `gpu-nax: mpp layout: ...` | every launched `matmul2d` op's destination map on this OS, including `tune.rows`, `hint8_nax_narrow`'s `BM = 16/32/64` tiles; four plants |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits; a plant (x rows one late) |
 | `gpu-nax: quantizeI8: ...` | `HINT8` and every benchmark arm's quantizer at K 1,152, 2,304 and 3,072, both sides, bf16 and f32 in: the oracle's codes and scales bit for bit; a plant (the reference unrotated); the refusals |
 | `gpu-nax: gemmI8Block: ...` | `HINT8` (`B256F`) and every `B` and `B/R` fold (b 32, 64, 128, 256) on every block candidate, full and edge tiles and one row: the oracle's bits; plants (x rows one late, the next block's scales); the refusals |
 | `gpu-nax: hint8_gemv` | `gemvHint8` against float64 at M 1, 4 and 8 (plus 3, 7 and 16), K 64 to 3,072, N 1 to 8,600, bf16 and f32 in, bf16, f16 and f32 out, block and row scales; the single-input GEMV and Multi3 at NSG 2 against NSG 4 bit for bit (single input also against float64, M 1 to 16); plants and refusals |
 | `gpu-nax: rotateHint8 (...)` | `rotateHint8` at M 1, 8 and 64, K 1,152 (H 64) and 2,304 (H 256), bf16 and f32 in and out; a refusal |
 | `gpu-nax: hint8_nax_narrow: ...` | `quantizeActSmallM` against its oracle bit for bit (M 1 to 64, K 256 to 9,216); `gemmI8Narrow` and `gemmI8NarrowMulti3` against `foldNarrowRowMajor` bit for bit and float64 within 3% relative l2, RF and B256F, BM 16/32/64, BN 32/64/128, NSG 2 and 4; plants and refusals |
-| `gpu-nax: w8a8_gather: ...` | `scanTiles`, `gateUpSwigluB64f`, `downB64f` and `downRf` against float64 across M 1/8/32/64, uniform and skewed routing, BM 16/32/64, bf16/f16/f32 out; planted `rmap` shift and refusals |
 | `gpu-nax: gather: ...` (14) | the gathers' tests as mlx-serve ran them: bit for bit against MLX's gather and the composed projections, every fp4 code, NaN rows, the per-expert scales, the staged schedule, a planted plan mismatch, the planner, the canary latch |
 | `gpu-nax: gather: ... float64 ...` (2), `gpu-nax: gather_fp4_f64: ...` (3) | the gathers against float64 on every format, and at DeepSeek-V4.1's served shapes in NVFP4 and MXFP4; plants |
 | `gpu-nax: qmv_nax2`, `lane_qmm`, `qmm_int8`, `lane_attn`, `int8_attn`, `nax_attention`, `qkv_mpp`, `decoded_gather` | each moved module's own tests, by name, as mlx-serve ran them |
@@ -470,7 +455,6 @@ The correctness tests of the dense GEMMs use these bounds:
 | `src/w8a8/w8a8_block_f64.zig` | the int8 formats' host oracle and study |
 | `src/w8a8/hint8_gemv.zig`, `hint8_gemv.metal` | the HINT8 rotation and decode GEMV |
 | `src/w8a8/hint8_nax_narrow.metal` | `gemmI8Narrow` (`NARROW_OP` 1), `quantizeActSmallM` (`NARROW_OP` 2) and `gemmI8NarrowMulti3` (`NARROW_OP` 3) |
-| `src/w8a8/w8a8_gather.zig`, `w8a8_gather.metal` | concurrent W8A8 MoE gather-GEMM kernels (`scanTiles`, `gateUpSwigluB64f`, `downB64f`, `downRf`) |
 | `src/w8a8/hint8_gemv_f64.zig` | the HINT8 GEMV's float64 reference and its MLX-free test |
 | `src/w8a8/hint8_gemv_test.zig` | the GPU tests of `hint8_gemv` |
 | `src/batched/` | the batched GEMM over strided views (`batched.zig`, `bmm.metal`) and its float64 test (`batched_f64.zig`) |
@@ -485,8 +469,8 @@ The correctness tests of the dense GEMMs use these bounds:
 
 | item | what closes it |
 |---|---|
-| The `hint8_gemv`, `rotateHint8`, `hint8_nax_narrow` and `w8a8_gather` GPU tests have not run on this commit. | One logged GPU test run on a NAX machine. |
-| No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3`, `quantizeActSmallM` or `w8a8_gather` is recorded in this README. | A bench run with a named log. |
+| The `hint8_gemv`, `rotateHint8` and `hint8_nax_narrow` GPU tests have not run on this commit. | One logged GPU test run on a NAX machine. |
+| No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 102 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
 | Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
