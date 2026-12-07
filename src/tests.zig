@@ -89,6 +89,9 @@ test "gpu-nax: hint8_gemv" {
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }
+test "gpu-nax: rq reference: the reference HINT8 row quantizer (rq.metal) equals quantizeI8 I8-H256-RF, quantizeActSmallM and the oracle bit for bit" {
+    try nax.suite.rqReferenceCorrectness();
+}
 test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..64 RF/B256F + Multi3 NAX correctness" {
     try nax.suite.gemmI8NarrowCorrectness();
 }

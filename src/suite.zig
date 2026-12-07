@@ -663,6 +663,148 @@ pub fn quantCorrectness() !void {
     try std.testing.expect(ok);
 }
 
+/// A kernel on the reference header (`w8a8/rq.metal`) the way a consumer's row kernel calls it: a threadgroup a row, a
+/// SIMD group a block of 256, each lane 8 contiguous values times the sign of its column, then `msv_rq_rotate`,
+/// `msv_rq_row_amax`, `msv_rq_scale` and `msv_rq_store`. Inputs x [M, K] f32; outputs q [M, K] int8 and s [M] f32.
+const rq_ref_source =
+    \\constexpr int NB = K / 256;
+    \\threadgroup float tg_max[NB];
+    \\const uint m = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint k0 = sg * 256u + lane * 8u;
+    \\float v[8];
+    \\for (int p = 0; p < 8; p++) v[p] = x[size_t(m) * K + k0 + p] * msv_rq_sign(k0 + p);
+    \\const float am = msv_rq_rotate(v, lane);
+    \\const float amax = msv_rq_row_amax(am, tg_max, sg, lane, uint(NB));
+    \\const float sc = msv_rq_scale(amax);
+    \\msv_rq_store(v, sc, q + size_t(m) * K + k0);
+    \\if (sg == 0u && lane == 0u) s[m] = sc;
+;
+
+fn rqReference(x: mlx.mlx_array, s: mlx.mlx_stream) !lib.QuantI8 {
+    const sh = mlx.getShape(x);
+    const m = sh[0];
+    const k = sh[1];
+    const names = [_][*:0]const u8{"x"};
+    const outs = [_][*:0]const u8{ "q", "s" };
+    const iv = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov_names = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov_names);
+    const kern = mlx.mlx_fast_metal_kernel_new("turbonax_rq_reference_test", iv, ov_names, rq_ref_source, lib.RQ_HEADER, true, false);
+    if (kern.ctx == null) return error.TurboNaxKernelRefused;
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const qsh = [_]c_int{ m, k };
+    const ssh = [_]c_int{m};
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &qsh, qsh.len, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh, ssh.len, .float32));
+    const nb = @divExact(k, 256);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m * nb * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nb * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+    const ins = [1]mlx.mlx_array{x};
+    const in_v = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_v);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, in_v, c, s));
+    var out: lib.QuantI8 = .{ .q = mlx.mlx_array_new(), .s = mlx.mlx_array_new() };
+    try mlx.check(mlx.mlx_vector_array_get(&out.q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.s, ov, 1));
+    return out;
+}
+
+/// The count of codes and scales (bit patterns) where `a` and `b` differ, over [m, k] codes and m row scales.
+fn quantDiff(a: *const lib.QuantI8, b: *const lib.QuantI8, m: usize, k: usize, s: mlx.mlx_stream) !usize {
+    var bad: usize = 0;
+    var qa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qa);
+    var qb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qb);
+    try mlx.check(mlx.mlx_astype(&qa, a.q, .int32, s));
+    try mlx.check(mlx.mlx_astype(&qb, b.q, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(qa));
+    try mlx.check(mlx.mlx_array_eval(qb));
+    try mlx.check(mlx.mlx_array_eval(a.s));
+    try mlx.check(mlx.mlx_array_eval(b.s));
+    const xa = (mlx.mlx_array_data_int32(qa) orelse return error.NoHostData)[0 .. m * k];
+    const xb = (mlx.mlx_array_data_int32(qb) orelse return error.NoHostData)[0 .. m * k];
+    for (xa, xb) |u, v| bad += @intFromBool(u != v);
+    const sa = (mlx.mlx_array_data_float32(a.s) orelse return error.NoHostData)[0..m];
+    const sb = (mlx.mlx_array_data_float32(b.s) orelse return error.NoHostData)[0..m];
+    for (sa, sb) |u, v| bad += @intFromBool(@as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
+    return bad;
+}
+
+/// The reference HINT8 row quantizer (`RQ_HEADER`, src/w8a8/rq.metal) binds TurboNAX's other copies of the format,
+/// bit for bit: at K 2,304 and 3,072 (Inkling 2's widths that 256 divides) on the quantizer test's rows (a spike, a
+/// zero block, subnormals, ties), f32 input, the reference header's codes and row scales equal `quantizeI8` at
+/// `I8-H256-RF` (`w8a8_quant.metal`) and the oracle (`w8a8_block_f64.quantize`) at M 37, and `quantizeActSmallM`
+/// (`hint8_nax_narrow.metal`, RF) at M 37 and at M 64 (its widest). A plant (one row's input scaled by 2^-1, so its
+/// codes stay and its scale halves) must differ.
+pub fn rqReferenceCorrectness() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const f: bf64.Format = .{ .h = 256, .scale = .row };
+    var ok = true;
+    for ([_]usize{ 2304, 3072 }, 0..) |k, ki| for ([_]usize{ 37, 64 }) |m| {
+        const vals = try quantRows(m, k, 0x6400 + ki);
+        defer gpa.free(vals);
+        const x = mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x);
+        var ref = try rqReference(x, s);
+        defer ref.deinit();
+        var small = try lib.quantizeActSmallM(x, false, s);
+        defer small.deinit();
+        const bad_small = try quantDiff(&ref, &small, m, k, s);
+        std.debug.print("gpu-nax rq reference vs quantizeActSmallM (RF) M {d} K {d}: {d} values differ -> {s}\n", .{ m, k, bad_small, if (bad_small == 0) "ok" else "FAIL" });
+        ok = bad_small == 0 and ok;
+        if (m != 37) continue;
+        var q8 = try lib.quantizeI8(x, f, .x, s);
+        defer q8.deinit();
+        const bad_q8 = try quantDiff(&ref, &q8, m, k, s);
+        std.debug.print("gpu-nax rq reference vs quantizeI8 I8-H256-RF M {d} K {d}: {d} values differ -> {s}\n", .{ m, k, bad_q8, if (bad_q8 == 0) "ok" else "FAIL" });
+        ok = bad_q8 == 0 and ok;
+        const bad_oracle = try quantCheckArray(&ref, f, vals, m, k, s);
+        std.debug.print("gpu-nax rq reference vs the oracle I8-H256-RF M {d} K {d}: {d} values differ -> {s}\n", .{ m, k, bad_oracle, if (bad_oracle == 0) "ok" else "FAIL" });
+        ok = bad_oracle == 0 and ok;
+        // The plant: row 0 of the input halved moves its scale (a power of two: the codes stay).
+        const planted = try gpa.dupe(f32, vals);
+        defer gpa.free(planted);
+        for (planted[0..k]) |*v| v.* *= 0.5;
+        const xp = mlx.mlx_array_new_data(planted.ptr, &[_]c_int{ @intCast(m), @intCast(k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(xp);
+        var refp = try rqReference(xp, s);
+        defer refp.deinit();
+        const caught = (try quantDiff(&refp, &q8, m, k, s)) > 0;
+        std.debug.print("gpu-nax rq reference plant (row 0 halved) K {d}: {s}\n", .{ k, if (caught) "caught" else "MISSED" });
+        ok = caught and ok;
+    };
+    try std.testing.expect(ok);
+}
+
+/// The oracle's codes and scales of `f` (side x) on `vals` against `got`, bit for bit: the count that differ.
+fn quantCheckArray(got: *const lib.QuantI8, f: bf64.Format, vals: []const f32, m: usize, k: usize, s: mlx.mlx_stream) !usize {
+    var want = try bf64.quantize(gpa, f, .x, vals, m, k, true);
+    defer want.deinit(gpa);
+    var q32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q32);
+    try mlx.check(mlx.mlx_astype(&q32, got.q, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(q32));
+    try mlx.check(mlx.mlx_array_eval(got.s));
+    var bad: usize = 0;
+    const q = (mlx.mlx_array_data_int32(q32) orelse return error.NoHostData)[0 .. m * k];
+    for (q, want.q) |a, b| bad += @intFromBool(a != b);
+    const sc = (mlx.mlx_array_data_float32(got.s) orelse return error.NoHostData)[0..want.s.len];
+    for (sc, want.s) |a, b| bad += @intFromBool(@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)));
+    return bad;
+}
+
 /// Native HINT8 decode GEMV (`gemvHint8`) against float64 reference across M = 1, 4, 8 (plus 16 and edge),
 /// K = 64, 128, 1152, 2304, 3072, N = 64, 1024, 2304, bf16/f32 inputs and outputs, with planted corruptions and refusals.
 pub fn gemvHint8Correctness() !void {

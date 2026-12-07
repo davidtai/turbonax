@@ -202,6 +202,18 @@ It holds the narrow kernels' oracles and the benchmark's arm list (`armsFor`).
 Its `study` takes a consumer's host operands, an input and an exact weight. It gives each arm's relative l2 and max
 error against their float64 product, the worst 1% of rows, and the planted controls that must fail.
 
+### The reference HINT8 row quantizer (`RQ_HEADER`)
+
+`src/w8a8/rq.metal` (`turbonax.RQ_HEADER`, also `turbonax.w8a8.RQ_HEADER`) holds the Metal functions that write
+`I8-H256-RF` rows from a kernel that holds them: a SIMD group takes a block of 256 values of a row, each lane 8
+contiguous values times the format's sign (`msv_rq_sign`), then `msv_rq_rotate` (the block's Hadamard transform and the
+1/16 scale), `msv_rq_row_amax`, `msv_rq_scale` and `msv_rq_store`. It is the one reference for this format's
+quantizer: a consumer's int8-row kernels include this text instead of a copy. `quantizeI8` at `I8-H256-RF` and
+`quantizeActSmallM` (RF) compute the same bits, and the test `gpu-nax: rq reference: ...` binds them to it, and to the
+oracle, bit for bit. TurboNAX's other int8 quantizers compute other formats and are not bound to it: `qmm_int8_quant`
+and `qmm_int8_rotq` (group-128 rows of the int8 qmm), `lane_qmm_int8_quant` (MLX's affine group-64 rows),
+`int8_attn_quant` and `int8_attn_vprep` (the int8 attention's per-block keys and values).
+
 ### Other kernels moved from mlx-serve
 
 These modules came from mlx-serve's tree. [NOTICE](NOTICE) names each source.
@@ -424,6 +436,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | `gpu-nax: bmm bf16 correct` | the batched GEMM through strided views, both weight layouts and both output layouts, every candidate config; the table's path against MLX's float64 distance; two plants; the refusals |
 | `gpu-nax: mpp layout: ...` | every launched `matmul2d` op's destination map on this OS, including `tune.rows`, `hint8_nax_narrow`'s `BM = 16/32/64` tiles; four plants |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits; a plant (x rows one late) |
+| `gpu-nax: rq reference: ...` | the reference row quantizer (`rq.metal`) against `quantizeI8` at `I8-H256-RF` and the oracle (M 37), and `quantizeActSmallM` RF (M 37 and 64), K 2,304 and 3,072, f32 in: the same codes and scales bit for bit; a plant (one row halved) |
 | `gpu-nax: quantizeI8: ...` | `HINT8` and every benchmark arm's quantizer at K 1,152, 2,304 and 3,072, both sides, bf16 and f32 in: the oracle's codes and scales bit for bit; a plant (the reference unrotated); the refusals |
 | `gpu-nax: gemmI8Block: ...` | `HINT8` (`B256F`) and every `B` and `B/R` fold (b 32, 64, 128, 256) on every block candidate, full and edge tiles and one row: the oracle's bits; plants (x rows one late, the next block's scales); the refusals |
 | `gpu-nax: hint8_gemv` | `gemvHint8` against float64 at M 1, 4 and 8 (plus 3, 7 and 16), K 64 to 3,072, N 1 to 8,600, bf16 and f32 in, bf16, f16 and f32 out, block and row scales; the single-input GEMV and Multi3 at NSG 2 against NSG 4 bit for bit (single input also against float64, M 1 to 16); plants and refusals |
@@ -453,6 +466,7 @@ The correctness tests of the dense GEMMs use these bounds:
 | `src/w8a8/w8a8.zig`, `w8a8_gemm_body.metal`, `w8a8_epi_plain.metal`, `w8a8_epi_swiglu.metal` | the W8A8 int8 tile GEMM and its epilogues |
 | `src/w8a8/w8a8_fold.metal` | layout S of `gemmI8Block` |
 | `src/w8a8/w8a8_quant.metal` | `quantizeI8` |
+| `src/w8a8/rq.metal` | the reference HINT8 row quantizer (`RQ_HEADER`) |
 | `src/w8a8/w8a8_block_f64.zig` | the int8 formats' host oracle and study |
 | `src/w8a8/hint8_gemv.zig`, `hint8_gemv.metal` | the HINT8 rotation and decode GEMV |
 | `src/w8a8/hint8_nax_narrow.metal` | `gemmI8Narrow` (`NARROW_OP` 1), `quantizeActSmallM` (`NARROW_OP` 2) and `gemmI8NarrowMulti3` (`NARROW_OP` 3) |
@@ -470,7 +484,7 @@ The correctness tests of the dense GEMMs use these bounds:
 
 | item | what closes it |
 |---|---|
-| The `hint8_gemv`, `rotateHint8` and `hint8_nax_narrow` GPU tests have not run on this commit. | One logged GPU test run on a NAX machine. |
+| The `hint8_gemv`, `rotateHint8`, `hint8_nax_narrow` and `rq reference` GPU tests have not run on this commit. | One logged GPU test run on a NAX machine. |
 | No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 102 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
 | Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |

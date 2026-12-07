@@ -42,6 +42,9 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
+/// The reference HINT8 row quantizer's Metal functions (`w8a8.RQ_HEADER`, src/w8a8/rq.metal), for a consumer's
+/// int8-row kernels.
+pub const RQ_HEADER = w8a8.RQ_HEADER;
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F

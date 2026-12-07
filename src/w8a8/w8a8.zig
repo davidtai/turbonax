@@ -23,6 +23,10 @@ pub const GEMM_BODY = @embedFile("w8a8_gemm_body.metal");
 /// element by element, since the tensor store does not clip.
 pub const EPI_PLAIN = @embedFile("w8a8_epi_plain.metal");
 
+/// The reference HINT8 row quantizer (`I8-H256-RF`): the functions every int8-row kernel of a consumer includes
+/// (`rq.metal`). `quantizeI8` and `quantizeActSmallM` give the same bits (`suite.rqReferenceCorrectness`).
+pub const RQ_HEADER = @embedFile("rq.metal");
+
 /// `silu(gate) * up` on a weight whose rows interleave (gate j, up j): a thread
 /// holds runs of four consecutive columns of one row, i.e. two whole pairs.
 pub const EPI_SWIGLU = @embedFile("w8a8_epi_swiglu.metal");
