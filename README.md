@@ -10,7 +10,8 @@ the same. MLX launches every kernel as a custom Metal kernel. TurboNAX picks a k
 table keyed by machine and shape.
 
 The library has dense int8 and bf16 GEMMs, block-scaled int8 GEMMs, a GPU quantizer, HINT8 decode GEMVs (1 to 16 rows),
-small-M narrow int8 GEMMs and quantizer (1 to 64 rows). It also holds the gathered GEMMs of mixture-of-experts layers and other NAX kernels that mlx-serve moved here.
+and a small-M narrow int8 GEMM with its quantizer (1 to 64 rows). It also holds the gathered GEMMs of mixture-of-experts
+layers and other NAX kernels that mlx-serve moved here.
 [docs/int8-formats.md](docs/int8-formats.md) defines every int8 format name that the kernels compute.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
