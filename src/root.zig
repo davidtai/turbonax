@@ -1,7 +1,8 @@
 //! TurboNAX: GEMMs on the matrix units of Apple's M5-class GPUs ("NAX": Metal's `matmul2d` tensor ops). The dense
 //! GEMMs take a kernel config a shape and machine (src/tune.zig); `gather` holds the gathered GEMMs of mixture-of-experts
-//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `hint8_gemv`
-//! the HINT8 decode GEMV, vector Hadamard rotation, and narrow M=1..32 INT8xINT8 NAX GEMMs + small-M quantizer;
+//! layers, every format (src/gather/); `w8a8` the int8 tile GEMM of mlx-serve's W8A8 linears (src/w8a8/); `w8a8_gather`
+//! concurrent sorted-row W8A8 MoE gather-GEMM kernels (src/w8a8/w8a8_gather.zig); `hint8_gemv`
+//! the HINT8 decode GEMV, vector Hadamard rotation, and narrow M=1..64 INT8xINT8 NAX GEMMs + small-M quantizer;
 //! `mlx_gemm` MLX's own fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/). The dense entry
 //! points, all y = x . w^T with the weight stored [N, K]:
 //!
@@ -13,8 +14,8 @@
 //!     2) or w8a8_fold.metal's per-SIMD-group MMAs (mode 3; N a multiple of 64).
 //!   - `gemvHint8*` / `rotateHint8*`: unquantized-activation W8A16 decode GEMV (`M = 1..16`, single & Multi3) and
 //!     Hadamard rotation (`H = 64, 128, 256`).
-//!   - `quantizeActSmallM` / `gemmI8Narrow*`: fused small-M H=256 quantizer and narrow `16 x BN` INT8xINT8 NAX GEMM
-//!     (`M = 1..32`, RF and B256F).
+//!   - `quantizeActSmallM` / `gemmI8Narrow*`: fused small-M H=256 quantizer and narrow `BM x BN` INT8xINT8 NAX GEMM
+//!     (`M = 1..64`, RF and B256F, single & Multi3).
 //!
 //! T is bf16, f16 or f32. M is any row count (one pipeline serves every M); N is any width; K is a multiple of 64.
 //! The arrays are MLX arrays and the launch is an MLX custom Metal kernel on the caller's stream.
@@ -42,6 +43,8 @@ pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
 pub const w8a8 = @import("w8a8/w8a8.zig");
+/// Concurrent W8A8 MoE gather-GEMM kernels (`scanTiles`, `gateUpSwigluB64f`, `downB64f`, `downRf`) (src/w8a8/w8a8_gather.zig).
+pub const w8a8_gather = @import("w8a8/w8a8_gather.zig");
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
@@ -638,7 +641,7 @@ pub fn gemvHint8PreRotatedMulti3(
     return hint8_gemv.gemvHint8PreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out, s);
 }
 
-// ── M = 1..32 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
+// ── M = 1..64 NAX Narrow INT8xINT8 (`gemmI8Narrow`) & Small-M Quantizer (`quantizeActSmallM`) ──
 
 /// The most rows `quantizeActSmallM` and `gemmI8Narrow*` take.
 pub const narrow_max_m: c_int = hint8_gemv.narrow_max_m;
@@ -648,7 +651,7 @@ pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
     return hint8_gemv.refusalQuantActSmallM(x);
 }
 
-/// Fused single-pass H=256 activation rotation + quantization for `M <= 32` (`x` `[M, K]` bf16 or f32 ->
+/// Fused single-pass H=256 activation rotation + quantization for `M <= 64` (`x` `[M, K]` bf16 or f32 ->
 /// `QuantI8` with `q [M, K]` int8 and `s` `[M]` f32 when `!block_scaled` or `[M, K / 256]` f32 when `block_scaled`).
 /// Uses the exact `splitmix64` sign table of `w8a8_block_f64` / `quantizeI8` bit for bit.
 pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream) !QuantI8 {
@@ -661,22 +664,97 @@ pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx
     return hint8_gemv.refusalGemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg);
 }
 
-/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4` using Apple NAX `matmul2d(16, BN, 32)`):
+/// Narrow M=1..64 INT8xINT8 NAX GEMM (`BM x BN`, `BM = 16|32|64`, `BN = 32|64|128`, `NSG = 2|4`):
 /// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`, row-major: not `quantizeI8`'s
 /// block-major scales, which the shape check cannot tell apart when M or N equals K / 256).
-/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % BN == 0`.
+/// `BN=128` requires `NSG=2` when `M <= 16` and promotes to `NSG=4` at `BM=64`; `K % 256 == 0`, `N >= BN` with
+/// `N % BN == 0` (or `N % 64 == 0` when `BN=128` and `M > 16`).
 pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemmI8NarrowWithOpts(xq, xs, wq, ws, out, bn, nsg, s);
 }
 
-/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x 64`, 4 SGs/TG using Apple NAX `matmul2d(16, 64, 32)`):
+/// Narrow M=1..64 INT8xINT8 NAX GEMM (`BM x 64`, 4 SGs/TG):
 /// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`, row-major, as in
-/// `gemmI8NarrowWithOpts`).
-/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
+/// `gemmI8NarrowWithOpts`). `K % 256 == 0`, `N % 64 == 0`.
 pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return hint8_gemv.gemmI8Narrow(xq, xs, wq, ws, out, s);
 }
 
+/// Why `gemmI8NarrowMulti3WithOpts` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowMulti3WithOpts(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    nsg: c_int,
+) ?[]const u8 {
+    return hint8_gemv.refusalGemmI8NarrowMulti3WithOpts(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out, bn, nsg);
+}
+
+/// Multi-input narrow M=1..64 INT8xINT8 NAX GEMM (`BM x BN`, `BN = 32|64|128`, `NSG = 2|4`) reading `(xq0, xs0)`
+/// for `[0, n0)`, `(xq1, xs1)` for `[n0, n01)`, and `(xq2, xs2)` for `[n01, N)` in one launch.
+pub fn gemmI8NarrowMulti3WithOpts(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    bn: c_int,
+    nsg: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemmI8NarrowMulti3WithOpts(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out, bn, nsg, s);
+}
+
+/// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.
+pub fn refusalGemmI8NarrowMulti3(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+) ?[]const u8 {
+    return hint8_gemv.refusalGemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out);
+}
+
+/// Multi-input narrow M=1..64 INT8xINT8 NAX GEMM (`BM x 64`, 4 SGs/TG) reading `(xq0, xs0)` for `[0, n0)`,
+/// `(xq1, xs1)` for `[n0, n01)`, and `(xq2, xs2)` for `[n01, N)` in one launch.
+pub fn gemmI8NarrowMulti3(
+    xq0: mlx.mlx_array,
+    xs0: mlx.mlx_array,
+    xq1: mlx.mlx_array,
+    xs1: mlx.mlx_array,
+    xq2: mlx.mlx_array,
+    xs2: mlx.mlx_array,
+    wq: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    n0: c_int,
+    n01: c_int,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return hint8_gemv.gemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out, s);
+}
 // ── the kernel of each (kind, config), made once a process ──
 
 const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
