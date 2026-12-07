@@ -47,6 +47,17 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const RQ_HEADER = w8a8.RQ_HEADER;
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
+/// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
+/// pass (src/w8a8/hint8_convert.zig).
+pub const hint8_convert = @import("w8a8/hint8_convert.zig");
+/// The `hint8-rf` pack (README "The hint8-rf pack"), MLX-free: its reader (`rf`), safetensors files (`files`), writer
+/// (`writer`) and the retrofit sources' dequantize (`retrofit`) (src/pack/).
+pub const pack = struct {
+    pub const rf = @import("pack/rf.zig");
+    pub const files = @import("pack/files.zig");
+    pub const writer = @import("pack/writer.zig");
+    pub const retrofit = @import("pack/retrofit.zig");
+};
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8/w8a8_block_f64.zig");
@@ -518,7 +529,7 @@ var sign_tables: [64]SignTable = undefined;
 var n_sign_tables: usize = 0;
 
 /// σ[k] for k < K as f32 ±1 (the rotation's signs, from splitmix64), made once a K a process.
-fn signTable(k: c_int) !mlx.mlx_array {
+pub fn signTable(k: c_int) !mlx.mlx_array {
     _ = std.c.pthread_mutex_lock(&g_sign_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_sign_mu);
     for (sign_tables[0..n_sign_tables]) |t| if (t.k == k) return t.a;

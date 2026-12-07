@@ -89,6 +89,9 @@ test "gpu-nax: hint8_gemv" {
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }
+test "gpu-nax: hint8_convert: the retrofit converters (NVFP4, MXFP8 and affine-8 expert banks at h 256 and 64; affine-8 and MXFP8 linears at I8-H<h>-RF and the HINT8 block format) give the retrofit reference's codes and scales bit for bit; a bank against the wrong h fails; the refusals" {
+    try nax.suite.convertCorrectness();
+}
 test "gpu-nax: rq reference: the reference HINT8 row quantizer (rq.metal) equals quantizeI8 I8-H256-RF, quantizeActSmallM and the oracle bit for bit" {
     try nax.suite.rqReferenceCorrectness();
 }

@@ -821,3 +821,285 @@ pub fn rotateHint8Correctness() !void {
 pub fn gemmI8NarrowCorrectness() !void {
     return lib.hint8_gemv.suite.gemmI8NarrowCorrectness();
 }
+
+// ── the retrofit converters (w8a8/hint8_convert.zig) ──
+
+const retrofit = @import("pack/retrofit.zig");
+const convert = @import("w8a8/hint8_convert.zig");
+
+/// A retrofit source as MLX arrays: `w` the u32 words, `sc` the u8 scale codes (NVFP4 e4m3, MXFP8 ue8m0) or the
+/// affine-8 scales, `bi` the affine-8 biases or null. Rows are the leading dimensions; K is the caller's.
+pub const RetrofitSource = struct {
+    src: retrofit.Source,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: ?mlx.mlx_array = null,
+};
+
+/// The first `rows` of `x` seen as [total, size / total], evaluated and row-contiguous (the caller frees it).
+fn firstRows(x: mlx.mlx_array, total: usize, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    const per: usize = mlx.mlx_array_size(x) / total;
+    var r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r);
+    const sh = [_]c_int{ @intCast(total), @intCast(per) };
+    try mlx.check(mlx.mlx_reshape(&r, x, &sh, sh.len, s));
+    var sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sl);
+    const start = [_]c_int{ 0, 0 };
+    const stop = [_]c_int{ @intCast(rows), @intCast(per) };
+    const step = [_]c_int{ 1, 1 };
+    try mlx.check(mlx.mlx_slice(&sl, r, &start, 2, &stop, 2, &step, 2, s));
+    var c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, sl, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    return c;
+}
+
+/// The first `rows` of `x` as f32 values (exact for bf16, f16 and f32), evaluated (the caller frees it).
+fn firstRowsF32(x: mlx.mlx_array, total: usize, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, x, .float32, s));
+    return firstRows(f, total, rows, s);
+}
+
+/// The first `rows` rows of a retrofit source dequantized by the standard's retrofit rows (`pack/retrofit.zig`),
+/// [rows, K] f32 (the caller frees it with `gpa`).
+fn retrofitRows(src: RetrofitSource, rows: usize, k: usize, s: mlx.mlx_stream) ![]f32 {
+    const wpr: usize = if (src.src == .nvfp4) k / 8 else k / 4;
+    const total = mlx.mlx_array_size(src.w) / wpr;
+    const w = try firstRows(src.w, total, rows, s);
+    defer _ = mlx.mlx_array_free(w);
+    const words = (mlx.mlx_array_data_uint32(w) orelse return error.NoHostData)[0 .. rows * wpr];
+    const spr: usize = mlx.mlx_array_size(src.sc) / total;
+    const x = try gpa.alloc(f32, rows * k);
+    errdefer gpa.free(x);
+    switch (src.src) {
+        .nvfp4, .mxfp8 => {
+            const sc = try firstRows(src.sc, total, rows, s);
+            defer _ = mlx.mlx_array_free(sc);
+            const codes = (mlx.mlx_array_data_uint8(sc) orelse return error.NoHostData)[0 .. rows * spr];
+            for (0..rows) |r| {
+                const out = x[r * k ..][0..k];
+                const wr = words[r * wpr ..][0..wpr];
+                const sr = codes[r * spr ..][0..spr];
+                if (src.src == .nvfp4) try retrofit.nvfp4Row(wr, sr, out) else try retrofit.mxfp8Row(wr, sr, out);
+            }
+        },
+        .affine8 => {
+            const sc = try firstRowsF32(src.sc, total, rows, s);
+            defer _ = mlx.mlx_array_free(sc);
+            const scales = (mlx.mlx_array_data_float32(sc) orelse return error.NoHostData)[0 .. rows * spr];
+            var bi: mlx.mlx_array = .{};
+            defer if (bi.ctx != null) {
+                _ = mlx.mlx_array_free(bi);
+            };
+            if (src.bi) |b| bi = try firstRowsF32(b, total, rows, s);
+            const biases: ?[]const f32 = if (src.bi != null) (mlx.mlx_array_data_float32(bi) orelse return error.NoHostData)[0 .. rows * spr] else null;
+            for (0..rows) |r| try retrofit.affine8Row(words[r * wpr ..][0..wpr], scales[r * spr ..][0..spr], if (biases) |b| b[r * spr ..][0..spr] else null, k / spr, x[r * k ..][0..k]);
+        },
+    }
+    return x;
+}
+
+/// The count of codes and scales (bit patterns) of a converter's output `got` (codes [.., K], one scale a row for a
+/// row format, block-major [K / b, rows] for a block one) that differ from the retrofit reference: the source's
+/// dequantize by the standard's retrofit rows, then the formats' quantizer (`w8a8_block_f64.quantize`, side w) at
+/// `f`, over the first `rows` rows (every row for a block format). A consumer's test calls it on a real layer.
+pub fn retrofitDiff(src: RetrofitSource, got: *const lib.QuantI8, f: bf64.Format, rows: usize, k: usize, s: mlx.mlx_stream) !usize {
+    const total = mlx.mlx_array_size(got.q) / k;
+    if (rows == 0 or rows > total or (f.scale == .block and rows != total)) return error.TestUnexpectedResult;
+    const x = try retrofitRows(src, rows, k, s);
+    defer gpa.free(x);
+    var want = try bf64.quantize(gpa, f, .w, x, rows, k, true);
+    defer want.deinit(gpa);
+    const q8 = try firstRows(got.q, total, rows, s);
+    defer _ = mlx.mlx_array_free(q8);
+    // the codes widened to int32 (the consumer's bindings read no int8 data)
+    var q32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q32);
+    try mlx.check(mlx.mlx_astype(&q32, q8, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(q32));
+    var bad: usize = 0;
+    const q = (mlx.mlx_array_data_int32(q32) orelse return error.NoHostData)[0 .. rows * k];
+    for (q, want.q) |a, b| bad += @intFromBool(a != b);
+    const sc = try firstRows(got.s, if (f.scale == .row) total else 1, if (f.scale == .row) rows else 1, s);
+    defer _ = mlx.mlx_array_free(sc);
+    const sv = (mlx.mlx_array_data_float32(sc) orelse return error.NoHostData)[0..want.s.len];
+    for (sv, want.s) |a, b| bad += @intFromBool(@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)));
+    return bad;
+}
+
+/// A seeded retrofit fixture: `rows` source rows of K as MLX arrays (the caller frees them with `free`). NVFP4: random
+/// nibbles under random e4m3 scale codes (every code but NaN); MXFP8: random e4m3 bytes (but NaN) under ue8m0 scales
+/// 2^-15 .. 2^15, one row's first block at e = 0 (2^-127); affine-8: random codes, scales 2^-10 .. 2^-6 and biases
+/// within ±128 scales, as bf16 or f16 values.
+const Fixture = struct {
+    src: RetrofitSource,
+
+    fn make(which: retrofit.Source, shape: []const c_int, k: usize, g: usize, sdt: mlx.mlx_dtype, bias: bool, seed: u64) !Fixture {
+        var rows: usize = 1;
+        for (shape) |d| rows *= @intCast(d);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        const wpr: usize = if (which == .nvfp4) k / 8 else k / 4;
+        const spr: usize = switch (which) {
+            .nvfp4 => k / 16,
+            .mxfp8 => k / 32,
+            .affine8 => k / g,
+        };
+        const words = try gpa.alloc(u32, rows * wpr);
+        defer gpa.free(words);
+        for (words) |*v| v.* = r.int(u32);
+        if (which == .mxfp8) for (words) |*v| {
+            // e4m3 NaN bytes (0x7F, 0xFF) are outside the definition: clear their low bit.
+            var b: [4]u8 = @bitCast(v.*);
+            for (&b) |*x| if ((x.* & 0x7F) == 0x7F) {
+                x.* ^= 1;
+            };
+            v.* = @bitCast(b);
+        };
+        var nd: [4]c_int = undefined;
+        @memcpy(nd[0..shape.len], shape);
+        nd[shape.len] = @intCast(wpr);
+        const w = mlx.mlx_array_new_data(words.ptr, &nd, @intCast(shape.len + 1), .uint32);
+        nd[shape.len] = @intCast(spr);
+        var out: Fixture = .{ .src = .{ .src = which, .w = w, .sc = .{} } };
+        switch (which) {
+            .nvfp4, .mxfp8 => {
+                const codes = try gpa.alloc(u8, rows * spr);
+                defer gpa.free(codes);
+                for (codes) |*c| c.* = if (which == .nvfp4) blk: {
+                    var b = r.int(u8);
+                    if ((b & 0x7F) == 0x7F) b ^= 1;
+                    break :blk b;
+                } else r.intRangeAtMost(u8, 112, 142);
+                if (which == .mxfp8 and rows > 1) codes[spr] = 0;
+                out.src.sc = mlx.mlx_array_new_data(codes.ptr, &nd, @intCast(shape.len + 1), .uint8);
+            },
+            .affine8 => {
+                const sv = try gpa.alloc(f32, rows * spr);
+                defer gpa.free(sv);
+                const bv = try gpa.alloc(f32, rows * spr);
+                defer gpa.free(bv);
+                for (sv, bv) |*sx, *bx| {
+                    const scale = std.math.ldexp(1.0 + r.float(f32), -10 + @as(i32, r.intRangeAtMost(u8, 0, 3)));
+                    const b = (r.float(f32) * 2 - 1) * 128 * scale;
+                    sx.* = if (sdt == .float16) @floatCast(@as(f16, @floatCast(scale))) else host.bf16Value(host.bf16Bits(scale));
+                    bx.* = if (sdt == .float16) @floatCast(@as(f16, @floatCast(b))) else host.bf16Value(host.bf16Bits(b));
+                }
+                out.src.sc = try asDtype(sv, nd[0 .. shape.len + 1], sdt);
+                if (bias) out.src.bi = try asDtype(bv, nd[0 .. shape.len + 1], sdt);
+            },
+        }
+        return out;
+    }
+
+    fn free(fx: *Fixture) void {
+        _ = mlx.mlx_array_free(fx.src.w);
+        _ = mlx.mlx_array_free(fx.src.sc);
+        if (fx.src.bi) |b| _ = mlx.mlx_array_free(b);
+    }
+};
+
+/// f32 values (already values of `dt`) as an evaluated array of `dt`.
+fn asDtype(v: []const f32, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+    const f = mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(f);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, f, dt, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+/// The retrofit converters against the retrofit reference (`pack/retrofit.zig`'s dequantize, then the formats'
+/// quantizer), bit for bit, every code and scale: the expert-bank converter on NVFP4, MXFP8 and affine-8 banks (bf16
+/// scales with biases, f16 without) at Inkling 2's widths (gate_up K 2,304 at h 256, down K 1,152 at h 64) and at one
+/// segment (K 256 at h 256, K 128 at h 64); the linear converter on affine-8 and MXFP8 linears at `I8-H<h>-RF` (K 256,
+/// 1,152, 2,304 and 8,192: one segment, h 128, a row in threadgroup memory, a row streamed) and at the HINT8 block
+/// format (K 1,152 and 2,304). A plant (the reference at h 64 for an h 256 bank) must differ. The refusals by name.
+pub fn convertCorrectness() !void {
+    if (!lib.nax()) return error.SkipZigTest;
+    mlx.mlx_set_error_handler(errHandler, null, null);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var ok = true;
+    const Bank = struct { src: retrofit.Source, k: usize, h: u32, g: usize = 0, sdt: mlx.mlx_dtype = .uint8, bias: bool = false };
+    const banks = [_]Bank{
+        .{ .src = .nvfp4, .k = 2304, .h = 256 },
+        .{ .src = .nvfp4, .k = 1152, .h = 64 },
+        .{ .src = .nvfp4, .k = 256, .h = 256 },
+        .{ .src = .nvfp4, .k = 128, .h = 64 },
+        .{ .src = .mxfp8, .k = 2304, .h = 256 },
+        .{ .src = .mxfp8, .k = 1152, .h = 64 },
+        .{ .src = .affine8, .k = 2304, .h = 256, .g = 64, .sdt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .k = 1152, .h = 64, .g = 32, .sdt = .float16 },
+    };
+    for (banks, 0..) |c, ci| {
+        var fx = try Fixture.make(c.src, &.{ 3, 7 }, c.k, c.g, c.sdt, c.bias, 0x7100 + ci);
+        defer fx.free();
+        const kind: convert.BankSource = switch (c.src) {
+            .nvfp4 => .nvfp4,
+            .mxfp8 => .mxfp8,
+            .affine8 => .affine8,
+        };
+        var got = try convert.convertBank(kind, fx.src.w, fx.src.sc, fx.src.bi, @intCast(c.k), @intCast(c.h), null, s);
+        defer got.deinit();
+        try mlx.check(mlx.mlx_array_eval(got.q));
+        try mlx.check(mlx.mlx_array_eval(got.s));
+        const bad = try retrofitDiff(fx.src, &got, .{ .h = c.h, .scale = .row }, 21, c.k, s);
+        std.debug.print("gpu-nax convert bank {s}{s} [3, 7, {d}] -> I8-H{d}-RF: {d} values differ from the retrofit reference -> {s}\n", .{ @tagName(c.src), if (c.src == .affine8) (if (c.bias) " bf16+bias" else " f16") else "", c.k, c.h, bad, if (bad == 0) "ok" else "FAIL" });
+        ok = bad == 0 and ok;
+        if (ci == 0) {
+            const planted = try retrofitDiff(fx.src, &got, .{ .h = 64, .scale = .row }, 21, c.k, s);
+            const caught = planted * 2 > 21 * c.k;
+            std.debug.print("gpu-nax convert plant (an h 256 bank against the h 64 reference): {d} values differ -> {s}\n", .{ planted, if (caught) "caught" else "MISSED" });
+            ok = caught and ok;
+        }
+    }
+    const Lin = struct { mxfp8: bool, k: usize, layout: convert.Layout };
+    const lins = [_]Lin{
+        .{ .mxfp8 = false, .k = 256, .layout = .row },
+        .{ .mxfp8 = false, .k = 1152, .layout = .row },
+        .{ .mxfp8 = false, .k = 2304, .layout = .row },
+        .{ .mxfp8 = false, .k = 8192, .layout = .row },
+        .{ .mxfp8 = true, .k = 256, .layout = .row },
+        .{ .mxfp8 = true, .k = 1152, .layout = .row },
+        .{ .mxfp8 = true, .k = 2304, .layout = .row },
+        .{ .mxfp8 = true, .k = 8192, .layout = .row },
+        .{ .mxfp8 = false, .k = 1152, .layout = .block },
+        .{ .mxfp8 = false, .k = 2304, .layout = .block },
+        .{ .mxfp8 = true, .k = 2304, .layout = .block },
+    };
+    for (lins, 0..) |c, ci| {
+        const g: usize = if (c.mxfp8) 32 else 64;
+        var fx = try Fixture.make(if (c.mxfp8) .mxfp8 else .affine8, &.{9}, c.k, g, .bfloat16, !c.mxfp8, 0x7200 + ci);
+        defer fx.free();
+        const f = convert.linearFormat(c.k, c.layout).?;
+        var got = try convert.convertLinear(fx.src.w, fx.src.sc, fx.src.bi, g, c.mxfp8, c.layout, s);
+        defer got.deinit();
+        try mlx.check(mlx.mlx_array_eval(got.q));
+        try mlx.check(mlx.mlx_array_eval(got.s));
+        const bad = try retrofitDiff(fx.src, &got, f, 9, c.k, s);
+        var nb: [64]u8 = undefined;
+        std.debug.print("gpu-nax convert linear {s} [9, {d}] -> {s}: {d} values differ from the retrofit reference -> {s}\n", .{ if (c.mxfp8) "mxfp8" else "affine8 bf16+bias", c.k, f.name(&nb), bad, if (bad == 0) "ok" else "FAIL" });
+        ok = bad == 0 and ok;
+    }
+    {
+        var fx = try Fixture.make(.affine8, &.{ 1, 4 }, 1152, 8, .bfloat16, true, 0x7300);
+        defer fx.free();
+        var mx = try Fixture.make(.mxfp8, &.{4}, 1152, 0, .uint8, false, 0x7301);
+        defer mx.free();
+        const h128 = convert.refusalBank(.nvfp4, fx.src.w, fx.src.sc, null, 1152, 128);
+        const g8 = convert.refusalBank(.affine8, fx.src.w, fx.src.sc, fx.src.bi, 1152, 64);
+        const lin_g64 = convert.refusalLinear(mx.src.w, mx.src.sc, null, 64, true, .row);
+        const lin_ok = convert.refusalLinear(mx.src.w, mx.src.sc, null, 32, true, .row);
+        std.debug.print("gpu-nax convert refusals: h 128: {s}; affine-8 g 8: {s}; MXFP8 linear g 64: {s}; MXFP8 linear g 32: {s}\n", .{ h128 orelse "TAKEN", g8 orelse "TAKEN", lin_g64 orelse "TAKEN", lin_ok orelse "taken" });
+        ok = h128 != null and g8 != null and lin_g64 != null and lin_ok == null and ok;
+    }
+    try std.testing.expect(ok);
+}

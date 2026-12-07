@@ -11,7 +11,8 @@ table keyed by machine and shape.
 
 The library has dense int8 and bf16 GEMMs, block-scaled int8 GEMMs, a GPU quantizer, HINT8 decode GEMVs (1 to 16 rows),
 and a small-M narrow int8 GEMM with its quantizer (1 to 64 rows). It also holds the gathered GEMMs of mixture-of-experts
-layers and other NAX kernels that mlx-serve moved here.
+layers and other NAX kernels that mlx-serve moved here. The `hint8-rf` pack format (reader and writer) and the GPU
+converters that make its tensors from NVFP4, MXFP8 and 8-bit affine weights are also here.
 [docs/int8-formats.md](docs/int8-formats.md) defines every int8 format name that the kernels compute.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
@@ -213,6 +214,29 @@ quantizer: a consumer's int8-row kernels include this text instead of a copy. `q
 oracle, bit for bit. TurboNAX's other int8 quantizers compute other formats and are not bound to it: `qmm_int8_quant`
 and `qmm_int8_rotq` (group-128 rows of the int8 qmm), `lane_qmm_int8_quant` (MLX's affine group-64 rows),
 `int8_attn_quant` and `int8_attn_vprep` (the int8 attention's per-block keys and values).
+
+### The hint8-rf pack (`turbonax.pack`) and the retrofit converters (`turbonax.hint8_convert`)
+
+A `hint8-rf` pack is a model release whose int8 weights are stored already converted to `I8-H<h>-RF`. Each converted
+tensor `<base>` has `<base>.weight` (I8 codes, the source's rows) and `<base>.scales` (one F32 scale per row). The
+pack's `config.json` adds a top-level `hint8_quant` marker to the source's config. The marker names the format, the
+default h, the h of each name suffix that differs (`hadamard_by_suffix`), the count of converted tensors, and the source
+release. The HINT8 standard's rules 20 to 24 define the pack. The modules below hold the format's code, and the
+consumer holds only its own list of tensors.
+
+| module | what it holds |
+|---|---|
+| `pack.rf` | the reader: it parses the marker, gives the h of a tensor name (the longest suffix that matches at a `.` boundary), and checks a tensor pair by its dtypes and shapes alone (rule 24), with the refusals by name |
+| `pack.files` | the safetensors files: header parse, shard copy without the replaced tensors, the index, and the marker's JSON |
+| `pack.writer` | the writer: `Writer.init` reads the source's tensor list, `replaceLinear` and `replaceExact` name the source tensors that a converted tensor replaces, `addShard` writes the converted tensors, and `finish` copies the other tensors byte for byte and writes the index and then `config.json` |
+| `pack.retrofit` | the retrofit sources' dequantize (NVFP4, MXFP8, 8-bit affine; [docs/int8-formats.md](docs/int8-formats.md) "Retrofit sources") and the reference built on it |
+| `hint8_convert` | the GPU converters: `convertBank` (an expert bank [E, N, K] to `I8-H<h>-RF`, h 256 or 64) and `convertLinear` (a linear [N, K] to `I8-H<h>-RF` or to the `HINT8` block format) |
+
+The writer never replaces or removes a file. It refuses an output folder that is the source, is inside the source, or
+already holds a pack. A consumer calls the same converters when it loads a source release and when it writes a pack, so
+the pack's tensors and the loaded buffers are the same bits. Each converter computes the reference's codes and scales
+bit for bit, and the test `gpu-nax: hint8_convert: ...` checks this. A consumer can run the same check on a real layer
+with `suite.retrofitDiff`.
 
 ### Other kernels moved from mlx-serve
 
@@ -419,8 +443,10 @@ The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer bui
 root module. So a consumer can also call the functions of `turbonax.suite` from its own tests.
 
 `zig build test` in this repository runs the tests that need no MLX. They cover the table's choice rule, the host
-references, the kernel digests, the int8 formats' oracle (`w8a8_block_f64`), and the HINT8 GEMV's float64 reference
-(`hint8_gemv_f64`). The oracle test checks `HINT8`, the names, the rotation's known answers and the quantizers'
+references, the kernel digests, the `hint8-rf` pack (`src/pack/`), the int8 formats' oracle (`w8a8_block_f64`), and the
+HINT8 GEMV's float64 reference (`hint8_gemv_f64`). The pack tests check the reader's refusals, write a small source as a
+pack and read it back, and check the standard's `I8-H256-RF` and `I8-H64-RF` test vectors and their digest against the
+retrofit reference. The oracle test checks `HINT8`, the names, the rotation's known answers and the quantizers'
 bounds. It also checks the folds against their exact sums, and three plants that must fail. The GEMV reference test
 checks that the rotated float64 product equals the unrotated one for `HINT8` weights at six K, that the f32 rotation
 stays within 1e-5 of it, and that planted sign, scale and K-index errors fail.
@@ -437,6 +463,7 @@ Each GPU test's name starts with `gpu-nax:`. On a machine without NAX, each one 
 | `gpu-nax: mpp layout: ...` | every launched `matmul2d` op's destination map on this OS, including `tune.rows`, `hint8_nax_narrow`'s `BM = 16/32/64` tiles; four plants |
 | `gpu-nax: w8a8 tile matches gemmI8` | the W8A8 tile against `gemmI8` at DeepSeek-V4.1's int8 reductions and both tile heights: the same bits; a plant (x rows one late) |
 | `gpu-nax: rq reference: ...` | the reference row quantizer (`rq.metal`) against `quantizeI8` at `I8-H256-RF` and the oracle (M 37), and `quantizeActSmallM` RF (M 37 and 64), K 2,304 and 3,072, f32 in: the same codes and scales bit for bit; a plant (one row halved) |
+| `gpu-nax: hint8_convert: ...` | `convertBank` on NVFP4, MXFP8 and 8-bit affine banks (K 2,304 at h 256, K 1,152 at h 64, and one segment at each h) and `convertLinear` on 8-bit affine and MXFP8 linears (`I8-H<h>-RF` at K 256, 1,152, 2,304 and 8,192; the `HINT8` block format at K 1,152 and 2,304): the retrofit reference's codes and scales bit for bit; a plant (an h 256 bank against the h 64 reference); the refusals |
 | `gpu-nax: quantizeI8: ...` | `HINT8` and every benchmark arm's quantizer at K 1,152, 2,304 and 3,072, both sides, bf16 and f32 in: the oracle's codes and scales bit for bit; a plant (the reference unrotated); the refusals |
 | `gpu-nax: gemmI8Block: ...` | `HINT8` (`B256F`) and every `B` and `B/R` fold (b 32, 64, 128, 256) on every block candidate, full and edge tiles and one row: the oracle's bits; plants (x rows one late, the next block's scales); the refusals |
 | `gpu-nax: hint8_gemv` | `gemvHint8` against float64 at M 1, 4 and 8 (plus 3, 7 and 16), K 64 to 3,072, N 1 to 8,600, bf16 and f32 in, bf16, f16 and f32 out, block and row scales; the single-input GEMV and Multi3 at NSG 2 against NSG 4 bit for bit (single input also against float64, M 1 to 16); plants and refusals |
@@ -472,6 +499,8 @@ The correctness tests of the dense GEMMs use these bounds:
 | `src/w8a8/hint8_nax_narrow.metal` | `gemmI8Narrow` (`NARROW_OP` 1), `quantizeActSmallM` (`NARROW_OP` 2) and `gemmI8NarrowMulti3` (`NARROW_OP` 3) |
 | `src/w8a8/hint8_gemv_f64.zig` | the HINT8 GEMV's float64 reference and its MLX-free test |
 | `src/w8a8/hint8_gemv_test.zig` | the GPU tests of `hint8_gemv` |
+| `src/w8a8/hint8_convert.zig`, `hint8_convert_bank.metal`, `hint8_convert_linear.metal` | the retrofit converters of expert banks and linears |
+| `src/pack/` | the `hint8-rf` pack: `rf.zig` (reader), `files.zig`, `writer.zig`, `retrofit.zig`; `src/pack_test.zig` is the root of their MLX-free tests |
 | `src/batched/` | the batched GEMM over strided views (`batched.zig`, `bmm.metal`) and its float64 test (`batched_f64.zig`) |
 | `src/gather/` | the gathered MoE GEMMs (`gather.zig`, seven .metal files) and their float64 tests (`reference.zig`, `reference_fp4.zig`) |
 | `src/mlx_gemm/`, `src/narrow/`, `src/decoded_gather/`, `src/linear/`, `src/qmm/`, `src/attention/`, `src/dit/` | the modules moved from mlx-serve (see "Other kernels moved from mlx-serve") and their float64 tests |
@@ -484,7 +513,8 @@ The correctness tests of the dense GEMMs use these bounds:
 
 | item | what closes it |
 |---|---|
-| The `hint8_gemv`, `rotateHint8`, `hint8_nax_narrow` and `rq reference` GPU tests have not run on this commit. | One logged GPU test run on a NAX machine. |
+| The `hint8_gemv`, `rotateHint8`, `hint8_nax_narrow`, `rq reference` and `hint8_convert` GPU tests, and the pack's MLX-free tests, have not run on this commit. | One logged GPU test run on a NAX machine. |
+| The converters have no check against a real model layer in this repository. | A consumer test that calls `suite.retrofitDiff` on one real layer of each converter, with a logged run. |
 | No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
 | The 102 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
 | Against mlx-serve's W8A8 GEMM, on GLM-5.3's 10 shapes × 5 row counts with this table: the same bits in all 50 cells, faster in 40, and 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra, 2026-11-29 (UTC), lab log nax6). | A kernel change for those 10 cells; more table rows do not close them. |

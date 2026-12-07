@@ -113,6 +113,25 @@ Two kernel families read these formats with a layout or a sum order that differs
 rotated bf16 or f32 values. `w8a8_block_f64.quantizeActSmallMOracle` and `foldNarrowRowMajor` give the bits of the
 narrow kernels.
 
+## Retrofit sources
+
+The retrofit converters (`hint8_convert.convertBank` and `convertLinear`) quantize a weight that is already packed in
+another format. Each converter first makes the row's f32 values by one of the formulas below. Then it applies the steps
+of "Numerics" (the `H<h>` rotation and the `F` quantizer, side w). Its codes and scales are therefore the oracle's codes
+and scales of those f32 values (`pack/retrofit.zig` `reference`).
+
+| Source | Packed row | x[k] in f32 |
+|---|---|---|
+| NVFP4 | u32 words of 8 e2m1 codes (code k mod 8 at bits 4(k mod 8)), u8 e4m3 scales, one per 16 values | `e4m3(s[k / 16]) * e2m1(c[k])`, exact |
+| MXFP8 | u32 words of 4 e4m3 bytes (byte k mod 4 at bits 8(k mod 4)), u8 ue8m0 scales, one per 32 values | `2^(e[k / 32] - 127) * e4m3(b[k])`, exact; e = 0 gives 2^-127 |
+| 8-bit affine | u32 words of 4 u8 codes, 16-bit scales s and biases b, one of each per G values | `float(q[k]) * s + b`, one rounding, because `q * s` is exact |
+
+- The converters do not apply a per-tensor or per-expert global scale of the source. That scale stays the source's
+  multiplier.
+- The e4m3 NaN codes (0x7F and 0xFF) are outside the definition.
+- With f32 affine scales, `q * s` can round, so the result can depend on whether the compiler fuses the multiply and
+  the add. The converters accept f32 scales, but the definition covers only 16-bit scales.
+
 ## Conformance notes for existing consumers
 
 | Consumer path | Current difference | Conforming step |
