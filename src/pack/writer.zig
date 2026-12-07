@@ -250,16 +250,16 @@ fn outDir(a: std.mem.Allocator, src_dir: []const u8, out_dir: []const u8) !void 
     // The output's place is checked before anything is created: its parent resolved, plus its own name.
     var rs: [std.c.PATH_MAX]u8 = undefined;
     var rp: [std.c.PATH_MAX]u8 = undefined;
-    const src_z = try a.dupeZ(u8, src_dir);
+    const src_z = try a.dupeSentinel(u8, src_dir, 0);
     const sr = std.mem.span(std.c.realpath(src_z.ptr, &rs) orelse return refuse("cannot resolve {s}", .{src_dir}));
     const trimmed = std.mem.trimEnd(u8, out_dir, "/");
     const parent = std.fs.path.dirname(trimmed) orelse ".";
-    const parent_z = try a.dupeZ(u8, parent);
+    const parent_z = try a.dupeSentinel(u8, parent, 0);
     const pr = std.mem.span(std.c.realpath(parent_z.ptr, &rp) orelse return refuse("cannot resolve {s}", .{parent}));
     const orr = try std.fmt.allocPrint(a, "{s}/{s}", .{ pr, std.fs.path.basename(trimmed) });
     if (std.mem.eql(u8, sr, orr) or (std.mem.startsWith(u8, orr, sr) and orr.len > sr.len and orr[sr.len] == '/'))
         return refuse("the output folder {s} is the source or inside it", .{out_dir});
-    const out_z = try a.dupeZ(u8, out_dir);
+    const out_z = try a.dupeSentinel(u8, out_dir, 0);
     if (std.c.mkdir(out_z.ptr, 0o755) != 0 and std.c.errno(@as(c_int, -1)) != .EXIST) return refuse("cannot create {s}", .{out_dir});
     for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |f| {
         const p = try files.pathZ(a, out_dir, f);
@@ -284,10 +284,10 @@ test "pack writer: a source written as a hint8-rf pack and read back: every kept
     // A fresh folder for this run (nothing is removed; a later run takes another folder).
     var stamp: [32]u8 = undefined;
     const root = try std.fmt.allocPrint(a, ".zig-cache/tnx-pack-writer-test-{s}", .{try std.fmt.bufPrint(&stamp, "{d}", .{std.c.getpid()})});
-    _ = std.c.mkdir((try a.dupeZ(u8, ".zig-cache")).ptr, 0o755);
+    _ = std.c.mkdir((try a.dupeSentinel(u8, ".zig-cache", 0)).ptr, 0o755);
     const src = try std.fmt.allocPrint(a, "{s}-src", .{root});
     const out = try std.fmt.allocPrint(a, "{s}-out", .{root});
-    try testing.expect(std.c.mkdir((try a.dupeZ(u8, src)).ptr, 0o755) == 0);
+    try testing.expect(std.c.mkdir((try a.dupeSentinel(u8, src, 0)).ptr, 0o755) == 0);
     // The source: one shard with a quantized linear (U32 codes, BF16 scales and biases) and a norm, and config.json.
     const wq: [16]u8 = @splat(7);
     const sc: [8]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
