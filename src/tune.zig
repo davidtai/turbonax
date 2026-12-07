@@ -279,8 +279,9 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
-    // Inkling 2 router ([M >= 16, 2304] @ [128, 2304]^T): split-K saturates wide NAX cores.
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 32, .bn = 32, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 9 } }, // router small-M (36 TGs)
+    // Inkling 2 router ([M >= 512, 2304] @ [128, 2304]^T): split-K saturates wide NAX cores. Below 512 rows the table
+    // keeps the bf16 default (the 512 row equals it); `router_small_m` is the small-M split-K config a caller asks for
+    // by name, so the table's pick at those rows does not change for callers that did not ask.
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 512, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } }, // router medium-M generic
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // router
     // The square-size defaults (below).
@@ -289,6 +290,11 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .bf16, .m_min = 8192, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3 } },
 };
+
+/// The Inkling 2 router's small-M config ([16 to 511, 2304] @ [128, 2304]^T, bf16 into f32): split-K 9, 36
+/// threadgroups at 16 rows. Not a `rows` entry: its f32 sum order differs from the table's default at those rows, so
+/// only a caller that names it (`gemmWith`) gets it.
+pub const router_small_m: Config = .{ .mode = 0, .bm = 32, .bn = 32, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 9 };
 
 /// The batched GEMM's rows (src/batched/batched.zig, kind bf16; N and K the weight's), above the default below. Filled
 /// from a consumer's batched slot-shape bench, as `rows` is.
@@ -515,9 +521,12 @@ test "turbonax tune: every row in rows and block_rows keeps K/split alignment an
     for ([_][]const Row{ &rows, &block_rows }) |table| {
         for (table) |r| try std.testing.expectEqualDeep(r.cfg, pick(table, r.arch, r.kind, r.m_min, r.n, r.k));
     }
-    // Inkling 2 bf16 router (n = 128, k = 2304): small-M split-K=9 vs medium/prefill rows
+    // Inkling 2 bf16 router (n = 128, k = 2304): the table keeps the bf16 default below 512 rows; the small-M split-K
+    // config is named (`router_small_m`), not picked.
     const rt64 = pick(&rows, "applegpu_g17d", .bf16, 64, 128, 2304);
-    try std.testing.expect(rt64.split == 9 and rt64.bm == 32 and rt64.bn == 32);
+    try std.testing.expectEqualDeep(pick(&rows, "applegpu_g17d", .bf16, 64, 0, 0), rt64);
+    try std.testing.expect(router_small_m.split == 9 and router_small_m.bm == 32 and router_small_m.bn == 32);
+    try std.testing.expect(@rem(@as(c_int, 2304), router_small_m.split * router_small_m.bk) == 0);
     const rt512 = pick(&rows, "applegpu_g17d", .bf16, 512, 128, 2304);
     try std.testing.expect(rt512.split == 1 and rt512.bm == 64 and rt512.bn == 128);
 }
