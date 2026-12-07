@@ -168,31 +168,12 @@ fn gemvKernel(multi3: bool, is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel
     return kern;
 }
 
-var g_narrow_bm16_cache: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
-
-fn envEquals(name: [*:0]const u8, val: []const u8) bool {
-    const p = std.c.getenv(name) orelse return false;
-    return std.mem.eql(u8, std.mem.span(p), val);
-}
-
-fn narrowBm16Forced() bool {
-    const cached = g_narrow_bm16_cache.load(.acquire);
-    if (cached != 0) return cached == 2;
-    const forced = envEquals("TNX_NARROW_BM16", "1");
-    g_narrow_bm16_cache.store(if (forced) 2 else 1, .release);
-    return forced;
-}
-
-fn narrowBm16Legal(n: c_int, bn: c_int, nsg: c_int) bool {
-    if (bn == 128 and nsg > 2) return false;
-    return n >= bn and @rem(n, bn) == 0;
-}
-
 /// Selects the narrow GEMM M-tile (`BM`) for `(m, n, bn, nsg)`: `BM=16` for `M <= 16`, `BM=32` for `M = 17..32`,
-/// and `BM=64` for `M = 33..64`. Honors `TNX_NARROW_BM16=1` only when `BM=16` is legal for `(n, bn, nsg)`.
-pub fn selectNarrowBmFor(m: c_int, n: c_int, bn: c_int, nsg: c_int) c_int {
+/// and `BM=64` for `M = 33..64`. The tile depends on M alone. `RF` output is the same at every tile (int32 sums);
+/// `B256F` folds NSG slices apart at `BM=16` and one block after another at `BM=32/64`, so its bits at M 17..32 differ
+/// from the `BM=16` kernel's.
+pub fn selectNarrowBmFor(m: c_int, _: c_int, _: c_int, _: c_int) c_int {
     if (m <= 16) return 16;
-    if (narrowBm16Forced() and narrowBm16Legal(n, bn, nsg)) return 16;
     if (m <= 32) return 32;
     return 64;
 }
@@ -691,7 +672,7 @@ pub fn gemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_ar
 
 /// Narrow M=1..64 INT8xINT8 NAX GEMM (`BM x 64`, 4 SGs/TG):
 /// supports RF (`xs [M]`, `ws [N]`) and B256F (`xs [M, K/256]`, `ws [N, K/256]`).
-/// `M` bounds-checked in registers (zero extra pad kernel), `K % 256 == 0`, `N % 64 == 0`.
+/// `M` bounds-checked in registers at `BM=16` and by edge guards at `BM=32/64`, `K % 256 == 0`, `N % 64 == 0`.
 /// Caller frees the returned `[M, N]` array.
 pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     return gemmI8NarrowWithOpts(xq, xs, wq, ws, out, 64, narrow_nsg, s);

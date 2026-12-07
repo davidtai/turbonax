@@ -152,7 +152,7 @@ The codes and scales match `w8a8_block_f64.quantizeActSmallMOracle` bit for bit.
 
 - `BM = 16` for `M ≤ 16`: per-SIMD-group `matmul2d(16, BN, 32)` with threadgroup reduction (`BN = 128` requires `NSG = 2`; `N` must be a multiple of `BN`).
 - `BM = 32` for `M = 17..32` and `BM = 64` for `M = 33..64`: cooperative `execution_simdgroups<NSG>` (`matmul2d(BM, BN, 256)` for B256F; `dynamic_extent` for RF with `dT.store` on full tiles), zero threadgroup reduction SRAM. At `BM = 64` and `BN = 128`, `NSG` is promoted to 4; `N ≥ BN` with `BN | N` (or `64 | N` when `BN = 128`).
-- Setting `TNX_NARROW_BM16=1` forces the legacy `BM = 16` multi-tile path when `BM = 16` is legal for `(N, BN, NSG)`.
+- The tile depends on M alone. `RF` output has the same bits at every tile (int32 sums, the same epilogue). `B256F` output at M 17 to 32 differs from the earlier two `BM = 16` tiles, because the fold order differs (below).
 
 `gemmI8NarrowMulti3(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out, s)` and `gemmI8NarrowMulti3WithOpts` (`NARROW_OP` 3)
 run one launch over three quantized inputs of identical shape and dtype: columns `[0, n0)` read `(xq0, xs0)`,
