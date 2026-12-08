@@ -5353,7 +5353,11 @@ if (lane == 0u) {
 // Decode (S=1..8) fused QSA block score without NAX padding:
 // Q [1, 4, ROWS, 128] bf16, POOL [1, nb, 128] bf16 -> OUT [1, ROWS, nb] f32.
 // Grid: (((nb + 15) / 16) * 256, 1, 1), TG: (256, 1, 1) (8 SGs x 2 half-SGs = 16 blocks/TG).
+#if QSA_SCORE_DEC_EXTRA == 0
 static_assert(ROWS >= 1 && ROWS <= 8, "ROWS must be 1..8");
+#else
+static_assert(ROWS >= 1 && ROWS <= 16, "ROWS must be 1..16");
+#endif
 #if QSA_SCORE_DEC_EXTRA == 0
 const uint nb = (uint)POOL_shape[1];
 const uint sgid = simdgroup_index_in_threadgroup;
@@ -5458,13 +5462,12 @@ if (tg_x < n_hist_tgs) {
 } else {
   const int b_idx = int(tg_x - n_hist_tgs);
   if (b_idx >= n_extra) return;
-  const int r = int(sgid);
-  if (r >= n_q) return;
+  for (int r = int(sgid); r < n_q; r += 8) {
 
   const int vis_idx = b_idx * n_q + r;
   if (VFLAGS[vis_idx] == 0) {
     if (lane == 0u) OUT[(ulong)r * (ulong)nb_tot + (ulong)(nb_hist + b_idx)] = -INFINITY;
-    return;
+    continue;
   }
 
   float acc0 = 0.0f;
@@ -5522,6 +5525,7 @@ if (tg_x < n_hist_tgs) {
 
   if (lane == 0u) {
     OUT[(ulong)r * (ulong)nb_tot + (ulong)(nb_hist + b_idx)] = total;
+  }
   }
 }
 #endif

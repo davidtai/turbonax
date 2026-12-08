@@ -516,7 +516,7 @@ pub fn qsaScoreDecodeWithExtra(
     if (q_rope.ctx == null or pooled_k.ctx == null or kraw.ctx == null or idx_k_norm.ctx == null or gather_ids.ctx == null or vis_flags.ctx == null) {
         return error.InvalidArgument;
     }
-    if (n_q < 1 or n_q > 8 or nb_hist < 1 or n_extra < 1 or ratio < 1 or n_htail < 0) return error.InvalidShape;
+    if (n_q < 1 or n_q > 16 or nb_hist < 1 or n_extra < 1 or ratio < 1 or n_htail < 0) return error.InvalidShape;
     if (rope_dims != 64 and rope_dims != 0) return error.InvalidShape;
 
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(pooled_k) != 3) return error.InvalidShape;

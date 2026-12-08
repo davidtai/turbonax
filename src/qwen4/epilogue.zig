@@ -1805,7 +1805,7 @@ fn gdnVerifySingleDispatchImpl(
 } {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
     if (state_out_mode > 2 or (state_out_mode != 0 and !is_linear)) return error.TurboNaxBadShape;
-    if (t_len < 1 or t_len > 16 or (!is_linear and t_len > 8)) return error.TurboNaxBadShape;
+    if (t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
     if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
