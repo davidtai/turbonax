@@ -590,8 +590,8 @@ fn checkRepeatGateNorm(
 }
 
 /// The unfused gate-norm in MLX ops, with the fused kernel's rounding points: every op rounds to bf16 as the
-/// plugin's op chain does, except the key-query dot, which sums in f32 and rounds once, and the gate's scalar chain,
-/// which runs in f32 and rounds once (see the gate below).
+/// plugin's op chain does, except the key-query dot, which sums in f32 and rounds once, the gate's scalar chain,
+/// which runs in f32 and rounds once (see the gate below), and mode 3's write, one f32 fma rounded once.
 fn unfusedGateNormRef(
     key_raw: mlx.mlx_array,
     val_raw: mlx.mlx_array,
@@ -625,12 +625,25 @@ fn unfusedGateNormRef(
         var s4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(s4);
         try mlx.check(mlx.mlx_reshape(&s4, stream_in, &shape4, 4, st));
+        // The kernel's write: fma(prev_out, prev_inj, stream) in f32, rounded to bf16 once.
+        var po4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(po4f);
+        try mlx.check(mlx.mlx_astype(&po4f, po4, .float32, st));
+        var injf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(injf);
+        try mlx.check(mlx.mlx_astype(&injf, prev_inj_opt.?, .float32, st));
+        var s4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s4f);
+        try mlx.check(mlx.mlx_astype(&s4f, s4, .float32, st));
         var prod_w = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(prod_w);
-        try mlx.check(mlx.mlx_multiply(&prod_w, po4, prev_inj_opt.?, st));
+        try mlx.check(mlx.mlx_multiply(&prod_w, po4f, injf, st));
+        var cur4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cur4f);
+        try mlx.check(mlx.mlx_add(&cur4f, s4f, prod_w, st));
         var cur4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cur4);
-        try mlx.check(mlx.mlx_add(&cur4, s4, prod_w, st));
+        try mlx.check(mlx.mlx_astype(&cur4, cur4f, .bfloat16, st));
         try mlx.check(mlx.mlx_reshape(&stream_cur, cur4, &flat_sh, 3, st));
     } else {
         try mlx.check(mlx.mlx_array_set(&stream_cur, stream_in));
@@ -746,6 +759,9 @@ fn bf16Ulp(x: f64) f64 {
     return std.math.pow(f64, 2.0, e - 7.0);
 }
 
+/// Prints one case's numbers and returns whether it is within the bounds: cosine, max_abs, rms, and, for the record,
+/// the reference value at the max_abs element, the worst error in bf16 ulps of the reference, and how many elements are
+/// more than 1 and more than 2 ulps off.
 fn checkArrayParity(
     label: []const u8,
     what: []const u8,
@@ -755,12 +771,15 @@ fn checkArrayParity(
     min_cos: f64,
     max_abs_bound: f64,
     max_rms_bound: f64,
-) !void {
+) bool {
     var dot: f64 = 0.0;
     var norm_g: f64 = 0.0;
     var norm_r: f64 = 0.0;
     var max_abs: f64 = 0.0;
+    var ref_at_max: f64 = 0.0;
     var worst_ulps: f64 = 0.0;
+    var over1: usize = 0;
+    var over2: usize = 0;
     var sq_err: f64 = 0.0;
     var non_fin = false;
     for (0..n_elems) |el_i| {
@@ -774,20 +793,24 @@ fn checkArrayParity(
         norm_g += va * va;
         norm_r += vb * vb;
         const diff = @abs(va - vb);
-        max_abs = @max(max_abs, diff);
-        worst_ulps = @max(worst_ulps, diff / bf16Ulp(vb));
+        if (diff > max_abs) {
+            max_abs = diff;
+            ref_at_max = vb;
+        }
+        const ulps = diff / bf16Ulp(vb);
+        worst_ulps = @max(worst_ulps, ulps);
+        if (ulps > 1.0) over1 += 1;
+        if (ulps > 2.0) over2 += 1;
         sq_err += diff * diff;
     }
     const cos = dot / (@sqrt(norm_g * norm_r) + 1e-30);
     const rms = @sqrt(sq_err / @as(f64, @floatFromInt(n_elems)));
-    if (non_fin or !std.math.isFinite(cos) or cos < min_cos or max_abs > max_abs_bound or rms > max_rms_bound) {
-        std.debug.print(
-            "ple parity {s} {s}: nonfin={any} cos={d:.7} max_abs={e:.3} worst={d:.2} ulp rms={e:.3} -> FAIL\n",
-            .{ label, what, non_fin, cos, max_abs, worst_ulps, rms },
-        );
-        return error.PleParityFailed;
-    }
-    std.debug.print("ple parity {s} {s}: cos={d:.7} max_abs={e:.3} worst={d:.2} ulp rms={e:.3} -> ok\n", .{ label, what, cos, max_abs, worst_ulps, rms });
+    const ok = !non_fin and std.math.isFinite(cos) and cos >= min_cos and max_abs <= max_abs_bound and rms <= max_rms_bound;
+    std.debug.print(
+        "ple parity {s} {s}: nonfin={any} cos={d:.7} max_abs={e:.3} (ref {d:.4}) worst={d:.2} ulp >1ulp={d} >2ulp={d} of {d} rms={e:.3} -> {s}\n",
+        .{ label, what, non_fin, cos, max_abs, ref_at_max, worst_ulps, over1, over2, n_elems, rms, if (ok) "ok" else "FAIL" },
+    );
+    return ok;
 }
 
 /// The GPU suite's entry point (`src/tests.zig`): `runRepeatTests` on the default GPU stream.
@@ -857,6 +880,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
 
     const kinds = [_]PleGateKind{ .joined, .separate, .v2_nowrite, .v2_write };
     const names = [_][]const u8{ "mode1_joined", "mode1_separate", "mode3_v2_nowrite", "mode3_v2_write" };
+    var failed: usize = 0;
     for (kinds, names) |kind, name| {
         const is_v2 = (kind == .v2_nowrite or kind == .v2_write);
         const with_write = (kind == .v2_write);
@@ -868,9 +892,14 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         try evalPair(got.gv, got.gvn);
         try evalPair(ref.gv, ref.gvn);
 
-        try checkArrayParity(name, "gv", got.gv, ref.gv, n_elems, 0.9999, 5e-2, 5e-3);
-        try checkArrayParity(name, "gvn", got.gvn, ref.gvn, n_elems, 0.9999, 5e-2, 5e-3);
+        if (!checkArrayParity(name, "gv", got.gv, ref.gv, n_elems, 0.9999, 5e-2, 5e-3)) failed += 1;
+        if (!checkArrayParity(name, "gvn", got.gvn, ref.gvn, n_elems, 0.9999, 5e-2, 5e-3)) failed += 1;
     }
 
+    // Every case runs and prints before the verdict, so one run shows all four modes.
+    if (failed > 0) {
+        std.debug.print("gpu-nax qwen4/ple: gate-norm unfused parity: {d} of 8 outputs out of bound -> FAIL\n", .{failed});
+        return error.PleParityFailed;
+    }
     std.debug.print("gpu-nax qwen4/ple: gate-norm (modes 1 and 3) unfused parity -> ok\n", .{});
 }
