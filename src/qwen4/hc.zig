@@ -19,9 +19,9 @@ pub const MPP_HEADER = @embedFile("../mpp.metal");
 
 var g_hc_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 const NormRotCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, with_write: bool, with_inj: bool, eps_bits: u32, rot_dt: mlx.mlx_dtype, par_stream: bool };
-const UpMixCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, with_inj: bool, sum_partials: bool, rot_out_mode: u8, up_vec: bool, up_jhs: bool, nsg: c_int, col_sg: c_int, dec_v2: bool, rot_dt: mlx.mlx_dtype };
+const UpMixCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, with_inj: bool, sum_partials: bool, rot_out_mode: u8, up_vec: bool, up_jhs: bool, nsg: c_int, col_sg: c_int, dec_v2: bool, rot_dt: mlx.mlx_dtype, bm: c_int, l2_ntg: c_int };
 const InjectCfgKey = struct { hc: c_int, k_w: c_int, m_rows: c_int };
-const NormRotDownCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, rows_sg: c_int, nsg: c_int, ksplit: c_int, eps_bits: u32, with_write: bool, with_inj: bool, dec_v2: bool };
+const NormRotDownCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, rows_sg: c_int, nsg: c_int, ksplit: c_int, eps_bits: u32, with_write: bool, with_inj: bool, dec_v2: bool, l1_v3: bool, l1_ntg: c_int };
 const SiluRotOnlyCfgKey = struct { m_rows: c_int, hc: c_int, sum_partials: bool, with_inj: bool };
 const UpMixJhsOnlyCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, bm: c_int, nsg: c_int, col_sg: c_int, dec_v2: bool, up_jhs: bool };
 const DownGemvCfgKey = struct { m_rows: c_int, k_tot: c_int, n_down: c_int, bm: c_int, nsg: c_int, sk: c_int, xt: mlx.mlx_dtype };
@@ -98,6 +98,69 @@ var norm_write_down_moe_split_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(nu
 var full_site_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var full_site_prefill_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+var g_norm_rot_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_inject_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
+var g_up_mix_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_up_mix_rot_kernels_atomic: [8]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_norm_rot_down_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_silu_rot_only_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_up_mix_jhs_only_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
+var g_down_gemv_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
+
+// Atomically cached L1/L2 env knobs (0/-1 = unset sentinel, refreshed via reloadHcEnv()).
+var g_hc_dec_v2_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_full_bm_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_l1_v3_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_l1_bm1_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_l1_bm2_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_l2_col_sg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l2_nsg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l2_ntg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_down_nsg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_down_sk_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l1_rows_sg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l1_nsg_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l1_ksplit_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l1_ntg_env: std.atomic.Value(c_int) = .init(-1);
+
+// Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..16).
+var g_hc_fast_eps_bits: std.atomic.Value(u32) = .init(0);
+var g_l1_fast_cfgs: [17][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
+var g_l2_fast_cfgs: [17][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+
+/// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
+pub fn reloadHcEnv() void {
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    g_hc_dec_v2_flag.store(0, .monotonic);
+    g_hc_full_bm_flag.store(0, .monotonic);
+    g_hc_l1_v3_flag.store(0, .monotonic);
+    g_hc_l1_bm1_flag.store(0, .monotonic);
+    g_hc_l1_bm2_flag.store(0, .monotonic);
+    g_hc_l2_col_sg_env.store(-1, .monotonic);
+    g_hc_l2_nsg_env.store(-1, .monotonic);
+    g_hc_l2_ntg_env.store(-1, .monotonic);
+    g_hc_down_nsg_env.store(-1, .monotonic);
+    g_hc_down_sk_env.store(-1, .monotonic);
+    g_hc_l1_rows_sg_env.store(-1, .monotonic);
+    g_hc_l1_nsg_env.store(-1, .monotonic);
+    g_hc_l1_ksplit_env.store(-1, .monotonic);
+    g_hc_l1_ntg_env.store(-1, .monotonic);
+    g_hc_fast_eps_bits.store(0, .release);
+    for (&g_l1_fast_cfgs) |*m_row| {
+        for (m_row) |*w_row| {
+            for (w_row) |*slot| slot.store(null, .release);
+        }
+    }
+    for (&g_l2_fast_cfgs) |*m_row| {
+        for (m_row) |*sp_row| {
+            for (sp_row) |*inj_row| {
+                for (inj_row) |*slot| slot.store(null, .release);
+            }
+        }
+    }
+}
+
 fn buildKernel(
     kname: [*:0]const u8,
     ins: []const [*:0]const u8,
@@ -116,71 +179,108 @@ fn buildKernel(
 }
 
 fn getNormRotKernel(with_write: bool, par_stream: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = (@as(usize, @intFromBool(par_stream)) << 1) | @as(usize, @intFromBool(with_write));
+    if (g_norm_rot_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
     if (par_stream) {
         const slot = if (with_write) &norm_rot_par_write_kernel else &norm_rot_par_kernel;
-        if (slot.*) |k| return k;
+        if (slot.*) |k| {
+            g_norm_rot_kernels_atomic[a_idx].store(k.ctx, .release);
+            return k;
+        }
         const k = if (with_write)
             try buildKernel("tnx_hc_norm_rot_par_write", &.{ "h_in", "norm_w", "inj_w", "prev_out", "prev_inj" }, &.{ "h_next", "n4", "n_rot", "inj_part" }, "#define HC_MODE 1\n#define HC_WITH_WRITE 1\n#define HC_PAR_STREAM 1\n")
         else
             try buildKernel("tnx_hc_norm_rot_par", &.{ "h_in", "norm_w", "inj_w" }, &.{ "n4", "n_rot", "inj_part" }, "#define HC_MODE 1\n#define HC_WITH_WRITE 0\n#define HC_PAR_STREAM 1\n");
         slot.* = k;
+        g_norm_rot_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
     const slot = if (with_write) &norm_rot_write_kernel else &norm_rot_kernel;
-    if (slot.*) |k| return k;
+    if (slot.*) |k| {
+        g_norm_rot_kernels_atomic[a_idx].store(k.ctx, .release);
+        return k;
+    }
     const k = if (with_write)
         try buildKernel("tnx_hc_norm_rot_write", &.{ "h_in", "norm_w", "inj_w", "prev_out", "prev_inj" }, &.{ "h_next", "n4", "n_rot", "inj" }, "#define HC_MODE 1\n#define HC_WITH_WRITE 1\n#define HC_PAR_STREAM 0\n")
     else
         try buildKernel("tnx_hc_norm_rot", &.{ "h_in", "norm_w", "inj_w" }, &.{ "n4", "n_rot", "inj" }, "#define HC_MODE 1\n#define HC_WITH_WRITE 0\n#define HC_PAR_STREAM 0\n");
     slot.* = k;
+    g_norm_rot_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
 }
 
 fn getInjectKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_inject_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    if (inject_kernel) |k| return k;
+    if (inject_kernel) |k| {
+        g_inject_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
     const k = try buildKernel("tnx_hc_inject_2sig", &.{ "n4", "inj_w" }, &.{"inj"}, "#define HC_MODE 2\n");
     inject_kernel = k;
+    g_inject_kernel_atomic.store(k.ctx, .release);
     return k;
 }
 
 fn getUpMixKernel(sum_partials: bool, with_inj_reduce: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = (@as(usize, @intFromBool(sum_partials)) << 1) | @as(usize, @intFromBool(with_inj_reduce));
+    if (g_up_mix_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
     if (sum_partials) {
         if (with_inj_reduce) {
-            if (up_mix2_inj_kernel) |k| return k;
+            if (up_mix2_inj_kernel) |k| {
+                g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
+                return k;
+            }
             const k = try buildKernel("tnx_hc_silu_rot_up_mix2_inj", &.{ "down_part", "up_q", "up_s", "n4", "inj_part" }, &.{ "mixed", "inj" }, "#define HC_MODE 3\n#define HC_SUM_PARTIALS 1\n#define HC_WITH_INJ_REDUCE 1\n");
             up_mix2_inj_kernel = k;
+            g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
             return k;
         }
-        if (up_mix2_kernel) |k| return k;
+        if (up_mix2_kernel) |k| {
+            g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
+            return k;
+        }
         const k = try buildKernel("tnx_hc_silu_rot_up_mix2", &.{ "down_part", "up_q", "up_s", "n4" }, &.{"mixed"}, "#define HC_MODE 3\n#define HC_SUM_PARTIALS 1\n#define HC_WITH_INJ_REDUCE 0\n");
         up_mix2_kernel = k;
+        g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
     if (with_inj_reduce) {
-        if (up_mix_inj_kernel) |k| return k;
+        if (up_mix_inj_kernel) |k| {
+            g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
+            return k;
+        }
         const k = try buildKernel("tnx_hc_silu_rot_up_mix_inj", &.{ "down_out", "up_q", "up_s", "n4", "inj_part" }, &.{ "mixed", "inj" }, "#define HC_MODE 3\n#define HC_SUM_PARTIALS 0\n#define HC_WITH_INJ_REDUCE 1\n");
         up_mix_inj_kernel = k;
+        g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
-    if (up_mix_kernel) |k| return k;
+    if (up_mix_kernel) |k| {
+        g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
+        return k;
+    }
     const k = try buildKernel("tnx_hc_silu_rot_up_mix", &.{ "down_out", "up_q", "up_s", "n4" }, &.{"mixed"}, "#define HC_MODE 3\n#define HC_SUM_PARTIALS 0\n#define HC_WITH_INJ_REDUCE 0\n");
     up_mix_kernel = k;
+    g_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
 }
 
 fn getUpMixRotKernel(sum_partials: bool, with_inj_reduce: bool, rot_out_mode: u8) !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_hc_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
     const is_v2 = rot_out_mode == 2;
     const idx: usize = (@as(usize, @intFromBool(is_v2)) << 2) | (@as(usize, @intFromBool(sum_partials)) << 1) | @as(usize, @intFromBool(with_inj_reduce));
+    if (g_up_mix_rot_kernels_atomic[idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
     const slot = &up_mix_rot_kernels[idx];
-    if (slot.*) |k| return k;
+    if (slot.*) |k| {
+        g_up_mix_rot_kernels_atomic[idx].store(k.ctx, .release);
+        return k;
+    }
     const names = [8][*:0]const u8{
         "tnx_hc_silu_rot_up_mix_rot",
         "tnx_hc_silu_rot_up_mix_rot_inj",
@@ -215,19 +315,26 @@ fn getUpMixRotKernel(sum_partials: bool, with_inj_reduce: bool, rot_out_mode: u8
         &.{ "mixed", "mixed_rot" };
     const k = try buildKernel(names[idx], ins, outs, srcs[idx]);
     slot.* = k;
+    g_up_mix_rot_kernels_atomic[idx].store(k.ctx, .release);
     return k;
 }
 
 fn getNormRotDownKernel(with_write: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = @intFromBool(with_write);
+    if (g_norm_rot_down_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
     const slot = if (with_write) &norm_rot_down_write_kernel else &norm_rot_down_kernel;
-    if (slot.*) |k| return k;
+    if (slot.*) |k| {
+        g_norm_rot_down_kernels_atomic[a_idx].store(k.ctx, .release);
+        return k;
+    }
     const k = if (with_write)
         try buildKernel("tnx_hc_norm_rot_down_write", &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "prev_out", "prev_inj" }, &.{ "h_next", "n4", "down_part", "inj_part" }, "#define HC_MODE 8\n#define HC_WITH_WRITE 1\n")
     else
         try buildKernel("tnx_hc_norm_rot_down", &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w" }, &.{ "n4", "down_part", "inj_part" }, "#define HC_MODE 8\n#define HC_WITH_WRITE 0\n");
     slot.* = k;
+    g_norm_rot_down_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
 }
 
@@ -359,11 +466,15 @@ fn getUpMixQuantPrefillFromHKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn getSiluRotOnlyKernel(sum_partials: bool, with_inj_reduce: bool) !mlx.mlx_fast_metal_kernel {
+    const idx: usize = (@as(usize, @intFromBool(sum_partials)) << 1) | @as(usize, @intFromBool(with_inj_reduce));
+    if (g_silu_rot_only_kernels_atomic[idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    const idx: usize = (@as(usize, @intFromBool(sum_partials)) << 1) | @as(usize, @intFromBool(with_inj_reduce));
     const slot = &silu_rot_only_kernels[idx];
-    if (slot.*) |k| return k;
+    if (slot.*) |k| {
+        g_silu_rot_only_kernels_atomic[idx].store(k.ctx, .release);
+        return k;
+    }
     const names = [4][*:0]const u8{
         "tnx_hc_silu_rot_only",
         "tnx_hc_silu_rot_only_inj",
@@ -390,24 +501,35 @@ fn getSiluRotOnlyKernel(sum_partials: bool, with_inj_reduce: bool) !mlx.mlx_fast
         &.{"act_rot"};
     const k = try buildKernel(names[idx], ins, outs, srcs[idx]);
     slot.* = k;
+    g_silu_rot_only_kernels_atomic[idx].store(k.ctx, .release);
     return k;
 }
 
 fn getUpMixJhsOnlyKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_up_mix_jhs_only_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    if (up_mix_jhs_only_kernel) |k| return k;
+    if (up_mix_jhs_only_kernel) |k| {
+        g_up_mix_jhs_only_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
     const k = try buildKernel("tnx_hc_up_mix_jhs_only", &.{ "act_rot", "up_q", "up_s", "n4" }, &.{"mixed"}, "#define HC_MODE 12\n");
     up_mix_jhs_only_kernel = k;
+    g_up_mix_jhs_only_kernel_atomic.store(k.ctx, .release);
     return k;
 }
 
 fn getDownGemvKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_down_gemv_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    if (down_gemv_kernel) |k| return k;
+    if (down_gemv_kernel) |k| {
+        g_down_gemv_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
     const k = try buildKernel("tnx_hc_down_gemv", &.{ "n_rot", "down_q", "down_s" }, &.{"down_out"}, "#define HC_MODE 13\n");
     down_gemv_kernel = k;
+    g_down_gemv_kernel_atomic.store(k.ctx, .release);
     return k;
 }
 
@@ -779,38 +901,68 @@ pub fn hcInject2Sig(
     return inj;
 }
 
-fn hcDecV2Enabled() bool {
-    if (std.c.getenv("TNX_HC_DEC_V2")) |raw| {
+fn readCachedBoolEnv(slot: *std.atomic.Value(u8), env_name: [*:0]const u8, default_val: bool) bool {
+    const cached = slot.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    var val = default_val;
+    if (std.c.getenv(env_name)) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
+        if (std.mem.eql(u8, sp, "0")) {
+            val = false;
+        } else if (std.mem.eql(u8, sp, "1")) {
+            val = true;
+        }
     }
-    return true;
+    slot.store(if (val) 2 else 1, .monotonic);
+    return val;
+}
+
+fn readCachedChoiceEnv(slot: *std.atomic.Value(c_int), env_name: [*:0]const u8, alt_env_name: ?[*:0]const u8, allowed: []const c_int) c_int {
+    const cached = slot.load(.monotonic);
+    if (cached >= 0) return cached;
+    var val: c_int = 0;
+    const raw_opt = std.c.getenv(env_name) orelse if (alt_env_name) |alt| std.c.getenv(alt) else null;
+    if (raw_opt) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(c_int, sp, 10) catch 0;
+        for (allowed) |ok_v| {
+            if (parsed == ok_v) {
+                val = parsed;
+                break;
+            }
+        }
+    }
+    slot.store(val, .monotonic);
+    return val;
+}
+
+fn hcDecV2Enabled() bool {
+    return readCachedBoolEnv(&g_hc_dec_v2_flag, "TNX_HC_DEC_V2", true);
+}
+
+fn hcFullBmEnabled() bool {
+    return readCachedBoolEnv(&g_hc_full_bm_flag, "TNX_HC_FULL_BM", false);
 }
 
 fn hcL2ColSg(m_rows: c_int, dec_v2: bool, split_l2: bool) c_int {
     if (!dec_v2) return 2;
-    if (std.c.getenv("TNX_HC_L2_COL_SG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "8")) return 8;
-    }
+    const v = readCachedChoiceEnv(&g_hc_l2_col_sg_env, "TNX_HC_L2_COL_SG", null, &.{ 1, 2, 4, 8 });
+    if (v != 0) return v;
     if (split_l2) return 1;
     _ = m_rows;
     return 2;
 }
 
 fn hcL2Nsg(dec_v2: bool) c_int {
-    if (std.c.getenv("TNX_HC_L2_NSG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (dec_v2 and std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "8")) return 8;
-    }
+    const v = readCachedChoiceEnv(&g_hc_l2_nsg_env, "TNX_HC_L2_NSG", null, &.{ 2, 4, 8 });
+    if (dec_v2 and v == 2) return 2;
+    if (v == 4 or v == 8) return v;
     if (!dec_v2) return 8;
     return 4;
+}
+
+fn hcL2Ntg() c_int {
+    return readCachedChoiceEnv(&g_hc_l2_ntg_env, "TNX_HC_L2_NTG", null, &.{ 80, 160 });
 }
 
 fn launchUpMixCore(
@@ -852,94 +1004,117 @@ fn launchUpMixCoreWithNsg(
     if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 8 or hidden < 16 or (if (with_rot) @rem(hidden, 256) != 0 else @rem(hidden, 16) != 0)) return error.TurboNaxBadShape;
     if (with_rot and (rot_dt != .bfloat16 and rot_dt != .float32)) return error.TurboNaxBadShape;
     if (rot_out_mode == 2 and (hc != 4 or !up_jhs)) return error.TurboNaxBadShape;
-    const dec_v2 = hcDecV2Enabled();
     const with_inj = inj_part_opt != null;
-    const up_vec = (!with_rot and hc == 4 and @rem(hidden, 16) == 0);
-    const use_jhs = (rot_out_mode == 2) or (up_vec and up_jhs);
-    const col_sg: c_int = if (rot_out_mode == 2) 16 else if (up_vec) hcL2ColSg(m_rows, dec_v2, false) else 2;
-    const nsg: c_int = if (rot_out_mode == 2) 16 else if (rot_out_mode == 1) 8 else if (up_vec) blk_nsg: {
-        const v = nsg_opt orelse hcL2Nsg(dec_v2);
-        if (v != 2 and v != 4 and v != 8) return error.TurboNaxBadShape;
-        if (!dec_v2 and v == 2) return error.TurboNaxBadShape;
-        break :blk_nsg v;
-    } else 4;
-    if (up_vec and @rem(hidden, nsg * col_sg) != 0) return error.TurboNaxBadShape;
     const kern = if (with_rot)
         try getUpMixRotKernel(sum_partials, with_inj, rot_out_mode)
     else
         try getUpMixKernel(sum_partials, with_inj);
-    const key = UpMixCfgKey{
-        .m_rows = m_rows,
-        .hc = hc,
-        .hidden = hidden,
-        .with_inj = with_inj,
-        .sum_partials = sum_partials,
-        .rot_out_mode = rot_out_mode,
-        .up_vec = up_vec,
-        .up_jhs = use_jhs,
-        .nsg = nsg,
-        .col_sg = col_sg,
-        .dec_v2 = dec_v2,
-        .rot_dt = rot_dt,
-    };
-    _ = std.c.pthread_mutex_lock(&g_hc_mu);
-    const cfg = g_up_mix_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-        }
-        const mix_sh = [_]c_int{ 1, m_rows, hidden };
-        const rot_sh = [_]c_int{ m_rows, hidden };
-        const inj_sh = [_]c_int{ 1, m_rows, hc, 1 };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &mix_sh, 3, .bfloat16));
-        if (with_rot) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &rot_sh, 2, rot_dt));
-        if (with_inj) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &inj_sh, 4, .bfloat16));
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 16 and rot_out_mode == 0 and nsg_opt == null);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
+        if (g_l2_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const cfg = fast_cfg orelse blk_slow: {
+        const dec_v2 = hcDecV2Enabled();
+        const up_vec = (!with_rot and hc == 4 and @rem(hidden, 16) == 0);
+        const use_jhs = (rot_out_mode == 2) or (up_vec and up_jhs);
+        const col_sg: c_int = if (rot_out_mode == 2) 16 else if (up_vec) hcL2ColSg(m_rows, dec_v2, false) else 2;
+        const nsg: c_int = if (rot_out_mode == 2) 16 else if (rot_out_mode == 1) 8 else if (up_vec) blk_nsg: {
+            const v = nsg_opt orelse hcL2Nsg(dec_v2);
+            if (v != 2 and v != 4 and v != 8) return error.TurboNaxBadShape;
+            if (!dec_v2 and v == 2) return error.TurboNaxBadShape;
+            break :blk_nsg v;
+        } else 4;
+        const l2_ntg: c_int = if (up_vec and dec_v2) hcL2Ntg() else 0;
+        if (up_vec and l2_ntg == 0 and @rem(hidden, nsg * col_sg) != 0) return error.TurboNaxBadShape;
+        const full_bm = hcFullBmEnabled();
         const bm: c_int = if (rot_out_mode == 2) 1 else if (up_vec) blk_bm: {
+            if (full_bm and (dec_v2 or m_rows <= nsg)) {
+                if (m_rows <= 8) break :blk_bm m_rows;
+                if (@rem(m_rows, 8) == 0) break :blk_bm 8;
+                if (@rem(m_rows, 4) == 0) break :blk_bm 4;
+                break :blk_bm 1;
+            }
             if (m_rows <= 4) break :blk_bm m_rows;
             if (@rem(m_rows, 4) == 0) break :blk_bm 4;
             break :blk_bm 1;
         } else (if (m_rows <= 4) m_rows else 1);
-        const grid_y: c_int = @divExact(m_rows, bm);
-        if (rot_out_mode == 2) {
-            const nt: c_int = 16 * 32;
-            const n_groups: c_int = @divExact(hidden, 256);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * nt, grid_y, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", 16));
-        } else if (rot_out_mode == 1) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(hidden, 256) * 256, grid_y, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
-        } else if (up_vec) {
-            const n_groups = @divExact(hidden, nsg * col_sg);
-            const nt = nsg * 32;
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * nt, grid_y, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_VEC", 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", @intFromBool(use_jhs)));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "COL_SG", col_sg));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", @intFromBool(dec_v2)));
-        } else {
-            const n_groups = @divExact(hidden, 8);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * 128, grid_y, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_VEC", 0));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", 0));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", 4));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "COL_SG", 2));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", 0));
+        const key = UpMixCfgKey{
+            .m_rows = m_rows,
+            .hc = hc,
+            .hidden = hidden,
+            .with_inj = with_inj,
+            .sum_partials = sum_partials,
+            .rot_out_mode = rot_out_mode,
+            .up_vec = up_vec,
+            .up_jhs = use_jhs,
+            .nsg = nsg,
+            .col_sg = col_sg,
+            .dec_v2 = dec_v2,
+            .rot_dt = rot_dt,
+            .bm = bm,
+            .l2_ntg = l2_ntg,
+        };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_up_mix_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const mix_sh = [_]c_int{ 1, m_rows, hidden };
+            const rot_sh = [_]c_int{ m_rows, hidden };
+            const inj_sh = [_]c_int{ 1, m_rows, hc, 1 };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &mix_sh, 3, .bfloat16));
+            if (with_rot) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &rot_sh, 2, rot_dt));
+            if (with_inj) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &inj_sh, 4, .bfloat16));
+            const grid_y: c_int = @divExact(m_rows, bm);
+            if (rot_out_mode == 2) {
+                const nt: c_int = 16 * 32;
+                const n_groups: c_int = @divExact(hidden, 256);
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * nt, grid_y, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", 16));
+            } else if (rot_out_mode == 1) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divExact(hidden, 256) * 256, grid_y, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
+            } else if (up_vec) {
+                const n_groups = if (l2_ntg != 0) l2_ntg else @divExact(hidden, nsg * col_sg);
+                const nt = nsg * 32;
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * nt, grid_y, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_VEC", 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", @intFromBool(use_jhs)));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "COL_SG", col_sg));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", @intFromBool(dec_v2)));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L2_NTG", l2_ntg));
+            } else {
+                const n_groups = @divExact(hidden, 8);
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_groups * 128, grid_y, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_VEC", 0));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_JHS", 0));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", 4));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "COL_SG", 2));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", 0));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L2_NTG", 0));
+            }
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+            try g_up_mix_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            g_l2_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)].store(c_found.ctx, .release);
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
-        try g_up_mix_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
     };
-    _ = std.c.pthread_mutex_unlock(&g_hc_mu);
 
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -1325,13 +1500,16 @@ pub fn hcUpMixJhsOnly(
 ) !mlx.mlx_array {
     if (m_rows < 1 or m_rows > 16 or hc != 4 or hidden < 16 or @rem(hidden, 16) != 0) return error.TurboNaxBadShape;
     const dec_v2 = hcDecV2Enabled();
+    const full_bm = hcFullBmEnabled();
     const kern = try getUpMixJhsOnlyKernel();
-    const bm: c_int = if (dec_v2) blk_bm: {
+    const bm: c_int = if (full_bm or !dec_v2)
+        (if (m_rows <= 8) m_rows else if (@rem(m_rows, 8) == 0) 8 else if (@rem(m_rows, 4) == 0) 4 else 1)
+    else blk_bm: {
         if (m_rows <= 4) break :blk_bm m_rows;
         if (@rem(m_rows, 4) == 0) break :blk_bm 4;
         if (@rem(m_rows, 2) == 0) break :blk_bm 2;
         break :blk_bm 1;
-    } else (if (m_rows <= 8) m_rows else if (@rem(m_rows, 8) == 0) 8 else if (@rem(m_rows, 4) == 0) 4 else 1);
+    };
     const grid_y: c_int = @divExact(m_rows, bm);
     const col_sg: c_int = hcL2ColSg(m_rows, dec_v2, true);
     const nsg: c_int = hcL2Nsg(dec_v2);
@@ -1373,23 +1551,16 @@ pub fn hcUpMixJhsOnly(
 }
 
 fn hcDownGemvNsg(dec_v2: bool) c_int {
-    if (std.c.getenv("TNX_HC_DOWN_NSG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "8")) return 8;
-    }
+    const v = readCachedChoiceEnv(&g_hc_down_nsg_env, "TNX_HC_DOWN_NSG", null, &.{ 2, 4, 8 });
+    if (v != 0) return v;
     if (!dec_v2) return 4;
     return if (sdk.system.gpuCoreCount() >= 40) 4 else 2;
 }
 
 fn hcDownGemvSk(nsg: c_int, dec_v2: bool) c_int {
-    if (std.c.getenv("TNX_HC_DOWN_SK")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2") and @rem(nsg, 2) == 0) return 2;
-        if (std.mem.eql(u8, sp, "4") and @rem(nsg, 4) == 0) return 4;
-    }
+    const v = readCachedChoiceEnv(&g_hc_down_sk_env, "TNX_HC_DOWN_SK", null, &.{ 1, 2, 4 });
+    if (v == 1) return 1;
+    if ((v == 2 or v == 4) and @rem(nsg, v) == 0) return v;
     if (!dec_v2) return 1;
     return if (sdk.system.gpuCoreCount() >= 40) @min(4, nsg) else @min(2, nsg);
 }
@@ -1410,8 +1581,18 @@ pub fn hcDownGemv(
     const xt = mlx.mlx_array_dtype(n_rot);
     if (xt != .bfloat16 and xt != .float32) return error.TurboNaxBadShape;
     const dec_v2 = hcDecV2Enabled();
+    const full_bm = hcFullBmEnabled();
     const kern = try getDownGemvKernel();
-    const bm: c_int = if (m_rows <= 4) m_rows else if (@rem(m_rows, 4) == 0) 4 else if (@rem(m_rows, 2) == 0) 2 else 1;
+    const bm: c_int = if (full_bm)
+        (if (m_rows <= 8) m_rows else if (@rem(m_rows, 8) == 0) 8 else if (@rem(m_rows, 4) == 0) 4 else 1)
+    else if (m_rows <= 4)
+        m_rows
+    else if (@rem(m_rows, 4) == 0)
+        4
+    else if (@rem(m_rows, 2) == 0)
+        2
+    else
+        1;
     const grid_y: c_int = @divExact(m_rows, bm);
     const nsg: c_int = hcDownGemvNsg(dec_v2);
     const sk: c_int = hcDownGemvSk(nsg, dec_v2);
@@ -1474,12 +1655,9 @@ pub const NormRotDownOut = struct {
 
 fn hcL1RowsSg(n_down: c_int, m_rows: c_int, dec_v2: bool) c_int {
     if (@rem(n_down, 16) != 0) return 1;
-    if (std.c.getenv("TNX_HC_L1_ROWS_SG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "4") and @rem(n_down, 32) == 0) return 4;
-    }
+    const v = readCachedChoiceEnv(&g_hc_l1_rows_sg_env, "TNX_HC_L1_ROWS_SG", null, &.{ 1, 2, 4 });
+    if (v == 1 or v == 2) return v;
+    if (v == 4 and @rem(n_down, 32) == 0) return 4;
     if (dec_v2) {
         if (sdk.system.gpuCoreCount() >= 40) {
             if (m_rows >= 5) return 2;
@@ -1494,13 +1672,8 @@ fn hcL1RowsSg(n_down: c_int, m_rows: c_int, dec_v2: bool) c_int {
 }
 
 fn hcL1Nsg(n_down: c_int, rows_sg: c_int, m_rows: c_int, dec_v2: bool) c_int {
-    if (std.c.getenv("TNX_HC_L1_NSG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1") and @rem(n_down, rows_sg) == 0) return 1;
-        if (std.mem.eql(u8, sp, "2") and @rem(n_down, 2 * rows_sg) == 0) return 2;
-        if (std.mem.eql(u8, sp, "4") and @rem(n_down, 4 * rows_sg) == 0) return 4;
-        if (std.mem.eql(u8, sp, "8") and @rem(n_down, 8 * rows_sg) == 0) return 8;
-    }
+    const v = readCachedChoiceEnv(&g_hc_l1_nsg_env, "TNX_HC_L1_NSG", null, &.{ 1, 2, 4, 8 });
+    if (v != 0 and @rem(n_down, v * rows_sg) == 0) return v;
     if (dec_v2) {
         if (sdk.system.gpuCoreCount() >= 40) {
             if (m_rows <= 4 and @rem(n_down, 8 * rows_sg) == 0) return 8;
@@ -1514,12 +1687,9 @@ fn hcL1Nsg(n_down: c_int, rows_sg: c_int, m_rows: c_int, dec_v2: bool) c_int {
 
 fn hcL1Ksplit(hidden: c_int, m_rows: c_int, dec_v2: bool) c_int {
     const nb_stream = @divExact(hidden, 256);
-    if (std.c.getenv("TNX_HC_L1_KSPLIT") orelse std.c.getenv("TNX_HC_KSPLIT")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2") and @rem(nb_stream, 2) == 0) return 2;
-        if (std.mem.eql(u8, sp, "4") and @rem(nb_stream, 4) == 0) return 4;
-    }
+    const v = readCachedChoiceEnv(&g_hc_l1_ksplit_env, "TNX_HC_L1_KSPLIT", "TNX_HC_KSPLIT", &.{ 1, 2, 4 });
+    if (v == 1) return 1;
+    if ((v == 2 or v == 4) and @rem(nb_stream, v) == 0) return v;
     if (dec_v2) {
         if (sdk.system.gpuCoreCount() >= 40) {
             if (@rem(nb_stream, 2) == 0) return 2;
@@ -1529,6 +1699,14 @@ fn hcL1Ksplit(hidden: c_int, m_rows: c_int, dec_v2: bool) c_int {
         }
     }
     return if (@rem(nb_stream, 2) == 0) 2 else 1;
+}
+
+fn hcL1V3Enabled() bool {
+    return readCachedBoolEnv(&g_hc_l1_v3_flag, "TNX_HC_L1_V3", false);
+}
+
+fn hcL1Ntg() c_int {
+    return readCachedChoiceEnv(&g_hc_l1_ntg_env, "TNX_HC_L1_NTG", null, &.{ 80, 160 });
 }
 
 /// 2-Launch HC Launch 1 (`HC_MODE == 8`) with explicit `NSG`, `ROWS_SG`, and `KSPLIT`.
@@ -1555,85 +1733,113 @@ pub fn hcNormRotDownWithCfg(
     if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 16 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 8 or @rem(n_down, 8) != 0) {
         return error.TurboNaxBadShape;
     }
-    const dec_v2 = hcDecV2Enabled();
     const kern = try getNormRotDownKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
-    const bm_env = std.c.getenv("TNX_HC_L1_BM1");
-    const force_bm1 = bm_env != null and bm_env.?[0] == '1';
-    const rows_sg = rows_sg_opt orelse hcL1RowsSg(n_down, m_rows, dec_v2);
-    const nsg = nsg_opt orelse hcL1Nsg(n_down, rows_sg, m_rows, dec_v2);
-    const ksplit = ksplit_opt orelse hcL1Ksplit(hidden, m_rows, dec_v2);
-    const nb_stream = @divExact(hidden, 256);
-    if ((nsg != 1 and nsg != 2 and nsg != 4 and nsg != 8) or @rem(n_down, nsg * rows_sg) != 0 or @rem(nb_stream, ksplit) != 0) return error.TurboNaxBadShape;
-    const nb_part = @divExact(nb_stream, ksplit);
-    const can_bm8 = rows_sg <= 2 and (nb_part * rows_sg) <= 8 and @rem(nb_part, 2) == 0;
-    const bm2_env = std.c.getenv("TNX_HC_L1_BM2");
-    const force_bm2 = bm2_env != null and bm2_env.?[0] == '1';
-    const max_c1_tiled = dec_v2 and nsg >= nb_stream and @rem(nb_part, 2) == 0;
-    const bm: c_int = if (force_bm1) 1 else if (force_bm2 and @rem(m_rows, 2) == 0) 2 else if (dec_v2) blk_bm2: {
-        if (max_c1_tiled) {
-            if (m_rows <= 4) break :blk_bm2 m_rows;
-            if (@rem(m_rows, 4) == 0) break :blk_bm2 4;
-            if (@rem(m_rows, 2) == 0) break :blk_bm2 2;
-        }
-        const hidden_part = nb_part * 256;
-        if (m_rows <= 8 and m_rows * hidden_part <= 4096) break :blk_bm2 m_rows;
-        if (@rem(m_rows, 8) == 0 and 8 * hidden_part <= 4096) break :blk_bm2 8;
-        if (@rem(m_rows, 4) == 0 and 4 * hidden_part <= 4096) break :blk_bm2 4;
-        if (@rem(m_rows, 2) == 0 and 2 * hidden_part <= 4096) break :blk_bm2 2;
-        if (can_bm8) {
-            if (m_rows <= 8) break :blk_bm2 m_rows;
-            if (@rem(m_rows, 8) == 0) break :blk_bm2 8;
-        }
-        break :blk_bm2 1;
-    } else if (can_bm8) blk_bm: {
-        if (m_rows <= 8) break :blk_bm m_rows;
-        if (@rem(m_rows, 8) == 0) break :blk_bm 8;
-        if (@rem(m_rows, 4) == 0) break :blk_bm 4;
-        break :blk_bm 1;
-    } else if (nb_part <= 8) switch (m_rows) {
-        1, 2, 3 => m_rows,
-        4 => 2,
-        else => 1,
-    } else 1;
-    const grid_y: c_int = @divExact(m_rows, bm);
-    const key = NormRotDownCfgKey{ .hc = hc, .hidden = hidden, .n_down = n_down, .m_rows = m_rows, .bm = bm, .rows_sg = rows_sg, .nsg = nsg, .ksplit = ksplit, .eps_bits = eps_bits, .with_write = with_write, .with_inj = with_inj, .dec_v2 = dec_v2 };
-    _ = std.c.pthread_mutex_lock(&g_hc_mu);
-    const cfg = g_norm_rot_down_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-        }
-        const k_w = hc * hidden;
-        const h_sh = [_]c_int{ 1, m_rows, k_w };
-        const n4_sh = [_]c_int{ 1, m_rows, hc, hidden };
-        const dp_sh = [_]c_int{ m_rows, hc * ksplit, n_down };
-        const injp_sh = [_]c_int{ m_rows, hc, hc };
-        if (with_write) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &h_sh, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &n4_sh, 4, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &dp_sh, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &injp_sh, 3, .float32));
+    const is_std_shape = (hc == 4 and hidden == 2048 and n_down == 256 and m_rows >= 1 and m_rows <= 16 and nsg_opt == null and rows_sg_opt == null and ksplit_opt == null and eps_bits != 0);
+    const fast_eps = g_hc_fast_eps_bits.load(.acquire);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
+        if (g_l1_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const cfg = fast_cfg orelse blk_slow: {
+        const dec_v2 = hcDecV2Enabled();
+        const l1_v3 = hcL1V3Enabled();
+        const raw_l1_ntg = hcL1Ntg();
+        const force_bm1 = readCachedBoolEnv(&g_hc_l1_bm1_flag, "TNX_HC_L1_BM1", false);
+        const rows_sg = rows_sg_opt orelse hcL1RowsSg(n_down, m_rows, dec_v2);
+        const nsg = nsg_opt orelse hcL1Nsg(n_down, rows_sg, m_rows, dec_v2);
+        const nb_stream = @divExact(hidden, 256);
+        const can_l1_ntg = dec_v2 and raw_l1_ntg != 0 and rows_sg_opt == null and (ksplit_opt == null or ksplit_opt.? == 1) and @rem(raw_l1_ntg, hc) == 0 and @divExact(raw_l1_ntg, hc) >= 2 and @rem(nb_stream, 2) == 0 and nsg >= 4 and nb_stream <= 2 * nsg;
+        const eff_l1_ntg: c_int = if (can_l1_ntg) raw_l1_ntg else 0;
+        const ksplit = if (eff_l1_ntg != 0) 1 else (ksplit_opt orelse hcL1Ksplit(hidden, m_rows, dec_v2));
+        if ((nsg != 1 and nsg != 2 and nsg != 4 and nsg != 8) or (eff_l1_ntg == 0 and @rem(n_down, nsg * rows_sg) != 0) or @rem(nb_stream, ksplit) != 0) return error.TurboNaxBadShape;
+        const nb_part = @divExact(nb_stream, ksplit);
+        const use_l1_v3 = dec_v2 and (l1_v3 or eff_l1_ntg != 0) and @rem(nb_part, 2) == 0 and nsg >= 4 and nb_stream <= 2 * nsg;
+        const can_bm8 = rows_sg <= 2 and (nb_part * rows_sg) <= 8 and @rem(nb_part, 2) == 0;
+        const force_bm2 = readCachedBoolEnv(&g_hc_l1_bm2_flag, "TNX_HC_L1_BM2", false);
+        const max_c1_tiled = dec_v2 and nsg >= nb_stream and @rem(nb_part, 2) == 0;
+        const bm: c_int = if (force_bm1) 1 else if (force_bm2 and @rem(m_rows, 2) == 0) 2 else if (use_l1_v3) blk_bm_v3: {
+            if (m_rows <= 8) break :blk_bm_v3 m_rows;
+            if (@rem(m_rows, 8) == 0) break :blk_bm_v3 8;
+            if (@rem(m_rows, 4) == 0) break :blk_bm_v3 4;
+            if (@rem(m_rows, 2) == 0) break :blk_bm_v3 2;
+            break :blk_bm_v3 1;
+        } else if (dec_v2) blk_bm2: {
+            if (max_c1_tiled) {
+                if (m_rows <= 4) break :blk_bm2 m_rows;
+                if (@rem(m_rows, 4) == 0) break :blk_bm2 4;
+                if (@rem(m_rows, 2) == 0) break :blk_bm2 2;
+            }
+            const hidden_part = nb_part * 256;
+            if (m_rows <= 8 and m_rows * hidden_part <= 4096) break :blk_bm2 m_rows;
+            if (@rem(m_rows, 8) == 0 and 8 * hidden_part <= 4096) break :blk_bm2 8;
+            if (@rem(m_rows, 4) == 0 and 4 * hidden_part <= 4096) break :blk_bm2 4;
+            if (@rem(m_rows, 2) == 0 and 2 * hidden_part <= 4096) break :blk_bm2 2;
+            if (can_bm8) {
+                if (m_rows <= 8) break :blk_bm2 m_rows;
+                if (@rem(m_rows, 8) == 0) break :blk_bm2 8;
+            }
+            break :blk_bm2 1;
+        } else if (can_bm8) blk_bm: {
+            if (m_rows <= 8) break :blk_bm m_rows;
+            if (@rem(m_rows, 8) == 0) break :blk_bm 8;
+            if (@rem(m_rows, 4) == 0) break :blk_bm 4;
+            break :blk_bm 1;
+        } else if (nb_part <= 8) switch (m_rows) {
+            1, 2, 3 => m_rows,
+            4 => 2,
+            else => 1,
+        } else 1;
+        const grid_y: c_int = @divExact(m_rows, bm);
+        const key = NormRotDownCfgKey{ .hc = hc, .hidden = hidden, .n_down = n_down, .m_rows = m_rows, .bm = bm, .rows_sg = rows_sg, .nsg = nsg, .ksplit = ksplit, .eps_bits = eps_bits, .with_write = with_write, .with_inj = with_inj, .dec_v2 = dec_v2, .l1_v3 = use_l1_v3, .l1_ntg = eff_l1_ntg };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_norm_rot_down_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const k_w = hc * hidden;
+            const h_sh = [_]c_int{ 1, m_rows, k_w };
+            const n4_sh = [_]c_int{ 1, m_rows, hc, hidden };
+            const dp_sh = [_]c_int{ m_rows, hc * ksplit, n_down };
+            const injp_sh = [_]c_int{ m_rows, hc, hc };
+            if (with_write) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &h_sh, 3, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &n4_sh, 4, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &dp_sh, 3, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &injp_sh, 3, .float32));
 
-        const n_rg = @divExact(n_down, nsg * rows_sg);
-        const n_rg_tot = n_rg * ksplit + 1;
-        const nt = nsg * 32;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_rg_tot * hc * nt, grid_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_DOWN", n_down));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS_SG", rows_sg));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "KSPLIT", ksplit));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WITH_INJ", @intFromBool(with_inj)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", @intFromBool(dec_v2)));
-        try g_norm_rot_down_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
+            const nt = nsg * 32;
+            const total_tgs = if (eff_l1_ntg != 0) eff_l1_ntg else (@divExact(n_down, nsg * rows_sg) * ksplit + 1) * hc;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, grid_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_DOWN", n_down));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS_SG", rows_sg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "KSPLIT", ksplit));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WITH_INJ", @intFromBool(with_inj)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DEC_V2", @intFromBool(dec_v2)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L1_V3", @intFromBool(use_l1_v3)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "L1_NTG", eff_l1_ntg));
+            try g_norm_rot_down_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            const cur_eps = g_hc_fast_eps_bits.load(.monotonic);
+            if (cur_eps == 0) {
+                g_hc_fast_eps_bits.store(eps_bits, .release);
+                g_l1_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+            } else if (cur_eps == eps_bits) {
+                g_l1_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+            }
+        }
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
     };
-    _ = std.c.pthread_mutex_unlock(&g_hc_mu);
 
     const inj_in = inj_w orelse norm_w;
     const w_ins = [_]mlx.mlx_array{ h_in, norm_w, down_q, down_s, inj_in, prev_out orelse h_in, prev_inj orelse norm_w };

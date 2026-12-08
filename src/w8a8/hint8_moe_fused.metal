@@ -600,6 +600,9 @@ if constexpr (MAP != 0) {
 #ifndef SLOT_SCATTER
 #define SLOT_SCATTER 0
 #endif
+#ifndef DET_I32_MODE
+#define DET_I32_MODE 0
+#endif
 
 #if SLOT_SCATTER != 0
 #define TNX_M2_OUT_W N_STRIP
@@ -611,6 +614,88 @@ if constexpr (MAP != 0) {
   do {                                                                                                           \
     if (!(HOVER_)) {                                                                                             \
       *(PTR_) = SLOT_T(RAW_VAL_);                                                                                \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 1
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = metal::clamp((RAW_VAL_), -1023.99f, 1023.99f);                                           \
+      atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 262144.0f)), memory_order_relaxed);                \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 2
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
+        atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        const uint key_ = uint(idx_) + 1u;                                                                       \
+        uint slot_ = (key_ * 2654435761u) & (DET4_HT_SIZE - 1u);                                                 \
+        bool ok_ = false;                                                                                        \
+        for (uint p_ = 0u; p_ < 128u; ++p_) {                                                                    \
+          const uint cur_ = atomic_load_explicit(&HT_KEY[slot_], memory_order_relaxed);                        \
+          if (cur_ == key_) { ok_ = true; break; }                                                               \
+          if (cur_ == 0u) {                                                                                      \
+            uint exp_ = 0u;                                                                                      \
+            while (!atomic_compare_exchange_weak_explicit(&HT_KEY[slot_], &exp_, key_, memory_order_relaxed, memory_order_relaxed)) { \
+              if (exp_ == key_) { ok_ = true; break; }                                                           \
+              if (exp_ != 0u) break;                                                                             \
+            }                                                                                                    \
+            if (exp_ == 0u) { ok_ = true; break; }                                                               \
+            if (ok_) break;                                                                                      \
+          }                                                                                                      \
+          slot_ = (slot_ + 1u) & (DET4_HT_SIZE - 1u);                                                            \
+        }                                                                                                        \
+        if (ok_) {                                                                                               \
+          atomic_fetch_add_explicit(&HT_VAL[slot_], hi_, memory_order_relaxed);                                  \
+          atomic_fetch_or_explicit(&OVF_MASK[idx_ >> 11u], 1u << ((idx_ >> 6u) & 31u), memory_order_relaxed);    \
+          atomic_fetch_or_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                         \
+        } else {                                                                                                 \
+          atomic_fetch_or_explicit(&Y_OVF[0], 2u, memory_order_relaxed);                                         \
+        }                                                                                                        \
+      }                                                                                                          \
     }                                                                                                            \
   } while (0)
 #else
@@ -5687,6 +5772,87 @@ for (int h = 0; h < N_OT_CH; ++h) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#ifndef DET_I32_MODE
+#define DET_I32_MODE 0
+#endif
+#if DET_I32_MODE == 1
+#define TNX_M29_Y_PTR_T device atomic_int*
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = metal::clamp((RAW_VAL_), -1023.99f, 1023.99f);                                           \
+      atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 262144.0f)), memory_order_relaxed);                \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 2
+#define TNX_M29_Y_PTR_T device atomic_int*
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
+        atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+#define TNX_M29_Y_PTR_T device atomic_int*
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        const uint key_ = uint(idx_) + 1u;                                                                       \
+        uint slot_ = (key_ * 2654435761u) & (DET4_HT_SIZE - 1u);                                                 \
+        bool ok_ = false;                                                                                        \
+        for (uint p_ = 0u; p_ < 128u; ++p_) {                                                                    \
+          const uint cur_ = atomic_load_explicit(&HT_KEY[slot_], memory_order_relaxed);                        \
+          if (cur_ == key_) { ok_ = true; break; }                                                               \
+          if (cur_ == 0u) {                                                                                      \
+            uint exp_ = 0u;                                                                                      \
+            while (!atomic_compare_exchange_weak_explicit(&HT_KEY[slot_], &exp_, key_, memory_order_relaxed, memory_order_relaxed)) { \
+              if (exp_ == key_) { ok_ = true; break; }                                                           \
+              if (exp_ != 0u) break;                                                                             \
+            }                                                                                                    \
+            if (exp_ == 0u) { ok_ = true; break; }                                                               \
+            if (ok_) break;                                                                                      \
+          }                                                                                                      \
+          slot_ = (slot_ + 1u) & (DET4_HT_SIZE - 1u);                                                            \
+        }                                                                                                        \
+        if (ok_) {                                                                                               \
+          atomic_fetch_add_explicit(&HT_VAL[slot_], hi_, memory_order_relaxed);                                  \
+          atomic_fetch_or_explicit(&OVF_MASK[idx_ >> 11u], 1u << ((idx_ >> 6u) & 31u), memory_order_relaxed);    \
+          atomic_fetch_or_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                         \
+        } else {                                                                                                 \
+          atomic_fetch_or_explicit(&Y_OVF[0], 2u, memory_order_relaxed);                                         \
+        }                                                                                                        \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+#else
+#define TNX_M29_Y_PTR_T device atomic_float*
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+  do {                                                                                                           \
+    atomic_fetch_add_explicit((PTR_), (RAW_VAL_), memory_order_relaxed);                                         \
+  } while (0)
+#endif
+
   if constexpr (NSG >= OT_ROWS) {
     constexpr int SGS_PER_ROW = NSG / OT_ROWS;
     constexpr int COLS_PER_SG = BN / SGS_PER_ROW;
@@ -5699,12 +5865,12 @@ for (int h = 0; h < N_OT_CH; ++h) {
       if (tok >= 0 && tok < m_rows) {
         const float w_row = wt_t[row];
         const threadgroup float* ot_row = ot + lr * OTP + col_base_sg + int(lane);
-        device atomic_float* y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0 + col_base_sg) + size_t(lane)];
+        TNX_M29_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0 + col_base_sg) + size_t(lane)];
         #pragma clang loop unroll(full)
         for (int chunk = 0; chunk < CHUNKS; ++chunk) {
           const int col_local = col_base_sg + chunk * 32 + int(lane);
           if (N_ALIGNED || col_local < n_live) {
-            atomic_fetch_add_explicit(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, memory_order_relaxed);
+            TNX_M29_ATOMIC_SCATTER(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, hover);
           }
         }
       }
@@ -5722,12 +5888,12 @@ for (int h = 0; h < N_OT_CH; ++h) {
         if (tok >= 0 && tok < m_rows) {
           const float w_row = wt_t[row];
           const threadgroup float* ot_row = ot + lr * OTP + int(lane);
-          device atomic_float* y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0) + size_t(lane)];
+          TNX_M29_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0) + size_t(lane)];
           #pragma clang loop unroll(full)
           for (int chunk = 0; chunk < CHUNKS; ++chunk) {
             const int col_local = chunk * 32 + int(lane);
             if (N_ALIGNED || col_local < n_live) {
-              atomic_fetch_add_explicit(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, memory_order_relaxed);
+              TNX_M29_ATOMIC_SCATTER(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, hover);
             }
           }
         }
@@ -5735,6 +5901,9 @@ for (int h = 0; h < N_OT_CH; ++h) {
     }
   }
 }
+
+#undef TNX_M29_Y_PTR_T
+#undef TNX_M29_ATOMIC_SCATTER
 
 #elif FUSED_MOE_MODE == 30
 
@@ -9368,6 +9537,135 @@ if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
     if constexpr (VEC_W == 8) {
       *(device vec<OUT_T, 4>*)(Y + out_base + 4u) = vec<OUT_T, 4>(f1);
     }
+  }
+}
+
+#elif FUSED_MOE_MODE == 45
+
+// Deterministic finalization of carry-free int32 fixed-point atomic MoE Stage-2 accumulators
+// (DET_I32_MODE=1: single Q13.18; DET_I32_MODE=2: dual Q31.22 with lazy outlier Y_HI;
+//  DET_I32_MODE=4: dual Q31.22 with sparse open-addressed hash overflow HT_KEY/HT_VAL + OVF_MASK)
+// with optional fused shared-expert sigmoid-gated residual add.
+#ifndef DET_I32_MODE
+#define DET_I32_MODE 1
+#endif
+#ifndef WITH_SHARED
+#define WITH_SHARED 0
+#endif
+#ifndef TNX_NAN
+#define TNX_NAN as_type<float>(0x7fc00000u)
+#endif
+
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(M_ROWS)) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint ovf_flags = Y_OVF[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((ovf_flags & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((ovf_flags & 1u) != 0u) {
+  if ((OVF_MASK[off >> 11u] & (1u << ((off >> 6u) & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+      }
+    }
+    if constexpr (VEC_W == 8) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
   }
 }
 
