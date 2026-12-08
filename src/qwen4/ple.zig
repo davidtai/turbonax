@@ -589,18 +589,9 @@ fn checkRepeatGateNorm(
     }
 }
 
-fn scalarBf16(val: f32, st: mlx.mlx_stream) !mlx.mlx_array {
-    const f_arr = mlx.mlx_array_new_float(val);
-    if (f_arr.ctx == null) return error.OutOfMemory;
-    defer _ = mlx.mlx_array_free(f_arr);
-    var bf_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(bf_arr);
-    try mlx.check(mlx.mlx_astype(&bf_arr, f_arr, .bfloat16, st));
-    return bf_arr;
-}
-
 /// The unfused gate-norm in MLX ops, with the fused kernel's rounding points: every op rounds to bf16 as the
-/// plugin's op chain does, except the key-query dot, which sums in f32 and rounds once (see the gate below).
+/// plugin's op chain does, except the key-query dot, which sums in f32 and rounds once, and the gate's scalar chain,
+/// which runs in f32 and rounds once (see the gate below).
 fn unfusedGateNormRef(
     key_raw: mlx.mlx_array,
     val_raw: mlx.mlx_array,
@@ -681,16 +672,22 @@ fn unfusedGateNormRef(
     defer _ = mlx.mlx_array_free(gate);
     try mlx.check(mlx.mlx_astype(&gate, gate_f32, .bfloat16, st));
 
-    const inv_sqrt_h = try scalarBf16(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), st);
+    // The gate's scalar chain in f32, as the kernel computes it: gate_sc = bf16(dot) / sqrt(H), the signed square root,
+    // then the sigmoid, rounded to bf16 once. The plugin's op chain rounds gate_sc, the square root and the sigmoid's
+    // steps to bf16 one by one; a one-ulp difference in the gate scales a whole row of gv.
+    var gate_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_f);
+    try mlx.check(mlx.mlx_astype(&gate_f, gate, .float32, st));
+    const inv_sqrt_h = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))));
     defer _ = mlx.mlx_array_free(inv_sqrt_h);
     var gate_sc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sc);
-    try mlx.check(mlx.mlx_multiply(&gate_sc, gate, inv_sqrt_h, st));
+    try mlx.check(mlx.mlx_multiply(&gate_sc, gate_f, inv_sqrt_h, st));
 
     var g_abs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_abs);
     try mlx.check(mlx.mlx_abs(&g_abs, gate_sc, st));
-    const floor_arr = try scalarBf16(1e-6, st);
+    const floor_arr = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(floor_arr);
     var g_max = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_max);
@@ -704,9 +701,12 @@ fn unfusedGateNormRef(
     var g_signed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_signed);
     try mlx.check(mlx.mlx_multiply(&g_signed, g_sqrt, g_sign, st));
+    var g_sig_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g_sig_f);
+    try mlx.check(mlx.mlx_sigmoid(&g_sig_f, g_signed, st));
     var g_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_sig);
-    try mlx.check(mlx.mlx_sigmoid(&g_sig, g_signed, st));
+    try mlx.check(mlx.mlx_astype(&g_sig, g_sig_f, .bfloat16, st));
 
     var val4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(val4);
