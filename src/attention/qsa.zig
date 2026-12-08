@@ -1305,18 +1305,22 @@ fn qsaSelectTopBlocksImpl(
     else
         QSA_SELECT_TG_DEFAULT;
     const tg: c_int = if (seq_len >= 256) blk_tg: {
-        if (std.c.getenv("TNX_QSA_SELECT_TG")) |tv| {
-            if (tv[0] == '1' and tv[1] == '2' and tv[2] == '8') break :blk_tg 128;
-            if (k2_fast and tv[0] == '2' and tv[1] == '5' and tv[2] == '6') break :blk_tg 256;
-            if (k2_fast and tv[0] == '5' and tv[1] == '1' and tv[2] == '2') break :blk_tg 512;
+        if (std.c.getenv("TNX_QSA_SELECT_TG")) |raw| {
+            const tv = std.mem.sliceTo(raw, 0);
+            if (tv.len >= 3) {
+                if (tv[0] == '1' and tv[1] == '2' and tv[2] == '8') break :blk_tg 128;
+                if (k2_fast and tv[0] == '2' and tv[1] == '5' and tv[2] == '6') break :blk_tg 256;
+                if (k2_fast and tv[0] == '5' and tv[1] == '1' and tv[2] == '2') break :blk_tg 512;
+            }
         }
         break :blk_tg tg_auto;
     } else tg_auto;
     const items_thr: c_int = if (tg == 128) 32 else 16;
     const digits_auto: c_int = if (split_eligible or (k2_fast and seq_len >= 256 and nb <= tg * items_thr) or (sc_dt == .float16 and seq_len >= 256 and nb <= tg * items_thr)) 8 else 11;
-    const digits: c_int = if (std.c.getenv("TNX_QSA_SELECT_DIGITS")) |dv| blk_d: {
-        if (dv[0] == '8') break :blk_d 8;
-        if (dv[0] == '1' and dv[1] == '1') break :blk_d 11;
+    const digits: c_int = if (std.c.getenv("TNX_QSA_SELECT_DIGITS")) |raw| blk_d: {
+        const dv = std.mem.sliceTo(raw, 0);
+        if (dv.len >= 1 and dv[0] == '8') break :blk_d 8;
+        if (dv.len >= 2 and dv[0] == '1' and dv[1] == '1') break :blk_d 11;
         break :blk_d digits_auto;
     } else digits_auto;
 
