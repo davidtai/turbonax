@@ -10420,13 +10420,14 @@ fn checkS1SplitMaxPairsAndPrewarm(st: mlx.mlx_stream) !bool {
             if (kp.pipe_mode and kp.bm_t == 32 and kp.nsg_t == 8 and kp.tile_x) has_df_pipe_cfg = true;
         }
         const has_det2_sh = det_i32_fin_dual_shared_kernel != null;
-        var has_det2_pair1 = false;
+        // TNX_MOE_S2_PAIR=2 is set above, so the prewarm builds the Stage-2 config the call will take: tile pair 2.
+        var has_det2_pair2 = false;
         var it_d2 = g_stage2_det_i32_cfgs.keyIterator();
         while (it_d2.next()) |kp| {
-            if (kp.det_mode == 2 and kp.base.bm_t == 64 and kp.base.tile_pair == 1) has_det2_pair1 = true;
+            if (kp.det_mode == 2 and kp.base.bm_t == 64 and kp.base.tile_pair == 2) has_det2_pair2 = true;
         }
-        if (!has_df_pipe or !has_df_pipe_cfg or !has_det2_sh or !has_det2_pair1) {
-            std.debug.print("prewarmPrefillPsos pipe/det2 FAIL: df_pipe={} cfg={} det2_sh={} pair1={}\n", .{ has_df_pipe, has_df_pipe_cfg, has_det2_sh, has_det2_pair1 });
+        if (!has_df_pipe or !has_df_pipe_cfg or !has_det2_sh or !has_det2_pair2) {
+            std.debug.print("prewarmPrefillPsos pipe/det2 FAIL: df_pipe={} cfg={} det2_sh={} pair2={}\n", .{ has_df_pipe, has_df_pipe_cfg, has_det2_sh, has_det2_pair2 });
             return false;
         }
     }
