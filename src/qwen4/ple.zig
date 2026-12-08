@@ -728,19 +728,27 @@ fn unfusedGateNormRef(
     return .{ .gv = gv_out, .gvn = gvn_out };
 }
 
+/// One bf16 ulp at `x` (8 significant bits); the subnormal ulp below the smallest normal.
+fn bf16Ulp(x: f64) f64 {
+    const a = @abs(x);
+    const e: f64 = if (a == 0.0) -126.0 else @max(std.math.floor(std.math.log2(a)), -126.0);
+    return std.math.pow(f64, 2.0, e - 7.0);
+}
+
 fn checkArrayParity(
     label: []const u8,
     got_arr: mlx.mlx_array,
     ref_arr: mlx.mlx_array,
     n_elems: usize,
     min_cos: f64,
-    max_abs_bound: f64,
+    max_ulps: f64,
     max_rms_bound: f64,
 ) !void {
     var dot: f64 = 0.0;
     var norm_g: f64 = 0.0;
     var norm_r: f64 = 0.0;
     var max_abs: f64 = 0.0;
+    var worst_ulps: f64 = 0.0;
     var sq_err: f64 = 0.0;
     var non_fin = false;
     for (0..n_elems) |el_i| {
@@ -755,14 +763,15 @@ fn checkArrayParity(
         norm_r += vb * vb;
         const diff = @abs(va - vb);
         max_abs = @max(max_abs, diff);
+        worst_ulps = @max(worst_ulps, diff / bf16Ulp(vb));
         sq_err += diff * diff;
     }
     const cos = dot / (@sqrt(norm_g * norm_r) + 1e-30);
     const rms = @sqrt(sq_err / @as(f64, @floatFromInt(n_elems)));
-    if (non_fin or !std.math.isFinite(cos) or cos < min_cos or max_abs > max_abs_bound or rms > max_rms_bound) {
+    if (non_fin or !std.math.isFinite(cos) or cos < min_cos or worst_ulps > max_ulps or rms > max_rms_bound) {
         std.debug.print(
-            "ple parity {s}: nonfin={any} cos={d:.7} max_abs={e:.3} rms={e:.3} -> FAIL\n",
-            .{ label, non_fin, cos, max_abs, rms },
+            "ple parity {s}: nonfin={any} cos={d:.7} max_abs={e:.3} worst={d:.2} ulp rms={e:.3} -> FAIL\n",
+            .{ label, non_fin, cos, max_abs, worst_ulps, rms },
         );
         return error.PleParityFailed;
     }
@@ -797,7 +806,8 @@ pub fn suiteParity() !void {
 }
 
 /// GPU parity test: compares fused PLE gate-norm (modes 1 and 3, joined/separate, with/without write)
-/// against the unfused MLX reference path at S=256 within tight cosine/max_abs/rms bounds.
+/// against the unfused MLX reference path at S=256: cosine >= 0.9999, rms <= 5e-3, and each element within 2 bf16 ulp
+/// of the reference.
 pub fn runParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -844,8 +854,8 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         try evalPair(got.gv, got.gvn);
         try evalPair(ref.gv, ref.gvn);
 
-        try checkArrayParity(name, got.gv, ref.gv, n_elems, 0.9999, 5e-2, 5e-3);
-        try checkArrayParity(name, got.gvn, ref.gvn, n_elems, 0.9999, 5e-2, 5e-3);
+        try checkArrayParity(name, got.gv, ref.gv, n_elems, 0.9999, 2.0, 5e-3);
+        try checkArrayParity(name, got.gvn, ref.gvn, n_elems, 0.9999, 2.0, 5e-3);
     }
 
     std.debug.print("gpu-nax qwen4/ple: gate-norm (modes 1 and 3) unfused parity -> ok\n", .{});
