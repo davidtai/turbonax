@@ -1147,6 +1147,9 @@ pub fn q2Pass1ScanWithStageX(
     if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
     if (wqs[1] != @divExact(k, 4) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64) or wbs[0] != wqs[0] or wbs[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
     if (vocab < 1 or vocab > wqs[0]) return error.TurboNaxBadShape;
+    if (top_k_p1_in) |tk| {
+        if (tk < 1 or tk > 32) return error.TurboNaxBadShape;
+    }
     if (mlx.mlx_array_dtype(q2_w) != .uint8 or mlx.mlx_array_dtype(q2_s) != .float16 or mlx.mlx_array_dtype(q2_b) != .float16) return error.TurboNaxBadShape;
     if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
@@ -1270,7 +1273,9 @@ pub fn q2Top32RerankPass2(
     const h8qs = mlx.getShape(h8_q);
     const h8ss = mlx.getShape(h8_s);
     const k = wqs[1];
-    if (h8qs.len != 2 or h8qs[1] != k or h8qs[0] < vocab) return error.TurboNaxBadShape;
+    if (vocab < 1 or h8qs.len != 2 or h8qs[1] != k or h8qs[0] < vocab) return error.TurboNaxBadShape;
+    if (p1.top_k_p1 < 1 or p1.top_k_p1 > 32) return error.TurboNaxBadShape;
+    if (need_lse and (top_k < 1 or top_k > 32 or top_k > vocab)) return error.TurboNaxBadShape;
     if (mlx.mlx_array_dtype(h8_q) != .int8 or mlx.mlx_array_dtype(h8_s) != .float32) return error.TurboNaxBadShape;
     const is_row = (h8ss.len == 1 and h8ss[0] == h8qs[0]);
     if (!is_row and (h8ss.len != 2 or h8ss[0] != @divExact(k, 256) or h8ss[1] != h8qs[0])) return error.TurboNaxBadShape;
@@ -1348,7 +1353,7 @@ pub fn gemvQ2G64Top32RerankHint8(
     s: mlx.mlx_stream,
 ) !TopKResult {
     if (top_k < 1 or top_k > 32 or top_k > vocab) return error.TurboNaxBadShape;
-    if (mlx.getShape(h8_q).len != 2 or mlx.getShape(h8_q)[0] != mlx.getShape(q2_w)[0]) return error.TurboNaxBadShape;
+    if (mlx.getShape(h8_q).len != 2 or mlx.getShape(q2_w).len != 2 or mlx.getShape(h8_q)[0] != mlx.getShape(q2_w)[0]) return error.TurboNaxBadShape;
     var p1 = try q2Pass1Scan(x, q2_w, q2_s, q2_b, out_dt, vocab, null, true, suppress_mask_opt, s);
     defer p1.deinit();
 
@@ -1377,7 +1382,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     suppress_mask_opt: ?mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (mlx.getShape(h8_q).len != 2 or mlx.getShape(h8_q)[0] != mlx.getShape(q2_w)[0]) return error.TurboNaxBadShape;
+    if (mlx.getShape(h8_q).len != 2 or mlx.getShape(q2_w).len != 2 or mlx.getShape(h8_q)[0] != mlx.getShape(q2_w)[0]) return error.TurboNaxBadShape;
     var p1 = try q2Pass1Scan(x, q2_w, q2_s, q2_b, out_dt, vocab, null, false, suppress_mask_opt, s);
     defer p1.deinit();
 
