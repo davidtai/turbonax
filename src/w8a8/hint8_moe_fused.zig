@@ -5251,7 +5251,8 @@ pub fn prewarmPrefillPsos(st: mlx.mlx_stream) !void {
         }
     }
 
-    const router_i8_env = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_ROUTER_I8")) |raw| std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1") else false;
+    // On for a value starting with '1', as the plugin reads it (qwen4_hint8 `moeRouterI8Enabled`).
+    const router_i8_env = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_ROUTER_I8")) |raw| raw[0] == '1' else false;
     var router_i8_out: ?RouterTopKGateOut = null;
     defer if (router_i8_out) |*ro| ro.deinit();
     if (router_i8_env) {
