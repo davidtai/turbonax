@@ -719,6 +719,12 @@ fn getPar2aConfig(key: Par2aCfgKey) !mlx.mlx_fast_metal_kernel_config {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     if (g_par2a_cfgs.get(key)) |c| return c;
+    // Pass 2a's stacked tiles (DV_SPLIT 8 and 16, every SEG_G but 2) stage a segment's H in a bfloat threadgroup
+    // array (gdn_chunk.metal `Pass2aSmem.tg_h`) before writing it out; a 4-byte segment state would overrun it.
+    if (key.seg_g != 2 and (key.dv_split == 8 or key.dv_split == 16) and key.seg_dt == .float32) {
+        std.debug.print("turbonax: gdn_chunk pass 2a refused: an f32 segment state (TNX_GDN_PAR_ST_DT=f32 or TNX_GDN_PAR_ST_BF16=0) needs DV_SPLIT 2 or 4, not {d}\n", .{key.dv_split});
+        return error.TurboNaxBadShape;
+    }
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const hb1_sh = [_]c_int{ key.batch, key.hv, 128, 128 };
