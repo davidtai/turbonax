@@ -47,6 +47,10 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const RQ_HEADER = w8a8.RQ_HEADER;
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
+/// The Qwen4 HINT8 decode entry points `hint8_gemv` does not hold: the pipelined and fused GEMVs, the LM-head GEMVs
+/// with their argmax and top-k (HINT8, Q4-G64, Q2-G64), the affine Q4-G64 GEMV, the hardware W8A16 GEMV, and the
+/// block-major B256F and fused narrow int8 GEMMs (src/w8a8/hint8_decode.zig).
+pub const hint8_decode = @import("w8a8/hint8_decode.zig");
 /// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
 /// pass (src/w8a8/hint8_convert.zig).
 pub const hint8_convert = @import("w8a8/hint8_convert.zig");

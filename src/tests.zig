@@ -100,6 +100,20 @@ test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and
     try nax.suite.gemmI8NarrowCorrectness();
 }
 
+// hint8_decode's tests (w8a8/hint8_decode_test.zig, by name).
+test "gpu-nax: hint8_decode: gemvQ4G64PreRotated (M 1 to 16, K 256 to 4096, bf16, f16 and f32) matches MLX's quantized_matmul and the float64 sum; the refusals" {
+    try nax.hint8_decode.suite.gemvQ4G64Correctness();
+}
+test "gpu-nax: hint8_decode: gemvHint8W8a16HwPreRotated (bn64/ks2 and bn32/ks4, M 1 to 16) matches the float64 reference and gemvHint8PreRotated; rows one late fail; the refusals" {
+    try nax.hint8_decode.suite.gemvHint8W8a16HwCorrectness();
+}
+test "gpu-nax: hint8_decode: gemmI8NarrowFused's host oracle matches the float64 product; rows one late fail (MLX-free)" {
+    try nax.hint8_decode.suite.checkNarrowFusedHostOracle();
+}
+test "gpu-nax: hint8_decode: gemmI8NarrowFused (M 1 to 16, RF) gives its host oracle's bits; rows and scales one late fail; the refusals" {
+    try nax.hint8_decode.suite.gemmI8NarrowFusedCorrectness();
+}
+
 // The Qwen4 modules' parity tests (by name).
 test "gpu-nax: hint8_w8a16_b256: M=1..16 B256F hw NAX GEMV parity" {
     try nax.hint8_w8a16_b256.runParityTests(sdk.mlx.gpuStream());
