@@ -3514,7 +3514,9 @@ const uint tid = sgid * 32u + lane;
 const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
 const float eps = as_type<float>(uint(EPS_BITS));
 
-threadgroup float red[((DEC_V2 != 0) ? BM : (BM <= 3 ? BM : 1)) * NSG];
+// One partial sum a row of the tile a SIMD group: every reduction below indexes red[row * NSG + sg] with row < BM (the
+// down path's bm_i, the norm path's bi < BS <= BM), DEC_V2 or not.
+threadgroup float red[BM * NSG];
 
 if (is_down) {
   const uint half_sg = lane >> 4;
