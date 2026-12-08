@@ -2697,6 +2697,12 @@ fn coopGemmStage2ScatterB256BmImpl(
     const no_atomic_explicit = s2NoAtomicExplicit();
     const allow_no_atomic = if (no_atomic_explicit) |ev| ev else (useS2NoAtomic(m_rows, total_pairs, topk, k_dim) and !s2_direct and bm_s2 == bm_tile);
     const s2_sorted_bm_ok = if (no_atomic_explicit == true) true else (bm_s2 == bm_tile);
+    // An explicit TNX_MOE_S2_NO_ATOMIC=1 (or TNX_MOE_S2_SORTED=1) never falls back to the float-atomic scatter: a call
+    // the sorted scatter cannot take is refused.
+    if (no_atomic_explicit == true and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
+        std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: the sorted scatter was asked for, and it needs M x topk == total_pairs and K a multiple of 4 (M {d}, topk {d}, pairs {d}, K {d})\n", .{ m_rows, topk, total_pairs, k_dim });
+        return error.TurboNaxSortedScatterRefused;
+    }
     if (allow_no_atomic and m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and s2_sorted_bm_ok) {
         const k_s2 = try getStage2SortedKernel();
         const k_inv = try getInvOrdKernel();
