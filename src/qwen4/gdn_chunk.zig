@@ -3096,8 +3096,10 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             var pw = try dispatchPrepPreworkFused(pw_args, batch, tc.s, .bfloat16, st);
             defer pw.deinit();
 
-            // Unfused reference: finishFromPrep (serial DV4) + gdnNormGateQuantPrefill
-            var unf = try finishFromPrep(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, batch, tc.s, tc.hk, tc.hv, .bfloat16, .bfloat16, 4, false, null, st);
+            // Unfused reference: finishFromPrepMode (serial DV4) + gdnNormGateQuantPrefill
+            const unf_v4 = wyV4Enabled();
+            const unf_v5 = wyV5Enabled();
+            var unf = try finishFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, batch, tc.s, tc.hk, tc.hv, .bfloat16, .bfloat16, 4, resolveSerialNsg(4), pw.qk_chunk, true, false, null, parAnyEnabled(), wyFastEnabled() or unf_v4 or unf_v5, wyV3Enabled(), unf_v4, unf_v5, st);
             defer unf.deinit();
             var qa_ref = try epilogue.gdnNormGateQuantPrefill(unf.y, qkvz_arr, z_off_c, qkvz_stride_c, nw_arr, 1e-6, tc.hv, dv, tc.s, st);
             defer qa_ref.deinit();
@@ -3148,7 +3150,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 if (md.seg != null and md.seg.? == 4 and tc.s < 1024) continue;
                 if (md.seg != null and md.seg.? == 16 and !tc.check_par16) continue;
                 if (md.seg != null and (md.seg.? == 32 or md.seg.? == 64) and tc.s < 8192) continue;
-                const got = try finishQuantFromPrep(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, qkvz_arr, nw_arr, z_off_c, qkvz_stride_c, 1e-6, batch, tc.s, tc.hk, tc.hv, .bfloat16, .bfloat16, .bfloat16, md.par, md.seg, st);
+                const got = try finishQuantFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, qkvz_arr, nw_arr, z_off_c, qkvz_stride_c, 1e-6, batch, tc.s, tc.hk, tc.hv, pw.qk_chunk, true, .bfloat16, .bfloat16, .bfloat16, md.par, md.seg, parAnyEnabled(), fuseNgqV2Enabled(), st);
                 defer {
                     _ = mlx.mlx_array_free(got.q);
                     _ = mlx.mlx_array_free(got.s);
