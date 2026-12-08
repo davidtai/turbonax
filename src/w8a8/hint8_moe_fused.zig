@@ -2842,9 +2842,13 @@ fn coopGemmStage2ScatterB256BmImpl(
     const no_atomic_explicit = s2NoAtomicExplicit();
     const allow_no_atomic = if (no_atomic_explicit) |ev| ev else (useS2NoAtomic(m_rows, total_pairs, topk, k_dim) and !s2_direct and bm_s2 == bm_tile);
     const s2_sorted_bm_ok = if (no_atomic_explicit == true) true else (bm_s2 == bm_tile);
-    // Explicit zero-atomic Stage-2 (TNX_MOE_S2_NO_ATOMIC=1, TNX_MOE_S2_SORTED=1, or TNX_MOE_S2_SLOT_SCATTER=1)
+    // Explicit zero-atomic Stage-2 (TNX_MOE_S2_SLOT_SCATTER=1, TNX_MOE_S2_NO_ATOMIC=1, or TNX_MOE_S2_SORTED=1)
     // never falls back to the float-atomic scatter: a call it cannot take is refused.
-    if ((no_atomic_explicit == true or slot_scatter_mode) and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
+    if (slot_scatter_mode and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and inter >= 256 and @rem(inter, 256) == 0)) {
+        std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: SLOT_SCATTER needs M x topk == total_pairs, K % 4 == 0, inter % 256 == 0 (M {d}, topk {d}, pairs {d}, K {d}, inter {d})\n", .{ m_rows, topk, total_pairs, k_dim, inter });
+        return error.TurboNaxSlotScatterRefused;
+    }
+    if (no_atomic_explicit == true and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
         std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: deterministic scatter needs M x topk == total_pairs and K a multiple of 4 (M {d}, topk {d}, pairs {d}, K {d})\n", .{ m_rows, topk, total_pairs, k_dim });
         return error.TurboNaxSortedScatterRefused;
     }
@@ -3101,8 +3105,18 @@ fn coopGemmStage2ScatterB256BmImpl(
             16
         else
             8;
-        const ot_f16_raw = parseEnvInt("TNX_MOE_S2_OT_F16", -1);
-        const ot_f16: bool = !s2_direct and ((ot_rows_t == 64 and bn_t == 128) or (ot_f16_raw == 1));
+        const ot_f16_raw = parseEnvInt("TNX_MOE_S2_OT_F16", if (use_slot_scatter) 0 else -1);
+        const ot_f16: bool = if (use_slot_scatter) blk_otf16: {
+            if (ot_f16_raw != 0 and ot_f16_raw != 1) {
+                std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: invalid TNX_MOE_S2_OT_F16={d} (expected 0 or 1)\n", .{ot_f16_raw});
+                return error.TurboNaxSlotScatterRefused;
+            }
+            if (!s2_direct and ot_f16_raw == 0 and ot_rows_t == 64 and bn_t == 128) {
+                std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: f32 OT (TNX_MOE_S2_OT_F16=0) cannot run with OT_ROWS=64, BN=128\n", .{});
+                return error.TurboNaxSlotScatterRefused;
+            }
+            break :blk_otf16 !s2_direct and (ot_f16_raw == 1);
+        } else !s2_direct and ((ot_rows_t == 64 and bn_t == 128) or (ot_f16_raw == 1));
         const tile_x = if (persist_s2) (parseEnvInt("TNX_MOE_S2_TILEX", 1) != 0) else (parseEnvInt("TNX_MOE_S2_TILEX", 0) != 0);
         const pt_max_s2: c_int = if (use_ptiles_s2) @min(max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs)) else max_tiles;
         var pt_s2: ?PairTilesOut = if (use_ptiles_s2) try buildPairTiles(tiles, tcount, pt_max_s2, st) else null;
@@ -3110,9 +3124,18 @@ fn coopGemmStage2ScatterB256BmImpl(
         const tiles_s2 = if (pt_s2) |pt| pt.tiles else tiles;
         const tcount_s2 = if (pt_s2) |pt| pt.count else tcount;
         const strip_raw = if (use_slot_scatter) parseEnvInt("TNX_MOE_S2_SLOT_STRIP", 0) else 0;
+        if (use_slot_scatter and strip_raw != 0 and !(strip_raw >= bn_t and @rem(k_dim, strip_raw) == 0 and @rem(strip_raw, 4) == 0)) {
+            std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: invalid TNX_MOE_S2_SLOT_STRIP={d} for BN={d}, K={d}\n", .{ strip_raw, bn_t, k_dim });
+            return error.TurboNaxSlotScatterRefused;
+        }
         const slot_strip: c_int = if (use_slot_scatter and strip_raw >= bn_t and @rem(k_dim, strip_raw) == 0 and @rem(strip_raw, 4) == 0) strip_raw else k_dim;
         const n_strips: c_int = if (use_slot_scatter) @divExact(k_dim, slot_strip) else 1;
-        const slot_dt: mlx.mlx_dtype = if (use_slot_scatter and parseEnvInt("TNX_MOE_S2_SLOT_F32", 1) == 0) .bfloat16 else .float32;
+        const slot_f32_raw = if (use_slot_scatter) parseEnvInt("TNX_MOE_S2_SLOT_F32", 1) else 1;
+        if (use_slot_scatter and slot_f32_raw != 0 and slot_f32_raw != 1) {
+            std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: invalid TNX_MOE_S2_SLOT_F32={d} (expected 0 or 1)\n", .{slot_f32_raw});
+            return error.TurboNaxSlotScatterRefused;
+        }
+        const slot_dt: mlx.mlx_dtype = if (use_slot_scatter and slot_f32_raw == 0) .bfloat16 else .float32;
         const nrep_raw = parseEnvInt("TNX_MOE_S2_NREP", 1);
         const nrep_cand: c_int = if (nrep_raw == 4) 4 else if (nrep_raw == 2) 2 else 1;
         const cur_out_w: c_int = if (use_slot_scatter) slot_strip else k_dim;
