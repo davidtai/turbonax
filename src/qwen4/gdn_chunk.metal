@@ -2590,6 +2590,9 @@ constexpr int TG_THREADS = NSG * 32;
 constexpr bool NON_ALIAS_SMEM = (WY_FAST != 0) || (DV_SPLIT == 8);
 static_assert(DV_SPLIT == 2 || DV_SPLIT == 4 || DV_SPLIT == 8, "DV_SPLIT must be 2, 4, or 8");
 static_assert(NSG == 4 || NSG == 8, "SERIAL_NSG must be 4 or 8");
+// The WY_V3 scan writes tg_vn_dec while tg_h is still read; only the WY_FAST layout keeps the two apart (the aliased
+// layout below overlaps them at DV_SPLIT 2). Every V3 launcher sets WY_FAST, so V3 without it is not a kernel.
+static_assert(!(WY_V3 && !WY_FAST), "WY_V3 needs WY_FAST: the aliased layout overlaps tg_vn_dec and tg_h");
 
 const int gx = int(threadgroup_position_in_grid.x);
 const int b = int(threadgroup_position_in_grid.y);
