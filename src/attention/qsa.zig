@@ -3573,7 +3573,13 @@ pub fn qsaGatherSdpaTreeExact(
         const max_sel: c_int = @min(complete_nb + extra_blks, kb);
         const max_l: c_int = max_sel * ratio + ratio + 16;
         const ch: c_int = if (seq_len == 1) 32 else 64;
-        const ns: c_int = @max(@as(c_int, 1), @min(QSA_DECODE_MAX_NS, @divTrunc(max_l + ch - 1, ch)));
+        // A tree decode past QSA_DECODE_MAX_NS splits would drop the keys past the last split: refuse it.
+        const ns: c_int = @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch));
+        if (ns > QSA_DECODE_MAX_NS) {
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            std.debug.print("turbonax: qsa tree decode refused: {d} splits needed, at most {d}\n", .{ ns, QSA_DECODE_MAX_NS });
+            return error.TurboNaxBadShape;
+        }
         const tdec_key = TreeDecCfgKey{ .hq = hq, .hkv = hkv, .gqa = gqa, .seq = seq_len, .ns = ns, .ch = ch, .tree_mode = tree_mode_u8, .dtype = q_dt };
         tree_cfgs = g_cfg_tree_dec.get(tdec_key) orelse blk_cfg: {
             const p_cfg = mlx.mlx_fast_metal_kernel_config_new();
