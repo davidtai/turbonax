@@ -6064,8 +6064,8 @@ constexpr int S_PER_SK = HC / SPLIT_K;
 #else
 constexpr int S_PER_SK = HC;
 #endif
-#if HC_WITH_WRITE == 2
-static_assert(MEGA_FAST != 0 && MEGA_1PASS != 0 && SPLIT_K_PART != 0, "HC_WITH_WRITE == 2 requires MEGA_FAST, MEGA_1PASS, SPLIT_K_PART");
+#if HC_WITH_WRITE == 2 || HC_WITH_WRITE == 3
+static_assert(MEGA_FAST != 0 && MEGA_1PASS != 0 && SPLIT_K_PART != 0, "HC_WITH_WRITE == 2 or 3 requires MEGA_FAST, MEGA_1PASS, SPLIT_K_PART");
 #endif
 #if MEGA_REGH != 0
 static_assert(MEGA_FAST != 0 && SPLIT_K_PART != 0 && S_PER_SK == 1 && HC == 4 && HIDDEN == 2048, "MEGA_REGH requires MEGA_FAST, SPLIT_K_PART, S_PER_SK==1, HC==4, HIDDEN==2048");
@@ -6171,6 +6171,69 @@ if constexpr (MEGA_1PASS != 0) {
     const size_t p_off_ = size_t(m_idx_) * size_t(HIDDEN) + (k_local_);                              \
     const float4 r0_ = *(const device float4*)(prev_routed + p_off_);                                \
     const float4 r1_ = *(const device float4*)(prev_routed + p_off_ + 4u);                           \
+    const uint4 su_ = *(const device uint4*)(prev_shared + p_off_);                                  \
+    const float4 s0_ = float4(as_type<vec<bfloat, 4>>(su_.xy));                                      \
+    const float4 s1_ = float4(as_type<vec<bfloat, 4>>(su_.zw));                                      \
+    const float4 p0_ = float4(vec<bfloat, 4>(metal::fma(s0_, float4(sg_sig_reg[(r_)]), r0_)));       \
+    const float4 p1_ = float4(vec<bfloat, 4>(metal::fma(s1_, float4(sg_sig_reg[(r_)]), r1_)));       \
+    const float4 h0_ = float4(as_type<vec<bfloat, 4>>(hu_.xy));                                      \
+    const float4 h1_ = float4(as_type<vec<bfloat, 4>>(hu_.zw));                                      \
+    const vec<bfloat, 4> w0_ = vec<bfloat, 4>(metal::fma(p0_, float4(pinj_reg[(r_)]), h0_));         \
+    const vec<bfloat, 4> w1_ = vec<bfloat, 4>(metal::fma(p1_, float4(pinj_reg[(r_)]), h1_));         \
+    *(device uint4*)(h_next + (stream_off_) + (k_local_)) = uint4(as_type<uint2>(w0_), as_type<uint2>(w1_)); \
+    (f0_) = float4(w0_);                                                                             \
+    (f1_) = float4(w1_);                                                                             \
+  } while (0)
+#elif HC_WITH_WRITE == 3
+#define TNX_HC15_LOAD_F_1PASS(r_, m_idx_, stream_off_, k_local_, f0_, f1_)                           \
+  do {                                                                                               \
+    const uint4 hu_ = *(const device uint4*)(h_in + (stream_off_) + (k_local_));                     \
+    const size_t p_off_ = size_t(m_idx_) * size_t(HIDDEN) + (k_local_);                              \
+    constexpr float INV_Q22_ = 2.384185791015625e-7f;                                                \
+    const int4 a0_ = *(const device int4*)(det5_yacc + p_off_);                                      \
+    const int4 a1_ = *(const device int4*)(det5_yacc + p_off_ + 4u);                                 \
+    float4 r0_ = float4(a0_) * INV_Q22_;                                                             \
+    float4 r1_ = float4(a1_) * INV_Q22_;                                                             \
+    if ((det5_st & 2u) != 0u) {                                                                      \
+      r0_ = float4(as_type<float>(0x7fc00000u));                                                     \
+      r1_ = float4(as_type<float>(0x7fc00000u));                                                     \
+    } else if ((det5_st & 1u) != 0u) {                                                               \
+      constexpr uint DET5_HT_SIZE_ = 131072u;                                                        \
+      const uint b0_ = (uint(p_off_) >> 2u) & 131071u;                                               \
+      if ((det5_bloom[b0_ >> 5u] & (1u << (b0_ & 31u))) != 0u) {                                     \
+        _Pragma("clang loop unroll(full)")                                                           \
+        for (int j_ = 0; j_ < 4; ++j_) {                                                             \
+          const uint key_ = uint(p_off_ + size_t(j_)) + 1u;                                          \
+          uint slot_ = (key_ * 2654435761u) & (DET5_HT_SIZE_ - 1u);                                  \
+          for (uint p_ = 0u; p_ < 128u; ++p_) {                                                      \
+            const uint cur_ = det5_htk[slot_];                                                       \
+            if (cur_ == key_) {                                                                      \
+              r0_[j_] = metal::fma(float(det5_htv[slot_]), 32.0f, r0_[j_]);                          \
+              break;                                                                                 \
+            }                                                                                        \
+            if (cur_ == 0u) break;                                                                   \
+            slot_ = (slot_ + 1u) & (DET5_HT_SIZE_ - 1u);                                             \
+          }                                                                                          \
+        }                                                                                            \
+      }                                                                                              \
+      const uint b1_ = (uint(p_off_ + 4u) >> 2u) & 131071u;                                          \
+      if ((det5_bloom[b1_ >> 5u] & (1u << (b1_ & 31u))) != 0u) {                                     \
+        _Pragma("clang loop unroll(full)")                                                           \
+        for (int j_ = 0; j_ < 4; ++j_) {                                                             \
+          const uint key_ = uint(p_off_ + size_t(4 + j_)) + 1u;                                      \
+          uint slot_ = (key_ * 2654435761u) & (DET5_HT_SIZE_ - 1u);                                  \
+          for (uint p_ = 0u; p_ < 128u; ++p_) {                                                      \
+            const uint cur_ = det5_htk[slot_];                                                       \
+            if (cur_ == key_) {                                                                      \
+              r1_[j_] = metal::fma(float(det5_htv[slot_]), 32.0f, r1_[j_]);                          \
+              break;                                                                                 \
+            }                                                                                        \
+            if (cur_ == 0u) break;                                                                   \
+            slot_ = (slot_ + 1u) & (DET5_HT_SIZE_ - 1u);                                             \
+          }                                                                                          \
+        }                                                                                            \
+      }                                                                                              \
+    }                                                                                                \
     const uint4 su_ = *(const device uint4*)(prev_shared + p_off_);                                  \
     const float4 s0_ = float4(as_type<vec<bfloat, 4>>(su_.xy));                                      \
     const float4 s1_ = float4(as_type<vec<bfloat, 4>>(su_.zw));                                      \
@@ -6292,6 +6355,10 @@ if constexpr (MEGA_1PASS != 0) {
     }                                                                                                \
   } while (0)
 
+#if HC_WITH_WRITE == 3
+  const uint det5_st = det5_stat[0];
+#endif
+
   for (int si = 0; si < S_PER_SK; ++si) {
     const int s_idx = s_begin + si;
     const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
@@ -6305,7 +6372,7 @@ if constexpr (MEGA_1PASS != 0) {
       const int row = sg_row0 + r;
       pinj_reg[r] = (row < m_live) ? float(prev_inj[size_t(m0 + row) * size_t(HC) + size_t(s_idx)]) : 0.0f;
     }
-#if HC_WITH_WRITE == 2
+#if HC_WITH_WRITE == 2 || HC_WITH_WRITE == 3
     float sg_sig_reg[ROWS_SG];
 #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS_SG; ++r) {

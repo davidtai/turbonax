@@ -325,10 +325,140 @@ fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
 
 // ── the block folds ──
 
+var g_w17h_tune_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
+const W17hOvrEntry = struct { n: c_int, k: c_int, cfg: Config };
+var g_w17h_ovr_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var g_w17h_ovr_mu: std.c.pthread_mutex_t = .{};
+var g_w17h_ovr_entries: [16]W17hOvrEntry = undefined;
+var g_w17h_ovr_len: usize = 0;
+
+fn w17hTuneMode() u8 {
+    const cached = g_w17h_tune_mode.load(.acquire);
+    if (cached != 255) return cached;
+    var parsed: u8 = 0;
+    if (std.c.getenv("TNX_GEMM_W17H_TUNE")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (val.len == 1 and val[0] >= '1' and val[0] <= '4') {
+            parsed = val[0] - '0';
+        }
+    }
+    g_w17h_tune_mode.store(parsed, .release);
+    return parsed;
+}
+
+fn parseW17hOvrEntry(raw: []const u8) ?W17hOvrEntry {
+    var it = std.mem.splitScalar(u8, raw, ',');
+    var nums: [6]c_int = undefined;
+    for (&nums) |*dst| {
+        const tok = std.mem.trim(u8, it.next() orelse return null, " \t");
+        dst.* = std.fmt.parseInt(c_int, tok, 10) catch return null;
+    }
+    const two_str = std.mem.trim(u8, it.next() orelse return null, " \t");
+    if (it.next() != null) return null;
+    const two_val = if (std.mem.eql(u8, two_str, "1") or std.mem.eql(u8, two_str, "true"))
+        true
+    else if (std.mem.eql(u8, two_str, "0") or std.mem.eql(u8, two_str, "false"))
+        false
+    else
+        return null;
+    const n_val = nums[0];
+    const k_val = nums[1];
+    const bm_val = nums[2];
+    const bn_val = nums[3];
+    const nsg_val = nums[4];
+    const swz_val = nums[5];
+    if (n_val <= 0 or k_val <= 0) return null;
+    if (bm_val != 32 and bm_val != 64 and bm_val != 128 and bm_val != 256) return null;
+    if (bn_val != 32 and bn_val != 64 and bn_val != 128) return null;
+    if (nsg_val < 1 or nsg_val > 32) return null;
+    const tile_elems = bm_val * bn_val;
+    const thr_cnt = nsg_val * 32;
+    if (@rem(tile_elems, thr_cnt) != 0) return null;
+    if (@divExact(tile_elems, thr_cnt) > 64) return null;
+    if (swz_val < 0 or swz_val > 8) return null;
+    return .{
+        .n = n_val,
+        .k = k_val,
+        .cfg = .{ .mode = 2, .bm = bm_val, .bn = bn_val, .nsg = nsg_val, .swz = swz_val, .two = two_val },
+    };
+}
+
+fn w17hOverride(n: c_int, k: c_int) ?Config {
+    if (g_w17h_ovr_state.load(.acquire) == 0) {
+        _ = std.c.pthread_mutex_lock(&g_w17h_ovr_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_w17h_ovr_mu);
+        if (g_w17h_ovr_state.load(.monotonic) == 0) {
+            if (std.c.getenv("TNX_GEMM_W17H_OVR")) |ptr| {
+                const raw = std.mem.span(ptr);
+                var it = std.mem.splitScalar(u8, raw, ';');
+                while (it.next()) |seg| {
+                    const trimmed = std.mem.trim(u8, seg, " \t");
+                    if (trimmed.len == 0) continue;
+                    if (g_w17h_ovr_len == g_w17h_ovr_entries.len) break;
+                    if (parseW17hOvrEntry(trimmed)) |entry| {
+                        g_w17h_ovr_entries[g_w17h_ovr_len] = entry;
+                        g_w17h_ovr_len += 1;
+                    }
+                }
+            }
+            g_w17h_ovr_state.store(1, .release);
+        }
+    }
+    for (g_w17h_ovr_entries[0..g_w17h_ovr_len]) |entry| {
+        if (entry.n == n and entry.k == k) return entry.cfg;
+    }
+    return null;
+}
+
+fn w17hPreset(mode: u8, m: c_int, n: c_int, k: c_int) ?Config {
+    if (mode == 0) return null;
+    const swz_hi: c_int = if (mode == 3 and m >= 12288) 4 else 3;
+    if (mode <= 3) {
+        if (n == 12288 and k == 2048 and m >= 12288) {
+            return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+        }
+        if (n == 2048 and k == 512) {
+            return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = swz_hi, .two = true };
+        }
+        if (mode >= 2) {
+            if ((n == 9856 and k == 2048) or (n == 10240 and k == 1024)) {
+                return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = swz_hi, .two = true };
+            }
+        }
+        if (mode == 3 and m >= 12288) {
+            if (n == 2048 and k == 4096) {
+                return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = false };
+            }
+            if (n == 1024 and k == 2048) {
+                return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+            }
+        }
+        return null;
+    }
+    if (mode == 4) {
+        if ((n == 12288 and k == 2048) or (n == 9856 and k == 2048) or (n == 10240 and k == 1024)) {
+            return .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 16, .swz = 3, .two = true };
+        }
+        if (n == 2048 and k == 512) {
+            return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true };
+        }
+        if (n == 2048 and k == 4096) {
+            return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+        }
+    }
+    return null;
+}
+
 /// The config `gemmI8Block` takes for format `f` (its fold; the rotation is the caller's) at this machine and shape:
 /// the block table's tile (tune.block_rows) with the format's fold, or null for a format with no fold (`R`).
 pub fn blockConfigFor(f: w8a8_block_f64.Format, m: c_int, n: c_int, k: c_int) ?Config {
-    const t = tune.pick(&tune.block_rows, machine(), .int8, m, n, k);
+    const arch = machine();
+    const t_base = tune.pick(&tune.block_rows, arch, .int8, m, n, k);
+    var t = t_base;
+    if (m >= 2048 and std.mem.eql(u8, arch, "applegpu_g17d") and f.scale == .block and f.h == 256 and f.b == 256 and !f.wrow) {
+        if (w17hPreset(w17hTuneMode(), m, n, k)) |cfg_preset| t = cfg_preset;
+        if (w17hOverride(n, k)) |cfg_ovr| t = cfg_ovr;
+    }
     return tune.withFormat(if (t.mode == 2 or t.mode == 3) t else tune.block_fallback, f);
 }
 

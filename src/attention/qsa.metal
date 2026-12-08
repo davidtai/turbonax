@@ -6158,8 +6158,8 @@ struct K21Smem10 {
   int sg_tot[4];                   //     16 B
 };                                 // Total: 19,616 B (19.16 KB) <= 24,576 B (24 KB)
 static_assert(sizeof(K21Smem10) <= 24576u, "K21Smem10 must stay <= 24 KB");
-constexpr bool K21_USE_S11 = (K21_MODE == 11 || K21_MODE == 12);
-constexpr bool K21_USE_S13 = (K21_MODE == 13);
+constexpr bool K21_USE_S11 = (K21_MODE == 11 || K21_MODE == 12 || K21_MODE == 15);
+constexpr bool K21_USE_S13 = (K21_MODE == 13 || K21_MODE == 14);
 constexpr uint K21_SMEM_BYTES = (K21_MODE == 10) ? sizeof(K21Smem10)
     : (K21_USE_S13 ? sizeof(K21Smem13)
         : (K21_USE_S11 ? sizeof(K21Smem11)
@@ -7579,6 +7579,8 @@ if constexpr (K21_MODE == 10) {
   // K21_MODE == 11: 4-SG (DH_DIM=64, OF_CAP=32), 12,584 B SMEM, CAP_R=514 single-pass merge (KB<=512) + BLK_KV + half4 xchg_h + fast::exp2(float4).
   // K21_MODE == 12: 4-SG (DH_DIM=64, OF_CAP=32), 12,584 B SMEM, O(1) 2-bit SMEM bitmap union merge (TOPK_CAP<=512, n_blk_k<=8192) + BLK_KV + half4 xchg_h + fast::exp2(float4).
   // K21_MODE == 13: 4-SG (DH_DIM=64, OF_CAP=32), 7,324 B <= 8 KB SMEM (4 TGs/core), single-buffered xchg_h + ks_t, CAP_R=513 (n_blk_k<=65535) + BLK_KV + fast::exp2(float4).
+  // K21_MODE == 14: M13 (<= 8 KB SMEM, 4 TGs/core, CAP_R=513) + BLK_KV + USE_PIPE (KV prefetch pipelining).
+  // K21_MODE == 15: M11 (12,584 B SMEM, CAP_R=514 single-pass merge) + BLK_KV + USE_PIPE (KV prefetch pipelining).
   constexpr int CAP_R = K21_USE_S13 ? 513 : (K21_USE_S11 ? 514 : 256);
   constexpr int K_SUB = 32;
   constexpr int K21_NSG = (K21_MODE == 9 || K21_USE_S11 || K21_USE_S13) ? 4 : 2;
@@ -7590,7 +7592,7 @@ if constexpr (K21_MODE == 10) {
   constexpr bool USE_BF_DB = (K21_MODE == 5);
   constexpr bool USE_HALF_DB = (K21_MODE == 0 || K21_MODE == 4 || K21_MODE >= 6);
   constexpr bool USE_FAST_SM = (K21_MODE >= 6);
-  constexpr bool USE_PIPE = false;
+  constexpr bool USE_PIPE = (K21_MODE == 14 || K21_MODE == 15);
   constexpr bool USE_BLK_KV = (K21_MODE == 8 || K21_MODE == 9 || K21_USE_S11 || K21_USE_S13);
   constexpr bool USE_UINT4_PAIRED = (K21_MODE == 4);
   constexpr bool USE_UINT4_SINGLE = (K21_MODE == 0 || K21_MODE == 4);
@@ -7743,21 +7745,21 @@ if constexpr (K21_MODE == 10) {
         }
       }
     };
-    auto prefetch_k_ch = [&](const thread uint kr[4], short ch_k, thread char4 dst[8]) {
+    auto prefetch_kv_ch = [&](const device int8_t* base, const thread uint kr[4], short ch, thread char4 dst[8]) {
       #pragma clang loop unroll(full)
       for (short r = 0; r < 4; ++r) {
-        const device int8_t* kp = kq_base_p + (size_t)kr[r] * 256ul + (size_t)(ch_k * K_SUB);
-        dst[r * 2 + 0] = *(const device char4*)(kp);
-        dst[r * 2 + 1] = *(const device char4*)(kp + 16);
+        const device int8_t* p = USE_BLK_KV
+            ? (base + (size_t)kr[r] * 1024ul + (size_t)(ch * 128))
+            : (base + (size_t)kr[r] * 256ul + (size_t)(ch * 32));
+        dst[r * 2 + 0] = *(const device char4*)(p);
+        dst[r * 2 + 1] = *(const device char4*)(p + 16);
       }
     };
+    auto prefetch_k_ch = [&](const thread uint kr[4], short ch_k, thread char4 dst[8]) {
+      prefetch_kv_ch(kq_base_p, kr, ch_k, dst);
+    };
     auto prefetch_v_ch = [&](const thread uint kr[4], short ch_v, thread char4 dst[8]) {
-      #pragma clang loop unroll(full)
-      for (short r = 0; r < 4; ++r) {
-        const device int8_t* vp = vq_base_p + (size_t)kr[r] * 256ul + (size_t)(ch_v * 32);
-        dst[r * 2 + 0] = *(const device char4*)(vp);
-        dst[r * 2 + 1] = *(const device char4*)(vp + 16);
-      }
+      prefetch_kv_ch(vq_base_p, kr, ch_v, dst);
     };
     auto pack_k = [&](const thread char4 src[8]) {
       #pragma clang loop unroll(full)
@@ -8508,21 +8510,21 @@ if constexpr (K21_MODE == 10) {
           }
         }
       };
-      auto prefetch_k_s = [&](const thread uint kr[4], short ch_k, thread char4 dst[8]) {
+      auto prefetch_kv_s = [&](const device int8_t* base, const thread uint kr[4], short ch, thread char4 dst[8]) {
         #pragma clang loop unroll(full)
         for (short r = 0; r < 4; ++r) {
-          const device int8_t* kp = kq_base_s + (size_t)kr[r] * 256ul + (size_t)(ch_k * K_SUB);
-          dst[r * 2 + 0] = *(const device char4*)(kp);
-          dst[r * 2 + 1] = *(const device char4*)(kp + 16);
+          const device int8_t* p = USE_BLK_KV
+              ? (base + (size_t)kr[r] * 1024ul + (size_t)(ch * 128))
+              : (base + (size_t)kr[r] * 256ul + (size_t)(ch * 32));
+          dst[r * 2 + 0] = *(const device char4*)(p);
+          dst[r * 2 + 1] = *(const device char4*)(p + 16);
         }
       };
+      auto prefetch_k_s = [&](const thread uint kr[4], short ch_k, thread char4 dst[8]) {
+        prefetch_kv_s(kq_base_s, kr, ch_k, dst);
+      };
       auto prefetch_v_s = [&](const thread uint kr[4], short ch_v, thread char4 dst[8]) {
-        #pragma clang loop unroll(full)
-        for (short r = 0; r < 4; ++r) {
-          const device int8_t* vp = vq_base_s + (size_t)kr[r] * 256ul + (size_t)(ch_v * 32);
-          dst[r * 2 + 0] = *(const device char4*)(vp);
-          dst[r * 2 + 1] = *(const device char4*)(vp + 16);
-        }
+        prefetch_kv_s(vq_base_s, kr, ch_v, dst);
       };
       auto pack_k_s = [&](const thread char4 src[8]) {
         #pragma clang loop unroll(full)

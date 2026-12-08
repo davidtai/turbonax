@@ -603,6 +603,9 @@ if constexpr (MAP != 0) {
 #ifndef DET_I32_MODE
 #define DET_I32_MODE 0
 #endif
+#ifndef DET5_ROWCHECK
+#define DET5_ROWCHECK 0
+#endif
 
 #if SLOT_SCATTER != 0
 #define TNX_M2_OUT_W N_STRIP
@@ -694,6 +697,37 @@ constexpr uint DET4_HT_SIZE = 524288u;
           atomic_fetch_or_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                         \
         } else {                                                                                                 \
           atomic_fetch_or_explicit(&Y_OVF[0], 2u, memory_order_relaxed);                                         \
+        }                                                                                                        \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 5
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    const float fv_ = (RAW_VAL_);                                                                                \
+    const bool is_ovf_ = (!(HOVER_)) && !(metal::abs(fv_) < 32.0f);                                              \
+    if (!simd_any(is_ovf_)) {                                                                                    \
+      if (!(HOVER_)) {                                                                                           \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      }                                                                                                          \
+    } else if (!(HOVER_)) {                                                                                      \
+      if (!is_ovf_) {                                                                                            \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        const uint pos_ = atomic_fetch_add_explicit(&OVF_CNT[0], 1u, memory_order_relaxed);                      \
+        if (pos_ < 65536u) {                                                                                     \
+          atomic_store_explicit(&OVF_IDX[pos_], uint(idx_), memory_order_relaxed);                               \
+          atomic_store_explicit(&OVF_VAL[pos_], hi_, memory_order_relaxed);                                      \
         }                                                                                                        \
       }                                                                                                          \
     }                                                                                                            \
@@ -1390,6 +1424,7 @@ for (int p = 0; p < n_sub; ++p) {
       constexpr int ROWS_PER_SG = OT_ROWS / NSG;
       constexpr int CHUNKS = BN / 32;
       const int row_base = int(sgid) * ROWS_PER_SG;
+#pragma clang loop unroll(full)
       for (int r_sub = 0; r_sub < ROWS_PER_SG; ++r_sub) {
         const int lr = row_base + r_sub;
         const int row = OT_ROWS * h + lr;
@@ -1419,11 +1454,38 @@ for (int p = 0; p < n_sub; ++p) {
           } else
 #endif
           {
-            #pragma clang loop unroll(full)
-            for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-              const int col_local = chunk * 32 + int(lane);
-              if (N_ALIGNED || col_local < n_live) {
-                TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
+#if DET_I32_MODE == 5 && DET5_ROWCHECK != 0
+            if constexpr (N_ALIGNED && CHUNKS == 4) {
+              const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
+              TNX_M2_Y_PTR_T y_ptr = &Y[y_base + size_t(lane)];
+              const float v0 = float(ot_row[0]) * w_row;
+              const float v1 = float(ot_row[32]) * w_row;
+              const float v2 = float(ot_row[64]) * w_row;
+              const float v3 = float(ot_row[96]) * w_row;
+              const float vmax = metal::max(metal::max(metal::abs(v0), metal::abs(v1)), metal::max(metal::abs(v2), metal::abs(v3)));
+              const bool any_ovf = (!hover) && !(vmax < 32.0f);
+              if (!simd_any(any_ovf)) {
+                if (!hover) {
+                  atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(v0 * 4194304.0f)), memory_order_relaxed);
+                  atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(v1 * 4194304.0f)), memory_order_relaxed);
+                  atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(v2 * 4194304.0f)), memory_order_relaxed);
+                  atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(v3 * 4194304.0f)), memory_order_relaxed);
+                }
+              } else {
+                const float vals[4] = { v0, v1, v2, v3 };
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                  TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover);
+                }
+              }
+            } else
+#endif
+            {
+              #pragma clang loop unroll(full)
+              for (int chunk = 0; chunk < CHUNKS; ++chunk) {
+                const int col_local = chunk * 32 + int(lane);
+                if (N_ALIGNED || col_local < n_live) {
+                  TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
+                }
               }
             }
           }
@@ -1784,11 +1846,36 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
             {
               const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
               TNX_M2_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0) + size_t(lane)];
+#if DET_I32_MODE == 5 && DET5_ROWCHECK != 0
+              if constexpr (N_ALIGNED && CHUNKS == 4) {
+                const float v0 = float(ot_row[0]) * w_row;
+                const float v1 = float(ot_row[32]) * w_row;
+                const float v2 = float(ot_row[64]) * w_row;
+                const float v3 = float(ot_row[96]) * w_row;
+                const float vmax = metal::max(metal::max(metal::abs(v0), metal::abs(v1)), metal::max(metal::abs(v2), metal::abs(v3)));
+                const bool any_ovf = (!hover) && !(vmax < 32.0f);
+                if (!simd_any(any_ovf)) {
+                  if (!hover) {
+                    atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(v0 * 4194304.0f)), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(v1 * 4194304.0f)), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(v2 * 4194304.0f)), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(v3 * 4194304.0f)), memory_order_relaxed);
+                  }
+                } else {
+                  const float vals[4] = { v0, v1, v2, v3 };
+                  for (int chunk = 0; chunk < 4; ++chunk) {
+                    TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover);
+                  }
+                }
+              } else
+#endif
+              {
 #pragma clang loop unroll(full)
-              for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-                const int col_local = chunk * 32 + int(lane);
-                if (N_ALIGNED || col_local < n_live) {
-                  TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
+                for (int chunk = 0; chunk < CHUNKS; ++chunk) {
+                  const int col_local = chunk * 32 + int(lane);
+                  if (N_ALIGNED || col_local < n_live) {
+                    TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
+                  }
                 }
               }
             }
@@ -5198,14 +5285,106 @@ for (uint tile_i = t_lo; tile_i < t_hi;) {
 
 #elif FUSED_MOE_MODE == 26
 
+#ifndef RQ_FAST
+#define RQ_FAST 0
+#endif
+
 // Multi-warp H=256 sign + FWHT256 + symmetric int8 quantizer: ACT_SW [total_pairs, INTER] -> ACT_Q, ACT_S.
-// Grid: (ceil(total_pairs / 8) * 256, INTER / 256, 1), TG: (256, 1, 1), 0 B SMEM.
+// Baseline Grid: (ceil(total_pairs / 8) * 256, INTER / 256, 1), TG: (256, 1, 1), 0 B SMEM.
+// RQ_FAST Grid:  (ceil(total_pairs / 32) * 256, INTER / 256, 1), TG: (256, 1, 1), 0 B SMEM.
 static_assert(INTER >= 256 && (INTER % 256) == 0, "invalid MODE 26 INTER");
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
-const uint row = threadgroup_position_in_grid.x * 8u + sgid;
 const uint ig = threadgroup_position_in_grid.y;
 const uint total_pairs = uint(ACT_SW_shape[0]);
+
+#if RQ_FAST != 0
+constexpr uint RQ_RPS = 4u;
+const uint row0 = (threadgroup_position_in_grid.x * 8u + sgid) * RQ_RPS;
+if (row0 >= total_pairs || ig >= uint(INTER / 256)) return;
+
+const uint n0 = ig * 256u;
+const uint col0 = lane * 8u;
+const size_t col_off = size_t(n0 + col0);
+const uint smask = tnx_sign_mask8(col_off);
+
+if constexpr (sizeof(IN_T) == 2) {
+  uint4 cur4 = *(const device uint4*)(ACT_SW + size_t(row0) * size_t(INTER) + col_off);
+  for (uint r = 0u; r < RQ_RPS; ++r) {
+    const uint row = row0 + r;
+    if (row >= total_pairs) break;
+    const vec<IN_T, 4> x0 = as_type<vec<IN_T, 4>>(cur4.xy);
+    const vec<IN_T, 4> x1 = as_type<vec<IN_T, 4>>(cur4.zw);
+    float v[8];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) {
+      v[c] = ((smask >> uint(c)) & 1u) != 0u ? -float(x0[c]) : float(x0[c]);
+      v[4 + c] = ((smask >> uint(4 + c)) & 1u) != 0u ? -float(x1[c]) : float(x1[c]);
+    }
+    uint4 nxt4 = uint4(0);
+    if (r + 1u < RQ_RPS && (row + 1u) < total_pairs) {
+      nxt4 = *(const device uint4*)(ACT_SW + size_t(row + 1u) * size_t(INTER) + col_off);
+    }
+    TNX_FWHT256_UNSCALED(v, 0, lane);
+    cur4 = nxt4;
+    float t = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 8; ++c) t = max(t, abs(v[c]));
+    const float a = simd_max(t) * 0.0625f;
+    const float sv = max(precise::divide(a, 127.0f), FLOOR_S);
+    const float inv = precise::divide(0.0625f, sv);
+    char4 q0, q1;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) {
+      q0[c] = char(clamp(rint(v[c] * inv), -127.0f, 127.0f));
+      q1[c] = char(clamp(rint(v[4 + c] * inv), -127.0f, 127.0f));
+    }
+    *(device uint2*)(ACT_Q + size_t(row) * size_t(INTER) + col_off) =
+        uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) ACT_S[size_t(ig) * size_t(total_pairs) + size_t(row)] = sv;
+  }
+} else {
+  const device IN_T* src0 = (const device IN_T*)(ACT_SW + size_t(row0) * size_t(INTER) + col_off);
+  vec<IN_T, 4> cur0 = *(const device vec<IN_T, 4>*)(src0);
+  vec<IN_T, 4> cur1 = *(const device vec<IN_T, 4>*)(src0 + 4u);
+  for (uint r = 0u; r < RQ_RPS; ++r) {
+    const uint row = row0 + r;
+    if (row >= total_pairs) break;
+    float v[8];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) {
+      v[c] = ((smask >> uint(c)) & 1u) != 0u ? -float(cur0[c]) : float(cur0[c]);
+      v[4 + c] = ((smask >> uint(4 + c)) & 1u) != 0u ? -float(cur1[c]) : float(cur1[c]);
+    }
+    vec<IN_T, 4> nxt0 = vec<IN_T, 4>(0);
+    vec<IN_T, 4> nxt1 = vec<IN_T, 4>(0);
+    if (r + 1u < RQ_RPS && (row + 1u) < total_pairs) {
+      const device IN_T* src_n = (const device IN_T*)(ACT_SW + size_t(row + 1u) * size_t(INTER) + col_off);
+      nxt0 = *(const device vec<IN_T, 4>*)(src_n);
+      nxt1 = *(const device vec<IN_T, 4>*)(src_n + 4u);
+    }
+    TNX_FWHT256_UNSCALED(v, 0, lane);
+    cur0 = nxt0;
+    cur1 = nxt1;
+    float t = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 8; ++c) t = max(t, abs(v[c]));
+    const float a = simd_max(t) * 0.0625f;
+    const float sv = max(precise::divide(a, 127.0f), FLOOR_S);
+    const float inv = precise::divide(0.0625f, sv);
+    char4 q0, q1;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) {
+      q0[c] = char(clamp(rint(v[c] * inv), -127.0f, 127.0f));
+      q1[c] = char(clamp(rint(v[4 + c] * inv), -127.0f, 127.0f));
+    }
+    *(device uint2*)(ACT_Q + size_t(row) * size_t(INTER) + col_off) =
+        uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) ACT_S[size_t(ig) * size_t(total_pairs) + size_t(row)] = sv;
+  }
+}
+#else
+const uint row = threadgroup_position_in_grid.x * 8u + sgid;
 if (row >= total_pairs || ig >= uint(INTER / 256)) return;
 
 const uint n0 = ig * 256u;
@@ -5236,6 +5415,7 @@ for (int r = 0; r < 4; ++r) {
 *(device uint2*)(ACT_Q + size_t(row) * size_t(INTER) + size_t(n0 + col0)) =
     uint2(as_type<uint>(q0), as_type<uint>(q1));
 if (lane == 0u) ACT_S[size_t(ig) * size_t(total_pairs) + size_t(row)] = sv;
+#endif
 
 #elif FUSED_MOE_MODE == 27
 
@@ -5775,6 +5955,9 @@ for (int h = 0; h < N_OT_CH; ++h) {
 #ifndef DET_I32_MODE
 #define DET_I32_MODE 0
 #endif
+#ifndef DET5_ROWCHECK
+#define DET5_ROWCHECK 0
+#endif
 #if DET_I32_MODE == 1
 #define TNX_M29_Y_PTR_T device atomic_int*
 #define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
@@ -5841,6 +6024,33 @@ constexpr uint DET4_HT_SIZE = 524288u;
           atomic_fetch_or_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                         \
         } else {                                                                                                 \
           atomic_fetch_or_explicit(&Y_OVF[0], 2u, memory_order_relaxed);                                         \
+        }                                                                                                        \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 5
+#define TNX_M29_Y_PTR_T device atomic_int*
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+  do {                                                                                                           \
+    const float fv_ = (RAW_VAL_);                                                                                \
+    const bool is_ovf_ = (!(HOVER_)) && !(metal::abs(fv_) < 32.0f);                                              \
+    if (!simd_any(is_ovf_)) {                                                                                    \
+      if (!(HOVER_)) {                                                                                           \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      }                                                                                                          \
+    } else if (!(HOVER_)) {                                                                                      \
+      if (!is_ovf_) {                                                                                            \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        const uint pos_ = atomic_fetch_add_explicit(&OVF_CNT[0], 1u, memory_order_relaxed);                      \
+        if (pos_ < 65536u) {                                                                                     \
+          atomic_store_explicit(&OVF_IDX[pos_], uint(idx_), memory_order_relaxed);                               \
+          atomic_store_explicit(&OVF_VAL[pos_], hi_, memory_order_relaxed);                                      \
         }                                                                                                        \
       }                                                                                                          \
     }                                                                                                            \
@@ -7779,11 +7989,8 @@ const int rows = min(BM, M - m0);
 if (m0 >= M || rows <= 0) return;
 
 // Stage [BM, E] logits in <= 16 KB SMEM (float for BM=16, XT for BM=32).
-#if BM_T == 16
-threadgroup float s_logits[BM * E] __attribute__((aligned(16)));
-#else
-threadgroup XT s_logits[BM * E] __attribute__((aligned(16)));
-#endif
+using logit_t = metal::conditional_t<(BM_T == 16), float, XT>;
+threadgroup logit_t s_logits[BM * E] __attribute__((aligned(16)));
 
 tensor<device XT, dextents<int32_t, 2>, tensor_inline> tA(
     (device XT*)X + size_t(m0) * size_t(K),
@@ -7846,11 +8053,7 @@ if constexpr (DYN_T != 0) {
   op_m.run(tA, tW, c);
   TNX_FOR_HELD(c, i, r_c, n_c) {
     if (r_c < rows && n_c < E) {
-#if BM_T == 16
-      s_logits[r_c * E + n_c] = float(XT(c[i]));
-#else
-      s_logits[r_c * E + n_c] = XT(c[i]);
-#endif
+      s_logits[r_c * E + n_c] = logit_t(XT(c[i]));
     }
   }
 } else {
@@ -7868,11 +8071,7 @@ if constexpr (DYN_T != 0) {
   }
   TNX_FOR_HELD(c, i, r_c, n_c) {
     if (r_c < rows && n_c < E) {
-#if BM_T == 16
-      s_logits[r_c * E + n_c] = float(XT(c[i]));
-#else
-      s_logits[r_c * E + n_c] = XT(c[i]);
-#endif
+      s_logits[r_c * E + n_c] = logit_t(XT(c[i]));
     }
   }
 }
@@ -7894,11 +8093,7 @@ constexpr uint EPL = (E + 31) / 32;
 
 for (int r = int(sgid); r < rows; r += NSG) {
   const int m_g = m0 + r;
-#if BM_T == 16
-  const threadgroup float* rk = s_logits + r * E;
-#else
-  const threadgroup XT* rk = s_logits + r * E;
-#endif
+  const threadgroup logit_t* rk = s_logits + r * E;
   float lane_max = -INFINITY;
   for (int g = 0; g < SIMDS; ++g) {
     const int vt = g * 32 + int(lane);
@@ -8543,12 +8738,24 @@ if (tr0 == BM) {
 
 #elif FUSED_MOE_MODE == 37
 
+#ifndef M37_PIPE
+#define M37_PIPE 0
+#endif
+
 // Direct-gather Stage-1 HINT8 GEMM + Fused SwiGLU + FWHT256 + INT8 Quant -> ACT_Q [total_pairs, INTER], ACT_S [INTER/256, total_pairs].
 // Gathers XQ[RMAP[r]] directly into BM x BK(128) SMEM and reuses SMEM for OT_ROWS x 256 float epilogue (<= 16 KB).
 using namespace mpp::tensor_ops;
 constexpr int BM = BM_T, BN = 256, BK = 128, FG = 256, KG = K / FG, NSG = NSG_T, NT = 32 * NSG, CAP = (BM * BN) / NT;
 constexpr int SUB_N = BM_IN / BM;
+#if M37_PIPE != 0
+static_assert(BM == 32 && NSG == 8 && (KG % 2) == 0, "MODE 37 M37_PIPE requires BM=32, NSG=8, KG even");
+constexpr int SG_B_EFF = 2;
+constexpr int N_XA_BUF = 2;
+#else
 constexpr int SG_B = (BM == 32) ? (KG < 4 ? KG : 4) : (KG < 2 ? KG : 2);
+constexpr int SG_B_EFF = SG_B;
+constexpr int N_XA_BUF = 1;
+#endif
 static_assert(K >= FG && K % FG == 0 && INTER >= FG && INTER % FG == 0, "invalid MODE 37 shapes");
 static_assert(BM == 32 || BM == 64, "MODE 37 BM_T must be 32 or 64");
 static_assert(BM_IN == 64, "MODE 37 BM_IN must be 64");
@@ -8557,8 +8764,8 @@ static_assert(FAST_SILU == 0 || FAST_SILU == 1, "invalid MODE 37 FAST_SILU");
 
 constexpr int XA_BYTES = BM * BK;
 constexpr int RMAP_BYTES = BM * 4;
-constexpr int SC_BYTES = SG_B * (BM + 2 * BN) * 4;
-constexpr int COMP_BYTES = XA_BYTES + RMAP_BYTES + SC_BYTES;
+constexpr int SC_BYTES = SG_B_EFF * (BM + 2 * BN) * 4;
+constexpr int COMP_BYTES = N_XA_BUF * XA_BYTES + RMAP_BYTES + SC_BYTES;
 constexpr int OT_ROWS = NSG;
 constexpr int OT_BYTES = OT_ROWS * 256 * 4;
 constexpr int SMEM = COMP_BYTES > OT_BYTES ? COMP_BYTES : OT_BYTES;
@@ -8588,11 +8795,20 @@ const size_t total_pairs = size_t(RMAP_shape[0]);
 const size_t wg_off = (size_t(ex) * size_t(2 * INTER) + size_t(col_base)) * size_t(K);
 const size_t wu_off = (size_t(ex) * size_t(2 * INTER) + size_t(INTER + col_base)) * size_t(K);
 
+#if M37_PIPE != 0
+threadgroup int8_t* xa0 = (threadgroup int8_t*)smem;
+threadgroup int8_t* xa1 = xa0 + XA_BYTES;
+threadgroup float* sx = (threadgroup float*)(smem + 2 * XA_BYTES);
+threadgroup float* sw0 = sx + SG_B_EFF * BM;
+threadgroup float* sw1 = sw0 + SG_B_EFF * BN;
+threadgroup uint* rmap_s = (threadgroup uint*)(smem + 2 * XA_BYTES + SC_BYTES);
+#else
 threadgroup int8_t* xa = (threadgroup int8_t*)smem;
 threadgroup float* sx = (threadgroup float*)(smem + XA_BYTES);
-threadgroup float* sw0 = sx + SG_B * BM;
-threadgroup float* sw1 = sw0 + SG_B * BN;
+threadgroup float* sw0 = sx + SG_B_EFF * BM;
+threadgroup float* sw1 = sw0 + SG_B_EFF * BN;
 threadgroup uint* rmap_s = (threadgroup uint*)(smem + XA_BYTES + SC_BYTES);
+#endif
 
 if (int(tid) < BM) {
   rmap_s[tid] = RMAP[size_t(row_s0) + size_t(min(int(tid), tr0 - 1))];
@@ -8614,7 +8830,9 @@ for (int p = 0; p < N_PASSES; ++p) {
 
 using a_tensor = tensor<threadgroup int8_t, extents<int, BK, BM>, tensor_inline>;
 using mat_i8_t = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+#if M37_PIPE == 0
 a_tensor sXa(xa, extents<int, BK, BM>(), array<int, 2>({1, BK}));
+#endif
 mat_i8_t tWg((device int8_t*)W_GU + wg_off, dextents<int32_t, 2>(K, BN), array<int32_t, 2>({1, K}));
 mat_i8_t tWu((device int8_t*)W_GU + wu_off, dextents<int32_t, 2>(K, BN), array<int32_t, 2>({1, K}));
 
@@ -8628,13 +8846,14 @@ const bool hfull = (hm == TNX_FULL_MASK(CAP));
 float acc_g[CAP];
 float acc_u[CAP];
 
-#define TNX_M37_LOAD_XA(K_OFF_)                                                                 \
+#define TNX_M37_LOAD_XA_TO(DST_, K_OFF_)                                                        \
   do {                                                                                          \
+    threadgroup int8_t* const dst_ = (DST_);                                                    \
     const size_t ko_ = size_t(K_OFF_);                                                          \
     _Pragma("clang loop unroll(full)")                                                          \
     for (int p_ = 0; p_ < N_PASSES; ++p_) {                                                     \
       const int r_ = p_ * ROWS_PER_PASS + r0_ld;                                                \
-      *(threadgroup uint4*)(xa + size_t(r_) * size_t(BK) + size_t(k_ld)) =                      \
+      *(threadgroup uint4*)(dst_ + size_t(r_) * size_t(BK) + size_t(k_ld)) =                    \
           *(const device uint4*)(XQ + xq_row_off[p_] + ko_);                                    \
     }                                                                                           \
   } while (0)
@@ -8660,6 +8879,70 @@ float acc_u[CAP];
     }                                                                                                      \
   } while (0)
 
+#if M37_PIPE != 0
+#define TNX_M37_LOAD_SCALES(G0_)                                                                \
+  do {                                                                                          \
+    const int g0_sc_ = (G0_);                                                                   \
+    for (int i_ = int(tid); i_ < SG_B_EFF * BM; i_ += NT) {                                     \
+      const int b_sc_ = i_ / BM;                                                                \
+      const int r_sc_ = i_ % BM;                                                                \
+      sx[b_sc_ * BM + r_sc_] = XS[size_t(g0_sc_ + b_sc_) * xs_rows + size_t(rmap_s[r_sc_])];    \
+    }                                                                                           \
+    if (int(tid) < BN) {                                                                        \
+      const int col_ = int(tid);                                                                \
+      const size_t ws_off_ = (size_t(ex) * size_t(2 * INTER) + size_t(col_base + col_)) * size_t(KG) + size_t(g0_sc_); \
+      const float2 vg_ = *(const device float2*)(WS_GU + ws_off_);                              \
+      const float2 vu_ = *(const device float2*)(WS_GU + ws_off_ + size_t(INTER) * size_t(KG)); \
+      sw0[0 * BN + col_] = vg_.x;                                                               \
+      sw0[1 * BN + col_] = vg_.y;                                                               \
+      sw1[0 * BN + col_] = vu_.x;                                                               \
+      sw1[1 * BN + col_] = vu_.y;                                                               \
+    }                                                                                           \
+  } while (0)
+
+TNX_M37_LOAD_SCALES(0);
+TNX_M37_LOAD_XA_TO(xa0, 0);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int g0 = 0; g0 < KG; g0 += SG_B_EFF) {
+  constexpr int CHUNK_STEPS = SG_B_EFF * 2;
+  for (int step = 0; step < CHUNK_STEPS; ++step) {
+    const int b = step >> 1;
+    const int hk = step & 1;
+    const int g = g0 + b;
+    const int k_off = g * FG + hk * BK;
+    const int cur = step & 1;
+    const int nxt = 1 - cur;
+    const threadgroup float* sxb = sx + b * BM;
+    const threadgroup float* sw0b = sw0 + b * BN;
+    const threadgroup float* sw1b = sw1 + b * BN;
+
+    if (step + 1 < CHUNK_STEPS) {
+      TNX_M37_LOAD_XA_TO((nxt == 0 ? xa0 : xa1), k_off + BK);
+    } else if (g0 + SG_B_EFF < KG) {
+      TNX_M37_LOAD_XA_TO(xa0, (g0 + SG_B_EFF) * FG);
+    }
+
+    a_tensor sXa_cur((cur == 0) ? xa0 : xa1, extents<int, BK, BM>(), array<int, 2>({1, BK}));
+    auto sbg = tWg.template slice<BK, BN>(k_off, 0);
+    op_m.run(sXa_cur, sbg, c0);
+    TNX_M37_ACC_STEP(g == 0 && hk == 0, sxb, sw0b, acc_g);
+    auto sbu = tWu.template slice<BK, BN>(k_off, 0);
+    op_m.run(sXa_cur, sbu, c0);
+    TNX_M37_ACC_STEP(g == 0 && hk == 0, sxb, sw1b, acc_u);
+
+    if (step + 1 < CHUNK_STEPS) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (g0 + SG_B_EFF < KG) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      TNX_M37_LOAD_SCALES(g0 + SG_B_EFF);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+#undef TNX_M37_LOAD_SCALES
+#else
+#define TNX_M37_LOAD_XA(K_OFF_) TNX_M37_LOAD_XA_TO(xa, K_OFF_)
 for (int g0 = 0; g0 < KG; g0 += SG_B) {
   if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
   const int cnt = min(SG_B, KG - g0);
@@ -8728,6 +9011,8 @@ for (int g0 = 0; g0 < KG; g0 += SG_B) {
     }
   }
 }
+#undef TNX_M37_LOAD_XA
+#endif
 
 #define TNX_M37_SILU(gv_)                                                                                   \
   ((FAST_SILU != 0) ? ((gv_) / (1.0f + metal::fast::exp2(-(gv_) * 1.4426950408889634f)))                   \
@@ -8740,6 +9025,62 @@ for (short i = 0; i < CAP; ++i) {
 }
 
 threadgroup float* ot = (threadgroup float*)smem;
+#if M37_PIPE != 0
+constexpr int N_OT_CH = BM / OT_ROWS;
+ulong ot_mask[N_OT_CH];
+#pragma clang loop unroll(full)
+for (int h = 0; h < N_OT_CH; ++h) ot_mask[h] = 0ul;
+if (hfull) {
+  #pragma clang loop unroll(full)
+  TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
+    if (r_c < tr0) ot_mask[r_c / OT_ROWS] |= (1ul << i);
+  }
+} else {
+  #pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
+    if (r_c < tr0) ot_mask[r_c / OT_ROWS] |= (1ul << i);
+  }
+}
+for (int h = 0; h < N_OT_CH; ++h) {
+  const int r_base = h * OT_ROWS;
+  if (r_base >= tr0) break;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN(ot_mask[h], CAP, c0, i, r_c, n_c) {
+    ot[(r_c - r_base) * 256 + (((n_c & 7) << 5) | (n_c >> 3))] = acc_g[i];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int lr = int(sgid);
+  const int row_local = r_base + lr;
+  if (row_local < tr0) {
+    const int row_out = row_s0 + row_local;
+    const int col0 = int(lane) * 8;
+    const uint smask = tnx_sign_mask8(size_t(col_base) + size_t(col0));
+    float v[8];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const float x = ot[lr * 256 + r * 32 + int(lane)];
+      v[r] = ((smask >> uint(r)) & 1u) != 0u ? -x : x;
+    }
+    TNX_FWHT256_UNSCALED(v, 0, lane);
+    float t = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) t = max(t, abs(v[r]));
+    const float a = simd_max(t) * 0.0625f;
+    const float sv = hover ? TNX_NAN : max(precise::divide(a, 127.0f), FLOOR_S);
+    const float inv = precise::divide(0.0625f, sv);
+    char4 q0, q1;
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+      q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+    }
+    *(device uint2*)(ACT_Q + size_t(row_out) * size_t(INTER) + size_t(col_base + col0)) =
+        uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) ACT_S[size_t(ig) * total_pairs + size_t(row_out)] = sv;
+  }
+}
+#else
 for (int h = 0; h < BM / OT_ROWS; ++h) {
   const int r_base = h * OT_ROWS;
   if (r_base >= tr0) break;
@@ -8792,10 +9133,11 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
     if (lane == 0u) ACT_S[size_t(ig) * total_pairs + size_t(row_out)] = sv;
   }
 }
+#endif
 
 #undef TNX_M37_SILU
 #undef TNX_M37_ACC_STEP
-#undef TNX_M37_LOAD_XA
+#undef TNX_M37_LOAD_XA_TO
 
 #elif FUSED_MOE_MODE == 38
 
@@ -9544,7 +9886,8 @@ if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
 
 // Deterministic finalization of carry-free int32 fixed-point atomic MoE Stage-2 accumulators
 // (DET_I32_MODE=1: single Q13.18; DET_I32_MODE=2: dual Q31.22 with lazy outlier Y_HI;
-//  DET_I32_MODE=4: dual Q31.22 with sparse open-addressed hash overflow HT_KEY/HT_VAL + OVF_MASK)
+//  DET_I32_MODE=4: dual Q31.22 with sparse open-addressed hash overflow HT_KEY/HT_VAL + OVF_MASK;
+//  DET_I32_MODE=5: dual Q31.22 with compact overflow log -> MODE 46 hash table HT_KEY/HT_VAL + OVF_BLOOM)
 // with optional fused shared-expert sigmoid-gated residual add.
 #ifndef DET_I32_MODE
 #define DET_I32_MODE 1
@@ -9558,7 +9901,7 @@ if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
 
 const uint c_idx = thread_position_in_grid.x;
 const uint row = thread_position_in_grid.y;
-if (row >= uint(M_ROWS)) return;
+if (row >= uint(Y_ACC_shape[0])) return;
 
 #if WITH_SHARED != 0
 const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
@@ -9625,6 +9968,58 @@ if ((ovf_flags & 2u) != 0u) {
     }
   }
 }
+#elif DET_I32_MODE == 5
+constexpr uint DET5_HT_SIZE = 131072u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint st = HT_STAT[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((st & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((st & 1u) != 0u) {
+  const uint b0 = (uint(off) >> 2u) & 131071u;
+  if ((OVF_BLOOM[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+      }
+    }
+  }
+  if constexpr (VEC_W == 8) {
+    const uint b1 = (uint(off + 4u) >> 2u) & 131071u;
+    if ((OVF_BLOOM[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
 #else
 constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
 const bool has_hi = (Y_OVF[0] != 0u);
@@ -9667,6 +10062,46 @@ if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
   if constexpr (VEC_W == 8) {
     *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
   }
+}
+
+#elif FUSED_MOE_MODE == 46
+
+// Build 131072-slot open-addressed hash table + 4096-word bloom filter from DET_I32_MODE=5 overflow log.
+// Grid: (65536, 1, 1), TG: (256, 1, 1). Outputs (HT_KEY, HT_VAL, OVF_BLOOM, HT_STAT) are zero-initialized.
+const uint cnt = OVF_CNT[0];
+if (cnt == 0u) return;
+const uint tid = thread_position_in_grid.x;
+if (cnt > 65536u) {
+  if (tid == 0u) atomic_fetch_or_explicit(&HT_STAT[0], 2u, memory_order_relaxed);
+  return;
+}
+if (tid == 0u) atomic_fetch_or_explicit(&HT_STAT[0], 1u, memory_order_relaxed);
+if (tid >= cnt) return;
+const uint idx = OVF_IDX[tid];
+const int hi = OVF_VAL[tid];
+const uint key = idx + 1u;
+uint slot = (key * 2654435761u) & 131071u;
+bool ok = false;
+for (uint p = 0u; p < 128u; ++p) {
+  const uint cur = atomic_load_explicit(&HT_KEY[slot], memory_order_relaxed);
+  if (cur == key) { ok = true; break; }
+  if (cur == 0u) {
+    uint exp = 0u;
+    while (!atomic_compare_exchange_weak_explicit(&HT_KEY[slot], &exp, key, memory_order_relaxed, memory_order_relaxed)) {
+      if (exp == key) { ok = true; break; }
+      if (exp != 0u) break;
+    }
+    if (exp == 0u) { ok = true; break; }
+    if (ok) break;
+  }
+  slot = (slot + 1u) & 131071u;
+}
+if (ok) {
+  atomic_fetch_add_explicit(&HT_VAL[slot], hi, memory_order_relaxed);
+  const uint bbit = (idx >> 2u) & 131071u;
+  atomic_fetch_or_explicit(&OVF_BLOOM[bbit >> 5u], 1u << (bbit & 31u), memory_order_relaxed);
+} else {
+  atomic_fetch_or_explicit(&HT_STAT[0], 2u, memory_order_relaxed);
 }
 
 #endif

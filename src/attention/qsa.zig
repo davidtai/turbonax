@@ -118,7 +118,7 @@ fn qsaK14Mode() c_int {
         const s = std.mem.sliceTo(v, 0);
         if (s.len > 0) {
             if (std.fmt.parseInt(c_int, s, 10)) |parsed| {
-                if (parsed >= 0 and parsed <= 13) return parsed;
+                if (parsed >= 0 and parsed <= 15) return parsed;
             } else |_| {}
         }
     }
@@ -154,7 +154,7 @@ fn qsaK21Mode() c_int {
         const s = std.mem.sliceTo(v, 0);
         if (s.len > 0) {
             if (std.fmt.parseInt(c_int, s, 10)) |parsed| {
-                if (parsed >= 0 and parsed <= 13) return parsed;
+                if (parsed >= 0 and parsed <= 15) return parsed;
             } else |_| {}
         }
     }
@@ -2287,7 +2287,12 @@ fn qsaGatherSdpaPrefillI8Core(
         (paired_override == null and gqa == 8 and seq_len >= 64 and qsaGroup4Enabled());
     const use_paired_nax = !use_k28_wide and !use_group4_nax and gqa == 8 and kb <= 2048 and pair_choice.use_k21;
     const k21_mode_raw = k21_mode_override orelse qsaK21Mode();
-    const k21_mode: c_int = if (k21_mode_raw == 13 and kv_len > 65535 * 4) 11 else k21_mode_raw;
+    const k21_mode: c_int = if (k21_mode_raw == 13 and kv_len > 65535 * 4)
+        11
+    else if (k21_mode_raw == 14 and kv_len > 65535 * 4)
+        15
+    else
+        k21_mode_raw;
     const k14_mode_raw = k14_mode_override orelse qsaK14Mode();
     const k14_mode: c_int = if ((k14_mode_raw == 6 or k14_mode_raw == 8) and (gqa > 8 or hkv <= 0))
         1
@@ -2295,7 +2300,7 @@ fn qsaGatherSdpaPrefillI8Core(
         3
     else
         k14_mode_raw;
-    const blk_kv = (use_paired_nax and (k21_mode == 8 or k21_mode == 9 or k21_mode == 11 or k21_mode == 12 or k21_mode == 13)) or
+    const blk_kv = (use_paired_nax and (k21_mode == 8 or k21_mode == 9 or k21_mode == 11 or k21_mode == 12 or k21_mode == 13 or k21_mode == 14 or k21_mode == 15)) or
         (!use_paired_nax and !use_group4_nax and !use_k28_wide and gqa <= 8 and (k14_mode == 11 or k14_mode == 12));
 
     const kvp = try prepKvStatsAndQuantI8(k, v, hkv, kv_len, blk_kv, q_dt, s);
@@ -2426,7 +2431,7 @@ fn qsaGatherSdpaPrefillI8Core(
         };
         const adaptive_pair = pair_choice.adaptive;
         const pair_thresh = qsaPairThresh();
-        const nsg_p: c_int = if (k21_mode == 2 or k21_mode == 9 or k21_mode == 10 or k21_mode == 11 or k21_mode == 12 or k21_mode == 13) 4 else 2;
+        const nsg_p: c_int = if (k21_mode == 2 or k21_mode == 9 or k21_mode == 10 or k21_mode == 11 or k21_mode == 12 or k21_mode == 13 or k21_mode == 14 or k21_mode == 15) 4 else 2;
         const paired_key = PrefillNaxI8PairedCfgKey{ .hq = hq, .hkv = hkv, .seq = seq_len, .topk_cap = topk_cap, .k21_mode = k21_mode, .adaptive_pair = adaptive_pair, .pair_thresh = pair_thresh, .dtype = q_dt };
         const paired_cfgs = g_cfg_prefill_nax_i8_paired.get(paired_key) orelse blk_cfg: {
             const cfg_new = mlx.mlx_fast_metal_kernel_config_new();
@@ -5006,6 +5011,34 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
         }
         std.debug.print("gpu-nax K21_MODE=13 parity (S=128/65, S=17/kv=24600): cos_ref={d:.6}/{d:.6} cos_m3={d:.6}/{d:.6}/{d:.6} -> ok\n", .{ cos_m13_ref, cos_m13_odd_ref, cos_m13_m3, cos_m13_odd_m3, cos_m13_lg });
 
+        // K21_MODE=14 (M13 <= 8 KB SMEM + USE_PIPE) and K21_MODE=15 (M11 + USE_PIPE) parity vs ref_sdpa & K14_MODE=3.
+        for ([_]c_int{ 14, 15 }) |m_pipe| {
+            const got_pipe = try qsaGatherSdpaPrefillI8K21Mode(q_pre, k_view, v_view, blk_bf, k_i8_len - s_i8, ratio, scale, true, m_pipe, s);
+            defer _ = mlx.mlx_array_free(got_pipe);
+            const cos_pipe_ref = try cosineF32(alloc, got_pipe, ref_sdpa, s);
+            const cos_pipe_m3 = try cosineF32(alloc, got_pipe, got_k14_m3, s);
+            if (cos_pipe_ref < 0.998 or cos_pipe_m3 < 0.9998) {
+                std.debug.print("gpu-nax K21_MODE={d} paired FAIL cos_ref={d:.6} cos_m3={d:.6}\n", .{ m_pipe, cos_pipe_ref, cos_pipe_m3 });
+                return error.ParityTestFailed;
+            }
+            const got_pipe_odd = try qsaGatherSdpaPrefillI8K21Mode(q_odd, k_view, v_view, blk_odd, k_i8_len - s_i8, ratio, scale, true, m_pipe, s);
+            defer _ = mlx.mlx_array_free(got_pipe_odd);
+            const cos_pipe_odd_ref = try cosineF32(alloc, got_pipe_odd, ref_odd, s);
+            const cos_pipe_odd_m3 = try cosineF32(alloc, got_pipe_odd, got_k14_m3_odd, s);
+            if (cos_pipe_odd_ref < 0.998 or cos_pipe_odd_m3 < 0.9998) {
+                std.debug.print("gpu-nax K21_MODE={d} odd-S FAIL cos_ref={d:.6} cos_m3={d:.6}\n", .{ m_pipe, cos_pipe_odd_ref, cos_pipe_odd_m3 });
+                return error.ParityTestFailed;
+            }
+            const got_pipe_lg = try qsaGatherSdpaPrefillI8K21Mode(q_m12_lg, k_m12_lg, v_m12_lg, blk_m12_lg, off_m12_lg, ratio, scale, true, m_pipe, s);
+            defer _ = mlx.mlx_array_free(got_pipe_lg);
+            const cos_pipe_lg = try cosineF32(alloc, got_pipe_lg, got_k14_m12_lg, s);
+            if (cos_pipe_lg < 0.9998) {
+                std.debug.print("gpu-nax K21_MODE={d} large (S=17,kv=24600,topk=512) FAIL cos_m3={d:.6}\n", .{ m_pipe, cos_pipe_lg });
+                return error.ParityTestFailed;
+            }
+            std.debug.print("gpu-nax K21_MODE={d} parity (S=128/65, S=17/kv=24600): cos_ref={d:.6}/{d:.6} cos_m3={d:.6}/{d:.6}/{d:.6} -> ok\n", .{ m_pipe, cos_pipe_ref, cos_pipe_odd_ref, cos_pipe_m3, cos_pipe_odd_m3, cos_pipe_lg });
+        }
+
         // K28 (BN_K=64 wide paired) parity vs ref_sdpa & K14 (even S=128 & odd S=65).
         const got_k28 = try qsaGatherSdpaPrefillI8K28(q_pre, k_view, v_view, blk_bf, k_i8_len - s_i8, ratio, scale, s);
         defer _ = mlx.mlx_array_free(got_k28);
@@ -5064,6 +5097,10 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
                     defer _ = mlx.mlx_array_free(out_m12_t);
                     const out_m13_t = try qsaGatherSdpaPrefillI8K21Mode(q_t, k_view, v_view, cs.blk, off_t, ratio, scale, null, 13, s);
                     defer _ = mlx.mlx_array_free(out_m13_t);
+                    const out_m14_t = try qsaGatherSdpaPrefillI8K21Mode(q_t, k_view, v_view, cs.blk, off_t, ratio, scale, null, 14, s);
+                    defer _ = mlx.mlx_array_free(out_m14_t);
+                    const out_m15_t = try qsaGatherSdpaPrefillI8K21Mode(q_t, k_view, v_view, cs.blk, off_t, ratio, scale, null, 15, s);
+                    defer _ = mlx.mlx_array_free(out_m15_t);
                     const out_k28_t = try qsaGatherSdpaPrefillI8K28(q_t, k_view, v_view, cs.blk, off_t, ratio, scale, s);
                     defer _ = mlx.mlx_array_free(out_k28_t);
                     const out_k14_t = try qsaGatherSdpaPrefillI8Impl(q_t, k_view, v_view, cs.blk, off_t, ratio, scale, false, s);
@@ -5105,6 +5142,16 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
                     const cos_m13_t = try cosineF32(alloc, out_m13_t, out_k14_t, s);
                     if (cos_m13_t < 0.9998) {
                         std.debug.print("gpu-nax K21_MODE=13 adaptive parity FAIL qL={d} off={d} {s}: cos_vs_k14={d:.6}\n", .{ ql_t, off_t, cs.name, cos_m13_t });
+                        return error.ParityTestFailed;
+                    }
+                    const cos_m14_t = try cosineF32(alloc, out_m14_t, out_k14_t, s);
+                    if (cos_m14_t < 0.9998) {
+                        std.debug.print("gpu-nax K21_MODE=14 adaptive parity FAIL qL={d} off={d} {s}: cos_vs_k14={d:.6}\n", .{ ql_t, off_t, cs.name, cos_m14_t });
+                        return error.ParityTestFailed;
+                    }
+                    const cos_m15_t = try cosineF32(alloc, out_m15_t, out_k14_t, s);
+                    if (cos_m15_t < 0.9998) {
+                        std.debug.print("gpu-nax K21_MODE=15 adaptive parity FAIL qL={d} off={d} {s}: cos_vs_k14={d:.6}\n", .{ ql_t, off_t, cs.name, cos_m15_t });
                         return error.ParityTestFailed;
                     }
                     const cos_k28_t = try cosineF32(alloc, out_k28_t, out_k14_t, s);

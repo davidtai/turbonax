@@ -26,12 +26,15 @@ var wy_prep_prework_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_prep_prework_v6_vconv4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_gqa_pair_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_dv8_smem_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2a_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -54,6 +57,7 @@ var wy_par_pass2c_g2_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_g2_v6_gqa_pair_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -103,6 +107,7 @@ const StateOutCfgKey = struct {
     nsg: c_int,
     qk_chunk: bool,
     has_ssm_init: bool,
+    gqa_pair: bool = false,
     st_dt: mlx.mlx_dtype,
     out_dt: mlx.mlx_dtype,
 };
@@ -142,6 +147,7 @@ const Par2cCfgKey = struct {
     seg_g: c_int,
     qk_chunk: bool,
     has_ssm_init: bool,
+    gqa_pair: bool = false,
     st_dt: mlx.mlx_dtype,
     out_dt: mlx.mlx_dtype,
 };
@@ -255,6 +261,33 @@ pub fn wyV6Enabled() bool {
     return false;
 }
 
+pub fn wyGqaPairEnabled() bool {
+    if (std.c.getenv("TNX_GDN_WY_GQA_PAIR")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+    }
+    return false;
+}
+
+pub fn wyDv8SmemEnabled() bool {
+    if (std.c.getenv("TNX_GDN_WY_DV8_SMEM")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+    }
+    return false;
+}
+
+pub fn wyV6Vconv4Enabled() bool {
+    if (std.c.getenv("TNX_GDN_WY_V6_VCONV4")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+    }
+    return false;
+}
+
 pub fn wyTailEnabled() bool {
     if (std.c.getenv("MLX_SERVE_QWEN4_GDN_WY_TAIL")) |raw| {
         const s = std.mem.span(raw);
@@ -336,10 +369,15 @@ fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
 fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
-    const slot = if (v6) &wy_prep_prework_v6_kernel else if (v4) &wy_prep_prework_v4_kernel else if (v3) &wy_prep_prework_v3_kernel else if (v5) &wy_prep_prework_v5_kernel else if (fast) &wy_prep_prework_fast_kernel else &wy_prep_prework_kernel;
+    const v6_vconv4 = v6 and wyV6Vconv4Enabled();
+    const slot = if (v6_vconv4) &wy_prep_prework_v6_vconv4_kernel else if (v6) &wy_prep_prework_v6_kernel else if (v4) &wy_prep_prework_v4_kernel else if (v3) &wy_prep_prework_v3_kernel else if (v5) &wy_prep_prework_v5_kernel else if (fast) &wy_prep_prework_fast_kernel else &wy_prep_prework_kernel;
     if (slot.*) |k| return k;
     const nax = wyPrepNaxEnabled();
-    const hdr = if (nax and v6)
+    const hdr = if (nax and v6_vconv4)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n"
+    else if (v6_vconv4)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n"
+    else if (nax and v6)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n"
     else if (v6)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n"
@@ -364,7 +402,7 @@ fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) 
     else
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n";
     const k = try buildKernel(
-        if (v6) "tnx_gdn_wy_prep_prework_fused_v6" else if (v4) "tnx_gdn_wy_prep_prework_fused_v4" else if (v3) "tnx_gdn_wy_prep_prework_fused_v3" else if (v5) "tnx_gdn_wy_prep_prework_fused_v5" else if (fast) "tnx_gdn_wy_prep_prework_fused_fast" else "tnx_gdn_wy_prep_prework_fused",
+        if (v6_vconv4) "tnx_gdn_wy_prep_prework_fused_v6_vconv4" else if (v6) "tnx_gdn_wy_prep_prework_fused_v6" else if (v4) "tnx_gdn_wy_prep_prework_fused_v4" else if (v3) "tnx_gdn_wy_prep_prework_fused_v3" else if (v5) "tnx_gdn_wy_prep_prework_fused_v5" else if (fast) "tnx_gdn_wy_prep_prework_fused_fast" else "tnx_gdn_wy_prep_prework_fused",
         &.{ "qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "q_scale", "k_scale" },
         &.{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" },
         hdr,
@@ -379,16 +417,22 @@ fn getPrepPreworkKernel() !mlx.mlx_fast_metal_kernel {
     return getPrepPreworkKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
 }
 
-fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
+fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
-    const slot = if (v6) &wy_state_out_v6_kernel else if (v4) &wy_state_out_v4_kernel else if (v3) &wy_state_out_v3_kernel else if (v5) &wy_state_out_v5_kernel else if (fast) &wy_state_out_fast_kernel else &wy_state_out_kernel;
+    const use_gqa_pair = v6 and gqa_pair;
+    const use_dv8_smem = !use_gqa_pair and v6 and dv8_smem;
+    const slot = if (use_gqa_pair) &wy_state_out_v6_gqa_pair_kernel else if (use_dv8_smem) &wy_state_out_v6_dv8_smem_kernel else if (v6) &wy_state_out_v6_kernel else if (v4) &wy_state_out_v4_kernel else if (v3) &wy_state_out_v3_kernel else if (v5) &wy_state_out_v5_kernel else if (fast) &wy_state_out_fast_kernel else &wy_state_out_kernel;
     if (slot.*) |k| return k;
     const k = try buildKernel(
-        if (v6) "tnx_gdn_wy_state_out_fused_v6" else if (v4) "tnx_gdn_wy_state_out_fused_v4" else if (v3) "tnx_gdn_wy_state_out_fused_v3" else if (v5) "tnx_gdn_wy_state_out_fused_v5" else if (fast) "tnx_gdn_wy_state_out_fused_fast" else "tnx_gdn_wy_state_out_fused",
+        if (use_gqa_pair) "tnx_gdn_wy_state_out_fused_v6_gqa_pair" else if (use_dv8_smem) "tnx_gdn_wy_state_out_fused_v6_dv8_smem" else if (v6) "tnx_gdn_wy_state_out_fused_v6" else if (v4) "tnx_gdn_wy_state_out_fused_v4" else if (v3) "tnx_gdn_wy_state_out_fused_v3" else if (v5) "tnx_gdn_wy_state_out_fused_v5" else if (fast) "tnx_gdn_wy_state_out_fused_fast" else "tnx_gdn_wy_state_out_fused",
         &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" },
         &.{ "y", "state_out" },
-        if (v6)
+        if (use_gqa_pair)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_GQA_PAIR 1\n"
+        else if (use_dv8_smem)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n"
+        else if (v6)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n"
         else if (v4)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V4 1\n"
@@ -408,7 +452,7 @@ fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !ml
 fn getStateOutKernel() !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
     const v6 = wyV6Enabled();
-    return getStateOutKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
+    return getStateOutKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false, false);
 }
 
 fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
@@ -520,17 +564,20 @@ fn getParPass2b3Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
+fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     if (par_g2) {
-        const slot = if (v6) &wy_par_pass2c_g2_v6_kernel else if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
+        const use_gqa_pair = v6 and gqa_pair;
+        const slot = if (use_gqa_pair) &wy_par_pass2c_g2_v6_gqa_pair_kernel else if (v6) &wy_par_pass2c_g2_v6_kernel else if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
         if (slot.*) |k| return k;
         const k = try buildKernel(
-            if (v6) "tnx_gdn_wy_par_pass2c_g2_v6" else if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
+            if (use_gqa_pair) "tnx_gdn_wy_par_pass2c_g2_v6_gqa_pair" else if (v6) "tnx_gdn_wy_par_pass2c_g2_v6" else if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
             &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "s_out_p" },
             &.{ "y", "state_out" },
-            if (v6)
+            if (use_gqa_pair)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_GQA_PAIR 1\n"
+            else if (v6)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n"
             else if (v4)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V4 1\n"
@@ -595,7 +642,7 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
 fn getParPass2cKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
     const v6 = wyV6Enabled();
-    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
+    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false);
 }
 
 fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_fast_metal_kernel {
@@ -727,14 +774,16 @@ fn getStateOutConfig(key: StateOutCfgKey) !mlx.mlx_fast_metal_kernel_config {
     if (g_state_out_cfgs.get(key)) |c| return c;
     if (key.dv_split != 2 and key.dv_split != 4 and key.dv_split != 8) return error.TurboNaxBadShape;
     if (key.nsg != 4 and key.nsg != 8) return error.TurboNaxBadShape;
+    if (key.gqa_pair and (key.dv_split != 8 or key.nsg != 4 or key.hk < 1 or key.hv != 2 * key.hk)) return error.TurboNaxBadShape;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const y_sh = [_]c_int{ key.batch, key.seq_len, key.hv, 128 };
     const st_sh = [_]c_int{ key.batch, key.hv, 128, 128 };
     const tg_threads: c_int = key.nsg * 32;
+    const grid_x: c_int = if (key.gqa_pair) key.hk * key.dv_split * tg_threads else key.dv_split * key.hv * tg_threads;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_sh, 4, key.out_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_sh, 4, key.st_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, key.dv_split * key.hv * tg_threads, key.batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, key.batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", key.st_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", key.out_dt));
@@ -875,8 +924,10 @@ fn getPar2cConfig(key: Par2cCfgKey, tree_2b: bool) !mlx.mlx_fast_metal_kernel_co
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_sh, 4, key.st_dt));
     }
     const dv_split = key.dv_split;
+    if (key.gqa_pair and (key.seg_g != 2 or dv_split != 8 or key.hk < 1 or key.hv != 2 * key.hk)) return error.TurboNaxBadShape;
     const tg_threads: c_int = if (dv_split == 2) 256 else 128;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, key.seg_g * key.hv * dv_split * tg_threads, key.batch, 1));
+    const grid_x: c_int = if (key.gqa_pair) key.seg_g * key.hk * dv_split * tg_threads else key.seg_g * key.hv * dv_split * tg_threads;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, key.batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", key.st_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", key.out_dt));
@@ -1411,7 +1462,9 @@ fn dispatchStateOutSerialMode(
     v6: bool,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
-    const kern = try getStateOutKernelMode(fast or v5 or v6, v3, v4, v5, v6);
+    const gqa_pair = wyGqaPairEnabled() and v6 and dv_split == 8 and nsg == 4 and hk > 0 and hv == 2 * hk;
+    const dv8_smem = !gqa_pair and v6 and dv_split == 8 and nsg == 4 and wyDv8SmemEnabled();
+    const kern = try getStateOutKernelMode(fast or v5 or v6, v3, v4, v5, v6, gqa_pair, dv8_smem);
     const cfg = try getStateOutConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1421,6 +1474,7 @@ fn dispatchStateOutSerialMode(
         .nsg = nsg,
         .qk_chunk = qk_chunk,
         .has_ssm_init = has_ssm_init,
+        .gqa_pair = gqa_pair,
         .st_dt = st_dt,
         .out_dt = out_dtype,
     });
@@ -1699,7 +1753,8 @@ fn dispatchParPass2cMode(
 ) !GdnChunkOut {
     const par_g2 = (seg_g == 2);
     const tree_2b = !par_g2 and (p2b.hb_blk.ctx != null);
-    const kern = try getParPass2cKernelMode(tree_2b, par_g2, fast or v5 or v6, v3, v4, v5, v6);
+    const gqa_pair = wyGqaPairEnabled() and par_g2 and v6 and dv_split == 8 and hk > 0 and hv == 2 * hk;
+    const kern = try getParPass2cKernelMode(tree_2b, par_g2, fast or v5 or v6, v3, v4, v5, v6, gqa_pair);
     const cfg = try getPar2cConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1709,6 +1764,7 @@ fn dispatchParPass2cMode(
         .seg_g = seg_g,
         .qk_chunk = qk_chunk,
         .has_ssm_init = has_ssm_init,
+        .gqa_pair = gqa_pair,
         .st_dt = st_dt,
         .out_dt = out_dtype,
     }, tree_2b);

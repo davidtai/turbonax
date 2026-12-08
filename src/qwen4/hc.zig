@@ -30,10 +30,10 @@ const Bf16UpMixCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows
 const NormQuantDecCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const NormQuantPrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool, bm_r: c_int, nsg: c_int, mt_steps: c_int, v2: bool, v3: bool, hiw: bool };
 const UpMixPrefillCfgKey = struct { from_h: bool, hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, v2: bool, use_htile: c_int, ot_rows: c_int, swz: c_int, up_fast: bool, mt_up: c_int, up_exp2: bool };
-const UpMixQuantPrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, v2: bool, use_htile: c_int, ht_rows: c_int, ot_rows: c_int, swz: c_int };
+const UpMixQuantPrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, v2: bool, use_htile: c_int, ht_rows: c_int, ot_rows: c_int, swz: c_int, write_mixed: bool };
 const DownSiluQuantRfPrefillCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, nsg: c_int, v2: bool, db: bool, split_k: c_int };
-const NormWriteDownSiluQuantRfPrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, split_k: c_int, mega_fast: bool, mega_regh: bool, mega_1pass: bool, part_f16: bool };
-const NormWriteDownMoeCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_inj: bool, split_k: c_int, part_f16: bool, sg_dt: mlx.mlx_dtype };
+const NormWriteDownSiluQuantRfPrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, split_k: c_int, mega_fast: bool, mega_regh: bool, mega_1pass: bool, part_f16: bool, mega_db2: bool };
+const NormWriteDownMoeCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_inj: bool, split_k: c_int, part_f16: bool, sg_dt: mlx.mlx_dtype, mega_db2: bool };
 const FullSitePrefillCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const SiluQuantRfPartCfgKey = struct { m_rows: c_int, part_f16: bool };
 const SiluQuantRfPartInjCfgKey = struct { m_rows: c_int, hc: c_int, part_f16: bool };
@@ -57,6 +57,7 @@ var g_silu_quant_rf_part_cfgs: std.AutoHashMapUnmanaged(SiluQuantRfPartCfgKey, m
 var g_silu_quant_rf_part_inj_cfgs: std.AutoHashMapUnmanaged(SiluQuantRfPartInjCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_norm_write_down_silu_quant_rf_prefill_cfgs: std.AutoHashMapUnmanaged(NormWriteDownSiluQuantRfPrefillCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_norm_write_down_moe_cfgs: std.AutoHashMapUnmanaged(NormWriteDownMoeCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_norm_write_down_det5_cfgs: std.AutoHashMapUnmanaged(NormWriteDownMoeCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_full_site_prefill_cfgs: std.AutoHashMapUnmanaged(FullSitePrefillCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -86,15 +87,16 @@ var silu_quant_rf_part_inj_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, nul
 var up_mix_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_mix_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_mix_quant_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var up_mix_quant_only_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var silu_rot_only_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var up_mix_jhs_only_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var down_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var down_silu_quant_rf_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var down_silu_quant_rf_prefill_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var norm_write_down_silu_quant_rf_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var norm_write_down_silu_quant_rf_prefill_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var norm_write_down_silu_quant_rf_prefill_split_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
-var norm_write_down_moe_split_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var norm_write_down_silu_quant_rf_prefill_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var norm_write_down_silu_quant_rf_prefill_split_kernels: [32]?mlx.mlx_fast_metal_kernel = @splat(null);
+var norm_write_down_moe_split_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+var norm_write_down_det5_split_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var full_site_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var full_site_prefill_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -465,6 +467,15 @@ fn getUpMixQuantPrefillFromHKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getUpMixQuantOnlyPrefillFromHKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    if (up_mix_quant_only_prefill_from_h_kernel) |k| return k;
+    const k = try buildKernel("tnx_hc_up_mix_quant_only_prefill_from_h", &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{ "xq", "xs" }, MPP_HEADER ++ "\n#define HC_MODE 6\n#define FROM_H 1\n#define QUANT_OUT 1\n#define WRITE_MIXED 0\n");
+    up_mix_quant_only_prefill_from_h_kernel = k;
+    return k;
+}
+
 fn getSiluRotOnlyKernel(sum_partials: bool, with_inj_reduce: bool) !mlx.mlx_fast_metal_kernel {
     const idx: usize = (@as(usize, @intFromBool(sum_partials)) << 1) | @as(usize, @intFromBool(with_inj_reduce));
     if (g_silu_rot_only_kernels_atomic[idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
@@ -561,36 +572,46 @@ fn getDownSiluQuantRfPrefillSplitKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getNormWriteDownSiluQuantRfPrefillKernel(with_write: bool) !mlx.mlx_fast_metal_kernel {
+fn getNormWriteDownSiluQuantRfPrefillKernel(with_write: bool, mega_db2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    const slot = if (with_write) &norm_write_down_silu_quant_rf_prefill_write_kernel else &norm_write_down_silu_quant_rf_prefill_kernel;
+    const idx: usize = (@as(usize, @intFromBool(mega_db2)) << 1) | @as(usize, @intFromBool(with_write));
+    const slot = &norm_write_down_silu_quant_rf_prefill_kernels[idx];
     if (slot.*) |k| return k;
-    const k = if (with_write)
-        try buildKernel(
-            "tnx_hc_norm_write_down_silu_quant_rf_prefill",
-            &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "prev_out", "prev_inj" },
-            &.{ "h_next", "inv_rms", "act_q", "act_s", "inj" },
-            "#define MEGA_REGH 0\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 1\n",
-        )
+    const db2_def: [:0]const u8 = if (mega_db2) "#define HC15_DB2 1\n" else "#define HC15_DB2 0\n";
+    const kname: [*:0]const u8 = switch (idx) {
+        0 => "tnx_hc_norm_down_silu_quant_rf_prefill",
+        1 => "tnx_hc_norm_write_down_silu_quant_rf_prefill",
+        2 => "tnx_hc_norm_down_silu_quant_rf_prefill_db2",
+        else => "tnx_hc_norm_write_down_silu_quant_rf_prefill_db2",
+    };
+    const base_src: [:0]const u8 = if (with_write)
+        "#define MEGA_REGH 0\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 1\n"
     else
-        try buildKernel(
-            "tnx_hc_norm_down_silu_quant_rf_prefill",
-            &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w" },
-            &.{ "inv_rms", "act_q", "act_s", "inj" },
-            "#define MEGA_REGH 0\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 0\n",
-        );
+        "#define MEGA_REGH 0\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 0\n";
+    const full_src = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}{s}", .{ base_src, db2_def }, 0);
+    defer std.heap.c_allocator.free(full_src);
+    const ins_nw = [_][*:0]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w" };
+    const ins_wr = [_][*:0]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "prev_out", "prev_inj" };
+    const outs_nw = [_][*:0]const u8{ "inv_rms", "act_q", "act_s", "inj" };
+    const outs_wr = [_][*:0]const u8{ "h_next", "inv_rms", "act_q", "act_s", "inj" };
+    const k = try buildKernel(
+        kname,
+        if (with_write) &ins_wr else &ins_nw,
+        if (with_write) &outs_wr else &outs_nw,
+        full_src,
+    );
     slot.* = k;
     return k;
 }
 
-fn getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write: bool, with_inj: bool, mega_regh: bool, part_f16: bool) !mlx.mlx_fast_metal_kernel {
+fn getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write: bool, with_inj: bool, mega_regh: bool, part_f16: bool, mega_db2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    const idx: usize = (@as(usize, @intFromBool(part_f16)) << 3) | (@as(usize, @intFromBool(mega_regh)) << 2) | (@as(usize, @intFromBool(with_write)) << 1) | @as(usize, @intFromBool(with_inj));
+    const idx: usize = (@as(usize, @intFromBool(mega_db2)) << 4) | (@as(usize, @intFromBool(part_f16)) << 3) | (@as(usize, @intFromBool(mega_regh)) << 2) | (@as(usize, @intFromBool(with_write)) << 1) | @as(usize, @intFromBool(with_inj));
     const slot = &norm_write_down_silu_quant_rf_prefill_split_kernels[idx];
     if (slot.*) |k| return k;
-    const names = [16][*:0]const u8{
+    const names = [16][:0]const u8{
         "tnx_hc_norm_down_silu_quant_rf_prefill_split",
         "tnx_hc_norm_down_silu_quant_rf_prefill_split_inj",
         "tnx_hc_norm_write_down_silu_quant_rf_prefill_split",
@@ -618,8 +639,16 @@ fn getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write: bool, with_inj: boo
         "#define MEGA_REGH 1\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 1\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ 0\n",
         "#define MEGA_REGH 1\n" ++ MPP_HEADER ++ "\n#define HC_MODE 15\n#define HC_WITH_WRITE 1\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ 1\n",
     };
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "{s}{s}",
+        .{ names[idx & 15], if (mega_db2) "_db2" else "" },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
     const part_def: [:0]const u8 = if (part_f16) "#define PART_F16 1\n" else "#define PART_F16 0\n";
-    const full_src = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}{s}", .{ base_srcs[idx & 7], part_def }, 0);
+    const db2_def: [:0]const u8 = if (mega_db2) "#define HC15_DB2 1\n" else "#define HC15_DB2 0\n";
+    const full_src = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}{s}{s}", .{ base_srcs[idx & 7], part_def, db2_def }, 0);
     defer std.heap.c_allocator.free(full_src);
     const ins_nw = [_][*:0]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w" };
     const ins_wr = [_][*:0]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "prev_out", "prev_inj" };
@@ -634,27 +663,34 @@ fn getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write: bool, with_inj: boo
         2 => &outs_2,
         else => &outs_3,
     };
-    const k = try buildKernel(names[idx], ins, outs, full_src);
+    const k = try buildKernel(kname.ptr, ins, outs, full_src);
     slot.* = k;
     return k;
 }
 
-fn getNormWriteDownMoeSplitKernel(with_inj: bool, part_f16: bool) !mlx.mlx_fast_metal_kernel {
+fn getNormWriteDownMoeSplitKernel(with_inj: bool, part_f16: bool, mega_db2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    const idx: usize = (@as(usize, @intFromBool(with_inj)) << 1) | @as(usize, @intFromBool(part_f16));
+    const idx: usize = (@as(usize, @intFromBool(mega_db2)) << 2) | (@as(usize, @intFromBool(with_inj)) << 1) | @as(usize, @intFromBool(part_f16));
     const slot = &norm_write_down_moe_split_kernels[idx];
     if (slot.*) |k| return k;
-    const names = [4][*:0]const u8{
+    const names = [4][:0]const u8{
         "tnx_hc15_norm_write_down_moe_split",
         "tnx_hc15_norm_write_down_moe_split_f16",
         "tnx_hc15_norm_write_down_moe_split_inj",
         "tnx_hc15_norm_write_down_moe_split_inj_f16",
     };
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "{s}{s}",
+        .{ names[idx & 3], if (mega_db2) "_db2" else "" },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
     const full_src = try std.fmt.allocPrintSentinel(
         std.heap.c_allocator,
-        "#define MEGA_REGH 0\n{s}\n#define HC_MODE 15\n#define HC_WITH_WRITE 2\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ {d}\n#define PART_F16 {d}\n",
-        .{ MPP_HEADER, @intFromBool(with_inj), @intFromBool(part_f16) },
+        "#define MEGA_REGH 0\n{s}\n#define HC_MODE 15\n#define HC_WITH_WRITE 2\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ {d}\n#define PART_F16 {d}\n#define HC15_DB2 {d}\n",
+        .{ MPP_HEADER, @intFromBool(with_inj), @intFromBool(part_f16), @intFromBool(mega_db2) },
         0,
     );
     defer std.heap.c_allocator.free(full_src);
@@ -662,7 +698,42 @@ fn getNormWriteDownMoeSplitKernel(with_inj: bool, part_f16: bool) !mlx.mlx_fast_
     const outs_0 = [_][*:0]const u8{ "h_next", "inv_rms", "down_part" };
     const outs_1 = [_][*:0]const u8{ "h_next", "inv_rms", "down_part", "inj_part" };
     const outs: []const [*:0]const u8 = if (with_inj) &outs_1 else &outs_0;
-    const k = try buildKernel(names[idx], &ins, outs, full_src);
+    const k = try buildKernel(kname.ptr, &ins, outs, full_src);
+    slot.* = k;
+    return k;
+}
+
+fn getNormWriteDownDet5SplitKernel(with_inj: bool, part_f16: bool, mega_db2: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    const idx: usize = (@as(usize, @intFromBool(mega_db2)) << 2) | (@as(usize, @intFromBool(with_inj)) << 1) | @as(usize, @intFromBool(part_f16));
+    const slot = &norm_write_down_det5_split_kernels[idx];
+    if (slot.*) |k| return k;
+    const names = [4][:0]const u8{
+        "tnx_hc15_norm_write_down_det5_split",
+        "tnx_hc15_norm_write_down_det5_split_f16",
+        "tnx_hc15_norm_write_down_det5_split_inj",
+        "tnx_hc15_norm_write_down_det5_split_inj_f16",
+    };
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "{s}{s}",
+        .{ names[idx & 3], if (mega_db2) "_db2" else "" },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
+    const full_src = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "#define MEGA_REGH 0\n{s}\n#define HC_MODE 15\n#define HC_WITH_WRITE 3\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ {d}\n#define PART_F16 {d}\n#define HC15_DB2 {d}\n",
+        .{ MPP_HEADER, @intFromBool(with_inj), @intFromBool(part_f16), @intFromBool(mega_db2) },
+        0,
+    );
+    defer std.heap.c_allocator.free(full_src);
+    const ins = [_][*:0]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "det5_yacc", "det5_htk", "det5_htv", "det5_bloom", "det5_stat", "prev_shared", "prev_sg", "prev_inj" };
+    const outs_0 = [_][*:0]const u8{ "h_next", "inv_rms", "down_part" };
+    const outs_1 = [_][*:0]const u8{ "h_next", "inv_rms", "down_part", "inj_part" };
+    const outs: []const [*:0]const u8 = if (with_inj) &outs_1 else &outs_0;
+    const k = try buildKernel(kname.ptr, &ins, outs, full_src);
     slot.* = k;
     return k;
 }
@@ -2224,6 +2295,8 @@ fn upMixPrefillCfgSel(m_rows: c_int) u8 {
         if (std.mem.eql(u8, sp, "4")) return 4;
         if (std.mem.eql(u8, sp, "5")) return 5;
         if (std.mem.eql(u8, sp, "6")) return 6;
+        if (std.mem.eql(u8, sp, "7")) return 7;
+        if (std.mem.eql(u8, sp, "8")) return 8;
     }
     if (std.c.getenv("TNX_HC_UP_WIDE")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
@@ -2386,7 +2459,7 @@ fn launchUpMixPrefillFull(
         const cfg_sel = cfg_opt orelse upMixPrefillCfgSel(m_rows);
         const can_256 = hidden >= 256 and @rem(hidden, 256) == 0;
         const can_128 = hidden >= 128 and @rem(hidden, 128) == 0;
-        const force_wide_256 = can_256 and (cfg_sel == 5 or cfg_sel == 6);
+        const force_wide_256 = can_256 and (cfg_sel == 5 or cfg_sel == 6 or cfg_sel == 7 or cfg_sel == 8);
         if (force_wide_256) {
             up_v2 = true;
             use_htile = 0;
@@ -2414,19 +2487,20 @@ fn launchUpMixPrefillFull(
                 if (std.mem.eql(u8, sp, "0")) break :blk_swz 0;
                 if (std.mem.eql(u8, sp, "1")) break :blk_swz 1;
             }
-            break :blk_swz if (cfg_sel == 5 or cfg_sel == 6 or (cfg_sel == 4 and m_rows >= 1024)) 1 else 0;
+            break :blk_swz if (cfg_sel == 5 or cfg_sel == 6 or cfg_sel == 7 or cfg_sel == 8 or (cfg_sel == 4 and m_rows >= 1024)) 1 else 0;
         };
         const use_64x256 = can_256 and cfg_sel == 5 and smemFor(from_h, hc, 64, 256, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
-        const use_32x256 = can_256 and cfg_sel == 6 and smemFor(from_h, hc, 32, 256, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
+        const use_32x256 = can_256 and (cfg_sel == 6 or cfg_sel == 8) and smemFor(from_h, hc, 32, 256, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
+        const use_16x256 = can_256 and cfg_sel == 7 and smemFor(from_h, hc, 16, 256, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
         const use_32x128 = can_128 and cfg_sel == 0 and smemFor(from_h, hc, 32, 128, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
         const use_64x128 = can_128 and cfg_sel == 1 and smemFor(from_h, hc, 64, 128, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
         const use_64x64 = cfg_sel == 3 and smemFor(from_h, hc, 64, 64, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
         const use_32x64 = cfg_sel == 2 and smemFor(from_h, hc, 32, 64, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
         const use_128x64 = cfg_sel == 4 and smemFor(from_h, hc, 128, 64, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
-        const use_32x128_fb = can_128 and !use_64x256 and !use_32x256 and !use_32x128 and !use_64x128 and !use_64x64 and !use_32x64 and !use_128x64 and smemFor(from_h, hc, 32, 128, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
-        bm = if (use_128x64) 128 else if (use_64x256 or use_64x128 or use_64x64) 64 else 32;
-        bn = if (use_64x256 or use_32x256) 256 else if (use_32x128 or use_64x128 or use_32x128_fb) 128 else 64;
-        const nsg_def: c_int = if (use_64x256) 16 else if (use_32x256 or use_64x128 or use_128x64 or use_64x64) 8 else 4;
+        const use_32x128_fb = can_128 and !use_64x256 and !use_32x256 and !use_16x256 and !use_32x128 and !use_64x128 and !use_64x64 and !use_32x64 and !use_128x64 and smemFor(from_h, hc, 32, 128, use_htile, ot_rows_req, up_v2, up_exp2) <= 16384;
+        bm = if (use_128x64) 128 else if (use_64x256 or use_64x128 or use_64x64) 64 else if (use_16x256) 16 else 32;
+        bn = if (use_64x256 or use_32x256 or use_16x256) 256 else if (use_32x128 or use_64x128 or use_32x128_fb) 128 else 64;
+        const nsg_def: c_int = if (use_64x256) 16 else if (use_32x256 or use_16x256 or use_64x128 or use_128x64 or use_64x64) 8 else 4;
         nsg = nsg_opt orelse blk_nsg: {
             if (std.c.getenv("TNX_HC_UP_NSG")) |raw| {
                 const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
@@ -2717,6 +2791,20 @@ pub const UpMixQuantPrefillOut = struct {
     }
 };
 
+pub const UpMixQuantOnlyPrefillOut = struct {
+    xq: mlx.mlx_array, // [M, hidden] int8
+    xs: mlx.mlx_array, // [hidden / 256, M] f32
+
+    pub fn deinit(self: *UpMixQuantOnlyPrefillOut) void {
+        if (self.xq.ctx != null) _ = mlx.mlx_array_free(self.xq);
+        if (self.xs.ctx != null) _ = mlx.mlx_array_free(self.xs);
+        self.* = .{
+            .xq = .{ .ctx = null },
+            .xs = .{ .ctx = null },
+        };
+    }
+};
+
 fn upMixQuantPrefillSmem(hc_n: c_int, bm_n: c_int, use_htile: c_int, ht_rows: c_int, ot_rows_in: c_int) c_int {
     const bn_n: c_int = 256;
     const c_sc: c_int = if (use_htile != 0 and bm_n == 32)
@@ -2730,9 +2818,8 @@ fn upMixQuantPrefillSmem(hc_n: c_int, bm_n: c_int, use_htile: c_int, ht_rows: c_
     return @max(comp_bytes, ot_bytes);
 }
 
-/// Prefill fused NAX `up = act_q @ up_q^T` + `sigmoid(up) * (h_cur * inv_rms * norm_w)` + `mean_hc`
-/// + SplitMix64 + FWHT256 + row-block-256 symmetric int8 quantize -> `(mixed, xq, xs)` with explicit `BM` (`16` or `32`).
-pub fn hcUpMixQuantPrefillFromHWithBm(
+fn hcUpMixQuantPrefillFromHCore(
+    comptime write_mixed: bool,
     act_q: mlx.mlx_array,
     act_s: mlx.mlx_array,
     up_q: mlx.mlx_array,
@@ -2757,6 +2844,9 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
             if (std.mem.eql(u8, sp, "1")) break :blk_cfg_sel 1;
             if (std.mem.eql(u8, sp, "2")) break :blk_cfg_sel 2;
             if (std.mem.eql(u8, sp, "3")) break :blk_cfg_sel 3;
+            if (std.mem.eql(u8, sp, "4")) break :blk_cfg_sel 4;
+            if (std.mem.eql(u8, sp, "5")) break :blk_cfg_sel 5;
+            if (std.mem.eql(u8, sp, "6")) break :blk_cfg_sel 6;
         }
         break :blk_cfg_sel null;
     };
@@ -2767,7 +2857,7 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
             if (std.mem.eql(u8, sp, "1")) break :blk_ht 1;
         }
         if (upq_cfg_opt) |cfg_v| {
-            break :blk_ht if (cfg_v <= 1) 1 else 0;
+            break :blk_ht if (cfg_v <= 1 or cfg_v >= 5) 1 else 0;
         }
         if (up_v2) break :blk_ht 0;
         break :blk_ht 1;
@@ -2780,7 +2870,7 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
             if (std.mem.eql(u8, sp, "64")) break :blk_bm 64;
         }
         if (upq_cfg_opt) |cfg_v| {
-            break :blk_bm if (cfg_v == 2) 32 else 16;
+            break :blk_bm if (cfg_v == 2 or cfg_v >= 4) 32 else 16;
         }
         break :blk_bm if (use_htile != 0) 16 else if (up_v2 and m_rows >= 1024 and upMixQuantPrefillSmem(hc, 64, 0, 8, 16) <= 16384) 64 else if (m_rows >= 512) 32 else 16;
     };
@@ -2790,6 +2880,9 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
             if (std.mem.eql(u8, sp, "8")) break :blk_htr 8;
             if (std.mem.eql(u8, sp, "16")) break :blk_htr 16;
         }
+        if (upq_cfg_opt) |cfg_v| {
+            if (cfg_v == 6 and bm >= 32) break :blk_htr 16;
+        }
         break :blk_htr if (bm >= 32) 8 else 16;
     };
     const q_ot_rows: c_int = if (!up_v2) 16 else blk_qot: {
@@ -2798,24 +2891,31 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
             if (std.mem.eql(u8, sp, "8")) break :blk_qot 8;
             if (std.mem.eql(u8, sp, "16")) break :blk_qot 16;
         }
+        if (upq_cfg_opt) |cfg_v| {
+            if (cfg_v >= 4) break :blk_qot 8;
+        }
         break :blk_qot if (use_htile != 0 and bm >= 32) 8 else 16;
     };
     if ((bm != 16 and bm != 32 and !(bm == 64 and up_v2 and use_htile == 0)) or (ht_rows != 8 and ht_rows != 16) or (q_ot_rows != 8 and q_ot_rows != 16) or ht_rows > bm or upMixQuantPrefillSmem(hc, bm, use_htile, ht_rows, q_ot_rows) > 16384) {
         return error.TurboNaxBadShape;
     }
-    const swz_req: c_int = if (!up_v2 or use_htile != 0) 0 else blk_swz: {
+    const swz_req: c_int = if (!up_v2) 0 else blk_swz: {
         if (std.c.getenv("TNX_HC_UP_Q_SWZ")) |raw| {
             const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
             if (std.mem.eql(u8, sp, "0")) break :blk_swz 0;
             if (std.mem.eql(u8, sp, "1")) break :blk_swz 1;
         }
+        if (upq_cfg_opt) |cfg_v| {
+            if (cfg_v >= 4) break :blk_swz 1;
+        }
+        if (use_htile != 0) break :blk_swz 0;
         break :blk_swz if (m_rows >= 1024) 1 else 0;
     };
 
     var h_c = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(h_c);
     try mlx.check(mlx.mlx_contiguous(&h_c, h_cur, false, st));
-    const kern = try getUpMixQuantPrefillFromHKernel();
+    const kern = if (write_mixed) try getUpMixQuantPrefillFromHKernel() else try getUpMixQuantOnlyPrefillFromHKernel();
 
     const nsg: c_int = blk_nsg: {
         if (std.c.getenv("TNX_HC_UP_Q_NSG")) |raw| {
@@ -2828,7 +2928,7 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
         }
         break :blk_nsg 8;
     };
-    const key = UpMixQuantPrefillCfgKey{ .hc = hc, .hidden = hidden, .m_rows = m_rows, .bm = bm, .nsg = nsg, .v2 = up_v2, .use_htile = use_htile, .ht_rows = ht_rows, .ot_rows = q_ot_rows, .swz = swz_req };
+    const key = UpMixQuantPrefillCfgKey{ .hc = hc, .hidden = hidden, .m_rows = m_rows, .bm = bm, .nsg = nsg, .v2 = up_v2, .use_htile = use_htile, .ht_rows = ht_rows, .ot_rows = q_ot_rows, .swz = swz_req, .write_mixed = write_mixed };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     const cfg = g_up_mix_quant_prefill_cfgs.get(key) orelse blk_cfg: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -2842,7 +2942,9 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
         const mix_sh = [_]c_int{ 1, m_rows, hidden };
         const xq_sh = [_]c_int{ m_rows, hidden };
         const xs_sh = [_]c_int{ nb, m_rows };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &mix_sh, 3, .bfloat16));
+        if (write_mixed) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &mix_sh, 3, .bfloat16));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &xq_sh, 2, .int8));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &xs_sh, 2, .float32));
         const tm = @divTrunc(m_rows + bm - 1, bm);
@@ -2882,15 +2984,78 @@ pub fn hcUpMixQuantPrefillFromHWithBm(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
 
     var out: UpMixQuantPrefillOut = .{
-        .mixed = mlx.mlx_array_new(),
+        .mixed = .{ .ctx = null },
         .xq = mlx.mlx_array_new(),
         .xs = mlx.mlx_array_new(),
     };
     errdefer out.deinit();
-    try mlx.check(mlx.mlx_vector_array_get(&out.mixed, ov, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&out.xq, ov, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&out.xs, ov, 2));
+    if (write_mixed) {
+        out.mixed = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.mixed, ov, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&out.xq, ov, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&out.xs, ov, 2));
+    } else {
+        try mlx.check(mlx.mlx_vector_array_get(&out.xq, ov, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&out.xs, ov, 1));
+    }
     return out;
+}
+
+/// Prefill fused NAX `up = act_q @ up_q^T` + `sigmoid(up) * (h_cur * inv_rms * norm_w)` + `mean_hc`
+/// + SplitMix64 + FWHT256 + row-block-256 symmetric int8 quantize -> `(mixed, xq, xs)` with explicit `BM` (`16` or `32`).
+pub fn hcUpMixQuantPrefillFromHWithBm(
+    act_q: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    up_q: mlx.mlx_array,
+    up_s: mlx.mlx_array,
+    h_cur: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    inv_rms: mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    bm_opt: ?c_int,
+    st: mlx.mlx_stream,
+) !UpMixQuantPrefillOut {
+    return hcUpMixQuantPrefillFromHCore(true, act_q, act_s, up_q, up_s, h_cur, norm_w, inv_rms, hc, hidden, m_rows, bm_opt, st);
+}
+
+/// Prefill fused NAX `up` + `sigmoid * (h_cur * inv_rms * norm_w)` + `mean_hc`
+/// + SplitMix64 + FWHT256 + row-block-256 symmetric int8 quantize -> `(xq, xs)` (skips BF16 `mixed` write).
+pub fn hcUpMixQuantOnlyPrefillFromHWithBm(
+    act_q: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    up_q: mlx.mlx_array,
+    up_s: mlx.mlx_array,
+    h_cur: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    inv_rms: mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    bm_opt: ?c_int,
+    st: mlx.mlx_stream,
+) !UpMixQuantOnlyPrefillOut {
+    const out = try hcUpMixQuantPrefillFromHCore(false, act_q, act_s, up_q, up_s, h_cur, norm_w, inv_rms, hc, hidden, m_rows, bm_opt, st);
+    return .{ .xq = out.xq, .xs = out.xs };
+}
+
+/// Prefill fused NAX `up` + `sigmoid * (h_cur * inv_rms * norm_w)` + `mean_hc`
+/// + SplitMix64 + FWHT256 + row-block-256 symmetric int8 quantize -> `(xq, xs)` (skips BF16 `mixed` write).
+pub fn hcUpMixQuantOnlyPrefillFromH(
+    act_q: mlx.mlx_array, // [M, 256] int8
+    act_s: mlx.mlx_array, // [M] f32
+    up_q: mlx.mlx_array, // [hc * hidden, 256] int8
+    up_s: mlx.mlx_array, // [hc * hidden] f32
+    h_cur: mlx.mlx_array, // [1, M, hc * hidden] or [B, S, hc * hidden] bf16
+    norm_w: mlx.mlx_array, // [hc, hidden] bf16
+    inv_rms: mlx.mlx_array, // [M, hc] f32
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    st: mlx.mlx_stream,
+) !UpMixQuantOnlyPrefillOut {
+    return hcUpMixQuantOnlyPrefillFromHWithBm(act_q, act_s, up_q, up_s, h_cur, norm_w, inv_rms, hc, hidden, m_rows, null, st);
 }
 
 /// Prefill fused NAX `up` + `sigmoid * (h_cur * inv_rms * norm_w)` + `mean_hc`
@@ -3603,6 +3768,15 @@ fn hcMegaPartF16Enabled() bool {
     return false;
 }
 
+pub fn hcMegaDb2Enabled() bool {
+    if (std.c.getenv("TNX_HC_MEGA_DB2")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "0")) return false;
+        if (std.mem.eql(u8, sp, "1")) return true;
+    }
+    return false;
+}
+
 pub fn hcMegaSplitK(hc: c_int, m_rows: c_int, mega_fast: bool) c_int {
     if (!mega_fast) return 1;
     if (std.c.getenv("TNX_HC_MEGA_SPLIT_K") orelse std.c.getenv("TNX_HC_MEGA_SPLIT")) |raw| {
@@ -3657,6 +3831,7 @@ pub fn hcNormWriteDownSiluQuantRfPrefillWithOpts(
         null,
         null,
         null,
+        null,
         st,
     );
 }
@@ -3699,6 +3874,7 @@ fn hcNormWriteDownSiluQuantRfPrefillImpl(
         mega_regh_opt,
         null,
         null,
+        null,
         st,
     );
 }
@@ -3712,6 +3888,7 @@ fn resolveHc15TileCfg(
     mega_fast: bool,
     mega_regh: bool,
     mega_1pass: bool,
+    mega_db2: bool,
     bm_opt: ?c_int,
     nsg_opt: ?c_int,
 ) !struct { bm: c_int, nsg: c_int } {
@@ -3757,7 +3934,7 @@ fn resolveHc15TileCfg(
     {
         return error.TurboNaxBadShape;
     }
-    // Verify exact TG shared-memory byte budget matches HC_MODE == 15 in hc.metal (<= 16384 B, or <= 20480 B for BM=64).
+    // Verify exact TG shared-memory byte budget matches HC_MODE == 15 in hc.metal (<= 16384 B, or <= 20480 B for BM=64 or BM=32 with mega_db2).
     const s_per_sk: c_int = if (split_k > 1) @divExact(hc, split_k) else hc;
     const xq_pad: c_int = if (bm == 64) 0 else 16;
     const xq_stride: c_int = 256 + xq_pad;
@@ -3765,11 +3942,12 @@ fn resolveHc15TileCfg(
     const ir_floats: c_int = if (mega_1pass) bm else if (with_write and !mega_regh) (bm * s_per_sk) else 0;
     const inj_floats: c_int = if (with_inj and (!mega_fast or s_per_sk > 1)) (bm * hc) else 0;
     const single_buf: c_int = xq_bytes + (bm + 256) * 4;
-    const db_nbuf: c_int = if (bm == 16 and (2 * single_buf + (ir_floats + inj_floats) * 4) <= 16384) 2 else 1;
+    const db_max_bytes: c_int = if (mega_db2 and bm == 32) 20480 else 16384;
+    const db_nbuf: c_int = if ((bm == 16 or (mega_db2 and bm == 32)) and (2 * single_buf + (ir_floats + inj_floats) * 4) <= db_max_bytes) 2 else 1;
     const comp_bytes: c_int = db_nbuf * single_buf + (ir_floats + inj_floats) * 4;
     const ot_rows: c_int = if (nsg == 16) 8 else if (mega_fast and bm == 16 and nsg == 4) 8 else nsg;
     const ot_bytes: c_int = if (split_k > 1) 0 else ot_rows * 260 * 4;
-    const smem_limit: c_int = if (bm == 64) 20480 else 16384;
+    const smem_limit: c_int = if (bm == 64 or (mega_db2 and bm == 32)) 20480 else 16384;
     if (@max(comp_bytes, ot_bytes) > smem_limit) return error.TurboNaxBadShape;
     return .{ .bm = bm, .nsg = nsg };
 }
@@ -3909,7 +4087,8 @@ pub fn hcNormWriteDownSiluQuantRfPrefillMoeFused(
     const split_k = hcMegaSplitK(hc, m_rows, true);
     if (split_k <= 1 or split_k > hc or @rem(hc, split_k) != 0) return error.TurboNaxBadShape;
     const part_f16 = hcMegaPartF16Enabled();
-    const tile_cfg = try resolveHc15TileCfg(hc, m_rows, true, with_inj, split_k, true, false, true, null, null);
+    const mega_db2 = hcMegaDb2Enabled();
+    const tile_cfg = try resolveHc15TileCfg(hc, m_rows, true, with_inj, split_k, true, false, true, mega_db2, null, null);
     const bm = tile_cfg.bm;
     const nsg = tile_cfg.nsg;
 
@@ -3957,9 +4136,10 @@ pub fn hcNormWriteDownSiluQuantRfPrefillMoeFused(
         .split_k = split_k,
         .part_f16 = part_f16,
         .sg_dt = sg_dt,
+        .mega_db2 = mega_db2,
     };
 
-    const kern = try getNormWriteDownMoeSplitKernel(with_inj, part_f16);
+    const kern = try getNormWriteDownMoeSplitKernel(with_inj, part_f16, mega_db2);
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     const cfg = g_norm_write_down_moe_cfgs.get(key) orelse blk_moe_cfg: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -4015,6 +4195,174 @@ pub fn hcNormWriteDownSiluQuantRfPrefillMoeFused(
     return out;
 }
 
+/// Fused MoE Stage-2 DET_I32=5 finalization + shared gate + deferred `hcWrite`
+/// + `HC_MODE=15` (`MEGA_FAST=1`, `MEGA_1PASS=1`, `SPLIT_K_PART=1`) prefill norm/down/SiLU/quant.
+pub fn hcNormWriteDownSiluQuantRfPrefillDet5Fused(
+    h_in: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    down_q: mlx.mlx_array,
+    down_s: mlx.mlx_array,
+    inj_w_opt: ?mlx.mlx_array,
+    det5_yacc: mlx.mlx_array,
+    det5_htk: mlx.mlx_array,
+    det5_htv: mlx.mlx_array,
+    det5_bloom: mlx.mlx_array,
+    det5_stat: mlx.mlx_array,
+    prev_shared_bf16: mlx.mlx_array,
+    prev_sg: mlx.mlx_array,
+    prev_inj: mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    eps: f32,
+    st: mlx.mlx_stream,
+) !NormWriteDownSiluQuantRfPrefillOut {
+    if (!hcMegaFastEnabled() or !hcMega1PassEnabled()) return error.TurboNaxBadShape;
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 16384 or @rem(hidden, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    const k_w = hc * hidden;
+    const nb = @divExact(k_w, 256);
+    const dq_sh = mlx.getShape(down_q);
+    const ds_sh = mlx.getShape(down_s);
+    if (dq_sh.len != 2 or dq_sh[0] != 256 or dq_sh[1] != k_w or mlx.mlx_array_dtype(down_q) != .int8) return error.TurboNaxBadShape;
+    if (ds_sh.len != 2 or ds_sh[0] != nb or ds_sh[1] != 256 or mlx.mlx_array_dtype(down_s) != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(h_in) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16) return error.TurboNaxBadShape;
+    const with_inj = inj_w_opt != null;
+    if (with_inj) {
+        if (mlx.mlx_array_dtype(inj_w_opt.?) != .bfloat16) return error.TurboNaxBadShape;
+    }
+
+    const ya_sh = mlx.getShape(det5_yacc);
+    const htk_sh = mlx.getShape(det5_htk);
+    const htv_sh = mlx.getShape(det5_htv);
+    const bl_sh = mlx.getShape(det5_bloom);
+    const st_sh = mlx.getShape(det5_stat);
+    const ps_sh = mlx.getShape(prev_shared_bf16);
+    const sg_sh = mlx.getShape(prev_sg);
+    const pi_sh = mlx.getShape(prev_inj);
+    const sg_dt = mlx.mlx_array_dtype(prev_sg);
+    if (ya_sh.len != 2 or ya_sh[0] != m_rows or ya_sh[1] != hidden or mlx.mlx_array_dtype(det5_yacc) != .int32) return error.TurboNaxBadShape;
+    if (htk_sh.len != 1 or htk_sh[0] != 131072 or mlx.mlx_array_dtype(det5_htk) != .uint32) return error.TurboNaxBadShape;
+    if (htv_sh.len != 1 or htv_sh[0] != 131072 or mlx.mlx_array_dtype(det5_htv) != .int32) return error.TurboNaxBadShape;
+    if (bl_sh.len != 1 or bl_sh[0] != 4096 or mlx.mlx_array_dtype(det5_bloom) != .uint32) return error.TurboNaxBadShape;
+    if (st_sh.len != 1 or st_sh[0] != 1 or mlx.mlx_array_dtype(det5_stat) != .uint32) return error.TurboNaxBadShape;
+    if (ps_sh.len != 2 or ps_sh[0] != m_rows or ps_sh[1] != hidden or mlx.mlx_array_dtype(prev_shared_bf16) != .bfloat16) return error.TurboNaxBadShape;
+    if (sg_dt != .float32 and sg_dt != .bfloat16 and sg_dt != .float16) return error.TurboNaxBadShape;
+    if (!((sg_sh.len == 1 and sg_sh[0] == m_rows) or (sg_sh.len == 2 and sg_sh[0] == m_rows and sg_sh[1] == 1))) return error.TurboNaxBadShape;
+    if (pi_sh.len != 4 or pi_sh[0] != 1 or pi_sh[1] != m_rows or pi_sh[2] != hc or pi_sh[3] != 1 or mlx.mlx_array_dtype(prev_inj) != .bfloat16) return error.TurboNaxBadShape;
+
+    const split_k = hcMegaSplitK(hc, m_rows, true);
+    if (split_k <= 1 or split_k > hc or @rem(hc, split_k) != 0) return error.TurboNaxBadShape;
+    const part_f16 = hcMegaPartF16Enabled();
+    const mega_db2 = hcMegaDb2Enabled();
+    const tile_cfg = try resolveHc15TileCfg(hc, m_rows, true, with_inj, split_k, true, false, true, mega_db2, null, null);
+    const bm = tile_cfg.bm;
+    const nsg = tile_cfg.nsg;
+
+    var h_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_c);
+    try mlx.check(mlx.mlx_contiguous(&h_c, h_in, false, st));
+    var h_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_2d);
+    try mlx.check(mlx.mlx_reshape(&h_2d, h_c, &.{ m_rows, k_w }, 2, st));
+
+    var ya_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ya_c);
+    try mlx.check(mlx.mlx_contiguous(&ya_c, det5_yacc, false, st));
+
+    var ps_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ps_c);
+    try mlx.check(mlx.mlx_contiguous(&ps_c, prev_shared_bf16, false, st));
+
+    var sg_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sg_1d);
+    var sg_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sg_c);
+    if (sg_sh.len == 2) {
+        try mlx.check(mlx.mlx_reshape(&sg_1d, prev_sg, &.{m_rows}, 1, st));
+        try mlx.check(mlx.mlx_contiguous(&sg_c, sg_1d, false, st));
+    } else {
+        try mlx.check(mlx.mlx_contiguous(&sg_c, prev_sg, false, st));
+    }
+
+    var pi_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pi_c);
+    try mlx.check(mlx.mlx_contiguous(&pi_c, prev_inj, false, st));
+
+    const inj_in = inj_w_opt orelse norm_w;
+    const ins = [_]mlx.mlx_array{ h_2d, norm_w, down_q, down_s, inj_in, ya_c, det5_htk, det5_htv, det5_bloom, det5_stat, ps_c, sg_c, pi_c };
+    const eps_bits: u32 = @bitCast(eps);
+    const key = NormWriteDownMoeCfgKey{
+        .hc = hc,
+        .hidden = hidden,
+        .m_rows = m_rows,
+        .bm = bm,
+        .nsg = nsg,
+        .eps_bits = eps_bits,
+        .with_inj = with_inj,
+        .split_k = split_k,
+        .part_f16 = part_f16,
+        .sg_dt = sg_dt,
+        .mega_db2 = mega_db2,
+    };
+
+    const kern = try getNormWriteDownDet5SplitKernel(with_inj, part_f16, mega_db2);
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    const cfg = g_norm_write_down_det5_cfgs.get(key) orelse blk_det5_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        }
+        const h_sh = [_]c_int{ 1, m_rows, k_w };
+        const inv_rms_sh = [_]c_int{ m_rows, hc };
+        const dp_sh = [_]c_int{ split_k, m_rows, 256 };
+        const injp_sh = [_]c_int{ split_k, m_rows, hc };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &h_sh, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &inv_rms_sh, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &dp_sh, 3, if (part_f16) .float16 else .float32));
+        if (with_inj) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &injp_sh, 3, .float32));
+
+        const nt: c_int = nsg * 32;
+        const gy: c_int = @divTrunc(m_rows + bm - 1, bm);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nt, split_k, gy));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WITH_INJ", @intFromBool(with_inj)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SPLIT_K", split_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MEGA_FAST", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MEGA_1PASS", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SG_T", sg_dt));
+        try g_norm_write_down_det5_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_det5_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+
+    var out: NormWriteDownSiluQuantRfPrefillOut = .{
+        .h_next = mlx.mlx_array_new(),
+        .inv_rms = mlx.mlx_array_new(),
+        .act_q = .{ .ctx = null },
+        .act_s = .{ .ctx = null },
+        .inj = .{ .ctx = null },
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.h_next, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.inv_rms, ov, 1));
+    try reduceHc15SplitPart(ov, 1, hc, m_rows, with_inj, part_f16, &out, st);
+    return out;
+}
+
 fn hcNormWriteDownSiluQuantRfPrefillFull(
     h_in: mlx.mlx_array,
     norm_w: mlx.mlx_array,
@@ -4034,6 +4382,7 @@ fn hcNormWriteDownSiluQuantRfPrefillFull(
     mega_regh_opt: ?bool,
     mega_1pass_opt: ?bool,
     part_f16_opt: ?bool,
+    mega_db2_opt: ?bool,
     st: mlx.mlx_stream,
 ) !NormWriteDownSiluQuantRfPrefillOut {
     const with_write = prev_out != null and prev_inj != null;
@@ -4065,8 +4414,9 @@ fn hcNormWriteDownSiluQuantRfPrefillFull(
     }
     const part_f16 = (part_f16_opt orelse (if (explicit_nonfast) false else hcMegaPartF16Enabled())) and (split_k > 1);
     const mega_regh = !mega_1pass and (mega_regh_opt orelse megaRegHEnabled()) and mega_fast and split_k == 4 and hc == 4 and hidden == 2048;
+    const mega_db2 = mega_db2_opt orelse hcMegaDb2Enabled();
 
-    const tile_cfg = try resolveHc15TileCfg(hc, m_rows, with_write, with_inj, split_k, mega_fast, mega_regh, mega_1pass, bm_opt, nsg_opt);
+    const tile_cfg = try resolveHc15TileCfg(hc, m_rows, with_write, with_inj, split_k, mega_fast, mega_regh, mega_1pass, mega_db2, bm_opt, nsg_opt);
     const bm = tile_cfg.bm;
     const nsg = tile_cfg.nsg;
 
@@ -4104,10 +4454,11 @@ fn hcNormWriteDownSiluQuantRfPrefillFull(
         .mega_regh = mega_regh,
         .mega_1pass = mega_1pass,
         .part_f16 = part_f16,
+        .mega_db2 = mega_db2,
     };
 
     if (split_k > 1) {
-        const kern = try getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write, with_inj, mega_regh, part_f16);
+        const kern = try getNormWriteDownSiluQuantRfPrefillSplitKernel(with_write, with_inj, mega_regh, part_f16, mega_db2);
         _ = std.c.pthread_mutex_lock(&g_hc_mu);
         const cfg = g_norm_write_down_silu_quant_rf_prefill_cfgs.get(key) orelse blk_sp_cfg: {
             const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -4167,7 +4518,7 @@ fn hcNormWriteDownSiluQuantRfPrefillFull(
         return out;
     }
 
-    const kern = try getNormWriteDownSiluQuantRfPrefillKernel(with_write);
+    const kern = try getNormWriteDownSiluQuantRfPrefillKernel(with_write, mega_db2);
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     const cfg = g_norm_write_down_silu_quant_rf_prefill_cfgs.get(key) orelse blk_cfg: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -5148,35 +5499,42 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
     }
     std.debug.print("gpu-nax hint8_hc: prefill MEGA_FAST (HC_MODE=15 BM=16/32 SK=1/4 NSG=8/16 REGH=0/1, M=17/64/77/256) parity -> ok\n", .{});
 
-    // Prefill mega-fused HC_MODE == 15 MEGA_1PASS & MEGA_1PASS+PART_F16 parity
-    for ([_]struct { m_pf: c_int, bm: c_int, nsg: c_int, sk: c_int, with_write: bool, with_inj: bool, part_f16: bool }{
-        .{ .m_pf = 17, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = false },
-        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 2, .with_write = true, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 1, .with_write = true, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 256, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false },
-        .{ .m_pf = 17, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = true },
-        .{ .m_pf = 256, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 64, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 64, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 8192, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 8192, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 17, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 17, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 64, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 64, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 77, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = true },
-        .{ .m_pf = 77, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 1340, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true },
-        .{ .m_pf = 1340, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true },
+    // Prefill mega-fused HC_MODE == 15 MEGA_1PASS & MEGA_1PASS+PART_F16 parity (including BM=32 DB2)
+    for ([_]struct { m_pf: c_int, bm: c_int, nsg: c_int, sk: c_int, with_write: bool, with_inj: bool, part_f16: bool, mega_db2: bool }{
+        .{ .m_pf = 17, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 2, .with_write = true, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 1, .with_write = true, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 256, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = false, .mega_db2 = false },
+        .{ .m_pf = 17, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 16, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 256, .bm = 16, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 8192, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 8192, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 17, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 64, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 77, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 1340, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 8192, .bm = 32, .nsg = 8, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = true },
+        .{ .m_pf = 17, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 17, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 64, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = false, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 77, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 1340, .bm = 64, .nsg = 16, .sk = 4, .with_write = false, .with_inj = true, .part_f16 = true, .mega_db2 = false },
+        .{ .m_pf = 1340, .bm = 64, .nsg = 16, .sk = 4, .with_write = true, .with_inj = true, .part_f16 = true, .mega_db2 = false },
     }) |tc| {
         const m_pf = tc.m_pf;
         const h0 = try makeBf(alloc, 0x529 + @as(u64, @intCast(m_pf)), &.{ 1, m_pf, k_w }, 0.3, st);
@@ -5195,7 +5553,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         var sq_ref = try hcDownSiluQuantRfPrefill(nq.xq, nq.xs, q_dn.q, q_dn.s, k_w, m_pf, st);
         defer sq_ref.deinit();
 
-        var md_1p = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_arg, po_arg, pi_arg, hc, hidden, m_pf, eps, tc.bm, tc.nsg, tc.sk, true, false, true, tc.part_f16, st);
+        var md_1p = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_arg, po_arg, pi_arg, hc, hidden, m_pf, eps, tc.bm, tc.nsg, tc.sk, true, false, true, tc.part_f16, tc.mega_db2, st);
         defer md_1p.deinit();
 
         var eval_buf: [6]mlx.mlx_array = undefined;
@@ -5520,6 +5878,8 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         .{ .m_pf = 77, .up_fast = false, .cfg_sel = 0, .mt = 1, .up_exp2 = true, .direct_256 = true, .nsg = 8, .from_h = true, .with_write = false },
         .{ .m_pf = 256, .up_fast = false, .cfg_sel = 0, .mt = 1, .up_exp2 = true, .direct_256 = true, .nsg = 8, .from_h = true, .with_write = true },
         .{ .m_pf = 77, .up_fast = false, .cfg_sel = 0, .mt = 1, .up_exp2 = true, .direct_256 = true, .nsg = 8, .from_h = false, .with_write = false },
+        .{ .m_pf = 77, .up_fast = false, .cfg_sel = 7, .mt = 1, .up_exp2 = false, .direct_256 = false, .nsg = 8, .from_h = false, .with_write = false },
+        .{ .m_pf = 77, .up_fast = false, .cfg_sel = 8, .mt = 1, .up_exp2 = false, .direct_256 = false, .nsg = 8, .from_h = false, .with_write = false },
     }) |tc| {
         const m_pf = tc.m_pf;
         const h0 = try makeBf(alloc, 0x539 + @as(u64, @intCast(m_pf)), &.{ 1, m_pf, k_w }, 0.3, st);
@@ -5584,6 +5944,8 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             .{ .cfg_sel = 5, .nsg = 8 },
             .{ .cfg_sel = 6, .nsg = 8 },
             .{ .cfg_sel = 6, .nsg = 4 },
+            .{ .cfg_sel = 7, .nsg = 8 },
+            .{ .cfg_sel = 8, .nsg = 8 },
         }) |uc| {
             for ([_]bool{ false, true }) |with_write| {
                 const seed_w75: u64 = 0x575 + @as(u64, @intCast(m_pf)) + @as(u64, uc.cfg_sel) * 17 + @as(u64, @intCast(uc.nsg)) * 7;
@@ -5640,6 +6002,8 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             .{ .cfg_sel = 5, .nsg = 16 },
             .{ .cfg_sel = 5, .nsg = 8 },
             .{ .cfg_sel = 6, .nsg = 8 },
+            .{ .cfg_sel = 7, .nsg = 8 },
+            .{ .cfg_sel = 8, .nsg = 8 },
         }) |uc| {
             const seed_ch: u64 = 0x675 + @as(u64, @intCast(m_pf)) + @as(u64, uc.cfg_sel) * 19 + @as(u64, @intCast(uc.nsg)) * 11;
             const h0 = try makeBf(alloc, seed_ch, &.{ 1, m_pf, k_w }, 0.3, st);
@@ -5663,12 +6027,12 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             defer _ = mlx.mlx_array_free(mix1_ref);
 
             // Candidate 2-site chain (HC_MODE=15 BM=32 MEGA_1PASS+PART_F16+SK4 + HC_MODE=6 CFG=5/6)
-            var md0 = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_t, null, null, hc, hidden, m_pf, eps, 32, 8, 4, true, false, true, true, st);
+            var md0 = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_t, null, null, hc, hidden, m_pf, eps, 32, 8, 4, true, false, true, true, null, st);
             defer md0.deinit();
             const mix0_cand = try hcUpMixPrefillFromHFull(md0.act_q, md0.act_s, q_up.q, q_up.s, h0, nw, md0.inv_rms, hc, hidden, m_pf, uc.cfg_sel, false, 1, false, false, uc.nsg, st);
             defer _ = mlx.mlx_array_free(mix0_cand);
 
-            var md1 = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_t, s0_out, md0.inj, hc, hidden, m_pf, eps, 32, 8, 4, true, false, true, true, st);
+            var md1 = try hcNormWriteDownSiluQuantRfPrefillFull(h0, nw, q_dn.q, q_dn.s, iw_t, s0_out, md0.inj, hc, hidden, m_pf, eps, 32, 8, 4, true, false, true, true, null, st);
             defer md1.deinit();
             const mix1_cand = try hcUpMixPrefillFromHFull(md1.act_q, md1.act_s, q_up.q, q_up.s, md1.h_next, nw, md1.inv_rms, hc, hidden, m_pf, uc.cfg_sel, false, 1, false, false, uc.nsg, st);
             defer _ = mlx.mlx_array_free(mix1_cand);
@@ -6335,7 +6699,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             var w72_mega_ms: [2]f64 = .{ 0, 0 };
             for ([_]bool{ false, true }, 0..) |f16_on, fi| {
                 for (0..3) |_| {
-                    var md_w = try hcNormWriteDownSiluQuantRfPrefillFull(h_b, nw, q_dn.q, q_dn.s, iw_t, po_b, pi_b, hc, hidden, m_bench, eps, 16, 8, 4, true, false, true, f16_on, st);
+                    var md_w = try hcNormWriteDownSiluQuantRfPrefillFull(h_b, nw, q_dn.q, q_dn.s, iw_t, po_b, pi_b, hc, hidden, m_bench, eps, 16, 8, 4, true, false, true, f16_on, null, st);
                     const evw = mlx.mlx_vector_array_new_data(&.{ md_w.h_next, md_w.inv_rms, md_w.act_q, md_w.act_s, md_w.inj }, 5);
                     try mlx.check(mlx.mlx_eval(evw));
                     _ = mlx.mlx_vector_array_free(evw);
@@ -6343,7 +6707,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 }
                 const tw = nowMs();
                 for (0..iters) |_| {
-                    var md_w = try hcNormWriteDownSiluQuantRfPrefillFull(h_b, nw, q_dn.q, q_dn.s, iw_t, po_b, pi_b, hc, hidden, m_bench, eps, 16, 8, 4, true, false, true, f16_on, st);
+                    var md_w = try hcNormWriteDownSiluQuantRfPrefillFull(h_b, nw, q_dn.q, q_dn.s, iw_t, po_b, pi_b, hc, hidden, m_bench, eps, 16, 8, 4, true, false, true, f16_on, null, st);
                     const evw = mlx.mlx_vector_array_new_data(&.{ md_w.h_next, md_w.inv_rms, md_w.act_q, md_w.act_s, md_w.inj }, 5);
                     try mlx.check(mlx.mlx_eval(evw));
                     _ = mlx.mlx_vector_array_free(evw);
@@ -6418,7 +6782,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 defer _ = mlx.mlx_array_free(w75_po);
                 const w75_pi = try makeBf(alloc, 0x977 + @as(u64, @intCast(w75_m)), &.{ 1, w75_m, hc, 1 }, 0.5, st);
                 defer _ = mlx.mlx_array_free(w75_pi);
-                var w75_md_in = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, 16, 8, 4, true, false, true, true, st);
+                var w75_md_in = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, 16, 8, 4, true, false, true, true, null, st);
                 defer w75_md_in.deinit();
                 const ev_w75_in = mlx.mlx_vector_array_new_data(&.{ w75_h, w75_po, w75_pi, w75_md_in.h_next, w75_md_in.inv_rms, w75_md_in.act_q, w75_md_in.act_s }, 7);
                 try mlx.check(mlx.mlx_eval(ev_w75_in));
@@ -6427,7 +6791,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 var dn_80_ms: [2]f64 = .{ 0, 0 };
                 for ([_]c_int{ 16, 32 }, 0..) |bm_d, di| {
                     for (0..4) |_| {
-                        var md_t = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, bm_d, 8, 4, true, false, true, true, st);
+                        var md_t = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, bm_d, 8, 4, true, false, true, true, null, st);
                         const ev_d = mlx.mlx_vector_array_new_data(&.{ md_t.h_next, md_t.inv_rms, md_t.act_q, md_t.act_s, md_t.inj }, 5);
                         try mlx.check(mlx.mlx_eval(ev_d));
                         _ = mlx.mlx_vector_array_free(ev_d);
@@ -6435,7 +6799,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const td_s = nowMs();
                     for (0..w75_calls) |_| {
-                        var md_t = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, bm_d, 8, 4, true, false, true, true, st);
+                        var md_t = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, bm_d, 8, 4, true, false, true, true, null, st);
                         const ev_d = mlx.mlx_vector_array_new_data(&.{ md_t.h_next, md_t.inv_rms, md_t.act_q, md_t.act_s, md_t.inj }, 5);
                         try mlx.check(mlx.mlx_eval(ev_d));
                         _ = mlx.mlx_vector_array_free(ev_d);
@@ -6477,7 +6841,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 };
                 for (pair_cfgs, 0..) |pc, pi| {
                     for (0..3) |_| {
-                        var md_p = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, pc.dn_bm, 8, 4, true, false, true, true, st);
+                        var md_p = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, pc.dn_bm, 8, 4, true, false, true, true, null, st);
                         const mu_p = try hcUpMixPrefillFromHFull(md_p.act_q, md_p.act_s, q_up.q, q_up.s, md_p.h_next, nw, md_p.inv_rms, hc, hidden, w75_m, pc.up_cfg, false, 1, false, false, pc.up_nsg, st);
                         const ev_p = mlx.mlx_vector_array_new_data(&.{ mu_p, md_p.inj, md_p.h_next }, 3);
                         try mlx.check(mlx.mlx_eval(ev_p));
@@ -6487,7 +6851,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const tp_s = nowMs();
                     for (0..w75_calls) |_| {
-                        var md_p = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, pc.dn_bm, 8, 4, true, false, true, true, st);
+                        var md_p = try hcNormWriteDownSiluQuantRfPrefillFull(w75_h, nw, q_dn.q, q_dn.s, iw_t, w75_po, w75_pi, hc, hidden, w75_m, eps, pc.dn_bm, 8, 4, true, false, true, true, null, st);
                         const mu_p = try hcUpMixPrefillFromHFull(md_p.act_q, md_p.act_s, q_up.q, q_up.s, md_p.h_next, nw, md_p.inv_rms, hc, hidden, w75_m, pc.up_cfg, false, 1, false, false, pc.up_nsg, st);
                         const ev_p = mlx.mlx_vector_array_new_data(&.{ mu_p, md_p.inj, md_p.h_next }, 3);
                         try mlx.check(mlx.mlx_eval(ev_p));
