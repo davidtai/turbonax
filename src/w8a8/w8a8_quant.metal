@@ -34,9 +34,12 @@ for (int j = 0; j < SPG; ++j) {
       using X_T = metal::remove_cv_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(*x)>>>;
       float4 xf0, xf1;
       if constexpr (sizeof(X_T) == 2) {
+        // The body is not a template, so this branch must compile for an f32 x too, where it is discarded: X4 is
+        // vec<X_T, 4> for a 2-byte X_T (the same cast as before) and a stand-in 8-byte type otherwise.
+        using X4 = metal::conditional_t<sizeof(X_T) == 2, vec<X_T, 4>, half4>;
         const uint4 raw = *(const device uint4*)(x + row + size_t(k0));
-        xf0 = float4(as_type<vec<X_T, 4>>(raw.xy));
-        xf1 = float4(as_type<vec<X_T, 4>>(raw.zw));
+        xf0 = float4(as_type<X4>(raw.xy));
+        xf1 = float4(as_type<X4>(raw.zw));
       } else if constexpr (sizeof(X_T) == 4) {
         xf0 = *(const device float4*)(x + row + size_t(k0));
         xf1 = *(const device float4*)(x + row + size_t(k0 + 4));
