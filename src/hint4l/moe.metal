@@ -1956,34 +1956,6 @@ const int n = int(threadgroup_position_in_grid.x) * 8 + int(sgid);
 if (n >= N) return;
 
 const uint pair = threadgroup_position_in_grid.y;
-#if WITH_SHARED_S1 != 0
-if (pair >= uint(TOTAL_PAIRS)) {
-  const uint tok = pair - uint(TOTAL_PAIRS);
-  const device int8_t* w_srow = W_SGU + size_t(n) * size_t(K);
-  const device XT* x_ptr = X_ROT + size_t(tok) * size_t(K);
-  float s_acc = 0.0f;
-  for (int g = int(half_sg); g < nb; g += 2) {
-    const uint k0 = uint(g) * 256u + sub * 16u;
-    const uint4 wq = *(const device uint4*)(w_srow + k0);
-    const char4 c0 = as_type<char4>(wq.x), c1 = as_type<char4>(wq.y), c2 = as_type<char4>(wq.z), c3 = as_type<char4>(wq.w);
-    const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-    const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-    const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-    const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
-    const float4 x0 = float4(*(const device vec<XT, 4>*)(x_ptr + k0));
-    const float4 x1 = float4(*(const device vec<XT, 4>*)(x_ptr + k0 + 4u));
-    const float4 x2 = float4(*(const device vec<XT, 4>*)(x_ptr + k0 + 8u));
-    const float4 x3 = float4(*(const device vec<XT, 4>*)(x_ptr + k0 + 12u));
-    const float dot_val = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
-    s_acc = metal::fma(dot_val, WS_SGU[size_t(g) * size_t(N) + size_t(n)], s_acc);
-  }
-  const float s_tot = simd_sum(s_acc);
-  if (lane == 0u) {
-    Y[size_t(pair) * size_t(N) + size_t(n)] = T(s_tot);
-  }
-  return;
-}
-#endif
 const uint ex = uint(INDS[pair]);
 const uint x_row = (IS_STAGE1 != 0) ? (pair / uint(K_TOP)) : pair;
 

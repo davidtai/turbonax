@@ -589,16 +589,9 @@ fn checkRepeatGateNorm(
     }
 }
 
-fn scalarBf16(val: f32, st: mlx.mlx_stream) !mlx.mlx_array {
-    const f_arr = mlx.mlx_array_new_float(val);
-    if (f_arr.ctx == null) return error.OutOfMemory;
-    defer _ = mlx.mlx_array_free(f_arr);
-    var bf_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(bf_arr);
-    try mlx.check(mlx.mlx_astype(&bf_arr, f_arr, .bfloat16, st));
-    return bf_arr;
-}
-
+/// The unfused gate-norm in MLX ops, with the fused kernel's rounding points: every op rounds to bf16 as the
+/// plugin's op chain does, except the key-query dot, which sums in f32 and rounds once, the gate's scalar chain,
+/// which runs in f32 and rounds once (see the gate below), and mode 3's write, one f32 fma rounded once.
 fn unfusedGateNormRef(
     key_raw: mlx.mlx_array,
     val_raw: mlx.mlx_array,
@@ -632,12 +625,25 @@ fn unfusedGateNormRef(
         var s4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(s4);
         try mlx.check(mlx.mlx_reshape(&s4, stream_in, &shape4, 4, st));
+        // The kernel's write: fma(prev_out, prev_inj, stream) in f32, rounded to bf16 once.
+        var po4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(po4f);
+        try mlx.check(mlx.mlx_astype(&po4f, po4, .float32, st));
+        var injf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(injf);
+        try mlx.check(mlx.mlx_astype(&injf, prev_inj_opt.?, .float32, st));
+        var s4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s4f);
+        try mlx.check(mlx.mlx_astype(&s4f, s4, .float32, st));
         var prod_w = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(prod_w);
-        try mlx.check(mlx.mlx_multiply(&prod_w, po4, prev_inj_opt.?, st));
+        try mlx.check(mlx.mlx_multiply(&prod_w, po4f, injf, st));
+        var cur4f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cur4f);
+        try mlx.check(mlx.mlx_add(&cur4f, s4f, prod_w, st));
         var cur4 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cur4);
-        try mlx.check(mlx.mlx_add(&cur4, s4, prod_w, st));
+        try mlx.check(mlx.mlx_astype(&cur4, cur4f, .bfloat16, st));
         try mlx.check(mlx.mlx_reshape(&stream_cur, cur4, &flat_sh, 3, st));
     } else {
         try mlx.check(mlx.mlx_array_set(&stream_cur, stream_in));
@@ -666,20 +672,35 @@ fn unfusedGateNormRef(
     var kq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(kq);
     try mlx.check(mlx.mlx_multiply(&kq, key4, query4, st));
+    // The kernel's gate: the bf16 products summed in f32, the sum rounded to bf16 once. MLX's sum of a bf16 array
+    // accumulates in bf16 (its reduce kernels take the input type as the accumulator), and that running rounding over
+    // HIDDEN terms, through the signed square root near a zero gate, moves a gate by up to about 5e-2.
+    var kq_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kq_f32);
+    try mlx.check(mlx.mlx_astype(&kq_f32, kq, .float32, st));
+    var gate_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_f32);
+    try mlx.check(mlx.mlx_sum_axis(&gate_f32, kq_f32, -1, true, st));
     var gate = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate);
-    try mlx.check(mlx.mlx_sum_axis(&gate, kq, -1, true, st));
+    try mlx.check(mlx.mlx_astype(&gate, gate_f32, .bfloat16, st));
 
-    const inv_sqrt_h = try scalarBf16(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), st);
+    // The gate's scalar chain in f32, as the kernel computes it: gate_sc = bf16(dot) / sqrt(H), the signed square root,
+    // then the sigmoid, rounded to bf16 once. The plugin's op chain rounds gate_sc, the square root and the sigmoid's
+    // steps to bf16 one by one; a one-ulp difference in the gate scales a whole row of gv.
+    var gate_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_f);
+    try mlx.check(mlx.mlx_astype(&gate_f, gate, .float32, st));
+    const inv_sqrt_h = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))));
     defer _ = mlx.mlx_array_free(inv_sqrt_h);
     var gate_sc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_sc);
-    try mlx.check(mlx.mlx_multiply(&gate_sc, gate, inv_sqrt_h, st));
+    try mlx.check(mlx.mlx_multiply(&gate_sc, gate_f, inv_sqrt_h, st));
 
     var g_abs = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_abs);
     try mlx.check(mlx.mlx_abs(&g_abs, gate_sc, st));
-    const floor_arr = try scalarBf16(1e-6, st);
+    const floor_arr = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(floor_arr);
     var g_max = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_max);
@@ -693,9 +714,12 @@ fn unfusedGateNormRef(
     var g_signed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_signed);
     try mlx.check(mlx.mlx_multiply(&g_signed, g_sqrt, g_sign, st));
+    var g_sig_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g_sig_f);
+    try mlx.check(mlx.mlx_sigmoid(&g_sig_f, g_signed, st));
     var g_sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g_sig);
-    try mlx.check(mlx.mlx_sigmoid(&g_sig, g_signed, st));
+    try mlx.check(mlx.mlx_astype(&g_sig, g_sig_f, .bfloat16, st));
 
     var val4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(val4);
@@ -735,20 +759,27 @@ fn bf16Ulp(x: f64) f64 {
     return std.math.pow(f64, 2.0, e - 7.0);
 }
 
+/// Prints one case's numbers and returns whether it is within the bounds: cosine, max_abs, rms, and, for the record,
+/// the reference value at the max_abs element, the worst error in bf16 ulps of the reference, and how many elements are
+/// more than 1 and more than 2 ulps off.
 fn checkArrayParity(
     label: []const u8,
+    what: []const u8,
     got_arr: mlx.mlx_array,
     ref_arr: mlx.mlx_array,
     n_elems: usize,
     min_cos: f64,
     max_abs_bound: f64,
     max_rms_bound: f64,
-) !void {
+) bool {
     var dot: f64 = 0.0;
     var norm_g: f64 = 0.0;
     var norm_r: f64 = 0.0;
     var max_abs: f64 = 0.0;
+    var ref_at_max: f64 = 0.0;
     var worst_ulps: f64 = 0.0;
+    var over1: usize = 0;
+    var over2: usize = 0;
     var sq_err: f64 = 0.0;
     var non_fin = false;
     for (0..n_elems) |el_i| {
@@ -762,19 +793,24 @@ fn checkArrayParity(
         norm_g += va * va;
         norm_r += vb * vb;
         const diff = @abs(va - vb);
-        max_abs = @max(max_abs, diff);
-        worst_ulps = @max(worst_ulps, diff / bf16Ulp(vb));
+        if (diff > max_abs) {
+            max_abs = diff;
+            ref_at_max = vb;
+        }
+        const ulps = diff / bf16Ulp(vb);
+        worst_ulps = @max(worst_ulps, ulps);
+        if (ulps > 1.0) over1 += 1;
+        if (ulps > 2.0) over2 += 1;
         sq_err += diff * diff;
     }
     const cos = dot / (@sqrt(norm_g * norm_r) + 1e-30);
     const rms = @sqrt(sq_err / @as(f64, @floatFromInt(n_elems)));
-    if (non_fin or !std.math.isFinite(cos) or cos < min_cos or max_abs > max_abs_bound or rms > max_rms_bound) {
-        std.debug.print(
-            "ple parity {s}: nonfin={any} cos={d:.7} max_abs={e:.3} worst={d:.2} ulp rms={e:.3} -> FAIL\n",
-            .{ label, non_fin, cos, max_abs, worst_ulps, rms },
-        );
-        return error.PleParityFailed;
-    }
+    const ok = !non_fin and std.math.isFinite(cos) and cos >= min_cos and max_abs <= max_abs_bound and rms <= max_rms_bound;
+    std.debug.print(
+        "ple parity {s} {s}: nonfin={any} cos={d:.7} max_abs={e:.3} (ref {d:.4}) worst={d:.2} ulp >1ulp={d} >2ulp={d} of {d} rms={e:.3} -> {s}\n",
+        .{ label, what, non_fin, cos, max_abs, ref_at_max, worst_ulps, over1, over2, n_elems, rms, if (ok) "ok" else "FAIL" },
+    );
+    return ok;
 }
 
 /// The GPU suite's entry point (`src/tests.zig`): `runRepeatTests` on the default GPU stream.
@@ -806,8 +842,9 @@ pub fn suiteParity() !void {
 }
 
 /// GPU parity test: compares fused PLE gate-norm (modes 1 and 3, joined/separate, with/without write)
-/// against the unfused MLX reference path at S=256: cosine >= 0.9999, max_abs <= 5e-2, rms <= 5e-3. A failure also
-/// prints the worst element's error in bf16 ulps of its reference value.
+/// against the unfused MLX reference path (its key-query dot summed in f32, as the kernel sums it) at S=256:
+/// cosine >= 0.9999, max_abs <= 5e-2, rms <= 5e-3. Each case prints its numbers, with the worst element's error in
+/// bf16 ulps of its reference value.
 pub fn runParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -843,6 +880,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
 
     const kinds = [_]PleGateKind{ .joined, .separate, .v2_nowrite, .v2_write };
     const names = [_][]const u8{ "mode1_joined", "mode1_separate", "mode3_v2_nowrite", "mode3_v2_write" };
+    var failed: usize = 0;
     for (kinds, names) |kind, name| {
         const is_v2 = (kind == .v2_nowrite or kind == .v2_write);
         const with_write = (kind == .v2_write);
@@ -854,9 +892,14 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         try evalPair(got.gv, got.gvn);
         try evalPair(ref.gv, ref.gvn);
 
-        try checkArrayParity(name, got.gv, ref.gv, n_elems, 0.9999, 5e-2, 5e-3);
-        try checkArrayParity(name, got.gvn, ref.gvn, n_elems, 0.9999, 5e-2, 5e-3);
+        if (!checkArrayParity(name, "gv", got.gv, ref.gv, n_elems, 0.9999, 5e-2, 5e-3)) failed += 1;
+        if (!checkArrayParity(name, "gvn", got.gvn, ref.gvn, n_elems, 0.9999, 5e-2, 5e-3)) failed += 1;
     }
 
+    // Every case runs and prints before the verdict, so one run shows all four modes.
+    if (failed > 0) {
+        std.debug.print("gpu-nax qwen4/ple: gate-norm unfused parity: {d} of 8 outputs out of bound -> FAIL\n", .{failed});
+        return error.PleParityFailed;
+    }
     std.debug.print("gpu-nax qwen4/ple: gate-norm (modes 1 and 3) unfused parity -> ok\n", .{});
 }
