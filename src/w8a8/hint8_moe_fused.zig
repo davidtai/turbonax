@@ -49,6 +49,8 @@ const Stage1SharedMCfgKey = struct { m_rows: c_int, k_dim: c_int, n_out: c_int, 
 const RouterTopKGateCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, nsg: c_int, in_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage1CoopH8CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, is_mapped: bool };
 const Stage2ScatterH8CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, sc_dt: mlx.mlx_dtype, ord_dt: mlx.mlx_dtype, bm_t: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, ot_f16: bool, tile_x: bool, expert_persist: bool, coalesce_tiles: bool, tile_pair: c_int, grid_exp: c_int, direct_scatter: bool, n_rep: c_int };
+const Stage2SlotScatterCfgKey = struct { base: Stage2ScatterH8CfgKey, n_off: c_int, n_strip: c_int, slot_dt: mlx.mlx_dtype };
+const SlotReduceCfgKey = struct { m_rows: c_int, k_strip: c_int, k_full: c_int, n_off: c_int, topk: c_int, slot_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int, tg_x: c_int, tg_y: c_int, with_shared: bool };
 const Stage2FastH8CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, sc_dt: mlx.mlx_dtype, ord_dt: mlx.mlx_dtype, bm_t: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, tile_x: bool, sc_smem: bool };
 const GatherXCfgKey = struct { total_pairs: c_int, k_dim: c_int, m_rows: c_int };
 const Stage1PreH8CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, bm_sub: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, sgb: c_int, tile_x: bool, expert_persist: bool, tile_pair: c_int, grid_exp: c_int, half_reg: bool };
@@ -89,6 +91,8 @@ var g_stage1_shared_m_cfgs: std.AutoHashMapUnmanaged(Stage1SharedMCfgKey, mlx.ml
 var g_router_topk_gate_cfgs: std.AutoHashMapUnmanaged(RouterTopKGateCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_coop_h8_cfgs: std.AutoHashMapUnmanaged(Stage1CoopH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage2_scatter_h8_cfgs: std.AutoHashMapUnmanaged(Stage2ScatterH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_stage2_slot_scatter_cfgs: std.AutoHashMapUnmanaged(Stage2SlotScatterCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_slot_reduce_cfgs: std.AutoHashMapUnmanaged(SlotReduceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage2_fast_h8_cfgs: std.AutoHashMapUnmanaged(Stage2FastH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gather_x_cfgs: std.AutoHashMapUnmanaged(GatherXCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_pre_h8_cfgs: std.AutoHashMapUnmanaged(Stage1PreH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -109,6 +113,9 @@ var g_router_topk_gate_prefill_cfgs: std.AutoHashMapUnmanaged(RouterTopKGatePref
 var g_router_topk_gate_prefill_i8_cfgs: std.AutoHashMapUnmanaged(RouterTopKGatePrefillI8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var stage1_coop_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var stage2_slot_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var slot_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var slot_reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gather_x_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_pre_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -203,6 +210,49 @@ fn getStage2ScatterKernel() !mlx.mlx_fast_metal_kernel {
         true,
     );
     stage2_scatter_kernel = kern;
+    return kern;
+}
+
+fn getStage2SlotScatterKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (stage2_slot_scatter_kernel) |kern| return kern;
+    const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 2\n#define SLOT_SCATTER 1\n" ++ MPP_HEADER;
+    const kern = try buildKernel(
+        "hint8_moe_coop_stage2_slot_scatter_b256",
+        &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
+        &.{"Y"},
+        hdr,
+        false,
+    );
+    stage2_slot_scatter_kernel = kern;
+    return kern;
+}
+
+fn getSlotReduceKernel(with_shared: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (with_shared) {
+        if (slot_reduce_shared_kernel) |kern| return kern;
+        const kern = try buildKernel(
+            "hint8_moe_slot_reduce_shared",
+            &.{ "Y_SLOTS", "SHARED", "GATE" },
+            &.{"Y"},
+            "#define FUSED_MOE_MODE 44\n#define WITH_SHARED 1\n",
+            false,
+        );
+        slot_reduce_shared_kernel = kern;
+        return kern;
+    }
+    if (slot_reduce_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_slot_reduce",
+        &.{"Y_SLOTS"},
+        &.{"Y"},
+        "#define FUSED_MOE_MODE 44\n#define WITH_SHARED 0\n",
+        false,
+    );
+    slot_reduce_kernel = kern;
     return kern;
 }
 
@@ -1500,6 +1550,99 @@ pub fn moeFinalizeF32AddShared(
     return moeAddSharedGate(routed_f32, shared_down, gate_logit, m_rows, k_dim, out_dt, st);
 }
 
+fn reduceSlotScatter(
+    y_slots: mlx.mlx_array,
+    shared_down_opt: ?mlx.mlx_array,
+    gate_opt: ?mlx.mlx_array,
+    m_rows: c_int,
+    k_strip: c_int,
+    k_full: c_int,
+    n_off: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const with_shared = shared_down_opt != null and gate_opt != null;
+    const slot_dt = mlx.mlx_array_dtype(y_slots);
+    const sh_dt: mlx.mlx_dtype = if (with_shared) mlx.mlx_array_dtype(shared_down_opt.?) else .bfloat16;
+    const vec_w: c_int = if (slot_dt == .bfloat16 and out_dt == .bfloat16 and @rem(k_strip, 16) == 0 and @divExact(k_strip, 16) >= 32) 16 else if (@rem(k_strip, 8) == 0 and @divExact(k_strip, 8) >= 32) 8 else 4;
+    const c_tot = @divExact(k_strip, vec_w);
+    const tg_x: c_int = @min(@as(c_int, 256), c_tot);
+    const tg_y: c_int = if (tg_x == 32) 4 else if (tg_x == 64) 2 else 1;
+    const kern = try getSlotReduceKernel(with_shared);
+    const key = SlotReduceCfgKey{
+        .m_rows = m_rows,
+        .k_strip = k_strip,
+        .k_full = k_full,
+        .n_off = n_off,
+        .topk = topk,
+        .slot_dt = slot_dt,
+        .sh_dt = sh_dt,
+        .out_dt = out_dt,
+        .vec_w = vec_w,
+        .tg_x = tg_x,
+        .tg_y = tg_y,
+        .with_shared = with_shared,
+    };
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    const kcfg = g_slot_reduce_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+        }
+        const osh = [_]c_int{ m_rows, k_strip };
+        const grid_x = @divTrunc(c_tot + tg_x - 1, tg_x) * tg_x;
+        const grid_y = @divTrunc(m_rows + tg_y - 1, tg_y) * tg_y;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, tg_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SLOT_T", slot_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OUT_T", out_dt));
+        if (with_shared) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SH_T", sh_dt));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_ROWS", m_rows));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_STRIP", k_strip));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_FULL", k_full));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OFF", n_off));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "VEC_W", vec_w));
+        try g_slot_reduce_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (with_shared) {
+        var gate_1d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate_1d);
+        const gsh = mlx.getShape(gate_opt.?);
+        if (gsh.len == 1 and gsh[0] == m_rows) {
+            try mlx.check(mlx.mlx_array_set(&gate_1d, gate_opt.?));
+        } else {
+            try mlx.check(mlx.mlx_reshape(&gate_1d, gate_opt.?, &[_]c_int{m_rows}, 1, st));
+        }
+        const ins = [_]mlx.mlx_array{ y_slots, shared_down_opt.?, gate_1d };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+        try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    } else {
+        const ins = [_]mlx.mlx_array{y_slots};
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+        try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    }
+    return out;
+}
+
 pub const RouteTilesOut = struct {
     tiles: mlx.mlx_array,
     count: mlx.mlx_array,
@@ -2694,16 +2837,18 @@ fn coopGemmStage2ScatterB256BmImpl(
         break :blk_s2bm bm_tile;
     } else bm_tile;
 
+    const slot_scatter_mode = parseEnvInt("TNX_MOE_S2_SLOT_SCATTER", 0) == 1;
+    const use_slot_scatter = slot_scatter_mode and (m_rows * topk == total_pairs) and (topk >= 1) and (k_dim >= 4) and (@rem(k_dim, 4) == 0);
     const no_atomic_explicit = s2NoAtomicExplicit();
     const allow_no_atomic = if (no_atomic_explicit) |ev| ev else (useS2NoAtomic(m_rows, total_pairs, topk, k_dim) and !s2_direct and bm_s2 == bm_tile);
     const s2_sorted_bm_ok = if (no_atomic_explicit == true) true else (bm_s2 == bm_tile);
-    // An explicit TNX_MOE_S2_NO_ATOMIC=1 (or TNX_MOE_S2_SORTED=1) never falls back to the float-atomic scatter: a call
-    // the sorted scatter cannot take is refused.
-    if (no_atomic_explicit == true and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
-        std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: the sorted scatter was asked for, and it needs M x topk == total_pairs and K a multiple of 4 (M {d}, topk {d}, pairs {d}, K {d})\n", .{ m_rows, topk, total_pairs, k_dim });
+    // Explicit zero-atomic Stage-2 (TNX_MOE_S2_NO_ATOMIC=1, TNX_MOE_S2_SORTED=1, or TNX_MOE_S2_SLOT_SCATTER=1)
+    // never falls back to the float-atomic scatter: a call it cannot take is refused.
+    if ((no_atomic_explicit == true or slot_scatter_mode) and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
+        std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: deterministic scatter needs M x topk == total_pairs and K a multiple of 4 (M {d}, topk {d}, pairs {d}, K {d})\n", .{ m_rows, topk, total_pairs, k_dim });
         return error.TurboNaxSortedScatterRefused;
     }
-    if (allow_no_atomic and m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and s2_sorted_bm_ok) {
+    if (!use_slot_scatter and allow_no_atomic and m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and s2_sorted_bm_ok) {
         const k_s2 = try getStage2SortedKernel();
         const k_inv = try getInvOrdKernel();
         const k_red = if (with_shared) try getScatterRedSharedKernel() else try getScatterRedKernel();
@@ -2840,7 +2985,7 @@ fn coopGemmStage2ScatterB256BmImpl(
     }
 
     var y_f32 = mlx.mlx_array_new();
-    if (!persist_s2 and !s2_direct and s2FastEnabled() and bm_tile <= 64 and inter <= 4096) {
+    if (!use_slot_scatter and !persist_s2 and !s2_direct and s2FastEnabled() and bm_tile <= 64 and inter <= 4096) {
         const kern_fast = try getStage2FastKernel();
         const s2_fast_bm128_req = parseEnvInt("TNX_MOE_S2_FAST_BM128", 0) != 0;
         const use_fast_bm128 = if (opts.force_bm_s2) |fbm|
@@ -2934,7 +3079,7 @@ fn coopGemmStage2ScatterB256BmImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&fout_vec, kern_fast, fin_vec, fcfg, st));
         try mlx.check(mlx.mlx_vector_array_get(&y_f32, fout_vec, 0));
     } else {
-        const kern = try getStage2ScatterKernel();
+        const kern = if (use_slot_scatter) try getStage2SlotScatterKernel() else try getStage2ScatterKernel();
         const grid_exp: c_int = if (persist_s2) @min(e_cnt, max_tiles) else 0;
         const s2_pair: c_int = if (bm_tile == 64 and !persist_s2 and bm_s2 == 64)
             resolvePairFlag("TNX_MOE_S2_PAIR", total_pairs, "TNX_MOE_S2_PAIR_MIN_PAIRS")
@@ -2959,17 +3104,22 @@ fn coopGemmStage2ScatterB256BmImpl(
         const ot_f16_raw = parseEnvInt("TNX_MOE_S2_OT_F16", -1);
         const ot_f16: bool = !s2_direct and ((ot_rows_t == 64 and bn_t == 128) or (ot_f16_raw == 1));
         const tile_x = if (persist_s2) (parseEnvInt("TNX_MOE_S2_TILEX", 1) != 0) else (parseEnvInt("TNX_MOE_S2_TILEX", 0) != 0);
-        const nrep_raw = parseEnvInt("TNX_MOE_S2_NREP", 1);
-        const nrep_cand: c_int = if (nrep_raw == 4) 4 else if (nrep_raw == 2) 2 else 1;
-        const n_rep: c_int = if (!persist_s2 and s2_pair == 1 and tile_x and bm_s2 == 64 and bm_in == 64 and bn_t == 128 and nsg_t == 8 and (s2_direct or ot_rows_t <= 16) and @rem(k_dim, bn_t * nrep_cand) == 0)
-            nrep_cand
-        else
-            1;
         const pt_max_s2: c_int = if (use_ptiles_s2) @min(max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs)) else max_tiles;
         var pt_s2: ?PairTilesOut = if (use_ptiles_s2) try buildPairTiles(tiles, tcount, pt_max_s2, st) else null;
         defer if (pt_s2) |*pt| pt.deinit();
         const tiles_s2 = if (pt_s2) |pt| pt.tiles else tiles;
         const tcount_s2 = if (pt_s2) |pt| pt.count else tcount;
+        const strip_raw = if (use_slot_scatter) parseEnvInt("TNX_MOE_S2_SLOT_STRIP", 0) else 0;
+        const slot_strip: c_int = if (use_slot_scatter and strip_raw >= bn_t and @rem(k_dim, strip_raw) == 0 and @rem(strip_raw, 4) == 0) strip_raw else k_dim;
+        const n_strips: c_int = if (use_slot_scatter) @divExact(k_dim, slot_strip) else 1;
+        const slot_dt: mlx.mlx_dtype = if (use_slot_scatter and parseEnvInt("TNX_MOE_S2_SLOT_F32", 1) == 0) .bfloat16 else .float32;
+        const nrep_raw = parseEnvInt("TNX_MOE_S2_NREP", 1);
+        const nrep_cand: c_int = if (nrep_raw == 4) 4 else if (nrep_raw == 2) 2 else 1;
+        const cur_out_w: c_int = if (use_slot_scatter) slot_strip else k_dim;
+        const n_rep: c_int = if (!persist_s2 and s2_pair == 1 and tile_x and bm_s2 == 64 and bm_in == 64 and bn_t == 128 and nsg_t == 8 and (s2_direct or ot_rows_t <= 16 or (ot_rows_t == 32 and ot_f16)) and @rem(cur_out_w, bn_t * nrep_cand) == 0)
+            nrep_cand
+        else
+            1;
         const key = Stage2ScatterH8CfgKey{
             .m_rows = m_rows,
             .max_tiles = pt_max_s2,
@@ -2992,6 +3142,84 @@ fn coopGemmStage2ScatterB256BmImpl(
             .direct_scatter = s2_direct,
             .n_rep = n_rep,
         };
+        if (use_slot_scatter) {
+            const strips_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(strips_vec);
+            var s_idx: c_int = 0;
+            while (s_idx < n_strips) : (s_idx += 1) {
+                const n_off: c_int = s_idx * slot_strip;
+                const slot_key = Stage2SlotScatterCfgKey{ .base = key, .n_off = n_off, .n_strip = slot_strip, .slot_dt = slot_dt };
+                _ = std.c.pthread_mutex_lock(&g_fused_mu);
+                const kcfg = g_stage2_slot_scatter_cfgs.get(slot_key) orelse blk_scfg: {
+                    const c = mlx.mlx_fast_metal_kernel_config_new();
+                    errdefer {
+                        _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                        _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+                    }
+                    const osh = [_]c_int{ total_pairs, slot_strip };
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, slot_dt));
+                    const n_blocks = @divTrunc(slot_strip + bn_t - 1, bn_t);
+                    const nt_s2: c_int = nsg_t * 32;
+                    const tile_grid_s2: c_int = if (use_ptiles_s2) pt_max_s2 else if (!persist_s2 and bm_s2 < bm_in) max_tiles * @divExact(bm_in, bm_s2) else max_tiles;
+                    if (persist_s2) {
+                        if (tile_x) {
+                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_blocks * nt_s2, grid_exp, 1));
+                        } else {
+                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_exp * nt_s2, n_blocks, 1));
+                        }
+                    } else if (tile_x) {
+                        const n_grid_y: c_int = if (n_rep > 1) @divExact(n_blocks, n_rep) else n_blocks;
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tile_grid_s2 * nt_s2, n_grid_y, 1));
+                    } else {
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_blocks * nt_s2, tile_grid_s2, 1));
+                    }
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt_s2, 1, 1));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OFF", n_off));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_STRIP", slot_strip));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SC_T", sc_dt));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ORD_T", ord_dt));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SLOT_T", slot_dt));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM_T", bm_s2));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM_IN", bm_in));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN_T", bn_t));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG_T", nsg_t));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_ROWS_T", ot_rows_t));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_F16_T", @intFromBool(ot_f16)));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_X", @intFromBool(tile_x)));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EXPERT_PERSIST", @intFromBool(persist_s2)));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "COALESCE_TILES", @intFromBool(s2_coalesce)));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_PAIR_T", s2_pair));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIRECT_SCATTER_T", @intFromBool(s2_direct)));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_REP_T", n_rep));
+                    try g_stage2_slot_scatter_cfgs.put(std.heap.c_allocator, slot_key, c);
+                    break :blk_scfg c;
+                };
+                _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+                const ins = [_]mlx.mlx_array{ act_q, w_dn, act_s, ws_dn, tiles_s2, tcount_s2, order, scores };
+                const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+                defer _ = mlx.mlx_vector_array_free(in_vec);
+                var out_vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(out_vec);
+                try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, kcfg, st));
+                var y_slots = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_slots);
+                try mlx.check(mlx.mlx_vector_array_get(&y_slots, out_vec, 0));
+
+                const strip_out = try reduceSlotScatter(y_slots, shared_down_opt, gate_opt, m_rows, slot_strip, k_dim, n_off, topk, out_dt, st);
+                if (n_strips == 1) {
+                    return strip_out;
+                }
+                defer _ = mlx.mlx_array_free(strip_out);
+                try mlx.check(mlx.mlx_vector_array_append_value(strips_vec, strip_out));
+            }
+            var y_full = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(y_full);
+            try mlx.check(mlx.mlx_concatenate_axis(&y_full, strips_vec, 1, st));
+            return y_full;
+        }
         _ = std.c.pthread_mutex_lock(&g_fused_mu);
         const kcfg = g_stage2_scatter_h8_cfgs.get(key) orelse blk_cfg: {
             const c = mlx.mlx_fast_metal_kernel_config_new();

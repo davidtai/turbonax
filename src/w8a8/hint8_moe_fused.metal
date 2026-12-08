@@ -597,6 +597,35 @@ if constexpr (MAP != 0) {
 
 #elif FUSED_MOE_MODE == 2
 
+#ifndef SLOT_SCATTER
+#define SLOT_SCATTER 0
+#endif
+
+#if SLOT_SCATTER != 0
+#define TNX_M2_OUT_W N_STRIP
+#define TNX_M2_W_OFF N_OFF
+#define TNX_M2_PAIR_TO_ROW(P_) (P_)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]))
+#define TNX_M2_Y_PTR_T device SLOT_T*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      *(PTR_) = SLOT_T(RAW_VAL_);                                                                                \
+    }                                                                                                            \
+  } while (0)
+#else
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_float*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    const float fv_ = (HOVER_) ? TNX_NAN : (RAW_VAL_);                                                           \
+    atomic_fetch_add_explicit((PTR_), fv_, memory_order_relaxed);                                                \
+  } while (0)
+#endif
+
 using namespace mpp::tensor_ops;
 constexpr int BM = BM_T, BN = BN_T, NSG = NSG_T, NT = 32 * NSG, FG = 256, KG = K_IN / FG, CAP = (BM * BN) / NT;
 constexpr int OT_ROWS = OT_ROWS_T;
@@ -619,7 +648,7 @@ static_assert(TILE_PAIR == 1 || (TILE_PAIR == 2 && BM == 64 && BM_IN == 64 && EX
 static_assert(DIRECT_SCATTER == 0 || DIRECT_SCATTER == 1, "invalid Stage-2 DIRECT_SCATTER_T");
 static_assert(DIRECT_SCATTER != 0 || (NSG * BN) % (OT_ROWS * 32) == 0 || (NSG < OT_ROWS && (BN % 32) == 0), "invalid Stage-2 scatter mapping");
 static_assert(N_REP == 1 || N_REP == 2 || N_REP == 4, "invalid Stage-2 N_REP_T");
-static_assert(N_REP == 1 || (EXPERT_PERSIST == 0 && TILE_PAIR == 1 && TILE_X != 0 && BM == 64 && BM_IN == 64 && BN == 128 && NSG == 8 && (N_OUT % (BN * N_REP)) == 0), "invalid Stage-2 N_REP_T config");
+static_assert(N_REP == 1 || (EXPERT_PERSIST == 0 && TILE_PAIR == 1 && TILE_X != 0 && BM == 64 && BM_IN == 64 && BN == 128 && NSG == 8 && ((TNX_M2_OUT_W) % (BN * N_REP)) == 0), "invalid Stage-2 N_REP_T config");
 constexpr int OT_BYTES = (DIRECT_SCATTER != 0) ? 0 : (OT_ROWS * OTP * OT_ELEM_BYTES);
 constexpr int EP_META = TILE_PAIR * BM * 8;
 constexpr int EP_BYTES = OT_BYTES + EP_META;
@@ -663,8 +692,7 @@ static_assert(N_REP == 1 || SMEM <= 16384, "Stage-2 N_REP_T SMEM exceeds 16 KB")
         if (r_c_ < (T_ROWS_) && ((N_ALIGN_) || n_c_ < (N_LIVE_))) {                                              \
           const int tok_ = (TOK_T_)[(META_BASE_) + r_c_];                                                        \
           if (tok_ >= 0 && tok_ < m_rows) {                                                                      \
-            const float val_ = hover ? TNX_NAN : ((ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_]);                    \
-            atomic_fetch_add_explicit(&Y[size_t(tok_) * size_t(N_OUT) + size_t(n0 + n_c_)], val_, memory_order_relaxed); \
+            TNX_M2_ATOMIC_SCATTER(&Y[size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_)], (ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_], hover); \
           }                                                                                                      \
         }                                                                                                        \
       }                                                                                                          \
@@ -674,8 +702,7 @@ static_assert(N_REP == 1 || SMEM <= 16384, "Stage-2 N_REP_T SMEM exceeds 16 KB")
         if (r_c_ < (T_ROWS_) && ((N_ALIGN_) || n_c_ < (N_LIVE_))) {                                              \
           const int tok_ = (TOK_T_)[(META_BASE_) + r_c_];                                                        \
           if (tok_ >= 0 && tok_ < m_rows) {                                                                      \
-            const float val_ = hover ? TNX_NAN : ((ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_]);                    \
-            atomic_fetch_add_explicit(&Y[size_t(tok_) * size_t(N_OUT) + size_t(n0 + n_c_)], val_, memory_order_relaxed); \
+            TNX_M2_ATOMIC_SCATTER(&Y[size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_)], (ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_], hover); \
           }                                                                                                      \
         }                                                                                                        \
       }                                                                                                          \
@@ -692,16 +719,16 @@ if constexpr (EXPERT_PERSIST != 0) {
   const uint nblk = (TILE_X != 0) ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
   const uint exp_slot = (TILE_X != 0) ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
   const int n0 = int(nblk) * BN;
-  if (tc == 0u || n0 >= N_OUT) return;
-  const int n_live = min(BN, N_OUT - n0);
+  if (tc == 0u || n0 >= TNX_M2_OUT_W) return;
+  const int n_live = min(BN, TNX_M2_OUT_W - n0);
 
   TNX_FIND_EXPERT_TILE_RANGE(TILES, tc, exp_slot, tid, sgid, lane, NT, NSG, smem, t_lo, t_hi);
   if (t_lo >= t_hi) return;
 
   const uint ex = ((const device uint4*)TILES)[t_lo].y;
   const size_t xs_rows = size_t(ACT_S_shape[1]);
-  const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(KG);
-  const int m_rows = int(ORDER_shape[0]) / TOPK;
+  const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(KG);
+  const int m_rows = TNX_M2_ROW_LIM;
 
   threadgroup float* ws_t = (threadgroup float*)smem;
   threadgroup uchar* scratch = smem + WS_BYTES;
@@ -717,7 +744,7 @@ if constexpr (EXPERT_PERSIST != 0) {
   }
 
   tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tW(
-      (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(K_IN),
+      (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(K_IN),
       dextents<int32_t, 2>(K_IN, n_live),
       array<int32_t, 2>({1, K_IN}));
 
@@ -819,7 +846,7 @@ if constexpr (EXPERT_PERSIST != 0) {
     threadgroup float* wt_t = (threadgroup float*)(scratch + OT_BYTES + BM * 4);
     if (int(tid) < tile_rows) {
       const int orig_pair = int(ORDER[row_start + int(tid)]);
-      tok_t[tid] = orig_pair / TOPK;
+      tok_t[tid] = TNX_M2_PAIR_TO_ROW(orig_pair);
       wt_t[tid] = float(SCORES[orig_pair]);
     }
 
@@ -856,13 +883,12 @@ if constexpr (EXPERT_PERSIST != 0) {
           const int tok = tok_t[row];
           const float w_row = wt_t[row];
           if (tok >= 0 && tok < m_rows) {
-            const size_t y_base = size_t(tok) * size_t(N_OUT) + size_t(n0);
+            const size_t y_base = size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0);
             #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = col_base_sg + chunk * 32 + int(lane);
               if (col_local < n_live) {
-                const float val = hover ? TNX_NAN : (float(ot[lr * OTP + col_local]) * w_row);
-                atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+                TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
               }
             }
           }
@@ -878,13 +904,12 @@ if constexpr (EXPERT_PERSIST != 0) {
           const int tok = tok_t[row];
           const float w_row = wt_t[row];
           if (tok >= 0 && tok < m_rows) {
-            const size_t y_base = size_t(tok) * size_t(N_OUT) + size_t(n0);
+            const size_t y_base = size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0);
             #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = chunk * 32 + int(lane);
               if (col_local < n_live) {
-                const float val = hover ? TNX_NAN : (float(ot[lr * OTP + col_local]) * w_row);
-                atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+                TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
               }
             }
           }
@@ -903,14 +928,14 @@ const uint ex = td.y;
 const int tr0 = int(td.z);
 const int tr1 = int(td.w);
 const int n0 = int((TILE_X != 0) ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * BN;
-if (n0 >= N_OUT || tr0 <= 0) return;
+if (n0 >= TNX_M2_OUT_W || tr0 <= 0) return;
 
-constexpr bool N_ALIGNED = (N_OUT % BN) == 0;
-const int n_live = N_ALIGNED ? BN : min(BN, N_OUT - n0);
+constexpr bool N_ALIGNED = (TNX_M2_OUT_W % BN) == 0;
+const int n_live = N_ALIGNED ? BN : min(BN, TNX_M2_OUT_W - n0);
 const bool has_t1 = (tr1 > 0);
 const int row_s1 = row_s0 + BM;
 const size_t xs_rows = size_t(ACT_S_shape[1]);
-const int m_rows = int(ORDER_shape[0]) / TOPK;
+const int m_rows = TNX_M2_ROW_LIM;
 
 threadgroup float* xs0_t = (threadgroup float*)smem;
 threadgroup float* xs1_t = xs0_t + BM * KG;
@@ -944,13 +969,13 @@ if constexpr (USE_SC_SMEM) {
   }
   if constexpr (KG == 2 && N_ALIGNED && BN <= NT) {
     if (int(tid) < BN) {
-      const float2 wv = *(const device float2*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0 + int(tid))) * 2u);
+      const float2 wv = *(const device float2*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + int(tid))) * 2u);
       ws_t[tid] = wv.x;
       ws_t[BN + tid] = wv.y;
     }
   } else if constexpr (KG == 4 && N_ALIGNED && BN <= NT) {
     if (int(tid) < BN) {
-      const float4 wv = *(const device float4*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0 + int(tid))) * 4u);
+      const float4 wv = *(const device float4*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + int(tid))) * 4u);
       ws_t[tid] = wv.x;
       ws_t[BN + tid] = wv.y;
       ws_t[2 * BN + tid] = wv.z;
@@ -961,26 +986,26 @@ if constexpr (USE_SC_SMEM) {
       const int col_local = int(i) / KG;
       const int g_idx = int(i) % KG;
       ws_t[g_idx * BN + col_local] = (N_ALIGNED || col_local < n_live)
-          ? WS_DN[(size_t(ex) * size_t(N_OUT) + size_t(n0 + col_local)) * size_t(KG) + size_t(g_idx)]
+          ? WS_DN[(size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + col_local)) * size_t(KG) + size_t(g_idx)]
           : 0.0f;
     }
   }
   if constexpr (NONOVERLAP_META) {
     if (int(tid) < tr0) {
       const int orig_pair0 = int(ORDER[row_s0 + int(tid)]);
-      tok_t[tid] = orig_pair0 / TOPK;
+      tok_t[tid] = TNX_M2_PAIR_TO_ROW(orig_pair0);
       wt_t[tid] = float(SCORES[orig_pair0]);
     }
     if (has_t1 && int(tid) < tr1) {
       const int orig_pair1 = int(ORDER[row_s1 + int(tid)]);
-      tok_t[BM + tid] = orig_pair1 / TOPK;
+      tok_t[BM + tid] = TNX_M2_PAIR_TO_ROW(orig_pair1);
       wt_t[BM + tid] = float(SCORES[orig_pair1]);
     }
   }
 }
 
 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tW(
-    (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(K_IN),
+    (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(K_IN),
     dextents<int32_t, 2>(K_IN, N_ALIGNED ? BN : n_live),
     array<int32_t, 2>({1, K_IN}));
 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tX0(
@@ -1004,7 +1029,7 @@ if constexpr (USE_SC_SMEM) {
 
 float acc0[CAP];
 float acc1[CAP];
-const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(KG);
+const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(KG);
 if constexpr (KG == 2 && USE_SC_SMEM) {
   auto sb0 = tW.template slice<FG, BN>(0, 0);
   auto sa00 = tX0.template slice<FG, BM>(0, 0);
@@ -1178,12 +1203,12 @@ threadgroup ot_t* ot = (threadgroup ot_t*)smem;
 if constexpr (!NONOVERLAP_META) {
   if (int(tid) < tr0) {
     const int orig_pair0 = int(ORDER[row_s0 + int(tid)]);
-    tok_t[tid] = orig_pair0 / TOPK;
+    tok_t[tid] = TNX_M2_PAIR_TO_ROW(orig_pair0);
     wt_t[tid] = float(SCORES[orig_pair0]);
   }
   if (has_t1 && int(tid) < tr1) {
     const int orig_pair1 = int(ORDER[row_s1 + int(tid)]);
-    tok_t[BM + tid] = orig_pair1 / TOPK;
+    tok_t[BM + tid] = TNX_M2_PAIR_TO_ROW(orig_pair1);
     wt_t[BM + tid] = float(SCORES[orig_pair1]);
   }
   if constexpr (DIRECT_SCATTER != 0) {
@@ -1230,13 +1255,33 @@ for (int p = 0; p < n_sub; ++p) {
         const int tok = tok_t[meta_off + row];
         const float w_row = wt_t[meta_off + row];
         if (tok >= 0 && tok < m_rows) {
-          const size_t y_base = size_t(tok) * size_t(N_OUT) + size_t(n0);
-          #pragma clang loop unroll(full)
-          for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-            const int col_local = col_base_sg + chunk * 32 + int(lane);
-            if (N_ALIGNED || col_local < n_live) {
-              const float val = hover ? TNX_NAN : (float(ot[lr * OTP + col_local]) * w_row);
-              atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+          const size_t y_base = size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0);
+#if SLOT_SCATTER != 0
+          if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && COLS_PER_SG == 128) {
+            if (!hover) {
+              const int col4 = col_base_sg + int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              const vec<SLOT_T, 4> vv = vec<SLOT_T, 4>(
+                  SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
+                  SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
+              *(device uint2*)(&Y[y_base + size_t(col4)]) = as_type<uint2>(vv);
+            }
+          } else if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && COLS_PER_SG == 64) {
+            if (!hover) {
+              const int col2 = col_base_sg + int(lane) * 2;
+              const threadgroup ot_t* src = ot + lr * OTP + col2;
+              const vec<SLOT_T, 2> vv = vec<SLOT_T, 2>(SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row));
+              *(device uint*)(&Y[y_base + size_t(col2)]) = as_type<uint>(vv);
+            }
+          } else
+#endif
+          {
+            #pragma clang loop unroll(full)
+            for (int chunk = 0; chunk < CHUNKS; ++chunk) {
+              const int col_local = col_base_sg + chunk * 32 + int(lane);
+              if (N_ALIGNED || col_local < n_live) {
+                TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
+              }
             }
           }
         }
@@ -1252,13 +1297,26 @@ for (int p = 0; p < n_sub; ++p) {
         const int tok = tok_t[meta_off + row];
         const float w_row = wt_t[meta_off + row];
         if (tok >= 0 && tok < m_rows) {
-          const size_t y_base = size_t(tok) * size_t(N_OUT) + size_t(n0);
-          #pragma clang loop unroll(full)
-          for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-            const int col_local = chunk * 32 + int(lane);
-            if (N_ALIGNED || col_local < n_live) {
-              const float val = hover ? TNX_NAN : (float(ot[lr * OTP + col_local]) * w_row);
-              atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+          const size_t y_base = size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0);
+#if SLOT_SCATTER != 0
+          if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && BN == 128) {
+            if (!hover) {
+              const int col4 = int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              const vec<SLOT_T, 4> vv = vec<SLOT_T, 4>(
+                  SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
+                  SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
+              *(device uint2*)(&Y[y_base + size_t(col4)]) = as_type<uint2>(vv);
+            }
+          } else
+#endif
+          {
+            #pragma clang loop unroll(full)
+            for (int chunk = 0; chunk < CHUNKS; ++chunk) {
+              const int col_local = chunk * 32 + int(lane);
+              if (N_ALIGNED || col_local < n_live) {
+                TNX_M2_ATOMIC_SCATTER(&Y[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
+              }
             }
           }
         }
@@ -1279,10 +1337,10 @@ const int row_start = int(td.x) + sub_off;
 const uint ex = td.y;
 const int tile_rows = min(BM, int(td.z + td.w) - sub_off);
 const int n_blk_base = int((TILE_X != 0) ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
-if (n_blk_base * N_REP * BN >= N_OUT || tile_rows <= 0) return;
+if (n_blk_base * N_REP * BN >= TNX_M2_OUT_W || tile_rows <= 0) return;
 
-constexpr bool N_ALIGNED = (N_OUT % BN) == 0;
-const int m_rows = int(ORDER_shape[0]) / TOPK;
+constexpr bool N_ALIGNED = (TNX_M2_OUT_W % BN) == 0;
+const int m_rows = TNX_M2_ROW_LIM;
 
 threadgroup float* xs_t = (N_REP > 1) ? (threadgroup float*)(smem + NREP_XS_OFF) : (threadgroup float*)smem;
 threadgroup float* ws_t = (N_REP > 1) ? (threadgroup float*)smem : (xs_t + BM * KG);
@@ -1309,7 +1367,7 @@ if constexpr (USE_SC_SMEM) {
 if constexpr (NONOVERLAP_META) {
   if (int(tid) < tile_rows) {
     const int orig_pair = int(ORDER[row_start + int(tid)]);
-    tok_t[tid] = orig_pair / TOPK;
+    tok_t[tid] = TNX_M2_PAIR_TO_ROW(orig_pair);
     wt_t[tid] = float(SCORES[orig_pair]);
   }
   if constexpr (N_REP > 1 && !USE_SC_SMEM) {
@@ -1336,9 +1394,9 @@ const bool hfull = (hm == TNX_FULL_MASK(CAP));
 for (int n_rep = 0; n_rep < N_REP; ++n_rep) {
   const int n0 = (n_blk_base * N_REP + n_rep) * BN;
   if constexpr (!N_ALIGNED) {
-    if (n0 >= N_OUT) break;
+    if (n0 >= TNX_M2_OUT_W) break;
   }
-  const int n_live = N_ALIGNED ? BN : min(BN, N_OUT - n0);
+  const int n_live = N_ALIGNED ? BN : min(BN, TNX_M2_OUT_W - n0);
 
   if constexpr (USE_SC_SMEM) {
     if constexpr (N_REP > 1) {
@@ -1346,13 +1404,13 @@ for (int n_rep = 0; n_rep < N_REP; ++n_rep) {
     }
     if constexpr (KG == 2 && N_ALIGNED && BN <= NT) {
       if (int(tid) < BN) {
-        const float2 wv = *(const device float2*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0 + int(tid))) * 2u);
+        const float2 wv = *(const device float2*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + int(tid))) * 2u);
         ws_t[tid] = wv.x;
         ws_t[BN + tid] = wv.y;
       }
     } else if constexpr (KG == 4 && N_ALIGNED && BN <= NT) {
       if (int(tid) < BN) {
-        const float4 wv = *(const device float4*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0 + int(tid))) * 4u);
+        const float4 wv = *(const device float4*)(WS_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + int(tid))) * 4u);
         ws_t[tid] = wv.x;
         ws_t[BN + tid] = wv.y;
         ws_t[2 * BN + tid] = wv.z;
@@ -1363,7 +1421,7 @@ for (int n_rep = 0; n_rep < N_REP; ++n_rep) {
         const int col_local = int(i) / KG;
         const int g_idx = int(i) % KG;
         ws_t[g_idx * BN + col_local] = (N_ALIGNED || col_local < n_live)
-            ? WS_DN[(size_t(ex) * size_t(N_OUT) + size_t(n0 + col_local)) * size_t(KG) + size_t(g_idx)]
+            ? WS_DN[(size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0 + col_local)) * size_t(KG) + size_t(g_idx)]
             : 0.0f;
       }
     }
@@ -1371,13 +1429,13 @@ for (int n_rep = 0; n_rep < N_REP; ++n_rep) {
   }
 
   tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tW(
-      (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(K_IN),
+      (device int8_t*)W_DN + (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(K_IN),
       dextents<int32_t, 2>(K_IN, N_ALIGNED ? BN : n_live),
       array<int32_t, 2>({1, K_IN}));
 
   float acc[CAP];
 
-const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(n0)) * size_t(KG);
+const size_t ws_base = (size_t(ex) * size_t(N_OUT) + size_t(TNX_M2_W_OFF + n0)) * size_t(KG);
 if constexpr (KG == 2 && USE_SC_SMEM) {
   auto sa0 = tX.template slice<FG, BM>(0, 0);
   auto sb0 = tW.template slice<FG, BN>(0, 0);
@@ -1495,7 +1553,7 @@ threadgroup ot_t* ot = (threadgroup ot_t*)smem;
 if constexpr (!NONOVERLAP_META) {
   if (int(tid) < tile_rows) {
     const int orig_pair = int(ORDER[row_start + int(tid)]);
-    tok_t[tid] = orig_pair / TOPK;
+    tok_t[tid] = TNX_M2_PAIR_TO_ROW(orig_pair);
     wt_t[tid] = float(SCORES[orig_pair]);
   }
   if constexpr (DIRECT_SCATTER != 0) {
@@ -1536,22 +1594,33 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
         const int tok = tok_t[row];
         if (tok >= 0 && tok < m_rows) {
           const float w_row = wt_t[row];
-          const threadgroup ot_t* ot_row = ot + lr * OTP + col_base_sg + int(lane);
-          device atomic_float* y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0 + col_base_sg) + size_t(lane)];
-          if (!hover) {
-#pragma clang loop unroll(full)
-            for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-              const int col_local = col_base_sg + chunk * 32 + int(lane);
-              if (N_ALIGNED || col_local < n_live) {
-                atomic_fetch_add_explicit(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, memory_order_relaxed);
-              }
+#if SLOT_SCATTER != 0
+          if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && COLS_PER_SG == 128) {
+            if (!hover) {
+              const int col4 = col_base_sg + int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              const vec<SLOT_T, 4> vv = vec<SLOT_T, 4>(
+                  SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
+                  SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
+              *(device uint2*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col4)]) = as_type<uint2>(vv);
             }
-          } else {
+          } else if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && COLS_PER_SG == 64) {
+            if (!hover) {
+              const int col2 = col_base_sg + int(lane) * 2;
+              const threadgroup ot_t* src = ot + lr * OTP + col2;
+              const vec<SLOT_T, 2> vv = vec<SLOT_T, 2>(SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row));
+              *(device uint*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col2)]) = as_type<uint>(vv);
+            }
+          } else
+#endif
+          {
+            const threadgroup ot_t* ot_row = ot + lr * OTP + col_base_sg + int(lane);
+            TNX_M2_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col_base_sg) + size_t(lane)];
 #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = col_base_sg + chunk * 32 + int(lane);
               if (N_ALIGNED || col_local < n_live) {
-                atomic_fetch_add_explicit(&y_ptr[chunk * 32], TNX_NAN, memory_order_relaxed);
+                TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
               }
             }
           }
@@ -1569,22 +1638,26 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
           const int tok = tok_t[row];
           if (tok >= 0 && tok < m_rows) {
             const float w_row = wt_t[row];
-            const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
-            device atomic_float* y_ptr = &Y[size_t(tok) * size_t(N_OUT) + size_t(n0) + size_t(lane)];
-            if (!hover) {
-#pragma clang loop unroll(full)
-              for (int chunk = 0; chunk < CHUNKS; ++chunk) {
-                const int col_local = chunk * 32 + int(lane);
-                if (N_ALIGNED || col_local < n_live) {
-                  atomic_fetch_add_explicit(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, memory_order_relaxed);
-                }
+#if SLOT_SCATTER != 0
+            if constexpr (sizeof(SLOT_T) == 2 && N_ALIGNED && BN == 128) {
+              if (!hover) {
+                const int col4 = int(lane) * 4;
+                const threadgroup ot_t* src = ot + lr * OTP + col4;
+                const vec<SLOT_T, 4> vv = vec<SLOT_T, 4>(
+                    SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
+                    SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
+                *(device uint2*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col4)]) = as_type<uint2>(vv);
               }
-            } else {
+            } else
+#endif
+            {
+              const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
+              TNX_M2_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0) + size_t(lane)];
 #pragma clang loop unroll(full)
               for (int chunk = 0; chunk < CHUNKS; ++chunk) {
                 const int col_local = chunk * 32 + int(lane);
                 if (N_ALIGNED || col_local < n_live) {
-                  atomic_fetch_add_explicit(&y_ptr[chunk * 32], TNX_NAN, memory_order_relaxed);
+                  TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
                 }
               }
             }
@@ -1598,6 +1671,12 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
 }
 }
 #undef TNX_M2_DIRECT_SCATTER
+#undef TNX_M2_Y_PTR_T
+#undef TNX_M2_ATOMIC_SCATTER
+#undef TNX_M2_OUT_W
+#undef TNX_M2_W_OFF
+#undef TNX_M2_PAIR_TO_ROW
+#undef TNX_M2_ROW_LIM
 
 #elif FUSED_MOE_MODE == 3
 
@@ -9142,6 +9221,97 @@ if constexpr (ROWS_SG == 2) {
     if (lane == 0u) {
       Y1[size_t(pair) * size_t(N_OUT) + size_t(n)] = OT(total);
     }
+  }
+}
+
+#elif FUSED_MOE_MODE == 44
+
+// Deterministic fixed-order reduction of lossless MoE Stage-2 slot outputs [M * TOPK, K_STRIP]
+// with optional fused shared-expert sigmoid-gated residual add:
+//   Y[row, col] = OUT_T(sum_{s=0..TOPK-1} float(Y_SLOTS[(row * TOPK + s) * K_STRIP + col])
+//                       [+ float(SHARED[row * K_FULL + N_OFF + col]) * sigmoid(float(GATE[row]))])
+#ifndef WITH_SHARED
+#define WITH_SHARED 0
+#endif
+
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(M_ROWS)) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_STRIP)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t k_stride = size_t(K_STRIP);
+const size_t row_slot_base = size_t(row) * size_t(TOPK) * k_stride + col_off;
+
+if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
+  float4 f0 = float4(0.0f);
+  float4 f1 = float4(0.0f);
+  float4 f2 = float4(0.0f);
+  float4 f3 = float4(0.0f);
+#pragma clang loop unroll(full)
+  for (int s = 0; s < TOPK; ++s) {
+    const device SLOT_T* p = Y_SLOTS + row_slot_base + size_t(s) * k_stride;
+    const uint4 u0 = *(const device uint4*)(p);
+    const uint4 u1 = *(const device uint4*)(p + 8u);
+    f0 += float4(as_type<vec<SLOT_T, 4>>(u0.xy));
+    f1 += float4(as_type<vec<SLOT_T, 4>>(u0.zw));
+    f2 += float4(as_type<vec<SLOT_T, 4>>(u1.xy));
+    f3 += float4(as_type<vec<SLOT_T, 4>>(u1.zw));
+  }
+#if WITH_SHARED != 0
+  const size_t sh_base = size_t(row) * size_t(K_FULL) + size_t(N_OFF) + col_off;
+  if constexpr (sizeof(SH_T) == 2) {
+    const device SH_T* sp = SHARED + sh_base;
+    const uint4 su0 = *(const device uint4*)(sp);
+    const uint4 su1 = *(const device uint4*)(sp + 8u);
+    f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su0.xy)), float4(sg), f0);
+    f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su0.zw)), float4(sg), f1);
+    f2 = metal::fma(float4(as_type<vec<SH_T, 4>>(su1.xy)), float4(sg), f2);
+    f3 = metal::fma(float4(as_type<vec<SH_T, 4>>(su1.zw)), float4(sg), f3);
+  } else {
+    const device vec<SH_T, 4>* sp = (const device vec<SH_T, 4>*)(SHARED + sh_base);
+    f0 = metal::fma(float4(sp[0]), float4(sg), f0);
+    f1 = metal::fma(float4(sp[1]), float4(sg), f1);
+    f2 = metal::fma(float4(sp[2]), float4(sg), f2);
+    f3 = metal::fma(float4(sp[3]), float4(sg), f3);
+  }
+#endif
+  const size_t out_base = size_t(row) * k_stride + col_off;
+  *(device uint4*)(Y + out_base) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+  *(device uint4*)(Y + out_base + 8u) = uint4(as_type<uint2>(vec<OUT_T, 4>(f2)), as_type<uint2>(vec<OUT_T, 4>(f3)));
+} else {
+  float4 f0 = float4(0.0f);
+  float4 f1 = float4(0.0f);
+#pragma clang loop unroll(full)
+  for (int s = 0; s < TOPK; ++s) {
+    const device SLOT_T* p = Y_SLOTS + row_slot_base + size_t(s) * k_stride;
+    const vec<SLOT_T, 4> v0 = *(const device vec<SLOT_T, 4>*)(p);
+    f0 += float4(v0);
+    if constexpr (VEC_W == 8) {
+      const vec<SLOT_T, 4> v1 = *(const device vec<SLOT_T, 4>*)(p + 4u);
+      f1 += float4(v1);
+    }
+  }
+
+#if WITH_SHARED != 0
+  const size_t sh_base = size_t(row) * size_t(K_FULL) + size_t(N_OFF) + col_off;
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + sh_base);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + sh_base + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+#endif
+
+  const size_t out_base = size_t(row) * k_stride + col_off;
+  *(device vec<OUT_T, 4>*)(Y + out_base) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + out_base + 4u) = vec<OUT_T, 4>(f1);
   }
 }
 
