@@ -50,6 +50,24 @@ pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
 /// pass (src/w8a8/hint8_convert.zig).
 pub const hint8_convert = @import("w8a8/hint8_convert.zig");
+/// HINT8 3D MoE kernels: the prefill cooperative NAX GEMM and the decode gather-GEMV (src/w8a8/hint8_moe.zig).
+pub const hint8_moe = @import("w8a8/hint8_moe.zig");
+/// Fused BF16 3D MoE decode gather-GEMV kernels (`M = 1..4`, Stage 1 + SwiGLU and the Stage 2 weighted sum)
+/// (src/w8a8/bf16_moe.zig).
+pub const bf16_moe = @import("w8a8/bf16_moe.zig");
+/// Fused HINT8 MoE prefill (Stage 1 SwiGLU + H256 quantizer, Stage 2 scatter-reduce) and the multi-row decode GEMVs
+/// (src/w8a8/hint8_moe_fused.zig).
+pub const hint8_moe_fused = @import("w8a8/hint8_moe_fused.zig");
+/// The hardware NAX W8A16 GEMV over `I8-H256-B256F` weights (`M = 1..16`) (src/w8a8/hint8_w8a16_b256.zig).
+pub const hint8_w8a16_b256 = @import("w8a8/hint8_w8a16_b256.zig");
+/// HINT4L 4-bit LUT MoE kernels (`L4G16`, `L4G16-M8`, `L4G32`) (src/hint4l/).
+pub const hint4l = @import("hint4l/hint4l.zig");
+/// Qwen4's fused kernels: the 4-stream hyper-connections, the GDN and attention H256 epilogues, the per-layer
+/// embedding and the GDN chunked prefill (src/qwen4/).
+pub const qwen4 = @import("qwen4/qwen4.zig");
+/// Query-sparse attention (QSA): the fused block score, the radix top-k select, and the sparse prefill and decode
+/// gather SDPA (src/attention/qsa.zig).
+pub const qsa = @import("attention/qsa.zig");
 /// The `hint8-rf` pack (README "The hint8-rf pack"), MLX-free: its reader (`rf`), safetensors files (`files`), writer
 /// (`writer`) and the retrofit sources' dequantize (`retrofit`) (src/pack/).
 pub const pack = struct {
