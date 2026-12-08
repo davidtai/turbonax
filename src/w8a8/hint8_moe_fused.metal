@@ -1273,6 +1273,21 @@ for (int p = 0; p < n_sub; ++p) {
               const vec<SLOT_T, 2> vv = vec<SLOT_T, 2>(SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row));
               *(device uint*)(&Y[y_base + size_t(col2)]) = as_type<uint>(vv);
             }
+          } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && COLS_PER_SG == 128) {
+            if (!hover) {
+              const int col4 = col_base_sg + int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              *(device float4*)(&Y[y_base + size_t(col4)]) = float4(
+                  float(src[0]) * w_row, float(src[1]) * w_row,
+                  float(src[2]) * w_row, float(src[3]) * w_row);
+            }
+          } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && COLS_PER_SG == 64) {
+            if (!hover) {
+              const int col2 = col_base_sg + int(lane) * 2;
+              const threadgroup ot_t* src = ot + lr * OTP + col2;
+              *(device float2*)(&Y[y_base + size_t(col2)]) = float2(
+                  float(src[0]) * w_row, float(src[1]) * w_row);
+            }
           } else
 #endif
           {
@@ -1307,6 +1322,14 @@ for (int p = 0; p < n_sub; ++p) {
                   SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
                   SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
               *(device uint2*)(&Y[y_base + size_t(col4)]) = as_type<uint2>(vv);
+            }
+          } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && BN == 128) {
+            if (!hover) {
+              const int col4 = int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              *(device float4*)(&Y[y_base + size_t(col4)]) = float4(
+                  float(src[0]) * w_row, float(src[1]) * w_row,
+                  float(src[2]) * w_row, float(src[3]) * w_row);
             }
           } else
 #endif
@@ -1611,6 +1634,21 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
               const vec<SLOT_T, 2> vv = vec<SLOT_T, 2>(SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row));
               *(device uint*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col2)]) = as_type<uint>(vv);
             }
+          } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && COLS_PER_SG == 128) {
+            if (!hover) {
+              const int col4 = col_base_sg + int(lane) * 4;
+              const threadgroup ot_t* src = ot + lr * OTP + col4;
+              *(device float4*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col4)]) = float4(
+                  float(src[0]) * w_row, float(src[1]) * w_row,
+                  float(src[2]) * w_row, float(src[3]) * w_row);
+            }
+          } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && COLS_PER_SG == 64) {
+            if (!hover) {
+              const int col2 = col_base_sg + int(lane) * 2;
+              const threadgroup ot_t* src = ot + lr * OTP + col2;
+              *(device float2*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col2)]) = float2(
+                  float(src[0]) * w_row, float(src[1]) * w_row);
+            }
           } else
 #endif
           {
@@ -1647,6 +1685,14 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
                     SLOT_T(float(src[0]) * w_row), SLOT_T(float(src[1]) * w_row),
                     SLOT_T(float(src[2]) * w_row), SLOT_T(float(src[3]) * w_row));
                 *(device uint2*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col4)]) = as_type<uint2>(vv);
+              }
+            } else if constexpr (sizeof(SLOT_T) == 4 && N_ALIGNED && BN == 128) {
+              if (!hover) {
+                const int col4 = int(lane) * 4;
+                const threadgroup ot_t* src = ot + lr * OTP + col4;
+                *(device float4*)(&Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0 + col4)]) = float4(
+                    float(src[0]) * w_row, float(src[1]) * w_row,
+                    float(src[2]) * w_row, float(src[3]) * w_row);
               }
             } else
 #endif
@@ -9300,18 +9346,28 @@ if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
 
 #if WITH_SHARED != 0
   const size_t sh_base = size_t(row) * size_t(K_FULL) + size_t(N_OFF) + col_off;
-  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + sh_base);
-  f0 = metal::fma(float4(s0), float4(sg), f0);
-  if constexpr (VEC_W == 8) {
-    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + sh_base + 4u);
-    f1 = metal::fma(float4(s1), float4(sg), f1);
+  if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+    const uint4 su = *(const device uint4*)(SHARED + sh_base);
+    f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+    f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+  } else {
+    const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + sh_base);
+    f0 = metal::fma(float4(s0), float4(sg), f0);
+    if constexpr (VEC_W == 8) {
+      const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + sh_base + 4u);
+      f1 = metal::fma(float4(s1), float4(sg), f1);
+    }
   }
 #endif
 
   const size_t out_base = size_t(row) * k_stride + col_off;
-  *(device vec<OUT_T, 4>*)(Y + out_base) = vec<OUT_T, 4>(f0);
-  if constexpr (VEC_W == 8) {
-    *(device vec<OUT_T, 4>*)(Y + out_base + 4u) = vec<OUT_T, 4>(f1);
+  if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+    *(device uint4*)(Y + out_base) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+  } else {
+    *(device vec<OUT_T, 4>*)(Y + out_base) = vec<OUT_T, 4>(f0);
+    if constexpr (VEC_W == 8) {
+      *(device vec<OUT_T, 4>*)(Y + out_base + 4u) = vec<OUT_T, 4>(f1);
+    }
   }
 }
 
