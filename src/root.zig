@@ -326,63 +326,29 @@ fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
 // ── the block folds ──
 
 var g_w17h_tune_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
-const W17hOvrEntry = struct { n: c_int, k: c_int, cfg: Config };
 var g_w17h_ovr_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
 var g_w17h_ovr_mu: std.c.pthread_mutex_t = .{};
-var g_w17h_ovr_entries: [16]W17hOvrEntry = undefined;
-var g_w17h_ovr_len: usize = 0;
+var g_w17h_ovr: tune.ShapeOverrides = .{};
 
+/// `TNX_GEMM_W17H_TUNE`: unset or 0 (no preset), or preset 1..4 (w17hPreset). Any other value is refused by name.
 fn w17hTuneMode() u8 {
     const cached = g_w17h_tune_mode.load(.acquire);
     if (cached != 255) return cached;
     var parsed: u8 = 0;
     if (std.c.getenv("TNX_GEMM_W17H_TUNE")) |ptr| {
         const val = std.mem.span(ptr);
-        if (val.len == 1 and val[0] >= '1' and val[0] <= '4') {
+        if (val.len == 1 and val[0] >= '0' and val[0] <= '4') {
             parsed = val[0] - '0';
+        } else {
+            std.debug.panic("turbonax: refused: TNX_GEMM_W17H_TUNE=\"{s}\" is not 0, 1, 2, 3 or 4\n", .{val});
         }
     }
     g_w17h_tune_mode.store(parsed, .release);
     return parsed;
 }
 
-fn parseW17hOvrEntry(raw: []const u8) ?W17hOvrEntry {
-    var it = std.mem.splitScalar(u8, raw, ',');
-    var nums: [6]c_int = undefined;
-    for (&nums) |*dst| {
-        const tok = std.mem.trim(u8, it.next() orelse return null, " \t");
-        dst.* = std.fmt.parseInt(c_int, tok, 10) catch return null;
-    }
-    const two_str = std.mem.trim(u8, it.next() orelse return null, " \t");
-    if (it.next() != null) return null;
-    const two_val = if (std.mem.eql(u8, two_str, "1") or std.mem.eql(u8, two_str, "true"))
-        true
-    else if (std.mem.eql(u8, two_str, "0") or std.mem.eql(u8, two_str, "false"))
-        false
-    else
-        return null;
-    const n_val = nums[0];
-    const k_val = nums[1];
-    const bm_val = nums[2];
-    const bn_val = nums[3];
-    const nsg_val = nums[4];
-    const swz_val = nums[5];
-    if (n_val <= 0 or k_val <= 0) return null;
-    if (bm_val != 32 and bm_val != 64 and bm_val != 128 and bm_val != 256) return null;
-    if (bn_val != 32 and bn_val != 64 and bn_val != 128) return null;
-    if (nsg_val < 1 or nsg_val > 32) return null;
-    const tile_elems = bm_val * bn_val;
-    const thr_cnt = nsg_val * 32;
-    if (@rem(tile_elems, thr_cnt) != 0) return null;
-    if (@divExact(tile_elems, thr_cnt) > 64) return null;
-    if (swz_val < 0 or swz_val > 8) return null;
-    return .{
-        .n = n_val,
-        .k = k_val,
-        .cfg = .{ .mode = 2, .bm = bm_val, .bn = bn_val, .nsg = nsg_val, .swz = swz_val, .two = two_val },
-    };
-}
-
+/// The `TNX_GEMM_W17H_OVR` tile for an N x K call (tune.parseShapeOverrides), read once. A spec it cannot take is
+/// refused by name at the first block GEMM (the load's warm-up), never skipped.
 fn w17hOverride(n: c_int, k: c_int) ?Config {
     if (g_w17h_ovr_state.load(.acquire) == 0) {
         _ = std.c.pthread_mutex_lock(&g_w17h_ovr_mu);
@@ -390,24 +356,14 @@ fn w17hOverride(n: c_int, k: c_int) ?Config {
         if (g_w17h_ovr_state.load(.monotonic) == 0) {
             if (std.c.getenv("TNX_GEMM_W17H_OVR")) |ptr| {
                 const raw = std.mem.span(ptr);
-                var it = std.mem.splitScalar(u8, raw, ';');
-                while (it.next()) |seg| {
-                    const trimmed = std.mem.trim(u8, seg, " \t");
-                    if (trimmed.len == 0) continue;
-                    if (g_w17h_ovr_len == g_w17h_ovr_entries.len) break;
-                    if (parseW17hOvrEntry(trimmed)) |entry| {
-                        g_w17h_ovr_entries[g_w17h_ovr_len] = entry;
-                        g_w17h_ovr_len += 1;
-                    }
+                if (tune.parseShapeOverrides(raw, &g_w17h_ovr)) |why| {
+                    std.debug.panic("turbonax: refused: TNX_GEMM_W17H_OVR=\"{s}\": {s}\n", .{ raw, why });
                 }
             }
             g_w17h_ovr_state.store(1, .release);
         }
     }
-    for (g_w17h_ovr_entries[0..g_w17h_ovr_len]) |entry| {
-        if (entry.n == n and entry.k == k) return entry.cfg;
-    }
-    return null;
+    return g_w17h_ovr.get(n, k);
 }
 
 fn w17hPreset(mode: u8, m: c_int, n: c_int, k: c_int) ?Config {
