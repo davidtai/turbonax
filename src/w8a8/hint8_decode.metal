@@ -1931,7 +1931,7 @@ for (int p = 0; p < N_PASSES; ++p) {
       if (active) {
         const float raw_v = float(TY(acc[m]));
         const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
-        if (!isnan(cval) && cval != -INFINITY) {
+        if (metal::isfinite(cval)) {
           if (cval > best_v[m] || (cval == best_v[m] && n < best_i[m])) {
             best_v[m] = cval;
             best_i[m] = n;
@@ -1971,7 +1971,7 @@ for (int p = 0; p < N_PASSES; ++p) {
       if (active) {
         const float raw_v = float(TY(acc[m]));
         const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
-        if (!isnan(cval) && cval != -INFINITY) {
+        if (metal::isfinite(cval)) {
           val = cval;
           idx = n;
         }
@@ -1987,8 +1987,8 @@ for (int p = 0; p < N_PASSES; ++p) {
     int id = tg_i[m * ROWS_PASS + int(lane)];
 #if NEED_LSE != 0
     const float pmax = simd_max(v);
-    const float psum = simd_sum((v > -INFINITY && pmax > -INFINITY) ? metal::exp(v - pmax) : 0.0f);
-    if (pmax > -INFINITY && psum > 0.0f) {
+    const float psum = simd_sum((metal::isfinite(v) && metal::isfinite(pmax)) ? metal::exp(v - pmax) : 0.0f);
+    if (metal::isfinite(pmax) && psum > 0.0f) {
       if (acc_max[slot] == -INFINITY) {
         acc_max[slot] = pmax;
         acc_sum[slot] = psum;
@@ -2072,7 +2072,7 @@ for (int m = int(sgi); m < BM; m += NSG) {
   if (lane == 0u) {
     const size_t ms_idx = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
     out_v[ms_idx] = bv;
-    out_i[ms_idx] = (bv > -INFINITY) ? bi : VOCAB;
+    out_i[ms_idx] = metal::isfinite(bv) ? bi : VOCAB;
   }
 }
 #else
@@ -2148,7 +2148,7 @@ for (int m = int(sgi), slot = 0; m < BM; m += NSG, ++slot) {
     const size_t base_k = ms_idx * size_t(TOP_K_P1);
     const float bv = top_v[slot];
     out_v[base_k + size_t(lane)] = bv;
-    out_i[base_k + size_t(lane)] = (bv > -INFINITY) ? top_i[slot] : VOCAB;
+    out_i[base_k + size_t(lane)] = metal::isfinite(bv) ? top_i[slot] : VOCAB;
   }
 }
 #endif
@@ -2171,7 +2171,7 @@ const size_t row_off = size_t(m) * size_t(NUM_TGS);
 for (uint i = tid; i < uint(NUM_TGS); i += TG_SIZE) {
   const float fv = out_v[row_off + size_t(i)];
   const int iv = out_i[row_off + size_t(i)];
-  if (fv > -INFINITY && iv >= 0 && iv < VOCAB) {
+  if (metal::isfinite(fv) && iv >= 0 && iv < VOCAB) {
     if (fv > bv || (fv == bv && iv < bi)) {
       bv = fv;
       bi = iv;
@@ -2185,7 +2185,7 @@ threadgroup float tg_v[NSIMD];
 threadgroup int tg_i[NSIMD];
 if (lane == 0u) {
   tg_v[sgi] = sg_max;
-  tg_i[sgi] = (sg_max > -INFINITY) ? int(sg_idu) : VOCAB;
+  tg_i[sgi] = metal::isfinite(sg_max) ? int(sg_idu) : VOCAB;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2195,7 +2195,7 @@ if (sgi == 0u) {
   const float best = simd_max(tv);
   const uint best_idu = simd_min((tv == best) ? uint(ti) : 0xFFFFFFFFu);
   if (lane == 0u) {
-    top_ids[m] = (best > -INFINITY && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+    top_ids[m] = (metal::isfinite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
   }
 }
 
@@ -2231,7 +2231,7 @@ for (uint col = tid; col < uint(NUM_TGS); col += TG_SIZE) {
   const size_t ms_idx = row_off + size_t(col);
   const float bm = out_max[ms_idx];
   const float bs = out_sum[ms_idx];
-  if (bm > -INFINITY && bs > 0.0f) {
+  if (metal::isfinite(bm) && metal::isfinite(bs) && bs > 0.0f) {
     if (cur_m == -INFINITY) {
       cur_m = bm;
       cur_s = bs;
@@ -2244,7 +2244,7 @@ for (uint col = tid; col < uint(NUM_TGS); col += TG_SIZE) {
   }
 }
 const float sg_m = simd_max(cur_m);
-const float sg_s = simd_sum((cur_m > -INFINITY && sg_m > -INFINITY) ? (cur_s * metal::exp(cur_m - sg_m)) : 0.0f);
+const float sg_s = simd_sum((metal::isfinite(cur_m) && metal::isfinite(sg_m)) ? (cur_s * metal::exp(cur_m - sg_m)) : 0.0f);
 threadgroup float tg_m[NSIMD];
 threadgroup float tg_s[NSIMD];
 if (lane == 0u) {
@@ -2266,7 +2266,7 @@ const uint total_cands = uint(NUM_TGS) * uint(TOP_K_P1);
 for (uint i = tid; i < total_cands; i += TG_SIZE) {
   const float fv = out_v[cand_base + size_t(i)];
   const int iv = out_i[cand_base + size_t(i)];
-  if (fv > -INFINITY && iv >= 0 && iv < VOCAB) {
+  if (metal::isfinite(fv) && iv >= 0 && iv < VOCAB) {
     if (fv > lv[K_LOC - 1u] || (fv == lv[K_LOC - 1u] && iv < li[K_LOC - 1u])) {
       float cv = fv;
       int ci = iv;
@@ -2293,7 +2293,7 @@ for (uint r = 0; r < TOPK32; ++r) {
   const uint win = simd_min((lv[0] == best && uint(li[0]) == best_idu) ? lane : 64u);
   if (lane == 0u) {
     sc_v[sgi * TOPK32 + r] = best;
-    sc_i[sgi * TOPK32 + r] = (best > -INFINITY) ? int(best_idu) : VOCAB;
+    sc_i[sgi * TOPK32 + r] = metal::isfinite(best) ? int(best_idu) : VOCAB;
   }
   if (lane == win) {
 #pragma clang loop unroll(full)
@@ -2349,7 +2349,7 @@ if (sgi == 0u) {
       }
     }
     if (lane == 0u) {
-      const bool valid = (best > -INFINITY) && (best_idu < uint(VOCAB));
+      const bool valid = metal::isfinite(best) && (best_idu < uint(VOCAB));
       tg_cand_ids[r] = valid ? int(best_idu) : VOCAB;
 #if NEED_LSE != 0
       tg_cand_q2[r] = valid ? best : -INFINITY;
@@ -2361,7 +2361,7 @@ if (sgi == 0u) {
   const float tm = (lane < NSIMD) ? tg_m[lane] : -INFINITY;
   const float ts = (lane < NSIMD) ? tg_s[lane] : 0.0f;
   const float gm = simd_max(tm);
-  const float gs = simd_sum((tm > -INFINITY && gm > -INFINITY) ? (ts * metal::exp(tm - gm)) : 0.0f);
+  const float gs = simd_sum((metal::isfinite(tm) && metal::isfinite(gm)) ? (ts * metal::exp(tm - gm)) : 0.0f);
   if (lane == 0u) {
     tg_q2_gmax = gm;
     tg_q2_gsum = gs;
@@ -2374,7 +2374,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sgi == 0u) {
   const float q2v = tg_cand_q2[lane];
   const float q2gm = tg_q2_gmax;
-  const float s32_q2 = simd_sum((q2v > -INFINITY && q2gm > -INFINITY) ? metal::exp(q2v - q2gm) : 0.0f);
+  const float s32_q2 = simd_sum((metal::isfinite(q2v) && metal::isfinite(q2gm)) ? metal::exp(q2v - q2gm) : 0.0f);
   if (lane == 0u) {
     tg_tail_q2 = metal::max(0.0f, tg_q2_gsum - s32_q2);
   }
@@ -2431,7 +2431,7 @@ for (int pass = 0; pass < 2; ++pass) {
       const float raw_v = float(TY(acc));
 #endif
       const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
-      tg_h8_v[r] = (!isnan(cval) && cval != -INFINITY) ? cval : -INFINITY;
+      tg_h8_v[r] = metal::isfinite(cval) ? cval : -INFINITY;
     }
   } else {
     if (lk == 0) tg_h8_v[r] = -INFINITY;
@@ -2445,9 +2445,9 @@ float v = tg_h8_v[lane];
 int id = tg_cand_ids[lane];
 #if NEED_LSE != 0
 const float h8_max = simd_max(v);
-const float s32_h8 = simd_sum((v > -INFINITY && h8_max > -INFINITY) ? metal::exp(v - h8_max) : 0.0f);
+const float s32_h8 = simd_sum((metal::isfinite(v) && metal::isfinite(h8_max)) ? metal::exp(v - h8_max) : 0.0f);
 const float q2_gm = tg_q2_gmax;
-const float tail_rel = (q2_gm > -INFINITY && h8_max > -INFINITY) ? (tg_tail_q2 * metal::exp(q2_gm - h8_max)) : 0.0f;
+const float tail_rel = (metal::isfinite(q2_gm) && metal::isfinite(h8_max)) ? (tg_tail_q2 * metal::exp(q2_gm - h8_max)) : 0.0f;
 const float z_tot = s32_h8 + tail_rel;
 const float lse = (h8_max > -INFINITY && z_tot > 0.0f) ? (h8_max + metal::log(z_tot)) : 0.0f;
 
@@ -2470,7 +2470,7 @@ for (int r = 0; r < TOPK; ++r) {
 const float best = simd_max(v);
 const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
 if (lane == 0u) {
-  top_ids[m] = (best > -INFINITY && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+  top_ids[m] = (metal::isfinite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
 }
 #endif
 
