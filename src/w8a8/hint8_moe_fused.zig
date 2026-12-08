@@ -5264,7 +5264,9 @@ pub fn prewarmPrefillPsos(st: mlx.mlx_stream) !void {
         router_i8_out = try moeRouterTopKGatePrefillI8(xq, xs, wr_q, wr_s, wsg_rot, topk, .bfloat16, st);
     }
 
-    const shared_s1_fused_off = if (std.c.getenv("MLX_SERVE_QWEN4_SHARED_S1_FUSED")) |raw| std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else false;
+    // The plugin runs the fused shared Stage-1 only for a value starting with '1' (qwen4_hint8 `sharedS1FusedEnabled`),
+    // so unset or any other value prewarms the unfused shared GEMM it runs instead.
+    const shared_s1_fused_off = if (std.c.getenv("MLX_SERVE_QWEN4_SHARED_S1_FUSED")) |raw| raw[0] != '1' else true;
     var y_sgu_8k: mlx.mlx_array = .{ .ctx = null };
     defer if (y_sgu_8k.ctx != null) {
         _ = mlx.mlx_array_free(y_sgu_8k);
