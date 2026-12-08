@@ -2564,7 +2564,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 if (test_g == 2) {
                     var p2a_g2_8 = try dispatchParPass2aDvMode(p_lo, k_arr, ssm_arr, batch, @divExact(seq_len, 64), hk, hv, 2, 8, false, true, st_dt, false, st);
                     defer p2a_g2_8.deinit();
-                    var wy_g2_8 = try dispatchParPass2cMode(q_arr, k_arr, p_lo, ssm_arr, p2a_g2_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, seq_len, hk, hv, 2, 8, false, true, st_dt, .bfloat16, wyFastEnabled(), wyV3Enabled(), wyV4Enabled(), wyV5Enabled(), st);
+                    var wy_g2_8 = try dispatchParPass2cMode(q_arr, k_arr, p_lo, ssm_arr, p2a_g2_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, seq_len, hk, hv, 2, 8, false, true, st_dt, .bfloat16, wyFastEnabled(), wyV3Enabled(), wyV4Enabled(), wyV5Enabled(), wyV6Enabled(), st);
                     defer wy_g2_8.deinit();
                     const y_g2_8 = try readAsF32(alloc, wy_g2_8.y, s_u * hv_u * dv_u, st);
                     defer alloc.free(y_g2_8);
@@ -2580,11 +2580,11 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             }
             // Also verify WY_FAST=1 path (simultaneous T_w/T_u prep + 2-barrier NON_ALIAS_SMEM DV2/DV4 + G16) at S=1024
             if (seq_len == 1024 and st_dt == .bfloat16) {
-                var p_fast = try dispatchPrepFusedMode(q_arr, k_arr, v_arr, g_arr, beta_arr, batch, seq_len, hk, hv, .bfloat16, st_dt, .bfloat16, true, false, false, false, st);
+                var p_fast = try dispatchPrepFusedMode(q_arr, k_arr, v_arr, g_arr, beta_arr, batch, seq_len, hk, hv, .bfloat16, st_dt, .bfloat16, true, false, false, false, false, st);
                 defer p_fast.deinit();
                 for ([_]c_int{ 2, 4 }) |dv_f| {
                     const nsg_f: c_int = if (dv_f == 2) 8 else 4;
-                    var wy_sf = try dispatchStateOutSerialMode(q_arr, k_arr, p_fast, ssm_arr, batch, seq_len, hk, hv, dv_f, nsg_f, false, true, st_dt, .bfloat16, true, false, false, false, st);
+                    var wy_sf = try dispatchStateOutSerialMode(q_arr, k_arr, p_fast, ssm_arr, batch, seq_len, hk, hv, dv_f, nsg_f, false, true, st_dt, .bfloat16, true, false, false, false, false, st);
                     defer wy_sf.deinit();
                     const y_gf = try readAsF32(alloc, wy_sf.y, s_u * hv_u * dv_u, st);
                     defer alloc.free(y_gf);
@@ -2608,7 +2608,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     p2b_f.deinitBounds();
                     _ = mlx.mlx_array_free(p2b_f.state_out);
                 }
-                const p2c_pf = try dispatchParPass2cMode(q_arr, k_arr, p_fast, ssm_arr, p2a_f.h_b1, p2b_f, batch, seq_len, hk, hv, 16, 2, false, true, st_dt, .bfloat16, true, false, false, false, st);
+                const p2c_pf = try dispatchParPass2cMode(q_arr, k_arr, p_fast, ssm_arr, p2a_f.h_b1, p2b_f, batch, seq_len, hk, hv, 16, 2, false, true, st_dt, .bfloat16, true, false, false, false, false, st);
                 const y_pf = p2c_pf.y;
                 defer _ = mlx.mlx_array_free(y_pf);
                 const y_gpf = try readAsF32(alloc, y_pf, s_u * hv_u * dv_u, st);
@@ -3035,7 +3035,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         if (test_seg_g == 2) {
             var p2a_8 = try dispatchParPass2aDvMode(p32, k32_a, st32_a, batch, @divExact(s32, 64), hk, hv, 2, 8, false, true, .bfloat16, false, st);
             defer p2a_8.deinit();
-            var wy_g2_8 = try dispatchParPass2cMode(q32_a, k32_a, p32, st32_a, p2a_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, s32, hk, hv, 2, 8, false, true, .bfloat16, .bfloat16, wyFastEnabled(), wyV3Enabled(), wyV4Enabled(), wyV5Enabled(), st);
+            var wy_g2_8 = try dispatchParPass2cMode(q32_a, k32_a, p32, st32_a, p2a_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, s32, hk, hv, 2, 8, false, true, .bfloat16, .bfloat16, wyFastEnabled(), wyV3Enabled(), wyV4Enabled(), wyV5Enabled(), wyV6Enabled(), st);
             defer wy_g2_8.deinit();
             const yp8 = try readAsF32(alloc, wy_g2_8.y, s32_u * hv_u * dv_u, st);
             defer alloc.free(yp8);
@@ -3155,7 +3155,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             // Unfused reference: finishFromPrepMode (serial DV4) + gdnNormGateQuantPrefill
             const unf_v4 = wyV4Enabled();
             const unf_v5 = wyV5Enabled();
-            var unf = try finishFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, batch, tc.s, tc.hk, tc.hv, .bfloat16, .bfloat16, 4, resolveSerialNsg(4), pw.qk_chunk, true, false, null, parAnyEnabled(), wyFastEnabled() or unf_v4 or unf_v5, wyV3Enabled(), unf_v4, unf_v5, st);
+            var unf = try finishFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, ssm_arr, batch, tc.s, tc.hk, tc.hv, .bfloat16, .bfloat16, 4, resolveSerialNsg(4), pw.qk_chunk, true, false, null, parAnyEnabled(), wyFastEnabled() or unf_v4 or unf_v5, wyV3Enabled(), unf_v4, unf_v5, false, st);
             defer unf.deinit();
             var qa_ref = try epilogue.gdnNormGateQuantPrefill(unf.y, qkvz_arr, z_off_c, qkvz_stride_c, nw_arr, 1e-6, tc.hv, dv, tc.s, st);
             defer qa_ref.deinit();
@@ -3383,7 +3383,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             var pa_pw = try dispatchPrepPreworkFused(pa_pw_args, batch, pa_case.s, .bfloat16, st);
             defer pa_pw.deinit();
 
-            var pa_ser = try finishFromPrepMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, batch, pa_case.s, hk, hv, .bfloat16, .bfloat16, 4, 4, pa_pw.qk_chunk, true, false, null, false, true, false, false, false, st);
+            var pa_ser = try finishFromPrepMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, batch, pa_case.s, hk, hv, .bfloat16, .bfloat16, 4, 4, pa_pw.qk_chunk, true, false, null, false, true, false, false, false, false, st);
             defer pa_ser.deinit();
             const pa_ys = try readAsF32(alloc, pa_ser.y, pa_s_u * hv_u * dv_u, st);
             defer alloc.free(pa_ys);
@@ -3404,7 +3404,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             defer alloc.free(pa_ref_deq);
 
             for (pa_case.segs) |pa_seg| {
-                var pa_out = try finishFromPrepMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, batch, pa_case.s, hk, hv, .bfloat16, .bfloat16, 2, 8, pa_pw.qk_chunk, true, true, pa_seg, true, true, false, false, false, st);
+                var pa_out = try finishFromPrepMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, batch, pa_case.s, hk, hv, .bfloat16, .bfloat16, 2, 8, pa_pw.qk_chunk, true, true, pa_seg, true, true, false, false, false, false, st);
                 defer pa_out.deinit();
                 const pa_yp = try readAsF32(alloc, pa_out.y, pa_s_u * hv_u * dv_u, st);
                 defer alloc.free(pa_yp);
@@ -3420,7 +3420,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     const pa_nc = @divTrunc(pa_case.s + 63, 64);
                     var pa_2a_8 = try dispatchParPass2aDvMode(pa_pw.prep, pa_pw.k_bf, pa_ssm_a, batch, pa_nc, hk, hv, 2, 8, pa_pw.qk_chunk, true, .bfloat16, wyV5Enabled(), st);
                     defer pa_2a_8.deinit();
-                    var pa_out_8 = try dispatchParPass2cMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, pa_2a_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, pa_case.s, hk, hv, 2, 8, pa_pw.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, st);
+                    var pa_out_8 = try dispatchParPass2cMode(pa_pw.q_bf, pa_pw.k_bf, pa_pw.prep, pa_ssm_a, pa_2a_8.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, pa_case.s, hk, hv, 2, 8, pa_pw.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, false, st);
                     defer pa_out_8.deinit();
                     const pa_yp_8 = try readAsF32(alloc, pa_out_8.y, pa_s_u * hv_u * dv_u, st);
                     defer alloc.free(pa_yp_8);
@@ -3648,7 +3648,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 if (cfg_t.step2_nax and seq_len != 64 and seq_len != 65 and seq_len != 1340) continue;
                 if (seq_len == 64 and !cfg_t.step2_nax) continue;
                 if (seq_len != 1340 and seq_len != 128 and cfg_t.v3 and cfg_t.dv == 4) continue;
-                var wy_pw = (try gdnChunkWyPreworkPrefillMode(pw_args, true, true, cfg_t.v3, false, cfg_t.v5, cfg_t.step2_nax, cfg_t.dv, null, st)) orelse return error.ParityTestFailed;
+                var wy_pw = (try gdnChunkWyPreworkPrefillMode(pw_args, true, true, cfg_t.v3, false, cfg_t.v5, false, cfg_t.step2_nax, cfg_t.dv, null, st)) orelse return error.ParityTestFailed;
                 defer wy_pw.deinit();
 
                 const yp = try readAsF32(alloc, wy_pw.y, s_u * hv_u * dv_u, st);
@@ -3666,7 +3666,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     return error.ParityTestFailed;
                 }
 
-                var wy_np = try gdnChunkWyPrefillInternalMode(pre_ref.q, pre_ref.k, pre_ref.v, pre_ref.g, pre_ref.beta, ssm_arr, .bfloat16, cfg_t.dv, 4, false, true, true, cfg_t.v3, false, cfg_t.v5, cfg_t.step2_nax, st);
+                var wy_np = try gdnChunkWyPrefillInternalMode(pre_ref.q, pre_ref.k, pre_ref.v, pre_ref.g, pre_ref.beta, ssm_arr, .bfloat16, cfg_t.dv, 4, false, true, true, cfg_t.v3, false, cfg_t.v5, false, cfg_t.step2_nax, st);
                 defer wy_np.deinit();
                 const ynp = try readAsF32(alloc, wy_np.y, s_u * hv_u * dv_u, st);
                 defer alloc.free(ynp);
@@ -3681,11 +3681,11 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             }
 
             if (seq_len == 130 or seq_len == 1340) {
-                var wy_ref_u = (try gdnChunkWyPreworkPrefillMode(pw_args, true, true, false, false, false, false, 8, null, st)) orelse return error.ParityTestFailed;
+                var wy_ref_u = (try gdnChunkWyPreworkPrefillMode(pw_args, true, true, false, false, false, false, false, 8, null, st)) orelse return error.ParityTestFailed;
                 defer wy_ref_u.deinit();
                 var qa_ref = try epilogue.gdnNormGateQuantPrefill(wy_ref_u.y, qkvz_arr, z_off_c, qkvz_stride_c, nw_arr, 1e-6, hv, dv, seq_len, st);
                 defer qa_ref.deinit();
-                var wy_q = (try gdnChunkWyPreworkQuantPrefillMode(pw_args, qkvz_arr, z_off_c, qkvz_stride_c, nw_arr, 1e-6, true, true, false, false, false, false, st)) orelse return error.ParityTestFailed;
+                var wy_q = (try gdnChunkWyPreworkQuantPrefillMode(pw_args, qkvz_arr, z_off_c, qkvz_stride_c, nw_arr, 1e-6, true, true, false, false, false, false, false, st)) orelse return error.ParityTestFailed;
                 defer wy_q.deinit();
 
                 const n_blk_u: usize = @divExact(hv_u, 2);
@@ -3815,7 +3815,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 .out_dtype = .bfloat16,
             };
 
-            var ref8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, false, false, 8, null, st)) orelse return error.ParityTestFailed;
+            var ref8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, false, false, false, 8, null, st)) orelse return error.ParityTestFailed;
             defer ref8.deinit();
             const yr8_f32 = try readAsF32(alloc, ref8.y, s8_u * hv8_u * dv_u, st);
             defer alloc.free(yr8_f32);
@@ -3836,7 +3836,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             // Verify TNX_GDN_WY_STEP2_NAX=1 parity at S=8192 (hk=16, hv=32, serial DV=8 and PAR)
             {
                 for ([_]?c_int{ 8, null }) |dv_opt| {
-                    var s2_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, false, true, dv_opt, null, st)) orelse return error.ParityTestFailed;
+                    var s2_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, false, false, true, dv_opt, null, st)) orelse return error.ParityTestFailed;
                     defer s2_8.deinit();
                     const ys2 = try readAsF32(alloc, s2_8.y, s8_u * hv8_u * dv_u, st);
                     defer alloc.free(ys2);
@@ -3856,7 +3856,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
 
             // Verify TNX_GDN_WY_V5=1 parity at S=8192 (hk=16, hv=32, serial DV=8 and PAR)
             {
-                var v5_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, true, false, 8, null, st)) orelse return error.ParityTestFailed;
+                var v5_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, true, false, false, 8, null, st)) orelse return error.ParityTestFailed;
                 defer v5_8.deinit();
                 const yv5 = try readAsF32(alloc, v5_8.y, s8_u * hv8_u * dv_u, st);
                 defer alloc.free(yv5);
@@ -3869,7 +3869,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     return error.ParityTestFailed;
                 }
 
-                var v5_par = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, true, false, null, null, st)) orelse return error.ParityTestFailed;
+                var v5_par = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, false, true, false, false, null, null, st)) orelse return error.ParityTestFailed;
                 defer v5_par.deinit();
                 const yv5p = try readAsF32(alloc, v5_par.y, s8_u * hv8_u * dv_u, st);
                 defer alloc.free(yv5p);
@@ -3884,7 +3884,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             }
 
             for ([_]c_int{ 4, 8 }) |dv8| {
-                var v3_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, true, false, false, false, dv8, null, st)) orelse return error.ParityTestFailed;
+                var v3_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, true, false, false, false, false, dv8, null, st)) orelse return error.ParityTestFailed;
                 defer v3_8.deinit();
                 const yv3 = try readAsF32(alloc, v3_8.y, s8_u * hv8_u * dv_u, st);
                 defer alloc.free(yv3);
@@ -3904,7 +3904,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 .{ .dv = 4, .nsg = 8 },
                 .{ .dv = 8, .nsg = 4 },
             }) |v4_cfg| {
-                var v4_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, true, false, false, v4_cfg.dv, v4_cfg.nsg, st)) orelse return error.ParityTestFailed;
+                var v4_8 = (try gdnChunkWyPreworkPrefillMode(pw8_args, false, true, false, true, false, false, false, v4_cfg.dv, v4_cfg.nsg, st)) orelse return error.ParityTestFailed;
                 defer v4_8.deinit();
                 const yv4 = try readAsF32(alloc, v4_8.y, s8_u * hv8_u * dv_u, st);
                 defer alloc.free(yv4);
@@ -3926,7 +3926,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 defer _ = mlx.mlx_array_free(nw8_a);
                 var qa8_ref = try epi_mod.gdnNormGateQuantPrefill(ref8.y, qkv8_a, conv_dim8, qkv_str8, nw8_a, 1e-6, hv8, dv, s8, st);
                 defer qa8_ref.deinit();
-                var v4_ngq = (try gdnChunkWyPreworkQuantPrefillMode(pw8_args, qkv8_a, conv_dim8, qkv_str8, nw8_a, 1e-6, false, true, false, true, false, false, st)) orelse return error.ParityTestFailed;
+                var v4_ngq = (try gdnChunkWyPreworkQuantPrefillMode(pw8_args, qkv8_a, conv_dim8, qkv_str8, nw8_a, 1e-6, false, true, false, true, false, false, false, st)) orelse return error.ParityTestFailed;
                 defer v4_ngq.deinit();
                 const deq8 = struct {
                     fn read(a: std.mem.Allocator, q_a: mlx.mlx_array, s_a: mlx.mlx_array, rows: usize, n_blk: usize, cols: usize, stream: mlx.mlx_stream) ![]f64 {
@@ -3988,7 +3988,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 var pw_z_mat = pw8_args;
                 pw_z_mat.conv_state = z_cs_a;
                 pw_z_mat.ssm_in = z_ssm_a;
-                var out_mat = (try gdnChunkWyPreworkPrefillMode(pw_z_mat, false, true, false, true, false, false, 4, 8, st)) orelse return error.ParityTestFailed;
+                var out_mat = (try gdnChunkWyPreworkPrefillMode(pw_z_mat, false, true, false, true, false, false, false, 4, 8, st)) orelse return error.ParityTestFailed;
                 defer out_mat.deinit();
                 const ym = try readAsF32(alloc, out_mat.y, s8_u * hv8_u * dv_u, st);
                 defer alloc.free(ym);
@@ -4007,7 +4007,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     pw_nz.ssm_in = if (zcase.hs) z_ssm_a else dum_a;
                     pw_nz.has_conv_init = zcase.hc;
                     pw_nz.has_ssm_init = zcase.hs;
-                    var out_nz = (try gdnChunkWyPreworkPrefillMode(pw_nz, false, true, false, true, false, false, 4, 8, st)) orelse return error.ParityTestFailed;
+                    var out_nz = (try gdnChunkWyPreworkPrefillMode(pw_nz, false, true, false, true, false, false, false, 4, 8, st)) orelse return error.ParityTestFailed;
                     defer out_nz.deinit();
                     const yn = try readAsF32(alloc, out_nz.y, s8_u * hv8_u * dv_u, st);
                     defer alloc.free(yn);
