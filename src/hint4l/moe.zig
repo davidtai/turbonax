@@ -2602,6 +2602,11 @@ fn checkSharedDecodeCase(
     return true;
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
+}
+
 /// Runs parity tests for HINT4L-G16 (`uint64` mscales) and HINT4L-G32 (`uint32` mscales)
 /// against host LUT unpack + unpacked HINT8 kernels across unpack, decode GEMV, Stage2 wsum,
 /// prefill cooperative NAX GEMM, and Stage2 atomic scatter-reduce.

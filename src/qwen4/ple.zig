@@ -768,6 +768,11 @@ fn checkArrayParity(
     }
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runRepeatTests` on the default GPU stream.
+pub fn suiteRepeat() !void {
+    return runRepeatTests(mlx.gpuStream());
+}
+
 /// GPU repeatability test: fused PLE gate-norm (modes 1 and 3) produces byte-identical
 /// bf16 outputs across repeated launches at S=256 (32 reps) and S=8192 (8 reps).
 pub fn runRepeatTests(st: mlx.mlx_stream) !void {
@@ -784,6 +789,11 @@ pub fn runRepeatTests(st: mlx.mlx_stream) !void {
     try checkRepeatGateNorm(alloc, "mode3_v2_write", 8192, 8, .v2_write, st);
 
     std.debug.print("gpu-nax qwen4/ple: gate-norm (modes 1 and 3) repeatability at S=256,8192 -> ok\n", .{});
+}
+
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
 }
 
 /// GPU parity test: compares fused PLE gate-norm (modes 1 and 3, joined/separate, with/without write)

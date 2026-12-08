@@ -708,6 +708,11 @@ fn checkRefusalsAndPlants(st: mlx.mlx_stream) !bool {
     return ok;
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
+}
+
 /// Runs parity checks comparing `hint8_w8a16_b256` against `gemvHint8PreRotated` and `gemmI8Block`
 /// across `M = 1, 4, 8, 16` and `K = 512, 2048, 4096` (`(bn, ks)` = `(64, 2)` and `(32, 4)`).
 pub fn runParityTests(st: mlx.mlx_stream) !void {

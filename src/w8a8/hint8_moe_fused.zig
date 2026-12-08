@@ -8284,6 +8284,11 @@ fn checkResidentPrefillParity(st: mlx.mlx_stream) !bool {
     return ok;
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
+}
+
 /// Runs parity tests comparing all fused MoE kernels (`coopGemmStage1SwigluQuantB256`, `swigluQuantHint8`,
 /// `coopGemmStage2ScatterB256`, `moeGemvStage1SwigluRot`, `moeGemvStage2WeightedSum`) against the unfused
 /// `hint8_moe` + `quantizeI8` reference on `M = 1, 4, 32`.

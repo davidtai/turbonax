@@ -4336,6 +4336,11 @@ fn benchSelectKernelMode(
     return (@as(f64, @floatFromInt(@max(1, t1 - t0))) / 1_000_000.0) / @as(f64, @floatFromInt(n_it));
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
+}
+
 /// Parity test suite verifying `qsaScoreFused`, `qsaSelectTopBlocks`, `qsaGatherSdpaPrefill`
 /// (`S=64, kv=2500`), and `qsaGatherSdpaDecode` (`S=1, kv=2500`) against dense reference math.
 pub fn runParityTests(s: mlx.mlx_stream) !void {

@@ -4293,6 +4293,11 @@ pub fn hcFullSitePrefill(
     return hcFullSitePrefillWithCfg(h_in, norm_w, down_q, down_s, up_q, up_s, inj_w, prev_out, prev_inj, hc, hidden, m_rows, eps, null, null, st);
 }
 
+/// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
+pub fn suiteParity() !void {
+    return runParityTests(mlx.gpuStream());
+}
+
 /// GPU parity test comparing `(hcNormRot, gemvHint8PreRotated, hcInject2Sig, hcSiluRotUpMix)`
 /// at `M = 1, 4` (with and without deferred write) against unfused MLX + `hint8_gemv`.
 pub fn runParityTests(st: mlx.mlx_stream) !void {

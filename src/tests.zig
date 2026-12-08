@@ -3,7 +3,6 @@
 //! runs them from its own test binary names the same functions (`turbonax.suite`) in its own tests.
 
 const std = @import("std");
-const sdk = @import("sdk");
 const nax = @import("root.zig");
 
 test {
@@ -116,25 +115,25 @@ test "gpu-nax: hint8_decode: gemmI8NarrowFused (M 1 to 16, RF) gives its host or
 
 // The Qwen4 modules' parity tests (by name).
 test "gpu-nax: hint8_w8a16_b256: M=1..16 B256F hw NAX GEMV parity" {
-    try nax.hint8_w8a16_b256.runParityTests(sdk.mlx.gpuStream());
+    try nax.hint8_w8a16_b256.suiteParity();
 }
 test "gpu-nax: hint8_moe_fused: Stage1 SwiGLU+quant, Stage2 scatter, decode Stage1+Stage2 parity" {
-    try nax.hint8_moe_fused.runParityTests(sdk.mlx.gpuStream());
+    try nax.hint8_moe_fused.suiteParity();
 }
 test "gpu-nax: hint4l: unpack, decode GEMV, Stage2 wsum, prefill coop NAX & scatter parity (G16 & G32)" {
-    try nax.hint4l.moe.runParityTests(sdk.mlx.gpuStream());
+    try nax.hint4l.moe.suiteParity();
 }
 test "gpu-nax: qwen4/hc: fused HC norm+rot+write, inject, and SiLU+up+mix parity" {
-    try nax.qwen4.hc.runParityTests(sdk.mlx.gpuStream());
+    try nax.qwen4.hc.suiteParity();
 }
 test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) repeats byte-identically at 256 and 8192 rows" {
-    try nax.qwen4.ple.runRepeatTests(sdk.mlx.gpuStream());
+    try nax.qwen4.ple.suiteRepeat();
 }
 test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) matches unfused MLX reference within bound" {
-    try nax.qwen4.ple.runParityTests(sdk.mlx.gpuStream());
+    try nax.qwen4.ple.suiteParity();
 }
 test "gpu-nax: qsa: QSA score, select, prefill NAX SDPA, decode split-KV parity" {
-    try nax.qsa.runParityTests(sdk.mlx.gpuStream());
+    try nax.qsa.suiteParity();
 }
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
