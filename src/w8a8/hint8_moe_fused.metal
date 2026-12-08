@@ -600,6 +600,9 @@ if constexpr (MAP != 0) {
 #ifndef SLOT_SCATTER
 #define SLOT_SCATTER 0
 #endif
+#ifndef DET_I32_MODE
+#define DET_I32_MODE 0
+#endif
 
 #if SLOT_SCATTER != 0
 #define TNX_M2_OUT_W N_STRIP
@@ -611,6 +614,42 @@ if constexpr (MAP != 0) {
   do {                                                                                                           \
     if (!(HOVER_)) {                                                                                             \
       *(PTR_) = SLOT_T(RAW_VAL_);                                                                                \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 1
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = metal::clamp((RAW_VAL_), -1023.99f, 1023.99f);                                           \
+      atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 262144.0f)), memory_order_relaxed);                \
+    }                                                                                                            \
+  } while (0)
+#elif DET_I32_MODE == 2
+#define TNX_M2_OUT_W N_OUT
+#define TNX_M2_W_OFF 0
+#define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
+#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
+#define TNX_M2_Y_PTR_T device atomic_int*
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+  do {                                                                                                           \
+    if (!(HOVER_)) {                                                                                             \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
+        atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+      }                                                                                                          \
     }                                                                                                            \
   } while (0)
 #else
@@ -9368,6 +9407,83 @@ if constexpr (sizeof(SLOT_T) == 2 && sizeof(OUT_T) == 2 && VEC_W == 16) {
     if constexpr (VEC_W == 8) {
       *(device vec<OUT_T, 4>*)(Y + out_base + 4u) = vec<OUT_T, 4>(f1);
     }
+  }
+}
+
+#elif FUSED_MOE_MODE == 45
+
+// Deterministic finalization of carry-free int32 fixed-point atomic MoE Stage-2 accumulators
+// (DET_I32_MODE=1: single Q13.18; DET_I32_MODE=2: dual Q31.22 with lazy outlier Y_HI)
+// with optional fused shared-expert sigmoid-gated residual add.
+#ifndef DET_I32_MODE
+#define DET_I32_MODE 1
+#endif
+#ifndef WITH_SHARED
+#define WITH_SHARED 0
+#endif
+
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(M_ROWS)) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
   }
 }
 

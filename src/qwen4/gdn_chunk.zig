@@ -19,16 +19,19 @@ var wy_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_prep_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_prework_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_prep_prework_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2a_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -44,16 +47,19 @@ var wy_par_pass2c_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_g2_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_tree_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_g2_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -240,6 +246,15 @@ pub fn wyV5Enabled() bool {
     return false;
 }
 
+pub fn wyV6Enabled() bool {
+    if (std.c.getenv("TNX_GDN_WY_V6")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+    }
+    return false;
+}
+
 pub fn wyTailEnabled() bool {
     if (std.c.getenv("MLX_SERVE_QWEN4_GDN_WY_TAIL")) |raw| {
         const s = std.mem.span(raw);
@@ -276,13 +291,17 @@ fn parAnyEnabled() bool {
     return false;
 }
 
-fn getPrepKernelMode(fast: bool, v3: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
+fn getPrepKernelMode(fast: bool, v3: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
-    const slot = if (v3) &wy_prep_v3_kernel else if (v5) &wy_prep_v5_kernel else if (fast) &wy_prep_fast_kernel else &wy_prep_kernel;
+    const slot = if (v6) &wy_prep_v6_kernel else if (v3) &wy_prep_v3_kernel else if (v5) &wy_prep_v5_kernel else if (fast) &wy_prep_fast_kernel else &wy_prep_kernel;
     if (slot.*) |k| return k;
     const nax = wyPrepNaxEnabled();
-    const hdr = if (nax and v3)
+    const hdr = if (nax and v6)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 0\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n"
+    else if (v6)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 0\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n"
+    else if (nax and v3)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 0\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V3 1\n"
     else if (v3)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 0\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V3 1\n"
@@ -299,7 +318,7 @@ fn getPrepKernelMode(fast: bool, v3: bool, v5: bool) !mlx.mlx_fast_metal_kernel 
     else
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 0\n#define WY_PREP_NAX 0\n";
     const k = try buildKernel(
-        if (v3) "tnx_gdn_wy_prep_fused_v3" else if (v5) "tnx_gdn_wy_prep_fused_v5" else if (fast) "tnx_gdn_wy_prep_fused_fast" else "tnx_gdn_wy_prep_fused",
+        if (v6) "tnx_gdn_wy_prep_fused_v6" else if (v3) "tnx_gdn_wy_prep_fused_v3" else if (v5) "tnx_gdn_wy_prep_fused_v5" else if (fast) "tnx_gdn_wy_prep_fused_fast" else "tnx_gdn_wy_prep_fused",
         &.{ "q", "k", "v", "g", "beta" },
         &.{ "w", "u", "a", "g_cum" },
         hdr,
@@ -310,16 +329,21 @@ fn getPrepKernelMode(fast: bool, v3: bool, v5: bool) !mlx.mlx_fast_metal_kernel 
 
 fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
-    return getPrepKernelMode(wyFastEnabled() or v5, wyV3Enabled(), v5);
+    const v6 = wyV6Enabled();
+    return getPrepKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), v5, v6);
 }
 
-fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
+fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
-    const slot = if (v4) &wy_prep_prework_v4_kernel else if (v3) &wy_prep_prework_v3_kernel else if (v5) &wy_prep_prework_v5_kernel else if (fast) &wy_prep_prework_fast_kernel else &wy_prep_prework_kernel;
+    const slot = if (v6) &wy_prep_prework_v6_kernel else if (v4) &wy_prep_prework_v4_kernel else if (v3) &wy_prep_prework_v3_kernel else if (v5) &wy_prep_prework_v5_kernel else if (fast) &wy_prep_prework_fast_kernel else &wy_prep_prework_kernel;
     if (slot.*) |k| return k;
     const nax = wyPrepNaxEnabled();
-    const hdr = if (nax and v4)
+    const hdr = if (nax and v6)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n"
+    else if (v6)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n"
+    else if (nax and v4)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V4 1\n"
     else if (v4)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V4 1\n"
@@ -340,7 +364,7 @@ fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_f
     else
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n";
     const k = try buildKernel(
-        if (v4) "tnx_gdn_wy_prep_prework_fused_v4" else if (v3) "tnx_gdn_wy_prep_prework_fused_v3" else if (v5) "tnx_gdn_wy_prep_prework_fused_v5" else if (fast) "tnx_gdn_wy_prep_prework_fused_fast" else "tnx_gdn_wy_prep_prework_fused",
+        if (v6) "tnx_gdn_wy_prep_prework_fused_v6" else if (v4) "tnx_gdn_wy_prep_prework_fused_v4" else if (v3) "tnx_gdn_wy_prep_prework_fused_v3" else if (v5) "tnx_gdn_wy_prep_prework_fused_v5" else if (fast) "tnx_gdn_wy_prep_prework_fused_fast" else "tnx_gdn_wy_prep_prework_fused",
         &.{ "qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "q_scale", "k_scale" },
         &.{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" },
         hdr,
@@ -351,19 +375,22 @@ fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_f
 
 fn getPrepPreworkKernel() !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
-    return getPrepPreworkKernelMode(wyFastEnabled() or v5, wyV3Enabled(), wyV4Enabled(), v5);
+    const v6 = wyV6Enabled();
+    return getPrepPreworkKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
 }
 
-fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
+fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
-    const slot = if (v4) &wy_state_out_v4_kernel else if (v3) &wy_state_out_v3_kernel else if (v5) &wy_state_out_v5_kernel else if (fast) &wy_state_out_fast_kernel else &wy_state_out_kernel;
+    const slot = if (v6) &wy_state_out_v6_kernel else if (v4) &wy_state_out_v4_kernel else if (v3) &wy_state_out_v3_kernel else if (v5) &wy_state_out_v5_kernel else if (fast) &wy_state_out_fast_kernel else &wy_state_out_kernel;
     if (slot.*) |k| return k;
     const k = try buildKernel(
-        if (v4) "tnx_gdn_wy_state_out_fused_v4" else if (v3) "tnx_gdn_wy_state_out_fused_v3" else if (v5) "tnx_gdn_wy_state_out_fused_v5" else if (fast) "tnx_gdn_wy_state_out_fused_fast" else "tnx_gdn_wy_state_out_fused",
+        if (v6) "tnx_gdn_wy_state_out_fused_v6" else if (v4) "tnx_gdn_wy_state_out_fused_v4" else if (v3) "tnx_gdn_wy_state_out_fused_v3" else if (v5) "tnx_gdn_wy_state_out_fused_v5" else if (fast) "tnx_gdn_wy_state_out_fused_fast" else "tnx_gdn_wy_state_out_fused",
         &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" },
         &.{ "y", "state_out" },
-        if (v4)
+        if (v6)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n"
+        else if (v4)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V4 1\n"
         else if (v3)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V3 1\n"
@@ -380,7 +407,8 @@ fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_fast
 
 fn getStateOutKernel() !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
-    return getStateOutKernelMode(wyFastEnabled() or v5, wyV3Enabled(), wyV4Enabled(), v5);
+    const v6 = wyV6Enabled();
+    return getStateOutKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
 }
 
 fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
@@ -433,7 +461,7 @@ fn getParPass2aKernelMode(par_g2: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
 }
 
 fn getParPass2aKernel() !mlx.mlx_fast_metal_kernel {
-    return getParPass2aKernelMode(false, wyV5Enabled());
+    return getParPass2aKernelMode(false, wyV5Enabled() or wyV6Enabled());
 }
 
 fn getParPass2bKernel() !mlx.mlx_fast_metal_kernel {
@@ -492,17 +520,19 @@ fn getParPass2b3Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
+fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     if (par_g2) {
-        const slot = if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
+        const slot = if (v6) &wy_par_pass2c_g2_v6_kernel else if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
         if (slot.*) |k| return k;
         const k = try buildKernel(
-            if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
+            if (v6) "tnx_gdn_wy_par_pass2c_g2_v6" else if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
             &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "s_out_p" },
             &.{ "y", "state_out" },
-            if (v4)
+            if (v6)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n"
+            else if (v4)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V4 1\n"
             else if (v3)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V3 1\n"
@@ -517,13 +547,15 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
         return k;
     }
     if (tree_2b) {
-        const slot = if (v4) &wy_par_pass2c_tree_v4_kernel else if (v3) &wy_par_pass2c_tree_v3_kernel else if (v5) &wy_par_pass2c_tree_v5_kernel else if (fast) &wy_par_pass2c_tree_fast_kernel else &wy_par_pass2c_tree_kernel;
+        const slot = if (v6) &wy_par_pass2c_tree_v6_kernel else if (v4) &wy_par_pass2c_tree_v4_kernel else if (v3) &wy_par_pass2c_tree_v3_kernel else if (v5) &wy_par_pass2c_tree_v5_kernel else if (fast) &wy_par_pass2c_tree_fast_kernel else &wy_par_pass2c_tree_kernel;
         if (slot.*) |k| return k;
         const k = try buildKernel(
-            if (v4) "tnx_gdn_wy_par_pass2c_tree_v4" else if (v3) "tnx_gdn_wy_par_pass2c_tree_v3" else if (v5) "tnx_gdn_wy_par_pass2c_tree_v5" else if (fast) "tnx_gdn_wy_par_pass2c_tree_fast" else "tnx_gdn_wy_par_pass2c_tree",
+            if (v6) "tnx_gdn_wy_par_pass2c_tree_v6" else if (v4) "tnx_gdn_wy_par_pass2c_tree_v4" else if (v3) "tnx_gdn_wy_par_pass2c_tree_v3" else if (v5) "tnx_gdn_wy_par_pass2c_tree_v5" else if (fast) "tnx_gdn_wy_par_pass2c_tree_fast" else "tnx_gdn_wy_par_pass2c_tree",
             &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "h_bounds", "hb_blk", "hb_sub", "s_out_p" },
             &.{"y"},
-            if (v4)
+            if (v6)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V6 1\n"
+            else if (v4)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V4 1\n"
             else if (v3)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V3 1\n"
@@ -537,13 +569,15 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
         slot.* = k;
         return k;
     }
-    const slot = if (v4) &wy_par_pass2c_v4_kernel else if (v3) &wy_par_pass2c_v3_kernel else if (v5) &wy_par_pass2c_v5_kernel else if (fast) &wy_par_pass2c_fast_kernel else &wy_par_pass2c_kernel;
+    const slot = if (v6) &wy_par_pass2c_v6_kernel else if (v4) &wy_par_pass2c_v4_kernel else if (v3) &wy_par_pass2c_v3_kernel else if (v5) &wy_par_pass2c_v5_kernel else if (fast) &wy_par_pass2c_fast_kernel else &wy_par_pass2c_kernel;
     if (slot.*) |k| return k;
     const k = try buildKernel(
-        if (v4) "tnx_gdn_wy_par_pass2c_v4" else if (v3) "tnx_gdn_wy_par_pass2c_v3" else if (v5) "tnx_gdn_wy_par_pass2c_v5" else if (fast) "tnx_gdn_wy_par_pass2c_fast" else "tnx_gdn_wy_par_pass2c",
+        if (v6) "tnx_gdn_wy_par_pass2c_v6" else if (v4) "tnx_gdn_wy_par_pass2c_v4" else if (v3) "tnx_gdn_wy_par_pass2c_v3" else if (v5) "tnx_gdn_wy_par_pass2c_v5" else if (fast) "tnx_gdn_wy_par_pass2c_fast" else "tnx_gdn_wy_par_pass2c",
         &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "h_bounds", "s_out_p" },
         &.{"y"},
-        if (v4)
+        if (v6)
+            MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V6 1\n"
+        else if (v4)
             MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V4 1\n"
         else if (v3)
             MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V3 1\n"
@@ -560,7 +594,8 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
 
 fn getParPass2cKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
     const v5 = wyV5Enabled();
-    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5, wyV3Enabled(), wyV4Enabled(), v5);
+    const v6 = wyV6Enabled();
+    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
 }
 
 fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_fast_metal_kernel {
@@ -1198,10 +1233,11 @@ fn dispatchPrepPreworkFusedMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     step2_nax: bool,
     st: mlx.mlx_stream,
 ) !PrepPreworkOutputs {
-    const kern = try getPrepPreworkKernelMode(fast or v5, v3, v4, v5);
+    const kern = try getPrepPreworkKernelMode(fast or v5 or v6, v3, v4, v5, v6);
     const cfg = try getPrepPreworkConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1257,7 +1293,8 @@ fn dispatchPrepPreworkFused(
     st: mlx.mlx_stream,
 ) !PrepPreworkOutputs {
     const v5 = wyV5Enabled();
-    return dispatchPrepPreworkFusedMode(args, batch, seq_len, in_dt, wyFastEnabled() or v5, wyV3Enabled(), wyV4Enabled(), v5, wyStep2NaxEnabled(), st);
+    const v6 = wyV6Enabled();
+    return dispatchPrepPreworkFusedMode(args, batch, seq_len, in_dt, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, wyStep2NaxEnabled(), st);
 }
 
 const PrepOutputs = struct {
@@ -1296,10 +1333,11 @@ fn dispatchPrepFusedMode(
     fast: bool,
     v3: bool,
     v5: bool,
+    v6: bool,
     step2_nax: bool,
     st: mlx.mlx_stream,
 ) !PrepOutputs {
-    const prep_kern = try getPrepKernelMode(fast or v5, v3, v5);
+    const prep_kern = try getPrepKernelMode(fast or v5 or v6, v3, v5, v6);
     const prep_cfg = try getPrepConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1347,7 +1385,8 @@ fn dispatchPrepFused(
     st: mlx.mlx_stream,
 ) !PrepOutputs {
     const v5 = wyV5Enabled();
-    return dispatchPrepFusedMode(q, k, v, g, beta, batch, seq_len, hk, hv, in_dt, g_dt, beta_dt, wyFastEnabled() or v5, wyV3Enabled(), v5, wyStep2NaxEnabled(), st);
+    const v6 = wyV6Enabled();
+    return dispatchPrepFusedMode(q, k, v, g, beta, batch, seq_len, hk, hv, in_dt, g_dt, beta_dt, wyFastEnabled() or v5 or v6, wyV3Enabled(), v5, v6, wyStep2NaxEnabled(), st);
 }
 
 fn dispatchStateOutSerialMode(
@@ -1369,9 +1408,10 @@ fn dispatchStateOutSerialMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
-    const kern = try getStateOutKernelMode(fast or v5, v3, v4, v5);
+    const kern = try getStateOutKernelMode(fast or v5 or v6, v3, v4, v5, v6);
     const cfg = try getStateOutConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1418,7 +1458,8 @@ fn dispatchStateOutSerial(
 ) !GdnChunkOut {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    return dispatchStateOutSerialMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, dv_split, resolveSerialNsg(dv_split), false, true, st_dt, out_dtype, wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, st);
+    const v6 = wyV6Enabled();
+    return dispatchStateOutSerialMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, dv_split, resolveSerialNsg(dv_split), false, true, st_dt, out_dtype, wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, st);
 }
 
 const Par2aOut = struct {
@@ -1514,7 +1555,7 @@ fn dispatchParPass2a(
     st_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !Par2aOut {
-    return dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, false, true, st_dt, wyV5Enabled(), st);
+    return dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, false, true, st_dt, wyV5Enabled() or wyV6Enabled(), st);
 }
 
 const Par2bOut = struct {
@@ -1653,11 +1694,12 @@ fn dispatchParPass2cMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
     const par_g2 = (seg_g == 2);
     const tree_2b = !par_g2 and (p2b.hb_blk.ctx != null);
-    const kern = try getParPass2cKernelMode(tree_2b, par_g2, fast or v5, v3, v4, v5);
+    const kern = try getParPass2cKernelMode(tree_2b, par_g2, fast or v5 or v6, v3, v4, v5, v6);
     const cfg = try getPar2cConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1714,7 +1756,8 @@ fn dispatchParPass2c(
 ) !mlx.mlx_array {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    const out = try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, h_b1, p2b, batch, seq_len, hk, hv, seg_g, resolvePar2cDvSplit(seg_g), false, true, st_dt, out_dtype, wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, st);
+    const v6 = wyV6Enabled();
+    const out = try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, h_b1, p2b, batch, seq_len, hk, hv, seg_g, resolvePar2cDvSplit(seg_g), false, true, st_dt, out_dtype, wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, st);
     if (out.ssm_state.ctx != null) _ = mlx.mlx_array_free(out.ssm_state);
     return out.y;
 }
@@ -1891,7 +1934,7 @@ fn finishQuantFromPrepMode(
             (seg_g == 4 and ((allow_par_any and n_chunks >= 4) or (n_chunks >= 16 and @rem(n_chunks, 4) == 0))) or
             (seg_g >= 8 and n_chunks >= seg_g and (allow_par_any or (n_chunks >= 32 and @rem(n_chunks, seg_g) == 0)));
         if (seg_ok) {
-            var p2a = try dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, qk_chunk, has_ssm_init, st_dt, wyV5Enabled(), st);
+            var p2a = try dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, qk_chunk, has_ssm_init, st_dt, wyV5Enabled() or wyV6Enabled(), st);
             defer p2a.deinit();
 
             if (seg_g == 2) {
@@ -1956,6 +1999,7 @@ fn finishFromPrepMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
     const n_chunks = @divTrunc(seq_len + 63, 64);
@@ -1966,23 +2010,23 @@ fn finishFromPrepMode(
             (seg_g == 4 and ((allow_par_any and n_chunks >= 4) or (n_chunks >= 16 and @rem(n_chunks, 4) == 0))) or
             (seg_g >= 8 and n_chunks >= seg_g and (allow_par_any or (n_chunks >= 32 and @rem(n_chunks, seg_g) == 0)));
         if (seg_ok) {
-            var p2a = try dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, qk_chunk, has_ssm_init, st_dt, v5, st);
+            var p2a = try dispatchParPass2aMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, qk_chunk, has_ssm_init, st_dt, v5 or v6, st);
             defer p2a.deinit();
 
             if (seg_g == 2) {
-                return try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, p2a.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, seq_len, hk, hv, 2, resolvePar2cDvSplit(2), qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5, v3, v4, v5, st);
+                return try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, p2a.h_b1, .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } }, batch, seq_len, hk, hv, 2, resolvePar2cDvSplit(2), qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5 or v6, v3, v4, v5, v6, st);
             }
 
             var p2b = try dispatchParPass2b(p2a.h_b1, p2a.b_seg, p2a.m_seg, batch, hv, seg_g, st_dt, st);
             errdefer _ = mlx.mlx_array_free(p2b.state_out);
             defer p2b.deinitBounds();
 
-            const p2c_out = try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, p2a.h_b1, p2b, batch, seq_len, hk, hv, seg_g, resolvePar2cDvSplit(seg_g), qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5, v3, v4, v5, st);
+            const p2c_out = try dispatchParPass2cMode(q_bf, k_bf, prep, ssm_in, p2a.h_b1, p2b, batch, seq_len, hk, hv, seg_g, resolvePar2cDvSplit(seg_g), qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5 or v6, v3, v4, v5, v6, st);
             return .{ .y = p2c_out.y, .ssm_state = p2b.state_out };
         }
     }
 
-    return try dispatchStateOutSerialMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, dv_split, nsg, qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5, v3, v4, v5, st);
+    return try dispatchStateOutSerialMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, dv_split, nsg, qk_chunk, has_ssm_init, st_dt, out_dtype, fast or v5 or v6, v3, v4, v5, v6, st);
 }
 
 fn finishFromPrep(
@@ -2003,7 +2047,8 @@ fn finishFromPrep(
 ) !GdnChunkOut {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    return finishFromPrepMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, st_dt, out_dtype, dv_split, resolveSerialNsg(dv_split), false, true, use_par, seg_g_override, parAnyEnabled(), wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, st);
+    const v6 = wyV6Enabled();
+    return finishFromPrepMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, st_dt, out_dtype, dv_split, resolveSerialNsg(dv_split), false, true, use_par, seg_g_override, parAnyEnabled(), wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, st);
 }
 
 fn padAxis1(arr: mlx.mlx_array, pad_len: c_int, val_f: f32, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
@@ -2038,6 +2083,7 @@ fn gdnChunkWyPrefillInternalMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     step2_nax: bool,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
@@ -2089,7 +2135,7 @@ fn gdnChunkWyPrefillInternalMode(
         const bp = try padAxis1(beta, pad_len, 0.0, beta_dt, st);
         defer _ = mlx.mlx_array_free(bp);
 
-        var raw_out = try gdnChunkWyPrefillInternalMode(qp, kp, vp, gp, bp, ssm_in, out_dtype, dv_split, nsg, use_par, false, fast, v3, v4, v5, step2_nax, st);
+        var raw_out = try gdnChunkWyPrefillInternalMode(qp, kp, vp, gp, bp, ssm_in, out_dtype, dv_split, nsg, use_par, false, fast, v3, v4, v5, v6, step2_nax, st);
         errdefer raw_out.deinit();
         var y_sl = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y_sl);
@@ -2099,7 +2145,7 @@ fn gdnChunkWyPrefillInternalMode(
     }
 
     // 1. Fused WY prep: W, U, A, g_cum (shared Q/K across GQA, no k_dec).
-    var prep = try dispatchPrepFusedMode(q, k, v, g, beta, batch, seq_len, hk, hv, in_dt, g_dt, beta_dt, fast, v3, v5, step2_nax, st);
+    var prep = try dispatchPrepFusedMode(q, k, v, g, beta, batch, seq_len, hk, hv, in_dt, g_dt, beta_dt, fast, v3, v5, v6, step2_nax, st);
     defer prep.deinit();
 
     // Ensure q and k are bfloat16 for direct device tensor_inline NAX ops.
@@ -2120,7 +2166,7 @@ fn gdnChunkWyPrefillInternalMode(
         try mlx.check(mlx.mlx_astype(&k_bf, k, .bfloat16, st));
     }
 
-    return try finishFromPrepMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, st_dt, out_dtype, dv_split, nsg, false, true, use_par, null, parAnyEnabled(), fast, v3, v4, v5, st);
+    return try finishFromPrepMode(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, st_dt, out_dtype, dv_split, nsg, false, true, use_par, null, parAnyEnabled(), fast, v3, v4, v5, v6, st);
 }
 
 fn gdnChunkWyPrefillInternal(
@@ -2137,7 +2183,8 @@ fn gdnChunkWyPrefillInternal(
 ) !GdnChunkOut {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    return gdnChunkWyPrefillInternalMode(q, k, v, g, beta, ssm_in, out_dtype, dv_split, resolveSerialNsg(dv_split), use_par, wyTailEnabled(), wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, wyStep2NaxEnabled(), st);
+    const v6 = wyV6Enabled();
+    return gdnChunkWyPrefillInternalMode(q, k, v, g, beta, ssm_in, out_dtype, dv_split, resolveSerialNsg(dv_split), use_par, wyTailEnabled(), wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, wyStep2NaxEnabled(), st);
 }
 
 fn validatePreworkArgsMode(args: WyPreworkArgs, allow_tail: bool, st: mlx.mlx_stream) ?struct {
@@ -2195,16 +2242,16 @@ fn validatePreworkArgs(args: WyPreworkArgs, st: mlx.mlx_stream) ?struct {
     return validatePreworkArgsMode(args, wyTailEnabled(), st);
 }
 
-fn gdnChunkWyPreworkPrefillMode(args: WyPreworkArgs, allow_tail: bool, fast: bool, v3: bool, v4: bool, v5: bool, step2_nax: bool, dv_override: ?c_int, nsg_override: ?c_int, st: mlx.mlx_stream) !?WyPreworkOut {
+fn gdnChunkWyPreworkPrefillMode(args: WyPreworkArgs, allow_tail: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, step2_nax: bool, dv_override: ?c_int, nsg_override: ?c_int, st: mlx.mlx_stream) !?WyPreworkOut {
     const info = validatePreworkArgsMode(args, allow_tail, st) orelse return null;
-    var pw = try dispatchPrepPreworkFusedMode(args, info.batch, info.seq_len, info.in_dt, fast or v4 or v5, v3, v4, v5, step2_nax, st);
+    var pw = try dispatchPrepPreworkFusedMode(args, info.batch, info.seq_len, info.in_dt, fast or v4 or v5 or v6, v3, v4, v5, v6, step2_nax, st);
     defer pw.deinit();
 
     const n_chunks = @divTrunc(info.seq_len + 63, 64);
     const par_on = (dv_override == null) and resolveWyParEnabled(n_chunks);
     const dv_split: c_int = dv_override orelse (if (par_on) @as(c_int, 2) else resolveWyDvSplit());
     const nsg: c_int = nsg_override orelse resolveSerialNsg(dv_split);
-    const out = try finishFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, args.ssm_in, info.batch, info.seq_len, args.hk, args.hv, info.st_dt, args.out_dtype, dv_split, nsg, pw.qk_chunk, args.has_ssm_init, par_on, null, parAnyEnabled(), fast or v4 or v5, v3, v4, v5, st);
+    const out = try finishFromPrepMode(pw.q_bf, pw.k_bf, pw.prep, args.ssm_in, info.batch, info.seq_len, args.hk, args.hv, info.st_dt, args.out_dtype, dv_split, nsg, pw.qk_chunk, args.has_ssm_init, par_on, null, parAnyEnabled(), fast or v4 or v5 or v6, v3, v4, v5, v6, st);
     const cs = pw.conv_state;
     pw.conv_state = .{ .ctx = null };
     return .{ .y = out.y, .ssm_state = out.ssm_state, .conv_state = cs };
@@ -2216,7 +2263,8 @@ fn gdnChunkWyPreworkPrefillMode(args: WyPreworkArgs, allow_tail: bool, fast: boo
 pub fn gdnChunkWyPreworkPrefill(args: WyPreworkArgs, st: mlx.mlx_stream) !?WyPreworkOut {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    return gdnChunkWyPreworkPrefillMode(args, wyTailEnabled(), wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, wyStep2NaxEnabled(), null, null, st);
+    const v6 = wyV6Enabled();
+    return gdnChunkWyPreworkPrefillMode(args, wyTailEnabled(), wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, wyStep2NaxEnabled(), null, null, st);
 }
 
 fn gdnChunkWyPreworkQuantPrefillMode(
@@ -2231,6 +2279,7 @@ fn gdnChunkWyPreworkQuantPrefillMode(
     v3: bool,
     v4: bool,
     v5: bool,
+    v6: bool,
     step2_nax: bool,
     st: mlx.mlx_stream,
 ) !?WyPreworkQuantOut {
@@ -2243,7 +2292,7 @@ fn gdnChunkWyPreworkQuantPrefillMode(
     const nsh = mlx.getShape(norm_w);
     if (nsh.len != 1 or nsh[0] != 128) return null;
 
-    var pw = try dispatchPrepPreworkFusedMode(args, info.batch, info.seq_len, info.in_dt, fast or v4 or v5, v3, v4, v5, step2_nax, st);
+    var pw = try dispatchPrepPreworkFusedMode(args, info.batch, info.seq_len, info.in_dt, fast or v4 or v5 or v6, v3, v4, v5, v6, step2_nax, st);
     defer pw.deinit();
 
     const n_chunks = @divTrunc(info.seq_len + 63, 64);
@@ -2267,7 +2316,8 @@ pub fn gdnChunkWyPreworkQuantPrefill(
 ) !?WyPreworkQuantOut {
     const v4 = wyV4Enabled();
     const v5 = wyV5Enabled();
-    return gdnChunkWyPreworkQuantPrefillMode(args, z_buf, z_off, z_stride, norm_w, norm_eps, wyTailEnabled(), wyFastEnabled() or v4 or v5, wyV3Enabled(), v4, v5, wyStep2NaxEnabled(), st);
+    const v6 = wyV6Enabled();
+    return gdnChunkWyPreworkQuantPrefillMode(args, z_buf, z_off, z_stride, norm_w, norm_eps, wyTailEnabled(), wyFastEnabled() or v4 or v5 or v6, wyV3Enabled(), v4, v5, v6, wyStep2NaxEnabled(), st);
 }
 
 /// Exact Chunkwise WY-Representation GDN prefill (`BT = 64`, `dk = 128`, `dv = 128`) on BF16 NAX.
@@ -4605,7 +4655,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             const timePrep = struct {
                 fn run(a: WyPreworkArgs, sl: c_int, v3_flag: bool, v4_flag: bool, v5_flag: bool, step2_flag: bool, stream: mlx.mlx_stream) !f64 {
                     for (0..2) |_| {
-                        var p0 = try dispatchPrepPreworkFusedMode(a, 1, sl, .bfloat16, true, v3_flag, v4_flag, v5_flag, step2_flag, stream);
+                        var p0 = try dispatchPrepPreworkFusedMode(a, 1, sl, .bfloat16, true, v3_flag, v4_flag, v5_flag, false, step2_flag, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ p0.prep.w, p0.prep.u, p0.prep.a, p0.prep.g_cum, p0.q_bf, p0.k_bf, p0.conv_state }, 7);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4613,7 +4663,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const t0 = nowMs();
                     for (0..iters) |_| {
-                        var p1 = try dispatchPrepPreworkFusedMode(a, 1, sl, .bfloat16, true, v3_flag, v4_flag, v5_flag, step2_flag, stream);
+                        var p1 = try dispatchPrepPreworkFusedMode(a, 1, sl, .bfloat16, true, v3_flag, v4_flag, v5_flag, false, step2_flag, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ p1.prep.w, p1.prep.u, p1.prep.a, p1.prep.g_cum, p1.q_bf, p1.k_bf, p1.conv_state }, 7);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4626,7 +4676,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             const timeState = struct {
                 fn run(pw_ref: PrepPreworkOutputs, st_in: mlx.mlx_array, sl: c_int, dv_sp: c_int, nsg_sp: c_int, v3_flag: bool, v4_flag: bool, v5_flag: bool, stream: mlx.mlx_stream) !f64 {
                     for (0..2) |_| {
-                        var s0 = try dispatchStateOutSerialMode(pw_ref.q_bf, pw_ref.k_bf, pw_ref.prep, st_in, 1, sl, b_hk_c, b_hv_c, dv_sp, nsg_sp, pw_ref.qk_chunk, true, .bfloat16, .bfloat16, true, v3_flag, v4_flag, v5_flag, stream);
+                        var s0 = try dispatchStateOutSerialMode(pw_ref.q_bf, pw_ref.k_bf, pw_ref.prep, st_in, 1, sl, b_hk_c, b_hv_c, dv_sp, nsg_sp, pw_ref.qk_chunk, true, .bfloat16, .bfloat16, true, v3_flag, v4_flag, v5_flag, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ s0.y, s0.ssm_state }, 2);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4634,7 +4684,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const t0 = nowMs();
                     for (0..iters) |_| {
-                        var s1 = try dispatchStateOutSerialMode(pw_ref.q_bf, pw_ref.k_bf, pw_ref.prep, st_in, 1, sl, b_hk_c, b_hv_c, dv_sp, nsg_sp, pw_ref.qk_chunk, true, .bfloat16, .bfloat16, true, v3_flag, v4_flag, v5_flag, stream);
+                        var s1 = try dispatchStateOutSerialMode(pw_ref.q_bf, pw_ref.k_bf, pw_ref.prep, st_in, 1, sl, b_hk_c, b_hv_c, dv_sp, nsg_sp, pw_ref.qk_chunk, true, .bfloat16, .bfloat16, true, v3_flag, v4_flag, v5_flag, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ s1.y, s1.ssm_state }, 2);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4647,7 +4697,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             const timePwE2e = struct {
                 fn run(a: WyPreworkArgs, dv_sp: c_int, nsg_sp: c_int, v3_flag: bool, v4_flag: bool, v5_flag: bool, step2_flag: bool, stream: mlx.mlx_stream) !f64 {
                     for (0..2) |_| {
-                        var o0 = (try gdnChunkWyPreworkPrefillMode(a, true, true, v3_flag, v4_flag, v5_flag, step2_flag, dv_sp, nsg_sp, stream)) orelse return error.ParityTestFailed;
+                        var o0 = (try gdnChunkWyPreworkPrefillMode(a, true, true, v3_flag, v4_flag, v5_flag, false, step2_flag, dv_sp, nsg_sp, stream)) orelse return error.ParityTestFailed;
                         const ev = mlx.mlx_vector_array_new_data(&.{ o0.y, o0.ssm_state, o0.conv_state }, 3);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4655,7 +4705,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const t0 = nowMs();
                     for (0..iters) |_| {
-                        var o1 = (try gdnChunkWyPreworkPrefillMode(a, true, true, v3_flag, v4_flag, v5_flag, step2_flag, dv_sp, nsg_sp, stream)) orelse return error.ParityTestFailed;
+                        var o1 = (try gdnChunkWyPreworkPrefillMode(a, true, true, v3_flag, v4_flag, v5_flag, false, step2_flag, dv_sp, nsg_sp, stream)) orelse return error.ParityTestFailed;
                         const ev = mlx.mlx_vector_array_new_data(&.{ o1.y, o1.ssm_state, o1.conv_state }, 3);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4665,9 +4715,9 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                 }
             }.run;
 
-            var pw_ref3 = try dispatchPrepPreworkFusedMode(pw_v3_args, 1, v3_s, .bfloat16, true, true, false, false, false, st);
+            var pw_ref3 = try dispatchPrepPreworkFusedMode(pw_v3_args, 1, v3_s, .bfloat16, true, true, false, false, false, false, st);
             defer pw_ref3.deinit();
-            var pw_ref4 = try dispatchPrepPreworkFusedMode(pw_v3_args, 1, v3_s, .bfloat16, true, false, true, false, false, st);
+            var pw_ref4 = try dispatchPrepPreworkFusedMode(pw_v3_args, 1, v3_s, .bfloat16, true, false, true, false, false, false, st);
             defer pw_ref4.deinit();
             {
                 const ev = mlx.mlx_vector_array_new_data(&.{
@@ -4730,7 +4780,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             const timeSerial = struct {
                 fn run(qa: mlx.mlx_array, ka: mlx.mlx_array, va: mlx.mlx_array, ga: mlx.mlx_array, ba: mlx.mlx_array, sa: mlx.mlx_array, dv_sp: c_int, v3_flag: bool, v5_flag: bool, stream: mlx.mlx_stream) !f64 {
                     for (0..2) |_| {
-                        var w0 = try gdnChunkWyPrefillInternalMode(qa, ka, va, ga, ba, sa, .bfloat16, dv_sp, 4, false, true, true, v3_flag, false, v5_flag, false, stream);
+                        var w0 = try gdnChunkWyPrefillInternalMode(qa, ka, va, ga, ba, sa, .bfloat16, dv_sp, 4, false, true, true, v3_flag, false, v5_flag, false, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ w0.y, w0.ssm_state }, 2);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4738,7 +4788,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     }
                     const t0 = nowMs();
                     for (0..iters) |_| {
-                        var w1 = try gdnChunkWyPrefillInternalMode(qa, ka, va, ga, ba, sa, .bfloat16, dv_sp, 4, false, true, true, v3_flag, false, v5_flag, false, stream);
+                        var w1 = try gdnChunkWyPrefillInternalMode(qa, ka, va, ga, ba, sa, .bfloat16, dv_sp, 4, false, true, true, v3_flag, false, v5_flag, false, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ w1.y, w1.ssm_state }, 2);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4849,7 +4899,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     for (0..2) |_| {
                         var p0 = try dispatchPrepPreworkFused(a, 1, sl, .bfloat16, stream);
                         defer p0.deinit();
-                        var o0 = try finishFromPrepMode(p0.q_bf, p0.k_bf, p0.prep, a.ssm_in, 1, sl, a.hk, a.hv, .bfloat16, .bfloat16, dv_sp, 4, p0.qk_chunk, true, use_p, seg_o, use_p, true, false, false, false, stream);
+                        var o0 = try finishFromPrepMode(p0.q_bf, p0.k_bf, p0.prep, a.ssm_in, 1, sl, a.hk, a.hv, .bfloat16, .bfloat16, dv_sp, 4, p0.qk_chunk, true, use_p, seg_o, use_p, true, false, false, false, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ o0.y, o0.ssm_state, p0.conv_state }, 3);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);
@@ -4859,7 +4909,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                     for (0..iters) |_| {
                         var p1 = try dispatchPrepPreworkFused(a, 1, sl, .bfloat16, stream);
                         defer p1.deinit();
-                        var o1 = try finishFromPrepMode(p1.q_bf, p1.k_bf, p1.prep, a.ssm_in, 1, sl, a.hk, a.hv, .bfloat16, .bfloat16, dv_sp, 4, p1.qk_chunk, true, use_p, seg_o, use_p, true, false, false, false, stream);
+                        var o1 = try finishFromPrepMode(p1.q_bf, p1.k_bf, p1.prep, a.ssm_in, 1, sl, a.hk, a.hv, .bfloat16, .bfloat16, dv_sp, 4, p1.qk_chunk, true, use_p, seg_o, use_p, true, false, false, false, false, stream);
                         const ev = mlx.mlx_vector_array_new_data(&.{ o1.y, o1.ssm_state, p1.conv_state }, 3);
                         try mlx.check(mlx.mlx_eval(ev));
                         _ = mlx.mlx_vector_array_free(ev);

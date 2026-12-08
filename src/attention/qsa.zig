@@ -40,6 +40,7 @@ const QSA_SRC_PREFILL_NAX_I8_GROUP4: [*:0]const u8 = "#define QSA_KERNEL 25\n" +
 const QSA_SRC_ATTN_PREFILL_QKV_PREP: [*:0]const u8 = "#define QSA_KERNEL 26\n#define K26_QUANT_Q 0\n" ++ QSA_METAL_SRC;
 const QSA_SRC_ATTN_PREFILL_QKV_PREP_QUANT: [*:0]const u8 = "#define QSA_KERNEL 26\n#define K26_QUANT_Q 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_ATTN_PREFILL_QKV_PREP_QUANT_FAST: [*:0]const u8 = "#define QSA_KERNEL 31\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SCORE_SELECT_FUSED_I8: [*:0]const u8 = "#define QSA_KERNEL 32\n" ++ QSA_METAL_SRC;
 const QSA_SRC_DENSE_CAUSAL_NAX_I8_PAIRED: [*:0]const u8 = "#define QSA_KERNEL 27\n" ++ QSA_METAL_SRC;
 const QSA_SRC_PREFILL_NAX_I8_WIDE: [*:0]const u8 = "#define QSA_KERNEL 28\n" ++ QSA_METAL_SRC;
 const QSA_SRC_DENSE_CAUSAL_NAX_I8_V2: [*:0]const u8 = "#define QSA_KERNEL 29\n" ++ QSA_METAL_SRC;
@@ -61,6 +62,7 @@ var g_qsa_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 var g_kern_score: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_i8: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_score_select_fused_i8: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select_split_local: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select_split_merge: ?mlx.mlx_fast_metal_kernel = null;
@@ -289,6 +291,7 @@ fn CfgCache(comptime KeyT: type, comptime NOut: usize) type {
 
 const ScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, use_h4: u8 };
 const ScoreI8CfgKey = struct { nsg: c_int, nsh: c_int, rows: c_int, nb: c_int, k12_mode: c_int, out_dt: mlx.mlx_dtype };
+const ScoreSelectFusedI8CfgKey = struct { rows: c_int, nb: c_int, kb: c_int, max_steps: c_int };
 const SelectCfgKey = struct { rows: c_int, kb: c_int, tg: c_int, digits: c_int, k2_fast: u8, dtype: mlx.mlx_dtype };
 const SelectSplitCfgKey = struct { rows: c_int, kb: c_int, slice_tg: c_int, merge_tg: c_int, digits: c_int, dtype: mlx.mlx_dtype };
 const PrefillNaxCfgKey = struct { hq: c_int, hkv: c_int, seq: c_int, gqa: c_int, dtype: mlx.mlx_dtype };
@@ -314,6 +317,7 @@ const PrepIdxQCfgKey = struct { n_q: c_int, qnorm_dt: mlx.mlx_dtype };
 
 var g_cfg_score = CfgCache(ScoreCfgKey, 1){};
 var g_cfg_score_i8 = CfgCache(ScoreI8CfgKey, 1){};
+var g_cfg_score_select_fused_i8 = CfgCache(ScoreSelectFusedI8CfgKey, 1){};
 var g_cfg_select = CfgCache(SelectCfgKey, 1){};
 var g_cfg_select_split = CfgCache(SelectSplitCfgKey, 2){};
 var g_cfg_prefill_nax = CfgCache(PrefillNaxCfgKey, 1){};
@@ -1162,6 +1166,116 @@ pub fn qsaScoreAndSelectChunkedI8(
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
     }
     return cat_blocks;
+}
+
+/// Fused NAX INT8 QSA scoring + exact 2-level 8-bit MSD radix top-K block selection (`QSA_KERNEL 32`).
+/// Eliminates the `[1, seq_rows, nb]` fp16 score matrix DRAM write/read while matching `K12(half) -> K2(half)` bit-for-bit.
+/// Falls back cleanly to `qsaScoreFusedI8Causal + qsaSelectTopBlocks` when `nb > 8192`, `seq_rows <= 8`, or non-NAX inputs.
+pub fn qsaScoreSelectFusedI8(
+    q_rope: mlx.mlx_array,
+    pooled_k: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (q_rope.ctx == null or pooled_k.ctx == null) return error.InvalidArgument;
+    if (ratio <= 0 or block_topk < 0) return error.InvalidArgument;
+    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(pooled_k) != 3) return error.InvalidShape;
+    const qs = mlx.getShape(q_rope);
+    const ps = mlx.getShape(pooled_k);
+    if (qs[0] != 1 or ps[0] != 1 or qs[3] != ps[2]) return error.InvalidShape;
+    const seq_rows = qs[2];
+    const num_blk = ps[1];
+    if (seq_rows < 0 or num_blk < 0) return error.InvalidArgument;
+    const kb: c_int = @min(num_blk, block_topk);
+    if (seq_rows <= 0 or kb <= 0) {
+        return emptyZeros(&[_]c_int{ 1, seq_rows, kb }, .int32, s);
+    }
+
+    const use_fused = mlx.streamIsGpu(s) and sdk.mlx_device.naxAvailable() and
+        qs[1] == QSA_IDX_HEADS and qs[3] == QSA_IDX_DIM and
+        seq_rows > 8 and num_blk <= 8192 and
+        mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled_k) == .bfloat16;
+    if (!use_fused) {
+        const sc = try qsaScoreFusedI8Causal(q_rope, pooled_k, offset, ratio, .float16, s);
+        defer _ = mlx.mlx_array_free(sc);
+        return try qsaSelectTopBlocks(sc, offset, seq_rows, num_blk, ratio, block_topk, s);
+    }
+
+    const qp = try int8_attn.quantRows(q_rope, 1, null, 1e-20, true, true, s);
+    defer for (qp) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var pk_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk_c);
+    try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
+    var pk4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk4);
+    try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
+    const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
+    defer for (pp) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var p_q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_q);
+    try mlx.check(mlx.mlx_reshape(&p_q, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+
+    const max_steps: c_int = if (num_blk <= 2048)
+        4
+    else if (num_blk <= 4608)
+        9
+    else if (num_blk <= 6144)
+        12
+    else
+        16;
+    const params_arr = makeI32Params(offset, ratio, 0, num_blk, seq_rows, kb);
+    defer _ = mlx.mlx_array_free(params_arr);
+    const ngrp: c_int = @divTrunc(seq_rows + 15, 16);
+
+    _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+    const kern = compileMetalKernel(
+        &g_kern_score_select_fused_i8,
+        "tnx_qsa_score_select_fused_i8",
+        &.{ "Q_Q", "Q_S", "POOL_Q", "POOL_S", "PARAMS" },
+        &.{"IDS"},
+        QSA_SRC_SCORE_SELECT_FUSED_I8,
+        QSA_HDR_NAX,
+        true,
+    ) catch |err_k| {
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        return err_k;
+    };
+    const cfg_key = ScoreSelectFusedI8CfgKey{ .rows = seq_rows, .nb = num_blk, .kb = kb, .max_steps = max_steps };
+    const cached_cfgs = g_cfg_score_select_fused_i8.get(cfg_key) orelse blk_cfg: {
+        const cfg_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg_new);
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        }
+        const out_sh = [_]c_int{ 1, seq_rows, kb };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg_new, &out_sh, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg_new, 512, ngrp, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg_new, 512, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "MAX_STEPS", max_steps));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "KTOP_ARG", kb));
+        try g_cfg_score_select_fused_i8.put(cfg_key, .{cfg_new});
+        break :blk_cfg .{cfg_new};
+    };
+    _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+    const in_arrs = [_]mlx.mlx_array{ qp[0], qp[1], p_q, pp[1], params_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&in_arrs, in_arrs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cached_cfgs[0], s));
+    if (mlx.mlx_vector_array_size(out_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out_arr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out_arr);
+    try mlx.check(mlx.mlx_vector_array_get(&out_arr, out_vec, 0));
+    return out_arr;
 }
 
 fn qsaSelectFallback(
@@ -2674,7 +2788,7 @@ pub fn prewarmQsaPrefill(st: mlx.mlx_stream) void {
         null;
     defer if (k26q_pw) |*o_qpw| o_qpw.deinit();
 
-    // 2. K12: qsaScoreFusedI8Causal (.float16 output, S=128 covering NSGVAL for S>=128, both offset=0/nb=2048 and offset=8192/nb=4096)
+    // 2. K12 / K32: qsaScoreFusedI8Causal or qsaScoreSelectFusedI8
     const q_idx_pw = emptyZeros(&[_]c_int{ 1, QSA_IDX_HEADS, s_k12_pw, QSA_IDX_DIM }, .bfloat16, st) catch return;
     defer _ = mlx.mlx_array_free(q_idx_pw);
     const p_idx_2k_pw = emptyZeros(&[_]c_int{ 1, 2048, QSA_IDX_DIM }, .bfloat16, st) catch return;
@@ -2685,6 +2799,21 @@ pub fn prewarmQsaPrefill(st: mlx.mlx_stream) void {
     defer _ = mlx.mlx_array_free(sc12_c1_pw);
     const sc12_c2_pw = qsaScoreFusedI8Causal(q_idx_pw, p_idx_4k_pw, 8192, ratio_pw, .float16, st) catch return;
     defer _ = mlx.mlx_array_free(sc12_c2_pw);
+
+    var k32_pw1: mlx.mlx_array = .{ .ctx = null };
+    defer if (k32_pw1.ctx != null) {
+        _ = mlx.mlx_array_free(k32_pw1);
+    };
+    var k32_pw2: mlx.mlx_array = .{ .ctx = null };
+    defer if (k32_pw2.ctx != null) {
+        _ = mlx.mlx_array_free(k32_pw2);
+    };
+    if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SCORE_SELECT_FUSED")) |v_k32| {
+        if (v_k32[0] == '1') {
+            k32_pw1 = qsaScoreSelectFusedI8(q_idx_pw, p_idx_2k_pw, 8192, ratio_pw, topk_pw, st) catch .{ .ctx = null };
+            k32_pw2 = qsaScoreSelectFusedI8(q_idx_pw, p_idx_4k_pw, 8192, ratio_pw, topk_pw, st) catch .{ .ctx = null };
+        }
+    }
 
     // Optional K19 prefill PSO when enabled
     var k19_pw: mlx.mlx_array = .{ .ctx = null };
