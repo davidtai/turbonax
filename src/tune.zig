@@ -284,6 +284,9 @@ pub const rows = [_]Row{
     // by name, so the table's pick at those rows does not change for callers that did not ask.
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 512, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } }, // router medium-M generic
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // router
+    // Qwen4-35B-A3B hyper-connection up projection (RF, K 256).
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
@@ -359,6 +362,19 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    // Qwen4-35B-A3B
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 12288, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn qkvz
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 12288, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // gdn qkvz
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 9856, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // attn qkvi
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 9856, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false } }, // attn qkvi
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn out / attn o_proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn out / attn o_proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // shared gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // shared gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 512, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // shared down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 512, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // shared down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 8192, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 } }, // hc down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 8192, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 } }, // hc down
     // Generic fallbacks
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 0, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
