@@ -1215,8 +1215,25 @@ if constexpr (DIRECT_X) {
         for (int chunk = 0; chunk < 4; ++chunk) {
           const int col_local = chunk * 32 + int(lane);
           if (col_local < n_live) {
+#if defined(HINT4_DET_I32_MODE) && HINT4_DET_I32_MODE == 2
+            if (!hover) {
+              const size_t y_idx = y_base + size_t(col_local);
+              const float fv = ot[lr * OTP + col_local] * w_row;
+              if (metal::abs(fv) < 32.0f) {
+                atomic_fetch_add_explicit(&Y[y_idx], int(metal::rint(fv * 4194304.0f)), memory_order_relaxed);
+              } else {
+                const float fc = metal::clamp(fv, -2147483648.0f, 2147483648.0f);
+                const int hi = int(metal::trunc(fc * 0.03125f));
+                const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
+                atomic_fetch_add_explicit(&Y[y_idx], lo, memory_order_relaxed);
+                atomic_fetch_add_explicit(&Y_HI[y_idx], hi, memory_order_relaxed);
+                atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);
+              }
+            }
+#else
             const float val = hover ? TNX_NAN : (ot[lr * OTP + col_local] * w_row);
             atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+#endif
           }
         }
       }
@@ -2866,8 +2883,25 @@ for (int h = 0; h < BM / 32; ++h) {
       for (int chunk = 0; chunk < 4; ++chunk) {
         const int col_local = chunk * 32 + int(lane);
         if (col_local < n_live) {
+#if defined(HINT4_DET_I32_MODE) && HINT4_DET_I32_MODE == 2
+          if (!hover) {
+            const size_t y_idx = y_base + size_t(col_local);
+            const float fv = ot[lr * OTP + col_local] * w_row;
+            if (metal::abs(fv) < 32.0f) {
+              atomic_fetch_add_explicit(&Y[y_idx], int(metal::rint(fv * 4194304.0f)), memory_order_relaxed);
+            } else {
+              const float fc = metal::clamp(fv, -2147483648.0f, 2147483648.0f);
+              const int hi = int(metal::trunc(fc * 0.03125f));
+              const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
+              atomic_fetch_add_explicit(&Y[y_idx], lo, memory_order_relaxed);
+              atomic_fetch_add_explicit(&Y_HI[y_idx], hi, memory_order_relaxed);
+              atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);
+            }
+          }
+#else
           const float val = hover ? TNX_NAN : (ot[lr * OTP + col_local] * w_row);
           atomic_fetch_add_explicit(&Y[y_base + size_t(col_local)], val, memory_order_relaxed);
+#endif
         }
       }
     }
@@ -2946,6 +2980,47 @@ for (uint base = 0u; base < n_tiles; base += 256u) {
 }
 
 if (tid == 0u) PCOUNT[0] = out_base;
+
+#elif HINT4_MOE_MODE == 14
+
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(M_ROWS)) return;
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t off = size_t(row) * size_t(K_OUT) + size_t(c_idx) * size_t(VEC_W);
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+if constexpr (VEC_W == 8) {
+  const int4 a0 = *(const device int4*)(Y_ACC + off);
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  float4 f0 = float4(a0) * INV_Q22;
+  float4 f1 = float4(a1) * INV_Q22;
+  if (has_hi) {
+    const int4 h0 = *(const device int4*)(Y_HI + off);
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f0 = metal::fma(float4(h0), float4(32.0f), f0);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+  if constexpr (sizeof(OUT_T) == 2) {
+    *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+  } else {
+    *(device float4*)(Y + off) = f0;
+    *(device float4*)(Y + off + 4u) = f1;
+  }
+} else if constexpr (VEC_W == 4) {
+  const int4 a0 = *(const device int4*)(Y_ACC + off);
+  float4 f0 = float4(a0) * INV_Q22;
+  if (has_hi) {
+    const int4 h0 = *(const device int4*)(Y_HI + off);
+    f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  }
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+} else {
+  float f0 = float(Y_ACC[off]) * INV_Q22;
+  if (has_hi) f0 = metal::fma(float(Y_HI[off]), 32.0f, f0);
+  Y[off] = OUT_T(f0);
+}
 
 #endif
 #if HINT4_MOE_MODE == 3 || HINT4_MOE_MODE == 6 || HINT4_MOE_MODE == 11

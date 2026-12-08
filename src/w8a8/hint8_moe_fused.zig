@@ -53,7 +53,7 @@ const Stage2SlotScatterCfgKey = struct { base: Stage2ScatterH8CfgKey, n_off: c_i
 const SlotReduceCfgKey = struct { m_rows: c_int, k_strip: c_int, k_full: c_int, n_off: c_int, topk: c_int, slot_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int, tg_x: c_int, tg_y: c_int, with_shared: bool };
 const DetI32FinCfgKey = struct { m_rows: c_int, k_out: c_int, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int, tg_x: c_int, tg_y: c_int, dual: bool, with_shared: bool };
 const Stage2DetI32CfgKey = struct { base: Stage2ScatterH8CfgKey, dual: bool };
-const Stage2FastH8CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, sc_dt: mlx.mlx_dtype, ord_dt: mlx.mlx_dtype, bm_t: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, tile_x: bool, sc_smem: bool };
+const Stage2FastH8CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, sc_dt: mlx.mlx_dtype, ord_dt: mlx.mlx_dtype, bm_t: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, tile_x: bool, sc_smem: bool, det_i32_mode: u8 };
 const GatherXCfgKey = struct { total_pairs: c_int, k_dim: c_int, m_rows: c_int };
 const Stage1PreH8CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, bm_sub: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, sgb: c_int, tile_x: bool, expert_persist: bool, tile_pair: c_int, grid_exp: c_int, half_reg: bool };
 const Stage1FastH8CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, bm_sub: c_int, bm_in: c_int, bn_t: c_int, nsg_t: c_int, ot_rows_t: c_int, sgb: c_int, tile_x: bool, half_reg: bool };
@@ -127,6 +127,8 @@ var det_i32_fin_single_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det_i32_fin_dual_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det_i32_fin_dual_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var stage2_fast_det_i32_single_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var stage2_fast_det_i32_dual_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gather_x_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_pre_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -359,6 +361,35 @@ fn getStage2FastKernel() !mlx.mlx_fast_metal_kernel {
         true,
     );
     stage2_fast_kernel = kern;
+    return kern;
+}
+
+fn getStage2FastDetI32Kernel(dual: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (dual) {
+        if (stage2_fast_det_i32_dual_kernel) |kern| return kern;
+        const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 29\n#define DET_I32_MODE 2\n#include <metal_atomic>\n" ++ MPP_HEADER;
+        const kern = try buildKernel(
+            "hint8_moe_coop_stage2_fast_det_i32_dual_b256",
+            &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
+            &.{ "Y", "Y_HI", "Y_OVF" },
+            hdr,
+            true,
+        );
+        stage2_fast_det_i32_dual_kernel = kern;
+        return kern;
+    }
+    if (stage2_fast_det_i32_single_kernel) |kern| return kern;
+    const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 29\n#define DET_I32_MODE 1\n#include <metal_atomic>\n" ++ MPP_HEADER;
+    const kern = try buildKernel(
+        "hint8_moe_coop_stage2_fast_det_i32_single_b256",
+        &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
+        &.{"Y"},
+        hdr,
+        true,
+    );
+    stage2_fast_det_i32_single_kernel = kern;
     return kern;
 }
 
@@ -3188,9 +3219,9 @@ fn coopGemmStage2ScatterB256BmImpl(
         return y_out;
     }
 
-    var y_f32 = mlx.mlx_array_new();
-    if (!det_i32_mode and !use_slot_scatter and !persist_s2 and !s2_direct and s2FastEnabled() and bm_tile <= 64 and inter <= 4096) {
-        const kern_fast = try getStage2FastKernel();
+    var y_f32: mlx.mlx_array = .{ .ctx = null };
+    if (!use_slot_scatter and !persist_s2 and !s2_direct and s2FastEnabled() and bm_tile <= 64 and inter <= 4096) {
+        const kern_fast = if (det_i32_mode) try getStage2FastDetI32Kernel(det_i32_dual) else try getStage2FastKernel();
         const s2_fast_bm128_req = parseEnvInt("TNX_MOE_S2_FAST_BM128", 0) != 0;
         const use_fast_bm128 = if (opts.force_bm_s2) |fbm|
             (fbm == 128 and bm_tile == 64)
@@ -3238,6 +3269,7 @@ fn coopGemmStage2ScatterB256BmImpl(
             .ot_rows_t = ot_fast,
             .tile_x = tile_x_fast,
             .sc_smem = sc_smem,
+            .det_i32_mode = if (!det_i32_mode) 0 else if (det_i32_dual) 2 else 1,
         };
         _ = std.c.pthread_mutex_lock(&g_fused_mu);
         const fcfg = g_stage2_fast_h8_cfgs.get(fkey) orelse blk_f: {
@@ -3247,7 +3279,16 @@ fn coopGemmStage2ScatterB256BmImpl(
                 _ = std.c.pthread_mutex_unlock(&g_fused_mu);
             }
             const osh = [_]c_int{ m_rows, k_dim };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .float32));
+            if (det_i32_mode) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .int32));
+                if (det_i32_dual) {
+                    const ovf_sh = [_]c_int{1};
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .int32));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ovf_sh, 1, .uint32));
+                }
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .float32));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_init_value(c, 0.0));
             const n_blocks = @divTrunc(k_dim + bn_fast - 1, bn_fast);
             const nt_s2: c_int = nsg_fast * 32;
@@ -3281,6 +3322,22 @@ fn coopGemmStage2ScatterB256BmImpl(
         var fout_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(fout_vec);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&fout_vec, kern_fast, fin_vec, fcfg, st));
+        if (det_i32_mode) {
+            var y_acc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_acc);
+            try mlx.check(mlx.mlx_vector_array_get(&y_acc, fout_vec, 0));
+            if (det_i32_dual) {
+                var y_hi = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_hi);
+                var y_ovf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_ovf);
+                try mlx.check(mlx.mlx_vector_array_get(&y_hi, fout_vec, 1));
+                try mlx.check(mlx.mlx_vector_array_get(&y_ovf, fout_vec, 2));
+                return try finalizeDetI32(y_acc, y_hi, y_ovf, shared_down_opt, gate_opt, m_rows, k_dim, true, out_dt, st);
+            }
+            return try finalizeDetI32(y_acc, null, null, shared_down_opt, gate_opt, m_rows, k_dim, false, out_dt, st);
+        }
+        y_f32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(&y_f32, fout_vec, 0));
     } else {
         const kern = if (det_i32_mode) try getStage2DetI32Kernel(det_i32_dual) else if (use_slot_scatter) try getStage2SlotScatterKernel() else try getStage2ScatterKernel();
@@ -3571,6 +3628,7 @@ fn coopGemmStage2ScatterB256BmImpl(
         var out_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(out_vec);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, kcfg, st));
+        y_f32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_vector_array_get(&y_f32, out_vec, 0));
     }
 
