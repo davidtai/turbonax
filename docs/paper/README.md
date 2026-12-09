@@ -1824,9 +1824,10 @@ which have no effect on the output. When the group is smaller than its block of 
 group's scale from weights that do not yet carry the earlier columns' updates. With a block size equal to the group
 size, the reference matches us bit for bit.
 
-The scale search now tries six multiples of each 256-block's scale, 0.82 to 1.12. The older HINT4L-GPTQ, V2 and RP32
-packs tried three (0.90, 1.0 and 1.10). On expert 171's down projection in layer 20, six multiples lowered the layer
-error from 0.118499 to 0.116810, by 1.4%.
+By default the GPTQ scale search tries the RTN pass's three multiples of each 256-block's scale (0.90, 1.0 and 1.10),
+as the shipped HINT4L-GPTQ-RP pack did. When the RTN pass uses one multiple (`--fast`), GPTQ tries six, 0.82 to 1.12
+(`tools/quantize/quantize_hint4l.py:568`). On expert 171's down projection in layer 20, six multiples lowered the
+layer error from 0.118499 to 0.116810, by 1.4%.
 
 Each routed expert now gets its own Hessian by default, from its own routed tokens. A shared bank Hessian is an opt-in
 that the pack report records. On the same expert, the token-weighted bank Hessian cost +0.002% layer error (0.116813
