@@ -808,15 +808,15 @@ MacBook M1 Pro CPU [Liu2025 Table 6].
 
 HINT4L stores each weight as a 4-bit code that a table turns into an int8 value in HINT8's units. In HINT4L-G16, the
 form of our Qwen4-35B-A3B packs and the quantizer's default, a 4-bit selector per 16 weights picks one of 16 table rows
-[HK-QUANT:600-614,1643-1647] (see [HINT4L](../formats/hint4.md)). A weight costs 4.375 bits, 54% of HINT8's 8.125
+[HK-QUANT:692-705,1940-1944] (see [HINT4L](../formats/hint4.md)). A weight costs 4.375 bits, 54% of HINT8's 8.125
 (derived). Prefill decodes the codes into int8 tiles; decode reads the 4-bit codes [QW4-MOE:580-760]. The Inkling test
 case does not use HINT4L, so section 5 tests only the HINT8 side of the design, in its row-scale form.
 
-A G16 weight costs 4 + 4/16 + 32/256 = 4.375 bits, against 8.125 for HINT8 [HK-QUANT:600-614]. The M8 variant
-(`hint4l-g16-m8`) has a 256-row table and an 8-bit selector per 16 weights, for 4.625 bits [HK-QUANT:605-606; HK-LUT].
+A G16 weight costs 4 + 4/16 + 32/256 = 4.375 bits, against 8.125 for HINT8 [HK-QUANT:692-705]. The M8 variant
+(`hint4l-g16-m8`) has a 256-row table and an 8-bit selector per 16 weights, for 4.625 bits [HK-QUANT:697-698; HK-LUT].
 Of the six Qwen4-35B-A3B HINT4L pack folders on our two boxes, five are G16 and one is M8 (pack markers read
 2026-12-06). No per-group float scale multiply and no zero-point subtraction happen inside a 256-value
-block [PROTO-BLOCKLUT:1022-1063].
+block [PROTO-BLOCKLUT:1052-1087].
 
 Every M8 table value lies in [−127, 127] (we checked all 4,096 entries of `HINT4_LUT_G16_M8` in [HK-LUT]).
 
@@ -1811,10 +1811,10 @@ the server's timer.
 
 ### M.4 GPTQ against the authors' code
 
-Our GPTQ, in TurboNAX `tools/quantize`, is GPTQ's column-by-column rounding with the error fed forward through the
-Cholesky factor of the inverse Hessian [Frantar2023]. It differs from the GPTQ paper in its grid (the HINT4L tables),
-its scale search, two passes of coordinate descent, block-diagonal 256 × 256 Hessians, group act-order and per-expert
-Hessians. GPTQ itself has no notion of experts.
+Our GPTQ, in TurboNAX [`tools/quantize`](../../tools/quantize/README.md), is GPTQ's column-by-column rounding with the
+error fed forward through the Cholesky factor of the inverse Hessian [Frantar2023]. It differs from the GPTQ paper in
+its grid (the HINT4L tables), its scale search, two passes of coordinate descent, block-diagonal 256 × 256 Hessians,
+group act-order and per-expert Hessians. GPTQ itself has no notion of experts.
 
 We checked its core sweep against the authors' code, IST-DASLab/gptq at 2d65066, run only as a test oracle in its own
 environment (box 1, 2026-12-07, a CPU job). Set up alike in float64, the integer codes matched 100% in every
@@ -1873,7 +1873,7 @@ not public yet.
 | Earlier HINT8 builds (Appendices G, J.5 and K) | Plugin a14d234d with TurboNAX 9bc450b; plugin 9396e900 with TurboNAX afdb3be6 |
 | Qwen4 KLD (Tables 9, M2) | CommunityServe 36cbf6c8 with TurboNAX e99af6f (arm A and the reference); TurboNAX 13834a2 (D1, D2); CommunityServe 527065ef with TurboNAX c655094 (I) |
 | Qwen4 HINT4 sweep (Tables M4, M5) | CommunityServe dbfae7dc, TurboNAX 02655a3e, stock mlx-serve 3834a064 |
-| Quantizer checks (M.4, M.5) | TurboNAX quantizer branches at 9f5cb63, 4655a34, edde28e, 0e39780 and 47bc879 |
+| Quantizer checks (M.4, M.5) | TurboNAX quantizer branches at 9f5cb63, 4655a34, edde28e, 0e39780 and 47bc879; the published quantizer in [`tools/quantize/`](../../tools/quantize/README.md) is f1b8a0c's |
 | Test harness | llm-test-infra af9eb165 (release sweeps), ce932e56 and 6a9b1088 (HINT8 sweep), a68dae8d (Inkling KLD and concurrency), cbfc6269 (Qwen4 sweep) |
 
 Table N2. Code references in Appendices C to E. A key with a line range points into that file at the listed commit.
@@ -1884,12 +1884,12 @@ Table N2. Code references in Appendices C to E. A key with a line range points i
 | TNX-FORMATS | TurboNAX `docs/int8-formats.md` at 822b8c6 (now [HINT8](../formats/hint8.md)) |
 | TNX-ORACLE | TurboNAX `src/w8a8/w8a8_block_f64.zig` at 822b8c6 |
 | HK-LUT | TurboNAX `hint-kernels` cf538d4, `src/hint4l/lut.metal` and `lut.zig` |
-| HK-QUANT | TurboNAX `hint-kernels` cf538d4, `tools/quantize/quantize_hint4l.py` |
+| HK-QUANT | TurboNAX [`tools/quantize/quantize_hint4l.py`](../../tools/quantize/quantize_hint4l.py), as published in this repository |
 | QW4-LOAD, QW4-MOE, QW4-LINEAR, QW4-SETTINGS | CommunityServe e398acac, `plugins/qwen4_hint8/src/` `load.zig`, `hint8_moe.zig`, `hint8_linear.zig`, `settings.zig` |
 | QW4-CONVERT, QW4-FORMATS | CommunityServe e398acac, `plugins/qwen4_hint8/scripts/convert_qwen4_hint8.py` and `docs/FORMATS.md` |
 | INK-EXPERTS, INK-KERNEL | CommunityServe `plugins/inkling2_hint8/` `src/inkling2/experts_i8.zig` and `kernels/hint8_moe.metal`, read at 2ddfa2a3 with uncommitted changes; "at a14d234d" marks lines read at that commit |
 | INK-CAND | CommunityServe 1cd77606, `plugins/inkling2_hint8/` (`src/inkling2/experts_i8.zig`, `kernels/rq_header.metal`, `kernels/hint8_moe.metal`, `src/settings.zig`) |
-| PROTO-BLOCKLUT | Our HINT4L prototype, `formats/block_lut.py` (not published) |
+| PROTO-BLOCKLUT | Our HINT4L prototype, TurboNAX [`tools/quantize/formats/block_lut.py`](../../tools/quantize/formats/block_lut.py), as published in this repository |
 | STATS-SCRIPT, SCRATCH-SUMMARY | Our weight statistics script `hint8_format_stats.py` (sha256 745898f5…) and its report (sha256 d5566dd5…), run 2026-12-02 (not published) |
 | HINT8-REPORT | Our report comparing HINT8, affine-8 and MXFP8 weight statistics (not published) |
 

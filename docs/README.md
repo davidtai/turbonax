@@ -84,9 +84,10 @@ int8 kernels and the W8A8 decode GEMVs quantize it. The weight was rotated and q
 oracle `w8a8_block_f64` defines every format's bits. The GPU tests in `src/tests.zig` check the kernels against it,
 against float64, or against the kernel they replace.
 
-The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer `quantize_hint4l.py` is
-on the branch `quantize/yaqa-64k` (see "Gaps in these pages"). In the Qwen4 pack that it writes, this weight is
-`I8-H256-B256F`, with block-major scales [K/256, N].
+The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer
+[`tools/quantize/quantize_hint4l.py`](../tools/quantize/README.md) writes the Qwen4 packs. In those packs this weight is
+`I8-H256-B256F`, with block-major scales [K/256, N] (`quantize_hint8_2d_from_rot`,
+`tools/quantize/quantize_hint4l.py:237-247`).
 
 1. At prefill width, `attnGateMulQuantPrefill` applies the output gate to the attention output, rotates it with `H256`,
    and quantizes it. It writes x as `I8-H256-B256F`: int8 [M, K] and block-major scales [K/256, M].
@@ -96,9 +97,10 @@ on the branch `quantize/yaqa-64k` (see "Gaps in these pages"). In the Qwen4 pack
    a float `x_rot` [M, K].
 4. `gemvHint8PreRotated` reads the same int8 weight and its block-major scales, and multiplies them by `x_rot` in f32.
 
-The MoE layers need expert banks in `I8-H256-B256F` or HINT4L, with row-major scales. The quantizers on that branch
-write these banks. Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters
-write `I8-H<h>-RF`, at load time or into a `hint8-rf` pack, and both paths hold the same bits. `convertBank` writes only
+The MoE layers need expert banks in `I8-H256-B256F` or HINT4L, with row-major scales. The same quantizer writes these
+banks (`tools/quantize/quantize_hint4l.py:250-258` for HINT8 and `tools/quantize/formats/block_lut.py:903-1027` for
+HINT4L). Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters write
+`I8-H<h>-RF`, at load time or into a `hint8-rf` pack, and both paths hold the same bits. `convertBank` writes only
 `I8-H<h>-RF` banks [E, N, K] with row scales [E, N]. No MoE kernel in TurboNAX reads such banks, so the consumer runs
 them with its own expert kernels.
 
@@ -192,7 +194,6 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 
 | Gap | What closes it |
 |---|---|
-| The HINT4L and HINT8-bank quantizers are on the branch `quantize/yaqa-64k`, which is not on the public remote. | Push or merge the branch. |
 | Several entry points have no test in the repository; each kernel page lists them. | A test for each, called from `src/tests.zig`. |
 
 ## Terms
@@ -215,7 +216,7 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 | Bonsai packs | The 2-bit packs that Layr-Labs' `mlxfast-bonsai2-27b-engine` serves; `qmm_int8` and `qmv_nax2` follow parts of that engine ([NOTICE](../NOTICE)). |
 | DiT | A diffusion transformer. The media DiTs are the diffusion models that mlx-serve serves, and `src/dit/int8_attn.zig` holds their int8 attention. |
 | MTPLX, oMLX, TensorFold | Open-source projects. mlx-serve ported some of their Metal kernels, and TurboNAX now holds those ports; [NOTICE](../NOTICE) lists the files from each. |
-| GPTQ, YAQA | Two rounding methods that use second-order statistics of the calibration data; the branch quantizer uses GPTQ by default. |
+| GPTQ, YAQA | Two rounding methods that use second-order statistics of the calibration data; the quantizer in `tools/quantize/` uses GPTQ by default. |
 
 ## Source map
 
@@ -238,4 +239,5 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `src/batched/`, `src/mlx_gemm/`, `src/narrow/` | The bf16 GEMMs | [kernels/bf16-gemms.md](kernels/bf16-gemms.md) |
 | `src/mpp.metal`, `src/mpp_layout.*`, `src/sources.zig` | The shared header of every tensor-op kernel, its layout test, and the embedded Metal texts | repository [README](../README.md#tests) |
 | `src/digests.txt`, `src/digests.zig` | The sha256 of every .metal file and its test | repository [README](../README.md#tests) |
+| `tools/quantize/` | The HINT4L quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
 | `src/suite.zig`, `src/tests.zig`, `src/pack_test.zig`, `src/host.zig`, `src/arrays.zig` | The tests as functions, the GPU test root, the MLX-free pack test root, and the CPU references and operands | repository [README](../README.md#tests) |
