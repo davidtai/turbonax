@@ -4,7 +4,8 @@ The specification of the int8 GEMM formats `HINT8` and `HINT8-RF` is now in [for
 This page stays at its old path so that existing links still work. [README.md](README.md) is the index of all formats
 and kernels.
 
-Each section of the old page has the same heading in the new page, so you can follow an old link with this table.
+Each section in this table has the same heading in the new page, so you can follow an old link with it. The old
+page's last section is not in the specification any more.
 
 | Old section | New location |
 |---|---|
@@ -17,4 +18,3 @@ Each section of the old page has the same heading in the new page, so you can fo
 | Kernels with their own layout or order | [formats/hint8.md#kernels-with-their-own-layout-or-order](formats/hint8.md#kernels-with-their-own-layout-or-order) |
 | Retrofit sources | [formats/hint8.md#retrofit-sources](formats/hint8.md#retrofit-sources) |
 | The `hint8-rf` pack | [formats/hint8.md#the-hint8-rf-pack](formats/hint8.md#the-hint8-rf-pack) |
-| Conformance notes for existing consumers | [formats/hint8.md#conformance-notes-for-existing-consumers](formats/hint8.md#conformance-notes-for-existing-consumers) |

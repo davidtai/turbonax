@@ -189,10 +189,3 @@ converted tensors replace, and copies every other tensor byte for byte, with the
 maps every tensor to its shard. The writer writes `config.json` last, so a pack is whole only when that file exists.
 `pack/retrofit.zig` holds `I8-H256-RF` and `I8-H64-RF` test vectors with their codes, scales and digest, and
 `zig build test` checks them against the retrofit reference ("Retrofit sources").
-
-## Conformance notes for existing consumers
-
-| Consumer path | Current difference | Conforming step |
-|---|---|---|
-| `mlx-serve` `w8a8.zig` `quantizeRowsHost` | Computes `s = a * f32(1/127)` and `v / s`. | `s = a / 127` and `rint(v * (1 / s))` (`quantizeI8`). |
-| `mlx-serve` `inkling2` `w8a8_grouped.zig` / `i8_rows.metal` | Uses `rint(v * (127 / a))` and stores `0` on zero blocks. | `s = max(a / 127, 1e-20)` and `rint(v * (1 / s))`. |
