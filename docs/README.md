@@ -8,7 +8,8 @@ TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class
 NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a
 page says that a kernel is bit-identical, it names the oracle or the other kernel that it matches, and the test that
 checks it. The repository [README](../README.md) covers building, the `sdk` contract, the tuning table and the
-measured format rates. The [Terms](#terms) table at the end explains the names that these pages use.
+measured format rates. The [Terms](#terms) table at the end explains the names that these pages use. The [research report](paper/README.md) gives the motivation and the measured results on Inkling 2 Mini
+and Qwen4-35B-A3B.
 
 ## The problem
 
