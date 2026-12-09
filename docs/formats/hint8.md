@@ -49,8 +49,8 @@ In code identifiers and switch values, names are lowercase with underscores (`i8
 
 | Short name | Canonical format | Meaning |
 |---|---|---|
-| `HINT8` | `I8-H256-B256F`; or `I8-H<K>-RF` when K is a power of two from 32 to 256; or `I8-H<b>-B<b>F`, with b the largest power of two up to 256 that divides K, when 256 does not divide K; none when 32 does not divide K | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
-| `HINT8-RF` | `I8-H256-RF`; or `I8-H<h>-RF`, with h the largest power of two from 32 to 256 that divides K, when 256 does not divide K; none when 32 does not divide K | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
+| `HINT8` | `I8-H256-B256F` when K > 256 and 256 divides K; other K as the [Summary](#summary) gives | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
+| `HINT8-RF` | `I8-H256-RF` when 256 divides K; other K as the [Summary](#summary) gives | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
 
 ## Numerics
 
@@ -61,9 +61,11 @@ ties to even. Quantizer divisions use correctly rounded f32 division (`precise::
 
 The format fixes the codes and the value of each scale, but not where a scale lies in memory. Codes are row-major
 `[rows, K]`, and row scales (`RF`) are `[rows]`. Block scales (`B<b>F`) are block-major `[K / b, rows]` in the host
-oracle, `gemmI8Block`, `quantizeI8` and the GEMV, so that the scales of one K-block of a tile are contiguous. Other
-kernels read row-major block scales `[rows, K / b]`, for example the narrow GEMMs and the MoE expert banks. The table
-"Scale layouts" in [docs/README.md](../README.md#scale-layouts) lists the layout that each kernel family reads.
+oracle, `gemmI8Block`, `quantizeI8`, the GEMV and the weight scales of `gemmI8NarrowB256F`, so that the scales of one
+K-block of a tile are contiguous. Other kernels read row-major block scales `[rows, K / b]`, for example `gemmI8Narrow`,
+`gemmI8NarrowMulti3` and the MoE expert banks. Scale indices are written [block, row] whatever the memory layout, for
+example `ws[g, n]`. The table "Scale layouts" in [docs/README.md](../README.md#scale-layouts) lists the layout that each
+kernel family reads.
 
 ### Rotation (`H<h>`)
 
@@ -133,17 +135,18 @@ the blocks in order, `acc = fma(partial, ws[g, n], acc)` from `+0.0f`, so no blo
 the lane adds its partials, and `ws[n]` multiplies once after the lanes are added. The lanes add by
 `simd_shuffle_xor` with offsets 1, 2, ..., B_BLK / 32.
 
-`quantizeActSmallM` and `gemmI8Narrow*` (M = 1 to 64, K a multiple of 256) use `I8-H256-RF` or `I8-H256-B256F` on
-both operands. Their block scales are row-major, and the shape check cannot tell them from block-major scales when M
-or N equals K / 256. `RF` gives the bits of the table above at every tile. For `B256F`, the `BM = 16` tile (M 1 to 16)
-splits the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, then adds the slices in order.
-The `BM = 32` tile (M 17 to 32) and the `BM = 64` tile (M 33 to 64) fold every block in order from `+0.0f`.
+`quantizeActSmallM`, `gemmI8Narrow` and `gemmI8NarrowMulti3` (M = 1 to 64, K a multiple of 256) use `I8-H256-RF` or
+`I8-H256-B256F` on both operands. Their block scales are row-major, and the shape check cannot tell them from
+block-major scales when M or N equals K / 256. A tile covers BM rows, and NSG is the number of SIMD groups in a
+threadgroup. `RF` gives the bits of the table above at every tile. For `B256F`, the `BM = 16` tile (M 1 to 16) splits
+the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, then adds the slices in order. The
+`BM = 32` tile (M 17 to 32) and the `BM = 64` tile (M 33 to 64) fold every block in order from `+0.0f`.
 `w8a8_block_f64.quantizeActSmallMOracle` and `foldNarrowRowMajor` give the bits of the narrow kernels.
 
 | Kernel | Operands | Scale layout | Accumulation |
 |---|---|---|---|
 | `gemvHint8*` | bf16 or f32 `x_rot`; w in `HINT8` or `HINT8-RF` | `ws` `[K / B_BLK, N]` (block-major) or `[N]` | f32 lane partials, folded per block or summed, then added across lanes |
-| `quantizeActSmallM` + `gemmI8Narrow*` | x and w as `I8-H256-RF` or `I8-H256-B256F` | `xs` `[M]` and `ws` `[N]`, or row-major `xs` `[M, K / 256]` and `ws` `[N, K / 256]` | int32 per block; `B256F` in NSG slices at `BM = 16`, in one order at `BM = 32` and `64` |
+| `quantizeActSmallM` + `gemmI8Narrow`, `gemmI8NarrowMulti3` | x and w as `I8-H256-RF` or `I8-H256-B256F` | `xs` `[M]` and `ws` `[N]`, or row-major `xs` `[M, K / 256]` and `ws` `[N, K / 256]` | int32 per block; `B256F` in NSG slices at `BM = 16`, in one order at `BM = 32` and `64` |
 
 ## Retrofit sources
 

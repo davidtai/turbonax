@@ -47,10 +47,10 @@ For weight row n and column k, let g = k / 256 be the block, c the 4-bit code an
 holds k. The decoded weight is
 
 ```
-w[n, k] = s[n, g] × LUT[m][c]        (LUT[m][c] an int8 in [−127, 127], s an f32)
+w[n, k] = s[g, n] × LUT[m][c]        (LUT[m][c] an int8 in [−127, 127], s an f32)
 ```
 
-The kernels never form this product. They multiply the int8 values `LUT[m][c]` and apply `s[n, g]` once per block, in
+The kernels never form this product. They multiply the int8 values `LUT[m][c]` and apply `s[g, n]` once per block, in
 the `B256F` fold of [hint8.md](hint8.md#accumulation-and-fold).
 
 The codes pack two to a byte, the even column in the low nibble (`src/hint4l/lut.metal:330`). The selectors pack in
@@ -59,9 +59,9 @@ block order. For G16, nibble s of a u64 is sub-block s of the 256-block; for G32
 values, so K must be a multiple of 256 (`src/hint4l/moe.metal:105`).
 
 The MoE kernels on `main` read expert banks in this layout (the doc comments in `src/hint4l/moe.zig`, for example
-`moe.zig:1520`). The selectors and block scales of a bank are row-major, with the K-blocks last. `validateGroupAndMs`
-(`moe.zig:863`) checks the selector dtype, and for M8 the selector's last dimension; it does not check the other
-dimensions.
+`moe.zig:1520`). The selectors and block scales of a bank are row-major, with the K-blocks last. Scale indices are
+written [block, row] whatever the memory layout, as in `s[g, n]`. `validateGroupAndMs` (`moe.zig:863`) checks the
+selector dtype, and for M8 the selector's last dimension; it does not check the other dimensions.
 
 | Tensor | G16 | G32 | M8 |
 |---|---|---|---|
@@ -88,7 +88,7 @@ Three kinds of kernel read HINT4L banks. [kernels/hint4l-moe.md](../kernels/hint
 
 1. The prefill grouped GEMM decodes 32 codes at a time into int8 in threadgroup memory. It multiplies them by the
    `HINT8` activation codes on the int8 matrix units, and folds each 256-block with
-   `acc = fma(float(C_g), xs[g, m] × ws[n, g], acc)` (`src/hint4l/moe.metal:1101`).
+   `acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)` (`src/hint4l/moe.metal:1101`).
 2. The W4A16 decode GEMV reads rotated activations in f32, bf16 or f16. It decodes each group of 16 codes to f32,
    forms four 4-wide dot products, and folds each block with `fma(dot, ws, acc)` (`src/hint4l/moe.metal:304`).
 3. The W8A8 decode GEMV reads int8 activations with block scales and sums int32 products per 256-block

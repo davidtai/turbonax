@@ -81,13 +81,14 @@ M ≥ 4, so those outputs can differ in the last bits between M ≤ 3 and M ≥ 
 
 ## 6. Quantizing inside the producer kernel
 
-A separate quantizer pass reads and writes the activation once more. Several kernels instead quantize their own
-output before they store it: they compute the values, rotate each 256-block in registers, find the block maximum with
-`simd_max`, and write int8 codes and block scales. The MoE Stage-1 kernels do this after SwiGLU
-(`coopGemmStage1SwigluQuantB256`, `src/w8a8/hint8_moe_fused.zig:2587`; `coopGemmHint4lStage1SwigluQuantB256`,
-`src/hint4l/moe.zig:1781`). The Qwen4 GDN and attention epilogues (`gdnNormGateQuantPrefill`,
-`attnGateMulQuantPrefill`) and the hyper-connection kernels (`hcNormQuantPrefill`, `hcSiluQuantRf`) do the same.
-`gemmI8NarrowFused` rotates, quantizes and multiplies in one launch (`src/w8a8/hint8_decode.zig:1914`).
+A separate quantizer pass reads and writes the activation once more. Several kernels instead quantize their own output
+before they store it: they compute the values, rotate each 256-block in registers, find the block maximum with
+`simd_max`, and write int8 codes and block scales. The MoE Stage-1 kernels, which run the gate-and-up projection of the
+experts, do this after SwiGLU (`coopGemmStage1SwigluQuantB256`, `src/w8a8/hint8_moe_fused.zig:2587`;
+`coopGemmHint4lStage1SwigluQuantB256`, `src/hint4l/moe.zig:1781`). The Qwen4 GDN and attention epilogues
+(`gdnNormGateQuantPrefill`, `attnGateMulQuantPrefill`) and the hyper-connection kernels (`hcNormQuantPrefill`,
+`hcSiluQuantRf`) do the same. `gemmI8NarrowFused` rotates, quantizes and multiplies in one launch
+(`src/w8a8/hint8_decode.zig:1914`).
 
 The fused MoE Stage-1 test compares the fused codes with `quantizeI8` of the unfused SwiGLU output. It allows a
 difference of one code, and a scale difference of up to `1e-3 × max(|s|, 1)`, which is an absolute 1e-3 for scales

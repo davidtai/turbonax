@@ -4,7 +4,7 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 
 ## What problem it solves
 
-Between decode and prompt width, a call has 1 to 64 rows. The dense GEMM's tiles are too tall for so few rows, and a
+Between decode and prefill width, a call has 1 to 64 rows. The dense GEMM's tiles are too tall for so few rows, and a
 W8A16 GEMV does not use the int8 rate of the matrix units. The narrow kernels quantize the few activation rows to int8
 and run a short int8 × int8 tile.
 
@@ -14,17 +14,18 @@ and run a short int8 × int8 tile.
 multiple of 256. It writes `I8-H256-RF` (one scale per row) or `I8-H256-B256F` (one scale per row for each 256-block,
 stored row-major [M, K/256]). Its codes and scales match the host oracle `quantizeActSmallMOracle` bit for bit.
 
-`gemmI8Narrow` multiplies those codes by int8 weights on a BM × BN tile. `selectNarrowBmFor` picks BM from M alone: 16
-for M up to 16, 32 for M 17 to 32 and 64 for M 33 to 64. At BM 16 each SIMD group runs its own `matmul2d(16, BN, 32)`
-and the groups add in threadgroup memory. At BM 32 and 64 the SIMD groups share one cooperative op. With RF scales the
-output has the same bits at every tile, because the sums are int32 and the epilogue is the same. With B256F scales, BM
-16 folds `NSG` block slices apart and then adds the slices in order, while BM 32 and 64 fold every block in one order.
-So B256F outputs at M 17 to 64 can differ in the last bits from those at M 1 to 16. BM 32 and BM 64 fold in the same
-order. `gemmI8NarrowMulti3` runs one launch over three quantized inputs that share one weight, split by column ranges.
+`gemmI8Narrow` multiplies those codes by int8 weights on a BM × BN tile, which is BM rows by BN columns. NSG, the number
+of SIMD groups in a threadgroup, is 2 or 4. `selectNarrowBmFor` picks BM from M alone: 16 for M up to 16, 32 for M 17 to
+32 and 64 for M 33 to 64. At BM 16 each SIMD group runs its own `matmul2d(16, BN, 32)` and the groups add in threadgroup
+memory. At BM 32 and 64 the SIMD groups share one cooperative op. With RF scales the output has the same bits at every
+tile, because the sums are int32 and the epilogue is the same. With B256F scales, BM 16 folds `NSG` block slices apart
+and then adds the slices in order, while BM 32 and 64 fold every block in one order. So B256F outputs at M 17 to 64 can
+differ in the last bits from those at M 1 to 16. BM 32 and BM 64 fold in the same order. `gemmI8NarrowMulti3` runs one
+launch over three quantized inputs that share one weight, split by column ranges.
 
-The B256F scales of these kernels are row-major. The dense GEMM, `quantizeI8` and the GEMV use block-major scales.
-The shape checks cannot tell the two layouts apart when M or N equals K/256, so a caller must pass only
-`quantizeActSmallM`'s scales and row-major weight scales.
+The B256F scales of `gemmI8Narrow` and `gemmI8NarrowMulti3` are row-major. The dense GEMM, `quantizeI8` and the GEMV use
+block-major scales. The shape checks cannot tell the two layouts apart when M or N equals K/256, so a caller must pass
+only `quantizeActSmallM`'s scales and row-major weight scales.
 
 `src/w8a8/hint8_decode.zig` adds three related forms. `gemmI8NarrowB256F` takes block-major `ws` [K/256, N] at M 1
 to 32 in 16-row tiles. `gemvI8B256SmallM` is a SIMD int8 × int8 GEMV with int32 sums per 256-block at M 1 to 16.
@@ -32,6 +33,8 @@ to 32 in 16-row tiles. `gemvI8B256SmallM` is a SIMD int8 × int8 GEMV with int32
 It folds `NSG` contiguous block slices, adds the slices in order and multiplies by `ws[n]` once.
 
 ## Operands and shapes
+
+The table gives the operands, row range and other limits of each entry point.
 
 | Entry point | xq, xs | wq, ws | M | Other limits |
 |---|---|---|---|---|

@@ -27,6 +27,8 @@ multiple of 256. The module is named `narrow` for its 32-column output. It is no
 
 ## Operands and shapes
 
+The table gives the operands, output and limits of each entry point.
+
 | Entry point | x | w | Output | Limits |
 |---|---|---|---|---|
 | `batched.bmmBf16` | bf16 [B, M, K] or [1, B, M, K], any strides | bf16 [B, N, K] or [B, K, N], any strides | [B, M, N] or [M, B × N] in bf16, f16 or f32 | B up to 1,024; K a multiple of 64; strides below 2^31 |

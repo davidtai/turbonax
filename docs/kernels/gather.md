@@ -26,6 +26,8 @@ through `matmul2d`. The pairs are sorted by expert, and each threadgroup takes o
 
 ## Operands and shapes
 
+The table gives the operands and output of each module.
+
 | Module | x | Weights | Output |
 |---|---|---|---|
 | `gather` | rows of each (token, expert) pair, sorted by expert or through a row map | affine 2/3/4/8-bit, MXFP4 or NVFP4 banks [E, N, K] | [pairs, N], or token order after the scatter |

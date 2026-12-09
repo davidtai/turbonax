@@ -14,13 +14,14 @@ model can keep its trunk in HINT8 and its experts in HINT4L.
 Every kernel decodes the 4-bit codes with the lookup table in `src/hint4l/lut.metal`. A code and its group's
 selector give one int8 value in [−127, 127], in the units of the 256-block's f32 scale.
 
-At prefill width, `coopGemmHint4lB256` decodes 32 codes at a time into int8 in threadgroup memory. It runs the int8
-MMA against HINT8 activation codes, two 128-deep steps per block, and folds each 256-block with
-`acc = fma(float(C_g), xs[g, m] × ws[n, g], acc)`. This is the B256F fold of HINT8. The fused Stage-1 kernel adds
-SwiGLU, the H256 rotation and the `F` quantizer in its epilogue. The Stage-2 kernel multiplies each row by its routing
-score and adds it into the token's output row, with f32 atomics by default or in fixed point with
-`TNX_HINT4L_MOE_S2_DET_I32=2` ([det-i32.md](../det-i32.md)). For M8 banks, paired-M forms pair two consecutive 64-row
-tiles of one expert so that one threadgroup reads the expert's weights once for 128 rows (`routePairTilesHint4l`).
+At prefill width, `coopGemmHint4lB256` decodes 32 codes at a time into int8 in threadgroup memory. It runs the int8 MMA
+against HINT8 activation codes, two 128-deep steps per block, and folds each 256-block with
+`acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)`. This is the B256F fold of HINT8. The fused Stage-1 kernel, which runs
+the gate-and-up projection of the experts, adds SwiGLU, the H256 rotation and the `F` quantizer in its epilogue. The
+Stage-2 kernel multiplies each row by its routing score and adds it into the token's output row, with f32 atomics by
+default or in fixed point with `TNX_HINT4L_MOE_S2_DET_I32=2` ([det-i32.md](../det-i32.md)). For M8 banks, paired-M forms
+pair two consecutive 64-row tiles of one expert so that one threadgroup reads the expert's weights once for 128 rows
+(`routePairTilesHint4l`).
 
 At decode width (M 1 to 16), two GEMV forms exist. The W4A16 GEMV reads rotated activations in f32, bf16 or f16. Each
 lane decodes 16 codes to f32, forms four 4-wide dot products, and folds each block with `fma(dot, ws, acc)`; the lanes
@@ -33,6 +34,8 @@ The table can sit in constant memory or be copied once into threadgroup memory. 
 four ways to hold the M8 table (`src/hint4l/moe.metal:20`).
 
 ## Operands and shapes
+
+The table gives the shape and type of each operand of the HINT4L MoE kernels.
 
 | Operand | Shape and type |
 |---|---|

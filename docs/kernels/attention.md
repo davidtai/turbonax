@@ -5,8 +5,9 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 ## What problem it solves
 
 Attention multiplies queries by keys, takes a softmax, and multiplies by values. Five modules run parts of it on the
-matrix units, each for a different model or case. Two of them use int8 products and are lossy. One gives every
-decode row the bits of a one-row step, so that a speculative verify step and the serial step agree.
+matrix units, each for a different model or case. Three of them have lossy int8 forms. They are the QSA scoring and
+prefill, `attention256Int8` in the NAX prefill attention, and the DiTs' int8 attention. One gives every decode row the
+bits of a one-row step, so that a speculative verify step and the serial step agree.
 
 ## How it works
 
@@ -38,6 +39,8 @@ quantized against each block's row maximum, and V is int8 per channel. Both prod
 lossy.
 
 ## Operands and shapes
+
+The table gives the query, key and value operands and the head dimensions of each module.
 
 | Module | Queries | Keys and values | Head dims |
 |---|---|---|---|

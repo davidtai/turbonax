@@ -4,10 +4,10 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 
 ## What problem it solves
 
-A linear layer at prompt width multiplies many activation rows by one weight, and the matrix units do this work. The
+A linear layer at prefill width multiplies many activation rows by one weight, and the matrix units do this work. The
 dense GEMMs compute y = x · wᵀ with the weight stored as [N, K], for any number of rows M. They come in three kinds:
-int8 with row scales, int8 with block scales, and bf16. The int8 kinds compute the folds of
-[HINT8](../formats/hint8.md) exactly, and the quantizer `quantizeI8` makes their int8 operands.
+int8 with row scales, int8 with block scales, and bf16. The int8 kinds compute the folds of [HINT8](../formats/hint8.md)
+exactly, and the quantizer `quantizeI8` makes their int8 operands.
 
 ## How it works
 

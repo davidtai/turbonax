@@ -24,10 +24,13 @@ format rates" below gives the measurements and their sources.
 To keep int8 accurate, the `HINT8` format rotates both operands with a signed block Hadamard transform, then quantizes
 them with one f32 scale per 256-value block or per row. The int32 sums are exact and the f32 steps after them run in a
 fixed order. So the int8 GEMMs and the quantizers can match a host oracle bit for bit
-([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)). The other kernels
-differ, and each kernel page under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
+([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)). Other kernels do not
+give those bits. The W8A16 GEMVs multiply a float activation, and the int8 attention kernels are lossy. Each kernel page
+under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 
 ## What it holds
+
+The table lists the kernel families, their main entry points and the page that describes each one.
 
 | Family | Main entry points | Page |
 |---|---|---|
@@ -69,9 +72,8 @@ consumer supplies, `sdk`. The `sdk` module must have these members.
 | `sdk.nax_host.row_attn` | `lane_attn` |
 | `sdk.nax_host.Scope`, `NaxCliState`, `nax_attention_cli`, `verifyQmmNaxAvailable` | `nax_attention` |
 
-The consumer must provide these members. mlx-serve defines `nax_host` in `src/sdk/nax_host.zig`, but this repository
-does not name a plugin kit that exports it. An mlx-serve plugin can pass its kit's root module as `sdk` only when that
-module has all of these members. Pin the package by commit and hash in `build.zig.zon`.
+No published package provides the whole `sdk` today, so the consumer must provide these members. mlx-serve defines
+`nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash in `build.zig.zon`.
 
 ```zig
 .turbonax = .{
@@ -80,8 +82,8 @@ module has all of these members. Pin the package by commit and hash in `build.zi
 },
 ```
 
-Then create the module in `build.zig`, over your `sdk`. The package exports no module, because only the consumer has
-an `sdk`. Here `kit_root` is the plugin kit's root module and `consumer` is your module.
+Then create the module in `build.zig`, over your `sdk`. The package exports no module, because only the consumer has an
+`sdk`. Here `sdk_root` is the module that you pass as `sdk`, and `consumer` is your module.
 
 ```zig
 const dep = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
@@ -90,7 +92,7 @@ const nax = b.createModule(.{
     .target = target,
     .optimize = optimize,
     .link_libc = true,
-    .imports = &.{.{ .name = "sdk", .module = kit_root }},
+    .imports = &.{.{ .name = "sdk", .module = sdk_root }},
 });
 consumer.addImport("turbonax", nax);
 ```
@@ -105,10 +107,12 @@ if (!turbonax.nax()) return error.NoNax; // the kernels need the matrix units
 const y = try turbonax.gemmI8(xq, xs, wq, ws, .bfloat16, s); // [M, N] bf16
 ```
 
-A call outside an entry point's limits fails with `error.TurboNaxBadShape`, and the entry point's refusal function
-returns the reason in words. The first call for each config, N, K and output type compiles a Metal pipeline, and
-later calls with any M reuse it. The dense GEMM's kernel cache holds 1,024 kernels, and one more fails with
-`error.TurboNaxTooManyKernels`. The batched GEMM has its own cache of 256 kernels.
+Most entry points fail a call outside their limits with `error.TurboNaxBadShape`, and the entry point's refusal function
+returns the reason in words. The `gather` entry points return null instead, and the caller then runs MLX's own gather. A
+few checks return other named errors; for example, an invalid DET_I32 call returns `error.TurboNaxSlotScatterRefused`.
+The first call for each config, N, K and output type compiles a Metal pipeline, and later calls with any M reuse it. The
+dense GEMM's kernel cache holds 1,024 kernels, and one more fails with `error.TurboNaxTooManyKernels`. The batched GEMM
+has its own cache of 256 kernels.
 
 Several modules take a mutex around their kernel caches. They are `root.zig` (the dense GEMMs, the split-K pass, the
 quantizer, the sign tables and the machine key), `w8a8`, `hint8_gemv`, `hint8_decode`, `hint8_w8a16_b256`,
@@ -125,17 +129,19 @@ that the row applies to. The row gives one kernel config. A call uses the first 
 3. a fallback config (128 × 128 tiles, 8 SIMD groups).
 
 The machine key is the GPU architecture string that MLX reports (`applegpu_g17d` on the M5 Ultra). All rows are for that
-key. The 102 Inkling 2 rows of `rows` are for projection shapes of the Inkling 2 Mini model and its bf16 router, and the
-comments in `src/tune.zig` name each shape. The router rows have `m_min` 512 (generic) and 1024 (split-K 2). The small-M
-router config, split-K 9, is the named config `router_small_m`, outside the table.
+key. The 102 Inkling 2 rows of `rows` are 65 rows for the Inkling 2 Mini model's projections, 12 for its vision encoder,
+23 for its DFlash2 and LM-head projections, and 2 for its bf16 router. The comments in `src/tune.zig` name each shape.
+The router rows have `m_min` 512 (generic) and 1024 (split-K 2). The small-M router config, split-K 9, is the named
+config `router_small_m`, outside the table.
 
 | table | rows | shapes | source |
 |---|---:|---|---|
 | `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) |
 | `rows` | 102 | Inkling 2 Mini, as above | a tile race on the M5 Ultra for the 2 rows at N 6,552 and 6,592, K 2,304, M ≥ 16,384 (no log in this repository); no run log for the other 100 |
+| `rows` | 2 | Qwen4-35B-A3B's hyper-connection up projection (`hc_up`, N 8,192, K 256) | no run log in this repository |
 | `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) |
 | `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) |
-| `block_rows` | 38 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
+| `block_rows` | 50 | fold tiles for Inkling 2 (16), its vision encoder (12), DFlash2 (8) and Qwen4-35B-A3B (12), and 2 generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
 
 The four default rows are the square-size winners of the format sweep. Their rates are in TFLOP/s or TOP/s (source:
 format sweep, M5 Ultra, 2026-11-28 (UTC)).
@@ -245,7 +251,7 @@ starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel
 |---|---|
 | The converters have no check against a real model layer in this repository. | A consumer test that calls `suite.retrofitDiff` on one real layer of each converter, with a logged run. |
 | No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
-| The 102 Inkling 2 rows of `tune.rows` name no run log. | A slot-shape bench rerun for those shapes, with its log named in the comments. |
+| The 102 Inkling 2 rows and the 2 Qwen4 rows of `tune.rows`, and the 50 rows of `tune.block_rows`, name no run log. | A bench rerun for those shapes, with its log named in the comments. |
 | `gemmI8` is slower than mlx-serve's W8A8 GEMM in 10 of GLM-5.3's 50 cells. | A kernel change for those 10 cells; more table rows do not close them. |
 | The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
 | fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
@@ -255,9 +261,9 @@ starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel
 
 - Apple's Metal Performance Primitives supply the `matmul2d` tensor op that the NAX kernels run.
 - [MLX](https://github.com/ml-explore/mlx) (Apple, MIT) compiles and launches the kernels as custom Metal kernels.
-- [mlx-serve](https://github.com/ddalcu/mlx-serve) (David Dalcu, MIT) defines the mlx-c bindings that `sdk.mlx`
-  follows. Its plugin kit supplies them to a plugin. The int8 entry point follows the output formula and the edge-tile
-  store of mlx-serve's W8A8 GEMM. Many modules moved here from mlx-serve; [NOTICE](NOTICE) lists them.
+- [mlx-serve](https://github.com/ddalcu/mlx-serve) (David Dalcu, MIT) defines the mlx-c bindings that `sdk.mlx` follows.
+  The int8 entry point follows the output formula and the edge-tile store of mlx-serve's W8A8 GEMM. Many modules moved
+  here from mlx-serve; [NOTICE](NOTICE) lists them.
 - [TurboEXL3](https://github.com/davidtai/turboexl3) gave the package layout and the `sdk` contract.
 
 ## License

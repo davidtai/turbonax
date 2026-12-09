@@ -39,6 +39,8 @@ from the HINT8 rule ([integer-math.md](../integer-math.md) section 3).
 
 ## Operands and shapes
 
+The table gives the row range and main operands of each kernel group.
+
 | Kernel group | Rows | Main operands |
 |---|---|---|
 | `hc` decode and verify | 1 to 16 | 4 streams × hidden, bf16 and f32; HINT8-RF up weight |

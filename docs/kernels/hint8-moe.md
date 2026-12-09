@@ -42,6 +42,8 @@ explicitly. `prewarmPrefillPsos` compiles the prefill pipelines ahead of the fir
 
 ## Operands and shapes
 
+The table gives the shape and type of each operand of the HINT8 MoE kernels.
+
 | Operand | Shape and type |
 |---|---|
 | Stage-1 activation (prefill) | int8 `xq` [M, H] with block-major f32 `xs` [H/256, M] |

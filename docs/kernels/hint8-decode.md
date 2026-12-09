@@ -17,7 +17,7 @@ GEMVs also take the f16 form. Several weights that share one input can reuse one
 and rounds `x_rot` to bf16, even when x is f32 (`src/root.zig:695`). To keep an f32 `x_rot`, call
 `rotateHint8XWithDtype(x, .float32)` and then `gemvHint8PreRotated`.
 
-`gemvHint8` is the reference GEMV. Each output row is split over B_BLK / 16 lanes, where B_BLK is the GEMV's inner
+`gemvHint8` is the general HINT8 GEMV. Each output row is split over B_BLK / 16 lanes, where B_BLK is the GEMV's inner
 block. Each lane reads 16 consecutive int8 weights of every block with one `uint4` load. The lane converts them to f32
 and forms four 4-wide dot products with `x_rot`. With block scales it folds each block as `fma(dot, ws[g, n], acc)`.
 With a row scale it adds the dots and multiplies by `ws[n]` once at the end. The lanes of a row then add with
@@ -44,6 +44,8 @@ row-scaled weights. `gemvW8a16B256PreRotated` (module `hint8_w8a16_b256`) takes 
 threadgroup memory.
 
 ## Operands and shapes
+
+The table gives the operands, scales and row range of each entry point.
 
 | Entry point | x | w | Scales | M |
 |---|---|---|---|---|

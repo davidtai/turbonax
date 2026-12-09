@@ -32,6 +32,8 @@ tensor rule and the files.
 
 ## Operands and shapes
 
+The table gives the form of a converted tensor and the sources that the converters read.
+
 | Item | Form |
 |---|---|
 | Converted tensor | `<base>.weight` I8 [N, K] or [E, N, K]; `<base>.scales` F32 [N] or [E, N]; no other sibling |
