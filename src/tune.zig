@@ -12,9 +12,11 @@ const std = @import("std");
 /// The operand kinds of the library's GEMM.
 pub const Kind = enum { int8, bf16 };
 
-/// One kernel config (src/kernels/gemm.metal's defines).
+/// One kernel config (src/kernels/gemm.metal's defines; modes 2 and 3 also src/w8a8/w8a8_fold.metal's).
 pub const Config = struct {
-    /// 0: device tensors with the library's K loop; 1: a K loop of `bk`-deep slices.
+    /// 0: device tensors with the library's K loop; 1: a K loop of `bk`-deep slices; 2: a block fold (`gemmI8Block`)
+    /// on gemm.metal's cooperative tile, one `fb`-deep multiply a K-block (layout C); 3: a block fold on
+    /// w8a8_fold.metal's per-SIMD-group MMAs, a 64 x 128 tile of 8 SIMD groups (layout S).
     mode: c_int = 0,
     bm: c_int,
     bn: c_int,
@@ -29,7 +31,28 @@ pub const Config = struct {
     /// each slice's sums stored apart, then one pass adds the slices and applies the epilogue. int8 sums add exactly in
     /// int32, so the bits do not change; bf16's f32 sums change order. 1: no split.
     split: c_int = 1,
+    /// Modes 2 and 3, the format's fold (docs/int8-formats.md; set from the format by `withFormat`): 1 `B` / `B/R`
+    /// (an f32 fold a K-block); 0 for modes 0 and 1.
+    fold: c_int = 0,
+    /// The K-block b of the fold (32, 64, 128 or 256).
+    fb: c_int = 0,
+    /// `B<b>F/RF`: the weights scaled per row.
+    wrow: bool = false,
 };
+
+/// `cfg`'s tile with the fold of format `f` (whose rotation is the caller's), or null when `f` has no fold (`R`).
+pub fn withFormat(cfg: Config, f: @import("w8a8/w8a8_block_f64.zig").Format) ?Config {
+    var c = cfg;
+    switch (f.scale) {
+        .row => return null,
+        .block => {
+            c.fold = 1;
+            c.wrow = f.wrow;
+        },
+    }
+    c.fb = @intCast(f.b);
+    return c;
+}
 
 pub const Row = struct {
     arch: []const u8,
@@ -153,12 +176,125 @@ pub const rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // o_proj
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 8192, .cfg = .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // o_proj
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 16384, .m_min = 16384, .cfg = .{ .mode = 1, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // o_proj
+    // Inkling 2 Mini, Vision, DFlash2, and lm_head across M = 16..8192+ (M5 Ultra NAX, padded and unpadded widths):
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 512, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 512, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 w6
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 512, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 16384, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4 (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 512, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 16384, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 q4
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 6144, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 6144, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 6144, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // inkling2 k/v
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 128, .bn = 256, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 5120, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 6144, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1088, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 k+kd/v+vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 16, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 4 } }, // inkling2 kd/vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 kd/vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kd/vd
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 64, .k = 2304, .m_min = 16, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 4 } }, // inkling2 kd/vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 64, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 2 } }, // inkling2 kd/vd (padded)
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 64, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // inkling2 kd/vd (padded)
+    // Vision shapes
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 3072, .k = 1024, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 3072, .k = 1024, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 1024, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 1024, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 1024, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 1024, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 4096, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 4096, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 4096, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 4096, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // vision
+    // DFlash2 + lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 4 } }, // dflash2 fc
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // dflash2 fc
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 fc
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 4 } }, // dflash2 down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // dflash2 down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 qkv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 qkv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 qkv
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 o
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 576, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 conv.proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 576, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 conv.proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 576, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 conv.proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // dflash2 sel
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 sel
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // dflash2 sel
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 16, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 256, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // lm_head
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 201024, .k = 2304, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false, .split = 1 } }, // lm_head
+    // Inkling 2 router ([M >= 512, 2304] @ [128, 2304]^T): split-K saturates wide NAX cores. Below 512 rows the table
+    // keeps the bf16 default (the 512 row equals it); `router_small_m` is the small-M split-K config a caller asks for
+    // by name, so the table's pick at those rows does not change for callers that did not ask.
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 512, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } }, // router medium-M generic
+    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // router
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
     .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .bf16, .m_min = 8192, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3 } },
 };
+
+/// The Inkling 2 router's small-M config ([16 to 511, 2304] @ [128, 2304]^T, bf16 into f32): split-K 9, 36
+/// threadgroups at 16 rows. Not a `rows` entry: its f32 sum order differs from the table's default at those rows, so
+/// only a caller that names it (`gemmWith`) gets it.
+pub const router_small_m: Config = .{ .mode = 0, .bm = 32, .bn = 32, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 9 };
 
 /// The batched GEMM's rows (src/batched/batched.zig, kind bf16; N and K the weight's), above the default below. Filled
 /// from a consumer's batched slot-shape bench, as `rows` is.
@@ -178,6 +314,76 @@ pub const bmm_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = true } }, // w_v
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 16384, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false } }, // w_v
     .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 } },
+};
+
+/// The block-fold rows (`gemmI8Block`'s tile, kind int8, N and K the weight's), apart from the same-bits rows above:
+/// a fold changes the output bits, so a fold tile is never a `gemmI8` row. Filled from a tile race on the M5 Ultra over
+/// these shapes; its log is not in this repository.
+pub const block_rows = [_]Row{
+    // Inkling 2
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8640, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8600, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6592, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6552, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 3072, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1056, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    // Vision
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 3072, .k = 1024, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 3072, .k = 1024, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 1024, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 1024, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 1024, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 1024, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 4096, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    // DFlash2
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 9216, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 6144, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    // Generic fallbacks
+    .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 0, .two = false } },
+    .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
+};
+
+/// The fold tile of a NAX machine with no block rows: 32 accumulators a thread, room for the f32 sums beside them.
+pub const block_fallback: Config = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 };
+
+/// The fold tiles the race and the suite run (`withFormat` adds the fold). Layout C (mode 2) on the cooperative tile
+/// shapes at 32 or 64 accumulators a thread (including 128 x 64 at 8 simdgroups = 32 accumulators a thread), plus
+/// split-K; layout S (mode 3). The fold-free arm of each is mode 1 with bk = fb on the same tile (the same MMA stream,
+/// one int32 sum: `gemmWith`).
+pub const block_candidates = [_]Config{
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 4, .swz = 3 }, // 64 a thread
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3 }, // 32
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true }, // 32
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 4, .swz = 3 }, // 64
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 }, // 32
+    .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true }, // 32
+    .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 8, .swz = 3 }, // 64
+    .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 16, .swz = 3 }, // 32
+    .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3 }, // 64
+    .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 16, .swz = 3 }, // 32
+    .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .split = 2 }, // 32
+    .{ .mode = 3, .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
 };
 
 /// The config a call takes (see the file comment).
@@ -208,6 +414,8 @@ pub const candidates = [_]Config{
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3 },
     .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true },
+    .{ .bm = 128, .bn = 64, .nsg = 8, .swz = 3 },
+    .{ .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 0 },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 },
     .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3, .two = true },
@@ -258,5 +466,67 @@ test "turbonax tune: a shape row beats the default, the largest m_min at or belo
     try std.testing.expectEqual(@as(c_int, 4), pick(&t, "g", .int8, 16384, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "g", .bf16, 1024, 576, 6144).bm);
     try std.testing.expectEqual(fallback.bm, pick(&t, "h", .int8, 1024, 576, 6144).bm);
-    try std.testing.expectEqual(@as(usize, 38), candidates.len);
+    try std.testing.expectEqual(@as(usize, 40), candidates.len);
+    for (candidates) |c| try std.testing.expectEqual(@as(c_int, 0), c.fold);
+}
+
+test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R), a row-scaled format none; every block candidate keeps 64 accumulators a thread or fewer" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const t = block_fallback;
+    const h8 = withFormat(t, F.hint8(2304).?).?;
+    try std.testing.expect(h8.fold == 1 and h8.fb == 256 and !h8.wrow);
+    const br = withFormat(t, F{ .h = 256, .scale = .block, .b = 256, .wrow = true }).?;
+    try std.testing.expect(br.fold == 1 and br.fb == 256 and br.wrow);
+    try std.testing.expect(withFormat(t, F.hint8(256).?) == null);
+    try std.testing.expect(withFormat(t, F{ .h = 256, .scale = .row }) == null);
+    for (block_candidates) |c| {
+        const cap = @divExact(c.bm * c.bn, 32 * c.nsg);
+        try std.testing.expect(cap <= 64);
+        try std.testing.expect(c.mode == 2 or c.mode == 3);
+    }
+}
+
+test "turbonax tune: every row in rows and block_rows keeps K/split alignment and its fold, and is the config picked at its own shape and m_min (no row shadows another)" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    for (rows) |row_entry| {
+        const rc = row_entry.cfg;
+        try std.testing.expect(rc.mode == 0 or rc.mode == 1);
+        try std.testing.expect(rc.fold == 0);
+        try std.testing.expect(rc.bm >= 16 and rc.bn >= 16 and rc.nsg >= 1 and rc.swz >= 0 and rc.swz <= 8 and rc.bk >= 16 and rc.split >= 1 and rc.split <= 16);
+        if (row_entry.k > 0) {
+            try std.testing.expect(@rem(row_entry.k, rc.split) == 0);
+            const k_slice = @divExact(row_entry.k, rc.split);
+            try std.testing.expect(@rem(k_slice, 64) == 0);
+            if (rc.mode == 1) {
+                try std.testing.expect(@rem(k_slice, rc.bk) == 0);
+            }
+        }
+    }
+    for (block_rows) |blk_entry| {
+        try std.testing.expect(blk_entry.cfg.mode == 2 or blk_entry.cfg.mode == 3);
+        const cap = @divExact(blk_entry.cfg.bm * blk_entry.cfg.bn, 32 * blk_entry.cfg.nsg);
+        try std.testing.expect(cap <= 64);
+        const fmt = if (blk_entry.k > 0) F.hint8(@intCast(blk_entry.k)).? else F{ .h = 256, .scale = .block, .b = 256 };
+        const wf = withFormat(blk_entry.cfg, fmt) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(c_int, 1), wf.fold);
+        try std.testing.expectEqual(@as(c_int, @intCast(fmt.b)), wf.fb);
+        if (blk_entry.k > 0) {
+            try std.testing.expect(@rem(blk_entry.k, blk_entry.cfg.split) == 0);
+            const blk_slice = @divExact(blk_entry.k, blk_entry.cfg.split);
+            try std.testing.expect(@rem(blk_slice, 64) == 0);
+            try std.testing.expect(@rem(blk_slice, wf.fb) == 0);
+        }
+    }
+
+    for ([_][]const Row{ &rows, &block_rows }) |table| {
+        for (table) |r| try std.testing.expectEqualDeep(r.cfg, pick(table, r.arch, r.kind, r.m_min, r.n, r.k));
+    }
+    // Inkling 2 bf16 router (n = 128, k = 2304): the table keeps the bf16 default below 512 rows; the small-M split-K
+    // config is named (`router_small_m`), not picked.
+    const rt64 = pick(&rows, "applegpu_g17d", .bf16, 64, 128, 2304);
+    try std.testing.expectEqualDeep(pick(&rows, "applegpu_g17d", .bf16, 64, 0, 0), rt64);
+    try std.testing.expect(router_small_m.split == 9 and router_small_m.bm == 32 and router_small_m.bn == 32);
+    try std.testing.expect(@rem(@as(c_int, 2304), router_small_m.split * router_small_m.bk) == 0);
+    const rt512 = pick(&rows, "applegpu_g17d", .bf16, 512, 128, 2304);
+    try std.testing.expect(rt512.split == 1 and rt512.bm == 64 and rt512.bn == 128);
 }

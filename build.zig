@@ -11,19 +11,27 @@
 //! The correctness tests need a NAX GPU and MLX linked, so a consumer builds them over its own `sdk` with `testModule`
 //! (src/tests.zig, every GPU test named `gpu-nax: ...`), or names `turbonax.suite`'s functions in its own test binary
 //! (Zig runs only the tests of a binary's root module). `zig build test` here runs the MLX-free
-//! tests (src/tune.zig, src/host.zig, src/digests.zig), which need no `sdk`.
+//! tests (src/tune.zig, src/host.zig, src/digests.zig, src/pack/ by src/pack_test.zig, src/w8a8/w8a8_block_f64.zig,
+//! src/w8a8/hint8_gemv_f64.zig), which need no `sdk`.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, the kernel digests)");
-    for ([_][]const u8{ "tune", "host", "digests" }) |name| {
-        const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
+    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, the kernel digests, the hint8-rf pack, the int8 formats' oracle, the HINT8 GEMV's float64 reference)");
+    for ([_][]const u8{ "tune", "host", "digests", "pack_test" }) |name| {
+        // The pack's files go through libc's stdio.
+        const libc = std.mem.eql(u8, name, "pack_test");
+        const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
         const run = b.addRunArtifact(t);
-        // The digests test walks src/ from the package root.
+        // The digests test walks src/ from the package root; the pack writer's test writes under .zig-cache/ there.
         run.setCwd(b.path("."));
         step.dependOn(&run.step);
+    }
+    // The int8 formats' host oracle and the HINT8 GEMV's float64 reference: MLX-free, their synthetic float64 tests.
+    for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64" }) |name| {
+        const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/w8a8/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
+        step.dependOn(&b.addRunArtifact(t).step);
     }
 }
 

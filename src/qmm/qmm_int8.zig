@@ -32,7 +32,7 @@ inline fn kernelSource(comptime name: []const u8) @TypeOf(@embedFile(name)) {
 pub const MIN_ROWS: c_int = 64;
 pub const GS: c_int = 128;
 
-pub const HEADER = kernelSource("mpp_tensor.metal");
+pub const HEADER = kernelSource("../mpp.metal");
 
 /// Four simdgroups, each one 32x32x128 int8 multiply per 128-group over a
 /// 32-row x 32-column tile. The right operand is built in REGISTERS from the

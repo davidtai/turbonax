@@ -12,7 +12,7 @@
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 
-pub const HEADER: [:0]const u8 = @embedFile("vqmm_nax_header.metal");
+pub const HEADER: [:0]const u8 = @embedFile("../mpp.metal");
 pub const SOURCE: [:0]const u8 = @embedFile("vqmm_nax.metal");
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;

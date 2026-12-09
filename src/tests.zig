@@ -9,6 +9,7 @@ test {
     _ = @import("tune.zig");
     _ = @import("host.zig");
     _ = @import("digests.zig");
+    _ = @import("w8a8/w8a8_block_f64.zig"); // its test: the formats against their formulas (MLX-free)
 }
 
 test "gpu-nax: gemm int8 correct" {
@@ -19,6 +20,9 @@ test "gpu-nax: gemm bf16 correct" {
 }
 test "gpu-nax: bmm bf16 correct" {
     try nax.batched_f64.correctness();
+}
+test "gpu-nax: mpp layout: every launched matmul2d op's destination map on this OS: the used elements are its M x N outputs once each, the capacity fits the kernel's CAP, a second destination type has the same map, the SwiGLU and 16x32x16 fragment hand layouts are MPP's; a duplicated coordinate, a short CAP, a late SwiGLU run and a swapped fragment map fail" {
+    try nax.mpp_layout.testLayouts();
 }
 
 // The gathers' tests (src/gather/gather.zig, by name).
@@ -72,6 +76,27 @@ test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and wit
 }
 test "gpu-nax: w8a8 tile matches gemmI8" {
     try nax.suite.w8a8MatchesGemmI8();
+}
+test "gpu-nax: gemmI8Block: HINT8 (B256F) and B / B/R folds (b 32, 64, 128, 256) give the oracle's bits on layouts C and S (full and edge tiles, 128x64 sg8, split-K, one row); x rows one late and the next block's scales fail; the refusals" {
+    try nax.suite.blockCorrectness();
+}
+test "gpu-nax: quantizeI8: HINT8 and every benchmark arm's quantizer (H<h> rotation, F) at K 1152, 2304 and 3072 on both sides, bf16 and f32 in, gives the oracle's codes and scales bit for bit; the reference unrotated fails; the refusals" {
+    try nax.suite.quantCorrectness();
+}
+test "gpu-nax: hint8_gemv" {
+    try nax.suite.gemvHint8Correctness();
+}
+test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
+    try nax.suite.rotateHint8Correctness();
+}
+test "gpu-nax: hint8_convert: the retrofit converters (NVFP4, MXFP8 and affine-8 expert banks at h 256 and 64; affine-8 and MXFP8 linears at I8-H<h>-RF and the HINT8 block format) give the retrofit reference's codes and scales bit for bit; a bank against the wrong h fails; the refusals" {
+    try nax.suite.convertCorrectness();
+}
+test "gpu-nax: rq reference: the reference HINT8 row quantizer (rq.metal) equals quantizeI8 I8-H256-RF, quantizeActSmallM and the oracle bit for bit" {
+    try nax.suite.rqReferenceCorrectness();
+}
+test "gpu-nax: hint8_nax_narrow: quantizeActSmallM bit-for-bit oracle parity and gemmI8Narrow M=1..64 RF/B256F + Multi3 NAX correctness" {
+    try nax.suite.gemmI8NarrowCorrectness();
 }
 
 // qmv_nax2's tests (qmm/qmv_nax2.zig, by name).

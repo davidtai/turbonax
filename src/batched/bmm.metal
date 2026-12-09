@@ -12,7 +12,8 @@
 //   YMBN 1  y is [M, B * N], contiguous: row m holds batch b's N outputs at columns b * N (the heads of one row side by
 //           side, as a following projection reads them).
 // The grid is padded to whole groups (blocks); a threadgroup past the last tile returns at once. A tile past M or N
-// (an edge tile) stores element by element; a full tile stores through the destination tensor.
+// (an edge tile) stores element by element; a full tile stores through the destination tensor. Every read of a
+// destination element as an output or a coordinate follows src/mpp.metal's rule (TNX_FOR_HELD).
 using namespace mpp::tensor_ops;
 const int XD = int(x_ndim);
 const int M = x_shape[XD - 2];
@@ -72,7 +73,7 @@ auto b0 = tB.template slice<BN, BK>(0, 0);
 auto b0 = tB.template slice<BK, BN>(0, 0);
 #endif
 auto cT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0;
+TNX_FOR_HELD_V(cT, i) cT[i] = 0;
 for (int kb = 0; kb < K / BK; ++kb) {
   auto sa = tA.template slice<BK, BM>(kb * BK, 0);
 #if WKN
@@ -84,7 +85,7 @@ for (int kb = 0; kb < K / BK; ++kb) {
 }
 auto dT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), T>();
 #endif
-for (uint16_t i = 0; i < cT.get_capacity(); ++i) dT[i] = T(cT[i]);
+TNX_FOR_HELD_V(cT, i) dT[i] = T(cT[i]);
 #if YMBN
 constexpr int ysr = B * N;
 const size_t base = size_t(m0) * size_t(ysr) + size_t(b) * N + n0;
@@ -96,10 +97,7 @@ if (rows == BM && cols == BN) {
   tensor<device T, dextents<int32_t, 2>, tensor_inline> tC(y + base, dextents<int32_t, 2>(BN, BM), array<int32_t, 2>({1, ysr}));
   dT.store(tC);
 } else {
-  for (uint16_t i = 0; i < dT.get_capacity(); ++i) {
-    auto ids = dT.get_multidimensional_index(i);
-    const int n = int(ids[0]);
-    const int m = int(ids[1]);
+  TNX_FOR_HELD(dT, i, m, n) {
     if (m < rows && n < cols) y[base + size_t(m) * ysr + n] = dT[i];
   }
 }

@@ -14,9 +14,12 @@
   auto a0 = tA.slice(0, 0);
   auto b0 = tB.slice(0, 0);
   auto P = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-  constexpr int CAP = 16 * TMR;                             // 16 TMR x 64 outputs over 64 threads
+  constexpr int CAP = 16 * TMR;                             // 16 TMR x 64 outputs over 64 threads: an upper bound
+  // The used elements of P (src/mpp.metal): only they get coordinates, sums and stores; a capacity past CAP stores NaN.
+  bool over = false;
+  const ulong hm = tnx_held_mask<CAP>(P, over);
   short ecol[CAP], erow[CAP];
-  for (int i = 0; i < CAP; i++) { auto ids = P.get_multidimensional_index(i); ecol[i] = ids[0]; erow[i] = ids[1]; }
+  TNX_FOR_HELD_IN(hm, CAP, P, i, r, c) { ecol[i] = c; erow[i] = r; }
   float C[CAP];
   for (int i = 0; i < CAP; i++) C[i] = 0.0f;
 #if !TILED
