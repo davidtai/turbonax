@@ -268,4 +268,5 @@ starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party components keep their own licenses, which
+NOTICE lists; the MIT text they use is in [LICENSE-MIT](LICENSE-MIT).

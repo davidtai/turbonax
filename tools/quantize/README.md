@@ -139,7 +139,7 @@ The tools that collect Hessians and YAQA sketches are not in this directory. The
 
 ## Sources and licenses
 
-These files are under the repository's MIT License. The GPTQ code is our own; the authors' code ran only as a test
+These files are under the repository's Apache License 2.0. The GPTQ code is our own; the authors' code ran only as a test
 oracle. We wrote `formats/yaqa.py` from the YAQA paper only, without opening the authors' code, which is GPL v3.
 `formats/trellis.py` follows the MUL1 codebook and the fractional-rate packing of ExLlamaV3 (MIT), which
 [NOTICE](../../NOTICE) lists.
