@@ -2,8 +2,8 @@
 
 MLX (0.33 dev, 266a9bd01) runs float32 matmul, addmm, gather_mm and segmented_mm as TF32 on NAX GPUs (M5) unless
 MLX_ENABLE_TF32=0 (mlx/utils.h env::enable_tf32, default 1; mlx/backend/metal/matmul.cpp). TF32 keeps 10 of the 23
-mantissa bits of each input, so a sum of x x^T over a few tokens is off by ~1e-3 relative (the sketch self-test on m1,
-2026-12-06: 8e-4 to 2e-3). The Hessian sketches, GPTQ/YAQA error propagation and the CPU-vs-GPU gates need f32.
+mantissa bits of each input, so a sum of x x^T over a few tokens is off by ~1e-3 relative (a sketch self-test
+measured 8e-4 to 2e-3). The Hessian sketches, GPTQ/YAQA error propagation and the CPU-vs-GPU gates need f32.
 
 The switch is MLX's config "MLX_ENABLE_TF32" (mlx/config.cpp): the environment is read once, at the first matmul of the
 process, into the process-wide config; so this module sets it before anything imports mlx through it, and
@@ -25,7 +25,7 @@ os.environ["MLX_ENABLE_TF32"] = "0"
 
 try:
     import mlx.core as mx
-except Exception:  # pragma: no cover  (laptop: no MLX)
+except Exception:  # pragma: no cover  (no MLX installed)
     mx = None  # type: ignore
 
 _CHECKED = False
@@ -58,7 +58,7 @@ def check_f32_matmul(force: bool = False) -> None:
         # [2, n, n]: each half of the n rows summed over, so each entry is (n / 2) (1 + 2^-12); doubled to compare
         got["segmented_mm"] = 2 * mx.segmented_mm(a.T, b, seg)
     wants = {k: want for k in got}
-    # A production shape too (review 9b359b89 finding 22: a build could pick NAX/TF32 by shape): yaqa_gpu's batched
+    # A production shape too (a build could pick NAX/TF32 by shape): yaqa_gpu's batched
     # [256, 64, 2048] @ [256, 2048, 512]. Over 2,048 terms every partial sum j (1 + 2^-12) needs at most 24
     # significant bits, so f32 is still exact (2048 + 0.5); TF32 gives 2048.
     kb = 2048
