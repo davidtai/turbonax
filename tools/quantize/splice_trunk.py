@@ -23,11 +23,12 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -72,10 +73,25 @@ class Source:
             return m["dtype"], m["shape"], fp.read(o1 - o0)
 
 
+def write_shard(path: Path, meta: Optional[Dict[str, str]], entries: List[Tuple[str, str, List[int], Any]]) -> None:
+    """quantize_hint4l.write_safetensors's layout, with the base shard's __metadata__ (if any) carried first."""
+    hdr: Dict[str, Any] = {"__metadata__": meta} if meta is not None else {}
+    o = 0
+    for name, dtype, shape, buf in entries:
+        hdr[name] = {"dtype": dtype, "shape": shape, "data_offsets": [o, o + len(buf)]}
+        o += len(buf)
+    hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    hb += b" " * ((8 - len(hb) % 8) % 8)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for _, _, _, buf in entries:
+            f.write(buf)
+
+
 def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path, damp: float, actorder: bool):
     hdr, off = qh.read_safetensors_header(base_file)
-    if "__metadata__" in hdr:
-        raise SystemExit(f"{base_file}: a __metadata__ header entry (not written by quantize_hint4l.py; refused)")
+    meta = hdr.pop("__metadata__", None)
     lin = hint8_linears(hdr)
     if not lin:
         os.link(base_file, dst_file)
@@ -120,7 +136,7 @@ def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path
                         "seconds": round(time.time() - t0, 1)})
         order = sorted((k for k in hdr), key=lambda k: hdr[k]["data_offsets"][0])
         entries = [(k, hdr[k]["dtype"], hdr[k]["shape"], repl.get(k, raw(k))) for k in order]
-        qh.write_safetensors(dst_file, entries)
+        write_shard(dst_file, meta, entries)
         del mm
     return base_file.name, rep, f"{base_file.name}: {len(repl)} of {len(lin)} HINT8 linears GPTQ"
 
@@ -198,6 +214,8 @@ def check(a: argparse.Namespace) -> int:
     expert_same = 0
     for s in sorted(set(wb.values())):
         hb[s], hd[s] = qh.read_safetensors_header(a.base / s), qh.read_safetensors_header(a.dst / s)
+        if hb[s][0].get("__metadata__") != hd[s][0].get("__metadata__"):
+            fails.append(f"{s}: __metadata__ differs from the base's")
     lin = set()
     for s in hb:
         lin |= {f"{b}.weight" for b in hint8_linears(hb[s][0])}
