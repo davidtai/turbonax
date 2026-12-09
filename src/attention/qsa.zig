@@ -17,6 +17,7 @@ const QSA_SRC_SCORE: [*:0]const u8 = "#define QSA_KERNEL 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_SELECT: [*:0]const u8 = "#define QSA_KERNEL 2\n" ++ QSA_METAL_SRC;
 const QSA_SRC_SELECT_SPLIT_LOCAL: [*:0]const u8 = "#define QSA_KERNEL 3\n" ++ QSA_METAL_SRC;
 const QSA_SRC_SELECT_SPLIT_MERGE: [*:0]const u8 = "#define QSA_KERNEL 4\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SELECT_SPLIT_MERGE_LOC: [*:0]const u8 = "#define QSA_KERNEL 4\n#define QSA_LOC_SCORE 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_PREFILL_NAX: [*:0]const u8 = "#define QSA_KERNEL 5\n" ++ QSA_METAL_SRC;
 const QSA_SRC_SCORE_I8: [*:0]const u8 = "#define QSA_KERNEL 12\n" ++ QSA_METAL_SRC;
 const QSA_SRC_PREFILL_NAX_I8: [*:0]const u8 = "#define QSA_KERNEL 14\n" ++ QSA_METAL_SRC;
@@ -41,9 +42,13 @@ const QSA_SRC_ATTN_PREFILL_QKV_PREP: [*:0]const u8 = "#define QSA_KERNEL 26\n#de
 const QSA_SRC_ATTN_PREFILL_QKV_PREP_QUANT: [*:0]const u8 = "#define QSA_KERNEL 26\n#define K26_QUANT_Q 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_ATTN_PREFILL_QKV_PREP_QUANT_FAST: [*:0]const u8 = "#define QSA_KERNEL 31\n" ++ QSA_METAL_SRC;
 const QSA_SRC_SCORE_SELECT_FUSED_I8: [*:0]const u8 = "#define QSA_KERNEL 32\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SCORE_SELECT_SPLIT_I8: [*:0]const u8 = "#define QSA_KERNEL 33\n" ++ QSA_METAL_SRC;
 const QSA_SRC_DENSE_CAUSAL_NAX_I8_PAIRED: [*:0]const u8 = "#define QSA_KERNEL 27\n" ++ QSA_METAL_SRC;
 const QSA_SRC_PREFILL_NAX_I8_WIDE: [*:0]const u8 = "#define QSA_KERNEL 28\n" ++ QSA_METAL_SRC;
 const QSA_SRC_DENSE_CAUSAL_NAX_I8_V2: [*:0]const u8 = "#define QSA_KERNEL 29\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SELECT_BATCH: [*:0]const u8 = "#define QSA_KERNEL 2\n#define QSA_SELECT_BATCH 1\n" ++ QSA_METAL_SRC;
+const QSA_SRC_TREE_DEC_BATCH: [*:0]const u8 = "#define QSA_KERNEL 34\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SCORE_DEC_BATCH: [*:0]const u8 = "#define QSA_KERNEL 35\n" ++ QSA_METAL_SRC;
 
 const QSA_HEAD_DIM: c_int = 256;
 const QSA_IDX_HEADS: c_int = 4;
@@ -63,9 +68,11 @@ var g_qsa_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_kern_score: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_i8: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_select_fused_i8: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_score_select_split_i8: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select_split_local: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_select_split_merge: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_select_split_merge_loc: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_prefill_nax: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_prefill_nax_paired: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_kvprep_256: ?mlx.mlx_fast_metal_kernel = null;
@@ -92,6 +99,9 @@ var g_kern_tree_dec_parts: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_extra: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_decode: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_score_decode_extra: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_select_batch: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_tree_dec_batch: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_score_dec_batch: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_prep_idx_q: ?mlx.mlx_fast_metal_kernel = null;
 var g_dummy_blocks: mlx.mlx_array = .{ .ctx = null };
 var g_dummy_pos: mlx.mlx_array = .{ .ctx = null };
@@ -292,8 +302,10 @@ fn CfgCache(comptime KeyT: type, comptime NOut: usize) type {
 const ScoreCfgKey = struct { nsg: c_int, rows: c_int, nb: c_int, use_h4: u8 };
 const ScoreI8CfgKey = struct { nsg: c_int, nsh: c_int, rows: c_int, nb: c_int, k12_mode: c_int, out_dt: mlx.mlx_dtype };
 const ScoreSelectFusedI8CfgKey = struct { rows: c_int, nb: c_int, kb: c_int, max_steps: c_int };
+const ScoreSelectSplitI8CfgKey = struct { rows: c_int, g_slices: c_int, kb: c_int, max_steps: c_int };
 const SelectCfgKey = struct { rows: c_int, kb: c_int, tg: c_int, digits: c_int, k2_fast: u8, dtype: mlx.mlx_dtype };
 const SelectSplitCfgKey = struct { rows: c_int, kb: c_int, slice_tg: c_int, merge_tg: c_int, digits: c_int, dtype: mlx.mlx_dtype };
+const SelectSplitMergeLocCfgKey = struct { rows: c_int, kb: c_int, merge_tg: c_int, digits: c_int, dtype: mlx.mlx_dtype };
 const PrefillNaxCfgKey = struct { hq: c_int, hkv: c_int, seq: c_int, gqa: c_int, dtype: mlx.mlx_dtype };
 const PrefillNaxI8CfgKey = struct { hq: c_int, hkv: c_int, seq: c_int, gqa: c_int, k14_mode: c_int, k14_nsg: c_int, k14_grid_mode: c_int, dtype: mlx.mlx_dtype };
 const PrefillNaxPairedCfgKey = struct { hq: c_int, hkv: c_int, seq: c_int, topk_cap: c_int, dtype: mlx.mlx_dtype };
@@ -313,13 +325,18 @@ const TreeDecCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, seq: c_int, ns
 const ScoreExtraCfgKey = struct { n_q: c_int, n_extra: c_int, knorm_dt: mlx.mlx_dtype };
 const ScoreDecodeCfgKey = struct { rows: c_int, nb: c_int };
 const ScoreDecodeExtraCfgKey = struct { rows: c_int, nb_hist: c_int, n_extra: c_int, knorm_dt: mlx.mlx_dtype };
+const SelectBatchCfgKey = struct { b_cnt: c_int, w_max: c_int, nb_max: c_int, kb: c_int, m_tot: c_int, tg: c_int, digits: c_int, k2_fast: u8, dtype: mlx.mlx_dtype };
+const TreeDecBatchCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, m_chunk: c_int, ns: c_int, ch: c_int, dtype: mlx.mlx_dtype };
+const ScoreDecBatchCfgKey = struct { b_cnt: c_int, rows: c_int, nb_max: c_int, n_hist_tgs_max: c_int, n_extra_max: c_int, knorm_dt: mlx.mlx_dtype };
 const PrepIdxQCfgKey = struct { n_q: c_int, qnorm_dt: mlx.mlx_dtype };
 
 var g_cfg_score = CfgCache(ScoreCfgKey, 1){};
 var g_cfg_score_i8 = CfgCache(ScoreI8CfgKey, 1){};
 var g_cfg_score_select_fused_i8 = CfgCache(ScoreSelectFusedI8CfgKey, 1){};
+var g_cfg_score_select_split_i8 = CfgCache(ScoreSelectSplitI8CfgKey, 1){};
 var g_cfg_select = CfgCache(SelectCfgKey, 1){};
 var g_cfg_select_split = CfgCache(SelectSplitCfgKey, 2){};
+var g_cfg_select_split_merge_loc = CfgCache(SelectSplitMergeLocCfgKey, 1){};
 var g_cfg_prefill_nax = CfgCache(PrefillNaxCfgKey, 1){};
 var g_cfg_prefill_nax_paired = CfgCache(PrefillNaxPairedCfgKey, 1){};
 var g_cfg_kvprep_256 = CfgCache(KvprepCfgKey, 1){};
@@ -341,6 +358,9 @@ var g_cfg_tree_dec = CfgCache(TreeDecCfgKey, 2){};
 var g_cfg_score_extra = CfgCache(ScoreExtraCfgKey, 1){};
 var g_cfg_score_decode = CfgCache(ScoreDecodeCfgKey, 1){};
 var g_cfg_score_decode_extra = CfgCache(ScoreDecodeExtraCfgKey, 1){};
+var g_cfg_select_batch = CfgCache(SelectBatchCfgKey, 1){};
+var g_cfg_tree_dec_batch = CfgCache(TreeDecBatchCfgKey, 2){};
+var g_cfg_score_dec_batch = CfgCache(ScoreDecBatchCfgKey, 1){};
 var g_cfg_prep_idx_q = CfgCache(PrepIdxQCfgKey, 1){};
 
 fn compileMetalKernel(
@@ -373,6 +393,11 @@ fn getDummyBlocks() mlx.mlx_array {
 
 fn makeI32Params(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32) mlx.mlx_array {
     const vals = [8]i32{ p0, p1, p2, p3, p4, p5, 0, 0 };
+    return mlx.mlx_array_new_data(&vals, &[_]c_int{8}, 1, .int32);
+}
+
+fn makeI32Params8(p0: i32, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32, p7: i32) mlx.mlx_array {
+    const vals = [8]i32{ p0, p1, p2, p3, p4, p5, p6, p7 };
     return mlx.mlx_array_new_data(&vals, &[_]c_int{8}, 1, .int32);
 }
 
@@ -596,6 +621,319 @@ pub fn qsaScoreDecodeWithExtra(
     _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
 
     const ins = [_]mlx.mlx_array{ q_rope, pooled_k, tail_in, kraw, idx_k_norm, gather_ids, vis_flags, params_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfgs[0], s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+pub const QsaScoreBatchLane = struct {
+    row_off: c_int,
+    n_q: c_int,
+    pooled_k: mlx.mlx_array,
+    tail_opt: ?mlx.mlx_array,
+    gather_ids: ?mlx.mlx_array,
+    vis_flags: ?mlx.mlx_array,
+    nb_hist: c_int,
+    n_extra: c_int,
+    n_htail: c_int,
+    abs_blk0: c_int,
+};
+
+fn concatIntArraysPad8(arrs: []const mlx.mlx_array, offsets: []i32, total_elems: *c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    var list_buf: [16]mlx.mlx_array = undefined;
+    var n_list: usize = 0;
+    var cur: i32 = 0;
+    for (arrs, 0..) |a, i| {
+        offsets[i] = cur;
+        if (a.ctx != null) {
+            const sz: i32 = @intCast(mlx.mlx_array_size(a));
+            if (sz > 0) {
+                list_buf[n_list] = a;
+                n_list += 1;
+                cur += sz;
+            }
+        }
+    }
+    var pad_arr: mlx.mlx_array = .{ .ctx = null };
+    defer if (pad_arr.ctx != null) {
+        _ = mlx.mlx_array_free(pad_arr);
+    };
+    if (cur < 8) {
+        const pad_n: usize = @intCast(8 - cur);
+        const z = [_]i32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        pad_arr = mlx.mlx_array_new_data(&z, &[_]c_int{@intCast(pad_n)}, 1, .int32);
+        list_buf[n_list] = pad_arr;
+        n_list += 1;
+        cur = 8;
+    }
+    total_elems.* = cur;
+    if (n_list == 1) {
+        var c_out = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&c_out, list_buf[0]));
+        return c_out;
+    }
+    const vec = mlx.mlx_vector_array_new_data(&list_buf, n_list);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    return cat;
+}
+
+/// Batched QSA decode scoring (`B = 1..8` lanes) over historical `pooled_k` and on-the-fly extra blocks
+/// -> `[B, w_max, nb_max]` float32 (valid entries `[0..n_q_b, 0..nb_hist_b+n_extra_b]`).
+pub fn qsaScoreDecodeWithExtraBatch(
+    q_all: mlx.mlx_array,
+    kraw_all: mlx.mlx_array,
+    idx_k_norm: mlx.mlx_array,
+    lanes: []const QsaScoreBatchLane,
+    ratio: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
+    if (q_all.ctx == null or kraw_all.ctx == null or idx_k_norm.ctx == null) return error.InvalidArgument;
+    if (lanes.len == 0 or lanes.len > 8 or ratio < 1) return error.InvalidShape;
+    if (rope_dims != 64 and rope_dims != 0) return error.InvalidShape;
+
+    if (mlx.mlx_array_ndim(q_all) != 4 or mlx.mlx_array_ndim(kraw_all) != 3) return error.InvalidShape;
+    const qs = mlx.getShape(q_all);
+    const ks = mlx.getShape(kraw_all);
+    const m_tot = qs[2];
+    if (qs[0] != 1 or qs[1] != QSA_IDX_HEADS or qs[3] != QSA_IDX_DIM or m_tot < 1) return error.InvalidShape;
+    if (ks[0] != 1 or ks[1] != m_tot or ks[2] != QSA_IDX_DIM) return error.InvalidShape;
+    if (mlx.mlx_array_dtype(q_all) != .bfloat16 or mlx.mlx_array_dtype(kraw_all) != .bfloat16) return error.InvalidShape;
+
+    const knorm_dt = mlx.mlx_array_dtype(idx_k_norm);
+    if (knorm_dt != .bfloat16 and knorm_dt != .float32 and knorm_dt != .float16) return error.InvalidShape;
+    if (mlx.mlx_array_size(idx_k_norm) != QSA_IDX_DIM) return error.InvalidShape;
+
+    const b_cnt: c_int = @intCast(lanes.len);
+    var w_max: c_int = 1;
+    var nb_max: c_int = 1;
+    var n_hist_tgs_max: c_int = 1;
+    var n_extra_max: c_int = 0;
+
+    var gids_in: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+    var vflags_in: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+    var tail_list: [8]mlx.mlx_array = undefined;
+    var tail_cnt: usize = 0;
+    var tail_offs: [8]i32 = @splat(0);
+    var tail_rows_tot: i32 = 0;
+    var pools: [8]mlx.mlx_array = undefined;
+    var meta_vals: [80]i32 = @splat(0);
+
+    for (lanes, 0..) |l, i| {
+        if (l.n_q < 1 or l.n_q > 16 or l.nb_hist < 1 or l.n_extra < 0 or l.n_htail < 0) return error.InvalidShape;
+        if (l.row_off < 0 or l.row_off + l.n_q > m_tot) return error.InvalidShape;
+        if (l.pooled_k.ctx == null or mlx.mlx_array_ndim(l.pooled_k) != 3) return error.InvalidShape;
+        const ps = mlx.getShape(l.pooled_k);
+        if (ps[0] != 1 or ps[1] < l.nb_hist or ps[2] != QSA_IDX_DIM or mlx.mlx_array_dtype(l.pooled_k) != .bfloat16) {
+            return error.InvalidShape;
+        }
+        pools[i] = l.pooled_k;
+
+        var t_off: i32 = 0;
+        if (l.n_htail > 0) {
+            const tl = l.tail_opt orelse return error.InvalidArgument;
+            const tnd = mlx.mlx_array_ndim(tl);
+            const tsh = mlx.getShape(tl);
+            if ((tnd != 2 and tnd != 3) or tsh[tnd - 1] != QSA_IDX_DIM or mlx.mlx_array_dtype(tl) != .bfloat16) {
+                return error.InvalidShape;
+            }
+            if (tnd == 3 and tsh[0] != 1) return error.InvalidShape;
+            if (tsh[tnd - 2] < l.n_htail) return error.InvalidShape;
+            t_off = tail_rows_tot;
+            tail_list[tail_cnt] = tl;
+            tail_cnt += 1;
+            tail_rows_tot += @intCast(tsh[tnd - 2]);
+        }
+        tail_offs[i] = t_off;
+
+        if (l.n_extra > 0) {
+            const g_arr = l.gather_ids orelse return error.InvalidArgument;
+            const v_arr = l.vis_flags orelse return error.InvalidArgument;
+            if (mlx.mlx_array_dtype(g_arr) != .int32 or mlx.mlx_array_dtype(v_arr) != .int32) return error.InvalidShape;
+            gids_in[i] = g_arr;
+            vflags_in[i] = v_arr;
+        }
+
+        w_max = @max(w_max, l.n_q);
+        nb_max = @max(nb_max, l.nb_hist + l.n_extra);
+        n_hist_tgs_max = @max(n_hist_tgs_max, @divTrunc(l.nb_hist + 15, 16));
+        n_extra_max = @max(n_extra_max, l.n_extra);
+
+        const mb = i * 10;
+        meta_vals[mb + 0] = l.row_off;
+        meta_vals[mb + 1] = l.n_q;
+        meta_vals[mb + 2] = l.nb_hist;
+        meta_vals[mb + 3] = l.n_extra;
+        meta_vals[mb + 4] = l.n_htail;
+        meta_vals[mb + 5] = l.abs_blk0;
+        meta_vals[mb + 8] = tail_offs[i];
+        meta_vals[mb + 9] = 0;
+    }
+    for (lanes.len..8) |i| {
+        pools[i] = pools[0];
+    }
+
+    var gids_offs: [8]i32 = @splat(0);
+    var vflags_offs: [8]i32 = @splat(0);
+    var dummy_i: i32 = 0;
+    const gids_all = try concatIntArraysPad8(gids_in[0..lanes.len], &gids_offs, &dummy_i, s);
+    defer _ = mlx.mlx_array_free(gids_all);
+    const vflags_all = try concatIntArraysPad8(vflags_in[0..lanes.len], &vflags_offs, &dummy_i, s);
+    defer _ = mlx.mlx_array_free(vflags_all);
+    for (0..lanes.len) |i| {
+        const mb = i * 10;
+        meta_vals[mb + 6] = gids_offs[i];
+        meta_vals[mb + 7] = vflags_offs[i];
+    }
+
+    var tail_owned: mlx.mlx_array = .{ .ctx = null };
+    defer if (tail_owned.ctx != null) {
+        _ = mlx.mlx_array_free(tail_owned);
+    };
+    const tail_in: mlx.mlx_array = blk_tl: {
+        if (tail_cnt == 0) {
+            _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+            if (g_dummy_tail.ctx == null) {
+                const zero_bf16: [QSA_IDX_DIM]u16 = @splat(0);
+                g_dummy_tail = mlx.mlx_array_new_data(&zero_bf16, &[_]c_int{ 1, QSA_IDX_DIM }, 2, .bfloat16);
+            }
+            const dt = g_dummy_tail;
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            break :blk_tl dt;
+        }
+        var norm_tails: [8]mlx.mlx_array = undefined;
+        var free_nt: [8]bool = @splat(false);
+        defer for (0..tail_cnt) |ti| {
+            if (free_nt[ti]) _ = mlx.mlx_array_free(norm_tails[ti]);
+        };
+        for (0..tail_cnt) |ti| {
+            const tl = tail_list[ti];
+            if (mlx.mlx_array_ndim(tl) == 3) {
+                const tsh = mlx.getShape(tl);
+                var r2 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(r2);
+                try mlx.check(mlx.mlx_reshape(&r2, tl, &[_]c_int{ tsh[1], QSA_IDX_DIM }, 2, s));
+                norm_tails[ti] = r2;
+                free_nt[ti] = true;
+            } else {
+                norm_tails[ti] = tl;
+            }
+        }
+        if (tail_cnt == 1) {
+            tail_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&tail_owned, norm_tails[0]));
+        } else {
+            const tv = mlx.mlx_vector_array_new_data(&norm_tails, tail_cnt);
+            defer _ = mlx.mlx_vector_array_free(tv);
+            tail_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&tail_owned, tv, 0, s));
+        }
+        break :blk_tl tail_owned;
+    };
+
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{80}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    const theta_bits: i32 = @bitCast(rope_theta);
+    const eps_bits: i32 = @bitCast(eps);
+    var scalars_vals = [_]i32{
+        m_tot,
+        b_cnt,
+        w_max,
+        nb_max,
+        ratio,
+        rope_dims,
+        n_hist_tgs_max,
+        theta_bits,
+        eps_bits,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    const scalars_arr = mlx.mlx_array_new_data(&scalars_vals, &[_]c_int{16}, 1, .int32);
+    defer _ = mlx.mlx_array_free(scalars_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+    const kern = compileMetalKernel(
+        &g_kern_score_dec_batch,
+        "tnx_qsa_score_dec_batch",
+        &.{ "q_bat", "kraw_bat", "tail_bat", "knorm_b", "gids_b", "vflags_b", "meta_b", "scalars_b", "pool0", "pool1", "pool2", "pool3", "pool4", "pool5", "pool6", "pool7" },
+        &.{"out_bat"},
+        QSA_SRC_SCORE_DEC_BATCH,
+        QSA_HDR_STD,
+        false,
+    ) catch |err_k| {
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        return err_k;
+    };
+    const key = ScoreDecBatchCfgKey{
+        .b_cnt = b_cnt,
+        .rows = w_max,
+        .nb_max = nb_max,
+        .n_hist_tgs_max = n_hist_tgs_max,
+        .n_extra_max = n_extra_max,
+        .knorm_dt = knorm_dt,
+    };
+    const cfgs = g_cfg_score_dec_batch.get(key) orelse blk_cfg: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        }
+        const osh = [_]c_int{ b_cnt, w_max, nb_max };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, (n_hist_tgs_max + n_extra_max) * 256, 1, b_cnt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", w_max));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KNORM_T", knorm_dt));
+        const pair = [1]mlx.mlx_fast_metal_kernel_config{cfg};
+        try g_cfg_score_dec_batch.put(key, pair);
+        break :blk_cfg pair;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+    var q_contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_contig);
+    try mlx.check(mlx.mlx_contiguous(&q_contig, q_all, false, s));
+    var kraw_contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kraw_contig);
+    try mlx.check(mlx.mlx_contiguous(&kraw_contig, kraw_all, false, s));
+
+    const ins = [_]mlx.mlx_array{
+        q_contig,
+        kraw_contig,
+        tail_in,
+        idx_k_norm,
+        gids_all,
+        vflags_all,
+        meta_arr,
+        scalars_arr,
+        pools[0],
+        pools[1],
+        pools[2],
+        pools[3],
+        pools[4],
+        pools[5],
+        pools[6],
+        pools[7],
+    };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -1079,12 +1417,102 @@ fn qsaScoreI8PreQuant(
     return out_arr;
 }
 
+pub fn qsaQuantPooledK(pooled_k: mlx.mlx_array, s: mlx.mlx_stream) ![2]mlx.mlx_array {
+    const ps = mlx.getShape(pooled_k);
+    const num_blk = ps[1];
+    var pk_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk_c);
+    try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
+    var pk4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk4);
+    try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
+    const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
+    errdefer _ = mlx.mlx_array_free(pp[1]);
+    var p_q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(p_q);
+    try mlx.check(mlx.mlx_reshape(&p_q, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+    _ = mlx.mlx_array_free(pp[0]);
+    return .{ p_q, pp[1] };
+}
+
+pub fn qsaScoreFusedI8PreQuant(
+    q_q: mlx.mlx_array,
+    q_s: mlx.mlx_array,
+    p_q: mlx.mlx_array,
+    p_s: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    s_rows: c_int,
+    nb_out: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaScoreI8PreQuant(q_q, q_s, p_q, p_s, offset, ratio, 0, s_rows, nb_out, out_dt, s);
+}
+
+pub fn qsaScoreFusedI8CausalWithPooledQuant(
+    q_rope: mlx.mlx_array,
+    p_q: mlx.mlx_array,
+    p_s: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (q_rope.ctx == null or p_q.ctx == null or p_s.ctx == null) return error.InvalidArgument;
+    if (out_dt != .float32 and out_dt != .float16) return error.InvalidArgument;
+    if (ratio <= 0) return error.InvalidArgument;
+    const qs = mlx.getShape(q_rope);
+    const ps = mlx.getShape(p_q);
+    if (qs[0] != 1 or ps[0] != 1 or qs[3] != ps[2]) return error.InvalidShape;
+    const seq_rows = qs[2];
+    const num_blk = ps[1];
+    if (seq_rows <= 0 or num_blk <= 0) return emptyZeros(&[_]c_int{ 1, seq_rows, num_blk }, out_dt, s);
+    const qp = try int8_attn.quantRows(q_rope, 1, null, 1e-20, true, true, s);
+    defer for (qp) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    return qsaScoreI8PreQuant(qp[0], qp[1], p_q, p_s, offset, ratio, 0, seq_rows, num_blk, out_dt, s);
+}
+
 /// Zero-copy chunked NAX INT8 QSA scoring + block top-K selection.
 /// Quantizes `q_rope` and `pooled_k` once, then slices each query chunk in-place via `K12`
 /// row offset and causal `nb_t` output width without copying `q_rope` or `pooled_k` per chunk.
 pub fn qsaScoreAndSelectChunkedI8(
     q_rope: mlx.mlx_array,
     pooled_k: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    chunk_rows: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaScoreAndSelectChunkedI8Impl(q_rope, pooled_k, null, null, offset, ratio, block_topk, chunk_rows, out_dt, s);
+}
+
+/// Same as `qsaScoreAndSelectChunkedI8`, reusing caller-cached `p_q` (`[1, nb, 128]` int8)
+/// and `p_s` (`[nb]` f32) instead of re-quantizing `pooled_k`.
+pub fn qsaScoreAndSelectChunkedI8PreQuant(
+    q_rope: mlx.mlx_array,
+    pooled_k: mlx.mlx_array,
+    p_q: mlx.mlx_array,
+    p_s: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    chunk_rows: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaScoreAndSelectChunkedI8Impl(q_rope, pooled_k, p_q, p_s, offset, ratio, block_topk, chunk_rows, out_dt, s);
+}
+
+fn qsaScoreAndSelectChunkedI8Impl(
+    q_rope: mlx.mlx_array,
+    pooled_k: mlx.mlx_array,
+    p_q_opt: ?mlx.mlx_array,
+    p_s_opt: ?mlx.mlx_array,
     offset: c_int,
     ratio: c_int,
     block_topk: c_int,
@@ -1111,7 +1539,10 @@ pub fn qsaScoreAndSelectChunkedI8(
         qs[1] == QSA_IDX_HEADS and qs[3] == QSA_IDX_DIM and
         mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled_k) == .bfloat16;
     if (!use_nax or chunk_rows <= 0 or seq_rows <= chunk_rows) {
-        const sc = try qsaScoreFusedI8Causal(q_rope, pooled_k, offset, ratio, out_dt, s);
+        const sc = if (p_q_opt != null and p_s_opt != null and use_nax)
+            try qsaScoreFusedI8CausalWithPooledQuant(q_rope, p_q_opt.?, p_s_opt.?, offset, ratio, out_dt, s)
+        else
+            try qsaScoreFusedI8Causal(q_rope, pooled_k, offset, ratio, out_dt, s);
         defer _ = mlx.mlx_array_free(sc);
         return try qsaSelectTopBlocks(sc, offset, seq_rows, num_blk, ratio, block_topk, s);
     }
@@ -1121,21 +1552,29 @@ pub fn qsaScoreAndSelectChunkedI8(
         _ = mlx.mlx_array_free(a);
     };
 
-    var pk_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk_c);
-    try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
-    var pk4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk4);
-    try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
-    const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
-    defer for (pp) |a| {
-        _ = mlx.mlx_array_free(a);
+    var p_q_own: mlx.mlx_array = .{ .ctx = null };
+    var p_s_own: mlx.mlx_array = .{ .ctx = null };
+    defer {
+        if (p_q_own.ctx != null) _ = mlx.mlx_array_free(p_q_own);
+        if (p_s_own.ctx != null) _ = mlx.mlx_array_free(p_s_own);
+    }
+    const p_q_use: mlx.mlx_array = if (p_q_opt) |pqv| pqv else blk_pq: {
+        var pk_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk_c);
+        try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
+        var pk4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk4);
+        try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
+        const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
+        p_s_own = pp[1];
+        errdefer _ = mlx.mlx_array_free(pp[0]);
+        try mlx.check(mlx.mlx_reshape(&p_q_own, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+        _ = mlx.mlx_array_free(pp[0]);
+        break :blk_pq p_q_own;
     };
-    var p_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p_q);
-    try mlx.check(mlx.mlx_reshape(&p_q, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+    const p_s_use: mlx.mlx_array = p_s_opt orelse p_s_own;
 
-    const max_chunks: usize = 64;
+    const max_chunks: usize = 256;
     var parts: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
     var n_parts: usize = 0;
     errdefer for (parts[0..n_parts]) |p| {
@@ -1148,9 +1587,204 @@ pub fn qsaScoreAndSelectChunkedI8(
         const s_len: c_int = t1 - t0;
         const nb_vis: c_int = @min(num_blk, @divTrunc(offset + t1, ratio));
         const nb_t: c_int = @min(num_blk, @max(kb, nb_vis));
-        const sc_sl = try qsaScoreI8PreQuant(qp[0], qp[1], p_q, pp[1], offset + t0, ratio, t0, s_len, nb_t, out_dt, s);
+        const sc_sl = try qsaScoreI8PreQuant(qp[0], qp[1], p_q_use, p_s_use, offset + t0, ratio, t0, s_len, nb_t, out_dt, s);
         defer _ = mlx.mlx_array_free(sc_sl);
         parts[n_parts] = try qsaSelectTopBlocks(sc_sl, offset + t0, s_len, nb_t, ratio, block_topk, s);
+        n_parts += 1;
+        t0 = t1;
+    }
+
+    if (n_parts == 1) return parts[0];
+
+    const pvec = mlx.mlx_vector_array_new_data(&parts, n_parts);
+    defer _ = mlx.mlx_vector_array_free(pvec);
+    var cat_blocks = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat_blocks);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat_blocks, pvec, 1, s));
+    for (parts[0..n_parts]) |p| {
+        if (p.ctx != null) _ = mlx.mlx_array_free(p);
+    }
+    return cat_blocks;
+}
+
+/// Fused 2-stage NAX INT8 block score + exact MSD radix top-K selection over arbitrary `nb > 8192`
+/// (`QSA_KERNEL 33` per-slice 8192-block K32 -> `QSA_KERNEL 4` coalesced merge with `QSA_LOC_SCORE=1`).
+/// Eliminates `[1, S, nb]` fp16 DRAM write/read while matching `K12(half) -> K2(half)` bit-for-bit.
+pub fn qsaScoreSelectSplitI8PreQuant(
+    q_rope: mlx.mlx_array,
+    pooled_k: mlx.mlx_array,
+    p_q_opt: ?mlx.mlx_array,
+    p_s_opt: ?mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    chunk_rows: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (q_rope.ctx == null or pooled_k.ctx == null) return error.InvalidArgument;
+    if (ratio <= 0 or block_topk < 0) return error.InvalidArgument;
+    if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(pooled_k) != 3) return error.InvalidShape;
+    const qs = mlx.getShape(q_rope);
+    const ps = mlx.getShape(pooled_k);
+    if (qs[0] != 1 or ps[0] != 1 or qs[3] != ps[2]) return error.InvalidShape;
+    const seq_rows = qs[2];
+    const num_blk = ps[1];
+    if (seq_rows < 0 or num_blk < 0) return error.InvalidArgument;
+    const kb: c_int = @min(num_blk, block_topk);
+    if (seq_rows <= 0 or kb <= 0) {
+        return emptyZeros(&[_]c_int{ 1, seq_rows, kb }, .int32, s);
+    }
+
+    const use_nax = mlx.streamIsGpu(s) and sdk.mlx_device.naxAvailable() and
+        qs[1] == QSA_IDX_HEADS and qs[3] == QSA_IDX_DIM and
+        seq_rows > 8 and kb <= 512 and
+        mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled_k) == .bfloat16;
+    if (!use_nax) {
+        return qsaScoreAndSelectChunkedI8Impl(q_rope, pooled_k, p_q_opt, p_s_opt, offset, ratio, block_topk, chunk_rows, .float16, s);
+    }
+
+    if (num_blk <= 8192) {
+        return qsaScoreSelectFusedI8PreQuant(q_rope, pooled_k, p_q_opt, p_s_opt, offset, ratio, block_topk, s);
+    }
+
+    const qp = try int8_attn.quantRows(q_rope, 1, null, 1e-20, true, true, s);
+    defer for (qp) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var p_q_own: mlx.mlx_array = .{ .ctx = null };
+    var p_s_own: mlx.mlx_array = .{ .ctx = null };
+    defer {
+        if (p_q_own.ctx != null) _ = mlx.mlx_array_free(p_q_own);
+        if (p_s_own.ctx != null) _ = mlx.mlx_array_free(p_s_own);
+    }
+    const p_q_use: mlx.mlx_array = if (p_q_opt) |pqv| pqv else blk_pq: {
+        var pk_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk_c);
+        try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
+        var pk4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk4);
+        try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
+        const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
+        p_s_own = pp[1];
+        errdefer _ = mlx.mlx_array_free(pp[0]);
+        try mlx.check(mlx.mlx_reshape(&p_q_own, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+        _ = mlx.mlx_array_free(pp[0]);
+        break :blk_pq p_q_own;
+    };
+    const p_s_use: mlx.mlx_array = p_s_opt orelse p_s_own;
+
+    const slice_nb: c_int = 8192;
+    const max_steps: c_int = 16;
+    const eff_chunk: c_int = if (chunk_rows > 0) chunk_rows else 4096;
+    const max_chunks: usize = 256;
+    var parts: [max_chunks]mlx.mlx_array = @splat(.{ .ctx = null });
+    var n_parts: usize = 0;
+    errdefer for (parts[0..n_parts]) |p| {
+        if (p.ctx != null) _ = mlx.mlx_array_free(p);
+    };
+
+    var t0: c_int = 0;
+    while (t0 < seq_rows and n_parts < max_chunks) {
+        const t1: c_int = if (n_parts + 1 == max_chunks) seq_rows else @min(seq_rows, t0 + eff_chunk);
+        const s_len: c_int = t1 - t0;
+        const nb_vis: c_int = @min(num_blk, @divTrunc(offset + t1, ratio));
+        const nb_t: c_int = @min(num_blk, @max(kb, nb_vis));
+        const g_slices: c_int = @max(@as(c_int, 1), @divTrunc(nb_t + slice_nb - 1, slice_nb));
+
+        const params_arr = makeI32Params8(offset + t0, ratio, t0, nb_t, s_len, kb, g_slices, 0);
+        defer _ = mlx.mlx_array_free(params_arr);
+        const ngrp: c_int = @divTrunc(s_len + 15, 16);
+        const nc: c_int = g_slices * kb;
+
+        _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+        const sp_kern = compileMetalKernel(
+            &g_kern_score_select_split_i8,
+            "tnx_qsa_score_select_split_i8",
+            &.{ "Q_Q", "Q_S", "POOL_Q", "POOL_S", "PARAMS" },
+            &.{ "OUT_IDS", "OUT_SCORES" },
+            QSA_SRC_SCORE_SELECT_SPLIT_I8,
+            QSA_HDR_NAX,
+            true,
+        ) catch |err_k| {
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            return err_k;
+        };
+        const sp_key = ScoreSelectSplitI8CfgKey{ .rows = s_len, .g_slices = g_slices, .kb = kb, .max_steps = max_steps };
+        const sp_cfgs = g_cfg_score_select_split_i8.get(sp_key) orelse blk_cfg: {
+            const cfg_new = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(cfg_new);
+                _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            }
+            const out_sh = [_]c_int{ 1, s_len, nc };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg_new, &out_sh, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg_new, &out_sh, 3, .float16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg_new, g_slices * 512, ngrp, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg_new, 512, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "MAX_STEPS", max_steps));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "KTOP_ARG", kb));
+            try g_cfg_score_select_split_i8.put(sp_key, .{cfg_new});
+            break :blk_cfg .{cfg_new};
+        };
+
+        const mrg_tg: c_int = QSA_SELECT_TG_DEFAULT;
+        const mrg_digits: c_int = if (nc <= 4096) 8 else 11;
+        const mrg_kern = compileMetalKernel(
+            &g_kern_select_split_merge_loc,
+            "tnx_qsa_select_split_merge_loc",
+            &.{ "scores", "local_ids" },
+            &.{"ids"},
+            QSA_SRC_SELECT_SPLIT_MERGE_LOC,
+            QSA_HDR_STD,
+            true,
+        ) catch |err_k| {
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            return err_k;
+        };
+        const mrg_key = SelectSplitMergeLocCfgKey{ .rows = s_len, .kb = kb, .merge_tg = mrg_tg, .digits = mrg_digits, .dtype = .float16 };
+        const mrg_cfgs = g_cfg_select_split_merge_loc.get(mrg_key) orelse blk_mcfg: {
+            const cfg_new = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(cfg_new);
+                _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            }
+            const out_sh = [_]c_int{ 1, s_len, kb };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg_new, &out_sh, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg_new, mrg_tg, s_len, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg_new, mrg_tg, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg_new, "T", .float16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "TGS", mrg_tg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "K", kb));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg_new, "DIGITS", mrg_digits));
+            try g_cfg_select_split_merge_loc.put(mrg_key, .{cfg_new});
+            break :blk_mcfg .{cfg_new};
+        };
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+        const sp_ins = [_]mlx.mlx_array{ qp[0], qp[1], p_q_use, p_s_use, params_arr };
+        const sp_ivec = mlx.mlx_vector_array_new_data(&sp_ins, sp_ins.len);
+        defer _ = mlx.mlx_vector_array_free(sp_ivec);
+        var sp_ovec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sp_ovec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&sp_ovec, sp_kern, sp_ivec, sp_cfgs[0], s));
+        if (mlx.mlx_vector_array_size(sp_ovec) != 2) return error.MetalKernelBadOutputCount;
+        var loc_ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(loc_ids);
+        var loc_scores = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(loc_scores);
+        try mlx.check(mlx.mlx_vector_array_get(&loc_ids, sp_ovec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&loc_scores, sp_ovec, 1));
+
+        const mrg_ins = [_]mlx.mlx_array{ loc_scores, loc_ids };
+        const mrg_ivec = mlx.mlx_vector_array_new_data(&mrg_ins, mrg_ins.len);
+        defer _ = mlx.mlx_vector_array_free(mrg_ivec);
+        var mrg_ovec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(mrg_ovec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mrg_ovec, mrg_kern, mrg_ivec, mrg_cfgs[0], s));
+        if (mlx.mlx_vector_array_size(mrg_ovec) != 1) return error.MetalKernelBadOutputCount;
+        parts[n_parts] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&parts[n_parts], mrg_ovec, 0));
         n_parts += 1;
         t0 = t1;
     }
@@ -1179,6 +1813,19 @@ pub fn qsaScoreSelectFusedI8(
     block_topk: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    return qsaScoreSelectFusedI8PreQuant(q_rope, pooled_k, null, null, offset, ratio, block_topk, s);
+}
+
+pub fn qsaScoreSelectFusedI8PreQuant(
+    q_rope: mlx.mlx_array,
+    pooled_k: mlx.mlx_array,
+    p_q_opt: ?mlx.mlx_array,
+    p_s_opt: ?mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    block_topk: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
     if (q_rope.ctx == null or pooled_k.ctx == null) return error.InvalidArgument;
     if (ratio <= 0 or block_topk < 0) return error.InvalidArgument;
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(pooled_k) != 3) return error.InvalidShape;
@@ -1198,7 +1845,10 @@ pub fn qsaScoreSelectFusedI8(
         seq_rows > 8 and num_blk <= 8192 and
         mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled_k) == .bfloat16;
     if (!use_fused) {
-        const sc = try qsaScoreFusedI8Causal(q_rope, pooled_k, offset, ratio, .float16, s);
+        const sc = if (p_q_opt != null and p_s_opt != null and seq_rows > 8 and mlx.streamIsGpu(s) and sdk.mlx_device.naxAvailable() and qs[1] == QSA_IDX_HEADS and qs[3] == QSA_IDX_DIM)
+            try qsaScoreFusedI8CausalWithPooledQuant(q_rope, p_q_opt.?, p_s_opt.?, offset, ratio, .float16, s)
+        else
+            try qsaScoreFusedI8Causal(q_rope, pooled_k, offset, ratio, .float16, s);
         defer _ = mlx.mlx_array_free(sc);
         return try qsaSelectTopBlocks(sc, offset, seq_rows, num_blk, ratio, block_topk, s);
     }
@@ -1208,19 +1858,27 @@ pub fn qsaScoreSelectFusedI8(
         _ = mlx.mlx_array_free(a);
     };
 
-    var pk_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk_c);
-    try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
-    var pk4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pk4);
-    try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
-    const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
-    defer for (pp) |a| {
-        _ = mlx.mlx_array_free(a);
+    var p_q_own: mlx.mlx_array = .{ .ctx = null };
+    var p_s_own: mlx.mlx_array = .{ .ctx = null };
+    defer {
+        if (p_q_own.ctx != null) _ = mlx.mlx_array_free(p_q_own);
+        if (p_s_own.ctx != null) _ = mlx.mlx_array_free(p_s_own);
+    }
+    const p_q_use: mlx.mlx_array = if (p_q_opt) |pqv| pqv else blk_pq: {
+        var pk_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk_c);
+        try mlx.check(mlx.mlx_contiguous(&pk_c, pooled_k, false, s));
+        var pk4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pk4);
+        try mlx.check(mlx.mlx_reshape(&pk4, pk_c, &[_]c_int{ 1, 1, num_blk, QSA_IDX_DIM }, 4, s));
+        const pp = try int8_attn.quantRows(pk4, 1, null, 1e-20, true, true, s);
+        p_s_own = pp[1];
+        errdefer _ = mlx.mlx_array_free(pp[0]);
+        try mlx.check(mlx.mlx_reshape(&p_q_own, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+        _ = mlx.mlx_array_free(pp[0]);
+        break :blk_pq p_q_own;
     };
-    var p_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p_q);
-    try mlx.check(mlx.mlx_reshape(&p_q, pp[0], &[_]c_int{ 1, num_blk, QSA_IDX_DIM }, 3, s));
+    const p_s_use: mlx.mlx_array = p_s_opt orelse p_s_own;
 
     const max_steps: c_int = if (num_blk <= 2048)
         4
@@ -1265,7 +1923,7 @@ pub fn qsaScoreSelectFusedI8(
     };
     _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
 
-    const in_arrs = [_]mlx.mlx_array{ qp[0], qp[1], p_q, pp[1], params_arr };
+    const in_arrs = [_]mlx.mlx_array{ qp[0], qp[1], p_q_use, p_s_use, params_arr };
     const in_vec = mlx.mlx_vector_array_new_data(&in_arrs, in_arrs.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
@@ -1574,6 +2232,125 @@ fn qsaSelectTopBlocksImpl(
     errdefer _ = mlx.mlx_array_free(out_arr);
     try mlx.check(mlx.mlx_vector_array_get(&out_arr, out_vec, 0));
     return out_arr;
+}
+
+pub const QsaSelectBatchLane = struct {
+    row_off: c_int,
+    n_q: c_int,
+    nb: c_int,
+    offset: c_int,
+};
+
+/// Batched MSD radix top-k block selection (`B = 1..8` lanes in 1 Metal dispatch):
+/// `scores [B, w_max, nb_max]` f32/f16 -> `[1, m_tot, kb]` int32 (`QSA_SENTINEL` padded).
+pub fn qsaSelectTopBlocksBatch(
+    scores: mlx.mlx_array,
+    lanes: []const QsaSelectBatchLane,
+    ratio: c_int,
+    block_topk: c_int,
+    m_tot: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or scores.ctx == null) return error.InvalidArgument;
+    if (lanes.len == 0 or lanes.len > 8 or ratio <= 0 or block_topk < 0 or m_tot < 1) return error.InvalidShape;
+    if (mlx.mlx_array_ndim(scores) != 3) return error.InvalidShape;
+    const ssh = mlx.getShape(scores);
+    const b_cnt: c_int = @intCast(lanes.len);
+    const w_max = ssh[1];
+    const nb_max = ssh[2];
+    if (ssh[0] != b_cnt or w_max < 1 or nb_max < 1) return error.InvalidShape;
+    const sc_dt = mlx.mlx_array_dtype(scores);
+    if (sc_dt != .float32 and sc_dt != .float16) return error.InvalidShape;
+
+    var max_lane_nb: c_int = 1;
+    var meta_vals: [32]i32 = @splat(0);
+    for (lanes, 0..) |l, i| {
+        if (l.n_q < 1 or l.n_q > w_max or l.nb < 1 or l.nb > nb_max) return error.InvalidShape;
+        if (l.row_off < 0 or l.row_off + l.n_q > m_tot) return error.InvalidShape;
+        max_lane_nb = @max(max_lane_nb, l.nb);
+        meta_vals[i * 4 + 0] = l.row_off;
+        meta_vals[i * 4 + 1] = l.n_q;
+        meta_vals[i * 4 + 2] = l.nb;
+        meta_vals[i * 4 + 3] = l.offset;
+    }
+
+    const kb: c_int = @min(max_lane_nb, block_topk);
+    if (kb == 0) return try emptyZeros(&[_]c_int{ 1, m_tot, 0 }, .int32, s);
+
+    const k2_fast: bool = qsaK2FastEnabled();
+    const k2_fast_i: c_int = if (k2_fast) 1 else 0;
+    const tg_auto: c_int = if (k2_fast and w_max >= 256)
+        (if (nb_max <= 4096) @as(c_int, 128) else if (nb_max <= 8192) @as(c_int, 512) else @as(c_int, 256))
+    else if (w_max >= 256)
+        256
+    else if (w_max >= 64 or nb_max <= 8192)
+        512
+    else
+        QSA_SELECT_TG_DEFAULT;
+    const items_thr: c_int = if (tg_auto == 128) 32 else 16;
+    const digits_auto: c_int = if ((k2_fast and w_max >= 256 and nb_max <= tg_auto * items_thr) or (sc_dt == .float16 and w_max >= 256 and nb_max <= tg_auto * items_thr)) 8 else 11;
+
+    var pvals = [_]i32{ ratio, b_cnt, w_max, m_tot, 0, 0, 0, 0 };
+    const params_arr = mlx.mlx_array_new_data(&pvals, &[_]c_int{8}, 1, .int32);
+    defer _ = mlx.mlx_array_free(params_arr);
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{32}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+    const kern = compileMetalKernel(
+        &g_kern_select_batch,
+        "tnx_qsa_select_batch",
+        &.{ "scores", "params", "meta" },
+        &.{"ids"},
+        QSA_SRC_SELECT_BATCH,
+        QSA_HDR_STD,
+        true,
+    ) catch |err_k| {
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        return err_k;
+    };
+    const key = SelectBatchCfgKey{
+        .b_cnt = b_cnt,
+        .w_max = w_max,
+        .nb_max = nb_max,
+        .kb = kb,
+        .m_tot = m_tot,
+        .tg = tg_auto,
+        .digits = digits_auto,
+        .k2_fast = @intCast(k2_fast_i),
+        .dtype = sc_dt,
+    };
+    const cfgs = g_cfg_select_batch.get(key) orelse blk_cfg: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        }
+        const out_sh = [_]c_int{ 1, m_tot, kb };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, 3, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg_auto, w_max, b_cnt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_auto, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", sc_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TGS", tg_auto));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", kb));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DIGITS", digits_auto));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K2_FAST", k2_fast_i));
+        try g_cfg_select_batch.put(key, .{cfg});
+        break :blk_cfg .{cfg};
+    };
+    _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+    const ins = [_]mlx.mlx_array{ scores, params_arr, meta_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfgs[0], s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
 }
 
 /// Build a `[1, 1, S, kv]` boolean attention mask matching the QSA block-gather contract
@@ -1896,17 +2673,53 @@ const KvQuantI8Out = struct {
     k_s: mlx.mlx_array,
     v_q: mlx.mlx_array,
     vm: mlx.mlx_array,
+    h_blk_stride: c_int = 0,
 };
 
-fn prepKvStatsAndQuantI8(
+pub const KvPreQuantState = struct {
+    kq_buf: mlx.mlx_array = .{ .ctx = null },
+    vq_buf: mlx.mlx_array = .{ .ctx = null },
+    ks_buf: mlx.mlx_array = .{ .ctx = null },
+    k_mu: mlx.mlx_array = .{ .ctx = null },
+    vm: mlx.mlx_array = .{ .ctx = null },
+    vm_host: [1024]f32 = @splat(0.0),
+    vm_host_valid: bool = false,
+    hkv: c_int = 0,
+    kv_len: c_int = 0,
+    cap_blk: c_int = 0,
+    blk_kv: bool = false,
+    dtype: mlx.mlx_dtype = .bfloat16,
+
+    pub fn deinit(self: *KvPreQuantState) void {
+        inline for (.{ &self.kq_buf, &self.vq_buf, &self.ks_buf, &self.k_mu, &self.vm }) |p| {
+            if (p.*.ctx != null) {
+                _ = mlx.mlx_array_free(p.*);
+                p.* = .{ .ctx = null };
+            }
+        }
+        self.vm_host_valid = false;
+        self.hkv = 0;
+        self.kv_len = 0;
+        self.cap_blk = 0;
+        self.blk_kv = false;
+    }
+};
+
+fn cloneArrQsa(a: mlx.mlx_array) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_set(&out, a));
+    return out;
+}
+
+fn prepKvStatsOnly(
     k: mlx.mlx_array,
     v: mlx.mlx_array,
     hkv: c_int,
     kv_len: c_int,
-    blk_kv: bool,
     q_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
-) !KvQuantI8Out {
+) !struct { k_mu: mlx.mlx_array, vm: mlx.mlx_array } {
     const n_splits: c_int = @min(@as(c_int, 64), @divTrunc(kv_len + 255, 256));
     const kv_params = makeI32Params(kv_len, n_splits, 0, 0, 0, 0);
     defer _ = mlx.mlx_array_free(kv_params);
@@ -1960,6 +2773,47 @@ fn prepKvStatsAndQuantI8(
         try g_cfg_kvstats.put(kvs_key, .{ p_cfg, m_cfg });
         break :blk_kvs .{ p_cfg, m_cfg };
     };
+    _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+    const kvp_ins = [_]mlx.mlx_array{ k, v, kv_params };
+    const kvp_ivec = mlx.mlx_vector_array_new_data(&kvp_ins, kvp_ins.len);
+    defer _ = mlx.mlx_vector_array_free(kvp_ivec);
+    var kvp_ovec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(kvp_ovec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&kvp_ovec, kvp_kern, kvp_ivec, kvs_cfgs[0], s));
+    if (mlx.mlx_vector_array_size(kvp_ovec) != 1) return error.MetalKernelBadOutputCount;
+    var kv_part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kv_part);
+    try mlx.check(mlx.mlx_vector_array_get(&kv_part, kvp_ovec, 0));
+
+    const kvm_ins = [_]mlx.mlx_array{ kv_part, kv_params };
+    const kvm_ivec = mlx.mlx_vector_array_new_data(&kvm_ins, kvm_ins.len);
+    defer _ = mlx.mlx_vector_array_free(kvm_ivec);
+    var kvm_ovec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(kvm_ovec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&kvm_ovec, kvm_kern, kvm_ivec, kvs_cfgs[1], s));
+    if (mlx.mlx_vector_array_size(kvm_ovec) != 2) return error.MetalKernelBadOutputCount;
+    var k_mu = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(k_mu);
+    var vm = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(vm);
+    try mlx.check(mlx.mlx_vector_array_get(&k_mu, kvm_ovec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&vm, kvm_ovec, 1));
+    return .{ .k_mu = k_mu, .vm = vm };
+}
+
+fn prepKvQuantWithStats(
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    k_mu: mlx.mlx_array,
+    vm: mlx.mlx_array,
+    hkv: c_int,
+    kv_len: c_int,
+    blk_kv: bool,
+    q_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !struct { k_q: mlx.mlx_array, k_s: mlx.mlx_array, v_q: mlx.mlx_array } {
+    _ = std.c.pthread_mutex_lock(&g_qsa_mu);
     const kvprep_kern = compileMetalKernel(
         &g_kern_kvprep_256,
         "tnx_qsa_kvprep_256",
@@ -1994,31 +2848,6 @@ fn prepKvStatsAndQuantI8(
     };
     _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
 
-    const kvp_ins = [_]mlx.mlx_array{ k, v, kv_params };
-    const kvp_ivec = mlx.mlx_vector_array_new_data(&kvp_ins, kvp_ins.len);
-    defer _ = mlx.mlx_vector_array_free(kvp_ivec);
-    var kvp_ovec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(kvp_ovec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&kvp_ovec, kvp_kern, kvp_ivec, kvs_cfgs[0], s));
-    if (mlx.mlx_vector_array_size(kvp_ovec) != 1) return error.MetalKernelBadOutputCount;
-    var kv_part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kv_part);
-    try mlx.check(mlx.mlx_vector_array_get(&kv_part, kvp_ovec, 0));
-
-    const kvm_ins = [_]mlx.mlx_array{ kv_part, kv_params };
-    const kvm_ivec = mlx.mlx_vector_array_new_data(&kvm_ins, kvm_ins.len);
-    defer _ = mlx.mlx_vector_array_free(kvm_ivec);
-    var kvm_ovec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(kvm_ovec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&kvm_ovec, kvm_kern, kvm_ivec, kvs_cfgs[1], s));
-    if (mlx.mlx_vector_array_size(kvm_ovec) != 2) return error.MetalKernelBadOutputCount;
-    var k_mu = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_mu);
-    var vm = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(vm);
-    try mlx.check(mlx.mlx_vector_array_get(&k_mu, kvm_ovec, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&vm, kvm_ovec, 1));
-
     const kvprep_ins = [_]mlx.mlx_array{ k, v, k_mu, vm };
     const kvprep_ivec = mlx.mlx_vector_array_new_data(&kvprep_ins, kvprep_ins.len);
     defer _ = mlx.mlx_vector_array_free(kvprep_ivec);
@@ -2035,8 +2864,299 @@ fn prepKvStatsAndQuantI8(
     try mlx.check(mlx.mlx_vector_array_get(&k_q, kvprep_ovec, 0));
     try mlx.check(mlx.mlx_vector_array_get(&k_s, kvprep_ovec, 1));
     try mlx.check(mlx.mlx_vector_array_get(&v_q, kvprep_ovec, 2));
+    return .{ .k_q = k_q, .k_s = k_s, .v_q = v_q };
+}
 
-    return .{ .k_q = k_q, .k_s = k_s, .v_q = v_q, .vm = vm };
+fn prepKvStatsAndQuantI8(
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    hkv: c_int,
+    kv_len: c_int,
+    blk_kv: bool,
+    q_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !KvQuantI8Out {
+    const st = try prepKvStatsOnly(k, v, hkv, kv_len, q_dt, s);
+    defer _ = mlx.mlx_array_free(st.k_mu);
+    errdefer _ = mlx.mlx_array_free(st.vm);
+    const qres = try prepKvQuantWithStats(k, v, st.k_mu, st.vm, hkv, kv_len, blk_kv, q_dt, s);
+    return .{ .k_q = qres.k_q, .k_s = qres.k_s, .v_q = qres.v_q, .vm = st.vm };
+}
+
+fn storePreQuantBuffers(
+    cache: *KvPreQuantState,
+    q_res: anytype,
+    hkv: c_int,
+    kv_len: c_int,
+    n_blk_tot: c_int,
+    cap_blk: c_int,
+    s: mlx.mlx_stream,
+) !void {
+    const use_cap = @max(n_blk_tot, cap_blk);
+    var kq4 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(kq4);
+    var vq4 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(vq4);
+    var ks4 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ks4);
+    try mlx.check(mlx.mlx_reshape(&kq4, q_res.k_q, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, s));
+    try mlx.check(mlx.mlx_reshape(&vq4, q_res.v_q, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, s));
+    try mlx.check(mlx.mlx_reshape(&ks4, q_res.k_s, &[_]c_int{ 1, hkv, n_blk_tot, 4 }, 4, s));
+    if (use_cap == n_blk_tot) {
+        if (cache.kq_buf.ctx != null) _ = mlx.mlx_array_free(cache.kq_buf);
+        if (cache.vq_buf.ctx != null) _ = mlx.mlx_array_free(cache.vq_buf);
+        if (cache.ks_buf.ctx != null) _ = mlx.mlx_array_free(cache.ks_buf);
+        cache.kq_buf = kq4;
+        cache.vq_buf = vq4;
+        cache.ks_buf = ks4;
+        cache.cap_blk = n_blk_tot;
+        cache.kv_len = kv_len;
+        return;
+    }
+
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    var p_kq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(p_kq);
+    var p_vq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(p_vq);
+    var p_ks = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(p_ks);
+    try mlx.check(mlx.mlx_zeros(&p_kq, &[_]c_int{ 1, hkv, use_cap, 1024 }, 4, .int8, s));
+    try mlx.check(mlx.mlx_zeros(&p_vq, &[_]c_int{ 1, hkv, use_cap, 1024 }, 4, .int8, s));
+    try mlx.check(mlx.mlx_zeros(&p_ks, &[_]c_int{ 1, hkv, use_cap, 4 }, 4, .float32, s));
+
+    var u_kq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(u_kq);
+    var u_vq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(u_vq);
+    var u_ks = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(u_ks);
+    try mlx.check(mlx.mlx_slice_update(&u_kq, p_kq, kq4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
+    _ = mlx.mlx_array_free(p_kq);
+    p_kq = u_kq;
+    try mlx.check(mlx.mlx_slice_update(&u_vq, p_vq, vq4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
+    _ = mlx.mlx_array_free(p_vq);
+    p_vq = u_vq;
+    try mlx.check(mlx.mlx_slice_update(&u_ks, p_ks, ks4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 4 }, 4, &st4, 4, s));
+    _ = mlx.mlx_array_free(p_ks);
+    p_ks = u_ks;
+    _ = mlx.mlx_array_free(kq4);
+    _ = mlx.mlx_array_free(vq4);
+    _ = mlx.mlx_array_free(ks4);
+
+    if (cache.kq_buf.ctx != null) _ = mlx.mlx_array_free(cache.kq_buf);
+    if (cache.vq_buf.ctx != null) _ = mlx.mlx_array_free(cache.vq_buf);
+    if (cache.ks_buf.ctx != null) _ = mlx.mlx_array_free(cache.ks_buf);
+    cache.kq_buf = p_kq;
+    cache.vq_buf = p_vq;
+    cache.ks_buf = p_ks;
+    cache.cap_blk = use_cap;
+    cache.kv_len = kv_len;
+}
+
+fn prepKvStatsAndQuantI8Cached(
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    hkv: c_int,
+    kv_len: c_int,
+    offset: c_int,
+    blk_kv: bool,
+    q_dt: mlx.mlx_dtype,
+    cache_opt: ?*KvPreQuantState,
+    s: mlx.mlx_stream,
+) !KvQuantI8Out {
+    const cache = cache_opt orelse return prepKvStatsAndQuantI8(k, v, hkv, kv_len, blk_kv, q_dt, s);
+    if (!blk_kv or hkv <= 0 or hkv * QSA_HEAD_DIM > 1024 or kv_len <= 0) {
+        cache.deinit();
+        return prepKvStatsAndQuantI8(k, v, hkv, kv_len, blk_kv, q_dt, s);
+    }
+    const n_blk_tot: c_int = @divTrunc(kv_len + 3, 4);
+    const stat_elems: usize = @intCast(hkv * QSA_HEAD_DIM);
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+
+    if (offset > 0 and cache.kq_buf.ctx != null and cache.blk_kv and cache.hkv == hkv and cache.dtype == q_dt and cache.kv_len == offset) {
+        if (!cache.vm_host_valid) {
+            var vm_c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vm_c);
+            try mlx.check(mlx.mlx_contiguous(&vm_c, cache.vm, false, s));
+            try mlx.check(mlx.mlx_array_eval(vm_c));
+            const vmp = mlx.mlx_array_data_float32(vm_c) orelse return error.Unreadable;
+            @memcpy(cache.vm_host[0..stat_elems], vmp[0..stat_elems]);
+            cache.vm_host_valid = true;
+        }
+        const start_blk: c_int = @divTrunc(offset, 4);
+        const start_tok: c_int = start_blk * 4;
+        const new_len: c_int = kv_len - start_tok;
+        const n_blk_new: c_int = n_blk_tot - start_blk;
+
+        var k_new = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_new);
+        var v_new = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_new);
+        try mlx.check(mlx.mlx_slice(&k_new, k, &[_]c_int{ 0, 0, start_tok, 0 }, 4, &[_]c_int{ 1, hkv, kv_len, QSA_HEAD_DIM }, 4, &st4, 4, s));
+        try mlx.check(mlx.mlx_slice(&v_new, v, &[_]c_int{ 0, 0, start_tok, 0 }, 4, &[_]c_int{ 1, hkv, kv_len, QSA_HEAD_DIM }, 4, &st4, 4, s));
+
+        const st_new = try prepKvStatsOnly(k_new, v_new, hkv, new_len, q_dt, s);
+        defer _ = mlx.mlx_array_free(st_new.k_mu);
+        defer _ = mlx.mlx_array_free(st_new.vm);
+
+        var nvm_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nvm_c);
+        try mlx.check(mlx.mlx_contiguous(&nvm_c, st_new.vm, false, s));
+        try mlx.check(mlx.mlx_array_eval(nvm_c));
+        const nvmp = mlx.mlx_array_data_float32(nvm_c) orelse return error.Unreadable;
+
+        var exceeded = false;
+        for (0..stat_elems) |si| {
+            if (nvmp[si] > cache.vm_host[si]) {
+                exceeded = true;
+                break;
+            }
+        }
+
+        if (!exceeded) {
+            if (n_blk_tot > cache.cap_blk) {
+                const next_cap: c_int = @max(cache.cap_blk * 2, n_blk_tot + 4608);
+                var n_kq = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(n_kq);
+                var n_vq = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(n_vq);
+                var n_ks = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(n_ks);
+                try mlx.check(mlx.mlx_zeros(&n_kq, &[_]c_int{ 1, hkv, next_cap, 1024 }, 4, .int8, s));
+                try mlx.check(mlx.mlx_zeros(&n_vq, &[_]c_int{ 1, hkv, next_cap, 1024 }, 4, .int8, s));
+                try mlx.check(mlx.mlx_zeros(&n_ks, &[_]c_int{ 1, hkv, next_cap, 4 }, 4, .float32, s));
+                if (start_blk > 0) {
+                    var okq = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(okq);
+                    var ovq = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(ovq);
+                    var oks = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(oks);
+                    try mlx.check(mlx.mlx_slice(&okq, cache.kq_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
+                    try mlx.check(mlx.mlx_slice(&ovq, cache.vq_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
+                    try mlx.check(mlx.mlx_slice(&oks, cache.ks_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 4 }, 4, &st4, 4, s));
+                    var u_kq = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(u_kq);
+                    var u_vq = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(u_vq);
+                    var u_ks = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(u_ks);
+                    try mlx.check(mlx.mlx_slice_update(&u_kq, n_kq, okq, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
+                    _ = mlx.mlx_array_free(n_kq);
+                    n_kq = u_kq;
+                    try mlx.check(mlx.mlx_slice_update(&u_vq, n_vq, ovq, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
+                    _ = mlx.mlx_array_free(n_vq);
+                    n_vq = u_vq;
+                    try mlx.check(mlx.mlx_slice_update(&u_ks, n_ks, oks, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 4 }, 4, &st4, 4, s));
+                    _ = mlx.mlx_array_free(n_ks);
+                    n_ks = u_ks;
+                }
+                _ = mlx.mlx_array_free(cache.kq_buf);
+                _ = mlx.mlx_array_free(cache.vq_buf);
+                _ = mlx.mlx_array_free(cache.ks_buf);
+                cache.kq_buf = n_kq;
+                cache.vq_buf = n_vq;
+                cache.ks_buf = n_ks;
+                cache.cap_blk = next_cap;
+            }
+            const q_new = try prepKvQuantWithStats(k_new, v_new, cache.k_mu, cache.vm, hkv, new_len, true, q_dt, s);
+            defer {
+                _ = mlx.mlx_array_free(q_new.k_q);
+                _ = mlx.mlx_array_free(q_new.k_s);
+                _ = mlx.mlx_array_free(q_new.v_q);
+            }
+            var kq4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kq4);
+            var vq4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vq4);
+            var ks4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ks4);
+            try mlx.check(mlx.mlx_reshape(&kq4, q_new.k_q, &[_]c_int{ 1, hkv, n_blk_new, 1024 }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&vq4, q_new.v_q, &[_]c_int{ 1, hkv, n_blk_new, 1024 }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&ks4, q_new.k_s, &[_]c_int{ 1, hkv, n_blk_new, 4 }, 4, s));
+
+            var up_kq = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up_kq);
+            var up_vq = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up_vq);
+            var up_ks = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up_ks);
+            try mlx.check(mlx.mlx_slice_update(&up_kq, cache.kq_buf, kq4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(cache.kq_buf);
+            cache.kq_buf = up_kq;
+            try mlx.check(mlx.mlx_slice_update(&up_vq, cache.vq_buf, vq4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(cache.vq_buf);
+            cache.vq_buf = up_vq;
+            try mlx.check(mlx.mlx_slice_update(&up_ks, cache.ks_buf, ks4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 4 }, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(cache.ks_buf);
+            cache.ks_buf = up_ks;
+            cache.kv_len = kv_len;
+
+            return .{
+                .k_q = try cloneArrQsa(cache.kq_buf),
+                .k_s = try cloneArrQsa(cache.ks_buf),
+                .v_q = try cloneArrQsa(cache.vq_buf),
+                .vm = try cloneArrQsa(cache.vm),
+                .h_blk_stride = cache.cap_blk,
+            };
+        } else {
+            for (0..stat_elems) |si| {
+                cache.vm_host[si] = @max(cache.vm_host[si], nvmp[si] * 1.1);
+            }
+            const next_vm = mlx.mlx_array_new_data(&cache.vm_host, &[_]c_int{ 1, hkv, QSA_HEAD_DIM }, 3, .float32);
+            errdefer _ = mlx.mlx_array_free(next_vm);
+            _ = mlx.mlx_array_free(cache.vm);
+            cache.vm = next_vm;
+
+            const full_q = try prepKvQuantWithStats(k, v, cache.k_mu, cache.vm, hkv, kv_len, true, q_dt, s);
+            defer {
+                _ = mlx.mlx_array_free(full_q.k_q);
+                _ = mlx.mlx_array_free(full_q.k_s);
+                _ = mlx.mlx_array_free(full_q.v_q);
+            }
+            const grow_cap: c_int = @max(n_blk_tot, n_blk_tot + @divTrunc(n_blk_tot + 3, 4));
+            try storePreQuantBuffers(cache, full_q, hkv, kv_len, n_blk_tot, grow_cap, s);
+
+            return .{
+                .k_q = try cloneArrQsa(cache.kq_buf),
+                .k_s = try cloneArrQsa(cache.ks_buf),
+                .v_q = try cloneArrQsa(cache.vq_buf),
+                .vm = try cloneArrQsa(cache.vm),
+                .h_blk_stride = cache.cap_blk,
+            };
+        }
+    }
+
+    cache.deinit();
+    const st = try prepKvStatsOnly(k, v, hkv, kv_len, q_dt, s);
+    errdefer {
+        _ = mlx.mlx_array_free(st.k_mu);
+        _ = mlx.mlx_array_free(st.vm);
+    }
+    const qres = try prepKvQuantWithStats(k, v, st.k_mu, st.vm, hkv, kv_len, true, q_dt, s);
+    defer {
+        _ = mlx.mlx_array_free(qres.k_q);
+        _ = mlx.mlx_array_free(qres.k_s);
+        _ = mlx.mlx_array_free(qres.v_q);
+    }
+    const init_cap_blk: c_int = if (kv_len >= 16384) @max(n_blk_tot, 16384) else n_blk_tot;
+    try storePreQuantBuffers(cache, qres, hkv, kv_len, n_blk_tot, init_cap_blk, s);
+
+    cache.k_mu = st.k_mu;
+    cache.vm = st.vm;
+    cache.vm_host_valid = false;
+    cache.hkv = hkv;
+    cache.blk_kv = true;
+    cache.dtype = q_dt;
+
+    return .{
+        .k_q = try cloneArrQsa(cache.kq_buf),
+        .k_s = try cloneArrQsa(cache.ks_buf),
+        .v_q = try cloneArrQsa(cache.vq_buf),
+        .vm = try cloneArrQsa(cache.vm),
+        .h_blk_stride = cache.cap_blk,
+    };
 }
 
 /// NAX INT8 QK + hoisted-Q + INT8 PV sparse flash-attention prefill.
@@ -2067,7 +3187,21 @@ fn qsaGatherSdpaPrefillI8Impl(
     paired_override: ?bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, paired_override, null, null, null, null, null, null, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, paired_override, null, null, null, null, null, null, null, s);
+}
+
+pub fn qsaGatherSdpaPrefillI8Cached(
+    q: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    scale: f32,
+    kv_cache: *KvPreQuantState,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, null, null, null, null, null, null, null, kv_cache, s);
 }
 
 fn qsaGatherSdpaPrefillI8K14Mode(
@@ -2081,7 +3215,7 @@ fn qsaGatherSdpaPrefillI8K14Mode(
     k14_mode_override: ?c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, null, null, null, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, null, null, null, null, s);
 }
 
 fn qsaGatherSdpaPrefillI8K14ModeNsg(
@@ -2096,7 +3230,7 @@ fn qsaGatherSdpaPrefillI8K14ModeNsg(
     k14_nsg_override: ?c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, k14_nsg_override, null, null, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, k14_nsg_override, null, null, null, s);
 }
 
 fn qsaGatherSdpaPrefillI8K14GridMode(
@@ -2111,7 +3245,7 @@ fn qsaGatherSdpaPrefillI8K14GridMode(
     k14_grid_mode_override: ?c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, null, k14_grid_mode_override, null, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, false, null, null, k14_mode_override, null, k14_grid_mode_override, null, null, s);
 }
 
 fn qsaGatherSdpaPrefillI8K21Mode(
@@ -2126,7 +3260,7 @@ fn qsaGatherSdpaPrefillI8K21Mode(
     k21_mode_override: ?c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, paired_override, null, k21_mode_override, null, null, null, null, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, paired_override, null, k21_mode_override, null, null, null, null, null, s);
 }
 
 fn qsaGatherSdpaPrefillI8K28(
@@ -2139,7 +3273,7 @@ fn qsaGatherSdpaPrefillI8K28(
     scale: f32,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, null, null, null, null, null, null, true, s);
+    return qsaGatherSdpaPrefillI8WithMode(q, k, v, blocks, offset, ratio, scale, null, null, null, null, null, null, true, null, s);
 }
 
 fn qsaGatherSdpaPrefillI8WithMode(
@@ -2157,6 +3291,7 @@ fn qsaGatherSdpaPrefillI8WithMode(
     k14_nsg_override: ?c_int,
     k14_grid_mode_override: ?c_int,
     k28_wide_override: ?bool,
+    kv_cache_opt: ?*KvPreQuantState,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (q.ctx == null or k.ctx == null or v.ctx == null or blocks.ctx == null) return error.InvalidArgument;
@@ -2191,7 +3326,7 @@ fn qsaGatherSdpaPrefillI8WithMode(
         _ = mlx.mlx_array_free(a);
     };
 
-    return qsaGatherSdpaPrefillI8Core(qp[0], qp[1], hq, hkv, seq_len, kv_len, kb, gqa, q_dt, k, v, blocks, offset, ratio, scale, paired_override, group4_override, k21_mode_override, k14_mode_override, k14_nsg_override, k14_grid_mode_override, k28_wide_override, s);
+    return qsaGatherSdpaPrefillI8Core(qp[0], qp[1], hq, hkv, seq_len, kv_len, kb, gqa, q_dt, k, v, blocks, offset, ratio, scale, paired_override, group4_override, k21_mode_override, k14_mode_override, k14_nsg_override, k14_grid_mode_override, k28_wide_override, kv_cache_opt, s);
 }
 
 /// Prequantized NAX INT8 QK + INT8 PV sparse flash-attention prefill accepting `q_q [1, hq, qL, 256] int8`
@@ -2205,6 +3340,36 @@ pub fn qsaGatherSdpaPrefillI8Prequant(
     offset: c_int,
     ratio: c_int,
     scale: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaGatherSdpaPrefillI8PrequantImpl(q_q, q_s, k, v, blocks, offset, ratio, scale, null, s);
+}
+
+pub fn qsaGatherSdpaPrefillI8PrequantCached(
+    q_q: mlx.mlx_array,
+    q_s: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    scale: f32,
+    kv_cache: *KvPreQuantState,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaGatherSdpaPrefillI8PrequantImpl(q_q, q_s, k, v, blocks, offset, ratio, scale, kv_cache, s);
+}
+
+fn qsaGatherSdpaPrefillI8PrequantImpl(
+    q_q: mlx.mlx_array,
+    q_s: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    blocks: mlx.mlx_array,
+    offset: c_int,
+    ratio: c_int,
+    scale: f32,
+    kv_cache_opt: ?*KvPreQuantState,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (q_q.ctx == null or q_s.ctx == null or k.ctx == null or v.ctx == null or blocks.ctx == null) return error.InvalidArgument;
@@ -2237,7 +3402,7 @@ pub fn qsaGatherSdpaPrefillI8Prequant(
         return error.InvalidArgument;
     }
 
-    return qsaGatherSdpaPrefillI8Core(q_q, q_s, hq, hkv, seq_len, kv_len, kb, gqa, kv_dt, k, v, blocks, offset, ratio, scale, null, null, null, null, null, null, null, s);
+    return qsaGatherSdpaPrefillI8Core(q_q, q_s, hq, hkv, seq_len, kv_len, kb, gqa, kv_dt, k, v, blocks, offset, ratio, scale, null, null, null, null, null, null, null, kv_cache_opt, s);
 }
 
 fn qsaGatherSdpaPrefillI8Core(
@@ -2263,6 +3428,7 @@ fn qsaGatherSdpaPrefillI8Core(
     k14_nsg_override: ?c_int,
     k14_grid_mode_override: ?c_int,
     k28_wide_override: ?bool,
+    kv_cache_opt: ?*KvPreQuantState,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     const qp = [2]mlx.mlx_array{ q_q, q_s };
@@ -2303,7 +3469,7 @@ fn qsaGatherSdpaPrefillI8Core(
     const blk_kv = (use_paired_nax and (k21_mode == 8 or k21_mode == 9 or k21_mode == 11 or k21_mode == 12 or k21_mode == 13 or k21_mode == 14 or k21_mode == 15)) or
         (!use_paired_nax and !use_group4_nax and !use_k28_wide and gqa <= 8 and (k14_mode == 11 or k14_mode == 12));
 
-    const kvp = try prepKvStatsAndQuantI8(k, v, hkv, kv_len, blk_kv, q_dt, s);
+    const kvp = try prepKvStatsAndQuantI8Cached(k, v, hkv, kv_len, offset, blk_kv, q_dt, kv_cache_opt, s);
     const k_q = kvp.k_q;
     defer _ = mlx.mlx_array_free(k_q);
     const k_s = kvp.k_s;
@@ -2315,7 +3481,7 @@ fn qsaGatherSdpaPrefillI8Core(
 
     const blk_in = if (kb > 0) blocks else getDummyBlocks();
     const scale_bits: i32 = @bitCast(scale);
-    const params_arr = makeI32Params(offset, ratio, kv_len, kb, scale_bits, 0);
+    const params_arr = makeI32Params8(offset, ratio, kv_len, kb, scale_bits, 0, kvp.h_blk_stride, 0);
     defer _ = mlx.mlx_array_free(params_arr);
 
     if (use_k28_wide) {
@@ -3820,6 +4986,265 @@ pub fn qsaGatherSdpaTreeExact(
     return out_arr;
 }
 
+pub const QsaTreeBatchLane = struct {
+    row_off: c_int,
+    q_len: c_int,
+    hist_k: ?mlx.mlx_array,
+    hist_v: ?mlx.mlx_array,
+    p0: c_int,
+    kb: c_int,
+    nb_blk_limit: c_int,
+    tree_mode: bool,
+};
+
+/// Batched sparse QSA gather+SDPA for multi-lane verify (`B = 1..16`, executed in `B_CAP = 4` chunks ->
+/// 1..4 chunks across 4..16 lanes) -> `[1, hq, m_tot, 256]` bf16.
+pub fn qsaGatherSdpaTreeBatch(
+    q_all: mlx.mlx_array,
+    new_k_all: mlx.mlx_array,
+    new_v_all: mlx.mlx_array,
+    blocks_all: mlx.mlx_array,
+    anc_mask_all: ?mlx.mlx_array,
+    lanes: []const QsaTreeBatchLane,
+    ratio: c_int,
+    scale: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
+    if (q_all.ctx == null or new_k_all.ctx == null or new_v_all.ctx == null or blocks_all.ctx == null) return error.InvalidArgument;
+    if (lanes.len == 0 or lanes.len > 16 or ratio <= 0) return error.InvalidShape;
+    if (mlx.mlx_array_ndim(q_all) != 4 or mlx.mlx_array_ndim(new_k_all) != 4 or
+        mlx.mlx_array_ndim(new_v_all) != 4 or mlx.mlx_array_ndim(blocks_all) != 3)
+    {
+        return error.InvalidShape;
+    }
+    const qs = mlx.getShape(q_all);
+    const nks = mlx.getShape(new_k_all);
+    const nvs = mlx.getShape(new_v_all);
+    const bs = mlx.getShape(blocks_all);
+    const hq = qs[1];
+    const hkv = nks[1];
+    const m_tot = qs[2];
+    const kb_stride = bs[2];
+    if (qs[0] != 1 or nks[0] != 1 or nvs[0] != 1 or bs[0] != 1) return error.InvalidShape;
+    if (qs[3] != QSA_HEAD_DIM or nks[3] != QSA_HEAD_DIM or nvs[3] != QSA_HEAD_DIM) return error.InvalidShape;
+    if (hkv <= 0 or nvs[1] != hkv or nks[2] != m_tot or nvs[2] != m_tot or bs[1] != m_tot or @rem(hq, hkv) != 0) {
+        return error.InvalidShape;
+    }
+    const gqa = @divExact(hq, hkv);
+    if (gqa > 32) return error.InvalidShape;
+    const q_dt = mlx.mlx_array_dtype(q_all);
+    if (q_dt != .bfloat16 or mlx.mlx_array_dtype(new_k_all) != .bfloat16 or mlx.mlx_array_dtype(new_v_all) != .bfloat16) {
+        return error.InvalidShape;
+    }
+
+    var blk_contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_contig);
+    try mlx.check(mlx.mlx_contiguous(&blk_contig, blocks_all, false, s));
+
+    var anc_dummy: mlx.mlx_array = .{ .ctx = null };
+    defer if (anc_dummy.ctx != null) {
+        _ = mlx.mlx_array_free(anc_dummy);
+    };
+    const anc_in: mlx.mlx_array = if (anc_mask_all) |am| am else blk_ad: {
+        const z: [16]u32 = @splat(0);
+        anc_dummy = mlx.mlx_array_new_data(&z, &[_]c_int{16}, 1, .uint32);
+        break :blk_ad anc_dummy;
+    };
+
+    var chunks: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (&chunks) |*ch| {
+        if (ch.ctx != null) _ = mlx.mlx_array_free(ch.*);
+    };
+    var n_chunks: usize = 0;
+
+    var c_start: usize = 0;
+    while (c_start < lanes.len) : (c_start += 4) {
+        const c_end = @min(c_start + 4, lanes.len);
+        const n_act: usize = c_end - c_start;
+        const chunk_row0 = lanes[c_start].row_off;
+        var m_chunk: c_int = 0;
+        var max_w_chunk: c_int = 1;
+        var meta_vals: [48]i32 = @splat(0);
+        var hks: [4]mlx.mlx_array = undefined;
+        var hvs: [4]mlx.mlx_array = undefined;
+
+        for (0..n_act) |bi| {
+            const l = lanes[c_start + bi];
+            if (l.q_len < 1 or l.q_len > 8 or l.p0 < 0 or l.kb < 0 or l.kb > kb_stride) return error.InvalidShape;
+            if (l.row_off != chunk_row0 + m_chunk) return error.InvalidShape;
+            const hk_use = if (l.p0 > 0) (l.hist_k orelse return error.InvalidArgument) else new_k_all;
+            const hv_use = if (l.p0 > 0) (l.hist_v orelse return error.InvalidArgument) else new_v_all;
+            if (l.p0 > 0 and (mlx.mlx_array_dtype(hk_use) != .bfloat16 or mlx.mlx_array_dtype(hv_use) != .bfloat16)) {
+                return error.InvalidShape;
+            }
+            hks[bi] = hk_use;
+            hvs[bi] = hv_use;
+            max_w_chunk = @max(max_w_chunk, l.q_len);
+
+            const mb = bi * 12;
+            meta_vals[mb + 0] = l.row_off;
+            meta_vals[mb + 1] = l.q_len;
+            meta_vals[mb + 2] = l.p0;
+            meta_vals[mb + 3] = l.nb_blk_limit;
+            meta_vals[mb + 4] = 0;
+            meta_vals[mb + 5] = 0;
+            meta_vals[mb + 6] = 0;
+            meta_vals[mb + 7] = 0;
+            meta_vals[mb + 8] = l.q_len;
+            meta_vals[mb + 9] = if (l.tree_mode) 1 else 0;
+            meta_vals[mb + 10] = l.kb;
+            m_chunk += l.q_len;
+        }
+        const ch: c_int = if (max_w_chunk == 1) 32 else 64;
+        var max_ns: c_int = 1;
+        for (0..n_act) |bi| {
+            const l = lanes[c_start + bi];
+            const complete_nb: c_int = @divTrunc(l.p0, ratio);
+            const extra_blks: c_int = if (l.nb_blk_limit > 0) @max(@as(c_int, 1), l.nb_blk_limit - complete_nb) else @divTrunc(l.q_len + ratio - 1, ratio);
+            const max_sel: c_int = @min(complete_nb + extra_blks, l.kb);
+            const max_l: c_int = max_sel * ratio + ratio + 16;
+            max_ns = @max(max_ns, @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch)));
+        }
+        if (max_ns > QSA_DECODE_MAX_NS) return error.TurboNaxBadShape;
+        for (n_act..4) |bi| {
+            hks[bi] = hks[0];
+            hvs[bi] = hvs[0];
+        }
+
+        const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{48}, 1, .int32);
+        defer _ = mlx.mlx_array_free(meta_arr);
+        const scale_bits: i32 = @bitCast(scale);
+        var scab_vals = [_]i32{
+            ratio,
+            scale_bits,
+            m_chunk,
+            kb_stride,
+            @intCast(n_act),
+            chunk_row0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        };
+        const scab_arr = mlx.mlx_array_new_data(&scab_vals, &[_]c_int{16}, 1, .int32);
+        defer _ = mlx.mlx_array_free(scab_arr);
+
+        _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+        const merge_kern = compileMetalKernel(
+            &g_kern_small_s_merge,
+            "tnx_qsa_small_s_merge",
+            &.{ "pacc", "pml" },
+            &.{"out"},
+            QSA_SRC_SMALL_S_MERGE,
+            QSA_HDR_STD,
+            false,
+        ) catch |err_k| {
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            return err_k;
+        };
+        const parts_kern = compileMetalKernel(
+            &g_kern_tree_dec_batch,
+            "tnx_qsa_tree_dec_batch",
+            &.{ "qb", "nkb", "nvb", "blkb", "ancb", "metab", "scab", "hk0", "hk1", "hk2", "hk3", "hv0", "hv1", "hv2", "hv3" },
+            &.{ "pacc", "pml" },
+            QSA_SRC_TREE_DEC_BATCH,
+            QSA_HDR_STD,
+            false,
+        ) catch |err_k| {
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            return err_k;
+        };
+        const key = TreeDecBatchCfgKey{ .hq = hq, .hkv = hkv, .gqa = gqa, .m_chunk = m_chunk, .ns = max_ns, .ch = ch, .dtype = q_dt };
+        const cfgs = g_cfg_tree_dec_batch.get(key) orelse blk_cfg: {
+            const p_cfg = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(p_cfg);
+                _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+            }
+            const pacc_sh = [_]c_int{ hq, m_chunk, max_ns, QSA_HEAD_DIM };
+            const pml_sh = [_]c_int{ hq, m_chunk, max_ns, 2 };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(p_cfg, &pacc_sh, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(p_cfg, &pml_sh, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(p_cfg, max_ns * gqa * 32, hkv, m_chunk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(p_cfg, gqa * 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(p_cfg, "T", q_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(p_cfg, "GQA", gqa));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(p_cfg, "CH", ch));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(p_cfg, "NS", max_ns));
+
+            const m_cfg = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(m_cfg);
+            const out_sh = [_]c_int{ 1, hq, m_chunk, QSA_HEAD_DIM };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(m_cfg, &out_sh, 4, q_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(m_cfg, QSA_HEAD_DIM, m_chunk, hq));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(m_cfg, QSA_HEAD_DIM, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(m_cfg, "T", q_dt));
+
+            try g_cfg_tree_dec_batch.put(key, .{ p_cfg, m_cfg });
+            break :blk_cfg .{ p_cfg, m_cfg };
+        };
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+        const p_in = [_]mlx.mlx_array{
+            q_all,
+            new_k_all,
+            new_v_all,
+            blk_contig,
+            anc_in,
+            meta_arr,
+            scab_arr,
+            hks[0],
+            hks[1],
+            hks[2],
+            hks[3],
+            hvs[0],
+            hvs[1],
+            hvs[2],
+            hvs[3],
+        };
+        const p_in_vec = mlx.mlx_vector_array_new_data(&p_in, p_in.len);
+        defer _ = mlx.mlx_vector_array_free(p_in_vec);
+        var p_out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(p_out_vec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&p_out_vec, parts_kern, p_in_vec, cfgs[0], s));
+        var pacc_arr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pacc_arr);
+        var pml_arr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pml_arr);
+        try mlx.check(mlx.mlx_vector_array_get(&pacc_arr, p_out_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&pml_arr, p_out_vec, 1));
+
+        const m_in = [_]mlx.mlx_array{ pacc_arr, pml_arr };
+        const m_in_vec = mlx.mlx_vector_array_new_data(&m_in, m_in.len);
+        defer _ = mlx.mlx_vector_array_free(m_in_vec);
+        var m_out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(m_out_vec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_out_vec, merge_kern, m_in_vec, cfgs[1], s));
+        chunks[n_chunks] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&chunks[n_chunks], m_out_vec, 0));
+        n_chunks += 1;
+    }
+
+    if (n_chunks == 1) {
+        const ret = chunks[0];
+        chunks[0] = .{ .ctx = null };
+        return ret;
+    }
+    const c_vec = mlx.mlx_vector_array_new_data(&chunks, n_chunks);
+    defer _ = mlx.mlx_vector_array_free(c_vec);
+    var merged = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(merged);
+    try mlx.check(mlx.mlx_concatenate_axis(&merged, c_vec, 2, s));
+    return merged;
+}
+
 // ── Parity Tests ──────────────────────────────────────────────────────────────
 
 fn testRandBf16(shape_sl: []const c_int, seed_val: u64, stream: mlx.mlx_stream) !mlx.mlx_array {
@@ -5197,9 +6622,9 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
                     .{ .name = "corr95", .blk = blk_c95_g4 },
                 };
                 for (cases_g4) |cs| {
-                    const out_k25 = try qsaGatherSdpaPrefillI8WithMode(q_g4, k_view, v_view, cs.blk, off_g4, ratio, scale, null, true, null, null, null, null, false, s);
+                    const out_k25 = try qsaGatherSdpaPrefillI8WithMode(q_g4, k_view, v_view, cs.blk, off_g4, ratio, scale, null, true, null, null, null, null, false, null, s);
                     defer _ = mlx.mlx_array_free(out_k25);
-                    const out_k14_g4 = try qsaGatherSdpaPrefillI8WithMode(q_g4, k_view, v_view, cs.blk, off_g4, ratio, scale, false, false, null, null, null, null, false, s);
+                    const out_k14_g4 = try qsaGatherSdpaPrefillI8WithMode(q_g4, k_view, v_view, cs.blk, off_g4, ratio, scale, false, false, null, null, null, null, false, null, s);
                     defer _ = mlx.mlx_array_free(out_k14_g4);
                     const cos_g4 = try cosineF32(alloc, out_k25, out_k14_g4, s);
                     if (cos_g4 < 0.9999) {
@@ -6416,6 +7841,432 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
             );
         }
     }
+    try runBatchVerifyParityTests(s);
+}
+
+pub fn runBatchVerifyParityTests(s: mlx.mlx_stream) !void {
+    const alloc = std.heap.page_allocator;
+    const ratio: c_int = 4;
+    const block_topk: c_int = 512;
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = QSA_HEAD_DIM;
+    const scale: f32 = 1.0 / 16.0;
+    const rope_dims: c_int = 64;
+    const rope_theta: f32 = 10_000_000.0;
+    const eps: f32 = 1e-6;
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+
+    const ikn = try testRandBf16(&[_]c_int{QSA_IDX_DIM}, 0xa01, s);
+    defer _ = mlx.mlx_array_free(ikn);
+
+    // Case A: B=3 heterogeneous (w={3,5,4}, htail={0,1,2}, n_extra={0,2,1}).
+    {
+        const n_lanes: usize = 3;
+        const ws = [_]c_int{ 3, 5, 4 };
+        const p0s = [_]c_int{ 2500, 2601, 2562 };
+        const n_htails = [_]c_int{ 0, 1, 2 };
+        const n_extras = [_]c_int{ 0, 2, 1 };
+        var row_offs: [n_lanes]c_int = undefined;
+        var m_tot: c_int = 0;
+        for (0..n_lanes) |k| {
+            row_offs[k] = m_tot;
+            m_tot += ws[k];
+        }
+
+        const q_idx_all = try testRandBf16(&[_]c_int{ 1, QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, 0xa10, s);
+        defer _ = mlx.mlx_array_free(q_idx_all);
+        const kraw_all = try testRandBf16(&[_]c_int{ 1, m_tot, QSA_IDX_DIM }, 0xa11, s);
+        defer _ = mlx.mlx_array_free(kraw_all);
+        const q_sdpa_all = try testRandBf16(&[_]c_int{ 1, hq, m_tot, hd }, 0xa12, s);
+        defer _ = mlx.mlx_array_free(q_sdpa_all);
+        const nk_all = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xa13, s);
+        defer _ = mlx.mlx_array_free(nk_all);
+        const nv_all = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xa14, s);
+        defer _ = mlx.mlx_array_free(nv_all);
+
+        var pools: [n_lanes]mlx.mlx_array = undefined;
+        var tails: [n_lanes]?mlx.mlx_array = @splat(null);
+        var gids: [n_lanes]?mlx.mlx_array = @splat(null);
+        var vflags: [n_lanes]?mlx.mlx_array = @splat(null);
+        var hks: [n_lanes]mlx.mlx_array = undefined;
+        var hvs: [n_lanes]mlx.mlx_array = undefined;
+        var hk_views: [n_lanes]mlx.mlx_array = undefined;
+        var hv_views: [n_lanes]mlx.mlx_array = undefined;
+        defer for (0..n_lanes) |k| {
+            _ = mlx.mlx_array_free(pools[k]);
+            if (tails[k]) |t| _ = mlx.mlx_array_free(t);
+            if (gids[k]) |g| _ = mlx.mlx_array_free(g);
+            if (vflags[k]) |v| _ = mlx.mlx_array_free(v);
+            _ = mlx.mlx_array_free(hks[k]);
+            _ = mlx.mlx_array_free(hvs[k]);
+            _ = mlx.mlx_array_free(hk_views[k]);
+            _ = mlx.mlx_array_free(hv_views[k]);
+        };
+
+        var sc_lanes: [n_lanes]QsaScoreBatchLane = undefined;
+        var sel_lanes: [n_lanes]QsaSelectBatchLane = undefined;
+        var tr_lanes: [n_lanes]QsaTreeBatchLane = undefined;
+
+        for (0..n_lanes) |k| {
+            const nb_h = @divTrunc(p0s[k], ratio);
+            pools[k] = try testRandBf16(&[_]c_int{ 1, nb_h + 16, QSA_IDX_DIM }, @intCast(0xb00 + k * 10), s);
+            var pool_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pool_sl);
+            try mlx.check(mlx.mlx_slice(&pool_sl, pools[k], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, nb_h, QSA_IDX_DIM }, 3, &st3, 3, s));
+            _ = mlx.mlx_array_free(pools[k]);
+            pools[k] = pool_sl;
+            pool_sl = .{ .ctx = null };
+
+            if (n_htails[k] > 0) {
+                tails[k] = try testRandBf16(&[_]c_int{ 1, n_htails[k], QSA_IDX_DIM }, @intCast(0xb01 + k * 10), s);
+            }
+            if (n_extras[k] > 0) {
+                var gb: [8 * 16 * 4]i32 = @splat(0);
+                var vb: [8 * 16]i32 = @splat(0);
+                for (0..@intCast(n_extras[k])) |bi| {
+                    for (0..@intCast(ws[k])) |r| {
+                        const vi = bi * @as(usize, @intCast(ws[k])) + r;
+                        vb[vi] = if ((n_htails[k] + @as(c_int, @intCast(r)) + 1) >= @as(c_int, @intCast((bi + 1) * 4))) 1 else 0;
+                        for (0..4) |j| {
+                            const pos_i = @as(c_int, @intCast(bi * 4 + j));
+                            gb[vi * 4 + j] = @min(pos_i, n_htails[k] + @as(c_int, @intCast(r)));
+                        }
+                    }
+                }
+                gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{n_extras[k] * ws[k] * 4}, 1, .int32);
+                vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{n_extras[k] * ws[k]}, 1, .int32);
+            }
+            const cap_k = p0s[k] + 256;
+            hks[k] = try testRandBf16(&[_]c_int{ 1, hkv, cap_k, hd }, @intCast(0xb02 + k * 10), s);
+            hvs[k] = try testRandBf16(&[_]c_int{ 1, hkv, cap_k, hd }, @intCast(0xb03 + k * 10), s);
+            hk_views[k] = try sliceKvTo(hks[k], p0s[k], s);
+            hv_views[k] = try sliceKvTo(hvs[k], p0s[k], s);
+
+            sc_lanes[k] = .{
+                .row_off = row_offs[k],
+                .n_q = ws[k],
+                .pooled_k = pools[k],
+                .tail_opt = tails[k],
+                .gather_ids = gids[k],
+                .vis_flags = vflags[k],
+                .nb_hist = nb_h,
+                .n_extra = n_extras[k],
+                .n_htail = n_htails[k],
+                .abs_blk0 = nb_h * ratio,
+            };
+            sel_lanes[k] = .{
+                .row_off = row_offs[k],
+                .n_q = ws[k],
+                .nb = nb_h + n_extras[k],
+                .offset = (nb_h + n_extras[k]) * ratio,
+            };
+            tr_lanes[k] = .{
+                .row_off = row_offs[k],
+                .q_len = ws[k],
+                .hist_k = hk_views[k],
+                .hist_v = hv_views[k],
+                .p0 = p0s[k],
+                .kb = @min(nb_h + n_extras[k], block_topk),
+                .nb_blk_limit = if (n_extras[k] > 0) nb_h + n_extras[k] else 0,
+                .tree_mode = false,
+            };
+        }
+
+        const sc_bat = try qsaScoreDecodeWithExtraBatch(q_idx_all, kraw_all, ikn, &sc_lanes, ratio, rope_dims, rope_theta, eps, s);
+        defer _ = mlx.mlx_array_free(sc_bat);
+        const blk_bat = try qsaSelectTopBlocksBatch(sc_bat, &sel_lanes, ratio, block_topk, m_tot, s);
+        defer _ = mlx.mlx_array_free(blk_bat);
+        const out_bat = try qsaGatherSdpaTreeBatch(q_sdpa_all, nk_all, nv_all, blk_bat, null, &tr_lanes, ratio, scale, s);
+        defer _ = mlx.mlx_array_free(out_bat);
+
+        var anc_buf: [16]u32 = @splat(0);
+        for (0..n_lanes) |k| {
+            const beg = row_offs[k];
+            const end = beg + ws[k];
+            tr_lanes[k].tree_mode = true;
+            for (0..@intCast(ws[k])) |r| {
+                anc_buf[@as(usize, @intCast(beg)) + r] = (@as(u32, 1) << @intCast(r + 1)) - 1;
+            }
+            var q_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_k);
+            try mlx.check(mlx.mlx_slice(&q_k, q_idx_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, QSA_IDX_HEADS, end, QSA_IDX_DIM }, 4, &st4, 4, s));
+            var kr_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kr_k);
+            try mlx.check(mlx.mlx_slice(&kr_k, kraw_all, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, QSA_IDX_DIM }, 3, &st3, 3, s));
+            const nb_h = @divTrunc(p0s[k], ratio);
+            const ref_sc = if (n_extras[k] > 0)
+                try qsaScoreDecodeWithExtra(q_k, pools[k], tails[k], kr_k, ikn, gids[k].?, vflags[k].?, ws[k], nb_h, n_extras[k], ratio, n_htails[k], rope_dims, nb_h * ratio, rope_theta, eps, s)
+            else
+                try qsaScoreFused(q_k, pools[k], s);
+            defer _ = mlx.mlx_array_free(ref_sc);
+            const ref_blk = try qsaSelectTopBlocks(ref_sc, (nb_h + n_extras[k]) * ratio, ws[k], nb_h + n_extras[k], ratio, block_topk, s);
+            defer _ = mlx.mlx_array_free(ref_blk);
+
+            var qs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qs_k);
+            try mlx.check(mlx.mlx_slice(&qs_k, q_sdpa_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            var nks_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nks_k);
+            try mlx.check(mlx.mlx_slice(&nks_k, nk_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var nvs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nvs_k);
+            try mlx.check(mlx.mlx_slice(&nvs_k, nv_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            const ref_out = try qsaGatherSdpaTreeExact(qs_k, hk_views[k], hv_views[k], nks_k, nvs_k, ref_blk, null, p0s[k], ratio, scale, 0, s);
+            defer _ = mlx.mlx_array_free(ref_out);
+
+            var got_sc_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_sc_sl);
+            try mlx.check(mlx.mlx_slice(&got_sc_sl, sc_bat, &[_]c_int{ @intCast(k), 0, 0 }, 3, &[_]c_int{ @intCast(k + 1), ws[k], nb_h + n_extras[k] }, 3, &st3, 3, s));
+            {
+                const gs_h = try readHostF32(alloc, got_sc_sl, s);
+                defer alloc.free(gs_h);
+                const rs_h = try readHostF32(alloc, ref_sc, s);
+                defer alloc.free(rs_h);
+                try std.testing.expectEqual(rs_h.len, gs_h.len);
+                for (gs_h, rs_h, 0..) |g_val, r_val, elem_idx| {
+                    if (std.math.isNegativeInf(g_val) and std.math.isNegativeInf(r_val)) continue;
+                    if (!std.math.isFinite(g_val) or !std.math.isFinite(r_val)) {
+                        std.debug.print("qsaBatchScore nonfinite k={d} idx={d}/{d}: got={d} ref={d}\n", .{ k, elem_idx, gs_h.len, g_val, r_val });
+                        return error.ParityNonFinite;
+                    }
+                    if (g_val != r_val) {
+                        std.debug.print("qsaBatchScore mismatch k={d} idx={d}/{d}: got={d} ref={d}\n", .{ k, elem_idx, gs_h.len, g_val, r_val });
+                        return error.ParityToleranceExceeded;
+                    }
+                }
+            }
+
+            var got_blk_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_blk_sl);
+            try mlx.check(mlx.mlx_slice(&got_blk_sl, blk_bat, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, block_topk }, 3, &st3, 3, s));
+            const gb_h = try readHostI32(alloc, got_blk_sl, s);
+            defer alloc.free(gb_h);
+            const rb_h = try readHostI32(alloc, ref_blk, s);
+            defer alloc.free(rb_h);
+            try std.testing.expectEqualSlices(i32, rb_h, gb_h);
+
+            var got_out_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_out_sl);
+            try mlx.check(mlx.mlx_slice(&got_out_sl, out_bat, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            try expectF32Close(alloc, got_out_sl, ref_out, 0.0, 0.0, s);
+        }
+
+        // Tree mode B=3 check + B=6 multi-chunk SDPA check.
+        const anc_arr = mlx.mlx_array_new_data(&anc_buf, &[_]c_int{m_tot}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(anc_arr);
+        const out_tree_bat = try qsaGatherSdpaTreeBatch(q_sdpa_all, nk_all, nv_all, blk_bat, anc_arr, &tr_lanes, ratio, scale, s);
+        defer _ = mlx.mlx_array_free(out_tree_bat);
+        for (0..n_lanes) |k| {
+            const beg = row_offs[k];
+            const end = beg + ws[k];
+            var qs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qs_k);
+            try mlx.check(mlx.mlx_slice(&qs_k, q_sdpa_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            var nks_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nks_k);
+            try mlx.check(mlx.mlx_slice(&nks_k, nk_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var nvs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nvs_k);
+            try mlx.check(mlx.mlx_slice(&nvs_k, nv_all, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var bl_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bl_k);
+            try mlx.check(mlx.mlx_slice(&bl_k, blk_bat, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, block_topk }, 3, &st3, 3, s));
+            const anc_k = mlx.mlx_array_new_data(&anc_buf[@intCast(beg)], &[_]c_int{ws[k]}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(anc_k);
+            const ref_tr = try qsaGatherSdpaTreeExact(qs_k, hk_views[k], hv_views[k], nks_k, nvs_k, bl_k, anc_k, p0s[k], ratio, scale, tr_lanes[k].nb_blk_limit, s);
+            defer _ = mlx.mlx_array_free(ref_tr);
+            var got_tr_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_tr_sl);
+            try mlx.check(mlx.mlx_slice(&got_tr_sl, out_tree_bat, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            try expectF32Close(alloc, got_tr_sl, ref_tr, 0.0, 0.0, s);
+        }
+        std.debug.print("gpu-nax qsa batch verify parity (B=3 linear+tree heterogeneous): max_diff=0.0 -> ok\n", .{});
+    }
+
+    // Case B: B=6 (exercises 2 chunks in qsaGatherSdpaTreeBatch and 6-lane score/select).
+    {
+        const n_lanes: usize = 6;
+        const m_tot: c_int = 12;
+        const q_idx_6 = try testRandBf16(&[_]c_int{ 1, QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, 0xc10, s);
+        defer _ = mlx.mlx_array_free(q_idx_6);
+        const kraw_6 = try testRandBf16(&[_]c_int{ 1, m_tot, QSA_IDX_DIM }, 0xc11, s);
+        defer _ = mlx.mlx_array_free(kraw_6);
+        const q_sdpa_6 = try testRandBf16(&[_]c_int{ 1, hq, m_tot, hd }, 0xc12, s);
+        defer _ = mlx.mlx_array_free(q_sdpa_6);
+        const nk_6 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xc13, s);
+        defer _ = mlx.mlx_array_free(nk_6);
+        const nv_6 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xc14, s);
+        defer _ = mlx.mlx_array_free(nv_6);
+
+        var pools: [n_lanes]mlx.mlx_array = undefined;
+        var gids: [n_lanes]mlx.mlx_array = undefined;
+        var vflags: [n_lanes]mlx.mlx_array = undefined;
+        var hks: [n_lanes]mlx.mlx_array = undefined;
+        var hvs: [n_lanes]mlx.mlx_array = undefined;
+        defer for (0..n_lanes) |k| {
+            _ = mlx.mlx_array_free(pools[k]);
+            _ = mlx.mlx_array_free(gids[k]);
+            _ = mlx.mlx_array_free(vflags[k]);
+            _ = mlx.mlx_array_free(hks[k]);
+            _ = mlx.mlx_array_free(hvs[k]);
+        };
+        var sc_lanes: [n_lanes]QsaScoreBatchLane = undefined;
+        var sel_lanes: [n_lanes]QsaSelectBatchLane = undefined;
+        var tr_lanes: [n_lanes]QsaTreeBatchLane = undefined;
+        for (0..n_lanes) |k| {
+            const nb_h: c_int = 600 + @as(c_int, @intCast(k)) * 10;
+            const p0 = nb_h * ratio;
+            pools[k] = try testRandBf16(&[_]c_int{ 1, nb_h, QSA_IDX_DIM }, @intCast(0xd00 + k), s);
+            const gb = [_]i32{ 0, 1, 0, 0, 0, 1, 0, 0 };
+            const vb = [_]i32{ 0, 0 };
+            gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{8}, 1, .int32);
+            vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{2}, 1, .int32);
+            hks[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xd20 + k), s);
+            hvs[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xd40 + k), s);
+            sc_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .pooled_k = pools[k], .tail_opt = null, .gather_ids = gids[k], .vis_flags = vflags[k], .nb_hist = nb_h, .n_extra = 1, .n_htail = 0, .abs_blk0 = p0 };
+            sel_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .nb = nb_h + 1, .offset = (nb_h + 1) * ratio };
+            tr_lanes[k] = .{ .row_off = @intCast(k * 2), .q_len = 2, .hist_k = hks[k], .hist_v = hvs[k], .p0 = p0, .kb = block_topk, .nb_blk_limit = 0, .tree_mode = false };
+        }
+        const sc_bat = try qsaScoreDecodeWithExtraBatch(q_idx_6, kraw_6, ikn, &sc_lanes, ratio, rope_dims, rope_theta, eps, s);
+        defer _ = mlx.mlx_array_free(sc_bat);
+        const blk_bat = try qsaSelectTopBlocksBatch(sc_bat, &sel_lanes, ratio, block_topk, m_tot, s);
+        defer _ = mlx.mlx_array_free(blk_bat);
+        const out_bat = try qsaGatherSdpaTreeBatch(q_sdpa_6, nk_6, nv_6, blk_bat, null, &tr_lanes, ratio, scale, s);
+        defer _ = mlx.mlx_array_free(out_bat);
+
+        for ([_]usize{ 0, 4, 5 }) |k| {
+            const beg: c_int = @intCast(k * 2);
+            const end: c_int = beg + 2;
+            const nb_h = sc_lanes[k].nb_hist;
+            var qs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qs_k);
+            try mlx.check(mlx.mlx_slice(&qs_k, q_sdpa_6, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            var nks_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nks_k);
+            try mlx.check(mlx.mlx_slice(&nks_k, nk_6, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var nvs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nvs_k);
+            try mlx.check(mlx.mlx_slice(&nvs_k, nv_6, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var bl_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bl_k);
+            try mlx.check(mlx.mlx_slice(&bl_k, blk_bat, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, block_topk }, 3, &st3, 3, s));
+            const ref_6 = try qsaGatherSdpaTreeExact(qs_k, hks[k], hvs[k], nks_k, nvs_k, bl_k, null, nb_h * ratio, ratio, scale, 0, s);
+            defer _ = mlx.mlx_array_free(ref_6);
+            var got_6 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_6);
+            try mlx.check(mlx.mlx_slice(&got_6, out_bat, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            try expectF32Close(alloc, got_6, ref_6, 0.0, 0.0, s);
+        }
+        std.debug.print("gpu-nax qsa batch verify parity (B=6 2-chunk): max_diff=0.0 -> ok\n", .{});
+    }
+
+    // Case C: B=10 (exercises 3 chunks in qsaGatherSdpaTreeBatch and 2x 8-lane score/select chunks).
+    {
+        const n_lanes: usize = 10;
+        const m_tot: c_int = 20;
+        const q_idx_10 = try testRandBf16(&[_]c_int{ 1, QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, 0xe10, s);
+        defer _ = mlx.mlx_array_free(q_idx_10);
+        const kraw_10 = try testRandBf16(&[_]c_int{ 1, m_tot, QSA_IDX_DIM }, 0xe11, s);
+        defer _ = mlx.mlx_array_free(kraw_10);
+        const q_sdpa_10 = try testRandBf16(&[_]c_int{ 1, hq, m_tot, hd }, 0xe12, s);
+        defer _ = mlx.mlx_array_free(q_sdpa_10);
+        const nk_10 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xe13, s);
+        defer _ = mlx.mlx_array_free(nk_10);
+        const nv_10 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xe14, s);
+        defer _ = mlx.mlx_array_free(nv_10);
+
+        var pools: [n_lanes]mlx.mlx_array = undefined;
+        var gids: [n_lanes]mlx.mlx_array = undefined;
+        var vflags: [n_lanes]mlx.mlx_array = undefined;
+        var hks: [n_lanes]mlx.mlx_array = undefined;
+        var hvs: [n_lanes]mlx.mlx_array = undefined;
+        defer for (0..n_lanes) |k| {
+            _ = mlx.mlx_array_free(pools[k]);
+            _ = mlx.mlx_array_free(gids[k]);
+            _ = mlx.mlx_array_free(vflags[k]);
+            _ = mlx.mlx_array_free(hks[k]);
+            _ = mlx.mlx_array_free(hvs[k]);
+        };
+        var sc_lanes: [n_lanes]QsaScoreBatchLane = undefined;
+        var sel_lanes: [n_lanes]QsaSelectBatchLane = undefined;
+        var tr_lanes: [n_lanes]QsaTreeBatchLane = undefined;
+        for (0..n_lanes) |k| {
+            const nb_h: c_int = 520 + @as(c_int, @intCast(k)) * 8;
+            const p0 = nb_h * ratio;
+            pools[k] = try testRandBf16(&[_]c_int{ 1, nb_h, QSA_IDX_DIM }, @intCast(0xf00 + k), s);
+            const gb = [_]i32{ 0, 1, 0, 0, 0, 1, 0, 0 };
+            const vb = [_]i32{ 0, 0 };
+            gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{8}, 1, .int32);
+            vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{2}, 1, .int32);
+            hks[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xf20 + k), s);
+            hvs[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xf40 + k), s);
+            sc_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .pooled_k = pools[k], .tail_opt = null, .gather_ids = gids[k], .vis_flags = vflags[k], .nb_hist = nb_h, .n_extra = 1, .n_htail = 0, .abs_blk0 = p0 };
+            sel_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .nb = nb_h + 1, .offset = (nb_h + 1) * ratio };
+            tr_lanes[k] = .{ .row_off = @intCast(k * 2), .q_len = 2, .hist_k = hks[k], .hist_v = hvs[k], .p0 = p0, .kb = block_topk, .nb_blk_limit = 0, .tree_mode = false };
+        }
+        var blk_chunks: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (&blk_chunks) |*bc| {
+            if (bc.ctx != null) _ = mlx.mlx_array_free(bc.*);
+        };
+        var ch_idx: usize = 0;
+        var c0: usize = 0;
+        while (c0 < n_lanes) : (c0 += 8) {
+            const c1 = @min(c0 + 8, n_lanes);
+            const row0 = sel_lanes[c0].row_off;
+            var sel_sub: [8]QsaSelectBatchLane = undefined;
+            var ch_m: c_int = 0;
+            for (0..c1 - c0) |bi| {
+                sel_sub[bi] = sel_lanes[c0 + bi];
+                sel_sub[bi].row_off -= row0;
+                ch_m += sel_sub[bi].n_q;
+            }
+            const sc_c = try qsaScoreDecodeWithExtraBatch(q_idx_10, kraw_10, ikn, sc_lanes[c0..c1], ratio, rope_dims, rope_theta, eps, s);
+            defer _ = mlx.mlx_array_free(sc_c);
+            blk_chunks[ch_idx] = try qsaSelectTopBlocksBatch(sc_c, sel_sub[0 .. c1 - c0], ratio, block_topk, ch_m, s);
+            ch_idx += 1;
+        }
+        const blk_vec = mlx.mlx_vector_array_new_data(&blk_chunks, ch_idx);
+        defer _ = mlx.mlx_vector_array_free(blk_vec);
+        var blk_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_all);
+        try mlx.check(mlx.mlx_concatenate_axis(&blk_all, blk_vec, 1, s));
+
+        const out_10 = try qsaGatherSdpaTreeBatch(q_sdpa_10, nk_10, nv_10, blk_all, null, &tr_lanes, ratio, scale, s);
+        defer _ = mlx.mlx_array_free(out_10);
+
+        for ([_]usize{ 0, 7, 8, 9 }) |k| {
+            const beg: c_int = @intCast(k * 2);
+            const end: c_int = beg + 2;
+            const nb_h = sc_lanes[k].nb_hist;
+            var qs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qs_k);
+            try mlx.check(mlx.mlx_slice(&qs_k, q_sdpa_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            var nks_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nks_k);
+            try mlx.check(mlx.mlx_slice(&nks_k, nk_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var nvs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nvs_k);
+            try mlx.check(mlx.mlx_slice(&nvs_k, nv_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var bl_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bl_k);
+            try mlx.check(mlx.mlx_slice(&bl_k, blk_all, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, block_topk }, 3, &st3, 3, s));
+            const ref_10 = try qsaGatherSdpaTreeExact(qs_k, hks[k], hvs[k], nks_k, nvs_k, bl_k, null, nb_h * ratio, ratio, scale, 0, s);
+            defer _ = mlx.mlx_array_free(ref_10);
+            var got_10 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_10);
+            try mlx.check(mlx.mlx_slice(&got_10, out_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            try expectF32Close(alloc, got_10, ref_10, 0.0, 0.0, s);
+        }
+        std.debug.print("gpu-nax qsa batch verify parity (B=10 3-chunk): max_diff=0.0 -> ok\n", .{});
+    }
+}
+
+test "gpu-nax: qsa batch verify parity" {
+    mlx.installErrorHandler();
+    if (mlx.noGpuBackend() or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    try runBatchVerifyParityTests(mlx.gpuStream());
 }
 
 test "gpu-nax: qsa parity" {

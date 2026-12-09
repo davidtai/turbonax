@@ -1,4 +1,4 @@
-// turbonax_hint8_w8a16_b256: M=1..16 hardware NAX W8A16 GEMV for I8-H256-B256F
+// turbonax_hint8_w8a16_b256: M=1..32 (pre-rotated) / M=1..16 (rot-x) hardware NAX W8A16 GEMV for I8-H256-B256F
 // (pre-rotated bfloat16 activations x int8 weights, 256-element K-blocks with f32 scales ws [K/256, N]).
 //
 // Uses 1-SG 16x32x256 `matmul2d(..., transpose_right=true, relaxed=false, multiply)`
@@ -17,7 +17,7 @@
 //   int N_SPLIT0, N_SPLIT1 (when W8A16_MULTI3 == 1; multiples of 32, 0 < N_SPLIT0 <= N_SPLIT1 <= N).
 //   dtype XT, int MAX_M    (when W8A16_ROT_X == 1; MAX_M is 4 or 8).
 //
-// Grid: (ceil(N / (32 * CB_PER_TG)) * 128, 1, 1), threadgroup: (128, 1, 1).
+// Grid: (ceil(N / (32 * CB_PER_TG)) * 128, ceil(M / 16), 1) when W8A16_ROT_X == 0 (else y = 1), threadgroup: (128, 1, 1).
 // Compiled with src/mpp.metal (+ sign_lut header when W8A16_ROT_X == 1).
 
 #ifndef W8A16_ROT_X
@@ -82,6 +82,12 @@ const int tg_col0 = tg_x * (32 * CB_PER_TG);
 if (tg_col0 >= N) return;
 #if W8A16_ROT_X
 if (M <= 0 || M > MAX_M) return;
+const int m0 = 0;
+const int m_tile = M;
+#else
+const int m0 = int(threadgroup_position_in_grid.y) * 16;
+const int m_tile = min(16, M - m0);
+if (m_tile <= 0) return;
 #endif
 
 const uint sg = simdgroup_index_in_threadgroup;
@@ -120,8 +126,8 @@ tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tA0(
     array<int32_t, 2>({1, SG_X_STRIDE}));
 #else
 tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA0(
-    (device bfloat*)x_ptr,
-    dextents<int32_t, 2>(FG, M),
+    (device bfloat*)x_ptr + size_t(m0) * size_t(K),
+    dextents<int32_t, 2>(FG, m_tile),
     array<int32_t, 2>({1, K}));
 #endif
 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB0(
@@ -183,8 +189,8 @@ if (n_live > 0) {
         array<int32_t, 2>({1, SG_X_STRIDE}));
 #else
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
-        (device bfloat*)x_ptr + size_t(k_begin),
-        dextents<int32_t, 2>(FG, M),
+        (device bfloat*)x_ptr + size_t(m0) * size_t(K) + size_t(k_begin),
+        dextents<int32_t, 2>(FG, m_tile),
         array<int32_t, 2>({1, K}));
 #endif
     tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
@@ -232,15 +238,15 @@ if (n_live == 0) return;
 
 if (over) {
   TNX_FOR_HELD(ct_c, idx_, row_, col_) {
-    if (row_ < M && col0 + col_ < N) {
-      y[size_t(row_) * size_t(N) + size_t(col0 + col_)] = T(TNX_NAN);
+    if (row_ < m_tile && col0 + col_ < N) {
+      y[size_t(m0 + row_) * size_t(N) + size_t(col0 + col_)] = T(TNX_NAN);
     }
   }
 } else {
 #pragma clang loop unroll(full)
   TNX_FOR_HELD_IN(hm, 16, ct_c, idx_, row_, col_) {
-    if (row_ < M && col0 + col_ < N) {
-      y[size_t(row_) * size_t(N) + size_t(col0 + col_)] = T(acc[idx_]);
+    if (row_ < m_tile && col0 + col_ < N) {
+      y[size_t(m0 + row_) * size_t(N) + size_t(col0 + col_)] = T(acc[idx_]);
     }
   }
 }
