@@ -47,9 +47,31 @@ pub const w8a8 = @import("w8a8/w8a8.zig");
 pub const RQ_HEADER = w8a8.RQ_HEADER;
 /// Native HINT8 decode GEMV (`M = 1..16`, unquantized activations x int8 weights) (src/w8a8/hint8_gemv.zig).
 pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
+/// The Qwen4 HINT8 decode entry points `hint8_gemv` does not hold: the pipelined and fused GEMVs, the LM-head GEMVs
+/// with their argmax and top-k (HINT8, Q4-G64, Q2-G64), the affine Q4-G64 GEMV, the hardware W8A16 GEMV, and the
+/// block-major B256F and fused narrow int8 GEMMs (src/w8a8/hint8_decode.zig).
+pub const hint8_decode = @import("w8a8/hint8_decode.zig");
 /// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
 /// pass (src/w8a8/hint8_convert.zig).
 pub const hint8_convert = @import("w8a8/hint8_convert.zig");
+/// HINT8 3D MoE kernels: the prefill cooperative NAX GEMM and the decode gather-GEMV (src/w8a8/hint8_moe.zig).
+pub const hint8_moe = @import("w8a8/hint8_moe.zig");
+/// Fused BF16 3D MoE decode gather-GEMV kernels (`M = 1..4`, Stage 1 + SwiGLU and the Stage 2 weighted sum)
+/// (src/w8a8/bf16_moe.zig).
+pub const bf16_moe = @import("w8a8/bf16_moe.zig");
+/// Fused HINT8 MoE prefill (Stage 1 SwiGLU + H256 quantizer, Stage 2 scatter-reduce) and the multi-row decode GEMVs
+/// (src/w8a8/hint8_moe_fused.zig).
+pub const hint8_moe_fused = @import("w8a8/hint8_moe_fused.zig");
+/// The hardware NAX W8A16 GEMV over `I8-H256-B256F` weights (`M = 1..16`) (src/w8a8/hint8_w8a16_b256.zig).
+pub const hint8_w8a16_b256 = @import("w8a8/hint8_w8a16_b256.zig");
+/// HINT4L 4-bit LUT MoE kernels (`L4G16`, `L4G16-M8`, `L4G32`) (src/hint4l/).
+pub const hint4l = @import("hint4l/hint4l.zig");
+/// Qwen4's fused kernels: the 4-stream hyper-connections, the GDN and attention H256 epilogues, the per-layer
+/// embedding and the GDN chunked prefill (src/qwen4/).
+pub const qwen4 = @import("qwen4/qwen4.zig");
+/// Query-sparse attention (QSA): the fused block score, the radix top-k select, and the sparse prefill and decode
+/// gather SDPA (src/attention/qsa.zig).
+pub const qsa = @import("attention/qsa.zig");
 /// The `hint8-rf` pack (README "The hint8-rf pack"), MLX-free: its reader (`rf`), safetensors files (`files`), writer
 /// (`writer`) and the retrofit sources' dequantize (`retrofit`) (src/pack/).
 pub const pack = struct {
@@ -303,10 +325,96 @@ fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
 
 // ── the block folds ──
 
+var g_w17h_tune_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
+var g_w17h_ovr_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var g_w17h_ovr_mu: std.c.pthread_mutex_t = .{};
+var g_w17h_ovr: tune.ShapeOverrides = .{};
+
+/// `TNX_GEMM_W17H_TUNE`: unset or 0 (no preset), or preset 1..4 (w17hPreset). Any other value is refused by name.
+fn w17hTuneMode() u8 {
+    const cached = g_w17h_tune_mode.load(.acquire);
+    if (cached != 255) return cached;
+    var parsed: u8 = 0;
+    if (std.c.getenv("TNX_GEMM_W17H_TUNE")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (val.len == 1 and val[0] >= '0' and val[0] <= '4') {
+            parsed = val[0] - '0';
+        } else {
+            std.debug.panic("turbonax: refused: TNX_GEMM_W17H_TUNE=\"{s}\" is not 0, 1, 2, 3 or 4\n", .{val});
+        }
+    }
+    g_w17h_tune_mode.store(parsed, .release);
+    return parsed;
+}
+
+/// The `TNX_GEMM_W17H_OVR` tile for an N x K call (tune.parseShapeOverrides), read once. A spec it cannot take is
+/// refused by name at the first block GEMM (the load's warm-up), never skipped.
+fn w17hOverride(n: c_int, k: c_int) ?Config {
+    if (g_w17h_ovr_state.load(.acquire) == 0) {
+        _ = std.c.pthread_mutex_lock(&g_w17h_ovr_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_w17h_ovr_mu);
+        if (g_w17h_ovr_state.load(.monotonic) == 0) {
+            if (std.c.getenv("TNX_GEMM_W17H_OVR")) |ptr| {
+                const raw = std.mem.span(ptr);
+                if (tune.parseShapeOverrides(raw, &g_w17h_ovr)) |why| {
+                    std.debug.panic("turbonax: refused: TNX_GEMM_W17H_OVR=\"{s}\": {s}\n", .{ raw, why });
+                }
+            }
+            g_w17h_ovr_state.store(1, .release);
+        }
+    }
+    return g_w17h_ovr.get(n, k);
+}
+
+fn w17hPreset(mode: u8, m: c_int, n: c_int, k: c_int) ?Config {
+    if (mode == 0) return null;
+    const swz_hi: c_int = if (mode == 3 and m >= 12288) 4 else 3;
+    if (mode <= 3) {
+        if (n == 12288 and k == 2048 and m >= 12288) {
+            return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+        }
+        if (n == 2048 and k == 512) {
+            return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = swz_hi, .two = true };
+        }
+        if (mode >= 2) {
+            if ((n == 9856 and k == 2048) or (n == 10240 and k == 1024)) {
+                return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = swz_hi, .two = true };
+            }
+        }
+        if (mode == 3 and m >= 12288) {
+            if (n == 2048 and k == 4096) {
+                return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = false };
+            }
+            if (n == 1024 and k == 2048) {
+                return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+            }
+        }
+        return null;
+    }
+    if (mode == 4) {
+        if ((n == 12288 and k == 2048) or (n == 9856 and k == 2048) or (n == 10240 and k == 1024)) {
+            return .{ .mode = 2, .bm = 128, .bn = 128, .nsg = 16, .swz = 3, .two = true };
+        }
+        if (n == 2048 and k == 512) {
+            return .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true };
+        }
+        if (n == 2048 and k == 4096) {
+            return .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 4, .two = true };
+        }
+    }
+    return null;
+}
+
 /// The config `gemmI8Block` takes for format `f` (its fold; the rotation is the caller's) at this machine and shape:
 /// the block table's tile (tune.block_rows) with the format's fold, or null for a format with no fold (`R`).
 pub fn blockConfigFor(f: w8a8_block_f64.Format, m: c_int, n: c_int, k: c_int) ?Config {
-    const t = tune.pick(&tune.block_rows, machine(), .int8, m, n, k);
+    const arch = machine();
+    const t_base = tune.pick(&tune.block_rows, arch, .int8, m, n, k);
+    var t = t_base;
+    if (m >= 2048 and std.mem.eql(u8, arch, "applegpu_g17d") and f.scale == .block and f.h == 256 and f.b == 256 and !f.wrow) {
+        if (w17hPreset(w17hTuneMode(), m, n, k)) |cfg_preset| t = cfg_preset;
+        if (w17hOverride(n, k)) |cfg_ovr| t = cfg_ovr;
+    }
     return tune.withFormat(if (t.mode == 2 or t.mode == 3) t else tune.block_fallback, f);
 }
 

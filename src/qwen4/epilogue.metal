@@ -1,0 +1,1752 @@
+// turbonax_hint8_epilogue: Fused attention/GDN epilogue + H=256 FWHT rotation kernels for decode/verify (`M = 1..16`):
+//   EPI_MODE == 1: gdnNormGateRot  (per-head RMSNorm(128) * norm_w * sigmoid(z) -> H=256 FWHT -> x_rot [M, HV*128])
+//   EPI_MODE == 2: attnGateMulRot  (untransposed SDPA [1, H, M, 256] * sigmoid(q_proj_gate) -> H=256 FWHT -> x_rot [M, H*256])
+//   EPI_MODE == 5: gdnRotAndAb     (RotateBlock(x) -> x_rot + joined_ab GEMV -> a_out [1, M, HV], b_out [1, M, HV])
+
+#ifndef TNX_SPLITMIX_SIGN
+#define TNX_SPLITMIX_SIGN(k_idx_, out_sgn_)              \
+  do {                                                   \
+    ulong z_ = ulong(k_idx_) + 0x9E3779B97F4A7C15ul;     \
+    z_ = (z_ ^ (z_ >> 30)) * 0xBF58476D1CE4E5B9ul;       \
+    z_ = (z_ ^ (z_ >> 27)) * 0x94D049BB133111EBul;       \
+    z_ = z_ ^ (z_ >> 31);                                \
+    (out_sgn_) = (z_ & 1ul) == 0ul ? 1.0f : -1.0f;       \
+  } while (0)
+#endif
+
+#define TNX_FWHT256_UNSCALED(v_, off_, lane_)                                               \
+  do {                                                                                      \
+    _Pragma("clang loop unroll(full)")                                                      \
+    for (int bit_ = 1; bit_ < 256; bit_ <<= 1) {                                            \
+      if (bit_ < 8) {                                                                       \
+        _Pragma("clang loop unroll(full)")                                                  \
+        for (int r_ = 0; r_ < 8; ++r_) {                                                    \
+          if ((r_ & bit_) == 0) {                                                           \
+            const float p_ = (v_)[(off_) + r_];                                             \
+            const float q2_ = (v_)[(off_) + r_ + bit_];                                     \
+            (v_)[(off_) + r_] = p_ + q2_;                                                   \
+            (v_)[(off_) + r_ + bit_] = p_ - q2_;                                            \
+          }                                                                                 \
+        }                                                                                   \
+      } else {                                                                              \
+        const ushort lb_ = ushort(bit_ / 8);                                                \
+        _Pragma("clang loop unroll(full)")                                                  \
+        for (int r_ = 0; r_ < 8; ++r_) {                                                    \
+          const float o_ = simd_shuffle_xor((v_)[(off_) + r_], lb_);                        \
+          (v_)[(off_) + r_] = ((lane_) & lb_) != 0 ? o_ - (v_)[(off_) + r_] : (v_)[(off_) + r_] + o_; \
+        }                                                                                   \
+      }                                                                                     \
+    }                                                                                       \
+  } while (0)
+
+#define TNX_FWHT256(v_, off_, lane_)                                                        \
+  do {                                                                                      \
+    TNX_FWHT256_UNSCALED(v_, off_, lane_);                                                  \
+    const float inv_s256_ = as_type<float>(0x3D800000u);                                    \
+    _Pragma("clang loop unroll(full)")                                                      \
+    for (int r_ = 0; r_ < 8; ++r_) (v_)[(off_) + r_] *= inv_s256_;                          \
+  } while (0)
+
+#if EPI_MODE == 1
+
+// Grid: ((HV / 2) * 32, M_ROWS, 1), TG: (32, 1, 1).
+// Each TG (1 simdgroup) processes 1 H=256 block = 2 adjacent 128-dim heads (lanes 0..15 and 16..31).
+static_assert((HV % 2) == 0 && HV >= 2, "HV must be a positive even integer");
+const int blk = int(threadgroup_position_in_grid.x);
+const int m = int(threadgroup_position_in_grid.y);
+const uint lane = thread_index_in_simdgroup;
+
+const uint half_sg = lane >> 4;
+const uint sub = lane & 15u;
+const int h = blk * 2 + int(half_sg);
+const uint d_base = sub * 8u;
+
+const size_t y_off = (size_t(m) * size_t(HV) + size_t(h)) * 128u + size_t(d_base);
+const size_t z_off = size_t(m) * size_t(Z_STRIDE) + size_t(Z_OFF) + size_t(h) * 128u + size_t(d_base);
+
+const vec<YT, 4> y0 = *(const device vec<YT, 4>*)(y + y_off);
+const vec<YT, 4> y1 = *(const device vec<YT, 4>*)(y + y_off + 4u);
+const vec<ZT, 4> z0 = *(const device vec<ZT, 4>*)(z_buf + z_off);
+const vec<ZT, 4> z1 = *(const device vec<ZT, 4>*)(z_buf + z_off + 4u);
+const vec<NT, 4> nw0 = *(const device vec<NT, 4>*)(norm_w + d_base);
+const vec<NT, 4> nw1 = *(const device vec<NT, 4>*)(norm_w + d_base + 4u);
+
+float yf[8];
+float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  const float a = float(y0[r]);
+  const float b = float(y1[r]);
+  yf[r] = a;
+  yf[4 + r] = b;
+  sum_sq = metal::fma(a, a, sum_sq);
+  sum_sq = metal::fma(b, b, sum_sq);
+}
+sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+const float eps = as_type<float>(uint(EPS_BITS));
+const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
+
+const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
+float v[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
+  const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
+  const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
+  const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+  float s0, s1;
+  TNX_SPLITMIX_SIGN(k_blk + size_t(r), s0);
+  TNX_SPLITMIX_SIGN(k_blk + 4u + size_t(r), s1);
+  v[r] = float(bfloat(n0 * g0)) * s0;
+  v[4 + r] = float(bfloat(n1 * g1)) * s1;
+}
+
+TNX_FWHT256(v, 0, lane);
+
+const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+*(device vec<ROT_T, 4>*)(x_rot + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+*(device vec<ROT_T, 4>*)(x_rot + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+
+#elif EPI_MODE == 2
+
+// Grid: (H_COUNT * 32, M_ROWS, 1), TG: (32, 1, 1).
+// Reads untransposed SDPA output attn_out [1, H_COUNT, M_ROWS, 256] directly and gate half of q_proj [..., Q_STRIDE],
+// writes H=256 rotated activation x_rot [M_ROWS, H_COUNT * 256].
+const int h = int(threadgroup_position_in_grid.x);
+const int m = int(threadgroup_position_in_grid.y);
+const uint lane = thread_index_in_simdgroup;
+const uint k_local = lane * 8u;
+
+const size_t a_off = (size_t(h) * size_t(M_ROWS) + size_t(m)) * 256u + size_t(k_local);
+const size_t q_off = size_t(m) * size_t(Q_STRIDE) + size_t(h) * 512u + 256u + size_t(k_local);
+
+const vec<AT, 4> a0 = *(const device vec<AT, 4>*)(attn_out + a_off);
+const vec<AT, 4> a1 = *(const device vec<AT, 4>*)(attn_out + a_off + 4u);
+const vec<QT, 4> g0 = *(const device vec<QT, 4>*)(q_proj + q_off);
+const vec<QT, 4> g1 = *(const device vec<QT, 4>*)(q_proj + q_off + 4u);
+
+const size_t k_global = size_t(h) * 256u + size_t(k_local);
+float v[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  const float sig0 = 1.0f / (1.0f + metal::exp(-float(g0[r])));
+  const float sig1 = 1.0f / (1.0f + metal::exp(-float(g1[r])));
+  float s0, s1;
+  TNX_SPLITMIX_SIGN(k_global + size_t(r), s0);
+  TNX_SPLITMIX_SIGN(k_global + 4u + size_t(r), s1);
+  v[r] = float(a0[r]) * sig0 * s0;
+  v[4 + r] = float(a1[r]) * sig1 * s1;
+}
+
+TNX_FWHT256(v, 0, lane);
+
+const size_t out_off = size_t(m) * size_t(H_COUNT * 256) + k_global;
+*(device vec<ROT_T, 4>*)(x_rot + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+*(device vec<ROT_T, 4>*)(x_rot + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+
+#elif EPI_MODE == 3
+
+// Grid: ((HV / 2) * 256, ceilDiv(M_ROWS, 8 * ROWS_PER_SG), 1), TG: (256, 1, 1).
+// Fused prefill GDN epilogue: per-head RMSNorm(128) * norm_w * sigmoid(z) -> H=256 FWHT -> INT8 quant (xq [M, HV*128], xs [HV/2, M]).
+static_assert((HV % 2) == 0 && HV >= 2, "HV must be a positive even integer");
+static_assert(ROWS_PER_SG >= 1 && ROWS_PER_SG <= 8, "ROWS_PER_SG");
+const int M_ROWS = y_shape[1];
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int blk = int(threadgroup_position_in_grid.x);
+const int m_base = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid);
+if (m_base >= M_ROWS) return;
+
+const uint half_sg = lane >> 4;
+const uint sub = lane & 15u;
+const int h = blk * 2 + int(half_sg);
+const uint d_base = sub * 8u;
+const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
+const float eps = as_type<float>(uint(EPS_BITS));
+const uint smask = tnx_sign_mask8(k_blk);
+
+vec<NT, 4> nw0, nw1;
+if constexpr (sizeof(NT) == 2) {
+  const uint4 nwu = *(const device uint4*)(norm_w + d_base);
+  nw0 = as_type<vec<NT, 4>>(nwu.xy);
+  nw1 = as_type<vec<NT, 4>>(nwu.zw);
+} else {
+  nw0 = *(const device vec<NT, 4>*)(norm_w + d_base);
+  nw1 = *(const device vec<NT, 4>*)(norm_w + d_base + 4u);
+}
+
+#define TNX_LOAD_YZ(row_, y0_, y1_, z0_, z1_)                                                     \
+  do {                                                                                            \
+    const size_t y_off_ = (size_t(row_) * size_t(HV) + size_t(h)) * 128u + size_t(d_base);        \
+    const size_t z_off_ = size_t(row_) * size_t(Z_STRIDE) + size_t(Z_OFF) + size_t(h) * 128u + size_t(d_base); \
+    if constexpr (sizeof(YT) == 2) {                                                              \
+      const uint4 yu_ = *(const device uint4*)(y + y_off_);                                       \
+      (y0_) = as_type<vec<YT, 4>>(yu_.xy);                                                        \
+      (y1_) = as_type<vec<YT, 4>>(yu_.zw);                                                        \
+    } else {                                                                                      \
+      (y0_) = *(const device vec<YT, 4>*)(y + y_off_);                                            \
+      (y1_) = *(const device vec<YT, 4>*)(y + y_off_ + 4u);                                       \
+    }                                                                                             \
+    if constexpr (sizeof(ZT) == 2 && (Z_OFF % 8) == 0 && (Z_STRIDE % 8) == 0) {                   \
+      const uint4 zu_ = *(const device uint4*)(z_buf + z_off_);                                   \
+      (z0_) = as_type<vec<ZT, 4>>(zu_.xy);                                                        \
+      (z1_) = as_type<vec<ZT, 4>>(zu_.zw);                                                        \
+    } else {                                                                                      \
+      (z0_) = *(const device vec<ZT, 4>*)(z_buf + z_off_);                                        \
+      (z1_) = *(const device vec<ZT, 4>*)(z_buf + z_off_ + 4u);                                   \
+    }                                                                                             \
+  } while (0)
+
+if constexpr (NGQ_FAST != 0) {
+  vec<YT, 4> y0, y1;
+  vec<ZT, 4> z0, z1;
+  TNX_LOAD_YZ(m_base, y0, y1, z0, z1);
+
+  for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+    const int m = m_base + rr * 8;
+    if (m >= M_ROWS) break;
+
+    float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float a = float(y0[r]);
+      const float b = float(y1[r]);
+      sum_sq = metal::fma(a, a, sum_sq);
+      sum_sq = metal::fma(b, b, sum_sq);
+    }
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+    const float inv_rms = metal::rsqrt(sum_sq * 0.0078125f + eps);
+
+    float v[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float n0 = float(bfloat(float(y0[r]) * inv_rms)) * float(nw0[r]);
+      const float n1 = float(bfloat(float(y1[r]) * inv_rms)) * float(nw1[r]);
+      const float g0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z0[r])));
+      const float g1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z1[r])));
+      const float p0 = float(bfloat(n0 * g0));
+      const float p1 = float(bfloat(n1 * g1));
+      v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
+      v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
+    }
+
+    if constexpr (ROWS_PER_SG > 1) {
+      vec<YT, 4> y0_nxt, y1_nxt;
+      vec<ZT, 4> z0_nxt, z1_nxt;
+      if (rr + 1 < ROWS_PER_SG && m + 8 < M_ROWS) {
+        TNX_LOAD_YZ(m + 8, y0_nxt, y1_nxt, z0_nxt, z1_nxt);
+      }
+      TNX_FWHT256_UNSCALED(v, 0, lane);
+      y0 = y0_nxt;
+      y1 = y1_nxt;
+      z0 = z0_nxt;
+      z1 = z1_nxt;
+    } else {
+      TNX_FWHT256_UNSCALED(v, 0, lane);
+    }
+
+    float amax = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    amax = simd_max(amax);
+    const float amax_c = metal::max(amax, 1.27e-18f * 16.0f);
+    const float sv = amax_c * (0.0625f / 127.0f);
+    const float inv = metal::fast::divide(127.0f, amax_c);
+    char4 q0, q1;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+      q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+    }
+    const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+    *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) xs[size_t(blk) * size_t(M_ROWS) + size_t(m)] = sv;
+  }
+} else {
+  vec<YT, 4> y0, y1;
+  vec<ZT, 4> z0, z1;
+  TNX_LOAD_YZ(m_base, y0, y1, z0, z1);
+
+  for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+    const int m = m_base + rr * 8;
+    if (m >= M_ROWS) break;
+
+    float yf[8];
+    float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float a = float(y0[r]);
+      const float b = float(y1[r]);
+      yf[r] = a;
+      yf[4 + r] = b;
+      sum_sq = metal::fma(a, a, sum_sq);
+      sum_sq = metal::fma(b, b, sum_sq);
+    }
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+    const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
+
+    float v[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
+      const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
+      const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
+      const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+      const float p0 = float(bfloat(n0 * g0));
+      const float p1 = float(bfloat(n1 * g1));
+      v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
+      v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
+    }
+
+    // Prefetch next row before FWHT shuffles so DRAM fetch overlaps with SIMD shuffles.
+    vec<YT, 4> y0_nxt, y1_nxt;
+    vec<ZT, 4> z0_nxt, z1_nxt;
+    if (rr + 1 < ROWS_PER_SG && m + 8 < M_ROWS) {
+      TNX_LOAD_YZ(m + 8, y0_nxt, y1_nxt, z0_nxt, z1_nxt);
+    }
+
+    TNX_FWHT256(v, 0, lane);
+
+    float amax = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    amax = simd_max(amax);
+    const float sv = metal::max(precise::divide(amax, 127.0f), 1e-20f);
+    const float inv = precise::divide(1.0f, sv);
+    char4 q0, q1;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+      q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+    }
+    const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+    *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) xs[size_t(blk) * size_t(M_ROWS) + size_t(m)] = sv;
+
+    y0 = y0_nxt;
+    y1 = y1_nxt;
+    z0 = z0_nxt;
+    z1 = z1_nxt;
+  }
+}
+
+#undef TNX_LOAD_YZ
+
+#elif EPI_MODE == 4
+
+// Grid: (H_COUNT * 256, ceilDiv(M_ROWS, 8 * ROWS_PER_SG), 1), TG: (256, 1, 1).
+// Fused prefill attention epilogue: untransposed SDPA [1, H_COUNT, M, 256] * sigmoid(q_proj_gate) -> H=256 FWHT -> INT8 quant.
+static_assert(ROWS_PER_SG >= 1 && ROWS_PER_SG <= 8, "ROWS_PER_SG");
+static_assert(EPIQ_FAST != 0 || ROWS_PER_SG == 1, "EPIQ_FAST=0 requires ROWS_PER_SG=1");
+const int M_ROWS = attn_out_shape[2];
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int h = int(threadgroup_position_in_grid.x);
+const uint k_local = lane * 8u;
+const size_t k_global = size_t(h) * 256u + size_t(k_local);
+
+if constexpr (EPIQ_FAST != 0) {
+  const int m0 = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid) * ROWS_PER_SG;
+  if (m0 >= M_ROWS) return;
+  const uint smask = tnx_sign_mask8(k_global);
+
+#define TNX_LOAD_AG(row_, a0_, a1_, g0_, g1_)                                                        \
+  do {                                                                                               \
+    const size_t a_off_ = (size_t(h) * size_t(M_ROWS) + size_t(row_)) * 256u + size_t(k_local);      \
+    const size_t q_off_ = size_t(row_) * size_t(Q_STRIDE) + size_t(h) * 512u + 256u + size_t(k_local); \
+    if constexpr (sizeof(AT) == 2) {                                                                 \
+      const uint4 au_ = *(const device uint4*)(attn_out + a_off_);                                   \
+      (a0_) = as_type<vec<AT, 4>>(au_.xy);                                                           \
+      (a1_) = as_type<vec<AT, 4>>(au_.zw);                                                           \
+    } else {                                                                                         \
+      (a0_) = *(const device vec<AT, 4>*)(attn_out + a_off_);                                        \
+      (a1_) = *(const device vec<AT, 4>*)(attn_out + a_off_ + 4u);                                   \
+    }                                                                                                \
+    if constexpr (sizeof(QT) == 2) {                                                                 \
+      const uint4 gu_ = *(const device uint4*)(q_proj + q_off_);                                     \
+      (g0_) = as_type<vec<QT, 4>>(gu_.xy);                                                           \
+      (g1_) = as_type<vec<QT, 4>>(gu_.zw);                                                           \
+    } else {                                                                                         \
+      (g0_) = *(const device vec<QT, 4>*)(q_proj + q_off_);                                          \
+      (g1_) = *(const device vec<QT, 4>*)(q_proj + q_off_ + 4u);                                     \
+    }                                                                                                \
+  } while (0)
+
+  vec<AT, 4> a0, a1;
+  vec<QT, 4> g0, g1;
+  TNX_LOAD_AG(m0, a0, a1, g0, g1);
+
+  for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+    const int m = m0 + rr;
+    if (m >= M_ROWS) break;
+
+    float v[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float sig0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[r])));
+      const float sig1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[r])));
+      const float p0 = float(a0[r]) * sig0;
+      const float p1 = float(a1[r]) * sig1;
+      v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
+      v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
+    }
+
+    if constexpr (ROWS_PER_SG > 1) {
+      vec<AT, 4> a0_nxt, a1_nxt;
+      vec<QT, 4> g0_nxt, g1_nxt;
+      if (rr + 1 < ROWS_PER_SG && m + 1 < M_ROWS) {
+        TNX_LOAD_AG(m + 1, a0_nxt, a1_nxt, g0_nxt, g1_nxt);
+      }
+      TNX_FWHT256_UNSCALED(v, 0, lane);
+      a0 = a0_nxt;
+      a1 = a1_nxt;
+      g0 = g0_nxt;
+      g1 = g1_nxt;
+    } else {
+      TNX_FWHT256_UNSCALED(v, 0, lane);
+    }
+
+    float amax = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    amax = simd_max(amax);
+    const float sv = metal::max(amax * (1.0f / (127.0f * 16.0f)), 1e-20f);
+    const float inv = metal::fast::divide(1.0f / 16.0f, sv);
+    char4 q0, q1;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+      q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+    }
+    const size_t out_off = size_t(m) * size_t(H_COUNT * 256) + k_global;
+    *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) xs[size_t(h) * size_t(M_ROWS) + size_t(m)] = sv;
+  }
+
+#undef TNX_LOAD_AG
+} else {
+  const int m = int(threadgroup_position_in_grid.y) * 8 + int(sgid);
+  if (m >= M_ROWS) return;
+
+  const size_t a_off = (size_t(h) * size_t(M_ROWS) + size_t(m)) * 256u + size_t(k_local);
+  const size_t q_off = size_t(m) * size_t(Q_STRIDE) + size_t(h) * 512u + 256u + size_t(k_local);
+
+  const vec<AT, 4> a0 = *(const device vec<AT, 4>*)(attn_out + a_off);
+  const vec<AT, 4> a1 = *(const device vec<AT, 4>*)(attn_out + a_off + 4u);
+  const vec<QT, 4> g0 = *(const device vec<QT, 4>*)(q_proj + q_off);
+  const vec<QT, 4> g1 = *(const device vec<QT, 4>*)(q_proj + q_off + 4u);
+
+  float v[8];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float sig0 = 1.0f / (1.0f + metal::exp(-float(g0[r])));
+    const float sig1 = 1.0f / (1.0f + metal::exp(-float(g1[r])));
+    float s0, s1;
+    TNX_SPLITMIX_SIGN(k_global + size_t(r), s0);
+    TNX_SPLITMIX_SIGN(k_global + 4u + size_t(r), s1);
+    v[r] = float(a0[r]) * sig0 * s0;
+    v[4 + r] = float(a1[r]) * sig1 * s1;
+  }
+
+  TNX_FWHT256(v, 0, lane);
+
+  float amax = 0.0f;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+  amax = simd_max(amax);
+  const float sv = metal::max(precise::divide(amax, 127.0f), 1e-20f);
+  const float inv = precise::divide(1.0f, sv);
+  char4 q0, q1;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+    q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+  }
+  const size_t out_off = size_t(m) * size_t(H_COUNT * 256) + k_global;
+  *(device char4*)(xq + out_off) = q0;
+  *(device char4*)(xq + out_off + 4u) = q1;
+  if (lane == 0u) xs[size_t(h) * size_t(M_ROWS) + size_t(m)] = sv;
+}
+
+#elif EPI_MODE == 5
+
+// Fused GDN prologue (`M = 1..16`):
+//   tg_x == 0: RotateBlock(X [M, K] bf16 -> X_ROT [M, K] ROT_T)
+//   tg_x >= 1: joined_ab GEMV (X [M, K] bf16 @ W_AB [K, 2*HV] bf16 -> A_OUT [1, M, HV] bf16, B_OUT [1, M, HV] bf16).
+// Grid: ((1 + (2 * HV) / 16) * 256, M, 1), TG: (256, 1, 1).
+static_assert(K >= 256 && (K % 256) == 0 && K <= 4096, "K must be a multiple of 256 up to 4096");
+static_assert(HV >= 8 && (HV % 8) == 0, "HV must be a multiple of 8");
+constexpr int NSG = 8;
+constexpr int NB = K / 256;
+constexpr int MAX_C = (NB + NSG - 1) / NSG;
+
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = sgid * 32u + lane;
+const int tg_x = int(threadgroup_position_in_grid.x);
+const int m = int(threadgroup_position_in_grid.y);
+
+threadgroup bfloat x_tg[K] __attribute__((aligned(16)));
+threadgroup float red_ab[NSG * 2 * 16];
+
+if (tg_x == 0) {
+  const size_t x_row = size_t(m) * size_t(K);
+#pragma clang loop unroll(full)
+  for (int c = 0; c < MAX_C; ++c) {
+    const int b = c * NSG + int(sgid);
+    if (b < NB) {
+      const size_t k_local = size_t(b) * 256u + size_t(lane) * 8u;
+      const vec<bfloat, 4> x0 = *(const device vec<bfloat, 4>*)(X + x_row + k_local);
+      const vec<bfloat, 4> x1 = *(const device vec<bfloat, 4>*)(X + x_row + k_local + 4u);
+      const uint smask = tnx_sign_mask8(k_local);
+      float rot_v[8];
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        rot_v[r] = (((smask >> r) & 1u) != 0u) ? -float(x0[r]) : float(x0[r]);
+        rot_v[4 + r] = (((smask >> (4 + r)) & 1u) != 0u) ? -float(x1[r]) : float(x1[r]);
+      }
+      TNX_FWHT256(rot_v, 0, lane);
+      *(device vec<ROT_T, 4>*)(X_ROT + x_row + k_local) = vec<ROT_T, 4>(ROT_T(rot_v[0]), ROT_T(rot_v[1]), ROT_T(rot_v[2]), ROT_T(rot_v[3]));
+      *(device vec<ROT_T, 4>*)(X_ROT + x_row + k_local + 4u) = vec<ROT_T, 4>(ROT_T(rot_v[4]), ROT_T(rot_v[5]), ROT_T(rot_v[6]), ROT_T(rot_v[7]));
+    }
+  }
+} else {
+  const device bfloat* x_row = X + size_t(m) * size_t(K);
+  for (int kk = int(tid) * 8; kk < K; kk += 256 * 8) {
+    *(threadgroup vec<bfloat, 4>*)(x_tg + kk) = *(const device vec<bfloat, 4>*)(x_row + kk);
+    *(threadgroup vec<bfloat, 4>*)(x_tg + kk + 4) = *(const device vec<bfloat, 4>*)(x_row + kk + 4);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int col0 = (tg_x - 1) * 16;
+  const uint half_sg = lane >> 4;
+  const uint col = lane & 15u;
+  const uint slot_k = sgid * 2u + half_sg;
+  constexpr int K_CHUNK = K / (NSG * 2);
+  static_assert((K_CHUNK % 4) == 0, "K_CHUNK");
+  const int k_start = int(slot_k) * K_CHUNK;
+  const int k_end = k_start + K_CHUNK;
+  const int w_stride = 2 * HV;
+  const device bfloat* w_col = W_AB + size_t(col0 + int(col));
+  float acc = 0.0f;
+  for (int k = k_start; k < k_end; k += 4) {
+    acc = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), acc);
+    acc = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), acc);
+    acc = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), acc);
+    acc = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), acc);
+  }
+  red_ab[int(slot_k) * 16 + int(col)] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sgid == 0u && lane < 16u) {
+    float sum = 0.0f;
+#pragma clang loop unroll(full)
+    for (int g = 0; g < NSG * 2; ++g) sum += red_ab[g * 16 + int(col)];
+    const int gcol = col0 + int(col);
+    if (gcol < HV) {
+      A_OUT[size_t(m) * size_t(HV) + size_t(gcol)] = bfloat(sum);
+    } else {
+      B_OUT[size_t(m) * size_t(HV) + size_t(gcol - HV)] = bfloat(sum);
+    }
+  }
+}
+
+#elif EPI_MODE == 6
+
+// Strided GDN verify tree Launch 1 (K1P_strided): reads j_all [1, T, QS] at offset 0,
+// and either a_in/b_in at AOFF/BOFF (FUSE_AB == 0) or x_in [1, T, K] & w_ab [K, 2*HV] (FUSE_AB == 1).
+// 0 TG SMEM. Grid: (32, 2 * HK + HV, TL), TG: (32, 1, 1).
+#ifndef FUSE_AB
+#define FUSE_AB 0
+#endif
+constexpr int GRP = HV / HK;
+const uint lane = thread_index_in_simdgroup;
+const uint head = threadgroup_position_in_grid.y;
+const uint t = threadgroup_position_in_grid.z;
+const int comp = head < uint(HK) ? 0 : (head < uint(2 * HK) ? 1 : 2);
+const uint h = comp == 0 ? head : (comp == 1 ? head - uint(HK) : head - uint(2 * HK));
+const uint cb = comp == 0 ? h * uint(DK) : (comp == 1 ? uint(HK * DK) + h * uint(DK) : uint(2 * HK * DK) + h * uint(DV));
+T act[4];
+float sumsq = 0.0f;
+for (int i = 0; i < 4; ++i) {
+  const uint ch = cb + lane * 4u + uint(i);
+  float acc = 0.0f;
+  for (int tap = 0; tap < 4; ++tap) {
+    const int w = parents[TL + int(t) * 4 + tap];
+    const T xv = w < 3 ? conv_state[size_t(w) * size_t(C) + ch] : qkv[size_t(w - 3) * size_t(QS) + ch];
+    acc += float(xv) * float(conv_w[ch * 4u + uint(tap)]);
+  }
+  const T conv = T(acc);
+  const T sy = T(1) / (T(1) + metal::exp(metal::abs(conv)));
+  const T sig = conv < T(0) ? sy : T(1) - sy;
+  act[i] = conv * sig;
+  const float v = float(act[i]);
+  sumsq += v * v;
+  conv_in[size_t(3u + t) * size_t(C) + ch] = qkv[size_t(t) * size_t(QS) + ch];
+  for (int r = int(t); r < 3; r += TL) conv_in[size_t(r) * size_t(C) + ch] = conv_state[size_t(r) * size_t(C) + ch];
+}
+if (comp < 2) {
+  sumsq = simd_sum(sumsq);
+  const float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
+  const T scale = comp == 0 ? q_scale : k_scale;
+  device float* dst = (comp == 0 ? pq : pk) + (size_t(t) * size_t(HK) + h) * size_t(DK);
+  for (int i = 0; i < 4; ++i) dst[lane * 4u + uint(i)] = float(scale * T(1) * T(float(act[i]) * inv));
+} else {
+  for (int i = 0; i < 4; ++i) pv[(size_t(t) * size_t(HV) + h) * size_t(DV) + lane * 4u + uint(i)] = float(act[i]);
+#if FUSE_AB
+  float acc_a = 0.0f;
+  float acc_b = 0.0f;
+  const device T* xr = x_in + size_t(t) * size_t(K);
+  const device T* wa = w_ab + size_t(h);
+  const size_t w_str = size_t(2 * HV);
+  if constexpr ((K % 8) == 0) {
+    for (uint k = lane * 8u; k < uint(K); k += 256u) {
+      const uint4 xu = *(const device uint4*)(xr + k);
+      const vec<T, 4> x0 = as_type<vec<T, 4>>(xu.xy);
+      const vec<T, 4> x1 = as_type<vec<T, 4>>(xu.zw);
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const float xv0 = float(x0[r]);
+        const size_t wr0 = size_t(k + uint(r)) * w_str;
+        acc_a = metal::fma(xv0, float(wa[wr0]), acc_a);
+        acc_b = metal::fma(xv0, float(wa[wr0 + size_t(HV)]), acc_b);
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const float xv1 = float(x1[r]);
+        const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
+        acc_a = metal::fma(xv1, float(wa[wr1]), acc_a);
+        acc_b = metal::fma(xv1, float(wa[wr1 + size_t(HV)]), acc_b);
+      }
+    }
+  } else {
+    for (uint k = lane; k < uint(K); k += 32u) {
+      const float xv = float(xr[k]);
+      const size_t wr = size_t(k) * w_str;
+      acc_a = metal::fma(xv, float(wa[wr]), acc_a);
+      acc_b = metal::fma(xv, float(wa[wr + size_t(HV)]), acc_b);
+    }
+  }
+  const T av = T(simd_sum(acc_a));
+  const T bv = T(simd_sum(acc_b));
+#endif
+  if (lane == 0u) {
+    const float ea = metal::precise::exp(float(A_log[h]));
+#if !FUSE_AB
+    const T bv = b_in[size_t(t) * size_t(ABS) + size_t(BOFF) + h];
+    const T av = a_in[size_t(t) * size_t(ABS) + size_t(AOFF) + h];
+#endif
+    const T by = T(1) / (T(1) + metal::exp(metal::abs(bv)));
+    const T bsig = bv < T(0) ? by : T(1) - by;
+    pg[(size_t(t) * size_t(HV) + h) * 2u + 1u] = float(bsig);
+    const GT apd = GT(float(av) + float(dt_bias[h]));
+    const float ex = metal::precise::exp(float(apd));
+    const float xp1 = 1.0f + ex;
+    float sp;
+    if (xp1 == metal::numeric_limits<float>::max()) {
+      sp = metal::numeric_limits<float>::max();
+    } else if (xp1 == 1.0f) {
+      sp = ex;
+    } else {
+      sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+    }
+    pg[(size_t(t) * size_t(HV) + h) * 2u] = float(GT(metal::precise::exp(-(ea * sp))));
+  }
+}
+
+#elif EPI_MODE == 7
+
+// Strided GDN verify tree Launch 2 (K1TR_vec): vectorized vec<StT, 4> state load/round
+// + LINEAR template arg (0/1) to skip kept[TL] on linear MTP verify. 0 TG SMEM.
+// Grid: (32, DV, HV), TG: (32, 4, 1).
+constexpr int GRP = HV / HK;
+const uint lane = thread_index_in_simdgroup;
+const uint dv = thread_position_in_grid.y;
+const uint hv = thread_position_in_grid.z;
+const uint hk = hv / uint(GRP);
+const size_t base = (size_t(hv) * size_t(DV) + size_t(dv)) * size_t(DK) + size_t(lane) * 4u;
+const vec<StT, 4> st_init = *(const device vec<StT, 4>*)(state_in + base);
+float st[4] = { float(st_init[0]), float(st_init[1]), float(st_init[2]), float(st_init[3]) };
+float kept[LINEAR != 0 ? 1 : TL][4];
+if constexpr (LINEAR != 0) (void)parents;
+float4 kn = *(const device float4*)(pk + hk * uint(DK) + lane * 4u);
+float4 qn = *(const device float4*)(pq + hk * uint(DK) + lane * 4u);
+float gn = pg[hv * 2u], bn = pg[hv * 2u + 1u], vn = pv[hv * uint(DV) + dv];
+for (int t = 0; t < TL; ++t) {
+  const float4 kk = kn, qq = qn;
+  const float g = gn, beta = bn, vt = vn;
+  if (t + 1 < TL) {
+    kn = *(const device float4*)(pk + (size_t(t + 1) * size_t(HK) + hk) * size_t(DK) + lane * 4u);
+    qn = *(const device float4*)(pq + (size_t(t + 1) * size_t(HK) + hk) * size_t(DK) + lane * 4u);
+    gn = pg[(size_t(t + 1) * size_t(HV) + hv) * 2u];
+    bn = pg[(size_t(t + 1) * size_t(HV) + hv) * 2u + 1u];
+    vn = pv[(size_t(t + 1) * size_t(HV) + hv) * size_t(DV) + dv];
+  }
+  if constexpr (LINEAR == 0) {
+    const int p = parents[t];
+    if (t > 0 && p != t - 1) {
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) st[i] = kept[p][i];
+    }
+  }
+  float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    st[i] = st[i] * g;
+    kv_mem += st[i] * kk[i];
+  }
+  kv_mem = simd_sum(kv_mem);
+  const float delta = (vt - kv_mem) * beta;
+  float out = 0.0f;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    st[i] = st[i] + kk[i] * delta;
+    out += st[i] * qq[i];
+  }
+  out = simd_sum(out);
+  if (lane == 0u) y[(size_t(t) * size_t(HV) + hv) * size_t(DV) + dv] = static_cast<T>(out);
+  const vec<StT, 4> st_r = vec<StT, 4>(
+      static_cast<StT>(st[0]), static_cast<StT>(st[1]), static_cast<StT>(st[2]), static_cast<StT>(st[3]));
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) st[i] = float(st_r[i]);
+  if constexpr (LINEAR == 0) {
+    if (parents[5 * TL + t] != 0) {
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) kept[t][i] = st[i];
+    }
+  }
+}
+
+#elif EPI_MODE == 8
+
+// Fused attention prep directly from joined_qkvi [1, S, J_STRIDE] or [S, J_STRIDE]:
+//   - Q (HQ heads x 256, strided by 512 with gate half): per-head RMSNorm(256) + partial RoPE -> oq [1, HQ, S, 256]
+//   - K (HK heads x 256 at offset HQ*512): per-head RMSNorm(256) + partial RoPE -> ok [1, HK, S, 256]
+//   - V (HK heads x 256 at offset V_OFF): transpose -> ov [1, HK, S, 256]
+//   - Optional K_RAW (IDX_HD at offset KRAW_OFF when WITH_KRAW != 0): -> ok_raw [1, S, IDX_HD]
+// Grid: ((HQ + HK + HK + (WITH_KRAW ? 1 : 0)) * S * 64, 1, 1), TG: (64, 1, 1).
+#ifndef TNX_WITH_KRAW
+#define TNX_WITH_KRAW 0
+#endif
+#ifndef TNX_WITH_IDX_Q
+#define TNX_WITH_IDX_Q 0
+#endif
+
+constexpr uint HD = 256u;
+constexpr uint half_rd = uint(RD) / 2u;
+const uint row = threadgroup_position_in_grid.x;
+const uint tid = thread_position_in_threadgroup.x;
+const uint simd_lane = thread_index_in_simdgroup;
+const uint simd_group = simdgroup_index_in_threadgroup;
+const uint q_rows = uint(HQ) * uint(S);
+const uint k_rows = uint(HK) * uint(S);
+const uint v_rows = uint(HK) * uint(S);
+
+#if TNX_WITH_IDX_Q
+constexpr uint kraw_rows = (TNX_WITH_KRAW != 0) ? uint(S) : 0u;
+if (row >= q_rows + k_rows + v_rows + kraw_rows) {
+  if (tid >= 32u) return;
+  const uint lane = tid;
+  const uint idx_row = row - q_rows - k_rows - v_rows - kraw_rows;
+  const uint ih = idx_row / uint(S);
+  const uint seq = idx_row % uint(S);
+  const device T* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(IDXQ_OFF) + size_t(ih) * size_t(IDX_HD);
+  float v0 = float(src[lane]);
+  float v1 = float(src[lane + 32u]);
+  float v2 = float(src[lane + 64u]);
+  float v3 = float(src[lane + 96u]);
+  const float eps = as_type<float>(uint(EPS_BITS));
+  const float ss = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+  const float inv_rms = metal::rsqrt(ss * (1.0f / 128.0f) + eps);
+  v0 = float(bfloat((v0 * inv_rms) * float(iqw[lane])));
+  v1 = float(bfloat((v1 * inv_rms) * float(iqw[lane + 32u])));
+  v2 = float(bfloat((v2 * inv_rms) * float(iqw[lane + 64u])));
+  v3 = float(bfloat((v3 * inv_rms) * float(iqw[lane + 96u])));
+  if constexpr (RD == 64) {
+    const device float* arow = angles + size_t(seq) * size_t(RD);
+    const float cs = arow[lane];
+    const float sn = arow[32u + lane];
+    const float r0 = v0 * cs - v1 * sn;
+    const float r1 = v0 * sn + v1 * cs;
+    v0 = r0;
+    v1 = r1;
+  }
+  const size_t out_base = (size_t(ih) * size_t(S) + size_t(seq)) * 128u;
+  oq_idx[out_base + lane] = T(v0);
+  oq_idx[out_base + lane + 32u] = T(v1);
+  oq_idx[out_base + lane + 64u] = T(v2);
+  oq_idx[out_base + lane + 96u] = T(v3);
+  return;
+}
+#endif
+
+#if TNX_WITH_KRAW
+if (row >= q_rows + k_rows + v_rows) {
+  const uint seq = row - q_rows - k_rows - v_rows;
+  const device T* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(KRAW_OFF);
+  device T* dst = ok_raw + size_t(seq) * size_t(IDX_HD);
+  for (uint i = tid; i < uint(IDX_HD); i += 64u) dst[i] = src[i];
+  return;
+}
+#endif
+
+if (row >= q_rows + k_rows) {
+  const uint local_row = row - q_rows - k_rows;
+  const uint head = local_row / uint(S);
+  const uint seq = local_row % uint(S);
+  const device T* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(V_OFF) + size_t(head) * HD;
+  device T* dst = ov + size_t(local_row) * HD;
+  const uint base = tid * 4u;
+  *(device vec<T, 4>*)(dst + base) = *(const device vec<T, 4>*)(src + base);
+  return;
+}
+
+const bool is_q = row < q_rows;
+const uint local_row = is_q ? row : (row - q_rows);
+const uint head = local_row / uint(S);
+const uint seq = local_row % uint(S);
+const device T* src = is_q
+    ? (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(head) * 512u)
+    : (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(HQ) * 512u + size_t(head) * HD);
+device T* dst = is_q ? (oq + size_t(local_row) * HD) : (ok + size_t(local_row) * HD);
+const uint base = tid * 4u;
+const float eps = as_type<float>(uint(EPS_BITS));
+
+threadgroup float local_sums[32];
+threadgroup float local_inv[1];
+threadgroup T nrm[HD];
+
+float acc = 0.0f;
+#pragma clang loop unroll(full)
+for (uint i = 0; i < 4; ++i) {
+  const float v = float(src[base + i]);
+  acc += v * v;
+}
+acc = simd_sum(acc);
+if (simd_group == 0u) local_sums[simd_lane] = 0.0f;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd_lane == 0u) local_sums[simd_group] = acc;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd_group == 0u) {
+  acc = simd_sum(local_sums[simd_lane]);
+  if (simd_lane == 0u) local_inv[0] = metal::precise::rsqrt(acc / float(HD) + eps);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv = local_inv[0];
+
+if (is_q) {
+  const vec<QT, 4> wv = *(const device vec<QT, 4>*)(qw + base);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    nrm[base + i] = T(T(wv[i]) * T(float(src[base + i]) * inv));
+  }
+} else {
+  const vec<KT, 4> wv = *(const device vec<KT, 4>*)(kw + base);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    nrm[base + i] = T(T(wv[i]) * T(float(src[base + i]) * inv));
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const device float* arow = angles + size_t(seq) * size_t(RD);
+#pragma clang loop unroll(full)
+for (uint i = 0; i < 4; ++i) {
+  const uint j = base + i;
+  T r;
+  if (j >= uint(RD)) {
+    r = nrm[j];
+  } else if (j < half_rd) {
+    r = T(float(nrm[j]) * arow[j] - float(nrm[j + half_rd]) * arow[half_rd + j]);
+  } else {
+    r = T(float(nrm[j - half_rd]) * arow[j] + float(nrm[j]) * arow[j - half_rd]);
+  }
+  dst[j] = r;
+}
+
+#elif EPI_MODE == 9
+
+// Fused RMSNorm(NORM_DIM) + per-ROW_DIM H=256 FWHT rotation -> x_rot [M * (NORM_DIM / ROW_DIM), ROW_DIM].
+// Grid: (NSG * 32, M_ROWS, 1), TG: (NSG * 32, 1, 1), where NSG = NORM_DIM / 256 (<= 32).
+static_assert((NORM_DIM % 256) == 0 && (ROW_DIM % 256) == 0 && (NORM_DIM % ROW_DIM) == 0, "NORM_DIM/ROW_DIM");
+constexpr int NSG = NORM_DIM / 256;
+constexpr int BLKS_PER_ROW = ROW_DIM / 256;
+static_assert(NSG >= 1 && NSG <= 32, "NSG <= 32");
+
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const int m = int(threadgroup_position_in_grid.y);
+const size_t x_off = size_t(m) * size_t(NORM_DIM) + size_t(sgid) * 256u + size_t(lane) * 8u;
+const size_t w_off = size_t(sgid) * 256u + size_t(lane) * 8u;
+
+const vec<XT, 4> x0 = *(const device vec<XT, 4>*)(x + x_off);
+const vec<XT, 4> x1 = *(const device vec<XT, 4>*)(x + x_off + 4u);
+const vec<NT, 4> w0 = *(const device vec<NT, 4>*)(norm_w + w_off);
+const vec<NT, 4> w1 = *(const device vec<NT, 4>*)(norm_w + w_off + 4u);
+
+float xf[8];
+float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  const float a = float(x0[r]);
+  const float b = float(x1[r]);
+  xf[r] = a;
+  xf[4 + r] = b;
+  sum_sq = metal::fma(a, a, sum_sq);
+  sum_sq = metal::fma(b, b, sum_sq);
+}
+sum_sq = simd_sum(sum_sq);
+
+threadgroup float sg_sums[32];
+threadgroup float inv_buf[1];
+if (lane == 0u) sg_sums[sgid] = sum_sq;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sgid == 0u) {
+  float tot = lane < uint(NSG) ? sg_sums[lane] : 0.0f;
+  tot = simd_sum(tot);
+  if (lane == 0u) {
+    const float eps = as_type<float>(uint(EPS_BITS));
+    inv_buf[0] = metal::precise::rsqrt(tot / float(NORM_DIM) + eps);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv = inv_buf[0];
+
+const uint row_blk = sgid % uint(BLKS_PER_ROW);
+const size_t k_local = size_t(row_blk) * 256u + size_t(lane) * 8u;
+const uint smask = tnx_sign_mask8(k_local);
+
+float v[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  const float p0 = float(XT(XT(w0[r]) * XT(xf[r] * inv)));
+  const float p1 = float(XT(XT(w1[r]) * XT(xf[4 + r] * inv)));
+  v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
+  v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
+}
+
+TNX_FWHT256(v, 0, lane);
+
+*(device vec<ROT_T, 4>*)(x_rot + x_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+*(device vec<ROT_T, 4>*)(x_rot + x_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+
+#elif EPI_MODE == 10
+
+// Superfused GDN verify tree Launch 2 (K1TR_vec + gdnNormGateRot):
+// Computes tree/linear GDN recurrence across 2 adjacent heads (256 dv) per TG,
+// stages y in threadgroup SMEM, and executes RMSNorm(128) * norm_w * sigmoid(z) + H=256 FWHT -> x_rot [TL, HV*128].
+// Grid: (32, 32 * (HV / 2), 1), TG: (32, 32, 1).
+static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
+constexpr int GRP = HV / HK;
+const uint lane = thread_index_in_simdgroup;
+const uint sgid = simdgroup_index_in_threadgroup;
+const int blk = int(threadgroup_position_in_grid.y);
+const uint h_local = sgid >> 4;
+const uint hv_idx = uint(blk) * 2u + h_local;
+const uint dv_base = (sgid & 15u) * 8u;
+const uint hk_idx = hv_idx / uint(GRP);
+
+float st[8][4];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 8; ++r) {
+  const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+  const vec<StT, 4> st_init = *(const device vec<StT, 4>*)(state_in + base);
+  st[r][0] = float(st_init[0]);
+  st[r][1] = float(st_init[1]);
+  st[r][2] = float(st_init[2]);
+  st[r][3] = float(st_init[3]);
+}
+
+vec<StT, 4> kept[LINEAR != 0 ? 1 : TL][8];
+if constexpr (LINEAR != 0) (void)parents;
+threadgroup T y_tg[TL][256] __attribute__((aligned(16)));
+
+float4 kn = *(const device float4*)(pk + hk_idx * 128u + lane * 4u);
+float4 qn = *(const device float4*)(pq + hk_idx * 128u + lane * 4u);
+float gn = pg[hv_idx * 2u], bn = pg[hv_idx * 2u + 1u];
+float4 vn0 = *(const device float4*)(pv + size_t(hv_idx) * 128u + size_t(dv_base));
+float4 vn1 = *(const device float4*)(pv + size_t(hv_idx) * 128u + size_t(dv_base) + 4u);
+
+for (int t = 0; t < TL; ++t) {
+  const float4 kk = kn, qq = qn;
+  const float g = gn, beta = bn;
+  const float4 vt0 = vn0, vt1 = vn1;
+  if (t + 1 < TL) {
+    kn = *(const device float4*)(pk + (size_t(t + 1) * size_t(HK) + hk_idx) * 128u + lane * 4u);
+    qn = *(const device float4*)(pq + (size_t(t + 1) * size_t(HK) + hk_idx) * 128u + lane * 4u);
+    gn = pg[(size_t(t + 1) * size_t(HV) + hv_idx) * 2u];
+    bn = pg[(size_t(t + 1) * size_t(HV) + hv_idx) * 2u + 1u];
+    vn0 = *(const device float4*)(pv + (size_t(t + 1) * size_t(HV) + hv_idx) * 128u + size_t(dv_base));
+    vn1 = *(const device float4*)(pv + (size_t(t + 1) * size_t(HV) + hv_idx) * 128u + size_t(dv_base) + 4u);
+  }
+  if constexpr (LINEAR == 0) {
+    const int p = parents[t];
+    if (t > 0 && p != t - 1) {
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 8; ++r) {
+        const vec<StT, 4> kp = kept[p][r];
+        st[r][0] = float(kp[0]);
+        st[r][1] = float(kp[1]);
+        st[r][2] = float(kp[2]);
+        st[r][3] = float(kp[3]);
+      }
+    }
+  }
+  const float vt[8] = { vt0[0], vt0[1], vt0[2], vt0[3], vt1[0], vt1[1], vt1[2], vt1[3] };
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 8; ++r) {
+    float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      st[r][i] = st[r][i] * g;
+      kv_mem += st[r][i] * kk[i];
+    }
+    kv_mem = simd_sum(kv_mem);
+    const float delta = (vt[r] - kv_mem) * beta;
+    float out = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      st[r][i] = st[r][i] + kk[i] * delta;
+      out += st[r][i] * qq[i];
+    }
+    out = simd_sum(out);
+    if (lane == 0u) y_tg[t][h_local * 128u + dv_base + uint(r)] = static_cast<T>(out);
+    const vec<StT, 4> st_r = vec<StT, 4>(
+        static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+    if constexpr (LINEAR == 0) {
+      if (parents[5 * TL + t] != 0) kept[t][r] = st_r;
+    }
+  }
+}
+
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sgid < uint(TL)) {
+  const int m = int(sgid);
+  const uint half_sg = lane >> 4;
+  const uint sub = lane & 15u;
+  const int h = blk * 2 + int(half_sg);
+  const uint d_base = sub * 8u;
+
+  const size_t y_tg_off = size_t(half_sg) * 128u + size_t(d_base);
+  const vec<T, 4> y0 = *(const threadgroup vec<T, 4>*)(y_tg[m] + y_tg_off);
+  const vec<T, 4> y1 = *(const threadgroup vec<T, 4>*)(y_tg[m] + y_tg_off + 4u);
+  const size_t z_off = size_t(m) * size_t(Z_STRIDE) + size_t(Z_OFF) + size_t(h) * 128u + size_t(d_base);
+  const vec<T, 4> z0 = *(const device vec<T, 4>*)(z_buf + z_off);
+  const vec<T, 4> z1 = *(const device vec<T, 4>*)(z_buf + z_off + 4u);
+  const vec<NT, 4> nw0 = *(const device vec<NT, 4>*)(norm_w + d_base);
+  const vec<NT, 4> nw1 = *(const device vec<NT, 4>*)(norm_w + d_base + 4u);
+
+  float yf[8];
+  float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float a = float(y0[r]);
+    const float b = float(y1[r]);
+    yf[r] = a;
+    yf[4 + r] = b;
+    sum_sq = metal::fma(a, a, sum_sq);
+    sum_sq = metal::fma(b, b, sum_sq);
+  }
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+  const float eps = as_type<float>(uint(EPS_BITS));
+  const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
+
+  const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
+  float v[8];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
+    const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
+    const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
+    const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+    float s0, s1;
+    TNX_SPLITMIX_SIGN(k_blk + size_t(r), s0);
+    TNX_SPLITMIX_SIGN(k_blk + 4u + size_t(r), s1);
+    v[r] = float(bfloat(n0 * g0)) * s0;
+    v[4 + r] = float(bfloat(n1 * g1)) * s1;
+  }
+
+  TNX_FWHT256(v, 0, lane);
+
+  const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+  *(device vec<ROT_T, 4>*)(x_rot + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+  *(device vec<ROT_T, 4>*)(x_rot + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+}
+
+#elif EPI_MODE == 11
+
+// Single-dispatch GDN verify/decode kernel (`gdnVerifyTreeSingleDispatch`):
+// Fuses conv1d + silu + qk_norm + a/b decay/beta + tree/linear recurrence
+// + per-head RMSNorm(128) * norm_w * sigmoid(z) + H=256 FWHT -> x_rot [TL, HV*128].
+// Grid: (32, 32 * (HV / 2), 1), TG: (32, 32, 1) -> 1 TG (32 SGs) per H=256 block (2 value heads).
+#ifndef FUSE_AB
+#define FUSE_AB 0
+#endif
+#ifndef STATE_OUT
+#define STATE_OUT 0
+#endif
+static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
+static_assert((HV % HK) == 0, "HV must be divisible by HK");
+static_assert((HV / HK) == 1 || ((HV / HK) % 2) == 0, "GRP must be 1 or even");
+static_assert(TL >= 1 && TL <= 16, "TL must be 1..16");
+constexpr int GRP = HV / HK;
+constexpr int KH_BLK = (GRP == 1) ? 2 : 1;
+constexpr int JOBS_PER_T = (GRP == 1) ? 6 : 4;
+const uint lane = thread_index_in_simdgroup;
+const uint sgid = simdgroup_index_in_threadgroup;
+const int blk = int(threadgroup_position_in_grid.y);
+const uint hv0 = uint(blk) * 2u;
+const uint hv1 = hv0 + 1u;
+const uint h_local = sgid >> 4;
+const uint hv_idx = hv0 + h_local;
+const uint dv_base = (sgid & 15u) * 8u;
+
+threadgroup T q_smem[TL][KH_BLK * 128] __attribute__((aligned(16)));
+threadgroup T k_smem[TL][KH_BLK * 128] __attribute__((aligned(16)));
+threadgroup T v_smem[TL][256] __attribute__((aligned(16)));
+threadgroup float g_smem[TL][2];
+threadgroup float b_smem[TL][2];
+#if FUSE_AB
+threadgroup float red_ab[32][4];
+constexpr int N_K_SG = (TL <= 4) ? 8 : ((TL <= 8) ? 4 : 2);
+const uint sg_t = sgid / uint(N_K_SG);
+const uint k_sg = sgid % uint(N_K_SG);
+if (sg_t < uint(TL)) {
+  float acc_a0 = 0.0f, acc_b0 = 0.0f, acc_a1 = 0.0f, acc_b1 = 0.0f;
+  const device T* xr = x_in + size_t(sg_t) * size_t(K);
+  const size_t w_str = size_t(2 * HV);
+  if constexpr ((K % 8) == 0) {
+    for (uint k = (k_sg * 32u + lane) * 8u; k < uint(K); k += uint(N_K_SG) * 256u) {
+      const uint4 xu = *(const device uint4*)(xr + k);
+      const vec<T, 4> x0 = as_type<vec<T, 4>>(xu.xy);
+      const vec<T, 4> x1 = as_type<vec<T, 4>>(xu.zw);
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const float xv0 = float(x0[r]);
+        const size_t wr0 = size_t(k + uint(r)) * w_str;
+        const vec<T, 2> wa = *(const device vec<T, 2>*)(w_ab + wr0 + size_t(hv0));
+        const vec<T, 2> wb = *(const device vec<T, 2>*)(w_ab + wr0 + size_t(HV) + size_t(hv0));
+        acc_a0 = metal::fma(xv0, float(wa[0]), acc_a0);
+        acc_a1 = metal::fma(xv0, float(wa[1]), acc_a1);
+        acc_b0 = metal::fma(xv0, float(wb[0]), acc_b0);
+        acc_b1 = metal::fma(xv0, float(wb[1]), acc_b1);
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        const float xv1 = float(x1[r]);
+        const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
+        const vec<T, 2> wa = *(const device vec<T, 2>*)(w_ab + wr1 + size_t(hv0));
+        const vec<T, 2> wb = *(const device vec<T, 2>*)(w_ab + wr1 + size_t(HV) + size_t(hv0));
+        acc_a0 = metal::fma(xv1, float(wa[0]), acc_a0);
+        acc_a1 = metal::fma(xv1, float(wa[1]), acc_a1);
+        acc_b0 = metal::fma(xv1, float(wb[0]), acc_b0);
+        acc_b1 = metal::fma(xv1, float(wb[1]), acc_b1);
+      }
+    }
+  } else {
+    for (uint k = k_sg * 32u + lane; k < uint(K); k += uint(N_K_SG) * 32u) {
+      const float xv = float(xr[k]);
+      const size_t wr = size_t(k) * w_str;
+      const vec<T, 2> wa = *(const device vec<T, 2>*)(w_ab + wr + size_t(hv0));
+      const vec<T, 2> wb = *(const device vec<T, 2>*)(w_ab + wr + size_t(HV) + size_t(hv0));
+      acc_a0 = metal::fma(xv, float(wa[0]), acc_a0);
+      acc_a1 = metal::fma(xv, float(wa[1]), acc_a1);
+      acc_b0 = metal::fma(xv, float(wb[0]), acc_b0);
+      acc_b1 = metal::fma(xv, float(wb[1]), acc_b1);
+    }
+  }
+  const float sa0 = simd_sum(acc_a0);
+  const float sb0 = simd_sum(acc_b0);
+  const float sa1 = simd_sum(acc_a1);
+  const float sb1 = simd_sum(acc_b1);
+  if (lane == 0u) {
+    red_ab[sgid][0] = sa0;
+    red_ab[sgid][1] = sb0;
+    red_ab[sgid][2] = sa1;
+    red_ab[sgid][3] = sb1;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+
+for (int job = int(sgid); job < TL * JOBS_PER_T; job += 32) {
+  const int t = job / JOBS_PER_T;
+  const int jc = job % JOBS_PER_T;
+  int comp;
+  uint h_head;
+  uint slot;
+  bool write_hk = false;
+  if constexpr (GRP == 1) {
+    comp = jc >> 1;
+    slot = uint(jc & 1);
+    h_head = hv0 + slot;
+    write_hk = true;
+  } else {
+    comp = (jc < 2) ? jc : 2;
+    slot = (jc < 2) ? 0u : uint(jc - 2);
+    h_head = (jc < 2) ? (hv0 / uint(GRP)) : (hv0 + slot);
+    write_hk = (jc < 2) && ((uint(blk) % uint(GRP / 2)) == 0u);
+  }
+  const uint cb = (comp == 0) ? (h_head * 128u) : ((comp == 1) ? (uint(HK * 128) + h_head * 128u) : (uint(2 * HK * 128) + h_head * 128u));
+  const uint ch_base = cb + lane * 4u;
+  vec<T, 4> tap_v[4];
+#pragma clang loop unroll(full)
+  for (int tap = 0; tap < 4; ++tap) {
+    const int w = (LINEAR != 0) ? (t + tap) : parents[TL + t * 4 + tap];
+    tap_v[tap] = (w < 3)
+        ? *(const device vec<T, 4>*)(conv_state + size_t(w) * size_t(C) + ch_base)
+        : *(const device vec<T, 4>*)(qkv + size_t(w - 3) * size_t(QS) + ch_base);
+  }
+  const vec<T, 4> cur_qkv = *(const device vec<T, 4>*)(qkv + size_t(t) * size_t(QS) + ch_base);
+#if STATE_OUT != 0
+  if (t == 0 && (comp == 2 || write_hk)) {
+    for (int r = 0; r < 3; ++r) {
+      const int sr = r + TL;
+      *(device vec<T, 4>*)(conv_out + size_t(r) * size_t(C) + ch_base) = (sr < 3)
+          ? *(const device vec<T, 4>*)(conv_state + size_t(sr) * size_t(C) + ch_base)
+          : *(const device vec<T, 4>*)(qkv + size_t(sr - 3) * size_t(QS) + ch_base);
+    }
+  }
+#endif
+#if STATE_OUT != 1
+  if (comp == 2 || write_hk) {
+    *(device vec<T, 4>*)(conv_in + size_t(3 + t) * size_t(C) + ch_base) = cur_qkv;
+    for (int r = t; r < 3; r += TL) {
+      *(device vec<T, 4>*)(conv_in + size_t(r) * size_t(C) + ch_base) =
+          *(const device vec<T, 4>*)(conv_state + size_t(r) * size_t(C) + ch_base);
+    }
+  }
+#endif
+  T act[4];
+  float sumsq = 0.0f;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    const vec<T, 4> cw = *(const device vec<T, 4>*)(conv_w + (ch_base + uint(i)) * 4u);
+    float acc = 0.0f;
+#pragma clang loop unroll(full)
+    for (int tap = 0; tap < 4; ++tap) {
+      acc += float(tap_v[tap][i]) * float(cw[tap]);
+    }
+    const T conv = T(acc);
+    const T sy = T(1) / (T(1) + metal::exp(metal::abs(conv)));
+    const T sig = (conv < T(0)) ? sy : (T(1) - sy);
+    act[i] = conv * sig;
+    const float v = float(act[i]);
+    sumsq += v * v;
+  }
+  if (comp < 2) {
+    sumsq = simd_sum(sumsq);
+    const float inv = metal::precise::rsqrt(sumsq / 128.0f + 1e-6f);
+    const T scale = (comp == 0) ? q_scale : k_scale;
+    const vec<T, 4> qkv_v = vec<T, 4>(
+        scale * T(1) * T(float(act[0]) * inv),
+        scale * T(1) * T(float(act[1]) * inv),
+        scale * T(1) * T(float(act[2]) * inv),
+        scale * T(1) * T(float(act[3]) * inv));
+    threadgroup T* sm = ((comp == 0) ? q_smem[t] : k_smem[t]) + size_t(slot) * 128u;
+    *(threadgroup vec<T, 4>*)(sm + lane * 4u) = qkv_v;
+#if STATE_OUT != 1
+    if (comp == 1 && write_hk) {
+      *(device float4*)(pk + (size_t(t) * size_t(HK) + h_head) * 128u + lane * 4u) =
+          float4(float(qkv_v[0]), float(qkv_v[1]), float(qkv_v[2]), float(qkv_v[3]));
+    }
+#endif
+  } else {
+    threadgroup T* vm = v_smem[t] + size_t(slot) * 128u;
+    *(threadgroup vec<T, 4>*)(vm + lane * 4u) = vec<T, 4>(act[0], act[1], act[2], act[3]);
+#if STATE_OUT != 1
+    *(device float4*)(pv + (size_t(t) * size_t(HV) + h_head) * 128u + lane * 4u) =
+        float4(float(act[0]), float(act[1]), float(act[2]), float(act[3]));
+#endif
+  }
+}
+
+if (sgid < uint(2 * TL) && lane == 0u) {
+  const int t_ab = int(sgid >> 1);
+  const uint h_loc = sgid & 1u;
+  const uint h_ab = hv0 + h_loc;
+#if FUSE_AB
+  float tot_a = 0.0f, tot_b = 0.0f;
+  for (int ks = 0; ks < N_K_SG; ++ks) {
+    tot_a += red_ab[t_ab * N_K_SG + ks][h_loc * 2u];
+    tot_b += red_ab[t_ab * N_K_SG + ks][h_loc * 2u + 1u];
+  }
+  const T av = T(tot_a);
+  const T bv = T(tot_b);
+#else
+  const T av = a_in[size_t(t_ab) * size_t(ABS) + size_t(AOFF) + h_ab];
+  const T bv = b_in[size_t(t_ab) * size_t(ABS) + size_t(BOFF) + h_ab];
+#endif
+  const float ea = metal::precise::exp(float(A_log[h_ab]));
+  const T by = T(1) / (T(1) + metal::exp(metal::abs(bv)));
+  const T bsig = (bv < T(0)) ? by : (T(1) - by);
+  const GT apd = GT(float(av) + float(dt_bias[h_ab]));
+  const float ex = metal::precise::exp(float(apd));
+  const float xp1 = 1.0f + ex;
+  float sp;
+  if (xp1 == metal::numeric_limits<float>::max()) {
+    sp = metal::numeric_limits<float>::max();
+  } else if (xp1 == 1.0f) {
+    sp = ex;
+  } else {
+    sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+  }
+  const float gf = float(GT(metal::precise::exp(-(ea * sp))));
+  const float bf = float(bsig);
+  g_smem[t_ab][h_loc] = gf;
+  b_smem[t_ab][h_loc] = bf;
+#if STATE_OUT != 1
+  pg[(size_t(t_ab) * size_t(HV) + h_ab) * 2u] = gf;
+  pg[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
+#endif
+}
+
+if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
+  constexpr int RC = (TL <= 4) ? 2 : 1;
+  const vec<StT, 4> st_r0 = *(const device vec<StT, 4>*)(state_in + (size_t(hv_idx) * 128u + size_t(dv_base)) * 128u + size_t(lane) * 4u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint kh_slot = (GRP == 1) ? h_local : 0u;
+  for (int rb = 0; rb < 8; rb += RC) {
+    float st_c[RC][4];
+    float kept_c[TL][RC][4];
+#pragma clang loop unroll(full)
+    for (int rr = 0; rr < RC; ++rr) {
+      const int r = rb + rr;
+      const vec<StT, 4> st_init = (rb == 0 && rr == 0)
+          ? st_r0
+          : *(const device vec<StT, 4>*)(state_in + (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u);
+      st_c[rr][0] = float(st_init[0]);
+      st_c[rr][1] = float(st_init[1]);
+      st_c[rr][2] = float(st_init[2]);
+      st_c[rr][3] = float(st_init[3]);
+    }
+    for (int t = 0; t < TL; ++t) {
+      const vec<T, 4> kt = *(const threadgroup vec<T, 4>*)(k_smem[t] + kh_slot * 128u + lane * 4u);
+      const vec<T, 4> qt = *(const threadgroup vec<T, 4>*)(q_smem[t] + kh_slot * 128u + lane * 4u);
+      const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+      const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+      const float g = g_smem[t][h_local];
+      const float beta = b_smem[t][h_local];
+      const int p = parents[t];
+      if (t > 0 && p != t - 1) {
+#pragma clang loop unroll(full)
+        for (int rr = 0; rr < RC; ++rr) {
+          st_c[rr][0] = kept_c[p][rr][0];
+          st_c[rr][1] = kept_c[p][rr][1];
+          st_c[rr][2] = kept_c[p][rr][2];
+          st_c[rr][3] = kept_c[p][rr][3];
+        }
+      }
+#pragma clang loop unroll(full)
+      for (int rr = 0; rr < RC; ++rr) {
+        const int r = rb + rr;
+        const float vt_r = float(v_smem[t][h_local * 128u + dv_base + uint(r)]);
+        float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st_c[rr][i] = st_c[rr][i] * g;
+          kv_mem += st_c[rr][i] * kk[i];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (vt_r - kv_mem) * beta;
+        float out = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st_c[rr][i] = st_c[rr][i] + kk[i] * delta;
+          out += st_c[rr][i] * qq[i];
+        }
+        out = simd_sum(out);
+        if (lane == 0u) v_smem[t][h_local * 128u + dv_base + uint(r)] = static_cast<T>(out);
+        if (parents[5 * TL + t] != 0) {
+          kept_c[t][rr][0] = st_c[rr][0];
+          kept_c[t][rr][1] = st_c[rr][1];
+          kept_c[t][rr][2] = st_c[rr][2];
+          kept_c[t][rr][3] = st_c[rr][3];
+        }
+      }
+    }
+  }
+} else {
+  float st[8][4];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < 8; ++r) {
+    const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+    const vec<StT, 4> st_init = *(const device vec<StT, 4>*)(state_in + base);
+    st[r][0] = float(st_init[0]);
+    st[r][1] = float(st_init[1]);
+    st[r][2] = float(st_init[2]);
+    st[r][3] = float(st_init[3]);
+  }
+
+  vec<StT, 4> kept[LINEAR != 0 ? 1 : TL][8];
+  if constexpr (LINEAR != 0) (void)parents;
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint kh_slot = (GRP == 1) ? h_local : 0u;
+  for (int t = 0; t < TL; ++t) {
+    const vec<T, 4> kt = *(const threadgroup vec<T, 4>*)(k_smem[t] + kh_slot * 128u + lane * 4u);
+    const vec<T, 4> qt = *(const threadgroup vec<T, 4>*)(q_smem[t] + kh_slot * 128u + lane * 4u);
+    const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+    const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+    const float g = g_smem[t][h_local];
+    const float beta = b_smem[t][h_local];
+    const vec<T, 4> vn0 = *(const threadgroup vec<T, 4>*)(v_smem[t] + h_local * 128u + dv_base);
+    const vec<T, 4> vn1 = *(const threadgroup vec<T, 4>*)(v_smem[t] + h_local * 128u + dv_base + 4u);
+    if constexpr (LINEAR == 0) {
+      const int p = parents[t];
+      if (t > 0 && p != t - 1) {
+  #pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+          const vec<StT, 4> kp = kept[p][r];
+          st[r][0] = float(kp[0]);
+          st[r][1] = float(kp[1]);
+          st[r][2] = float(kp[2]);
+          st[r][3] = float(kp[3]);
+        }
+      }
+    }
+    const float vt[8] = {
+        float(vn0[0]), float(vn0[1]), float(vn0[2]), float(vn0[3]),
+        float(vn1[0]), float(vn1[1]), float(vn1[2]), float(vn1[3]),
+    };
+  #pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      float kv_mem = 0.0f;
+  #pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        st[r][i] = st[r][i] * g;
+        kv_mem += st[r][i] * kk[i];
+      }
+      kv_mem = simd_sum(kv_mem);
+      const float delta = (vt[r] - kv_mem) * beta;
+      float out = 0.0f;
+  #pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        st[r][i] = st[r][i] + kk[i] * delta;
+        out += st[r][i] * qq[i];
+      }
+      out = simd_sum(out);
+      if (lane == 0u) v_smem[t][h_local * 128u + dv_base + uint(r)] = static_cast<T>(out);
+      const vec<StT, 4> st_r = vec<StT, 4>(
+          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+  #pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+      if constexpr (LINEAR == 0) {
+        if (parents[5 * TL + t] != 0) kept[t][r] = st_r;
+      }
+    }
+  }
+
+  #if STATE_OUT != 0
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < 8; ++r) {
+    const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+    *(device vec<StT, 4>*)(state_out + base) = vec<StT, 4>(
+        static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+  }
+  #endif
+}
+
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sgid < uint(TL)) {
+  const int m = int(sgid);
+  const uint half_sg = lane >> 4;
+  const uint sub = lane & 15u;
+  const int h = blk * 2 + int(half_sg);
+  const uint d_base = sub * 8u;
+
+  const size_t y_tg_off = size_t(half_sg) * 128u + size_t(d_base);
+  const vec<T, 4> y0 = *(const threadgroup vec<T, 4>*)(v_smem[m] + y_tg_off);
+  const vec<T, 4> y1 = *(const threadgroup vec<T, 4>*)(v_smem[m] + y_tg_off + 4u);
+  const size_t z_off = size_t(m) * size_t(Z_STRIDE) + size_t(Z_OFF) + size_t(h) * 128u + size_t(d_base);
+  const vec<T, 4> z0 = *(const device vec<T, 4>*)(z_buf + z_off);
+  const vec<T, 4> z1 = *(const device vec<T, 4>*)(z_buf + z_off + 4u);
+  const vec<NT, 4> nw0 = *(const device vec<NT, 4>*)(norm_w + d_base);
+  const vec<NT, 4> nw1 = *(const device vec<NT, 4>*)(norm_w + d_base + 4u);
+
+  float yf[8];
+  float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float a = float(y0[r]);
+    const float b = float(y1[r]);
+    yf[r] = a;
+    yf[4 + r] = b;
+    sum_sq = metal::fma(a, a, sum_sq);
+    sum_sq = metal::fma(b, b, sum_sq);
+  }
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+  sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+  const float eps = as_type<float>(uint(EPS_BITS));
+  const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
+
+  const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
+  float v[8];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
+    const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
+    const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
+    const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+    float s0, s1;
+    TNX_SPLITMIX_SIGN(k_blk + size_t(r), s0);
+    TNX_SPLITMIX_SIGN(k_blk + 4u + size_t(r), s1);
+    v[r] = float(bfloat(n0 * g0)) * s0;
+    v[4 + r] = float(bfloat(n1 * g1)) * s1;
+  }
+
+  TNX_FWHT256(v, 0, lane);
+
+  const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+  *(device vec<ROT_T, 4>*)(x_rot + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+  *(device vec<ROT_T, 4>*)(x_rot + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+}
+
+#elif EPI_MODE == 12
+
+// Fused prefill GDN prologue (`M > 16`):
+//   Reads X [M, K] (or [1, M, K]) bfloat16 ONCE into registers & SMEM tile,
+//   computes AB_OUT [1, M, 2*HV] bfloat16 via NAX matmul2d(BM, 64, 256),
+//   and computes XQ [M, K] int8 + XS [K/256, M] float32 via SplitMix64 + FWHT256 + INT8 quant directly from registers.
+// Grid: (ceilDiv(M, BM) * 256, 1, 1), TG: (256, 1, 1).
+using namespace mpp::tensor_ops;
+static_assert(BM == 16 || BM == 32, "BM must be 16 or 32");
+static_assert(K >= 256 && (K % 256) == 0 && K <= 4096, "K must be a multiple of 256 up to 4096");
+static_assert(HV >= 1 && (2 * HV) <= 64, "2 * HV must be <= 64");
+constexpr int NSG = 8;
+constexpr int NT = NSG * 32;
+constexpr int NB = K / 256;
+constexpr int ROWS_PER_SG = BM / NSG;
+constexpr bool USE_DB = (BM == 16);
+constexpr int AB_BN = 64;
+
+const int M = (X_NDIM == 2) ? int(X_shape[0]) : int(X_shape[1]);
+const int m0 = int(threadgroup_position_in_grid.x) * BM;
+const int m_live = min(BM, M - m0);
+if (m_live <= 0) return;
+
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+
+threadgroup bfloat x_tg[USE_DB ? 2 : 1][BM * 256] __attribute__((aligned(16)));
+
+constexpr auto ab_desc = matmul2d_descriptor(BM, AB_BN, 256, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<ab_desc, execution_simdgroups<NSG>> op_ab;
+using x_tg_tensor = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+using w_ab_tensor = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+
+x_tg_tensor tX0(x_tg[0], dextents<int32_t, 2>(256, BM), array<int32_t, 2>({1, 256}));
+w_ab_tensor tW_dummy((device bfloat*)W_AB, dextents<int32_t, 2>(2 * HV, 256), array<int32_t, 2>({1, 2 * HV}));
+auto sW_dummy = tW_dummy.template slice<AB_BN, 256>(0, 0);
+auto c_ab = op_ab.template get_destination_cooperative_tensor<decltype(tX0), decltype(sW_dummy), float>();
+TNX_FOR_HELD_V(c_ab, i) c_ab[i] = 0.0f;
+
+uint4 x_reg[ROWS_PER_SG];
+#pragma clang loop unroll(full)
+for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+  const int r_loc = int(sgid) * ROWS_PER_SG + rr;
+  const uint4 xv = (r_loc < m_live)
+      ? *(const device uint4*)(X + size_t(m0 + r_loc) * size_t(K) + size_t(lane) * 8u)
+      : uint4(0u);
+  x_reg[rr] = xv;
+  *(threadgroup uint4*)(x_tg[0] + size_t(r_loc) * 256u + size_t(lane) * 8u) = xv;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int kb = 0; kb < NB; ++kb) {
+  const size_t k_base = size_t(kb) * 256u;
+  const int cur_buf = USE_DB ? (kb & 1) : 0;
+  x_tg_tensor tX_cur(x_tg[cur_buf], dextents<int32_t, 2>(256, BM), array<int32_t, 2>({1, 256}));
+  w_ab_tensor tW((device bfloat*)W_AB + k_base * size_t(2 * HV), dextents<int32_t, 2>(2 * HV, 256), array<int32_t, 2>({1, 2 * HV}));
+  auto sW = tW.template slice<AB_BN, 256>(0, 0);
+  op_ab.run(tX_cur, sW, c_ab);
+
+  uint4 x_nxt[ROWS_PER_SG];
+  if constexpr (USE_DB) {
+    if (kb + 1 < NB) {
+      const size_t nxt_k = size_t(kb + 1) * 256u;
+      const int nxt_buf = (kb + 1) & 1;
+#pragma clang loop unroll(full)
+      for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+        const int r_loc = int(sgid) * ROWS_PER_SG + rr;
+        const uint4 xv = (r_loc < m_live)
+            ? *(const device uint4*)(X + size_t(m0 + r_loc) * size_t(K) + nxt_k + size_t(lane) * 8u)
+            : uint4(0u);
+        x_nxt[rr] = xv;
+        *(threadgroup uint4*)(x_tg[nxt_buf] + size_t(r_loc) * 256u + size_t(lane) * 8u) = xv;
+      }
+    }
+  } else if (kb + 1 < NB) {
+    const size_t nxt_k = size_t(kb + 1) * 256u;
+#pragma clang loop unroll(full)
+    for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+      const int r_loc = int(sgid) * ROWS_PER_SG + rr;
+      x_nxt[rr] = (r_loc < m_live)
+          ? *(const device uint4*)(X + size_t(m0 + r_loc) * size_t(K) + nxt_k + size_t(lane) * 8u)
+          : uint4(0u);
+    }
+  }
+
+  const size_t k_col = k_base + size_t(lane) * 8u;
+  const uint smask = tnx_sign_mask8(k_col);
+#pragma clang loop unroll(full)
+  for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+    const int r_loc = int(sgid) * ROWS_PER_SG + rr;
+    if (r_loc < m_live) {
+      const vec<bfloat, 4> x0 = as_type<vec<bfloat, 4>>(x_reg[rr].xy);
+      const vec<bfloat, 4> x1 = as_type<vec<bfloat, 4>>(x_reg[rr].zw);
+      float v[8];
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -float(x0[r]) : float(x0[r]);
+        v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -float(x1[r]) : float(x1[r]);
+      }
+      TNX_FWHT256(v, 0, lane);
+
+      const float m0_v = metal::max(metal::abs(v[0]), metal::abs(v[1]));
+      const float m1_v = metal::max(metal::abs(v[2]), metal::abs(v[3]));
+      const float m2_v = metal::max(metal::abs(v[4]), metal::abs(v[5]));
+      const float m3_v = metal::max(metal::abs(v[6]), metal::abs(v[7]));
+      const float amax = simd_max(metal::max(metal::max(m0_v, m1_v), metal::max(m2_v, m3_v)));
+      const float sv = metal::max(precise::divide(amax, 127.0f), 1e-20f);
+      const float inv = precise::divide(1.0f, sv);
+      const float4 v0 = float4(v[0], v[1], v[2], v[3]) * inv;
+      const float4 v1 = float4(v[4], v[5], v[6], v[7]) * inv;
+      const char4 q0 = char4(clamp(rint(v0), -127.0f, 127.0f));
+      const char4 q1 = char4(clamp(rint(v1), -127.0f, 127.0f));
+      const size_t row = size_t(m0 + r_loc);
+      *(device uint2*)(XQ + row * size_t(K) + k_col) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+      if (lane == 0u) XS[size_t(kb) * size_t(M) + row] = sv;
+    }
+  }
+
+  if (kb + 1 < NB) {
+    if constexpr (!USE_DB) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+      for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+        const int r_loc = int(sgid) * ROWS_PER_SG + rr;
+        *(threadgroup uint4*)(x_tg[0] + size_t(r_loc) * 256u + size_t(lane) * 8u) = x_nxt[rr];
+      }
+    }
+#pragma clang loop unroll(full)
+    for (int rr = 0; rr < ROWS_PER_SG; ++rr) x_reg[rr] = x_nxt[rr];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+if (m_live == BM && (2 * HV) == AB_BN) {
+  auto d_ab = op_ab.template get_destination_cooperative_tensor<decltype(tX0), decltype(sW_dummy), bfloat>();
+  TNX_FOR_HELD_V(c_ab, i) d_ab[i] = bfloat(c_ab[i]);
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> outAB((device bfloat*)AB_OUT + size_t(m0) * size_t(2 * HV), dextents<int32_t, 2>(2 * HV, BM), array<int32_t, 2>({1, 2 * HV}));
+  d_ab.store(outAB);
+} else {
+  TNX_FOR_HELD(c_ab, i, row, col) {
+    if (row < m_live && col < (2 * HV)) {
+      AB_OUT[size_t(m0 + row) * size_t(2 * HV) + size_t(col)] = bfloat(c_ab[i]);
+    }
+  }
+}
+
+#elif EPI_MODE == 13
+
+// Pure BF16 NAX GEMM for GDN joined_ab prefill (`M > 16`, 0 B SMEM):
+//   X [M, K] (or [1, M, K]) bf16 @ W_AB [K, 2*HV] bf16 -> AB_OUT [1, M, 2*HV] bf16.
+// Grid: (ceilDiv(M, BM_T) * NSG_T * 32, 1, 1), TG: (NSG_T * 32, 1, 1).
+using namespace mpp::tensor_ops;
+static_assert(BM_T == 32 || BM_T == 64 || BM_T == 128, "BM_T must be 32, 64, or 128");
+static_assert(NSG_T == 4 || NSG_T == 8, "NSG_T must be 4 or 8");
+static_assert(K >= 64 && (K % 64) == 0, "K must be a positive multiple of 64");
+static_assert(HV >= 1 && (2 * HV) <= 64, "2 * HV must be <= 64");
+constexpr int BK_SAFE = (BK_T > 0) ? BK_T : 64;
+static_assert(BK_T == 0 || (K % BK_SAFE) == 0, "K must be a multiple of BK_T");
+constexpr int AB_BN = 64;
+
+const int xd = int(X_ndim);
+const int M = int(X_shape[xd - 2]);
+const int xsm = int(X_strides[xd - 2]);
+const int xsk = int(X_strides[xd - 1]);
+const int wsm = int(W_AB_strides[0]);
+const int wsn = int(W_AB_strides[1]);
+const int m0 = int(threadgroup_position_in_grid.x) * BM_T;
+const int m_live = min(BM_T, M - m0);
+if (m_live <= 0) return;
+
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tX(
+    (device bfloat*)X + size_t(m0) * size_t(xsm),
+    dextents<int32_t, 2>(K, m_live),
+    array<int32_t, 2>({xsk, xsm}));
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tW(
+    (device bfloat*)W_AB,
+    dextents<int32_t, 2>(2 * HV, K),
+    array<int32_t, 2>({wsn, wsm}));
+
+#define TNX_EPI13_STORE(op_, c_, tx_t_, tw_t_)                                                           \
+  do {                                                                                                   \
+    if (m_live == BM_T && (2 * HV) == AB_BN) {                                                           \
+      auto d_ab_ = (op_).template get_destination_cooperative_tensor<tx_t_, tw_t_, bfloat>();            \
+      TNX_FOR_HELD_V(c_, i) d_ab_[i] = bfloat((c_)[i]);                                                  \
+      tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> outAB(                                 \
+          (device bfloat*)AB_OUT + size_t(m0) * size_t(2 * HV),                                          \
+          dextents<int32_t, 2>(AB_BN, BM_T),                                                             \
+          array<int32_t, 2>({1, AB_BN}));                                                                \
+      d_ab_.store(outAB);                                                                                \
+    } else {                                                                                             \
+      TNX_FOR_HELD(c_, i, row, col) {                                                                    \
+        if (row < m_live && col < (2 * HV)) {                                                            \
+          AB_OUT[size_t(m0 + row) * size_t(2 * HV) + size_t(col)] = bfloat((c_)[i]);                    \
+        }                                                                                                \
+      }                                                                                                  \
+    }                                                                                                    \
+  } while (0)
+
+if constexpr (BK_T > 0) {
+  constexpr auto ab_desc = matmul2d_descriptor(
+      BM_T, AB_BN, BK_SAFE, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<ab_desc, execution_simdgroups<NSG_T>> op_ab;
+  auto x0 = tX.template slice<BK_SAFE, BM_T>(0, 0);
+  auto w0 = tW.template slice<AB_BN, BK_SAFE>(0, 0);
+  auto c_ab = op_ab.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
+  TNX_FOR_HELD_V(c_ab, i) c_ab[i] = 0.0f;
+  for (int kb = 0; kb < K; kb += BK_SAFE) {
+    auto sx = tX.template slice<BK_SAFE, BM_T>(kb, 0);
+    auto sw = tW.template slice<AB_BN, BK_SAFE>(0, kb);
+    op_ab.run(sx, sw, c_ab);
+  }
+  TNX_EPI13_STORE(op_ab, c_ab, decltype(x0), decltype(w0));
+} else {
+  constexpr auto ab_desc = matmul2d_descriptor(
+      BM_T, AB_BN, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<ab_desc, execution_simdgroups<NSG_T>> op_ab;
+  auto c_ab = op_ab.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+  op_ab.run(tX, tW, c_ab);
+  TNX_EPI13_STORE(op_ab, c_ab, decltype(tX), decltype(tW));
+}
+#undef TNX_EPI13_STORE
+
+#endif
+
+#undef TNX_SPLITMIX_SIGN
+#undef TNX_FWHT256

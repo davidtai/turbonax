@@ -29,10 +29,48 @@ for (int j = 0; j < SPG; ++j) {
   const int seg = int(sgi) + j * NSG;
   const bool live = seg < NSEG;
   const int k0 = seg * SG + int(lane) * RR;
+  if constexpr (RR == 8) {
+    if (live) {
+      using X_T = metal::remove_cv_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(*x)>>>;
+      float4 xf0, xf1;
+      if constexpr (sizeof(X_T) == 2) {
+        // The body is not a template, so this branch must compile for an f32 x too, where it is discarded: X4 is
+        // vec<X_T, 4> for a 2-byte X_T (the same cast as before) and a stand-in 8-byte type otherwise.
+        using X4 = metal::conditional_t<sizeof(X_T) == 2, vec<X_T, 4>, half4>;
+        const uint4 raw = *(const device uint4*)(x + row + size_t(k0));
+        xf0 = float4(as_type<X4>(raw.xy));
+        xf1 = float4(as_type<X4>(raw.zw));
+      } else if constexpr (sizeof(X_T) == 4) {
+        xf0 = *(const device float4*)(x + row + size_t(k0));
+        xf1 = *(const device float4*)(x + row + size_t(k0 + 4));
+      } else {
 #pragma clang loop unroll(full)
-  for (int r = 0; r < RR; ++r) {
-    const float xv = live ? float(x[row + size_t(k0 + r)]) : 0.0f;
-    v[j * RR + r] = H > 0 && live ? xv * float(sgn[k0 + r]) : xv;
+        for (int r = 0; r < 4; ++r) {
+          xf0[r] = float(x[row + size_t(k0 + r)]);
+          xf1[r] = float(x[row + size_t(k0 + 4 + r)]);
+        }
+      }
+      if constexpr (H > 0) {
+        const float4 slo = *(const device float4*)(sgn + k0);
+        const float4 shi = *(const device float4*)(sgn + k0 + 4);
+        xf0 *= slo;
+        xf1 *= shi;
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 4; ++r) {
+        v[j * 8 + r] = xf0[r];
+        v[j * 8 + 4 + r] = xf1[r];
+      }
+    } else {
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 8; ++r) v[j * 8 + r] = 0.0f;
+    }
+  } else {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RR; ++r) {
+      const float xv = live ? float(x[row + size_t(k0 + r)]) : 0.0f;
+      v[j * RR + r] = H > 0 && live ? xv * float(sgn[k0 + r]) : xv;
+    }
   }
   if (H > 0) {
 #pragma clang loop unroll(full)
@@ -61,6 +99,21 @@ for (int j = 0; j < SPG; ++j) {
     for (int r = 0; r < RR; ++r) v[j * RR + r] *= c;
   }
 }
+#define TNX_QUANT_STORE(inv_) \
+  do { \
+    if constexpr (RR == 8) { \
+      char4 q0_, q1_; \
+      _Pragma("clang loop unroll(full)") \
+      for (int r = 0; r < 4; ++r) { \
+        q0_[r] = char(clamp(rint(v[j * 8 + r] * (inv_)), -127.0f, 127.0f)); \
+        q1_[r] = char(clamp(rint(v[j * 8 + 4 + r] * (inv_)), -127.0f, 127.0f)); \
+      } \
+      *(device uint2*)(q + row + size_t(k0)) = uint2(as_type<uint>(q0_), as_type<uint>(q1_)); \
+    } else { \
+      _Pragma("clang loop unroll(full)") \
+      for (int r = 0; r < RR; ++r) q[row + size_t(k0 + r)] = char(clamp(rint(v[j * RR + r] * (inv_)), -127.0f, 127.0f)); \
+    } \
+  } while (0)
 if (B == 0) {
   threadgroup float red[NSG];
   float t = 0.0f;
@@ -79,8 +132,7 @@ if (B == 0) {
     const int seg = int(sgi) + j * NSG;
     if (seg >= NSEG) continue;
     const int k0 = seg * SG + int(lane) * RR;
-#pragma clang loop unroll(full)
-    for (int r = 0; r < RR; ++r) q[row + size_t(k0 + r)] = char(clamp(rint(v[j * RR + r] * inv_row), -127.0f, 127.0f));
+    TNX_QUANT_STORE(inv_row);
   }
   if (sgi == 0 && lane == 0) s[m] = s_row;
 } else {
@@ -102,11 +154,11 @@ if (B == 0) {
     }
     const float sv = max(precise::divide(a, 127.0f), FLOOR_S);
     const float inv = precise::divide(1.0f, sv);
-#pragma clang loop unroll(full)
-    for (int r = 0; r < RR; ++r) q[row + size_t(k0 + r)] = char(clamp(rint(v[j * RR + r] * inv), -127.0f, 127.0f));
+    TNX_QUANT_STORE(inv);
     if ((lane % LG) == 0) {
       const int g = k0 / (B > 0 ? B : 1);
       s[size_t(g) * size_t(x_shape[0]) + size_t(m)] = sv;
     }
   }
 }
+#undef TNX_QUANT_STORE

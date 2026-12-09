@@ -762,6 +762,11 @@ fn mlxTakesNax(m: c_int, n: c_int, k: c_int) bool {
     return split <= 1;
 }
 
+// MLX's process settings (mlx/config.h, MLX_API in libmlx): `get` reads a setting (from the environment on first
+// use, then cached for the process), `update` sets it for the process.
+extern fn _ZN3mlx4core6config3getEPKci(name: [*:0]const u8, default_val: c_int) c_int;
+extern fn _ZN3mlx4core6config6updateEPKci(name: [*:0]const u8, val: c_int) void;
+
 /// x times the dequantized weight in fp32, evaluated.
 fn fp32Truth(x: mlx.mlx_array, t: [3]mlx.mlx_array, bits: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     var wd = mlx.mlx_array_new();
@@ -801,6 +806,14 @@ fn casePrefillMlxBits() !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer release(0);
+    // MLX's qmm as mlx-serve runs it: the server and its test process set MLX_ENABLE_INT8_QMM=0 (mlx-serve
+    // src/mlx/state.zig `applyMlxInt8Pin`, src/test_process.zig). Without that, MLX 0.33 sends the 4-, 6- and 8-bit
+    // calls here at 8200 rows and N 512 or 1024 to its int8 qmm (`use_qmm_int_nax`), which quantizes the rows to int8:
+    // no fp kernel has its bits. A test process of its own (TurboNAX's suite) has no such setup, so the test sets it
+    // and restores the process's value after.
+    const int8_qmm = _ZN3mlx4core6config3getEPKci("MLX_ENABLE_INT8_QMM", 1);
+    _ZN3mlx4core6config6updateEPKci("MLX_ENABLE_INT8_QMM", 0);
+    defer _ZN3mlx4core6config6updateEPKci("MLX_ENABLE_INT8_QMM", int8_qmm);
     // A joined GDN in-projection in miniature (32-column tiles, views of 48 rows
     // off the tile grid) and a joined gate|up (64-column tiles).
     for ([_]u32{ 4, 5, 6, 8 }) |bits| for ([_][]const c_int{ &.{ 1024, 512, 48, 48 }, &.{ 512, 512 } }, 0..) |widths, ci| {

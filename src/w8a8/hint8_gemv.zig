@@ -410,8 +410,9 @@ fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_d
 
 /// The GEMV's inner block B_BLK: the format's block, except on row-scaled weights with a 256 block at M >= 4, where
 /// 128 (8 lanes a row, 4 rows a SIMD group) keeps more rows in flight. B_BLK sets how a row's K is split over lanes, so
-/// one row's f32 sum, and so its output bits, can differ between M <= 3 and M >= 4 on those weights.
-fn resolveRowBBlk(f: bf64.Format, m: c_int, k: c_int, is_row: bool) c_int {
+/// one row's f32 sum, and so its output bits, can differ between M <= 3 and M >= 4 on those weights. `hint8_decode`'s
+/// row-scaled GEMVs take the same rule.
+pub fn resolveRowBBlk(f: bf64.Format, m: c_int, k: c_int, is_row: bool) c_int {
     const default_b: c_int = @intCast(f.h);
     if (!is_row) return default_b;
     if (m >= 4 and default_b == 256 and @rem(k, 128) == 0) return 128;

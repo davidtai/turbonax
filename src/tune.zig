@@ -284,6 +284,9 @@ pub const rows = [_]Row{
     // by name, so the table's pick at those rows does not change for callers that did not ask.
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 512, .cfg = .{ .bm = 64, .bn = 128, .nsg = 4, .swz = 3, .two = true } }, // router medium-M generic
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 128, .k = 2304, .m_min = 1024, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false, .split = 2 } }, // router
+    // Qwen4-35B-A3B hyper-connection up projection (RF, K 256).
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
     // The square-size defaults (below).
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .bm = 256, .bn = 128, .nsg = 16, .swz = 0 } },
@@ -359,6 +362,19 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 13824, .k = 2304, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2304, .k = 6912, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false } },
+    // Qwen4-35B-A3B
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 12288, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn qkvz
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 12288, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // gdn qkvz
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 9856, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // attn qkvi
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 9856, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false } }, // attn qkvi
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 4096, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn out / attn o_proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 4096, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // gdn out / attn o_proj
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2048, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // shared gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 1024, .k = 2048, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // shared gate_up
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 512, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false } }, // shared down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 2048, .k = 512, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = true } }, // shared down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 8192, .m_min = 16, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 } }, // hc down
+    .{ .arch = "applegpu_g17d", .kind = .int8, .n = 256, .k = 8192, .m_min = 2048, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 } }, // hc down
     // Generic fallbacks
     .{ .arch = "applegpu_g17d", .kind = .int8, .cfg = .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 0, .two = false } },
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
@@ -385,6 +401,61 @@ pub const block_candidates = [_]Config{
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .split = 2 }, // 32
     .{ .mode = 3, .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
 };
+
+/// One per-shape block-fold tile from `TNX_GEMM_W17H_OVR` (root.blockConfigFor): the mode-2 tile an N x K call takes.
+/// The fold adds the K-blocks in order whatever the tile, so a tile changes the speed, not the bits.
+pub const ShapeOverride = struct { n: c_int, k: c_int, cfg: Config };
+
+pub const ShapeOverrides = struct {
+    pub const max = 16;
+    entries: [max]ShapeOverride = undefined,
+    len: usize = 0,
+
+    pub fn get(self: *const ShapeOverrides, n: c_int, k: c_int) ?Config {
+        for (self.entries[0..self.len]) |e| {
+            if (e.n == n and e.k == k) return e.cfg;
+        }
+        return null;
+    }
+};
+
+/// Parses `raw`, entries `N,K,BM,BN,NSG,SWZ,TWO` separated by `;` (TWO is 0, 1, false or true; blank entries are skipped),
+/// into `out`. Returns null when every entry is taken, else why the spec is refused (the caller names it): a malformed
+/// entry, a tile the block fold has no kernel for, two entries for one shape, or more than `ShapeOverrides.max` entries.
+pub fn parseShapeOverrides(raw: []const u8, out: *ShapeOverrides) ?[]const u8 {
+    out.len = 0;
+    var it = std.mem.splitScalar(u8, raw, ';');
+    while (it.next()) |seg_raw| {
+        const seg = std.mem.trim(u8, seg_raw, " \t");
+        if (seg.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, seg, ',');
+        var nums: [6]c_int = undefined;
+        for (&nums) |*dst| {
+            const tok = std.mem.trim(u8, fields.next() orelse return "an entry has fewer than 7 fields (N,K,BM,BN,NSG,SWZ,TWO)", " \t");
+            dst.* = std.fmt.parseInt(c_int, tok, 10) catch return "a field of N,K,BM,BN,NSG,SWZ is not an integer";
+        }
+        const two_str = std.mem.trim(u8, fields.next() orelse return "an entry has fewer than 7 fields (N,K,BM,BN,NSG,SWZ,TWO)", " \t");
+        if (fields.next() != null) return "an entry has more than 7 fields (N,K,BM,BN,NSG,SWZ,TWO)";
+        const two = if (std.mem.eql(u8, two_str, "1") or std.mem.eql(u8, two_str, "true"))
+            true
+        else if (std.mem.eql(u8, two_str, "0") or std.mem.eql(u8, two_str, "false"))
+            false
+        else
+            return "TWO is not 0, 1, false or true";
+        const n, const k, const bm, const bn, const nsg, const swz = nums;
+        if (n <= 0 or k <= 0) return "N and K must be positive";
+        if (bm != 32 and bm != 64 and bm != 128 and bm != 256) return "BM is not 32, 64, 128 or 256";
+        if (bn != 32 and bn != 64 and bn != 128) return "BN is not 32, 64 or 128";
+        if (nsg < 1 or nsg > 32) return "NSG is not 1..32";
+        if (@rem(bm * bn, nsg * 32) != 0 or @divTrunc(bm * bn, nsg * 32) > 64) return "BM x BN is not a multiple of NSG x 32 with at most 64 accumulators a thread";
+        if (swz < 0 or swz > 8) return "SWZ is not 0..8";
+        if (out.get(n, k) != null) return "two entries name the same N,K";
+        if (out.len == ShapeOverrides.max) return "more than 16 entries";
+        out.entries[out.len] = .{ .n = n, .k = k, .cfg = .{ .mode = 2, .bm = bm, .bn = bn, .nsg = nsg, .swz = swz, .two = two } };
+        out.len += 1;
+    }
+    return null;
+}
 
 /// The config a call takes (see the file comment).
 pub fn pick(table: []const Row, arch: []const u8, kind: Kind, m: c_int, n: c_int, k: c_int) Config {
@@ -529,4 +600,30 @@ test "turbonax tune: every row in rows and block_rows keeps K/split alignment an
     try std.testing.expect(@rem(@as(c_int, 2304), router_small_m.split * router_small_m.bk) == 0);
     const rt512 = pick(&rows, "applegpu_g17d", .bf16, 512, 128, 2304);
     try std.testing.expect(rt512.split == 1 and rt512.bm == 64 and rt512.bn == 128);
+}
+
+test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malformed one by its reason" {
+    var o: ShapeOverrides = .{};
+    try std.testing.expectEqual(@as(?[]const u8, null), parseShapeOverrides("12288,2048,64,128,8,4,1;9856,2048,64,128,8,3,1; ;2048,512,64,128,8,3,0", &o));
+    try std.testing.expectEqual(@as(usize, 3), o.len);
+    const c = o.get(12288, 2048).?;
+    try std.testing.expectEqual(Config{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 4, .two = true }, c);
+    try std.testing.expect(!o.get(2048, 512).?.two);
+    try std.testing.expectEqual(@as(?Config, null), o.get(2048, 4096));
+    for ([_][]const u8{
+        "12288,2048,64,128,8,4", // 6 fields
+        "12288,2048,64,128,8,4,1,0", // 8 fields
+        "12288,2048,64,x,8,4,1",
+        "12288,2048,64,128,8,4,yes",
+        "12288,2048,48,128,8,4,1", // BM
+        "12288,2048,64,256,8,4,1", // BN
+        "12288,2048,32,32,3,4,1", // 1024 elements over 96 threads
+        "12288,2048,64,128,8,9,1", // SWZ
+        "0,2048,64,128,8,4,1",
+        "12288,2048,64,128,8,4,1;12288,2048,128,64,8,4,1", // the same shape twice
+    }) |bad| try std.testing.expect(parseShapeOverrides(bad, &o) != null);
+    var many: [17 * 24]u8 = undefined;
+    var w: usize = 0;
+    for (0..17) |i| w += (std.fmt.bufPrint(many[w..], "{d},2048,64,128,8,3,1;", .{i + 1}) catch unreachable).len;
+    try std.testing.expect(parseShapeOverrides(many[0..w], &o) != null);
 }
