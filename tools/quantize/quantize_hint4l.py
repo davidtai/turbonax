@@ -58,7 +58,6 @@ from formats.block_lut import (
 from formats.common import eval_metrics
 from formats.yaqa import SketchStore, pack_lut_moe_yaqa, pack_lut_yaqa
 from formats.yaqa_gpu import pack_lut_moe_yaqa_gpu
-from formats.yaqa_paper import PAPER_DAMP, round_paper_bank
 import hint_spec
 from formats.gpu_lut import (
     is_gpu_available,
@@ -1187,6 +1186,7 @@ def yaqa_round_bank(rot_f32: np.ndarray, sketch: Any, bank: str, k: str, kind: s
                              "needs a split gate_up sketch (yaqa_sketch.py --gate-up split)")
         if kind != "expert_3d":
             raise ValueError(f"{k}: a 2-D expert tensor under a sketch (the sketches cover stacked banks)")
+        from formats.yaqa_paper import PAPER_DAMP, round_paper_bank  # checked present by yaqa_paper_of
         print(f"  [yaqa] {k} {list(rot_f32.shape)} paper mode: input block {paper['input_block']}, output block 1, "
               f"natural order, damping {PAPER_DAMP} x mean diagonal (added until the Cholesky factor exists), scales "
               f"fixed before the sweep, no refinement, rht input; cpu float64", flush=True)
@@ -1259,6 +1259,10 @@ def yaqa_paper_of(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
         if ib is not None:
             raise ValueError("--yaqa-input-block is a paper-mode setting (--yaqa-mode paper)")
         return None
+    try:
+        import formats.yaqa_paper  # noqa: F401
+    except ImportError:
+        raise ValueError("--yaqa-mode paper needs formats/yaqa_paper.py, which this repository does not include")
     return {"input_block": 16 if ib is None else int(ib), "rht": "input"}
 
 

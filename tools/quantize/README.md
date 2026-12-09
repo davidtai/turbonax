@@ -90,9 +90,9 @@ two known differences ([Appendix M.4](../../docs/paper/README.md#m4-gptq-against
 YAQA (`--rounding yaqa --sketch <dir>`) is an opt-in research option. It rounds each expert against a
 Kronecker-factored sketch of the model's KL Hessian, H_O ⊗ H_I, with feedback along both the output and the input
 dimension (`pack_lut_yaqa`, `formats/yaqa.py:233`). With a diagonal H_O it runs GPTQ's code path, bit for bit.
-`--yaqa-mode paper` rounds as the official YAQA code does, with HINT4L as the codebook (`formats/yaqa_paper.py`).
+`--yaqa-mode paper`, which rounds as the official YAQA code does, needs a module that this directory does not include.
 `--rounding gptq --sketch <dir>` runs GPTQ on the sketch's own H1. On Qwen4-35B-A3B at 2,048 calibration sequences,
-YAQA in paper mode scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out Fisher-weighted error
+YAQA in paper mode (run from that module) scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out Fisher-weighted error
 ([Appendix M.5](../../docs/paper/README.md#m5-yaqa-against-its-paper-and-its-official-code)). The YAQA-B pack's KLD was
 0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 of the report).
 
@@ -132,7 +132,7 @@ input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#
 | `formats/common.py` | The H256 rotation in float64, the HINT8 quantizer, baseline 4-bit formats and the error metrics |
 | `formats/trellis.py` | Trellis-coded 4-bit prototypes that the package exports; the quantizer does not write them |
 | `formats/gpu_lut.py`, `formats/mlx_f32.py` | The MLX Metal kernels, and the MLX import that keeps float32 matmuls at full precision |
-| `formats/yaqa.py`, `formats/yaqa_gpu.py`, `formats/yaqa_paper.py` | YAQA on the CPU and the GPU, its paper mode, and the reader of sketch directories |
+| `formats/yaqa.py`, `formats/yaqa_gpu.py` | YAQA on the CPU and the GPU, and the reader of sketch directories |
 
 The tools that collect Hessians and YAQA sketches are not in this directory. The code names the sketch collector
 `yaqa_sketch.py`. The format of a sketch directory is described in `formats/yaqa.py:638`.
@@ -140,8 +140,7 @@ The tools that collect Hessians and YAQA sketches are not in this directory. The
 ## Sources and licenses
 
 These files are under the repository's MIT License. The GPTQ code is our own; the authors' code ran only as a test
-oracle. We wrote `formats/yaqa.py` from the YAQA paper only, without opening the authors' code, which is GPL v3. We
-wrote `formats/yaqa_paper.py` from our own description of what the official code does; it copies no code from it.
+oracle. We wrote `formats/yaqa.py` from the YAQA paper only, without opening the authors' code, which is GPL v3.
 `formats/trellis.py` follows the MUL1 codebook and the fractional-rate packing of ExLlamaV3 (MIT), which
 [NOTICE](../../NOTICE) lists.
 
