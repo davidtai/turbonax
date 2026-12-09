@@ -22,11 +22,13 @@ repository README describes the table and the rows it holds.
 Under split-K, each threadgroup stores the raw sums of its K slice, and `src/kernels/reduce.metal` adds the slices in
 slice order and applies the scales. Int32 slices add exactly, so a split-K `gemmI8` gives the bits of the unsplit GEMM.
 
-`gemmI8Block` computes the block folds `B<b>F` and `B<b>F/RF` for b of 32, 64, 128 or 256. It sums each K-block in
-int32 and folds it into an f32 accumulator with `fma`, in block order. It has two layouts. Layout C (config mode 2)
-runs the cooperative tile of `gemm.metal`, stages the block scales in threadgroup memory, and supports split-K.
-Layout S (config mode 3, `src/w8a8/w8a8_fold.metal`) gives each of 8 SIMD groups its own 16 × 64 × 32 int8 MMA, so
-one SIMD group can fold while the others multiply. Layout S needs N to be a multiple of 64.
+`gemmI8Block` computes the block folds `B<b>F` and `B<b>F/RF` for b of 32, 64, 128 or 256. Its caller passes a config,
+usually from `blockConfigFor(format, M, N, K)`, which takes the tile from the table `tune.block_rows`. `blockConfigFor`
+returns null for a row-scaled format, which goes through `gemmI8` instead. It sums each K-block in int32 and folds it
+into an f32 accumulator with `fma`, in block order. It has two layouts. Layout C (config mode 2) runs the cooperative
+tile of `gemm.metal`, stages the block scales in threadgroup memory, and supports split-K. Layout S (config mode 3,
+`src/w8a8/w8a8_fold.metal`) gives each of 8 SIMD groups its own 16 × 64 × 32 int8 MMA, so one SIMD group can fold while
+the others multiply. Layout S needs N to be a multiple of 64.
 
 `src/w8a8/w8a8.zig` holds a second int8 tile GEMM, the W8A8 tile that mlx-serve used for its linears. It uses the
 `gemmI8` formula and order, so it gives the same bits, and it has a SwiGLU epilogue. It uses one tile shape per

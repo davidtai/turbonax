@@ -12,10 +12,10 @@ activation keeps its precision.
 ## How it works
 
 The caller first rotates the activation with the weight's `H<h>` (`rotateHint8`, h of 64, 128 or 256). The result
-`x_rot` is f32, bf16 or f16, and `gemvHint8PreRotated` takes the f32 and bf16 forms. Several weights that share one
-input can reuse one `x_rot`. `gemvHint8` rotates x itself and rounds `x_rot` to bf16, even when x is f32
-(`src/root.zig:695`). To keep an f32 `x_rot`, call `rotateHint8XWithDtype(x, .float32)` and then
-`gemvHint8PreRotated`.
+`x_rot` is f32, bf16 or f16. `gemvHint8PreRotated` takes the f32 and bf16 forms, and the HINT8 and HINT4L MoE decode
+GEMVs also take the f16 form. Several weights that share one input can reuse one `x_rot`. `gemvHint8` rotates x itself
+and rounds `x_rot` to bf16, even when x is f32 (`src/root.zig:695`). To keep an f32 `x_rot`, call
+`rotateHint8XWithDtype(x, .float32)` and then `gemvHint8PreRotated`.
 
 `gemvHint8` is the reference GEMV. Each output row is split over B_BLK / 16 lanes, where B_BLK is the GEMV's inner
 block. Each lane reads 16 consecutive int8 weights of every block with one `uint4` load. The lane converts them to f32
@@ -47,7 +47,7 @@ threadgroup memory.
 
 | Entry point | x | w | Scales | M |
 |---|---|---|---|---|
-| `gemvHint8`, `gemvHint8PreRotated` | f32 or bf16 [M, K] (`x_rot` for `PreRotated`) | int8 [N, K], HINT8 or HINT8-RF | [K/B_BLK, N] or [N] | 1 to 16 |
+| `gemvHint8`, `gemvHint8PreRotated` | f32 or bf16 [M, K] (`x_rot` for `PreRotated`); K a multiple of 64 up to 65,536 (h 64 to 256) | int8 [N, K], HINT8 or HINT8-RF | [K/B_BLK, N] or [N] | 1 to 16 |
 | `gemvHint8W8a16HwPreRotated` | bf16 `x_rot` [M, K] | int8 [N, K] | [N] | 1 to 16 |
 | `gemvW8a16B256PreRotated` | bf16 `x_rot` [M, K] | int8 [N, K], `I8-H256-B256F` | [K/256, N] | 1 to 16 |
 | `gemvQ4G64PreRotated` | `x_rot` [M, K] | MLX affine 4-bit [N, K/8] u32 | scales and biases [N, K/64] | 1 to 16 |

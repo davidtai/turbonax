@@ -1,7 +1,8 @@
 # TurboNAX documentation
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These pages describe the
-code on `main`; where a page uses a branch, it says so.
+Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These pages are the reference
+documentation of the kernels that mlx-serve plugins call to serve HINT8 and HINT4L packs, and of the other kernels in
+the library. They describe the code on `main`; where a page uses a branch, it says so.
 
 TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class GPUs, whose matrix units MLX calls
 NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a
@@ -12,11 +13,10 @@ measured format rates. The [Terms](#terms) table at the end explains the names t
 ## The problem
 
 A large language model spends most of its time in matrix products, and on an M5 GPU the matrix units run them. These
-units multiply int8 operands at twice the bf16 rate. On the M5 Ultra, the int8 × int8 compute ceiling is 260.2 TOP/s
-and the bf16 ceiling is 130.6 TFLOP/s (repository README, "Measured format rates", compute-ceiling test, M5 Ultra,
-2026-11-29). The fp8 and fp4 operand formats run at the bf16 rate or below, so int8 is the fastest format. The
-difficulty is to put weights and activations into int8 with little loss of accuracy. A second goal is that every
-kernel gives the same bits as a reference that anyone can run.
+units multiply int8 operands at twice the bf16 rate, and the fp8 and fp4 operand formats run at the bf16 rate or below
+([repository README, "Measured format rates"](../README.md#measured-format-rates)). So int8 is the fastest format. The
+difficulty is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
+gives the same bits as a reference that anyone can run.
 
 ## The idea
 
@@ -28,20 +28,20 @@ add them into int32, which is exact. Finally, a few f32 operations apply the sca
 fixes. A host oracle computes the same operations, and the tests compare the GPU output with it bit for bit.
 
 The rotation has two steps. First it multiplies each column k by a fixed sign, +1 or −1, from the low bit of
-`splitmix64(k)`. Then it runs a Walsh-Hadamard transform on each block of h values, with h a power of two from 32 to
-256. The sign step and the transform together form a randomized Hadamard transform, as in QuIP# (Tseng et al.,
-2024). One SIMD group of 32 lanes holds a 256-value block in registers, 8 values per lane, and rotates it with no
-threadgroup memory (`TNX_FWHT256`). In every HINT8 block format the rotation block and the scale block have the same
-size, so each scale covers whole rotation blocks. The quantizer rotates each weight
-once, before it stores the weight. At run time, the kernel that produces an activation also rotates it.
+`splitmix64(k)`. Then it runs a Walsh-Hadamard transform on each block of h values, with h a power of two from 32
+to 256. Without the signs, an input that is aligned with one Hadamard row, such as a block of equal values, would collect
+into one output value. The sign step and the transform together form a randomized Hadamard transform, as in QuIP# (Tseng
+et al., 2024). One SIMD group of 32 lanes holds a 256-value block in registers, 8 values per lane, and rotates it with
+no threadgroup memory (`TNX_FWHT256`). In every HINT8 block format the rotation block and the scale block have the same
+size, so each scale covers whole rotation blocks. The quantizer rotates each weight once, before it stores the weight.
+At run time, the kernel that produces an activation also rotates it.
 
 ## The formats
 
-The formats follow from that idea. Each int8 format has a name of three parts, `<element>-<rotation>-<scale>`, for
-example `I8-H256-B256F`:
+Each int8 format has a name of three parts, `<element>-<rotation>-<scale>`, for example `I8-H256-B256F`:
 
 - `I8` is the element, a signed int8 code in [−127, 127].
-- `H<h>` is the rotation: the sign step and a Hadamard transform on blocks of h values.
+- `H<h>` is the rotation, which is the sign step and a Hadamard transform on blocks of h values.
 - `RF` is a scale term with one f32 scale per row over all of K.
 - `B<b>F` is a scale term with one f32 scale per row for each block of b values along K.
 
@@ -50,20 +50,17 @@ calls the f32 steps that turn the integer sums into the output the "fold". For `
 by both row scales once. For `B<b>F` it adds each block's sum, times its scales, into an f32 accumulator, block after
 block.
 
-`HINT8` and `HINT8-RF` are short names. The specification's short-name table describes `HINT8` as "256-block
-Hadamard int8". `HINT8` is `I8-H256-B256F` when K is larger than 256 and 256 divides K, and `HINT8-RF` is
-`I8-H256-RF` when 256 divides K. Other K take smaller blocks, as [formats/hint8.md](formats/hint8.md#names) sets
-out. `HINT4L` stores weights in 4 bits, and a lookup table decodes each code to an int8 value in the units of a HINT8
-block scale. So a HINT4L weight multiplies the same
-activations on the same int8 units, and a model can hold a HINT8 trunk beside HINT4L experts.
+`HINT8` and `HINT8-RF` are short names. `HINT8` is `I8-H256-B256F` when K is larger than 256 and 256 divides K, and
+`HINT8-RF` is `I8-H256-RF` when 256 divides K. Other K take smaller blocks, as
+[formats/hint8.md](formats/hint8.md#names) sets out. `HINT4L` stores weights in 4 bits, and a lookup table decodes each
+code to an int8 value in the units of a HINT8 block scale. So a HINT4L weight multiplies the same activations on the
+same int8 units, and a model can hold a HINT8 trunk beside HINT4L experts.
 
 | Format | What it is | Specification |
 |---|---|---|
 | `HINT8` | Signed Hadamard rotation, int8 codes, one f32 scale per 256-value block (`I8-H256-B256F`), or per row when K is a power of two from 32 to 256 | [formats/hint8.md](formats/hint8.md) |
 | `HINT8-RF` | The same rotation with one f32 scale per row (`I8-H<h>-RF`); the form of the `hint8-rf` pack | [formats/hint8.md](formats/hint8.md) |
 | `HINT4L` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants `L4G16`, `L4G32` and `L4G16-M8` | [formats/hint4.md](formats/hint4.md) |
-
-The old path [int8-formats.md](int8-formats.md) points to the HINT8 specification.
 
 ### Row scales or block scales
 
@@ -74,34 +71,6 @@ exchange, a large value changes the scale of its own block only. The oracle's te
 (`src/w8a8/w8a8_block_f64.zig:812`) uses rows in which one 256-value region is 3 times larger than the rest. On them,
 the `B256F` error is at least 1.65 times smaller than the `RF` error. HINT4L needs a block scale, because its table
 levels are in the units of that scale.
-
-### Scale layouts
-
-The format fixes the value of each scale. Each kernel fixes how the scales lie in memory. Block scales are either
-block-major, `[K/b, rows]`, with the scales of one block side by side, or row-major, `[rows, K/b]`. The refusal checks
-look at shapes only. When the row count equals K/b, they cannot tell the two layouts apart, so a caller must pass
-each kernel the layout that it reads. In the table, H is the hidden size of a model, and inter is the width of an
-expert's intermediate layer. In an expert bank [E, N, K], K is H for Stage 1 and inter for Stage 2.
-
-| Kernel family | Activation x | Weight w | Scale layouts |
-|---|---|---|---|
-| `gemmI8` | int8 codes, any rotation, row scales | int8, row scales | `xs` [M], `ws` [N] |
-| `gemmI8Block` | `B<b>F` | `B<b>F`, or `RF` for `B<b>F/RF` | `xs` [K/b, M] and `ws` [K/b, N], block-major; or `ws` [N] |
-| `quantizeI8` (writes) | `RF` or `B<b>F` | `RF` or `B<b>F` | [rows] or block-major [K/b, rows] |
-| `gemvHint8` | rotated f32 or bf16, not quantized | `HINT8` or `HINT8-RF` | `ws` block-major [K/b, N], or [N] |
-| `gemvW8a16B256PreRotated` | rotated bf16 | `I8-H256-B256F` | `ws` block-major [K/256, N] |
-| `quantizeActSmallM` + `gemmI8Narrow` | `I8-H256-RF` or `I8-H256-B256F` | the same format | `xs` [M] and `ws` [N], or row-major [M, K/256] and [N, K/256] |
-| `gemmI8NarrowB256F`, `gemvI8B256SmallM` | `I8-H256-B256F` | `I8-H256-B256F` | `xs` row-major [M, K/256]; `ws` block-major [K/256, N] |
-| `gemmI8NarrowFused` | float, quantized inside the kernel | `I8-H256-RF` | `ws` [N] |
-| HINT8 MoE, prefill | `I8-H256-B256F` | expert banks `I8-H256-B256F` | `xs` block-major [H/256, M]; banks row-major [E, N, K/256] |
-| HINT8 MoE, decode | rotated f32, bf16 or f16 | expert banks `I8-H256-B256F`; shared expert `I8-H256-B256F` | banks row-major [E, N, K/256]; shared expert block-major [H/256, 2 × inter] |
-| HINT4L MoE, prefill | `I8-H256-B256F` | HINT4L banks | `xs` block-major [K/256, rows]; banks row-major [E, N, K/256] |
-| HINT4L MoE, W8A8 decode | `I8-H256-B256F` | HINT4L banks | `xs` row-major [M, K/256]; banks row-major [E, N, K/256] |
-| Qwen4 prefill epilogues (write) | `I8-H256-B256F`, or `I8-H256-RF` at K 256 | | block-major [K/256, M], or [M] |
-| `convertBank` (writes) | | `I8-H<h>-RF` banks | [E, N] |
-| `convertLinear` (writes) | | `I8-H<h>-RF` or the HINT8 block format | [N] or block-major [K/b, N] |
-
-The pages for each family give the full shapes.
 
 ## How the pieces fit
 
@@ -130,11 +99,11 @@ write `I8-H<h>-RF`, at load time or into a `hint8-rf` pack, and both paths hold 
 
 ## The kernels
 
-The kernels run these formats at every width a model needs. Prompt-width GEMMs use full int8 tiles. Decode and verify
-steps of 1 to 16 rows read the int8 weights with the activation kept in float, because there the weight bytes, not the
-arithmetic, set the time. Between them, narrow kernels quantize a few rows and run short int8 tiles. The
-mixture-of-experts kernels fuse routing, both expert projections, SwiGLU and the activation quantizer. Other modules
-came from mlx-serve and serve formats outside HINT8, such as MLX's affine and fp4 banks.
+The kernel families split the work by the number of rows and by the format. Prompt-width GEMMs use full int8 tiles.
+Decode and verify steps of 1 to 16 rows read the int8 weights with the activation kept in float, because there the
+weight bytes, not the arithmetic, set the time. Between them, narrow kernels quantize a few rows and run short int8
+tiles. The mixture-of-experts kernels fuse routing, both expert projections, SwiGLU and the activation quantizer. Other
+modules came from mlx-serve and serve formats outside HINT8, such as MLX's affine and fp4 banks.
 
 | Family | What it does | Page |
 |---|---|---|
@@ -149,6 +118,58 @@ came from mlx-serve and serve formats outside HINT8, such as MLX's affine and fp
 | Affine quantized matmuls | Row-exact affine matmul, the 2-bit int8 prefill and verify routes, and the verify tile | [kernels/qmm.md](kernels/qmm.md) |
 | bf16 GEMMs | The strided batched GEMM, MLX's fused GEMM at a given tile, and the 32-column GEMM | [kernels/bf16-gemms.md](kernels/bf16-gemms.md) |
 | Pack and converters | The `hint8-rf` pack reader and writer, and the GPU converters from NVFP4, MXFP8 and 8-bit affine | [kernels/pack.md](kernels/pack.md) |
+
+### Which kernel at which width
+
+TurboNAX does not choose a kernel for a call; the consumer does. `src/root.zig` has no dispatcher, and the repository
+states no rule for the choice. The row ranges of the int8 families overlap. The decode GEMVs `gemvHint8` and
+`gemvW8a16B256PreRotated` take M 1 to 16, and so does `gemmI8NarrowFused`. `gemmI8Narrow` takes M 1 to 64, and the dense
+GEMMs `gemmI8` and `gemmI8Block` take any M. So at M = 12 all five take the call.
+
+The families do not give the same bits for a row. The GEMVs multiply a float activation by the int8 weight, and the int8
+GEMMs multiply quantized activation codes. Within one family, the bits of a row can also change with M. The GEMV's inner
+block changes at M = 4 for row-scaled weights with h = 256 (`resolveRowBBlk`). The B256F fold order of `gemmI8Narrow`
+changes at M = 17, where the 16-row tile gives way to the 32-row tile. With row scales, `gemmI8` and `gemmI8Narrow`
+compute the same formula in the same order. A consumer that wants a row's bits to stay the same as M changes must keep
+one family, and one fold order, across that range of M.
+
+## Scale layouts
+
+The format fixes the value of each scale. Each kernel fixes how the scales lie in memory. Block scales are either
+block-major, `[K/b, rows]`, with the scales of one block side by side, or row-major, `[rows, K/b]`. The refusal checks
+look at shapes only. When the row count equals K/b, they cannot tell the two layouts apart, so a caller must pass each
+kernel the layout that it reads. The table gives the main kernels.
+
+| Kernel family | Activation x | Weight w | Scale layouts |
+|---|---|---|---|
+| `gemmI8` | int8 codes, any rotation, row scales | int8, row scales | `xs` [M], `ws` [N] |
+| `gemmI8Block` | `B<b>F` | `B<b>F`, or `RF` for `B<b>F/RF` | `xs` [K/b, M] and `ws` [K/b, N], block-major; or `ws` [N] |
+| `gemvHint8` | rotated f32 or bf16, not quantized | `HINT8` or `HINT8-RF` | `ws` block-major [K/b, N], or [N] |
+| `quantizeActSmallM` + `gemmI8Narrow` | `I8-H256-RF` or `I8-H256-B256F` | the same format | `xs` [M] and `ws` [N], or row-major [M, K/256] and [N, K/256] |
+
+<details>
+<summary>The other kernel families</summary>
+
+H is the hidden size of a model, and inter is the width of an expert's intermediate layer. In an expert bank [E, N, K],
+K is H for Stage 1 and inter for Stage 2.
+
+| Kernel family | Activation x | Weight w | Scale layouts |
+|---|---|---|---|
+| `quantizeI8` (writes) | `RF` or `B<b>F` | `RF` or `B<b>F` | [rows] or block-major [K/b, rows] |
+| `gemvW8a16B256PreRotated` | rotated bf16 | `I8-H256-B256F` | `ws` block-major [K/256, N] |
+| `gemmI8NarrowB256F`, `gemvI8B256SmallM` | `I8-H256-B256F` | `I8-H256-B256F` | `xs` row-major [M, K/256]; `ws` block-major [K/256, N] |
+| `gemmI8NarrowFused` | float, quantized inside the kernel | `I8-H256-RF` | `ws` [N] |
+| HINT8 MoE, prefill | `I8-H256-B256F` | expert banks `I8-H256-B256F` | `xs` block-major [H/256, M]; banks row-major [E, N, K/256] |
+| HINT8 MoE, decode | rotated f32, bf16 or f16 | expert banks `I8-H256-B256F`; shared expert `I8-H256-B256F` | banks row-major [E, N, K/256]; shared expert block-major [H/256, 2 × inter] |
+| HINT4L MoE, prefill | `I8-H256-B256F` | HINT4L banks | `xs` block-major [K/256, rows]; banks row-major [E, N, K/256] |
+| HINT4L MoE, W8A8 decode | `I8-H256-B256F` | HINT4L banks | `xs` row-major [M, K/256]; banks row-major [E, N, K/256] |
+| Qwen4 prefill epilogues (write) | `I8-H256-B256F`, or `I8-H256-RF` at K 256 | | block-major [K/256, M], or [M] |
+| `convertBank` (writes) | | `I8-H<h>-RF` banks | [E, N] |
+| `convertLinear` (writes) | | `I8-H<h>-RF` or the HINT8 block format | [N] or block-major [K/b, N] |
+
+</details>
+
+The pages for each family give the full shapes.
 
 ## Exact and deterministic math
 
@@ -183,9 +204,14 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 | hyper-connections | Qwen4's residual of 4 streams, which learned weights mix at each layer. |
 | PLE | Qwen4's per-layer embedding. |
 | Prism packs | The code's name for packs whose linears hold 2-bit MLX affine codes, such as the Bonsai packs; `qmm_int8` and `qmv_nax2` serve them. |
+| Bonsai packs | The 2-bit packs that Layr-Labs' `mlxfast-bonsai2-27b-engine` serves; `qmm_int8` and `qmv_nax2` follow parts of that engine ([NOTICE](../NOTICE)). |
+| DiT | A diffusion transformer. The media DiTs are the diffusion models that mlx-serve serves, and `src/dit/int8_attn.zig` holds their int8 attention. |
+| MTPLX, oMLX, TensorFold | Open-source projects. mlx-serve ported some of their Metal kernels, and TurboNAX now holds those ports; [NOTICE](../NOTICE) lists the files from each. |
 | GPTQ, YAQA | Two rounding methods that use second-order statistics of the calibration data; the branch quantizer uses GPTQ by default. |
 
 ## Source map
+
+The old specification path [int8-formats.md](int8-formats.md) now points to the HINT8 specification.
 
 | Path | What it holds | Page |
 |---|---|---|

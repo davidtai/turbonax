@@ -7,16 +7,17 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 Models that are not stored in HINT8 or HINT4L still have MoE layers: banks in MLX's affine formats, MXFP4, NVFP4, or a
 GGUF block format. MLX's `gather_qmm` serves them, but not on the matrix units for every shape. These modules run the
 gathered GEMMs of such banks on the matrix units. They came from mlx-serve on 2026-11-29, unchanged except for their
-imports (repository README, "The gathered GEMMs").
+imports ([NOTICE](../../NOTICE) lists them and their oMLX parts).
 
 ## How it works
 
 `src/gather/gather.zig` holds the sorted gather, the row-mapped gather, the paired gate/up with its SwiGLU epilogues,
-and a staged schedule with a scatter of the down projection back to token order. One kernel serves every format: the
-format is the group size `GS`, not a second kernel. The formats are affine 2, 3, 4 and 8 bits at groups of 32, 64 and
-128, MXFP4 (one e8m0 scale per 32 values) and NVFP4 (one e4m3 scale per 16 values, with optional per-expert scales).
-Each entry point returns null where it does not take a call, and the caller then runs MLX's own gather. The first call
-of each kernel and shape class runs a canary against MLX's gather, and a canary that fails turns that class off.
+and a staged schedule with a scatter of the down projection back to token order. One kernel text serves every format.
+The format and the group size are compile-time parameters, such as `GS`, `BITS` and `MX`. The formats are affine 2, 3, 4
+and 8 bits at groups of 32, 64 and 128, MXFP4 (one e8m0 scale per 32 values) and NVFP4 (one e4m3 scale per 16 values,
+with optional per-expert scales). Each entry point returns null where it does not take a call, and the caller then runs
+MLX's own gather. The first call of each kernel and shape class runs a canary against MLX's gather, and a canary that
+fails turns that class off.
 
 `src/decoded_gather/` is the gathered MoE GEMM and fused gate+up over a decoder that the consumer supplies, for GGUF
 banks. The consumer composes the kernel from this module's body and its own block decoders. Each K step, every

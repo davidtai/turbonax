@@ -18,10 +18,10 @@ incomplete block, with the online softmax in f32 (`qsaGatherSdpaPrefill`), or a 
 (`qsaGatherSdpaDecode`). Int8 forms exist for the scoring (`qsaScoreFusedI8`) and for the prefill
 (`qsaGatherSdpaPrefillI8`, which quantizes q per row, k per token after subtracting its mean, and v per channel).
 
-The NAX prefill attention (`nax_attention.zig`) is MLX's NAX flash-attention kernel, ported from oMLX, for q/k head dim
-192 or 128 and v head dim 128, causal, with an optional window and learned sinks. A long key range runs as consecutive
-passes, and each pass gives its f32 row state to the next pass. The passes give the bits of one dispatch.
-`attention256Int8` adds head dim 256 with an int8 QK product.
+The NAX prefill attention (`nax_attention.zig`) is MLX's NAX flash-attention kernel, ported from oMLX (an open-source
+MLX project; see [NOTICE](../../NOTICE)), for q/k head dim 192 or 128 and v head dim 128, causal, with an optional
+window and learned sinks. A long key range runs as consecutive passes, and each pass gives its f32 row state to the next
+pass. The passes give the bits of one dispatch. `attention256Int8` adds head dim 256 with an int8 QK product.
 
 The lane decode attention (`lane_attn.zig`) walks keys in 512-key chunks of 64-key tiles counted from position 0, one
 online-softmax update per tile, and merges the chunks in order. A serial step is the one-node window, so a row of a
@@ -32,9 +32,10 @@ The packed-KV attention (`qkv_mpp.zig`) reads a K/V cache in affine 4 or 8 bits 
 for 1 to 8 query rows per kv head. It dequantizes each 32-key page into threadgroup memory, runs QK and PV through
 `matmul2d`, and emits (m, l, O) partials for each split, which the caller merges.
 
-The media DiTs' int8 attention (`src/dit/int8_attn.zig`) follows SageAttention: Q is int8 per token, K is smoothed by
-its per-channel mean and quantized per 32-key block, P is quantized against each block's row maximum, and V is int8 per
-channel. Both products run on the int8 matrix units. It is lossy.
+The int8 attention of the media DiTs, the diffusion transformers that mlx-serve serves (`src/dit/int8_attn.zig`),
+follows SageAttention. Q is int8 per token, K is smoothed by its per-channel mean and quantized per 32-key block, P is
+quantized against each block's row maximum, and V is int8 per channel. Both products run on the int8 matrix units. It is
+lossy.
 
 ## Operands and shapes
 

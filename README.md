@@ -1,9 +1,9 @@
 # TurboNAX
 
-"We" are the TurboNAX maintainers. TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class
-GPUs, and of the attention and mixture-of-experts kernels that run around them. Apple's Metal tensor ops, such as
-`matmul2d` from Metal Performance Primitives, run on these units. MLX calls the units NAX, and this README does the
-same. MLX launches every kernel as a custom Metal kernel.
+TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs, and of the attention and
+mixture-of-experts kernels that run around them. Apple's Metal tensor ops, such as `matmul2d` from Metal Performance
+Primitives, run on these units. MLX calls the units NAX, and this README does the same. MLX launches every kernel as a
+custom Metal kernel.
 
 The library has dense int8 and bf16 GEMMs, whose kernel config comes from a table keyed by machine and shape. It
 defines the int8 format `HINT8` and the 4-bit format `HINT4L`, with a host oracle that computes their bits. Around
@@ -13,7 +13,7 @@ mlx-serve, such as the gathered MoE GEMMs and several attention kernels.
 [docs/README.md](docs/README.md) is the index of the formats, the kernel families and the integer math.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
-Apple GPUs, and it shares that library's package layout.
+Apple GPUs, and it shares that library's package layout. In this README, "we" are the TurboNAX maintainers.
 
 ## Why int8
 
@@ -21,10 +21,11 @@ On the M5 Ultra, the compute ceiling of int8 × int8 is 260.2 TOP/s, twice the 1
 fp8 and fp4 are at the bf16 rate or below. So TurboNAX has int8 and bf16 GEMMs, and no fp8 or fp4 GEMM. "Measured
 format rates" below gives the measurements and their sources.
 
-To keep int8 accurate, the `HINT8` format rotates both operands with a signed block Hadamard transform, then
-quantizes them with one f32 scale per 256-value block or per row. The int32 sums are exact and the f32 steps after them
-run in a fixed order, so every kernel can match a host oracle bit for bit
-([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)).
+To keep int8 accurate, the `HINT8` format rotates both operands with a signed block Hadamard transform, then quantizes
+them with one f32 scale per 256-value block or per row. The int32 sums are exact and the f32 steps after them run in a
+fixed order. So the int8 GEMMs and the quantizers can match a host oracle bit for bit
+([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)). The other kernels
+differ, and each kernel page under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 
 ## What it holds
 
@@ -39,7 +40,7 @@ run in a fixed order, so every kernel can match a host oracle bit for bit
 | Attention | `qsa`, `nax_attention`, `lane_attn`, `qkv_mpp`, `int8_attn` | [docs/kernels/attention.md](docs/kernels/attention.md) |
 | Gathered MoE GEMMs | `gather`, `decoded_gather` | [docs/kernels/gather.md](docs/kernels/gather.md) |
 | Affine quantized matmuls | `lane_qmm`, `qmm_int8`, `qmv_nax2`, `vqmm_nax` | [docs/kernels/qmm.md](docs/kernels/qmm.md) |
-| bf16 GEMMs | `batched.bmmBf16`, `mlx_gemm`, `narrow` | [docs/kernels/bf16-gemms.md](docs/kernels/bf16-gemms.md) |
+| bf16 GEMMs | `batched.bmmBf16`, `mlx_gemm`, `narrow.gemmN32` (a 32-column bf16 GEMM, not a narrow int8 GEMM) | [docs/kernels/bf16-gemms.md](docs/kernels/bf16-gemms.md) |
 | Pack and converters | `pack`, `hint8_convert` | [docs/kernels/pack.md](docs/kernels/pack.md) |
 
 ## Requirements
@@ -68,9 +69,9 @@ consumer supplies, `sdk`. The `sdk` module must have these members.
 | `sdk.nax_host.row_attn` | `lane_attn` |
 | `sdk.nax_host.Scope`, `NaxCliState`, `nax_attention_cli`, `verifyQmmNaxAvailable` | `nax_attention` |
 
-mlx-serve's `nax_host` is `src/sdk/nax_host.zig`. Not every mlx-serve plugin kit exports it, and the kit of
-mlx-serve's main branch does not. Where the kit's root module has all of these members, an mlx-serve plugin passes it
-as `sdk`. Pin the package by commit and hash in `build.zig.zon`.
+The consumer must provide these members. mlx-serve defines `nax_host` in `src/sdk/nax_host.zig`, but this repository
+does not name a plugin kit that exports it. An mlx-serve plugin can pass its kit's root module as `sdk` only when that
+module has all of these members. Pin the package by commit and hash in `build.zig.zon`.
 
 ```zig
 .turbonax = .{
@@ -123,15 +124,15 @@ that the row applies to. The row gives one kernel config. A call uses the first 
 2. the machine's default row for the kind (N = K = 0), chosen the same way;
 3. a fallback config (128 × 128 tiles, 8 SIMD groups).
 
-The machine key is the GPU architecture string that MLX reports (`applegpu_g17d` on the M5 Ultra). All rows are for
-that key. The 102 Inkling 2 rows of `rows` cover the Inkling 2 Mini trunk, vision, DFlash2 and LM-head shapes, and the
-bf16 router. Two of them are `q4` rows for M ≥ 16384. The router rows have `m_min` 512 (generic) and 1024 (split-K 2).
-The small-M router config, split-K 9, is the named config `router_small_m`, outside the table.
+The machine key is the GPU architecture string that MLX reports (`applegpu_g17d` on the M5 Ultra). All rows are for that
+key. The 102 Inkling 2 rows of `rows` are for projection shapes of the Inkling 2 Mini model and its bf16 router, and the
+comments in `src/tune.zig` name each shape. The router rows have `m_min` 512 (generic) and 1024 (split-K 2). The small-M
+router config, split-K 9, is the named config `router_small_m`, outside the table.
 
 | table | rows | shapes | source |
 |---|---:|---|---|
 | `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) |
-| `rows` | 102 | Inkling 2 Mini, as above | a tile race on the M5 Ultra for the 2 `q4` rows (no log in this repository); no run log for the other 100 |
+| `rows` | 102 | Inkling 2 Mini, as above | a tile race on the M5 Ultra for the 2 rows at N 6,552 and 6,592, K 2,304, M ≥ 16,384 (no log in this repository); no run log for the other 100 |
 | `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) |
 | `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) |
 | `block_rows` | 38 | Inkling 2, vision and DFlash2 fold tiles, and generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
@@ -154,8 +155,7 @@ each, with the best checked config. We add such a line to the table by hand, wit
 
 ## Measured results
 
-Each number in this README names its source: the measurement, the machine and the date. The run logs are not in this
-repository.
+Each number in this README names its source, which is the measurement, the machine and the date. The run logs are not in this repository.
 
 ### Measured format rates
 
@@ -182,17 +182,18 @@ the median of 11 timed runs of the best checked config at that size, in TFLOP/s 
 | GEMM columns and the MLX row | format sweep, M5 Ultra, 2026-11-28 (UTC) |
 | compute ceilings | compute-ceiling test, M5 Ultra, 2026-11-29 (UTC) |
 
-Four results need a note.
+At 16384³ the bf16, half and int8 GEMMs fall to 33% to 59% of their 8192³ rate, and half × MXFP4 falls 5.9%. MLX's bf16
+matmul holds 95.9 at this size, so the drop is in the sweep's kernels. We have not found the cause.
 
-- At 16384³ the bf16, half and int8 GEMMs fall to 33% to 59% of their 8192³ rate. half × MXFP4 falls 5.9%. MLX's
-  bf16 matmul holds 95.9 at this size, so the drop is in the sweep's kernels. We have not found the cause.
-- The fp4 × fp4 GEMM is faster than its compute ceiling. So, for this format, the ceiling test is not an upper bound.
-  The ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
-- The first ceiling run ran only 64 loop iterations per config, because its iteration count overflowed a 32-bit
-  integer. The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to 0.9% above the first
-  run (first compute-ceiling test, M5 Ultra, 2026-11-28 (UTC)).
-- The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
-  formats.
+The fp4 × fp4 GEMM is faster than its compute ceiling, so for this format the ceiling test is not an upper bound. The
+ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
+
+The first ceiling run ran only 64 loop iterations per config, because its iteration count overflowed a 32-bit integer.
+The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to 0.9% above the first run (first
+compute-ceiling test, M5 Ultra, 2026-11-28 (UTC)).
+
+The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
+formats.
 
 <details>
 <summary>Method</summary>

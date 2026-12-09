@@ -46,7 +46,7 @@ part goes into the main accumulator, and the `hi` part goes into a second store.
 
 | Mode | Main accumulator | Values with \|v\| ≥ 32 | `topk` limit | Failure |
 |---|---|---|---|---|
-| 1 | Q13.18: `rint(v × 2^18)` after a clamp to ±1023.99 | clamped, with no flag | 8 | None; large values are clipped. |
+| 1 | Q13.18: `rint(v × 2^18)` after a clamp to ±1023.99 | kept in the main accumulator, on the 2^−18 grid, up to 1023.99 in size; clamped to ±1023.99 above that, with no flag | 8 | None; large values are clipped. |
 | 2 | Q9.22: `rint(v × 2^22)` for \|v\| < 32 | `hi` into `Y_HI`, a full int32 array [M, H]; one flag in `Y_OVF`, one bit per row in `Y_ROW_OVF` | 15 | None; values above 2^31 in size are clamped (see "Cautions"). |
 | 4 | as mode 2 | `hi` into a 524,288-slot hash table keyed by element index, probed up to 128 slots; one mask bit per 64 elements | 15 | No free slot: the whole output is NaN. |
 | 5 | as mode 2 | `(index, hi)` appended to a log of up to 65,536 entries; a second kernel (`MODE 46`) builds a 131,072-slot hash table and a 131,072-bit filter | 15 | More than 65,536 entries or no free slot: the whole output is NaN. |

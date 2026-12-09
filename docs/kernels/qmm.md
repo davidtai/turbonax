@@ -11,27 +11,31 @@ run affine banks on the matrix units for those cases.
 
 ## How it works
 
-`lane_qmm` is a row-exact matmul for 4-, 5-, 6- and 8-bit weights at 1 to 128 rows. Each 64- or 32-value input group
-runs one fixed 16-row `matmul2d` over the packed codes (32 rows past 16, in 32-row blocks), and the kernel then computes
-`C = s × P + b × XS` in group order in fp32, where XS is the group's activation sum. K slices are added in slice order,
-and the slice count follows the weight's shape only. So a row's bits never depend on the number of rows in the call, and
-a verify window gives the one-row step's bits. `tileInPlace` can reorder a weight in its own buffer so that each column
-tile's group is one contiguous block. Past 128 rows, a tiled weight takes `PREFILL`, MLX's NAX qmm with the tiled
-addressing. An optional int8 prefill quantizes the activation rows and multiplies them as int8.
+`lane_qmm` is a row-exact matmul for 4-, 5-, 6- and 8-bit weights at 1 to 128 rows. It ports TensorFold's
+`lane_qmm.py`, by way of mlx-serve (TensorFold is an open-source kernel project; see [NOTICE](../../NOTICE)). Each 64- or 32-value input
+group runs one fixed 16-row `matmul2d` over the packed codes, or 32 rows at a time past 16 rows. P is the result of that
+`matmul2d`, the product of the activation group and the raw codes. XS is the sum of the activation group. The kernel
+then computes `C = s × P + b × XS` in group order in fp32, where s and b are the group's scale and bias. K slices are
+added in slice order, and the slice count follows the weight's shape only. So a row's bits never depend on the number of
+rows in the call, and a verify window gives the one-row step's bits. `tileInPlace` can reorder a weight in its own
+buffer so that each column tile's group is one contiguous block. Past 128 rows, a tiled weight takes `PREFILL`, MLX's
+NAX qmm with the tiled addressing. An optional int8 prefill quantizes the activation rows and multiplies them as int8.
 
-`qmm_int8` is an opt-in, lossy int8-activation prefill for 2-bit Prism packs. It quantizes the activation to int8 per
-128-group and expands the 2-bit codes to int8 in registers as the right operand of a 32 × 32 × 128 int8 multiply. The
-affine bias needs the activation codes' sum, so the output is `y = Σ_g as[m, g] × (s[n, g] × C[m, n, g] + b[n, g] ×
-rs[m, g])` with `rs` the group's code sum. The register layout reads K in a fixed 4 × 4 transposed order inside each
-16-value block, and the quantizer writes the activation in the same order, so the integer products do not change. An
-option rotates the activation by a signed Hadamard transform over 1,024-value blocks first.
+`qmm_int8` is an opt-in, lossy int8-activation prefill for 2-bit Prism packs, whose linears hold 2-bit MLX affine codes,
+such as the Bonsai packs ([Terms](../README.md#terms)). It quantizes the activation to int8 per 128-group and expands
+the 2-bit codes to int8 in registers as the right operand of a 32 × 32 × 128 int8 multiply. The affine bias needs the
+activation codes' sum, so the output is `y = Σ_g as[m, g] × (s[n, g] × C[m, n, g] + b[n, g] × rs[m, g])` with `rs` the
+group's code sum. The register layout reads K in a fixed 4 × 4 transposed order inside each 16-value block, and the
+quantizer writes the activation in the same order, so the integer products do not change. An option rotates the
+activation by a signed Hadamard transform over 1,024-value blocks first.
 
 `qmv_nax2` is the 2-bit route at verify widths 6 to 16. Every 16-value K step dequantizes straight into the right
 operand of one 16 × 32 × 16 multiply-accumulate, with the scale and bias folded in f32, so the codes never reach memory.
 
-`vqmm_nax` is the verify GEMM's m16 tile over affine banks of 4, 5, 6 and 8 bits at groups of 32, 64 and 128. Its
-body is MTPLX's kernel, unchanged. Eight SIMD groups each take a K/8 chunk, dequantize a 16 × 32 tile into
-threadgroup memory, run a 16 × 32 × 16 `matmul2d` into fp32, and the threadgroup adds the 8 partial tiles.
+`vqmm_nax` is the verify GEMM's m16 tile over affine banks of 4, 5, 6 and 8 bits at groups of 32, 64 and 128. Its body
+is the kernel of MTPLX, an open-source MLX project, unchanged ([NOTICE](../../NOTICE)). Eight SIMD groups each take a
+K/8 chunk, dequantize a 16 × 32 tile into threadgroup memory, run a 16 × 32 × 16 `matmul2d` into fp32, and the
+threadgroup adds the 8 partial tiles.
 
 ## Operands and shapes
 

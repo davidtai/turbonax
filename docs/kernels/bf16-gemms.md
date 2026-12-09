@@ -20,9 +20,10 @@ tuning table `tune.bmm_rows`.
 caller gives. At every tile that `admitted` takes, each output's K order is MLX's, so each output has the bits of MLX's
 regular kernel. A `blocked` form sums each BK block apart and then adds the blocks.
 
-`narrow.gemmN32` computes y [L, 32] = x [L, K] · w [32, K]ᵀ in bf16 with f32 sums, with 16 partials per column added
-as a tree and rounded once. It is shaped for DeepSeek-V4.1's 32 indexer head weights over a prompt pass. K must be a
-multiple of 256.
+`narrow.gemmN32` computes y [L, 32] = x [L, K] · w [32, K]ᵀ in bf16 with f32 sums, with 16 partials per column added as
+a tree and rounded once. It is shaped for DeepSeek-V4.1's 32 indexer head weights over a prompt pass. K must be a
+multiple of 256. The module is named `narrow` for its 32-column output. It is not related to the narrow int8 GEMMs of
+[narrow.md](narrow.md), which take few activation rows.
 
 ## Operands and shapes
 
@@ -45,9 +46,10 @@ for `gemmN32`.
 | `gpu-nax: mlx_gemm_f64: ...` | Against float64 at DeepSeek-V4.1's router and `wo_a` group shapes, single and blocked sums; planted errors fail. |
 | `gpu-nax: narrow_f64: ...` | Against float64 at K 5,120 and 1,024, f32 and bf16 out, a partial row tile; planted errors fail. |
 
-We timed the table's configs of the batched GEMM on GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows)
-against the served MLX call on the same views. For w_v, the served call includes the transpose copy that its output
-needs. The compute floor is the GEMM's FLOPs at 130.6 TFLOP/s.
+We timed the table's configs of the batched GEMM on GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows) against the
+served MLX call on the same views. For w_v, the served call includes the transpose copy that its output needs. The
+compute floor is the GEMM's FLOPs at the bf16 compute ceiling in the
+[repository README](../../README.md#measured-format-rates).
 
 | Projection | N | K | Speed against the served MLX call | Share of the compute floor |
 |---|---:|---:|---:|---:|

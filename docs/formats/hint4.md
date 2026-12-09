@@ -7,22 +7,23 @@ TurboNAX maintainers.
 ## Summary
 
 HINT4L stores a weight in 4 bits per value, and a lookup table turns each 4-bit code into a signed int8 value in
-[−127, 127]. The quantizer's design note calls the format `HINT4-LUT16×16`: a 4-bit code into a table of 16 rows of
-16 levels. All the int8 values of one 256-value block share one f32 scale. So a decoded HINT4L block is a HINT8 block,
-with the same `H256` rotation, the same int8 range and the same one scale per 256-block (`B256F`, see
-[hint8.md](hint8.md)). Because of this, a HINT4L weight multiplies the same quantized activations as a HINT8 weight on
-the int8 × int8 matrix units, and its per-block sums are exact int32 values. A small selector stored beside the codes
-picks the table row that decodes each group of 16 or 32 codes. The selector does the work of a per-group scale. It
-changes only which int8 values the codes decode to, so no extra float multiply enters the sum. `main` has kernels for
-the mixture-of-experts (MoE) banks of three variants. The quantizer that makes the packs is on the branch.
+[−127, 127]. The quantizer's design note calls the format `HINT4-LUT16×16`, because each 4-bit code indexes a table row of 16
+levels, and the table has 16 rows. All the int8 values of one 256-value block share one f32 scale. So a decoded HINT4L
+block has the form of a HINT8 block, with the same `H256` rotation, the same int8 range and the same one scale per
+256-block (`B256F`, see [hint8.md](hint8.md)). Because of this, a HINT4L weight multiplies the same quantized
+activations as a HINT8 weight on the int8 × int8 matrix units, and its per-block sums are exact int32 values. A small
+selector stored beside the codes picks the table row that decodes each group of 16 or 32 codes. The selector does the
+work of a per-group scale. It changes only which int8 values the codes decode to, so no extra float multiply enters the
+sum. `main` has kernels for the mixture-of-experts (MoE) banks of three variants. The quantizer that makes the packs is
+on the branch.
 
 ## Why a lookup table
 
-A 4-bit format with a float scale per 16 values, such as NVFP4, needs a float multiply every 16 values. TurboNAX's
-int8 kernels want one scale per 256 values, because they fold one exact int32 block sum at a time
-([integer-math.md](../integer-math.md)). HINT4L moves the per-group scale into the table: each table row is a
-16-level codebook at a different width, and every level is an integer in the units of the block scale. A group picks
-the row that fits its size. The decoded values are plain int8, so the sum of a block stays an exact int32
+A 4-bit format with a float scale per 16 values, such as NVFP4, needs a float multiply every 16 values. TurboNAX's int8
+kernels want one scale per 256 values, because they fold one exact int32 block sum at a time
+([integer-math.md](../integer-math.md)). HINT4L moves the per-group scale into the table. Each table row is a 16-level
+codebook at a different width, and every level is an integer in the units of the block scale. A group picks the row that
+fits its size. The decoded values are plain int8, so the sum of a block stays an exact int32
 (`|C_g| ≤ 256 × 127² < 2^24`).
 
 ## Names
@@ -99,23 +100,23 @@ rotated activation (`moe.zig:1003`).
 
 ## The quantizer (unpublished branch f1b8a0c)
 
-The branch has two quantizers. `quantize_hint4l.py` makes the Qwen4 packs. By default it writes the trunk linears as
-`HINT8` and the MoE experts as HINT4L-G16. The trunk linears are attention, the dense MLP, the shared expert,
-hyper-connections, the per-layer embedding and the LM head. `quantize_hint.py` makes recipe-driven packs that choose
-HINT8 or HINT4L-M8 for each tensor. This section describes `quantize_hint4l.py`.
-
-The quantizer rotates each weight row with `H256`, exactly as [hint8.md](hint8.md#rotation-hh) defines it. Then it
-picks the codes, the selectors and the block scales. It has three ways to round: round to nearest (RTN), GPTQ and
-YAQA. GPTQ is the default and the recommended rounding. YAQA is an opt-in research option, because it lost to GPTQ on
-the held-out Fisher check that the quantizer's README records.
-
-The shipped Qwen4 pack HINT4L-GPTQ-RP is such a pack. Its `hint4l_quant` marker has `"trunk_format": "hint8"`,
-`"expert_format": "hint4l-g16"`, `"hadamard": 256` and `"block_size": 256`. So its experts are HINT4L-G16 and its
-trunk is HINT8. Its experts were rounded with GPTQ. These values come from the pack's `config.json`, and the pack is
-not in this repository.
+The quantizer `quantize_hint4l.py` makes the Qwen4 packs. It writes the trunk linears as `HINT8` and the MoE experts as
+HINT4L-G16 by default, and it rounds with GPTQ by default. The shipped Qwen4 pack HINT4L-GPTQ-RP is such a pack. Its
+`hint4l_quant` marker has `"trunk_format": "hint8"`, `"expert_format": "hint4l-g16"`, `"hadamard": 256` and
+`"block_size": 256`, and its experts were rounded with GPTQ. These values come from the pack's `config.json`, and the
+pack is not in this repository.
 
 <details>
 <summary>Quantizer details</summary>
+
+The branch has two quantizers. `quantize_hint4l.py` is the one above. The trunk linears that it writes as `HINT8` are
+attention, the dense MLP, the shared expert, hyper-connections, the per-layer embedding and the LM head.
+`quantize_hint.py` makes recipe-driven packs that choose HINT8 or HINT4L-M8 for each tensor. The rest of this block
+describes `quantize_hint4l.py`.
+
+The quantizer rotates each weight row with `H256`, exactly as [hint8.md](hint8.md#rotation-hh) defines it. Then it picks
+the codes, the selectors and the block scales. It can round in three ways, which are round to nearest (RTN), GPTQ and
+YAQA. GPTQ is the default. YAQA is an opt-in research option.
 
 `--expert-format` picks another HINT4L variant, and `--mixed-hint8-layers` keeps the experts of named layers in
 HINT8. The pack's `config.json` gains a `hint4l_quant` object. It records the trunk and expert formats, `hadamard`
@@ -140,11 +141,8 @@ closed-form scale refit after the sweep.
 Each routed expert is rounded on its own Hessian by default. An expert with too few routed tokens takes the bank
 Hessian, and the report counts each such fallback. A Hessian shared by all experts needs `--shared-bank-hessian`.
 
-YAQA (`--rounding yaqa --sketch <dir>`) rounds each expert against a Kronecker-factored sketch of the model's KL
-Hessian (Tseng, Sun and De Sa, "Model-Preserving Adaptive Rounding", arXiv 2505.22988). The held-out Fisher check
-measures each rounding's error, weighted by the Fisher information, on tokens that the rounding did not use. On
-Qwen4, YAQA in its paper mode scored 19.3% ± 7.2% worse than GPTQ with the full H1. The quantizer's README records
-this result for 2026-12-08.
+YAQA (`--rounding yaqa --sketch <dir>`) rounds each expert against a Kronecker-factored sketch of the model's KL Hessian
+(Tseng, Sun and De Sa, "Model-Preserving Adaptive Rounding", arXiv 2505.22988).
 
 </details>
 

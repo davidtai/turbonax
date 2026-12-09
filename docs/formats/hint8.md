@@ -49,8 +49,8 @@ In code identifiers and switch values, names are lowercase with underscores (`i8
 
 | Short name | Canonical format | Meaning |
 |---|---|---|
-| `HINT8` | `I8-H256-B256F` (or `I8-H<K>-RF` for K a power of two from 32 to 256; `I8-H<b>-B<b>F` at the largest b \| K when 256 ∤ K; none when 32 ∤ K) | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
-| `HINT8-RF` | `I8-H256-RF` (`I8-H<h>-RF` at the largest h \| K, 32 ≤ h ≤ 256, when 256 ∤ K; none when 32 ∤ K) | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
+| `HINT8` | `I8-H256-B256F`; or `I8-H<K>-RF` when K is a power of two from 32 to 256; or `I8-H<b>-B<b>F`, with b the largest power of two up to 256 that divides K, when 256 does not divide K; none when 32 does not divide K | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
+| `HINT8-RF` | `I8-H256-RF`; or `I8-H<h>-RF`, with h the largest power of two from 32 to 256 that divides K, when 256 does not divide K; none when 32 does not divide K | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
 
 ## Numerics
 
@@ -76,8 +76,9 @@ For a power of two h ≤ 256 dividing K, `H<h>` applies three steps to each row 
                   z = (z ^ (z >> 27)) * 0x94D049BB133111EB
                   return z ^ (z >> 31)          (unsigned 64-bit, wrapping)
    ```
-2. Transform each h-value block with radix-2 butterflies on index bits `0, 1, …, log₂h − 1` in ascending order: for bit
-   j and index i with bit j clear, write `p + r` at i and `p − r` at `i + 2^j`.
+2. Transform each h-value block with radix-2 butterflies on index bits `0, 1, …, log₂h − 1` in ascending order. For bit
+   j and each index i with bit j clear, let p be the value at i and r the value at `i + 2^j`. Write `p + r` at i and
+   `p − r` at `i + 2^j`.
 3. Multiply every value once after the last butterfly stage by the f32 nearest `1/√h` (`0x3E3504F3`, `0x3E000000`,
    `0x3DB504F3`, `0x3D800000` for h = 32, 64, 128, 256).
 
@@ -95,9 +96,9 @@ rotation:
 ### Accumulation and fold
 
 Let `C_g` be the exact int32 dot product over K-block g. At b ≤ 256, `|C_g| ≤ 256 × 127² = 4,129,024 < 2^24`, so
-`float(C_g)` is exact in f32. Let `C` be the exact int32 dot product over all of K; it is exact for K ≤ 133,144, and
-TurboNAX bounds K ≤ 65,536. T ∈ {bf16, f16, f32}. In the `B<b>F` fold, the product `p_g = xs[g, m] * ws[g, n]` is
-rounded to f32 before the fused multiply-add. The cast to T rounds to nearest, ties to even.
+`float(C_g)` is exact in f32. Let `C` be the exact int32 dot product over all of K. It is exact for K ≤ 133,144, and the
+GEMMs, the quantizers and `convertBank` take K up to 65,536. T ∈ {bf16, f16, f32}. In the `B<b>F` fold, the product
+`p_g = xs[g, m] * ws[g, n]` is rounded to f32 before the fused multiply-add. The cast to T rounds to nearest, ties to even.
 
 | Scale | Accumulator | Output |
 |---|---|---|
@@ -107,6 +108,13 @@ rounded to f32 before the fused multiply-add. The cast to T rounds to nearest, t
 
 Under split-K (`split > 1`), each K-slice folds its blocks from `+0.0f` in order, and the reduce pass sums the slice
 partials in slice order.
+
+The GPU kernels take a subset of these names. `gemmI8`, `gemmI8Block` and `quantizeI8` need K to be a multiple of 64
+from 64 to 65,536. `quantizeI8` writes an h = 32 or b = 32 format only when the caller names it, for example
+`I8-H32-B32F` at K = 1,024. `gemmI8Block` takes b = 32, and `gemmI8` does not read the rotation, so it takes `I8-H32-RF`
+codes. `Format.hint8(K)` picks h = 32 only when K is an odd multiple of 32, and no GPU kernel takes that K. The decode
+GEMVs, the rotation and `convertLinear` take h of 64 to 256, and `convertBank` takes h of 64 or 256. The narrow kernels
+and the MoE kernels take h = 256 only.
 
 ## Kernels with their own layout or order
 
@@ -168,9 +176,10 @@ else `hadamard`. Every h is 256 or 64. The reader refuses a marker with a `block
 source's `quantization_config`.
 
 A converted tensor `<base>` is an I8 `<base>.weight` of shape [N, K] or [E, N, K] with an F32 `<base>.scales` of shape
-[N] or [E, N], and no other sibling. h divides K, and K is at most 133,144. The reader decides this from dtypes and
-shapes alone. Every other tensor keeps its source form and is read by its source format. A converted tensor holds the
-source's N rows, unpadded, and the loader pads where its kernels tile.
+[N] or [E, N], and no other sibling. h divides K. The reader decides this from dtypes and shapes alone. It takes K up to
+133,144, the bound of the `RF` sum, but the GEMMs and `convertBank` take K up to 65,536 only, and `convertLinear` checks
+no K bound of its own. Every other tensor keeps its source form and is read by its source format. A converted
+tensor holds the source's N rows, unpadded, and the loader pads where its kernels tile.
 
 The writer puts converted tensors in shards of their own. It rewrites each source shard without the tensors that the
 converted tensors replace, and copies every other tensor byte for byte, with the shard's `__metadata__`. The index

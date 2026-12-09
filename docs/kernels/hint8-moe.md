@@ -22,16 +22,20 @@ At prefill width, Stage 1 is one cooperative NAX GEMM over the sorted tiles. Its
 256-block with the signed Hadamard transform and quantizes it with the `F` rule. It writes int8 activations [pairs,
 inter] and block scales [inter/256, pairs] (`coopGemmStage1SwigluQuantB256`). Stage 2 multiplies those codes by the down
 weights on the matrix units, multiplies each row by its routing score, and adds it into the token's output row in [M,
-H]. By default this add uses f32 atomics, whose order changes between runs. When M is at least 512, and some other
-conditions hold, the host takes a sorted path that adds in a fixed order instead. [det-i32.md](../det-i32.md) describes
-the fixed-point `DET_I32` modes and the other deterministic Stage-2 paths. A `WithShared` form adds the shared expert's
-output times the sigmoid of its gate in the same kernel.
+H]. By default this add uses f32 atomics, whose order changes between runs, so below M 512 the default output can change
+from run to run. At M 512 or more (the default of `TNX_MOE_S2_SORTED_MIN_M`) the host takes a sorted path that adds in a
+fixed order, but only when its other conditions hold. Each token must have exactly `topk` pairs, H must be a multiple of
+4, the Stage-2 tile must be the default and `TNX_MOE_S2_DIRECT` must be off (`useS2NoAtomic`,
+`src/w8a8/hint8_moe_fused.zig:936`). Otherwise the output stays run-dependent at any M. [det-i32.md](../det-i32.md)
+describes the fixed-point `DET_I32` modes and the other deterministic Stage-2 paths. A `WithShared` form adds the shared
+expert's output times the sigmoid of its gate in the same kernel.
 
-At decode width (M 1 to 8), `moeGemvStage1SwigluRot` gathers each pair's expert rows, applies SwiGLU and rotates the
-result into f32. `moeGemvStage2WeightedSum` then computes each token's `topk` down projections and adds them with the
-scores, so the [M × topk, H] rows never reach memory. Expert-grouped and deduplicated forms load each active expert
-once when several tokens share it. `src/w8a8/bf16_moe.zig` has the same two decode stages for bf16 experts at M 1 to 4,
-and `src/w8a8/hint8_moe.zig` has the unfused HINT8 grouped GEMM and gather-GEMV that the tests use as a reference.
+At decode width (M 1 to 8, or 1 to 16 with the shared expert; `hint8_moe_fused.zig:4239` and `:4255`),
+`moeGemvStage1SwigluRot` gathers each pair's expert rows, applies SwiGLU and rotates the result into f32.
+`moeGemvStage2WeightedSum` then computes each token's `topk` down projections and adds them with the scores, so the
+[M × topk, H] rows never reach memory. Expert-grouped and deduplicated forms load each active expert once when several tokens
+share it. `src/w8a8/bf16_moe.zig` has the same two decode stages for bf16 experts at M 1 to 4, and
+`src/w8a8/hint8_moe.zig` has the unfused HINT8 grouped GEMM and gather-GEMV that the tests use as a reference.
 
 The host reads about 90 `TNX_MOE_*` environment variables that pick tiles and kernel variants. The tests set them
 explicitly. `prewarmPrefillPsos` compiles the prefill pipelines ahead of the first call.

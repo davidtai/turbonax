@@ -36,7 +36,7 @@ tensor rule and the files.
 |---|---|
 | Converted tensor | `<base>.weight` I8 [N, K] or [E, N, K]; `<base>.scales` F32 [N] or [E, N]; no other sibling |
 | h | 256 or 64 in a pack; `convertLinear` can also write other h for load-time use |
-| K | h divides K; K at most 133,144 |
+| K | h divides K. The reader takes K up to 133,144; `convertBank` and the GEMMs take K up to 65,536, and `convertLinear` checks no K bound of its own. |
 | Sources | NVFP4 (e2m1 codes, e4m3 scales per 16), MXFP8 (e4m3 bytes, ue8m0 scales per 32), 8-bit affine (16-bit scale and bias per group) |
 
 ## Integer math

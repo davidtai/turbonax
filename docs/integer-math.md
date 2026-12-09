@@ -5,16 +5,17 @@ numeric techniques that the kernels use, with the kernels that use each one. It 
 
 ## Summary
 
-TurboNAX does most of its matrix work as int8 × int8 products on the M5 matrix units, which add into exact int32
-sums. The rest of the design follows from that choice. A signed Hadamard rotation spreads large values across a
-block before the int8 rounding. One f32 scale per row or per 256-value block keeps every block sum small enough to be
-exact as an f32. The f32 steps after the integer sum run in a fixed order, so a kernel and its host oracle give the same
-bits. The same idea extends to the 4-bit format, whose lookup table decodes to int8, and to the MoE sums, where
-fixed-point integers replace float atomics. A few kernels keep the activation in float and multiply it by int8 weights
-(W8A16), because at 1 to 16 rows the weights, not the arithmetic, set the speed.
+TurboNAX does most of its matrix work as int8 × int8 products on the M5 matrix units, which add into exact int32 sums. A
+signed Hadamard rotation spreads large values across a block before the int8 rounding. Each row, or each block of at
+most 256 values, then takes one f32 scale. The block size and the int8 range bound each block sum, so its f32 value is
+exact. A row-scaled int32 sum is also exact, but its one conversion to f32 can round when it is larger than 2^24. The
+f32 steps after the integer sum run in a fixed order, so an int8 kernel and its host oracle can give the same bits. The
+same idea extends to the 4-bit format, whose lookup table decodes to int8, and to the MoE sums, where fixed-point
+integers replace float atomics. A few kernels keep the activation in float and multiply it by int8 weights (W8A16),
+because at 1 to 16 rows the weights, not the arithmetic, set the speed.
 
-The repository README's "Why int8" section gives the reason for int8: on the M5 Ultra the int8 × int8 compute ceiling
-is 260.2 TOP/s, twice the bf16 ceiling of 130.6 TFLOP/s (compute-ceiling test, M5 Ultra, 2026-11-29).
+The repository README's ["Why int8"](../README.md#why-int8) section gives the reason for int8. On the M5 Ultra the int8
+compute ceiling is twice the bf16 ceiling, and the README gives the measured rates.
 
 ## 1. Exact int8 × int8 products into int32
 
@@ -65,12 +66,12 @@ its own block only. `gemvHint8` reads both scale forms, but it sums in f32, not 
 
 ## 5. Fixed fold orders
 
-After the integer sums, a kernel does a few f32 operations, and their order sets the output bits. TurboNAX fixes that
-order and writes it down. The block fold is `acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)` for g = 0, 1, 2, and so
-on, starting from +0.0. Under split-K, each K slice folds its own blocks in order from +0.0, and the reduce pass adds
-the slices in slice order (`src/kernels/reduce.metal`). Int32 slice sums add exactly, so a split-K `gemmI8` gives the
-bits of the unsplit GEMM. The host oracle `w8a8_block_f64.fold` computes the same order
-(`src/w8a8/w8a8_block_f64.zig:408`), and the GPU tests compare against it bit for bit.
+After the integer sums, a kernel does a few f32 operations, and their order sets the output bits. The specification
+fixes that order. The block fold is `acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)` for g = 0, 1, 2, and so on,
+starting from +0.0. Under split-K, each K slice folds its own blocks in order from +0.0, and the reduce pass adds the
+slices in slice order (`src/kernels/reduce.metal`). Int32 slice sums add exactly, so a split-K `gemmI8` gives the bits
+of the unsplit GEMM. The host oracle `w8a8_block_f64.fold` computes the same order (`src/w8a8/w8a8_block_f64.zig:408`),
+and the GPU tests compare against it bit for bit.
 
 Where a kernel needs another order, its documentation states the order. Examples are the GEMV's lane split, the
 narrow GEMM's slices ([formats/hint8.md](formats/hint8.md#kernels-with-their-own-layout-or-order)) and the fused
@@ -118,21 +119,23 @@ per block).
 
 ## 10. Other techniques
 
-- The affine int8 GEMM of 2-bit Prism packs, `qmm_int8`, handles the weight's bias term with integer row sums:
-  `y = Σ_g as[m, g] × (s[n, g] × C[m, n, g] + b[n, g] × rs[m, g])`, where `rs` is the sum of the activation codes of
-  the group (`src/qmm/qmm_int8.zig:12`). It is opt-in and lossy.
-- The int8 attention of the media DiTs follows SageAttention: Q per token, K minus its per-channel mean and per
-  32-key block, P per block against its row maximum, V per channel, all as int8 (`src/dit/int8_attn.zig:1`). It is
-  lossy.
-- Some kernels give every row the bits of a one-row call, whatever the number of rows: `lane_qmm`
-  (`src/qmm/lane_qmm.zig:1`) and `lane_attn` (`src/attention/lane_attn.zig:1`). `nax_attention` runs long key ranges
-  as passes that give the bits of one dispatch (`src/attention/nax_attention.zig:1`).
+- The affine int8 GEMM of Prism packs (2-bit MLX affine packs), `qmm_int8`, handles the weight's bias term with integer
+  row sums: `y = Σ_g as[m, g] × (s[n, g] × C[m, n, g] + b[n, g] × rs[m, g])`, where `rs` is the sum of the activation
+  codes of the group (`src/qmm/qmm_int8.zig:12`). It is opt-in and lossy.
+- The int8 attention of the media DiTs (diffusion transformers) follows SageAttention. It quantizes Q per token, K minus
+  its per-channel mean per 32-key block, P per block against its row maximum, and V per channel, all to int8
+  (`src/dit/int8_attn.zig:1`). It is lossy.
+- Two kernels give every row the bits of a one-row call, whatever the number of rows. They are `lane_qmm`
+  (`src/qmm/lane_qmm.zig:1`) and `lane_attn` (`src/attention/lane_attn.zig:1`). `nax_attention` runs long key ranges as
+  passes that give the bits of one dispatch (`src/attention/nax_attention.zig:1`).
 - The LM-head GEMVs can scan a 2-bit copy of the HINT8 weight for 32 candidates and then rescore those rows with the
   exact HINT8 weight (`gemvQ2G64Top32RerankHint8`, `src/w8a8/hint8_decode.zig:1342`).
 - The QSA block selection breaks score ties by the smaller block index, so its output order is fixed
   (`src/attention/qsa.zig:1356`).
-- An element of a `matmul2d` destination that a kernel cannot hold becomes NaN in the output, not a silent drop
-  (`src/mpp.metal`, rule 2). The DET_I32 paths are the exception, see [det-i32.md](det-i32.md#cautions).
+- The OS's Metal Performance Primitives library decides how many elements of a `matmul2d` result each thread holds. Some
+  kernels keep those elements in arrays of a fixed size, CAP. Rule 2 of `src/mpp.metal` says that when a thread holds
+  more than CAP elements, the kernel writes NaN to its outputs, so the loss shows instead of a silent drop. The DET_I32
+  paths are the exception ([det-i32.md](det-i32.md#cautions)).
 
 ## Where each technique is used
 
