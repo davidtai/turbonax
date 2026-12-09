@@ -137,6 +137,7 @@ const GdnVerify1DispCfgKey = struct {
     hv: c_int,
     dk: c_int,
     dv: c_int,
+    batch: c_int,
     t_len: c_int,
     qs: c_int,
     is_linear: bool,
@@ -1789,6 +1790,7 @@ fn gdnVerifySingleDispatchImpl(
     hv: c_int,
     dk: c_int,
     dv: c_int,
+    batch: c_int,
     t_len: c_int,
     is_linear: bool,
     state_out_mode: u8,
@@ -1805,6 +1807,7 @@ fn gdnVerifySingleDispatchImpl(
 } {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
     if (state_out_mode > 2 or (state_out_mode != 0 and !is_linear)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 16 or (batch > 1 and !is_linear)) return error.TurboNaxBadShape;
     if (t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
@@ -1813,20 +1816,21 @@ fn gdnVerifySingleDispatchImpl(
         return error.TurboNaxBadShape;
     }
 
+    const total_t: c_int = batch * t_len;
     const c_dim: c_int = 2 * hk * dk + hv * dv;
     const j_sh = mlx.getShape(j_all);
     const qs: c_int = if (j_sh.len == 2) blk_j2: {
-        if (j_sh[0] != t_len or j_sh[1] < c_dim) return error.TurboNaxBadShape;
+        if (j_sh[0] != total_t or j_sh[1] < c_dim) return error.TurboNaxBadShape;
         break :blk_j2 j_sh[1];
     } else if (j_sh.len == 3) blk_j3: {
-        if (j_sh[0] != 1 or j_sh[1] != t_len or j_sh[2] < c_dim) return error.TurboNaxBadShape;
+        if (j_sh[0] != 1 or j_sh[1] != total_t or j_sh[2] < c_dim) return error.TurboNaxBadShape;
         break :blk_j3 j_sh[2];
     } else return error.TurboNaxBadShape;
 
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(conv_state) != @as(usize, @intCast(3 * c_dim))) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(ssm_state) != @as(usize, @intCast(hv * dv * dk))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(conv_state) != @as(usize, @intCast(batch * 3 * c_dim))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(ssm_state) != @as(usize, @intCast(batch * hv * dv * dk))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
@@ -1856,17 +1860,17 @@ fn gdnVerifySingleDispatchImpl(
             }
             const a_sh = mlx.getShape(ab.a_in);
             const b_sh = mlx.getShape(ab.b_in);
-            if (a_sh.len != 3 or a_sh[0] != 1 or a_sh[1] != t_len or a_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
-            if (b_sh.len != 3 or b_sh[0] != 1 or b_sh[1] != t_len or b_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
+            if (a_sh.len != 3 or a_sh[0] != 1 or a_sh[1] != total_t or a_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
+            if (b_sh.len != 3 or b_sh[0] != 1 or b_sh[1] != total_t or b_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
             if (mlx.mlx_array_dtype(ab.a_in) != dt or mlx.mlx_array_dtype(ab.b_in) != dt) return error.TurboNaxBadShape;
         },
         .fused => |f| {
             if (f.k_dim < 1) return error.TurboNaxBadShape;
             const x_sh = mlx.getShape(f.x_in);
             if (x_sh.len == 2) {
-                if (x_sh[0] != t_len or x_sh[1] != f.k_dim) return error.TurboNaxBadShape;
+                if (x_sh[0] != total_t or x_sh[1] != f.k_dim) return error.TurboNaxBadShape;
             } else if (x_sh.len == 3) {
-                if (x_sh[0] != 1 or x_sh[1] != t_len or x_sh[2] != f.k_dim) return error.TurboNaxBadShape;
+                if (x_sh[0] != 1 or x_sh[1] != total_t or x_sh[2] != f.k_dim) return error.TurboNaxBadShape;
             } else return error.TurboNaxBadShape;
             const w_sh = mlx.getShape(f.w_ab);
             if (w_sh.len != 2 or w_sh[0] != f.k_dim or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
@@ -1904,6 +1908,7 @@ fn gdnVerifySingleDispatchImpl(
         .hv = hv,
         .dk = dk,
         .dv = dv,
+        .batch = batch,
         .t_len = t_len,
         .qs = qs,
         .is_linear = is_linear,
@@ -1936,11 +1941,11 @@ fn gdnVerifySingleDispatchImpl(
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             _ = std.c.pthread_mutex_unlock(&g_epi_mu);
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv * dv }, 2, rot_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, rot_dt));
         if (state_out_mode == 1) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3, c_dim }, 3, dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, hv, dv, dk }, 4, st_dt));
-        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+        } else if (batch == 1) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hk, dk }, 3, .float32));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv, dv }, 3, .float32));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv, 2 }, 3, .float32));
@@ -1949,8 +1954,17 @@ fn gdnVerifySingleDispatchImpl(
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3, c_dim }, 3, dt));
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, hv, dv, dk }, 4, st_dt));
             }
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hk, dk }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hv, dv }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hv, 2 }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3 + t_len, c_dim }, 3, dt));
+            if (state_out_mode == 2) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+            }
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
@@ -2101,8 +2115,74 @@ pub fn gdnVerifyTreeSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
+        0,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+    };
+}
+
+/// Batched single-dispatch linear GDN verify (`batch = 1..16`, `STATE_OUT == 0`):
+/// runs all `batch` lanes in one Metal dispatch across grid.z; outputs `(k, v, gb, conv_input)` have leading `batch` dim when `batch > 1`.
+pub fn gdnVerifyTreeBatchSingleDispatch(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeRotOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
         0,
         rot_dt,
         s,
@@ -2166,8 +2246,76 @@ pub fn gdnVerifyTreeSingleDispatchWithFinalState(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
+        2,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+        .conv_out = raw.a5,
+        .state_out = raw.a6,
+    };
+}
+
+/// Batched single-dispatch linear GDN verify (`batch = 1..16`, `STATE_OUT == 2`):
+/// runs all `batch` lanes in one Metal dispatch across grid.z; outputs `(k, v, gb, conv_input, conv_out, state_out)` have leading `batch` dim when `batch > 1`.
+pub fn gdnVerifyTreeBatchSingleDispatchWithFinalState(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeRotFinalOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
         2,
         rot_dt,
         s,
@@ -2233,6 +2381,7 @@ pub fn gdnVerifyTreeStridedSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
         0,
@@ -2297,6 +2446,7 @@ pub fn gdnDecodeSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         true,
         1,
