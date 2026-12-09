@@ -1,8 +1,9 @@
 # TurboNAX documentation
 
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These pages are the reference
-documentation of the kernels that mlx-serve plugins call to serve HINT8 and HINT4L packs, and of the other kernels in
-the library. They describe the code on `main`; where a page uses a branch, it says so.
+documentation of the kernels that mlx-serve plugins call to serve HINT8 (Hadamard int8) and HINT4L (Hadamard int4 with a
+lookup table) packs, and of the other kernels in the library. They describe the code on `main`; where a page uses a
+branch, it says so.
 
 TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class GPUs, whose matrix units MLX calls
 NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a

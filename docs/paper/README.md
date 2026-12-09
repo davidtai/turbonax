@@ -1,9 +1,10 @@
 # Int8 LLM inference on Apple M5 matrix units with the HINT8 and HINT4L formats
 
-This research report on prototype formats and kernels is dated 2026-12-09. All dates and times are UTC. "We" are
-David Tai and collaborators at OpensourceWTF. The final build is CommunityServe plugin `inkling2_hint8` ccd23a9f with
-TurboNAX 48f8e17b on stock mlx-serve 3834a064. It served the HINT8 stack's Inkling sweep and concurrency results, and
-with our logits-dump commit 8aab5325 added, its KLD. Appendix N lists every other build.
+This research report on the prototype formats HINT8 (Hadamard int8) and HINT4L (Hadamard int4 with a lookup table), and
+on their kernels, is dated 2026-12-09. All dates and times are UTC. "We" are David Tai and collaborators at
+OpensourceWTF. The final build is CommunityServe plugin `inkling2_hint8` ccd23a9f with TurboNAX 48f8e17b on stock
+mlx-serve 3834a064. It served the HINT8 stack's Inkling sweep and concurrency results, and with our logits-dump commit
+8aab5325 added, its KLD. Appendix N lists every other build.
 
 ## Summary
 

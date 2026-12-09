@@ -5,11 +5,11 @@ mixture-of-experts kernels that run around them. Apple's Metal tensor ops, such 
 Primitives, run on these units. MLX calls the units NAX, and this README does the same. MLX launches every kernel as a
 custom Metal kernel.
 
-The library has dense int8 and bf16 GEMMs, whose kernel config comes from a table keyed by machine and shape. It
-defines the int8 format `HINT8` and the 4-bit format `HINT4L`, with a host oracle that computes their bits. Around
-them it has decode GEMVs, narrow GEMMs, mixture-of-experts kernels, Qwen4's fused kernels and query-sparse attention.
-It also has the `hint8-rf` pack and the GPU converters that make the pack's tensors. Other modules came from
-mlx-serve, such as the gathered MoE GEMMs and several attention kernels.
+The library has dense int8 and bf16 GEMMs, whose kernel config comes from a table keyed by machine and shape. It defines
+the int8 format `HINT8` (Hadamard int8) and the 4-bit format `HINT4L` (Hadamard int4 with a lookup table), with a host
+oracle that computes their bits. Around them it has decode GEMVs, narrow GEMMs, mixture-of-experts kernels, Qwen4's
+fused kernels and query-sparse attention. It also has the `hint8-rf` pack and the GPU converters that make the pack's
+tensors. Other modules came from mlx-serve, such as the gathered MoE GEMMs and several attention kernels.
 [docs/README.md](docs/README.md) is the index of the formats, the kernel families and the integer math.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for

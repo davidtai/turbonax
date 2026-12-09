@@ -7,9 +7,9 @@ It is the normative specification. It was `docs/int8-formats.md` until 2026-12-0
 
 ## Summary
 
-We name an int8 GEMM format with three terms, `<element>-<rotation>-<scale>`. `HINT8` is symmetric int8
-quantization with a signed Hadamard rotation and, where K allows, one f32 scale per 256-value block. Its full name
-depends on the reduction width K:
+We name an int8 GEMM format with three terms, `<element>-<rotation>-<scale>`. `HINT8` stands for Hadamard int8. It is
+symmetric int8 quantization with a signed Hadamard rotation and, where K allows, one f32 scale per 256-value block. Its
+full name depends on the reduction width K:
 
 | K | `HINT8` |
 |---|---|

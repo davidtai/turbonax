@@ -6,16 +6,15 @@ TurboNAX maintainers.
 
 ## Summary
 
-HINT4L stores a weight in 4 bits per value, and a lookup table turns each 4-bit code into a signed int8 value in
-[−127, 127]. The quantizer's design note calls the format `HINT4-LUT16×16`, because each 4-bit code indexes a table row of 16
-levels, and the table has 16 rows. All the int8 values of one 256-value block share one f32 scale. So a decoded HINT4L
-block has the form of a HINT8 block, with the same `H256` rotation, the same int8 range and the same one scale per
-256-block (`B256F`, see [hint8.md](hint8.md)). Because of this, a HINT4L weight multiplies the same quantized
-activations as a HINT8 weight on the int8 × int8 matrix units, and its per-block sums are exact int32 values. A small
-selector stored beside the codes picks the table row that decodes each group of 16 or 32 codes. The selector does the
-work of a per-group scale. It changes only which int8 values the codes decode to, so no extra float multiply enters the
-sum. `main` has kernels for the mixture-of-experts (MoE) banks of three variants. The quantizer that makes the packs is
-on the branch.
+HINT4L stands for Hadamard int4 with a lookup table. It stores a weight in 4 bits per value, and a lookup table turns
+each 4-bit code into a signed int8 value in [−127, 127]. Each 4-bit code picks one of the 16 levels in a table row. All
+the int8 values of one 256-value block share one f32 scale. So a decoded HINT4L block has the form of a HINT8 block,
+with the same `H256` rotation, the same int8 range and the same one scale per 256-block (`B256F`, see
+[hint8.md](hint8.md)). Because of this, a HINT4L weight multiplies the same quantized activations as a HINT8 weight on
+the int8 × int8 matrix units, and its per-block sums are exact int32 values. A small selector stored beside the codes
+picks the table row that decodes each group of 16 or 32 codes. The selector does the work of a per-group scale. It
+changes only which int8 values the codes decode to, so no extra float multiply enters the sum. `main` has kernels for
+the mixture-of-experts (MoE) banks of three variants. The quantizer that makes the packs is on the branch.
 
 ## Why a lookup table
 
