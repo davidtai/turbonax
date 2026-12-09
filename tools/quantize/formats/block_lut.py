@@ -657,8 +657,9 @@ def _ldlq_lut_sweep(
     all_m: np.ndarray,
     all_q: np.ndarray,
     err_out: Optional[np.ndarray] = None,
+    int8_inv: Optional[np.ndarray] = None,
 ) -> None:
-    """The one GPTQ/LDLQ sweep of HINT4L (GPTQ and YAQA both run it).
+    """The one GPTQ/LDLQ sweep of HINT4L and HINT8 (GPTQ and YAQA both run it).
 
     Wg [rows, ncols] holds the targets in processing order (columns permuted by the caller) and is updated in place
     with the input-side feedback. Group p of Wg is the global selector group sb_ids[p] (block sb_ids[p] // n_sub,
@@ -666,9 +667,14 @@ def _ldlq_lut_sweep(
     table row with the least obs_w-weighted error, then rounds its columns one by one, feeding each column's error
     err = (w - q) / R[j, j] forward through R (L_chol). Writes all_idx / all_q [rows, n_blk, n_sub, group_size] and
     all_m [rows, n_blk, n_sub]; err_out [rows, ncols], when given, receives err in processing order.
+
+    HINT8 (`int8_inv` [rows, n_blk] f32, the F quantizer's 1 / s; lut_i8, lut_f, all_idx and all_m are then None): the
+    grid is plain symmetric int8 -127..127 under the block scale, so there is no table row to pick, and each column
+    rounds as the F quantizer does, q = clip(rint(f32(w) x inv), -127, 127) (one f32 multiply, round half to even),
+    with q x s fed back. With no feedback (H = I) w stays the source value and q is exactly the RTN code.
     """
     rows, ncols = Wg.shape
-    n_sub = all_m.shape[2]
+    n_sub = 256 // group_size
     row_arange = np.arange(rows)
     for sb_p in range(ncols // group_size):
         orig = int(sb_ids[sb_p])
@@ -680,29 +686,37 @@ def _ldlq_lut_sweep(
         h_sub = obs_w[c0:c1]
         sg = scales[:, orig_g : orig_g + 1]
 
-        best_m = np.zeros(rows, dtype=np.uint8)
-        best_e = np.full(rows, np.inf, dtype=np.float64)
-        wsub_n = Wsub / sg
-        for mi in range(lut_f.shape[0]):
-            cb = lut_f[mi]
-            qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
-            e = np.sum(((Wsub - qt) ** 2) * h_sub[None, :], axis=1)
-            mask = e < best_e
-            best_e = np.where(mask, e, best_e)
-            best_m = np.where(mask, np.uint8(mi), best_m)
+        if int8_inv is None:
+            best_m = np.zeros(rows, dtype=np.uint8)
+            best_e = np.full(rows, np.inf, dtype=np.float64)
+            wsub_n = Wsub / sg
+            for mi in range(lut_f.shape[0]):
+                cb = lut_f[mi]
+                qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
+                e = np.sum(((Wsub - qt) ** 2) * h_sub[None, :], axis=1)
+                mask = e < best_e
+                best_e = np.where(mask, e, best_e)
+                best_m = np.where(mask, np.uint8(mi), best_m)
 
-        all_m[:, orig_g, orig_sb] = best_m
-        cb_rows_f = lut_f[best_m]
-        cb_rows_i8 = lut_i8[best_m]
+            all_m[:, orig_g, orig_sb] = best_m
+            cb_rows_f = lut_f[best_m]
+            cb_rows_i8 = lut_i8[best_m]
+        else:
+            inv_g = np.asarray(int8_inv[:, orig_g], dtype=np.float32)
         err_sb = np.empty((rows, group_size), dtype=np.float64)
 
         for j_loc in range(group_size):
             j = c0 + j_loc
             w_col = Wsub[:, j_loc]
-            col_idx = np.argmin(np.abs((w_col[:, None] / sg) - cb_rows_f), axis=1)
-            q_i8_col = cb_rows_i8[row_arange, col_idx]
-            q_col = cb_rows_f[row_arange, col_idx] * sg[:, 0]
-            all_idx[:, orig_g, orig_sb, j_loc] = col_idx.astype(np.uint8)
+            if int8_inv is None:
+                col_idx = np.argmin(np.abs((w_col[:, None] / sg) - cb_rows_f), axis=1)
+                q_i8_col = cb_rows_i8[row_arange, col_idx]
+                q_col = cb_rows_f[row_arange, col_idx] * sg[:, 0]
+                all_idx[:, orig_g, orig_sb, j_loc] = col_idx.astype(np.uint8)
+            else:
+                q_f32 = np.clip(np.rint(w_col.astype(np.float32) * inv_g), np.float32(-127.0), np.float32(127.0))
+                q_i8_col = q_f32.astype(np.int8)
+                q_col = q_f32.astype(np.float64) * sg[:, 0]
             all_q[:, orig_g, orig_sb, j_loc] = q_i8_col
 
             err = (w_col - q_col) / L_chol[j, j]
@@ -755,16 +769,92 @@ def _gptq_prepare_blocks(
 
 
 def _ldlq_sweep_blocks(
-    T: np.ndarray, factors: list, scales: np.ndarray, lut_i8: np.ndarray, lut_f: np.ndarray, group_size: int,
-    all_idx: np.ndarray, all_m: np.ndarray, all_q: np.ndarray,
+    T: np.ndarray, factors: list, scales: np.ndarray, lut_i8: Optional[np.ndarray], lut_f: Optional[np.ndarray],
+    group_size: int, all_idx: Optional[np.ndarray], all_m: Optional[np.ndarray], all_q: np.ndarray,
+    int8_inv: Optional[np.ndarray] = None,
 ) -> None:
-    """The LDLQ sweep of block-diagonal GPTQ on the targets T [rows, K]: each 256-column block on its own factor."""
+    """The LDLQ sweep of block-diagonal GPTQ on the targets T [rows, K]: each 256-column block on its own factor
+    (`int8_inv`: the HINT8 grid, see _ldlq_lut_sweep)."""
     n_sub = 256 // group_size
     for g, (sb_order, col_perm, L_chol, obs_w) in enumerate(factors):
         Wg = np.array(T[:, g * 256 : (g + 1) * 256][:, col_perm], dtype=np.float64, copy=True)
         _ldlq_lut_sweep(
-            Wg, L_chol, obs_w, g * n_sub + sb_order, scales, lut_i8, lut_f, group_size, all_idx, all_m, all_q
+            Wg, L_chol, obs_w, g * n_sub + sb_order, scales, lut_i8, lut_f, group_size, all_idx, all_m, all_q,
+            int8_inv=int8_inv,
         )
+
+
+def hint8_scales(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The F quantizer's block scales of H256-rotated weights [..., K] (docs/formats/hint8.md, "Quantization (F)"):
+    s = max(a / 127, f32(1e-20)) and inv = 1 / s, each a correctly rounded f32 division, a the block's max |w|.
+    Returns (s, inv), f32 [..., K // 256]. The one owner, for RTN (quantize_hint4l.py) and GPTQ alike."""
+    k = rot_f32.shape[-1]
+    blk = np.asarray(rot_f32, dtype=np.float32).reshape(*rot_f32.shape[:-1], k // 256, 256)
+    amax = np.max(np.abs(blk), axis=-1)
+    s = np.maximum(amax / np.float32(127.0), np.float32(1e-20)).astype(np.float32)
+    inv = (np.float32(1.0) / s).astype(np.float32)
+    return s, inv
+
+
+HINT8_GPTQ_GROUP = 16  # the act-order unit: 16-column groups, as the HINT4L-G16 GPTQ orders them
+
+
+def gptq_hint8_rows(
+    W_rot: np.ndarray,
+    H: np.ndarray,
+    damp: float = 0.01,
+    actorder: bool = True,
+    chunk_rows: int = 16384,
+    group_size: int = HINT8_GPTQ_GROUP,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """GPTQ onto HINT8: plain symmetric int8 (-127..127) under the F quantizer's block scales, which stay as RTN sets
+    them (hint8_scales). W_rot [rows, K] f32 (H256-rotated), H the rotated Hessian, full [K, K] or 256-block-diagonal
+    [K // 256, 256, 256]. The same sweep, damping, damping retry and group act-order as the HINT4L GPTQ
+    (_gptq_prepare_full / _gptq_prepare_blocks, _ldlq_lut_sweep). Returns (q int8 [rows, K], s f32 [rows, K // 256]).
+    With H = I there is no feedback and q is exactly the RTN code (quantize_hint4l.py --oracle checks it)."""
+    rows, K = W_rot.shape
+    n_blk = K // 256
+    n_sub = 256 // group_size
+    s, inv = hint8_scales(W_rot)
+    s64 = s.astype(np.float64)
+    q = np.empty((rows, n_blk, n_sub, group_size), dtype=np.int8)
+    step = max(int(chunk_rows), 256)
+    if H.shape == (K, K):
+        _H, sb_order, col_perm, L_chol, obs_w, _hd = _gptq_prepare_full(H, damp, actorder, group_size)
+        for r0 in range(0, rows, step):
+            r1 = min(rows, r0 + step)
+            Wg = np.array(np.asarray(W_rot[r0:r1], dtype=np.float64)[:, col_perm], dtype=np.float64, copy=True)
+            _ldlq_lut_sweep(Wg, L_chol, obs_w, sb_order, s64[r0:r1], None, None, group_size, None, None, q[r0:r1],
+                            int8_inv=inv[r0:r1])
+    elif H.shape == (n_blk, 256, 256):
+        _H, _hd, factors = _gptq_prepare_blocks(H, damp, actorder, group_size)
+        for r0 in range(0, rows, step):
+            r1 = min(rows, r0 + step)
+            _ldlq_sweep_blocks(np.asarray(W_rot[r0:r1]), factors, s64[r0:r1], None, None, group_size, None, None,
+                               q[r0:r1], int8_inv=inv[r0:r1])
+    else:
+        raise ValueError(f"HINT8 GPTQ: H shape {H.shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
+    return q.reshape(rows, K), s
+
+
+def gptq_hint8_moe(
+    W_rot_3d: np.ndarray, H: np.ndarray, damp: float = 0.01, actorder: bool = True
+) -> Tuple[np.ndarray, np.ndarray]:
+    """gptq_hint8_rows on stacked experts [E, N, K]: per-expert H [E, K, K] / [E, K // 256, 256, 256] (each expert on its
+    own), or one shared H [K, K] / [K // 256, 256, 256] (the caller's --shared-bank-hessian opt-in).
+    Returns (q int8 [E, N, K], s f32 [E, N, K // 256]), quantize_hint8_moe_from_rot's layout."""
+    E, N, K = W_rot_3d.shape
+    n_blk = K // 256
+    q = np.empty((E, N, K), dtype=np.int8)
+    s = np.empty((E, N, n_blk), dtype=np.float32)
+    per_expert = H.shape in ((E, K, K), (E, n_blk, 256, 256))
+    if per_expert:
+        for e in range(E):
+            q[e], s[e] = gptq_hint8_rows(W_rot_3d[e], H[e], damp=damp, actorder=actorder)
+    else:
+        qf, sf = gptq_hint8_rows(W_rot_3d.reshape(E * N, K), H, damp=damp, actorder=actorder)
+        q[:], s[:] = qf.reshape(E, N, K), sf.reshape(E, N, n_blk)
+    return q, s
 
 
 def pack_lut_gptq_b256f(

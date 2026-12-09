@@ -84,6 +84,14 @@ Our GPTQ differs from the paper's in six ways:
   single columns.
 - Each routed expert has its own Hessian (see "Hessian files").
 
+HINT8 tensors (the trunk, and the experts with `--expert-format hint8`) also take GPTQ when `--hessians` has their
+Hessian, and RTN with a logged line when it does not (`--hint8-rounding rtn` keeps them all RTN). The grid is plain
+symmetric int8, -127..127, under the RTN block scales s = max(a/127, 1e-20), which GPTQ leaves unchanged. Each column
+rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the same sweep, damping and 16-column
+act-order as the HINT4L GPTQ (`gptq_hint8_rows`, `formats/block_lut.py`). With an identity Hessian the codes are
+exactly RTN's (`--oracle`, case 12). The marker's `hint8_rounding` records which HINT8 tensors took GPTQ and names the
+ones left at RTN.
+
 The report checked this GPTQ against the authors' code. Set up alike in float64, the codes matched in every case but
 two known differences ([Appendix M.4](../../docs/paper/README.md#m4-gptq-against-the-authors-code)).
 

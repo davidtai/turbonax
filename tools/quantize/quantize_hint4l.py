@@ -42,6 +42,9 @@ from formats.block_lut import (
     HINT4_LUT_G16B,
     HINT4_LUT_G32,
     default_lut_for_group,
+    gptq_hint8_moe,
+    gptq_hint8_rows,
+    hint8_scales,
     pack_lut_b256f,
     pack_lut_g16b_b256f,
     pack_lut_gptq_b256f,
@@ -55,7 +58,7 @@ from formats.block_lut import (
     unpack_lut_moe_g16b,
     unpack_lut_to_int8,
 )
-from formats.common import eval_metrics
+from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore, pack_lut_moe_yaqa, pack_lut_yaqa
 from formats.yaqa_gpu import pack_lut_moe_yaqa_gpu
 import hint_spec
@@ -237,9 +240,7 @@ def quantize_hint8_2d_from_rot(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.ndar
     """Exact HINT8 quantizer on already-H256-rotated 2D weights [N, K]."""
     n, k = rot_f32.shape
     rot = rot_f32.reshape(n, k // 256, 256)
-    amax = np.max(np.abs(rot), axis=-1)
-    s = np.maximum(amax / MAX_I8, SCALE_FLOOR).astype(np.float32)
-    inv = (np.float32(1.0) / s).astype(np.float32)
+    s, inv = hint8_scales(rot_f32)
     q = np.clip(np.rint(rot * inv[..., None]), -MAX_I8, MAX_I8).astype(np.int8).reshape(n, k)
     if k == 256:
         return q, np.ascontiguousarray(s.reshape(n), dtype=np.float32)
@@ -250,11 +251,21 @@ def quantize_hint8_moe_from_rot(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.nda
     """Exact HINT8 quantizer on already-H256-rotated 3D MoE weights [E, N, K]."""
     e, n, k = rot_f32.shape
     rot = rot_f32.reshape(e, n, k // 256, 256)
-    amax = np.max(np.abs(rot), axis=-1)
-    s = np.maximum(amax / MAX_I8, SCALE_FLOOR).astype(np.float32)
-    inv = (np.float32(1.0) / s).astype(np.float32)
+    s, inv = hint8_scales(rot_f32)
     q = np.clip(np.rint(rot * inv[..., None]), -MAX_I8, MAX_I8).astype(np.int8).reshape(e, n, k)
     return q, np.ascontiguousarray(s, dtype=np.float32)
+
+
+def quantize_hint8_gptq_from_rot(rot_f32: np.ndarray, h: np.ndarray, is_3d: bool, damp: float,
+                                 actorder: bool) -> Tuple[np.ndarray, np.ndarray]:
+    """HINT8 by GPTQ (formats/block_lut.py gptq_hint8_rows / gptq_hint8_moe) in the RTN quantizers' output layout:
+    2D scales [K // 256, N] (or [N] when K = 256), 3D [E, N, K // 256]. The codes stay plain int8 under the RTN scales."""
+    if is_3d:
+        return gptq_hint8_moe(rot_f32, h, damp=damp, actorder=actorder)
+    q, s = gptq_hint8_rows(rot_f32, h, damp=damp, actorder=actorder)
+    if rot_f32.shape[-1] == 256:
+        return q, np.ascontiguousarray(s.reshape(-1), dtype=np.float32)
+    return q, np.ascontiguousarray(s.T, dtype=np.float32)
 
 
 def dequantize_hint8(q: np.ndarray, sc: np.ndarray) -> np.ndarray:
@@ -546,6 +557,27 @@ def resolve_bank_hessian(
     return h, rec
 
 
+def tensor_hessian(
+    hessians_path: Optional[Path], npz_cache: Optional[Dict[str, np.ndarray]], k: str, kind: str, sh: List[int], *,
+    shared_bank_hessian: bool, min_expert_tokens: Optional[int], expert_h_shrink: bool,
+) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+    """A tensor's GPTQ Hessian and its report record, for HINT8 and HINT4L alike: the tensor's own H, and for a
+    stacked expert bank the expert-bank policy (resolve_bank_hessian)."""
+    expected_e = sh[0] if kind == "expert_3d" else None
+    h = load_hessian_for(hessians_path, npz_cache, k, sh[-1], expected_e=expected_e)
+    rec: Dict[str, Any] = {"source": "none" if h is None else "tensor"}
+    if kind == "expert_3d" and h is not None:
+        h, rec = resolve_bank_hessian(
+            h,
+            load_hessian_for(hessians_path, npz_cache, k, sh[-1], suffix=".bank"),
+            _lookup_hessian_file(hessians_path, npz_cache, k, ".tokens"),
+            bank=k, n_experts=sh[0], k=sh[-1], shared_bank_hessian=shared_bank_hessian,
+            min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
+            log=lambda m_: print(m_, flush=True),
+        )
+    return h, rec
+
+
 def _quantize_2d_hint4l_chunked(
     rot_f32: np.ndarray,
     group_size: int,
@@ -741,6 +773,7 @@ def _convert_one_shard(
     min_expert_tokens: Optional[int] = None,
     expert_h_shrink: bool = False,
     yaqa_paper: Optional[Dict[str, Any]] = None,
+    hint8_rounding: str = "gptq",
 ) -> Tuple[int, str, int, int, Dict[str, str], Dict[str, int], List[Dict[str, Any]], str]:
     includes = [re.compile(p) for p in include_pats] if include_pats else None
     if sketch_obj is not None:
@@ -813,7 +846,16 @@ def _convert_one_shard(
                 rot_f32 = rotated_f32(raw, dt, sh, kind, use_gpu)
 
             if fmt == "hint8":
-                if use_gpu:
+                h_blocks, h_rec = None, None
+                if hessians_path is not None and hint8_rounding == "gptq":
+                    h_blocks, h_rec = tensor_hessian(
+                        hessians_path, npz_cache, k, kind, sh, shared_bank_hessian=shared_bank_hessian,
+                        min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink)
+                    if h_blocks is None:
+                        print(f"  [hessian] {k}: no Hessian in {hessians_path}; HINT8 RTN", flush=True)
+                if h_blocks is not None:
+                    q, sc = quantize_hint8_gptq_from_rot(rot_f32, h_blocks, kind == "expert_3d", gptq_damp, actorder)
+                elif use_gpu:
                     q, sc = quantize_hint8_from_rot_gpu(rot_f32, kind == "expert_3d")
                 elif kind == "expert_3d":
                     q, sc = quantize_hint8_moe_from_rot(rot_f32)
@@ -828,23 +870,12 @@ def _convert_one_shard(
                 sqnr, rel_l2, worst_row = _eval_hint8_chunked(rot_f32, q, sc, chunk_rows)
                 shard_counts["trunk_hint8"] += 1
                 out_bytes = q.nbytes + sc.nbytes
-                h_blocks = None
-                h_rec = None
                 use_yaqa = False
             else:
-                expected_e = sh[0] if kind == "expert_3d" else None
-                h_blocks = load_hessian_for(hessians_path, npz_cache, k, sh[-1], expected_e=expected_e)
-                h_rec = {"source": "none" if h_blocks is None else "tensor"}
-                if kind == "expert_3d" and h_blocks is not None:
-                    # the expert-bank policy: each expert's own H by default (resolve_bank_hessian)
-                    h_blocks, h_rec = resolve_bank_hessian(
-                        h_blocks,
-                        load_hessian_for(hessians_path, npz_cache, k, sh[-1], suffix=".bank"),
-                        _lookup_hessian_file(hessians_path, npz_cache, k, ".tokens"),
-                        bank=k, n_experts=sh[0], k=sh[-1], shared_bank_hessian=shared_bank_hessian,
-                        min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
-                        log=lambda m_: print(m_, flush=True),
-                    )
+                # the expert-bank policy: each expert's own H by default (resolve_bank_hessian, in tensor_hessian)
+                h_blocks, h_rec = tensor_hessian(
+                    hessians_path, npz_cache, k, kind, sh, shared_bank_hessian=shared_bank_hessian,
+                    min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink)
                 mbi = None
                 biases = None
                 if fmt == "hint4l-g16b":
@@ -1067,11 +1098,11 @@ def _convert_one_shard(
                     "sqnr_db": round(sqnr, 3),
                     "rel_l2": round(rel_l2, 6),
                     "worst_row_rel_l2": round(worst_row, 6),
-                    "gptq": bool(fmt.startswith("hint4l") and h_blocks is not None),
-                    "hessian": h_rec if (fmt.startswith("hint4l") and not use_yaqa) else None,
+                    "gptq": bool(h_blocks is not None and not use_yaqa),
+                    "hessian": h_rec if not use_yaqa else None,
                     "rounding": (
                         ("yaqa" if sketch.use == "yaqa" else "gptq") if (fmt.startswith("hint4l") and use_yaqa)
-                        else ("gptq" if (fmt.startswith("hint4l") and h_blocks is not None) else "rtn")
+                        else ("gptq" if h_blocks is not None else "rtn")
                     ),
                 }
             )
@@ -1100,8 +1131,25 @@ def hessian_policy_summary(tensors: List[Dict[str, Any]], hessians: Optional[Pat
     }
 
 
+def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Path], mode: str) -> Dict[str, Any]:
+    """The pack marker's record of how the HINT8 tensors were rounded: "gptq" when every HINT8 tensor took GPTQ,
+    "rtn" when none did, "gptq+rtn" otherwise; the tensors left at RTN (no Hessian) are named."""
+    h8 = [t for t in tensors if t.get("format") == "hint8"]
+    g = [t["name"] for t in h8 if t.get("rounding") == "gptq"]
+    r = [t["name"] for t in h8 if t.get("rounding") != "gptq"]
+    return {
+        "rounding": ("gptq" if g and not r else ("rtn" if not g else "gptq+rtn")),
+        "mode": mode,
+        "hessians": str(hessians) if hessians is not None else None,
+        "gptq": len(g),
+        "rtn": len(r),
+        "rtn_tensors": r,
+        "grid": "symmetric int8 -127..127 under the F scales (s = max(a / 127, 1e-20)); 16-column act-order groups",
+    }
+
+
 def _tool_commit() -> str:
-    """This tree's commit (+ "-dirty" if tools/quantize has changes), for the pack marker."""
+    """This tree's commit (+ "-dirty" if tools/quantize has changes), for the pack marker; else TOOL_COMMIT."""
     import subprocess
 
     here = str(Path(__file__).resolve().parent)
@@ -1111,7 +1159,9 @@ def _tool_commit() -> str:
                                capture_output=True, text=True, check=True).stdout.strip()
         return sha + ("-dirty" if dirty else "")
     except Exception:
-        return "unknown"
+        # an installed copy without .git (a box folder rsynced from a commit) carries the commit in TOOL_COMMIT
+        p = Path(here) / "TOOL_COMMIT"
+        return p.read_text().strip() if p.exists() else "unknown"
 
 
 # The HINT8 scale rule this tool writes on the CPU and the GPU alike (docs/formats/hint8.md, "Quantization (F)"). Older
@@ -1340,6 +1390,9 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     shared_bank_hessian = bool(getattr(args, "shared_bank_hessian", False))
     min_expert_tokens = getattr(args, "min_expert_tokens", None)
     expert_h_shrink = bool(getattr(args, "expert_h_shrink", False))
+    hint8_rounding = getattr(args, "hint8_rounding", "gptq") or "gptq"
+    if hint8_rounding not in ("gptq", "rtn"):
+        raise ValueError(f"--hint8-rounding {hint8_rounding!r}: gptq or rtn")
     if rounding not in ("gptq", "yaqa"):
         raise ValueError(f"--rounding {rounding!r}: gptq or yaqa")
     sketch_use = "yaqa" if rounding == "yaqa" else ("h1" if (sketch_path is not None or sketch_store is not None) else None)
@@ -1481,6 +1534,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             min_expert_tokens,
             expert_h_shrink,
             yaqa_paper,
+            hint8_rounding,
         )
         for s_idx, fname in enumerate(shards, 1)
     ]
@@ -1549,6 +1603,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "tool_commit": _tool_commit(),
             "counts": counts,
             "rounding": rounding if (sketch_use is not None or args.hessians is not None) else "rtn",
+            "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
         }
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
@@ -1579,6 +1634,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "tool_commit": _tool_commit(),
         "counts": counts,
         "rounding": rounding if (sketch_use is not None or args.hessians is not None) else "rtn",
+        "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
         "sketch_rounding": yaqa_info,
         "hessian_policy": hessian_policy_summary(
             report_tensors, args.hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink),
@@ -1885,7 +1941,46 @@ def run_oracle() -> int:
         assert np.allclose(deq_proxy, deq_raw, atol=0.0, rtol=0.0), "--emit-as-hint8 mismatch vs unpack_lut_moe"
         print("[oracle 11/11] --emit-as-hint8 proxy OK (bit-identical I8+F32 dequant vs HINT4L-G8)")
 
-        # 12. MLX Metal GPU kernels match CPU float64 (< 0.05 dB output SQNR diff) and unpack bit-identically
+        # 12. HINT8 GPTQ with an identity Hessian gives exactly the RTN codes and scales (full K x K, 256-blocks, per
+        # expert, act-order on and off, and through convert); on a correlated H it lowers the output error.
+        rot8 = rotate_h256_f32(w_q.astype(np.float32))
+        q_rtn8, s_rtn8 = quantize_hint8_2d_from_rot(rot8)
+        rot8_3d = rotate_h256_f32(w_exp3d.reshape(-1, 512)).reshape(4, 32, 512)
+        q_rtn8_3d, s_rtn8_3d = quantize_hint8_moe_from_rot(rot8_3d)
+        for ao in (True, False):
+            for h_id in (np.eye(512), np.stack([np.eye(256)] * 2)):
+                q_g8, s_g8 = quantize_hint8_gptq_from_rot(rot8, h_id, False, 0.01, ao)
+                assert np.array_equal(q_g8, q_rtn8) and np.array_equal(s_g8, s_rtn8), f"HINT8 GPTQ H=I != RTN ({h_id.shape}, actorder={ao})"
+            q_g8e, s_g8e = quantize_hint8_gptq_from_rot(rot8_3d, np.stack([np.stack([np.eye(256)] * 2)] * 4), True, 0.01, ao)
+            assert np.array_equal(q_g8e, q_rtn8_3d) and np.array_equal(s_g8e, s_rtn8_3d), f"HINT8 GPTQ per-expert H=I != RTN (actorder={ao})"
+        hess_id = root / "hessians_identity"
+        hess_id.mkdir()
+        np.save(hess_id / "model.layers.0.self_attn.q_proj.npy", np.eye(512))
+        dst_rtn8, dst_id8 = root / "dst_h8_rtn", root / "dst_h8_gptq_identity"
+        for dst_, hp_ in ((dst_rtn8, None), (dst_id8, hess_id)):
+            convert(argparse.Namespace(
+                src=src_dir, dst=dst_, trunk_format="hint8", expert_format="raw", fast=True, bf16_scales=False,
+                hessians=hp_, include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
+                verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False))
+        for key_ in ("model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.q_proj.scales",
+                     "lm_head.weight", "lm_head.scales"):
+            assert _read_tensor(dst_rtn8 / shard1, key_) == _read_tensor(dst_id8 / shard1, key_), f"convert H=I != RTN: {key_}"
+        rep_id8 = json.loads((dst_id8 / "hint4l_report.json").read_text())
+        hr8 = rep_id8["hint8_rounding"]
+        assert hr8["gptq"] == 1 and hr8["rtn_tensors"] == ["lm_head.weight"] and hr8["rounding"] == "gptq+rtn", hr8
+        Xc = rng.normal(0.0, 1.0, (2048, 512)) @ rng.normal(0.0, 1.0, (512, 512)) * 0.05
+        Xc_rot = rotate_h256(Xc)
+        H_c = Xc_rot.T @ Xc_rot / Xc_rot.shape[0]
+        q_c8, s_c8 = quantize_hint8_gptq_from_rot(rot8, H_c, False, 0.01, True)
+        assert np.array_equal(s_c8, s_rtn8), "HINT8 GPTQ must keep the RTN scales"
+        y_ref8 = Xc_rot @ rot8.astype(np.float64).T
+        err_rtn8 = float(np.sum((y_ref8 - Xc_rot @ dequantize_hint8(q_rtn8, s_rtn8).T) ** 2))
+        err_g8 = float(np.sum((y_ref8 - Xc_rot @ dequantize_hint8(q_c8, s_c8).T) ** 2))
+        assert err_g8 < 0.9 * err_rtn8, f"HINT8 GPTQ output error {err_g8:.4e} not below RTN {err_rtn8:.4e}"
+        print(f"[oracle 12/13] HINT8 GPTQ OK: H=I gives the RTN codes and scales exactly (full, 256-blocks, per expert, "
+              f"convert); correlated H output error {err_g8 / err_rtn8:.3f} x RTN")
+
+        # 13. MLX Metal GPU kernels match CPU float64 (< 0.05 dB output SQNR diff) and unpack bit-identically
         if is_gpu_available():
             rot_cpu = rotate_h256_f32(w_exp3d.reshape(-1, 512)).reshape(4, 32, 512)
             rot_gpu = rotate_h256_gpu(w_exp3d)
@@ -1928,11 +2023,11 @@ def run_oracle() -> int:
             )
             hdr_gp, _ = read_safetensors_header(dst_gpu_proxy / shard2)
             assert "model.layers.0.mlp.experts.gate_up_proj.weight" in hdr_gp
-            print(f"[oracle 12/12] Metal GPU parity OK (rot_diff={max_rot_diff:.1e}, G16/G8/G16B cd=0/2 <0.05 dB, full convert OK)")
+            print(f"[oracle 13/13] Metal GPU parity OK (rot_diff={max_rot_diff:.1e}, G16/G8/G16B cd=0/2 <0.05 dB, full convert OK)")
         else:
-            print("[oracle 12/12] SKIPPED GPU parity (MLX Metal GPU unavailable)")
+            print("[oracle 13/13] SKIPPED GPU parity (MLX Metal GPU unavailable)")
 
-    print("\nALL 12 QUANTIZER ORACLE TESTS PASSED.")
+    print("\nALL 13 QUANTIZER ORACLE TESTS PASSED.")
     return 0
 
 
@@ -1966,6 +2061,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: K, the projection's input width)")
     ap.add_argument("--expert-h-shrink", action="store_true",
                     help="shrink each expert's H toward the bank H, a = n / (n + 256) (off by default; recorded)")
+    ap.add_argument("--hint8-rounding", choices=("gptq", "rtn"), default="gptq",
+                    help="HINT8 tensors: gptq (the default) rounds each one that has a Hessian in --hessians by GPTQ onto "
+                         "int8 under the F scales, the rest RTN with a logged line; rtn rounds them all RTN")
     ap.add_argument("--gptq-damp", type=float, default=0.01, help="Diagonal damping fraction for GPTQ (default: 0.01)")
     ap.add_argument("--cd-iters", type=int, default=2, help="Coordinate descent refinement iterations after GPTQ (default: 2)")
     ap.add_argument("--no-actorder", action="store_true", help="Disable descending Hessian sub-block ordering in GPTQ")
