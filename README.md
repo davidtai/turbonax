@@ -72,7 +72,7 @@ consumer supplies, `sdk`. The `sdk` module must have these members.
 | `sdk.nax_host.row_attn` | `lane_attn` |
 | `sdk.nax_host.Scope`, `NaxCliState`, `nax_attention_cli`, `verifyQmmNaxAvailable` | `nax_attention` |
 
-No published package provides the whole `sdk` today, so the consumer must provide these members. mlx-serve defines
+This repository does not ship an `sdk` module. The consumer passes one that has these members; mlx-serve defines
 `nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash in `build.zig.zon`.
 
 ```zig
