@@ -12,40 +12,42 @@ activation keeps its precision.
 ## How it works
 
 The caller first rotates the activation with the weight's `H<h>` (`rotateHint8`, h of 64, 128 or 256). The result
-`x_rot` is f32, bf16 or f16, and `gemvHint8` takes the f32 and bf16 forms. Several weights that share one input can reuse one `x_rot`.
+`x_rot` is f32, bf16 or f16, and `gemvHint8PreRotated` takes the f32 and bf16 forms. Several weights that share one
+input can reuse one `x_rot`. `gemvHint8` rotates x itself and rounds `x_rot` to bf16, even when x is f32
+(`src/root.zig:695`). To keep an f32 `x_rot`, call `rotateHint8XWithDtype(x, .float32)` and then
+`gemvHint8PreRotated`.
 
-`gemvHint8` is the reference GEMV. Each output row is split over B/16 lanes, and each lane reads 16 consecutive int8
-weights of every block with one `uint4` load. The lane converts them to f32 and forms four 4-wide dot products with
-`x_rot`. With block scales it folds each block as `fma(dot, ws[g, n], acc)`. With a row scale it adds the dots and
-multiplies by `ws[n]` once at the end. The lanes of a row then add with `simd_shuffle_xor`. No threadgroup memory and
-no barrier are used. The kernel finds the scale layout from the shape of `ws`: [K/B, N] is block-scaled and [N] is
-row-scaled. [HINT8, "Kernels with their own layout or order"](../formats/hint8.md#kernels-with-their-own-layout-or-order)
-specifies this sum order.
+`gemvHint8` is the reference GEMV. Each output row is split over B_BLK / 16 lanes, where B_BLK is the GEMV's inner
+block. Each lane reads 16 consecutive int8 weights of every block with one `uint4` load. The lane converts them to f32
+and forms four 4-wide dot products with `x_rot`. With block scales it folds each block as `fma(dot, ws[g, n], acc)`.
+With a row scale it adds the dots and multiplies by `ws[n]` once at the end. The lanes of a row then add with
+`simd_shuffle_xor`. No threadgroup memory and no barrier are used. The kernel finds the scale layout from the shape of
+`ws`. A `ws` of [K/B_BLK, N] is block-scaled and block-major, and a `ws` of [N] is row-scaled. [HINT8, "Kernels with
+their own layout or order"](../formats/hint8.md#kernels-with-their-own-layout-or-order) specifies this sum order.
 
-The inner block B is the format's block, except for row-scaled weights with a 256 block at M ≥ 4, where it is 128
+B_BLK is the rotation size h of `HINT8` at K, except for row-scaled weights with h = 256 at M ≥ 4, where it is 128
 (`resolveRowBBlk`). So on those weights the same row can give different last bits at M ≤ 3 and at M ≥ 4.
 
 `Multi3` forms run one launch over three inputs, for example the q, k and v projections of one layer: output rows
 [0, n0) read the first input, [n0, n01) the second and the rest the third.
 
-`src/w8a8/hint8_decode.zig` adds the Qwen4 decode forms:
-
-- a GEMV with an explicit SIMD-group count and a weight prefetch, and a single-launch GEMV that rotates in threadgroup
-  memory (marked experimental in the code);
-- `gemvHint8SwigluRotInput`, which applies SwiGLU, the H256 rotation and a B256F GEMV in one launch (M 1 to 4, K 512);
-- LM-head GEMVs that return an argmax or a top-k. One form quantizes the HINT8 weight to a 4-bit copy (Q4-G64).
-  Another scans a 2-bit copy (Q2-G64) for 32 candidates and rescores them with the exact HINT8 rows;
-- `gemvQ4G64PreRotated`, a GEMV over MLX's affine 4-bit packing.
+`src/w8a8/hint8_decode.zig` adds the Qwen4 decode forms. One GEMV takes an explicit SIMD-group count and prefetches
+the weight. Another rotates in threadgroup memory within a single launch, and the code marks it experimental.
+`gemvHint8SwigluRotInput` applies SwiGLU, the H256 rotation and a B256F GEMV in one launch (M 1 to 4, K 512). The
+LM-head GEMVs return an argmax or a top-k. One of them quantizes the HINT8 weight to a 4-bit copy (Q4-G64). Another
+scans a 2-bit copy (Q2-G64) for 32 candidates and rescores them with the exact HINT8 rows. `gemvQ4G64PreRotated` is
+a GEMV over MLX's affine 4-bit packing.
 
 Two kernels put the product on the matrix units with a bf16 × int8 `matmul2d`. `gemvHint8W8a16HwPreRotated` takes
-row-scaled weights. `hint8_w8a16_b256` takes `I8-H256-B256F` weights: it runs one 16 × 32 × 256 op a 256-block,
-scales each block's result by `ws[g, n]`, and adds the blocks and the K splits in threadgroup memory.
+row-scaled weights. `gemvW8a16B256PreRotated` (module `hint8_w8a16_b256`) takes `I8-H256-B256F` weights. It runs one
+16 × 32 × 256 op per 256-block, scales each block's result by `ws[g, n]`, and adds the blocks and the K splits in
+threadgroup memory.
 
 ## Operands and shapes
 
 | Entry point | x | w | Scales | M |
 |---|---|---|---|---|
-| `gemvHint8`, `gemvHint8PreRotated` | f32 or bf16 [M, K] (`x_rot` for `PreRotated`) | int8 [N, K], HINT8 or HINT8-RF | [K/B, N] or [N] | 1 to 16 |
+| `gemvHint8`, `gemvHint8PreRotated` | f32 or bf16 [M, K] (`x_rot` for `PreRotated`) | int8 [N, K], HINT8 or HINT8-RF | [K/B_BLK, N] or [N] | 1 to 16 |
 | `gemvHint8W8a16HwPreRotated` | bf16 `x_rot` [M, K] | int8 [N, K] | [N] | 1 to 16 |
 | `gemvW8a16B256PreRotated` | bf16 `x_rot` [M, K] | int8 [N, K], `I8-H256-B256F` | [K/256, N] | 1 to 16 |
 | `gemvQ4G64PreRotated` | `x_rot` [M, K] | MLX affine 4-bit [N, K/8] u32 | scales and biases [N, K/64] | 1 to 16 |

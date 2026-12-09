@@ -16,10 +16,10 @@ The module has four parts.
 
 The hyper-connection kernels (`hc.zig`) handle Qwen4's 4-stream residual. At decode and verify width (M 1 to 16),
 `hcNormRot` can apply the previous layer's deferred write, takes the RMSNorm of each stream, and writes the rotated
-input of the next GEMM. `hcInject2Sig` computes the injection weights as `2 × sigmoid`. `hcSiluRotUpMix` applies SiLU
-to the down projection's output, rotates it with H256, runs the HINT8-RF up projection, and mixes the streams. The
-prefill forms fuse the H256 rotation and the HINT8 quantizer with the norm (`hcNormQuantPrefill`, block scales) or
-with SiLU (`hcSiluQuantRf`, row scales). One form also finishes a deferred `DET_I32=5` MoE Stage 2 inside the next layer's kernel
+input of the next GEMM. `hcInject2Sig` computes the injection weights as `2 × sigmoid`. `hcSiluRotUpMix` applies SiLU to
+the down projection's output, rotates it with H256, runs the HINT8-RF up projection, and mixes the streams. The prefill
+forms fuse the H256 rotation and the HINT8 quantizer with the norm (`hcNormQuantPrefill`, block scales) or with SiLU
+(`hcSiluQuantRf`, row scales). One form also finishes a deferred `DET_I32=5` MoE Stage 2 inside the next layer's kernel
 (`hcNormWriteDownSiluQuantRfPrefillDet5Fused`, see [det-i32.md](../det-i32.md)).
 
 The epilogue kernels (`epilogue.zig`) follow the GDN (gated delta network) and full-attention layers. They apply the

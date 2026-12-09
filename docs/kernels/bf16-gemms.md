@@ -9,18 +9,18 @@ Three small modules cover these cases on the matrix units. None of them uses int
 
 ## How it works
 
-`batched.bmmBf16` runs one bf16 GEMM a batch for up to 1,024 batches in one launch, with the batches on the grid's z
-axis. It computes y[b] = x[b] · w[b] with f32 sums. It reads every operand through its strides, so a strided view,
-such as the heads of a projection's output, goes in with no copy. The weight can be [B, N, K] (y = x · wᵀ) or
-[B, K, N] (y = x · w), and the output can be [B, M, N] or [M, B × N], with each row's batches side by side. The
-products are the ones MLX's batched matmul takes; only the order of each sum's terms differs. Its configs come from
-the tuning table `tune.bmm_rows`.
+`batched.bmmBf16` runs one bf16 GEMM per batch for up to 1,024 batches in one launch, with the batches on the grid's z
+axis. It computes y[b] = x[b] · w[b] with f32 sums. It reads every operand through its strides, so a strided view, such
+as the heads of a projection's output, goes in with no copy. With B the batch count, the weight can be [B, N, K] (y = x
+· wᵀ) or [B, K, N] (y = x · w), and the output can be [B, M, N] or [M, B × N], with each row's batches side by side. The
+products are the ones MLX's batched matmul takes; only the order of each sum's terms differs. Its configs come from the
+tuning table `tune.bmm_rows`.
 
 `mlx_gemm` is MLX's fused NAX GEMM (MLX 0.32.3, `steel_gemm_fused_nax.h`) as one custom kernel at a tile that the
-caller gives. At every tile that `admitted` takes, each output's K order is MLX's, so the words are those of MLX's
+caller gives. At every tile that `admitted` takes, each output's K order is MLX's, so each output has the bits of MLX's
 regular kernel. A `blocked` form sums each BK block apart and then adds the blocks.
 
-`narrow.gemmN32` computes y [L, 32] = x [L, K] · w [32, K]ᵀ in bf16 with f32 sums, with 16 partials a column added
+`narrow.gemmN32` computes y [L, 32] = x [L, K] · w [32, K]ᵀ in bf16 with f32 sums, with 16 partials per column added
 as a tree and rounded once. It is shaped for DeepSeek-V4.1's 32 indexer head weights over a prompt pass. K must be a
 multiple of 256.
 
@@ -45,8 +45,16 @@ for `gemmN32`.
 | `gpu-nax: mlx_gemm_f64: ...` | Against float64 at DeepSeek-V4.1's router and `wo_a` group shapes, single and blocked sums; planted errors fail. |
 | `gpu-nax: narrow_f64: ...` | Against float64 at K 5,120 and 1,024, f32 and bf16 out, a partial row tile; planted errors fail. |
 
-The repository README gives measured speeds of the batched GEMM against the served MLX call (batched slot-shape bench,
-M5 Ultra, 2026-11-30).
+We timed the table's configs of the batched GEMM on GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows)
+against the served MLX call on the same views. For w_v, the served call includes the transpose copy that its output
+needs. The compute floor is the GEMM's FLOPs at 130.6 TFLOP/s.
+
+| Projection | N | K | Speed against the served MLX call | Share of the compute floor |
+|---|---:|---:|---:|---:|
+| attend_wk | 512 | 192 | 1.47× to 1.59× | 74.6% to 78.9% |
+| w_v | 256 | 512 | 1.60× to 2.02× | 81.7% to 93.4% |
+
+Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC). The run log is not in this repository.
 
 ## Entry points
 

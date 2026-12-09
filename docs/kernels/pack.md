@@ -14,7 +14,7 @@ write and read the `hint8-rf` pack, a model release whose converted tensors are 
 The converters read a packed source row, rebuild its f32 values by the formulas of
 [HINT8, "Retrofit sources"](../formats/hint8.md#retrofit-sources), multiply by the splitmix64 signs, run the radix-2
 Hadamard transform, and quantize with the `F` rule, all in one pass with no dequantized copy in device memory.
-`convertBank` takes an expert bank [E, N, K] in NVFP4, MXFP8 or 8-bit affine, one SIMD group a row. `convertLinear`
+`convertBank` takes an expert bank [E, N, K] in NVFP4, MXFP8 or 8-bit affine, one SIMD group per row. `convertLinear`
 takes a linear [N, K] in 8-bit affine or MXFP8 and writes `I8-H<h>-RF` or the HINT8 block format. The source values
 are exact in f32 for NVFP4 and MXFP8, and need one rounding for 8-bit affine with 16-bit scales. So the converters'
 codes and scales equal the host reference `pack/retrofit.zig` `reference` bit for bit.

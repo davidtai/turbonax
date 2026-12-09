@@ -7,7 +7,7 @@ numeric techniques that the kernels use, with the kernels that use each one. It 
 
 TurboNAX does most of its matrix work as int8 × int8 products on the M5 matrix units, which add into exact int32
 sums. The rest of the design follows from that choice. A signed Hadamard rotation spreads large values across a
-block before the int8 rounding. One f32 scale a row or a 256-value block keeps every block sum small enough to be
+block before the int8 rounding. One f32 scale per row or per 256-value block keeps every block sum small enough to be
 exact as an f32. The f32 steps after the integer sum run in a fixed order, so a kernel and its host oracle give the same
 bits. The same idea extends to the 4-bit format, whose lookup table decodes to int8, and to the MoE sums, where
 fixed-point integers replace float atomics. A few kernels keep the activation in float and multiply it by int8 weights
@@ -24,10 +24,6 @@ take K up to 65,536, and 65,536 × 128² = 2^30, so no int32 sum can overflow wh
 (`src/root.zig:137`). With codes in [−127, 127], as the HINT8 quantizer writes them, the sum is exact up to
 K = 133,144 ([formats/hint8.md](formats/hint8.md#accumulation-and-fold)).
 
-Kernels: `gemmI8` and `gemmI8Block` (`src/kernels/gemm.metal`, `src/w8a8/w8a8_fold.metal`), the W8A8 tile
-(`src/w8a8/w8a8.zig`), the narrow GEMMs (`src/w8a8/hint8_nax_narrow.metal`), the HINT8 and HINT4L MoE GEMMs, and the
-int8 attention kernels.
-
 ## 2. The signed block Hadamard rotation
 
 Before quantization, both operands are rotated along K by the same orthogonal transform `H<h>`
@@ -37,14 +33,12 @@ value is multiplied once by the f32 nearest `1/√h`. A large value in one colum
 largest value of a block is closer to the others and the int8 grid is used better. The transform is orthogonal, so
 the rotated product equals the unrotated product in exact arithmetic.
 
-A SIMD group of 32 lanes rotates a 256-value block with 8 values a lane (`TNX_FWHT256`,
+A SIMD group of 32 lanes rotates a 256-value block with 8 values per lane (`TNX_FWHT256`,
 `src/w8a8/hint8_moe_fused.metal:48`). The first three butterfly stages run inside each lane's registers, and the next
 five exchange values with `simd_shuffle_xor`. Each value goes through the same additions as in the reference, so the
 result has the reference's bits. A 512-word table holds the sign bits for k below 16,384, so a kernel needs no 64-bit
-multiply there (`src/w8a8/sign_lut.zig`); a test checks the table against `splitmix64` (`sign_lut.zig:99`).
-
-Kernels: `quantizeI8`, `quantizeActSmallM`, `rotateHint8`, the reference row quantizer `rq.metal`, the MoE Stage-1
-kernels, and the Qwen4 epilogues. The host reference is `w8a8_block_f64.rotateRow` (`src/w8a8/w8a8_block_f64.zig:211`).
+multiply there (`src/w8a8/sign_lut.zig`); a test checks the table against `splitmix64` (`sign_lut.zig:99`). The host
+reference is `w8a8_block_f64.rotateRow` (`src/w8a8/w8a8_block_f64.zig:211`).
 
 ## 3. One quantizer rule, with correctly rounded division
 
@@ -56,8 +50,10 @@ codes and scales equal to the host oracle's bit for bit. `src/w8a8/rq.metal` hol
 
 Some opt-in fast paths do not follow this rule. With `TNX_GDN_NGQ_FAST=1` or `TNX_ATTN_EPIQ_FAST=1`, the Qwen4
 epilogues compute the scale as a product with `1/127` and the inverse with `fast::divide`
-(`src/qwen4/epilogue.metal:261` and `:426`). Two fused prefill modes of the hyper-connection kernel do the same
-(`src/qwen4/hc.metal:6338` and `:7528`). Their codes can differ from the rule's codes.
+(`src/qwen4/epilogue.metal:261` and `:426`). With `TNX_MOE_SWQ_FAST=1`, the standalone SwiGLU quantizer
+`swigluQuantHint8` does the same (`src/w8a8/hint8_moe_fused.zig:3357`, `hint8_moe_fused.metal:1966`). Two fused
+prefill modes of the hyper-connection kernel also do it (`src/qwen4/hc.metal:6338` and `:7528`). Their codes can
+differ from the rule's codes.
 
 ## 4. Row scales, block scales and the exact block sum
 
@@ -65,10 +61,7 @@ A row scale (`RF`) gives one f32 scale to a whole row. The kernel sums all of K 
 `y = T((float(C) × xs[m]) × ws[n])`. A block scale (`B<b>F`) gives one f32 scale to each block of b values of a row,
 with b at most 256. The kernel sums each block in int32 and folds it into an f32 accumulator. A block sum is at most
 256 × 127² = 4,129,024 in size, which is below 2^24, so `float(C_g)` is exact. A large value then affects the scale of
-its own block only.
-
-Kernels: `gemmI8` (RF); `gemmI8Block`, `gemvHint8`, the narrow GEMMs and the MoE GEMMs (RF or B256F); the HINT4L
-kernels (B256F, see [formats/hint4.md](formats/hint4.md)).
+its own block only. `gemvHint8` reads both scale forms, but it sums in f32, not int32 (section 9).
 
 ## 5. Fixed fold orders
 
@@ -109,18 +102,19 @@ int32 value before the atomic add, so the sum does not depend on the order of th
 
 HINT4L decodes each 4-bit code through a table row that a per-group selector picks. Every table entry is an int8 in
 the units of the block scale, so the decoded block feeds the int8 MMA and the B256F fold with no extra multiply. The
-kernels keep the table in constant memory or copy it to threadgroup memory once a threadgroup. The bf16 copy of the
+kernels keep the table in constant memory or copy it to threadgroup memory once per threadgroup. The bf16 copy of the
 G16 table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:52`).
 [formats/hint4.md](formats/hint4.md) gives the format.
 
 ## 9. W8A16 GEMVs for 1 to 16 rows
 
-At decode widths the kernels read every weight once for few rows, so the weight bytes set the time. The HINT8 GEMV
-does not quantize the activation. It takes the activation rotated into f32 or bf16, converts each int8 weight to f32,
-and forms 16-value dot products in f32. For block scales it folds each block with `fma(dot, ws, acc)`. For a row
-scale it multiplies once at the end. The lanes of a row then add with `simd_shuffle_xor` (`src/w8a8/hint8_gemv.metal:163`).
-Two other GEMVs run the product on the matrix units with a bf16 × int8 `matmul2d`
-(`gemvHint8W8a16HwPreRotated`, `src/w8a8/hint8_decode.zig:1686`; `hint8_w8a16_b256`, one 16 × 32 × 256 op a block).
+At decode widths the kernels read every weight once for few rows, so the weight bytes set the time. The HINT8 GEMV does
+not quantize the activation. It takes the activation rotated into f32 or bf16, converts each int8 weight to f32, and
+forms 16-value dot products in f32. For block scales it folds each block with `fma(dot, ws, acc)`. For a row scale it
+multiplies once at the end. The lanes of a row then add with `simd_shuffle_xor` (`src/w8a8/hint8_gemv.metal:163`). Two
+other GEMVs run the product on the matrix units with a bf16 × int8 `matmul2d` (`gemvHint8W8a16HwPreRotated`,
+`src/w8a8/hint8_decode.zig:1686`; `gemvW8a16B256PreRotated`, `src/w8a8/hint8_w8a16_b256.zig:290`, one 16 × 32 × 256 op
+per block).
 
 ## 10. Other techniques
 
@@ -144,12 +138,12 @@ Two other GEMVs run the product on the matrix units with a bf16 × int8 `matmul2
 
 | Technique | Main kernels | Section |
 |---|---|---|
-| Exact int32 sums | `gemmI8`, `gemmI8Block`, W8A8 tile, narrow GEMMs, MoE GEMMs | 1 |
-| Signed block Hadamard | quantizers, `rotateHint8`, MoE Stage 1, Qwen4 epilogues | 2 |
-| Correctly rounded quantizer | `quantizeI8`, `quantizeActSmallM`, `rq.metal`, fused producers | 3 |
-| Row and block scales | every int8 kernel | 4 |
+| Exact int32 sums | `gemmI8`, `gemmI8Block`, the W8A8 tile, the narrow GEMMs, the HINT8 and HINT4L MoE GEMMs, the int8 attention kernels | 1 |
+| Signed block Hadamard | `quantizeI8`, `quantizeActSmallM`, `rotateHint8`, `rq.metal`, MoE Stage 1, Qwen4 epilogues | 2 |
+| Correctly rounded quantizer | `quantizeI8`, `quantizeActSmallM`, `rq.metal`, and the fused producers except the opt-in fast paths `TNX_GDN_NGQ_FAST`, `TNX_ATTN_EPIQ_FAST`, `TNX_MOE_SWQ_FAST` and two hyper-connection modes | 3 |
+| Row and block scales | `gemmI8` (`RF`); `gemmI8Block` (`B<b>F` and `B<b>F/RF`, b 32 to 256); the narrow GEMMs (`RF` or `B256F`); the HINT8 and HINT4L MoE GEMMs (`B256F`); `gemvHint8` reads both forms but sums in f32 | 4 |
 | Fixed fold orders | dense, narrow and GEMV kernels, split-K reduce | 5 |
 | Fused quantize | MoE Stage 1, Qwen4 epilogues and hyper-connections, `gemmI8NarrowFused` | 6 |
 | Fixed-point MoE sums | HINT8 and HINT4L Stage-2 scatter | 7 |
 | LUT decode | HINT4L kernels | 8 |
-| W8A16 | `gemvHint8`, `gemvHint8W8a16HwPreRotated`, `hint8_w8a16_b256`, HINT4L decode GEMV | 9 |
+| W8A16 | `gemvHint8`, `gemvHint8W8a16HwPreRotated`, `gemvW8a16B256PreRotated`, HINT4L decode GEMV | 9 |

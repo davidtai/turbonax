@@ -5,6 +5,7 @@ for Qwen4-35B-A3B (`src/qwen4/`), but their shapes are template arguments.
 
 ## What problem it solves
 
+In this page, M is the number of tokens, H is the hidden size, and inter is the width of an expert's intermediate layer.
 A mixture-of-experts (MoE) layer sends each token to `topk` of E experts. Each expert has a gate-and-up projection
 (Stage 1), SwiGLU, and a down projection (Stage 2), and the token's output is the score-weighted sum of its experts'
 rows. In stock MLX this is many separate launches: routing, a gathered GEMM, SwiGLU, quantization, another gathered
@@ -18,17 +19,17 @@ shared-expert gate in one launch. `moeRouteTilesB256` then sorts the (token, exp
 counting sort, for E up to 256, and cuts each expert's run into tiles of 32, 64 or 128 rows.
 
 At prefill width, Stage 1 is one cooperative NAX GEMM over the sorted tiles. Its epilogue applies SwiGLU, rotates each
-256-block with the signed Hadamard transform and quantizes it with the `F` rule. It writes int8 activations
-[pairs, inter] and block scales [inter/256, pairs] (`coopGemmStage1SwigluQuantB256`). Stage 2 multiplies those codes
-by the down weights on the matrix units, multiplies each row by its routing score, and adds it into the token's output
-row [M, K]. By default this add uses f32 atomics, whose order changes between runs. When M is at least 512, and some other conditions hold, the host
-takes a sorted path that adds in a fixed order instead. [det-i32.md](../det-i32.md) describes the fixed-point
-`DET_I32` modes and the other deterministic Stage-2 paths. A `WithShared` form adds the shared expert's output times
-the sigmoid of its gate in the same kernel.
+256-block with the signed Hadamard transform and quantizes it with the `F` rule. It writes int8 activations [pairs,
+inter] and block scales [inter/256, pairs] (`coopGemmStage1SwigluQuantB256`). Stage 2 multiplies those codes by the down
+weights on the matrix units, multiplies each row by its routing score, and adds it into the token's output row in [M,
+H]. By default this add uses f32 atomics, whose order changes between runs. When M is at least 512, and some other
+conditions hold, the host takes a sorted path that adds in a fixed order instead. [det-i32.md](../det-i32.md) describes
+the fixed-point `DET_I32` modes and the other deterministic Stage-2 paths. A `WithShared` form adds the shared expert's
+output times the sigmoid of its gate in the same kernel.
 
 At decode width (M 1 to 8), `moeGemvStage1SwigluRot` gathers each pair's expert rows, applies SwiGLU and rotates the
 result into f32. `moeGemvStage2WeightedSum` then computes each token's `topk` down projections and adds them with the
-scores, so the [M × topk, K] rows never reach memory. Expert-grouped and deduplicated forms load each active expert
+scores, so the [M × topk, H] rows never reach memory. Expert-grouped and deduplicated forms load each active expert
 once when several tokens share it. `src/w8a8/bf16_moe.zig` has the same two decode stages for bf16 experts at M 1 to 4,
 and `src/w8a8/hint8_moe.zig` has the unfused HINT8 grouped GEMM and gather-GEMV that the tests use as a reference.
 
@@ -39,12 +40,13 @@ explicitly. `prewarmPrefillPsos` compiles the prefill pipelines ahead of the fir
 
 | Operand | Shape and type |
 |---|---|
-| Stage-1 activation (prefill) | int8 `xq` [M, K] with block-major f32 `xs` [K/256, M] |
-| Expert weights | int8 [E, N, K] with f32 `ws` [E, N, K/256] |
+| Stage-1 activation (prefill) | int8 `xq` [M, H] with block-major f32 `xs` [H/256, M] |
+| Stage-1 expert weights | int8 [E, 2 × inter, H] with row-major f32 `ws` [E, 2 × inter, H/256] |
+| Stage-2 expert weights | int8 [E, H, inter] with row-major f32 `ws` [E, H, inter/256] |
 | Routing | `inds` u32 [M × topk], `scores` [M, topk] |
 | Stage-1 output | int8 `act_q` [pairs, inter], f32 `act_s` [inter/256, pairs] |
-| Stage-2 output | [M, K] in bf16, f16 or f32 |
-| Limits | E up to 256 for routing; K and inter multiples of 256 |
+| Stage-2 output | [M, H] in bf16, f16 or f32 |
+| Limits | E up to 256 for routing; H and inter multiples of 256 |
 
 ## Integer math
 
@@ -55,11 +57,12 @@ Stage 2 can sum in fixed point (section 7 and [det-i32.md](../det-i32.md)).
 ## How we know it is right
 
 `gpu-nax: hint8_moe_fused: ...` in `src/tests.zig` runs `hint8_moe_fused.suiteParity`. It compares the fused kernels
-with the unfused `hint8_moe` kernels plus `quantizeI8` at M from 1 to 1,024, with a cosine check at M 8,192 (`hint8_moe_fused.zig:9460`). For the
-fused Stage-1 quantizer it allows a difference of one code and a scale difference of up to `1e-3 × max(|s|, 1)`
-(`hint8_moe_fused.zig:6761` and `:6769`), so those codes are not pinned bit for bit, even though the code comment above that check
-says "bit-exact". Two more tests in the file, `DET_I32=5 parity and determinism` and `RQ_FAST=1 bit-for-bit parity`,
-run only when `hint8_moe_fused.zig` is a test root; `src/tests.zig` does not call them.
+with the unfused `hint8_moe` kernels plus `quantizeI8` at M from 1 to 1,024, with a cosine check at M 8,192
+(`hint8_moe_fused.zig:9460`). For the fused Stage-1 quantizer it allows a difference of one code and a scale difference
+of up to `1e-3 × max(|s|, 1)` (`hint8_moe_fused.zig:6761` and `:6769`), so those codes are not pinned bit for bit, even
+though the code comment above that check says "bit-exact". Two more tests in the file, `DET_I32=5 parity and
+determinism` and `RQ_FAST=1 bit-for-bit parity`, run only when `hint8_moe_fused.zig` is a test root; `src/tests.zig`
+does not call them.
 
 ## Entry points
 

@@ -11,17 +11,16 @@ and run a short int8 × int8 tile.
 ## How it works
 
 `quantizeActSmallM` rotates and quantizes 1 to 64 rows in one pass. It always uses the H256 rotation, so K must be a
-multiple of 256. It writes `I8-H256-RF` (one scale a row) or `I8-H256-B256F` (one scale a row a 256-block, stored
-row-major [M, K/256]). Its codes and scales match the host oracle `quantizeActSmallMOracle` bit for bit.
+multiple of 256. It writes `I8-H256-RF` (one scale per row) or `I8-H256-B256F` (one scale per row for each 256-block,
+stored row-major [M, K/256]). Its codes and scales match the host oracle `quantizeActSmallMOracle` bit for bit.
 
-`gemmI8Narrow` multiplies those codes by int8 weights on a BM × BN tile. `selectNarrowBmFor` picks BM from M alone:
-16 for M up to 16, 32 for M 17 to 32 and 64 for M 33 to 64. At BM 16 each SIMD group runs its own
-`matmul2d(16, BN, 32)` and the groups add in threadgroup memory. At BM 32 and 64 the SIMD groups share one
-cooperative op. With RF scales the output has the same bits at every tile, because the sums are int32 and the epilogue
-is the same. With B256F scales, BM 16 folds `NSG` block slices apart and then adds the slices in order, while BM 32
-and 64 fold every block in one order. So B256F outputs at M 17 to 32 can differ in the last bits from the M ≤ 16
-tiles. `gemmI8NarrowMulti3` runs one launch over three quantized inputs that share one weight, split by column
-ranges.
+`gemmI8Narrow` multiplies those codes by int8 weights on a BM × BN tile. `selectNarrowBmFor` picks BM from M alone: 16
+for M up to 16, 32 for M 17 to 32 and 64 for M 33 to 64. At BM 16 each SIMD group runs its own `matmul2d(16, BN, 32)`
+and the groups add in threadgroup memory. At BM 32 and 64 the SIMD groups share one cooperative op. With RF scales the
+output has the same bits at every tile, because the sums are int32 and the epilogue is the same. With B256F scales, BM
+16 folds `NSG` block slices apart and then adds the slices in order, while BM 32 and 64 fold every block in one order.
+So B256F outputs at M 17 to 64 can differ in the last bits from those at M 1 to 16. BM 32 and BM 64 fold in the same
+order. `gemmI8NarrowMulti3` runs one launch over three quantized inputs that share one weight, split by column ranges.
 
 The B256F scales of these kernels are row-major. The dense GEMM, `quantizeI8` and the GEMV use block-major scales.
 The shape checks cannot tell the two layouts apart when M or N equals K/256, so a caller must pass only

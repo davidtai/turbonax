@@ -5,21 +5,24 @@ maintainers. This page describes code on `main`. All DET_I32 modes are off by de
 
 ## Summary
 
-A mixture-of-experts (MoE) layer adds the outputs of several experts into each token's row. TurboNAX's prefill
-kernels for the second expert projection ("Stage 2") do this with atomic adds from many threadgroups at once. With f32
-atomics the order of the adds changes from run to run, and f32 addition is not associative, so the output bits can
-change from run to run. DET_I32 rounds each addend to a fixed-point int32 value before the atomic add. Integer
-addition is exact and associative, so the sums are the same for every order of the adds. One finalizer kernel then
-turns each sum back into a float. Four modes exist: one clips large values, and three keep them in a second
-accumulator. The cost is a fixed absolute resolution for each addend (2^−18 or 2^−22) in place of f32 rounding.
+A mixture-of-experts (MoE) layer adds the outputs of several experts into each token's row. TurboNAX's prefill kernels
+for the second expert projection ("Stage 2") do this with atomic adds from many threadgroups at once. With f32 atomics
+the order of the adds changes from run to run, and f32 addition is not associative, so the output bits can change from
+run to run. DET_I32 rounds each addend to a fixed-point int32 value before the atomic add. Integer addition is exact and
+associative, so the sums are the same for every order of the adds. One finalizer kernel then turns each sum back into a
+float. The modes are 1, 2, 4 and 5; the host refuses mode 3 and any other value. Mode 1 clips large values, and modes 2,
+4 and 5 keep them in a second accumulator. The cost is a fixed absolute resolution for each addend (2^−18 or 2^−22) in
+place of f32 rounding.
 
 ## Terms
+
+In this page, M is the number of tokens and H is the hidden size, the width of each token's output row.
 
 | Term | Meaning |
 |---|---|
 | Stage 2 | The down projection of the routed experts, followed by the weighted sum of each token's `topk` expert rows. |
 | addend | One expert's weighted output value for one token and one column: `ot × w_row` in f32 (`hint8_moe_fused.metal:1463`). |
-| Q*a*.*b* | A fixed-point value stored in an int32 with *b* fraction bits. The code's comments use these names (`hint8_moe_fused.metal:9891`). |
+| Q*a*.*b* | A fixed-point value in an int32, with a sign bit, *a* integer bits and *b* fraction bits. Mode 1 is Q13.18. Modes 2, 4 and 5 are Q9.22; the code calls the pair of this accumulator and the `hi` store "dual Q31.22" (`hint8_moe_fused.metal:9892`). |
 | finalizer | The kernel that converts the int32 sums to the output type and can add the shared expert (`FUSED_MOE_MODE 45`). |
 
 ## How the f32 path loses determinism
@@ -36,16 +39,16 @@ accumulator is exact while it does not overflow, and the code bounds each mode s
 computes `float(sum) × 2^−b` once for each output. That value depends only on the integer sum, so it is the same for
 every order of the adds.
 
-Values that are too large for the main accumulator need a rule. Mode 1 clamps them. Modes 2, 4 and 5 split such a
-value v into `32 × hi + lo`, with `hi = trunc(v / 32)` and `lo = rint((v − 32 × hi) × 2^22)`. `hi` and the remainder
-`v − 32 × hi` are exact, because `v / 32` and `32 × hi` are exact in f32; `lo` rounds that remainder to the 2^−22 grid. The `lo` part goes into the main accumulator, and the `hi` part goes
-into a second store. The modes differ in that second store.
+Values that are too large for the main accumulator need a rule. Mode 1 clamps them. Modes 2, 4 and 5 split such a value
+v into `32 × hi + lo`, with `hi = trunc(v / 32)` and `lo = rint((v − 32 × hi) × 2^22)`. `hi` and the remainder `v − 32 ×
+hi` are exact, because `v / 32` and `32 × hi` are exact in f32; `lo` rounds that remainder to the 2^−22 grid. The `lo`
+part goes into the main accumulator, and the `hi` part goes into a second store. The modes differ in that second store.
 
 | Mode | Main accumulator | Values with \|v\| ≥ 32 | `topk` limit | Failure |
 |---|---|---|---|---|
 | 1 | Q13.18: `rint(v × 2^18)` after a clamp to ±1023.99 | clamped, with no flag | 8 | None; large values are clipped. |
-| 2 | Q31.22: `rint(v × 2^22)` for \|v\| < 32 | `hi` into `Y_HI`, a full int32 array [M, K]; one flag in `Y_OVF`, one bit a row in `Y_ROW_OVF` | 15 | None. |
-| 4 | as mode 2 | `hi` into a 524,288-slot hash table keyed by element index, probed up to 128 slots; one mask bit a 64 elements | 15 | No free slot: the whole output is NaN. |
+| 2 | Q9.22: `rint(v × 2^22)` for \|v\| < 32 | `hi` into `Y_HI`, a full int32 array [M, H]; one flag in `Y_OVF`, one bit per row in `Y_ROW_OVF` | 15 | None; values above 2^31 in size are clamped (see "Cautions"). |
+| 4 | as mode 2 | `hi` into a 524,288-slot hash table keyed by element index, probed up to 128 slots; one mask bit per 64 elements | 15 | No free slot: the whole output is NaN. |
 | 5 | as mode 2 | `(index, hi)` appended to a log of up to 65,536 entries; a second kernel (`MODE 46`) builds a 131,072-slot hash table and a 131,072-bit filter | 15 | More than 65,536 entries or no free slot: the whole output is NaN. |
 
 The sources are `hint8_moe_fused.metal:622` (mode 1), `:635` (mode 2), `:660` (mode 4), `:706` (mode 5), `:9889`
@@ -53,11 +56,11 @@ The sources are `hint8_moe_fused.metal:622` (mode 1), `:635` (mode 2), `:660` (m
 
 ### Why the accumulators cannot overflow
 
-Mode 1 clamps each addend to ±1023.99, and the call allows at most 8 addends an output. The largest sum is
+Mode 1 clamps each addend to ±1023.99, and the call allows at most 8 addends per output. The largest sum is
 8 × 1023.99 × 2^18, which is less than 2^31. In modes 2, 4 and 5, each `lo` is at most 32 × 2^22 = 2^27 in size, and
 at most 15 addends go into one output, so the sum is below 15 × 2^27 < 2^31. The `hi` part is at most 2^26 in size,
 because the code clamps v to ±2^31 before the split. The host refuses a call outside these limits
-(`hint8_moe_fused.zig:3623`). Modes 4 and 5 also need M × K ≤ 0x7FFFFFFE, because the hash key is the element index
+(`hint8_moe_fused.zig:3623`). Modes 4 and 5 also need M × H ≤ 0x7FFFFFFE, because the hash key is the element index
 plus one.
 
 ### The finalizer
@@ -87,8 +90,8 @@ also has this SIMD-group test inside its own add macro.
 | `TNX_MOE_S2_DET5_ROWCHECK` | `hint8_moe_fused.zig:285` | `1` or `true` turns it on, for modes 2 and 5 | off |
 | `TNX_HINT4L_MOE_S2_DET_I32` | `src/hint4l/moe.zig:381` | `2` turns on mode 2; any other value leaves it off | off |
 
-A DET_I32 call that the kernel cannot take is refused with an error and a message. It never falls back to the f32
-atomics (`hint8_moe_fused.zig:3621`).
+The host refuses a DET_I32 call that the kernel cannot take, with an error and a message. It never falls back to the
+f32 atomics (`hint8_moe_fused.zig:3621`).
 
 ## Where it is used
 
@@ -120,6 +123,8 @@ does not call it, so a consumer's test binary built with `testModule` does not r
 ## Cautions
 
 - Mode 1 clips every addend above 1023.99 in size and sets no flag.
+- Modes 2, 4 and 5 clamp every addend to ±2^31 before they split it, and set no flag for the clamp
+  (`hint8_moe_fused.metal:647` and `:672`).
 - In all modes, an element that the kernel cannot hold in its fixed-size arrays (`hover`, from `tnx_held_mask`) is
   not added. The f32 path adds a NaN there instead, as rule 2 of `src/mpp.metal` asks. So a DET_I32 output can miss
   such an element with no NaN to show it (`hint8_moe_fused.metal:630`).
@@ -127,7 +132,9 @@ does not call it, so a consumer's test binary built with `testModule` does not r
   failure.
 - The HINT4L path does not check that `topk` is at most 15 (`src/hint4l/moe.zig:1869`). The HINT8 path refuses such
   a call.
-- The code marks no mode as deprecated or unsafe.
+- The modes serve different callers. Mode 5 is the only mode that the deferred finalizer in the Qwen4
+  hyper-connection kernel takes, and commit d899bed shipped it for Qwen4. The HINT4L path takes only mode 2. Mode 1
+  clips, and modes 1 and 4 have no output test.
 
 ## Related deterministic paths
 

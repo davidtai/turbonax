@@ -1,9 +1,8 @@
 # Int8 GEMM formats (moved)
 
 The specification of the int8 GEMM formats `HINT8` and `HINT8-RF` is now in [formats/hint8.md](formats/hint8.md).
-The specification did not change when it moved. The new page has a new title and header, and one sentence changed
-because the code contradicted it. This page stays at its old
-path so that existing links still work. [README.md](README.md) is the index of all formats and kernels.
+This page stays at its old path so that existing links still work. [README.md](README.md) is the index of all formats
+and kernels.
 
 Each section of the old page has the same heading in the new page, so you can follow an old link with this table.
 

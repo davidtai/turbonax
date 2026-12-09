@@ -11,8 +11,9 @@ int8 with row scales, int8 with block scales, and bf16. The int8 kinds compute t
 
 ## How it works
 
-`gemmI8` multiplies int8 x [M, K] by int8 w [N, K] into int32 sums and scales each output once:
-`y = T(float(sum) × xs[m] × ws[n])`. This is the `RF` fold. `gemmBf16` multiplies bf16 operands into f32 sums. Both
+`gemmI8` multiplies int8 x [M, K] by int8 w [N, K] into int32 sums and scales each output once, as
+`y = T(float(sum) × xs[m] × ws[n])`. The specification calls the f32 steps after the integer sums the fold, and this
+one is the `RF` fold. `gemmBf16` multiplies bf16 operands into f32 sums. Both
 run one kernel text, `src/kernels/gemm.metal`. One threadgroup computes one BM × BN output tile, and NSG SIMD groups
 share one `matmul2d` op. M is read at run time, so one pipeline serves every row count. The kernel config (tile,
 SIMD-group count, tile order, split-K) comes from a table keyed by machine, kind, N, K and M (`src/tune.zig`). The
@@ -28,10 +29,11 @@ Layout S (config mode 3, `src/w8a8/w8a8_fold.metal`) gives each of 8 SIMD groups
 one SIMD group can fold while the others multiply. Layout S needs N to be a multiple of 64.
 
 `src/w8a8/w8a8.zig` holds a second int8 tile GEMM, the W8A8 tile that mlx-serve used for its linears. It uses the
-`gemmI8` formula and order, so it gives the same bits, and it has a SwiGLU epilogue.
+`gemmI8` formula and order, so it gives the same bits, and it has a SwiGLU epilogue. It uses one tile shape per
+row count: BM 128 × BN 64 below 8,192 rows, and 64 × 128 from 8,192 rows.
 
 `quantizeI8` makes the int8 operands. It applies the `H<h>` rotation and the `F` quantizer to a bf16 or f32 operand,
-one row a threadgroup (`src/w8a8/w8a8_quant.metal`). `src/w8a8/rq.metal` holds the same quantizer for `I8-H256-RF`
+one row per threadgroup (`src/w8a8/w8a8_quant.metal`). `src/w8a8/rq.metal` holds the same quantizer for `I8-H256-RF`
 as Metal functions (`RQ_HEADER`) that a consumer's own kernels can include.
 
 ## Operands and shapes
@@ -47,7 +49,7 @@ The table lists the main operands. T is bf16, f16 or f32.
 | `quantizeI8` | bf16 or f32 [rows, K] | | writes `gemmI8Block` or `gemmI8` layouts | the format must be valid for K |
 
 A call outside the limits fails with `error.TurboNaxBadShape`. Each entry point has a refusal function that returns
-the reason in words.
+the reason in words. `gemmWith` and the HINT8 entry points also print the reason to stderr.
 
 ## Integer math
 
@@ -68,6 +70,11 @@ against exact integer sums. The tests are in `src/suite.zig` and run from `src/t
 | `gpu-nax: rq reference: ...` (`suite.zig:748`) | `rq.metal`, `quantizeI8` and `quantizeActSmallM` give the same bits. |
 | `gpu-nax: w8a8 tile matches gemmI8` (`suite.zig:249`) | The W8A8 tile gives `gemmI8`'s bits at both tile heights. |
 | `gpu-nax: mpp layout: ...` | The destination layout of every launched `matmul2d` op on the running OS. |
+
+The correctness tests of `gemmI8` and `gemmBf16` use three bounds. With unit scales, each f32 output of `gemmI8` must
+equal its int32 sum exactly. With random scales, the CPU computes T(float(sum) × xs × ws) in f32, and each output must
+be within one unit in the last place of T of that value. Each `gemmBf16` output must be within 1e-3 × Σ|xₖ·wₖ| of the
+float64 product, plus the output type's own rounding.
 
 ## Entry points
 

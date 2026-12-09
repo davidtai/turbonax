@@ -5,19 +5,19 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 ## What problem it solves
 
 Many packs store their linears in MLX's affine format: codes of 2 to 8 bits with a scale and a bias per group. MLX's
-`quantized_matmul` serves them, but at verify widths and at prompt width it leaves parts of the matrix units unused,
-and its bits for a row can depend on how many rows ride with it. These four modules came from mlx-serve. They run
-affine banks on the matrix units for those cases.
+`quantized_matmul` serves them, but at verify widths and at prompt width it leaves parts of the matrix units unused, and
+its bits for a row can depend on how many other rows the same call holds. These four modules came from mlx-serve. They
+run affine banks on the matrix units for those cases.
 
 ## How it works
 
 `lane_qmm` is a row-exact matmul for 4-, 5-, 6- and 8-bit weights at 1 to 128 rows. Each 64- or 32-value input group
-runs one fixed 16-row `matmul2d` over the packed codes (32 rows past 16, in 32-row blocks), and the kernel then computes `C = s × P + b × XS` in group
-order in fp32, where XS is the group's activation sum. K slices are added in slice order, and the slice count follows
-the weight's shape only. So a row's bits never depend on the number of rows in the call, and a verify window gives
-the one-row step's bits. `tileInPlace` can reorder a weight in its own buffer so that each column tile's group is one
-contiguous block. Past 128 rows, a tiled weight takes `PREFILL`, MLX's NAX qmm with the tiled addressing. An optional
-int8 prefill quantizes the activation rows and multiplies them as int8.
+runs one fixed 16-row `matmul2d` over the packed codes (32 rows past 16, in 32-row blocks), and the kernel then computes
+`C = s × P + b × XS` in group order in fp32, where XS is the group's activation sum. K slices are added in slice order,
+and the slice count follows the weight's shape only. So a row's bits never depend on the number of rows in the call, and
+a verify window gives the one-row step's bits. `tileInPlace` can reorder a weight in its own buffer so that each column
+tile's group is one contiguous block. Past 128 rows, a tiled weight takes `PREFILL`, MLX's NAX qmm with the tiled
+addressing. An optional int8 prefill quantizes the activation rows and multiplies them as int8.
 
 `qmm_int8` is an opt-in, lossy int8-activation prefill for 2-bit Prism packs. It quantizes the activation to int8 per
 128-group and expands the 2-bit codes to int8 in registers as the right operand of a 32 × 32 × 128 int8 multiply. The

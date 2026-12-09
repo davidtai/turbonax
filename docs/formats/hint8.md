@@ -7,21 +7,23 @@ It is the normative specification. It was `docs/int8-formats.md` until 2026-12-0
 
 ## Summary
 
-We name an int8 GEMM format with three terms: `<element>-<rotation>-<scale>`.
+We name an int8 GEMM format with three terms, `<element>-<rotation>-<scale>`. `HINT8` is symmetric int8
+quantization with a signed Hadamard rotation and, where K allows, one f32 scale per 256-value block. Its full name
+depends on the reduction width K:
 
-- **`HINT8`** is 256-block symmetric int8 quantization with a signed Hadamard rotation:
-  - **`I8-H256-B256F`** when K > 256 and 256 divides K (each 256-value K-block rotated by `H256` and quantized with its
-    own f32 scale);
-  - **`I8-H<K>-RF`** when the layer width K ≤ 256 is a power of two (a single block covers the whole row, so there is
-    no K-loop fold);
-  - **`I8-H<b>-B<b>F`** with the largest power of two b ≤ 256 dividing K when 256 does not divide K (for example
-    `I8-H128-B128F` at K = 1,152).
-- **`HINT8-RF`** is the full-row-scaled counterpart: `I8-H<h>-RF` with h the largest power of two ≤ 256 dividing K
-  (`I8-H256-RF` when 256 divides K). The `H<h>` rotation runs in h-value blocks, followed by one f32 scale across the
-  entire row, accumulating in exact int32 over all of K (`gemmI8`).
+| K | `HINT8` |
+|---|---|
+| K > 256 and 256 divides K | `I8-H256-B256F`: each 256-value K-block is rotated by `H256` and has its own f32 scale. |
+| K is a power of two from 32 to 256 | `I8-H<K>-RF`: one block covers the whole row, so there is no fold over K-blocks. |
+| 32 divides K, and neither row above applies | `I8-H<b>-B<b>F`, with b the largest power of two up to 256 that divides K, for example `I8-H128-B128F` at K = 1,152. |
+| 32 does not divide K | No `HINT8` format; `Format.hint8(K)` returns null. |
 
-Two formats with the same name compute the same math, differing at most in the f32 block summation order of `B` (for
-example under split-K).
+`HINT8-RF` is the row-scaled form, `I8-H<h>-RF`. Here h is the largest power of two from 32 to 256 that divides K, so
+it is `I8-H256-RF` when 256 divides K. The `H<h>` rotation runs on blocks of h values. Then one f32 scale covers the
+whole row, and `gemmI8` sums all of K in exact int32. `HINT8-RF` has no format either when 32 does not divide K.
+
+Two kernels that implement the same format name compute the same math. They can differ only in the f32 order in
+which a `B` fold adds its blocks, for example under split-K.
 
 ## Names
 
@@ -36,7 +38,7 @@ granularities, the third term is `<activation>/<weight>` (for example `I8-H256-B
 |---|---|---|
 | element | `I8` | Symmetric int8 values in [−127, 127]. |
 | rotation | `R0` | No rotation. |
-| | `H<h>` | Block-diagonal signed Walsh-Hadamard transform of block size h along K on both operands (h a power of two dividing K, h ≤ 256). |
+| | `H<h>` | Block-diagonal signed Walsh-Hadamard transform of block size h along K on both operands. A name may use any power of two h from 2 to 256 that divides K; `HINT8` picks h from 32 to 256. |
 | scale | `RF` | One f32 scale per row over all of K (`gemmI8`). |
 | | `B<b>F` | One f32 scale per row per K-block of b values, b ∈ {32, 64, 128, 256} (`gemmI8Block`). |
 | | `B<b>F/RF` | Activations per b-block (f32), weights per row (f32) (`gemmI8Block` with `wrow`). |
@@ -47,19 +49,21 @@ In code identifiers and switch values, names are lowercase with underscores (`i8
 
 | Short name | Canonical format | Meaning |
 |---|---|---|
-| `HINT8` | `I8-H256-B256F` (or `I8-H<K>-RF` for K ≤ 256; `I8-H<b>-B<b>F` at largest b \| K when 256 ∤ K) | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
-| `HINT8-RF` | `I8-H256-RF` (`I8-H<h>-RF` at the largest h \| K, h ≤ 256, when 256 ∤ K) | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
+| `HINT8` | `I8-H256-B256F` (or `I8-H<K>-RF` for K a power of two from 32 to 256; `I8-H<b>-B<b>F` at the largest b \| K when 256 ∤ K; none when 32 ∤ K) | 256-block (or layer-width) Hadamard int8 (`Format.hint8(K)`). |
+| `HINT8-RF` | `I8-H256-RF` (`I8-H<h>-RF` at the largest h \| K, 32 ≤ h ≤ 256, when 256 ∤ K; none when 32 ∤ K) | Hadamard rotation with one f32 scale per row across K (`Format.hint8Row(K)`). |
 
 ## Numerics
 
-The GEMM computes y = x · wᵀ for activations x `[M, K]` and weights w `[N, K]`.
+The GEMM computes y = x · wᵀ for activations x `[M, K]` and weights w `[N, K]`. K-block g of size b holds columns
+`g·b .. g·b + b − 1`. Rotation, quantization and block folds run in IEEE 754 binary32, with rounding to nearest and
+ties to even. Quantizer divisions use correctly rounded f32 division (`precise::divide`). The scale floor is `1e-20f`
+(`0x1E3CE508`). NaN or Inf inputs are outside the format.
 
-- **Block index.** K-block g of size b holds columns `g·b .. g·b + b − 1`.
-- **Scale layout.** Codes are row-major `[rows, K]`. Row scales (`RF`) are `[rows]`. Block scales (`B<b>F`) are
-  block-major `[K / b, rows]` so each K-block's tile scales are contiguous in memory.
-- **Arithmetic.** Rotation, quantization, and block folds run in IEEE 754 binary32 (round to nearest, ties to even).
-  Quantizer divisions use correctly rounded f32 division (`precise::divide`). The scale floor is `1e-20f`
-  (`0x1E3CE508`). NaN or Inf inputs are outside the format.
+The format fixes the codes and the value of each scale, but not where a scale lies in memory. Codes are row-major
+`[rows, K]`, and row scales (`RF`) are `[rows]`. Block scales (`B<b>F`) are block-major `[K / b, rows]` in the host
+oracle, `gemmI8Block`, `quantizeI8` and the GEMV, so that the scales of one K-block of a tile are contiguous. Other
+kernels read row-major block scales `[rows, K / b]`, for example the narrow GEMMs and the MoE expert banks. The table
+"Scale layouts" in [docs/README.md](../README.md#scale-layouts) lists the layout that each kernel family reads.
 
 ### Rotation (`H<h>`)
 
@@ -90,14 +94,15 @@ rotation:
 
 ### Accumulation and fold
 
-Let `C_g` be the exact int32 dot product over K-block g (at b ≤ 256, `|C_g| ≤ 256 × 127² = 4,129,024 < 2^24`, so
-`float(C_g)` is exact in f32), and `C` the exact int32 dot product over all of K (exact for K ≤ 133,144; TurboNAX bounds
-K ≤ 65,536). T ∈ {bf16, f16, f32}.
+Let `C_g` be the exact int32 dot product over K-block g. At b ≤ 256, `|C_g| ≤ 256 × 127² = 4,129,024 < 2^24`, so
+`float(C_g)` is exact in f32. Let `C` be the exact int32 dot product over all of K; it is exact for K ≤ 133,144, and
+TurboNAX bounds K ≤ 65,536. T ∈ {bf16, f16, f32}. In the `B<b>F` fold, the product `p_g = xs[g, m] * ws[g, n]` is
+rounded to f32 before the fused multiply-add. The cast to T rounds to nearest, ties to even.
 
 | Scale | Accumulator | Output |
 |---|---|---|
 | `RF` (`gemmI8`) | `C` in int32 over all K | `y = T((float(C) * xs[m]) * ws[n])` |
-| `B<b>F` (`gemmI8Block`) | `acc = fma(float(C_g), xs[g, m] * ws[g, n], acc)` in f32 for g = 0 .. K/b − 1 | `y = T(acc)` |
+| `B<b>F` (`gemmI8Block`) | `acc = fma(float(C_g), p_g, acc)` in f32 for g = 0 .. K/b − 1 | `y = T(acc)` |
 | `B<b>F/RF` (`gemmI8Block`, `wrow`) | `acc = fma(float(C_g), xs[g, m], acc)` in f32 for g = 0 .. K/b − 1 | `y = T(acc * ws[n])` |
 
 Under split-K (`split > 1`), each K-slice folds its blocks from `+0.0f` in order, and the reduce pass sums the slice
@@ -109,14 +114,28 @@ The two kernel families below read these formats with a layout or a sum order th
 `gemmI8Block`. Other kernels on `main` also have their own layout or sum order, for example `gemmI8NarrowFused`, the
 HINT8 MoE kernels and the HINT4L kernels; their pages under [docs/kernels/](../kernels/) give it.
 
+`gemvHint8*` (M = 1 to 16) is a W8A16 product. Its activation is `x_rot`, rotated by `H<h>` but not quantized, in
+bf16 or f32, so its output is not the output of an int8 × int8 format. The GEMV splits each output row's K over
+B_BLK / 16 lanes. B_BLK is the GEMV's inner block, the rotation size h of `HINT8` at K. For row-scaled weights with
+h = 256 at M ≥ 4, B_BLK is 128 instead (`resolveRowBBlk`, `src/w8a8/hint8_gemv.zig:415`).
+
+Each lane takes 16 consecutive values of every block. A lane's partial for a block is the f32 sum of its 16 products
+`x_rot · float(q_w)`, formed as four 4-wide dots added in order. For `B<b>F` weights the lane folds its partials over
+the blocks in order, `acc = fma(partial, ws[g, n], acc)` from `+0.0f`, so no block sum is formed. For `RF` weights
+the lane adds its partials, and `ws[n]` multiplies once after the lanes are added. The lanes add by
+`simd_shuffle_xor` with offsets 1, 2, ..., B_BLK / 32.
+
+`quantizeActSmallM` and `gemmI8Narrow*` (M = 1 to 64, K a multiple of 256) use `I8-H256-RF` or `I8-H256-B256F` on
+both operands. Their block scales are row-major, and the shape check cannot tell them from block-major scales when M
+or N equals K / 256. `RF` gives the bits of the table above at every tile. For `B256F`, the `BM = 16` tile (M 1 to 16)
+splits the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, then adds the slices in order.
+The `BM = 32` tile (M 17 to 32) and the `BM = 64` tile (M 33 to 64) fold every block in order from `+0.0f`.
+`w8a8_block_f64.quantizeActSmallMOracle` and `foldNarrowRowMajor` give the bits of the narrow kernels.
+
 | Kernel | Operands | Scale layout | Accumulation |
 |---|---|---|---|
-| `gemvHint8*` (`M = 1..16`) | x rotated by `H<h>` but not quantized (bf16 or f32 `x_rot`); w in `HINT8` or `HINT8-RF` | `ws` `[K / b, N]` (block-major) or `[N]` | f32: an output row's K is split over B/16 lanes, each lane taking 16 consecutive values of every block. A lane's partial for a block is the f32 sum of its 16 products `x_rot · float(q_w)` (four 4-wide dots, added in order). `B<b>F`: the lane folds its partials over the blocks in order, `acc = fma(partial, ws[g, n], acc)` from `+0.0f`, so no block sum is formed. `RF`: the lane adds its partials, and `ws[n]` multiplies once after the lanes are added. The lanes then add by `simd_shuffle_xor` (offsets 1, 2, ..., B/32). B is the format's block, except 128 for row-scaled weights with a 256 block at M ≥ 4 |
-| `quantizeActSmallM` + `gemmI8Narrow*` (`M = 1..64`, K a multiple of 256) | x and w as `I8-H256-RF` or `I8-H256-B256F` | `xs` `[M]` and `ws` `[N]`, or `xs` `[M, K / 256]` and `ws` `[N, K / 256]` (row-major; the shape check cannot tell it from block-major when M or N equals K / 256) | `RF` as in the table above, at every tile. `B256F` at `BM = 16` (M 1 to 16) splits the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, then adds the slices in order; at `BM = 32` (M 17 to 32) and `BM = 64` (M 33 to 64) it folds every block in order from `+0.0f` (one slice) |
-
-`gemvHint8` is a W8A16 product: its output is not the output of an int8 × int8 format, because the activation keeps its
-rotated bf16 or f32 values. `w8a8_block_f64.quantizeActSmallMOracle` and `foldNarrowRowMajor` give the bits of the
-narrow kernels.
+| `gemvHint8*` | bf16 or f32 `x_rot`; w in `HINT8` or `HINT8-RF` | `ws` `[K / B_BLK, N]` (block-major) or `[N]` | f32 lane partials, folded per block or summed, then added across lanes |
+| `quantizeActSmallM` + `gemmI8Narrow*` | x and w as `I8-H256-RF` or `I8-H256-B256F` | `xs` `[M]` and `ws` `[N]`, or row-major `xs` `[M, K / 256]` and `ws` `[N, K / 256]` | int32 per block; `B256F` in NSG slices at `BM = 16`, in one order at `BM = 32` and `64` |
 
 ## Retrofit sources
 
@@ -141,22 +160,23 @@ and scales of those f32 values (`pack/retrofit.zig` `reference`).
 
 A `hint8-rf` pack is a model release whose converted tensors are stored as `I8-H<h>-RF` (`turbonax.pack`, MLX-free).
 
-- **Marker.** The pack's `config.json` is the source's `config.json` with a top-level `hint8_quant` object added after
-  its last member. It has `format` `"hint8-rf"`, `hadamard` (the default h), and `hadamard_by_suffix` (an object from
-  name suffix to h, for the tensors whose h differs). It also has the count of converted tensors and the source
-  release. A tensor's h is the value of the longest `hadamard_by_suffix` key that ends its base name at a `.` boundary,
-  else `hadamard`. Every h is 256 or 64. A marker with a `block_size` is refused. The source's `quantization_config`
-  is not changed.
-- **Recognition.** A converted tensor `<base>` is an I8 `<base>.weight` of shape [N, K] or [E, N, K] with an F32
-  `<base>.scales` of shape [N] or [E, N], and no other sibling. h divides K, and K is at most 133,144. The reader
-  decides this from dtypes and shapes alone. Every other tensor keeps its source form and is read by its source
-  format.
-- **Rows.** A converted tensor holds the source's N rows, unpadded. The loader pads where its kernels tile.
-- **Files.** Converted tensors go in shards of their own. Each source shard is rewritten without the tensors that the
-  converted tensors replace, and every other tensor is copied byte for byte, with the shard's `__metadata__`. The
-  index maps every tensor to its shard. `config.json` is written last, so a pack is whole only when it exists.
-- **Test vectors.** `pack/retrofit.zig` holds `I8-H256-RF` and `I8-H64-RF` rows with their codes, scales and digest.
-  `zig build test` checks them against the retrofit reference ("Retrofit sources").
+The pack's `config.json` is the source's `config.json` with a top-level `hint8_quant` object, the marker, added after
+its last member. The marker has `format` `"hint8-rf"`, `hadamard` (the default h), and `hadamard_by_suffix` (an object
+from name suffix to h, for the tensors whose h differs). It also has the count of converted tensors and the source
+release. A tensor's h is the value of the longest `hadamard_by_suffix` key that ends its base name at a `.` boundary,
+else `hadamard`. Every h is 256 or 64. The reader refuses a marker with a `block_size`. The writer does not change the
+source's `quantization_config`.
+
+A converted tensor `<base>` is an I8 `<base>.weight` of shape [N, K] or [E, N, K] with an F32 `<base>.scales` of shape
+[N] or [E, N], and no other sibling. h divides K, and K is at most 133,144. The reader decides this from dtypes and
+shapes alone. Every other tensor keeps its source form and is read by its source format. A converted tensor holds the
+source's N rows, unpadded, and the loader pads where its kernels tile.
+
+The writer puts converted tensors in shards of their own. It rewrites each source shard without the tensors that the
+converted tensors replace, and copies every other tensor byte for byte, with the shard's `__metadata__`. The index
+maps every tensor to its shard. The writer writes `config.json` last, so a pack is whole only when that file exists.
+`pack/retrofit.zig` holds `I8-H256-RF` and `I8-H64-RF` test vectors with their codes, scales and digest, and
+`zig build test` checks them against the retrofit reference ("Retrofit sources").
 
 ## Conformance notes for existing consumers
 
