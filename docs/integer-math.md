@@ -38,7 +38,7 @@ largest value of a block is closer to the others and the int8 grid is used bette
 the rotated product equals the unrotated product in exact arithmetic.
 
 A SIMD group of 32 lanes rotates a 256-value block with 8 values a lane (`TNX_FWHT256`,
-`src/w8a8/hint8_moe_fused.metal:23`). The first three butterfly stages run inside each lane's registers, and the next
+`src/w8a8/hint8_moe_fused.metal:48`). The first three butterfly stages run inside each lane's registers, and the next
 five exchange values with `simd_shuffle_xor`. Each value goes through the same additions as in the reference, so the
 result has the reference's bits. A 512-word table holds the sign bits for k below 16,384, so a kernel needs no 64-bit
 multiply there (`src/w8a8/sign_lut.zig`); a test checks the table against `splitmix64` (`sign_lut.zig:99`).
@@ -96,8 +96,8 @@ output before they store it: they compute the values, rotate each 256-block in r
 `gemmI8NarrowFused` rotates, quantizes and multiplies in one launch (`src/w8a8/hint8_decode.zig:1914`).
 
 The fused MoE Stage-1 test compares the fused codes with `quantizeI8` of the unfused SwiGLU output. It allows a
-difference of one code and a relative scale difference of 1e-3 (`src/w8a8/hint8_moe_fused.zig:6757`), so it does not pin these
-codes bit for bit.
+difference of one code, and a scale difference of up to `1e-3 × max(|s|, 1)`, which is an absolute 1e-3 for scales
+below 1 (`src/w8a8/hint8_moe_fused.zig:6761` and `:6769`). So it does not pin these codes bit for bit.
 
 ## 7. Deterministic integer sums for MoE
 
@@ -110,13 +110,13 @@ int32 value before the atomic add, so the sum does not depend on the order of th
 HINT4L decodes each 4-bit code through a table row that a per-group selector picks. Every table entry is an int8 in
 the units of the block scale, so the decoded block feeds the int8 MMA and the B256F fold with no extra multiply. The
 kernels keep the table in constant memory or copy it to threadgroup memory once a threadgroup. The bf16 copy of the
-G16 table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:50`).
+G16 table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:52`).
 [formats/hint4.md](formats/hint4.md) gives the format.
 
 ## 9. W8A16 GEMVs for 1 to 16 rows
 
 At decode widths the kernels read every weight once for few rows, so the weight bytes set the time. The HINT8 GEMV
-does not quantize the activation. It rotates the activation into f32, bf16 or f16, converts each int8 weight to f32,
+does not quantize the activation. It takes the activation rotated into f32 or bf16, converts each int8 weight to f32,
 and forms 16-value dot products in f32. For block scales it folds each block with `fma(dot, ws, acc)`. For a row
 scale it multiplies once at the end. The lanes of a row then add with `simd_shuffle_xor` (`src/w8a8/hint8_gemv.metal:163`).
 Two other GEMVs run the product on the matrix units with a bf16 × int8 `matmul2d`

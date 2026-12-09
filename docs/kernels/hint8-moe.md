@@ -55,9 +55,9 @@ Stage 2 can sum in fixed point (section 7 and [det-i32.md](../det-i32.md)).
 ## How we know it is right
 
 `gpu-nax: hint8_moe_fused: ...` in `src/tests.zig` runs `hint8_moe_fused.suiteParity`. It compares the fused kernels
-with the unfused `hint8_moe` kernels plus `quantizeI8` at M from 1 to 1,024 (`hint8_moe_fused.zig:9457`). For the
-fused Stage-1 quantizer it allows a difference of one code and a relative scale difference of 1e-3
-(`hint8_moe_fused.zig:6757`), so those codes are not pinned bit for bit, even though the code comment above that check
+with the unfused `hint8_moe` kernels plus `quantizeI8` at M from 1 to 1,024, with a cosine check at M 8,192 (`hint8_moe_fused.zig:9460`). For the
+fused Stage-1 quantizer it allows a difference of one code and a scale difference of up to `1e-3 × max(|s|, 1)`
+(`hint8_moe_fused.zig:6761` and `:6769`), so those codes are not pinned bit for bit, even though the code comment above that check
 says "bit-exact". Two more tests in the file, `DET_I32=5 parity and determinism` and `RQ_FAST=1 bit-for-bit parity`,
 run only when `hint8_moe_fused.zig` is a test root; `src/tests.zig` does not call them.
 

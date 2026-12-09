@@ -12,7 +12,7 @@ activation keeps its precision.
 ## How it works
 
 The caller first rotates the activation with the weight's `H<h>` (`rotateHint8`, h of 64, 128 or 256). The result
-`x_rot` is f32, bf16 or f16. Several weights that share one input can reuse one `x_rot`.
+`x_rot` is f32, bf16 or f16, and `gemvHint8` takes the f32 and bf16 forms. Several weights that share one input can reuse one `x_rot`.
 
 `gemvHint8` is the reference GEMV. Each output row is split over B/16 lanes, and each lane reads 16 consecutive int8
 weights of every block with one `uint4` load. The lane converts them to f32 and forms four 4-wide dot products with

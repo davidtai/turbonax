@@ -259,7 +259,7 @@ These modules came from mlx-serve's tree. [NOTICE](NOTICE) names each source.
 
 `quantizeI8` and `quantizeActSmallM` are standalone passes. Some producer kernels also quantize their own output:
 the MoE Stage-1 kernels (`hint8_moe_fused`, `hint4l`), the Qwen4 epilogue and hyper-connection kernels, and
-`gemmI8NarrowFused`. The dense GEMMs do not fuse a quantizer. [docs/integer-math.md](docs/integer-math.md), section 6,
+`gemmI8NarrowFused`. The dense GEMMs `gemmI8`, `gemmI8Block` and `gemmBf16` do not fuse a quantizer. [docs/integer-math.md](docs/integer-math.md), section 6,
 lists the fused forms and how their tests pin them.
 
 ## Why int8

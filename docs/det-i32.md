@@ -37,8 +37,8 @@ computes `float(sum) × 2^−b` once for each output. That value depends only on
 every order of the adds.
 
 Values that are too large for the main accumulator need a rule. Mode 1 clamps them. Modes 2, 4 and 5 split such a
-value v into `32 × hi + lo`, with `hi = trunc(v / 32)` and `lo = rint((v − 32 × hi) × 2^22)`. Both parts are exact,
-because `v / 32` and `32 × hi` are exact in f32. The `lo` part goes into the main accumulator, and the `hi` part goes
+value v into `32 × hi + lo`, with `hi = trunc(v / 32)` and `lo = rint((v − 32 × hi) × 2^22)`. `hi` and the remainder
+`v − 32 × hi` are exact, because `v / 32` and `32 × hi` are exact in f32; `lo` rounds that remainder to the 2^−22 grid. The `lo` part goes into the main accumulator, and the `hi` part goes
 into a second store. The modes differ in that second store.
 
 | Mode | Main accumulator | Values with \|v\| ≥ 32 | `topk` limit | Failure |

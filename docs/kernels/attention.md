@@ -56,7 +56,7 @@ depend on the number of rows or passes (section 10).
 
 | Test (`src/tests.zig`) | What it checks |
 |---|---|
-| `gpu-nax: qsa: ...` | Score, select, prefill (S 64, kv 2,500) and decode (S 1) against dense reference math (`src/attention/qsa.zig:4480`). |
+| `gpu-nax: qsa: ...` | Score, select, prefill (S 64, kv 2,500) and decode (S 1, 4 and 6) against dense reference math, and the int8 score and prefill by cosine (`src/attention/qsa.zig:4480`). |
 | `gpu-nax: nax_attention: ...` (6) | Causal, windowed and sunk prefill against fp32 attention; key-range passes equal one dispatch bit for bit; the int8 Q/K quantizers' codes and scales pinned bit for bit. |
 | `gpu-nax: nax_attention_f64: ...` | Against float64, with planted controls. |
 | `gpu-nax: lane_attn: ...` (2), `lane_attn_f64` | Every window row equals the one-row step; a tree node equals the step over its own path; against MLX's sdpa and float64. |
