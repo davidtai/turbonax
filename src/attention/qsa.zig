@@ -4997,8 +4997,8 @@ pub const QsaTreeBatchLane = struct {
     tree_mode: bool,
 };
 
-/// Batched sparse QSA gather+SDPA for multi-lane verify (`B = 1..8`, executed in `B_CAP = 4` chunks ->
-/// 1 dispatch+merge at `B<=4`, 2 chunks at `B=5..8`) -> `[1, hq, m_tot, 256]` bf16.
+/// Batched sparse QSA gather+SDPA for multi-lane verify (`B = 1..16`, executed in `B_CAP = 4` chunks ->
+/// 1..4 chunks across 4..16 lanes) -> `[1, hq, m_tot, 256]` bf16.
 pub fn qsaGatherSdpaTreeBatch(
     q_all: mlx.mlx_array,
     new_k_all: mlx.mlx_array,
@@ -5012,7 +5012,7 @@ pub fn qsaGatherSdpaTreeBatch(
 ) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
     if (q_all.ctx == null or new_k_all.ctx == null or new_v_all.ctx == null or blocks_all.ctx == null) return error.InvalidArgument;
-    if (lanes.len == 0 or lanes.len > 8 or ratio <= 0) return error.InvalidShape;
+    if (lanes.len == 0 or lanes.len > 16 or ratio <= 0) return error.InvalidShape;
     if (mlx.mlx_array_ndim(q_all) != 4 or mlx.mlx_array_ndim(new_k_all) != 4 or
         mlx.mlx_array_ndim(new_v_all) != 4 or mlx.mlx_array_ndim(blocks_all) != 3)
     {
@@ -5052,7 +5052,7 @@ pub fn qsaGatherSdpaTreeBatch(
         break :blk_ad anc_dummy;
     };
 
-    var chunks: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    var chunks: [4]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (&chunks) |*ch| {
         if (ch.ctx != null) _ = mlx.mlx_array_free(ch.*);
     };
@@ -8160,6 +8160,106 @@ pub fn runBatchVerifyParityTests(s: mlx.mlx_stream) !void {
             try expectF32Close(alloc, got_6, ref_6, 0.0, 0.0, s);
         }
         std.debug.print("gpu-nax qsa batch verify parity (B=6 2-chunk): max_diff=0.0 -> ok\n", .{});
+    }
+
+    // Case C: B=10 (exercises 3 chunks in qsaGatherSdpaTreeBatch and 2x 8-lane score/select chunks).
+    {
+        const n_lanes: usize = 10;
+        const m_tot: c_int = 20;
+        const q_idx_10 = try testRandBf16(&[_]c_int{ 1, QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, 0xe10, s);
+        defer _ = mlx.mlx_array_free(q_idx_10);
+        const kraw_10 = try testRandBf16(&[_]c_int{ 1, m_tot, QSA_IDX_DIM }, 0xe11, s);
+        defer _ = mlx.mlx_array_free(kraw_10);
+        const q_sdpa_10 = try testRandBf16(&[_]c_int{ 1, hq, m_tot, hd }, 0xe12, s);
+        defer _ = mlx.mlx_array_free(q_sdpa_10);
+        const nk_10 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xe13, s);
+        defer _ = mlx.mlx_array_free(nk_10);
+        const nv_10 = try testRandBf16(&[_]c_int{ 1, hkv, m_tot, hd }, 0xe14, s);
+        defer _ = mlx.mlx_array_free(nv_10);
+
+        var pools: [n_lanes]mlx.mlx_array = undefined;
+        var gids: [n_lanes]mlx.mlx_array = undefined;
+        var vflags: [n_lanes]mlx.mlx_array = undefined;
+        var hks: [n_lanes]mlx.mlx_array = undefined;
+        var hvs: [n_lanes]mlx.mlx_array = undefined;
+        defer for (0..n_lanes) |k| {
+            _ = mlx.mlx_array_free(pools[k]);
+            _ = mlx.mlx_array_free(gids[k]);
+            _ = mlx.mlx_array_free(vflags[k]);
+            _ = mlx.mlx_array_free(hks[k]);
+            _ = mlx.mlx_array_free(hvs[k]);
+        };
+        var sc_lanes: [n_lanes]QsaScoreBatchLane = undefined;
+        var sel_lanes: [n_lanes]QsaSelectBatchLane = undefined;
+        var tr_lanes: [n_lanes]QsaTreeBatchLane = undefined;
+        for (0..n_lanes) |k| {
+            const nb_h: c_int = 520 + @as(c_int, @intCast(k)) * 8;
+            const p0 = nb_h * ratio;
+            pools[k] = try testRandBf16(&[_]c_int{ 1, nb_h, QSA_IDX_DIM }, @intCast(0xf00 + k), s);
+            const gb = [_]i32{ 0, 1, 0, 0, 0, 1, 0, 0 };
+            const vb = [_]i32{ 0, 0 };
+            gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{8}, 1, .int32);
+            vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{2}, 1, .int32);
+            hks[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xf20 + k), s);
+            hvs[k] = try testRandBf16(&[_]c_int{ 1, hkv, p0, hd }, @intCast(0xf40 + k), s);
+            sc_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .pooled_k = pools[k], .tail_opt = null, .gather_ids = gids[k], .vis_flags = vflags[k], .nb_hist = nb_h, .n_extra = 1, .n_htail = 0, .abs_blk0 = p0 };
+            sel_lanes[k] = .{ .row_off = @intCast(k * 2), .n_q = 2, .nb = nb_h + 1, .offset = (nb_h + 1) * ratio };
+            tr_lanes[k] = .{ .row_off = @intCast(k * 2), .q_len = 2, .hist_k = hks[k], .hist_v = hvs[k], .p0 = p0, .kb = block_topk, .nb_blk_limit = 0, .tree_mode = false };
+        }
+        var blk_chunks: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (&blk_chunks) |*bc| {
+            if (bc.ctx != null) _ = mlx.mlx_array_free(bc.*);
+        };
+        var ch_idx: usize = 0;
+        var c0: usize = 0;
+        while (c0 < n_lanes) : (c0 += 8) {
+            const c1 = @min(c0 + 8, n_lanes);
+            const row0 = sel_lanes[c0].row_off;
+            var sel_sub: [8]QsaSelectBatchLane = undefined;
+            var ch_m: c_int = 0;
+            for (0..c1 - c0) |bi| {
+                sel_sub[bi] = sel_lanes[c0 + bi];
+                sel_sub[bi].row_off -= row0;
+                ch_m += sel_sub[bi].n_q;
+            }
+            const sc_c = try qsaScoreDecodeWithExtraBatch(q_idx_10, kraw_10, ikn, sc_lanes[c0..c1], ratio, rope_dims, rope_theta, eps, s);
+            defer _ = mlx.mlx_array_free(sc_c);
+            blk_chunks[ch_idx] = try qsaSelectTopBlocksBatch(sc_c, sel_sub[0 .. c1 - c0], ratio, block_topk, ch_m, s);
+            ch_idx += 1;
+        }
+        const blk_vec = mlx.mlx_vector_array_new_data(&blk_chunks, ch_idx);
+        defer _ = mlx.mlx_vector_array_free(blk_vec);
+        var blk_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_all);
+        try mlx.check(mlx.mlx_concatenate_axis(&blk_all, blk_vec, 1, s));
+
+        const out_10 = try qsaGatherSdpaTreeBatch(q_sdpa_10, nk_10, nv_10, blk_all, null, &tr_lanes, ratio, scale, s);
+        defer _ = mlx.mlx_array_free(out_10);
+
+        for ([_]usize{ 0, 7, 8, 9 }) |k| {
+            const beg: c_int = @intCast(k * 2);
+            const end: c_int = beg + 2;
+            const nb_h = sc_lanes[k].nb_hist;
+            var qs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qs_k);
+            try mlx.check(mlx.mlx_slice(&qs_k, q_sdpa_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            var nks_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nks_k);
+            try mlx.check(mlx.mlx_slice(&nks_k, nk_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var nvs_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nvs_k);
+            try mlx.check(mlx.mlx_slice(&nvs_k, nv_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hkv, end, hd }, 4, &st4, 4, s));
+            var bl_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bl_k);
+            try mlx.check(mlx.mlx_slice(&bl_k, blk_all, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, block_topk }, 3, &st3, 3, s));
+            const ref_10 = try qsaGatherSdpaTreeExact(qs_k, hks[k], hvs[k], nks_k, nvs_k, bl_k, null, nb_h * ratio, ratio, scale, 0, s);
+            defer _ = mlx.mlx_array_free(ref_10);
+            var got_10 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_10);
+            try mlx.check(mlx.mlx_slice(&got_10, out_10, &[_]c_int{ 0, 0, beg, 0 }, 4, &[_]c_int{ 1, hq, end, hd }, 4, &st4, 4, s));
+            try expectF32Close(alloc, got_10, ref_10, 0.0, 0.0, s);
+        }
+        std.debug.print("gpu-nax qsa batch verify parity (B=10 3-chunk): max_diff=0.0 -> ok\n", .{});
     }
 }
 

@@ -1045,8 +1045,8 @@ if (sgid < uint(TL)) {
   const vec<T, 4> y0 = *(const threadgroup vec<T, 4>*)(y_tg[m] + y_tg_off);
   const vec<T, 4> y1 = *(const threadgroup vec<T, 4>*)(y_tg[m] + y_tg_off + 4u);
   const size_t z_off = size_t(m) * size_t(Z_STRIDE) + size_t(Z_OFF) + size_t(h) * 128u + size_t(d_base);
-  const vec<T, 4> z0 = *(const device vec<T, 4>*)(z_buf_b + z_off);
-  const vec<T, 4> z1 = *(const device vec<T, 4>*)(z_buf_b + z_off + 4u);
+  const vec<T, 4> z0 = *(const device vec<T, 4>*)(z_buf + z_off);
+  const vec<T, 4> z1 = *(const device vec<T, 4>*)(z_buf + z_off + 4u);
   const vec<NT, 4> nw0 = *(const device vec<NT, 4>*)(norm_w + d_base);
   const vec<NT, 4> nw1 = *(const device vec<NT, 4>*)(norm_w + d_base + 4u);
 
@@ -1087,8 +1087,8 @@ if (sgid < uint(TL)) {
   TNX_FWHT256(v, 0, lane);
 
   const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
-  *(device vec<ROT_T, 4>*)(x_rot_b + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
-  *(device vec<ROT_T, 4>*)(x_rot_b + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+  *(device vec<ROT_T, 4>*)(x_rot + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
+  *(device vec<ROT_T, 4>*)(x_rot + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
 }
 
 #elif EPI_MODE == 11

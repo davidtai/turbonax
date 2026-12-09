@@ -125,10 +125,10 @@ var g_hc_l1_nsg_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_ksplit_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_ntg_env: std.atomic.Value(c_int) = .init(-1);
 
-// Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..16).
+// Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..32).
 var g_hc_fast_eps_bits: std.atomic.Value(u32) = .init(0);
-var g_l1_fast_cfgs: [17][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_l2_fast_cfgs: [17][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_l1_fast_cfgs: [33][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
+var g_l2_fast_cfgs: [33][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
 pub fn reloadHcEnv() void {
@@ -1072,7 +1072,7 @@ fn launchUpMixCoreWithNsg(
 ) !UpMixWithRotOut {
     if (rot_out_mode > 2) return error.TurboNaxBadShape;
     const with_rot = rot_out_mode != 0;
-    if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 8 or hidden < 16 or (if (with_rot) @rem(hidden, 256) != 0 else @rem(hidden, 16) != 0)) return error.TurboNaxBadShape;
+    if (m_rows < 1 or m_rows > 32 or hc < 1 or hc > 8 or hidden < 16 or (if (with_rot) @rem(hidden, 256) != 0 else @rem(hidden, 16) != 0)) return error.TurboNaxBadShape;
     if (with_rot and (rot_dt != .bfloat16 and rot_dt != .float32)) return error.TurboNaxBadShape;
     if (rot_out_mode == 2 and (hc != 4 or !up_jhs)) return error.TurboNaxBadShape;
     const with_inj = inj_part_opt != null;
@@ -1080,7 +1080,7 @@ fn launchUpMixCoreWithNsg(
         try getUpMixRotKernel(sum_partials, with_inj, rot_out_mode)
     else
         try getUpMixKernel(sum_partials, with_inj);
-    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 16 and rot_out_mode == 0 and nsg_opt == null);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 32 and rot_out_mode == 0 and nsg_opt == null);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_l2_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
@@ -1108,6 +1108,7 @@ fn launchUpMixCoreWithNsg(
             }
             if (m_rows <= 4) break :blk_bm m_rows;
             if (@rem(m_rows, 4) == 0) break :blk_bm 4;
+            if (m_rows > 16 and @rem(m_rows, 2) == 0) break :blk_bm 2;
             break :blk_bm 1;
         } else (if (m_rows <= 4) m_rows else 1);
         const key = UpMixCfgKey{
@@ -1801,12 +1802,12 @@ pub fn hcNormRotDownWithCfg(
 ) !NormRotDownOut {
     const with_write = prev_out != null and prev_inj != null;
     const with_inj = inj_w != null;
-    if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 16 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 8 or @rem(n_down, 8) != 0) {
+    if (m_rows < 1 or m_rows > 32 or hc < 1 or hc > 16 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 8 or @rem(n_down, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     const kern = try getNormRotDownKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
-    const is_std_shape = (hc == 4 and hidden == 2048 and n_down == 256 and m_rows >= 1 and m_rows <= 16 and nsg_opt == null and rows_sg_opt == null and ksplit_opt == null and eps_bits != 0);
+    const is_std_shape = (hc == 4 and hidden == 2048 and n_down == 256 and m_rows >= 1 and m_rows <= 32 and nsg_opt == null and rows_sg_opt == null and ksplit_opt == null and eps_bits != 0);
     const fast_eps = g_hc_fast_eps_bits.load(.acquire);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
         if (g_l1_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
@@ -2004,7 +2005,7 @@ pub fn bf16HcNormDown(
 ) !NormRotDownOut {
     const with_write = prev_out != null and prev_inj != null;
     const with_inj = inj_w != null;
-    if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 16 or @rem(n_down, 16) != 0) {
+    if (m_rows < 1 or m_rows > 32 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 16 or @rem(n_down, 16) != 0) {
         return error.TurboNaxBadShape;
     }
     const kern = try getBf16NormDownKernel(with_write);
@@ -2088,7 +2089,7 @@ pub fn bf16HcSiluUpMix(
     st: mlx.mlx_stream,
 ) !UpMixWithInjOut {
     const with_inj = inj_part_opt != null;
-    if (m_rows < 1 or m_rows > 16 or hc < 1 or hc > 8 or hidden < 32 or @rem(hidden, 32) != 0 or n_down < 4 or @rem(n_down, 4) != 0) {
+    if (m_rows < 1 or m_rows > 32 or hc < 1 or hc > 8 or hidden < 32 or @rem(hidden, 32) != 0 or n_down < 4 or @rem(n_down, 4) != 0) {
         return error.TurboNaxBadShape;
     }
     const kern = try getBf16UpMixKernel(with_inj);
@@ -6373,6 +6374,103 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             }
         }
         std.debug.print("gpu-nax hint8_hc: JHS HC_MODE=3 & HC_MODE=12 parity (M=1,3) -> ok\n", .{});
+
+        // 2-launch HC_MODE=8 + HC_MODE=3 (JHS + inj) concurrency parity at M=20,24,32 (with & without write-fold) vs 2x M<=16 slices
+        for ([_]c_int{ 20, 24, 32 }) |m_conc| {
+            const half_m: c_int = @divExact(m_conc, 2);
+            const st3_h = [_]c_int{ 1, 1, 1 };
+            for ([_]bool{ false, true }) |with_write| {
+                const h0 = try makeBf(alloc, 0x360 + @as(u64, @intCast(m_conc)), &.{ 1, m_conc, k_w }, 0.3, st);
+                defer _ = mlx.mlx_array_free(h0);
+                const pout = try makeBf(alloc, 0x460 + @as(u64, @intCast(m_conc)), &.{ 1, m_conc, hidden }, 0.25, st);
+                defer _ = mlx.mlx_array_free(pout);
+                const pinj = try makeBf(alloc, 0x560 + @as(u64, @intCast(m_conc)), &.{ 1, m_conc, hc, 1 }, 0.5, st);
+                defer _ = mlx.mlx_array_free(pinj);
+
+                var nd = try hcNormRotDown(h0, nw, q_dn.q, q_dn.s, iw_t, if (with_write) pout else null, if (with_write) pinj else null, hc, hidden, low, m_conc, eps, st);
+                defer nd.deinit();
+                var um = try hcSiluRotUpMix2JhsWithInj(nd.down_part, uq_jhs, us_jhs, nd.n4, nd.inj_part, hc, hidden, m_conc, st);
+                defer um.deinit();
+
+                var mix_slices: [2]mlx.mlx_array = undefined;
+                var inj_slices: [2]mlx.mlx_array = undefined;
+                for (0..2) |si| {
+                    const m_lo: c_int = @as(c_int, @intCast(si)) * half_m;
+                    const m_hi: c_int = m_lo + half_m;
+                    var h_sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(h_sl);
+                    try mlx.check(mlx.mlx_slice(&h_sl, h0, &.{ 0, m_lo, 0 }, 3, &.{ 1, m_hi, k_w }, 3, &st3_h, 3, st));
+                    var h_slc = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(h_slc);
+                    try mlx.check(mlx.mlx_contiguous(&h_slc, h_sl, false, st));
+
+                    var po_slc = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(po_slc);
+                    var pi_slc = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(pi_slc);
+                    if (with_write) {
+                        var po_sl = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(po_sl);
+                        try mlx.check(mlx.mlx_slice(&po_sl, pout, &.{ 0, m_lo, 0 }, 3, &.{ 1, m_hi, hidden }, 3, &st3_h, 3, st));
+                        try mlx.check(mlx.mlx_contiguous(&po_slc, po_sl, false, st));
+
+                        var pi_sl = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(pi_sl);
+                        try mlx.check(mlx.mlx_slice(&pi_sl, pinj, &.{ 0, m_lo, 0, 0 }, 4, &.{ 1, m_hi, hc, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, st));
+                        try mlx.check(mlx.mlx_contiguous(&pi_slc, pi_sl, false, st));
+                    }
+
+                    var nd_r = try hcNormRotDown(h_slc, nw, q_dn.q, q_dn.s, iw_t, if (with_write) po_slc else null, if (with_write) pi_slc else null, hc, hidden, low, half_m, eps, st);
+                    defer nd_r.deinit();
+                    var um_r = try hcSiluRotUpMix2JhsWithInj(nd_r.down_part, uq_jhs, us_jhs, nd_r.n4, nd_r.inj_part, hc, hidden, half_m, st);
+                    defer um_r.deinit();
+                    mix_slices[si] = um_r.mixed;
+                    um_r.mixed = .{ .ctx = null };
+                    inj_slices[si] = um_r.inj;
+                    um_r.inj = .{ .ctx = null };
+                }
+                defer for (0..2) |si| {
+                    _ = mlx.mlx_array_free(mix_slices[si]);
+                    _ = mlx.mlx_array_free(inj_slices[si]);
+                };
+
+                const mix_v = mlx.mlx_vector_array_new_data(&mix_slices, 2);
+                defer _ = mlx.mlx_vector_array_free(mix_v);
+                var mix_ref = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mix_ref);
+                try mlx.check(mlx.mlx_concatenate_axis(&mix_ref, mix_v, 1, st));
+
+                const inj_v = mlx.mlx_vector_array_new_data(&inj_slices, 2);
+                defer _ = mlx.mlx_vector_array_free(inj_v);
+                var inj_ref = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(inj_ref);
+                try mlx.check(mlx.mlx_concatenate_axis(&inj_ref, inj_v, 1, st));
+
+                const ev = mlx.mlx_vector_array_new_data(&.{ um.mixed, mix_ref, um.inj, inj_ref }, 4);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+
+                var max_diff: f64 = 0;
+                var has_nonfinite = false;
+                for (0..@intCast(m_conc * hidden)) |i| {
+                    const a: f64 = arrays.outAt(um.mixed, .bfloat16, i);
+                    const b: f64 = arrays.outAt(mix_ref, .bfloat16, i);
+                    if (!std.math.isFinite(a) or !std.math.isFinite(b)) has_nonfinite = true;
+                    max_diff = @max(max_diff, @abs(a - b));
+                }
+                for (0..@intCast(m_conc * hc)) |i| {
+                    const ia = arrays.outAt(um.inj, .bfloat16, i);
+                    const ib = arrays.outAt(inj_ref, .bfloat16, i);
+                    if (!std.math.isFinite(ia) or !std.math.isFinite(ib)) has_nonfinite = true;
+                    max_diff = @max(max_diff, @abs(ia - ib));
+                }
+                if (has_nonfinite or max_diff > 0.0) {
+                    std.debug.print("hint8_hc M={d} write={any} 2-launch conc parity: nonfin={any} max_diff={e:.3} -> FAIL\n", .{ m_conc, with_write, has_nonfinite, max_diff });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+        std.debug.print("gpu-nax hint8_hc: 2-launch HC_MODE=8+3 JHS conc parity (M=20,24,32, max_diff=0.0) -> ok\n", .{});
 
         // HC_SPLIT=1 (3L_par / split L1+L2: hcNormRotPar + hcDownGemv + hcSiluRotOnly + hcUpMixJhsOnly) parity at M=1,3
         for ([_]c_int{ 1, 3 }) |m_sp| {

@@ -469,7 +469,7 @@ pub fn gdnNormGateRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 16 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    if (m_rows < 1 or m_rows > 64 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     const y_dt = mlx.mlx_array_dtype(y);
     const z_dt = mlx.mlx_array_dtype(z_buf);
@@ -533,7 +533,7 @@ pub fn attnGateMulRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 16 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
+    if (m_rows < 1 or m_rows > 64 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     const a_dt = mlx.mlx_array_dtype(attn_out);
@@ -3478,6 +3478,76 @@ fn runAttnPrepAndNormRotParityTests(st: mlx.mlx_stream) !void {
         }
     }
     std.debug.print("gpu-nax epilogue: attnPrepFromJoined + rmsNormRotH256 parity -> ok\n", .{});
+
+    // Check attnGateMulRot parity at M=24,32 vs 2x M=12,16 slices (max_diff == 0.0)
+    for ([_]c_int{ 24, 32 }) |m_att| {
+        const half_m: c_int = @divExact(m_att, 2);
+        const hq_u: usize = @intCast(hq);
+        const m_u: usize = @intCast(m_att);
+        const js_u: usize = @intCast(j_stride);
+        const a_raw = try alloc.alloc(u16, hq_u * m_u * 256);
+        defer alloc.free(a_raw);
+        for (a_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        const a_arr = mlx.mlx_array_new_data(a_raw.ptr, &[_]c_int{ 1, hq, m_att, 256 }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(a_arr);
+
+        const q_raw = try alloc.alloc(u16, m_u * js_u);
+        defer alloc.free(q_raw);
+        for (q_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ m_att, j_stride }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(q_arr);
+
+        const rot_full = try attnGateMulRot(a_arr, q_arr, hq, m_att, j_stride, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(rot_full);
+
+        var rot_slices: [2]mlx.mlx_array = undefined;
+        for (0..2) |si| {
+            const lo: c_int = @as(c_int, @intCast(si)) * half_m;
+            const hi: c_int = lo + half_m;
+            var a_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_sl);
+            try mlx.check(mlx.mlx_slice(&a_sl, a_arr, &.{ 0, 0, lo, 0 }, 4, &.{ 1, hq, hi, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, st));
+            var a_slc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_slc);
+            try mlx.check(mlx.mlx_contiguous(&a_slc, a_sl, false, st));
+
+            var q_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sl);
+            try mlx.check(mlx.mlx_slice(&q_sl, q_arr, &.{ lo, 0 }, 2, &.{ hi, j_stride }, 2, &.{ 1, 1 }, 2, st));
+            var q_slc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_slc);
+            try mlx.check(mlx.mlx_contiguous(&q_slc, q_sl, false, st));
+
+            rot_slices[si] = try attnGateMulRot(a_slc, q_slc, hq, half_m, j_stride, .bfloat16, st);
+        }
+        defer for (0..2) |si| {
+            _ = mlx.mlx_array_free(rot_slices[si]);
+        };
+
+        const rv = mlx.mlx_vector_array_new_data(&rot_slices, 2);
+        defer _ = mlx.mlx_vector_array_free(rv);
+        var rot_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rot_ref);
+        try mlx.check(mlx.mlx_concatenate_axis(&rot_ref, rv, 0, st));
+
+        const tot_len: usize = m_u * hq_u * 256;
+        const got_f = try alloc.alloc(f32, tot_len);
+        defer alloc.free(got_f);
+        const ref_f = try alloc.alloc(f32, tot_len);
+        defer alloc.free(ref_f);
+        try evalArrayF32(rot_full, tot_len, got_f, st);
+        try evalArrayF32(rot_ref, tot_len, ref_f, st);
+        var max_diff: f32 = 0.0;
+        for (got_f, ref_f) |gv, rfv| {
+            if (!std.math.isFinite(gv) or !std.math.isFinite(rfv)) return error.ParityTestFailed;
+            max_diff = @max(max_diff, @abs(gv - rfv));
+        }
+        if (max_diff > 0.0) {
+            std.debug.print("gpu-nax epilogue attnGateMulRot M={d}: max_diff={e:.3} -> FAIL\n", .{ m_att, max_diff });
+            return error.ParityTestFailed;
+        }
+    }
+    std.debug.print("gpu-nax epilogue: attnGateMulRot conc parity (M=24,32, max_diff=0.0) -> ok\n", .{});
 }
 
 fn fillTreeTable(parents: []const i32, out: []i32) void {
