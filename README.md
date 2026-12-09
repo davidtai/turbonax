@@ -11,7 +11,9 @@ The library has dense int8 and bf16 GEMMs, block-scaled int8 GEMMs, a GPU quanti
 and a small-M narrow int8 GEMM with its quantizer (1 to 64 rows). It also holds the gathered GEMMs of mixture-of-experts
 layers and other NAX kernels that mlx-serve moved here. The `hint8-rf` pack format (reader and writer) and the GPU
 converters that make its tensors from NVFP4, MXFP8 and 8-bit affine weights are also here.
-[docs/int8-formats.md](docs/int8-formats.md) defines every int8 format name that the kernels compute.
+[docs/formats/hint8.md](docs/formats/hint8.md) defines every int8 format name that the kernels compute (the old path
+[docs/int8-formats.md](docs/int8-formats.md) points there). [docs/README.md](docs/README.md) is the index of the
+formats, the kernel families and the integer math that the kernels use.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
 Apple GPUs. Like TurboEXL3, it is one Zig module that imports an `sdk` module from its consumer.
@@ -253,10 +255,12 @@ These modules came from mlx-serve's tree. [NOTICE](NOTICE) names each source.
 | `vqmm_nax` | the verify GEMM's NAX m16 tile over affine banks |
 | `qmv_nax2` | the 2-bit few-row NAX GEMM of Prism packs at verify widths 6 to 16 |
 
-## What it does not do
+## Where quantization runs
 
-TurboNAX does not fuse a quantizer into the kernel that writes the operand. `quantizeI8` and `quantizeActSmallM` are
-standalone passes. A consumer that wants the fused form writes it in its own producer kernel.
+`quantizeI8` and `quantizeActSmallM` are standalone passes. Some producer kernels also quantize their own output:
+the MoE Stage-1 kernels (`hint8_moe_fused`, `hint4l`), the Qwen4 epilogue and hyper-connection kernels, and
+`gemmI8NarrowFused`. The dense GEMMs do not fuse a quantizer. [docs/integer-math.md](docs/integer-math.md), section 6,
+lists the fused forms and how their tests pin them.
 
 ## Why int8
 

@@ -89,4 +89,3 @@ it, against float64, or against the kernel they replace.
 |---|---|
 | The HINT4L quantizer is on the branch `quantize/yaqa-64k`, which is not on the public remote. | Push or merge the branch. |
 | Several entry points have no test in the repository; each kernel page lists them. | A test for each, called from `src/tests.zig`. |
-| The repository README says that TurboNAX does not fuse a quantizer into a producer; the MoE and Qwen4 kernels now do. | An update of that README section. |

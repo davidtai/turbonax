@@ -1,7 +1,7 @@
 # HINT4L: the 4-bit lookup-table weight formats
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a, and the quantizer on the local branch `quantize/yaqa-64k` at
-f1b8a0c. "We" are the TurboNAX maintainers. This page describes code that exists; it is not a design.
+Date: 2026-12-08. Source: TurboNAX `main` at 563004a, and the quantizer in `tools/quantize/` on the branch
+`quantize/yaqa-64k` (not yet public) at f1b8a0c. Citations of `tools/quantize/` files refer to that branch. "We" are the TurboNAX maintainers. This page describes code that exists; it is not a design.
 
 ## Summary
 
@@ -37,7 +37,7 @@ the f32 block scale.
 | `L4G16-M8` (HINT4L-M8) | 8 bits per 16 values | `HINT4_LUT_G16_M8`, 256 rows × 16 levels | 4.625 |
 
 The names come from `src/hint4l/hint4l.zig:1` and `src/root.zig:67`. The quantizer's `target_bpw` gives the same
-bit counts (`quantize_hint4l.py`, `target_bpw`).
+bit counts (`tools/quantize/quantize_hint4l.py`, `target_bpw`, branch `quantize/yaqa-64k`, not yet public).
 
 ## Decoding
 
@@ -66,7 +66,7 @@ The MoE kernels on `main` read expert banks in this layout, checked by `validate
 | block scales (`scales`) | f32 [E, N, K/256] | f32 [E, N, K/256] | f32 [E, N, K/256] |
 
 The quantizer writes 2-D (linear) HINT4L tensors with block-major selectors and scales, [K/256, N]
-(`block_lut.py`, `pack_lut_b256f`). No kernel on `main` reads a 2-D HINT4L tensor.
+(`tools/quantize/formats/block_lut.py`, `pack_lut_b256f`, branch `quantize/yaqa-64k`, not yet public). No kernel on `main` reads a 2-D HINT4L tensor.
 
 ## The lookup tables
 
@@ -75,7 +75,7 @@ the host tests. The G16 and G32 tables have 16 rows. Each row is sorted and odd-
 −LUT[m][i]`), so a row has no bias. Row 0 is the narrowest (±36 for G16, ±56 for G32), and row 15 spans ±127. The M8
 table has 256 rows of 16 sorted levels. Most M8 rows are not symmetric. The sha256 of its 4,096 bytes is
 `5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc`, which is the hash that the quantizer requires for
-the table it calls `g16-m8-v1` (`hint_spec.py`, `LUT_TABLE_SHA256`).
+the table it calls `g16-m8-v1` (`tools/quantize/hint_spec.py`, `LUT_TABLE_SHA256`, branch `quantize/yaqa-64k`, not yet public).
 
 `HINT4_LUT_G16_BF16` is the G16 table as bf16 (`lut.metal:50`). Every integer in [−127, 127] is exact in bf16, so a
 kernel that multiplies in bf16 gets the same values with no cast.
@@ -97,27 +97,32 @@ Three kinds of kernel read HINT4L banks. [kernels/hint4l-moe.md](../kernels/hint
 A HINT4L block and a HINT8 block use the same rotation and the same scale unit, so one model can hold both. The
 quantizer `quantize_hint4l.py` makes such packs by default: the trunk linears (attention, dense MLP, shared expert,
 hyper-connections, per-layer embedding and LM head) become `HINT8`, and the MoE experts become HINT4L-G16
-(`quantize_hint4l.py`, file docstring). `--expert-format` picks another HINT4L variant, and `--mixed-hint8-layers`
+(`tools/quantize/quantize_hint4l.py`, file docstring, branch `quantize/yaqa-64k`, not yet public). `--expert-format` picks another HINT4L variant, and `--mixed-hint8-layers`
 keeps the experts of named layers in HINT8. On `main`, `moeGemvHint4lB256WithShared` runs the HINT8 shared expert and
 the HINT4L routed experts in one launch over the same rotated activation (`moe.zig:1003`).
 
 The pack's `config.json` gains a `hint4l_quant` object. It records the trunk and expert formats, `hadamard` 256,
-`block_size` 256, the rounding settings and the tool's commit (`quantize_hint4l.py`, `cfg["hint4l_quant"]`). Each
+`block_size` 256, the rounding settings and the tool's commit (`tools/quantize/quantize_hint4l.py`, `cfg["hint4l_quant"]`, branch `quantize/yaqa-64k`, not yet public). Each
 converted tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales` (the selectors) and
 `<base>.scales` (F32).
+
+The shipped Qwen4 pack HINT4L-GPTQ-RP is such a pack. Its `hint4l_quant` marker has `"trunk_format": "hint8"`,
+`"expert_format": "hint4l-g16"`, `"hadamard": 256` and `"block_size": 256`, so its experts are HINT4L-G16 and its
+trunk is HINT8 (the pack's `config.json`, as the maintainers report it; the pack is not in this repository). Its experts
+were rounded with GPTQ, and `tools/quantize/README.md` (branch `quantize/yaqa-64k`, not yet public) uses it as the GPTQ reference in the YAQA comparison.
 
 ## How packs are made
 
 The quantizer rotates each weight row with `H256`, exactly as [hint8.md](hint8.md#rotation-hh) defines it. Then it
 picks the codes, the selectors and the block scales. It has three ways to round.
 
-Round to nearest (RTN) is the rule without calibration data (`block_lut.py`, `pack_lut_b256f`). For each 256-block it
+Round to nearest (RTN) is the rule without calibration data (`tools/quantize/formats/block_lut.py`, `pack_lut_b256f`, branch `quantize/yaqa-64k`, not yet public). For each 256-block it
 sets a start scale from the largest sub-block RMS. For each group it tries every table row, takes the nearest level
 for each value, and keeps the row with the smallest squared error. Then it refits the block scale by least squares,
 `s = Σ b·q / Σ q²`, with the floor `1e-20`. The default settings try the start scales 0.90, 1.0 and 1.10 and run two
-passes; `--fast` runs one pass at 1.0 (`quantize_hint4l.py`, `passes` and `alphas`).
+passes; `--fast` runs one pass at 1.0 (`tools/quantize/quantize_hint4l.py`, `passes` and `alphas`, branch `quantize/yaqa-64k`, not yet public).
 
-GPTQ is the default and recommended rounding (the branch README, "GPTQ is the default and the recommended rounding").
+GPTQ is the default and recommended rounding (`tools/quantize/README.md`, "GPTQ is the default and the recommended rounding", branch `quantize/yaqa-64k`, not yet public).
 The option `--rounding gptq` is the quantizer's default, and it runs GPTQ when `--hessians <dir>` gives collected
 Hessians, or when a YAQA sketch gives them (`--sketch <dir>`); without either it rounds by RTN. GPTQ feeds each column's rounding error forward through the Cholesky
 factor of the inverse Hessian. By default it uses the 256 × 256 diagonal blocks of the rotated Hessian; a full K × K
@@ -125,11 +130,11 @@ Hessian is possible only for a Hessian shared by the whole bank. It picks each b
 scale from a few multiples of the start scale, and it runs two coordinate-descent passes with a closed-form scale refit
 after the sweep. Each routed expert is rounded on its own Hessian by default. An expert with too few routed tokens
 takes the bank Hessian, and the report counts each such fallback. A Hessian shared by all experts needs
-`--shared-bank-hessian`. The branch README, "GPTQ Hessians for expert banks", gives these rules.
+`--shared-bank-hessian`. `tools/quantize/README.md`, "GPTQ Hessians for expert banks" (branch `quantize/yaqa-64k`, not yet public), gives these rules.
 
 YAQA (`--rounding yaqa --sketch <dir>`) is an opt-in research option. It lost to GPTQ on the held-out Fisher check that
-the branch README records, so it is not the default (the maintainers' ruling, 2026-12-08; branch commit f1b8a0c). The same
-README names `GPTQ-RP` as the GPTQ pack it compared against.
+`tools/quantize/README.md` records (branch `quantize/yaqa-64k`, not yet public), so it is not the default (the maintainers' ruling, 2026-12-08; branch commit
+f1b8a0c).
 
 ## Gaps
 

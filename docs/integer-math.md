@@ -97,8 +97,7 @@ output before they store it: they compute the values, rotate each 256-block in r
 
 The fused MoE Stage-1 test compares the fused codes with `quantizeI8` of the unfused SwiGLU output. It allows a
 difference of one code and a relative scale difference of 1e-3 (`src/w8a8/hint8_moe_fused.zig:6757`), so it does not pin these
-codes bit for bit. The repository README still says that TurboNAX does not fuse a quantizer into a producer; that
-sentence predates these kernels.
+codes bit for bit.
 
 ## 7. Deterministic integer sums for MoE
 
