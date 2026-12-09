@@ -122,6 +122,7 @@ var slot_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var slot_reduce_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_single_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_dual_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var stage2_det_i32_dual_rc_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_sparse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_det5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_det5_rc_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -333,12 +334,25 @@ fn getStage2DetI32Kernel(det_mode: u8) !mlx.mlx_fast_metal_kernel {
         return kern;
     }
     if (det_mode == 2) {
+        if (det5RowcheckEnabled()) {
+            if (stage2_det_i32_dual_rc_kernel) |kern| return kern;
+            const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 2\n#define DET_I32_MODE 2\n#define DET5_ROWCHECK 1\n#include <metal_atomic>\n" ++ MPP_HEADER;
+            const kern = try buildKernel(
+                "hint8_moe_coop_stage2_det_i32_dual_rc_b256",
+                &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
+                &.{ "Y", "Y_HI", "Y_OVF", "Y_ROW_OVF" },
+                hdr,
+                true,
+            );
+            stage2_det_i32_dual_rc_kernel = kern;
+            return kern;
+        }
         if (stage2_det_i32_dual_kernel) |kern| return kern;
         const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 2\n#define DET_I32_MODE 2\n#include <metal_atomic>\n" ++ MPP_HEADER;
         const kern = try buildKernel(
             "hint8_moe_coop_stage2_det_i32_dual_b256",
             &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
-            &.{ "Y", "Y_HI", "Y_OVF" },
+            &.{ "Y", "Y_HI", "Y_OVF", "Y_ROW_OVF" },
             hdr,
             true,
         );
@@ -430,7 +444,7 @@ fn getDetI32FinKernel(det_mode: u8, with_shared: bool) !mlx.mlx_fast_metal_kerne
             if (det_i32_fin_dual_shared_kernel) |kern| return kern;
             const kern = try buildKernel(
                 "hint8_moe_det_i32_fin_dual_shared",
-                &.{ "Y_ACC", "Y_HI", "Y_OVF", "SHARED", "GATE" },
+                &.{ "Y_ACC", "Y_HI", "Y_OVF", "Y_ROW_OVF", "SHARED", "GATE" },
                 &.{"Y"},
                 "#define FUSED_MOE_MODE 45\n#define DET_I32_MODE 2\n#define WITH_SHARED 1\n",
                 false,
@@ -441,7 +455,7 @@ fn getDetI32FinKernel(det_mode: u8, with_shared: bool) !mlx.mlx_fast_metal_kerne
         if (det_i32_fin_dual_kernel) |kern| return kern;
         const kern = try buildKernel(
             "hint8_moe_det_i32_fin_dual",
-            &.{ "Y_ACC", "Y_HI", "Y_OVF" },
+            &.{ "Y_ACC", "Y_HI", "Y_OVF", "Y_ROW_OVF" },
             &.{"Y"},
             "#define FUSED_MOE_MODE 45\n#define DET_I32_MODE 2\n#define WITH_SHARED 0\n",
             false,
@@ -524,7 +538,7 @@ fn getStage2FastDetI32Kernel(det_mode: u8) !mlx.mlx_fast_metal_kernel {
         const kern = try buildKernel(
             "hint8_moe_coop_stage2_fast_det_i32_dual_b256",
             &.{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
-            &.{ "Y", "Y_HI", "Y_OVF" },
+            &.{ "Y", "Y_HI", "Y_OVF", "Y_ROW_OVF" },
             hdr,
             true,
         );
@@ -2030,7 +2044,8 @@ fn finalizeDetI32Impl(
     } else if (det_mode == 2) {
         ins_buf[n_ins] = y_hi_opt.?;
         ins_buf[n_ins + 1] = y_ovf_opt.?;
-        n_ins += 2;
+        ins_buf[n_ins + 2] = ovf_mask_opt.?;
+        n_ins += 3;
     }
     if (with_shared) {
         ins_buf[n_ins] = shared_down_opt.?;
@@ -2053,6 +2068,7 @@ fn finalizeDetI32(
     y_acc: mlx.mlx_array,
     y_hi_opt: ?mlx.mlx_array,
     y_ovf_opt: ?mlx.mlx_array,
+    y_row_ovf_opt: ?mlx.mlx_array,
     shared_down_opt: ?mlx.mlx_array,
     gate_opt: ?mlx.mlx_array,
     m_rows: c_int,
@@ -2066,7 +2082,7 @@ fn finalizeDetI32(
         y_hi_opt,
         null,
         null,
-        null,
+        y_row_ovf_opt,
         y_ovf_opt,
         shared_down_opt,
         gate_opt,
@@ -2263,8 +2279,10 @@ fn addDetI32Outputs(c: mlx.mlx_fast_metal_kernel_config, m_rows: c_int, k_dim: c
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .int32));
     if (det_mode == 2) {
         const ovf_sh = [_]c_int{1};
+        const row_ovf_sh = [_]c_int{@divTrunc(m_rows + 31, 32)};
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, .int32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ovf_sh, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &row_ovf_sh, 1, .uint32));
     } else if (det_mode == 4) {
         const ht_sh = [_]c_int{524288};
         const mask_words: c_int = @intCast(@divTrunc(@as(i64, m_rows) * @as(i64, k_dim) + 2047, 2048));
@@ -2329,11 +2347,14 @@ fn dispatchDetI32Finalize(
         defer _ = mlx.mlx_array_free(y_hi);
         var y_ovf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y_ovf);
+        var y_row_ovf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_row_ovf);
         try mlx.check(mlx.mlx_vector_array_get(&y_hi, out_vec, 1));
         try mlx.check(mlx.mlx_vector_array_get(&y_ovf, out_vec, 2));
-        return try finalizeDetI32(y_acc, y_hi, y_ovf, shared_down_opt, gate_opt, m_rows, k_dim, true, out_dt, st);
+        try mlx.check(mlx.mlx_vector_array_get(&y_row_ovf, out_vec, 3));
+        return try finalizeDetI32(y_acc, y_hi, y_ovf, y_row_ovf, shared_down_opt, gate_opt, m_rows, k_dim, true, out_dt, st);
     }
-    return try finalizeDetI32(y_acc, null, null, shared_down_opt, gate_opt, m_rows, k_dim, false, out_dt, st);
+    return try finalizeDetI32(y_acc, null, null, null, shared_down_opt, gate_opt, m_rows, k_dim, false, out_dt, st);
 }
 
 pub const RouteTilesOut = struct {

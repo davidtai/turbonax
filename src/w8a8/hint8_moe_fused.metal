@@ -646,12 +646,14 @@ if constexpr (MAP != 0) {
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
       } else {                                                                                                   \
         const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const uint row_idx_ = uint(idx_ / size_t(N_OUT));                                                        \
         const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
         const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
         const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
         atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
         atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
         atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+        atomic_fetch_or_explicit(&Y_ROW_OVF[row_idx_ >> 5u], 1u << (row_idx_ & 31u), memory_order_relaxed);      \
       }                                                                                                          \
     }                                                                                                            \
   } while (0)
@@ -1454,7 +1456,7 @@ for (int p = 0; p < n_sub; ++p) {
           } else
 #endif
           {
-#if DET_I32_MODE == 5 && DET5_ROWCHECK != 0
+#if (DET_I32_MODE == 2 || DET_I32_MODE == 5) && DET5_ROWCHECK != 0
             if constexpr (N_ALIGNED && CHUNKS == 4) {
               const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
               TNX_M2_Y_PTR_T y_ptr = &Y[y_base + size_t(lane)];
@@ -1846,7 +1848,7 @@ for (int h = 0; h < BM / OT_ROWS; ++h) {
             {
               const threadgroup ot_t* ot_row = ot + lr * OTP + int(lane);
               TNX_M2_Y_PTR_T y_ptr = &Y[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0) + size_t(lane)];
-#if DET_I32_MODE == 5 && DET5_ROWCHECK != 0
+#if (DET_I32_MODE == 2 || DET_I32_MODE == 5) && DET5_ROWCHECK != 0
               if constexpr (N_ALIGNED && CHUNKS == 4) {
                 const float v0 = float(ot_row[0]) * w_row;
                 const float v1 = float(ot_row[32]) * w_row;
@@ -5977,12 +5979,14 @@ for (int h = 0; h < N_OT_CH; ++h) {
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
       } else {                                                                                                   \
         const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const uint row_idx_ = uint(idx_ / size_t(N_OUT));                                                        \
         const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
         const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
         const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
         atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
         atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
         atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+        atomic_fetch_or_explicit(&Y_ROW_OVF[row_idx_ >> 5u], 1u << (row_idx_ & 31u), memory_order_relaxed);      \
       }                                                                                                          \
     }                                                                                                            \
   } while (0)
@@ -10030,7 +10034,7 @@ if constexpr (VEC_W == 8) {
   const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
   f1 = float4(a1) * INV_Q22;
 }
-if (has_hi) {
+if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
   const int4 h0 = *(const device int4*)(Y_HI + off);
   f0 = metal::fma(float4(h0), float4(32.0f), f0);
   if constexpr (VEC_W == 8) {
