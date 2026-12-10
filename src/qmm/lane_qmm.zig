@@ -739,13 +739,14 @@ pub fn qmmNaxSplitK(m: c_int, n: c_int, k: c_int, group_size: c_int) bool {
     if (@mod(n, 64) != 0 or @mod(k, 64) != 0 or @mod(k, group_size) != 0) return false;
     const bm: c_int = if (m <= 32) 32 else 64;
     const tiles = @divExact(n, 64) * @divTrunc(m + bm - 1, bm);
-    return tiles * 2 <= 256 and @mod(k, 2 * @max(64, group_size)) == 0;
+    const k_align: c_int = @max(64, group_size);
+    return tiles * 2 <= 256 and @mod(k, 2 * k_align) == 0;
 }
 
 /// MLX's `qmm_nax_k_partitions`: how many K partitions its NAX split-K launch uses (1 runs the plain NAX qmm).
 fn naxKPartitions(m: c_int, n: c_int, k: c_int, group_size: c_int) c_int {
     const tiles = @divExact(n, 64) * @divTrunc(m + 63, 64);
-    const k_align = @max(64, group_size);
+    const k_align: c_int = @max(64, group_size);
     var split: c_int = 1;
     while (split < 4 and tiles * split * 2 <= 256 and @mod(k, split * 2 * k_align) == 0 and @divTrunc(k, split * 2) >= 256) split *= 2;
     return split;
