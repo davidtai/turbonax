@@ -506,6 +506,8 @@ The correctness tests of the dense GEMMs use these bounds:
 | `src/tests.zig` | the package's test root |
 | `src/host.zig`, `src/arrays.zig` | random operands and the CPU references; their MLX arrays |
 
+Type any @min/@max result before arithmetic: a comptime bound narrows it.
+
 ## Open items
 
 | item | what closes it |

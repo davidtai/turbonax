@@ -7950,7 +7950,7 @@ fn checkGroupedDecodeParity(m_rows: usize, n_exp: usize, k_dim: usize, inter: us
     defer alloc.free(scores_buf);
     if (high_overlap) {
         // Tree-like overlapping routing onto ~min(12, n_exp) experts
-        const pool_n = @min(n_exp, @as(usize, 12));
+        const pool_n: usize = @min(n_exp, @as(usize, 12));
         for (0..m_rows) |r| {
             for (0..topk) |t| {
                 inds_buf[r * topk + t] = @intCast((t * 3 + (r & 1)) % pool_n);
