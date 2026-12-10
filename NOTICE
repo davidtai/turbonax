@@ -117,3 +117,13 @@ src/attention/qkv_mpp.metal follows the structure of Splash's q8 attention tile
 (runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
 the MetalPerformancePrimitives tensor op with an online softmax and split-KV
 partials, re-implemented by mlx-serve over MLX's affine group-quantized cache.
+
+--------------------------------------------------------------------------------
+ExLlamaV3
+https://github.com/turboderp-org/exllamav3
+Copyright (c) turboderp
+Licensed under the MIT License.
+
+tools/quantize/formats/trellis.py, a 4-bit trellis prototype that decodes
+straight to int8, follows ExLlamaV3's MUL1 codebook (the 0x83DCD12D multiplier)
+and its fractional-rate bit packing (bitEnd(t) = ((t + 1) * n) >> 4).
