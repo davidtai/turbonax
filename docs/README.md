@@ -63,7 +63,7 @@ same int8 units, and a model can hold a HINT8 trunk beside HINT4 experts.
 |---|---|---|
 | `HINT8` | Signed Hadamard rotation, int8 codes, one f32 scale per 256-value block (`I8-H256-B256F`), or per row when K is a power of two from 32 to 256 | [formats/hint8.md](formats/hint8.md) |
 | `HINT8-RF` | The same rotation with one f32 scale per row (`I8-H<h>-RF`); the form of the `hint8-rf` pack | [formats/hint8.md](formats/hint8.md) |
-| `HINT4` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants HINT4L, HINT4XL and `L4G32-H256-B256F` | [formats/hint4.md](formats/hint4.md) |
+| `HINT4` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants HINT4M, HINT4L and HINT4XL | [formats/hint4.md](formats/hint4.md) |
 
 ### Row scales or block scales
 

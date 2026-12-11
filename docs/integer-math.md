@@ -105,7 +105,7 @@ int32 value before the atomic add, so the sum does not depend on the order of th
 HINT4 decodes each 4-bit code through a table row that a per-group selector picks. Every table entry is an int8 in
 the units of the block scale, so the decoded block feeds the int8 MMA and the B256F fold with no extra multiply. The
 kernels keep the table in constant memory or copy it to threadgroup memory once per threadgroup. The bf16 copy of the
-G16 table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:52`).
+HINT4L table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:52`).
 [formats/hint4.md](formats/hint4.md) gives the format.
 
 ## 9. W8A16 GEMVs for 1 to 16 rows

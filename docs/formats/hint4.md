@@ -5,17 +5,16 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a for the format and the kern
 
 ## Summary
 
-HINT4 stands for Hadamard int4 with a lookup table. It is a family of weight formats, and two of its layouts have
-product names, HINT4L and HINT4XL ([Names](#names)). Every layout stores a weight in 4 bits per value, and a lookup
-table turns each 4-bit code into a signed int8 value in [−127, 127]. Each 4-bit code picks one of the 16 levels in a
-table row. All the int8 values of one 256-value block share one f32 scale. So a decoded HINT4 block has the form of a
-HINT8 block, with the same `H256` rotation, the same int8 range and the same one scale per 256-block (`B256F`, see
-[hint8.md](hint8.md)). Because of this, a HINT4 weight multiplies the same quantized activations as a HINT8 weight on
-the int8 × int8 matrix units, and its per-block sums are exact int32 values. A small selector stored beside the codes
-picks the table row that decodes each group of 16 or 32 codes. The selector does the work of a per-group scale. It
-changes only which int8 values the codes decode to, so no extra float multiply enters the sum. `main` has kernels for
-the mixture-of-experts (MoE) banks of three variants. The quantizer that makes the packs is in
-[`tools/quantize/`](../../tools/quantize/README.md).
+HINT4 stands for Hadamard int4 with a lookup table. It is a family of three weight formats, HINT4M, HINT4L and HINT4XL
+([Names](#names)). Every layout stores a weight in 4 bits per value, and a lookup table turns each 4-bit code into a
+signed int8 value in [−127, 127]. Each 4-bit code picks one of the 16 levels in a table row. All the int8 values of one
+256-value block share one f32 scale. So a decoded HINT4 block has the form of a HINT8 block, with the same `H256`
+rotation, the same int8 range and the same one scale per 256-block (`B256F`, see [hint8.md](hint8.md)). Because of this,
+a HINT4 weight multiplies the same quantized activations as a HINT8 weight on the int8 × int8 matrix units, and its
+per-block sums are exact int32 values. A small selector stored beside the codes picks the table row that decodes each
+group of 16 or 32 codes. The selector does the work of a per-group scale. It changes only which int8 values the codes
+decode to, so no extra float multiply enters the sum. `main` has kernels for the mixture-of-experts (MoE) banks of three
+variants. The quantizer that makes the packs is in [`tools/quantize/`](../../tools/quantize/README.md).
 
 ## Why a lookup table
 
@@ -34,13 +33,13 @@ and the f32 block scale.
 
 | Name | Layout | Names in the code | Selector | Table | Bits per weight |
 |---|---|---|---|---|---:|
+| HINT4M | `L4G32-H256-B256F` | `L4G32`, `hint4l-g32` | 4 bits per 32 values | `HINT4_LUT_G32`, 16 rows × 16 levels | 4.250 |
 | HINT4L | `L4G16-H256-B256F` | `L4G16`, `hint4l-g16` | 4 bits per 16 values | `HINT4_LUT_G16`, 16 rows × 16 levels | 4.375 |
 | HINT4XL | `L4G16M8-H256-B256F` | `L4G16-M8`, `hint4l-g16-m8`, `hint4l-m8` | 8 bits per 16 values | `HINT4_LUT_G16_M8`, 256 rows × 16 levels | 4.625 |
-| No product name | `L4G32-H256-B256F` | `L4G32`, `hint4l-g32` | 4 bits per 32 values | `HINT4_LUT_G32`, 16 rows × 16 levels | 4.250 |
 
 HINT4XL spends the extra quarter bit per weight on an 8-bit selector, so each group of 16 values picks one of 256 table
-rows instead of one of 16. `L4G32-H256-B256F` has no product name, so these pages call it by its layout name. The pages
-also shorten the three layouts to G16, G32 and M8.
+rows instead of one of 16. HINT4M spends an eighth of a bit less than HINT4L, because each selector serves 32 values
+instead of 16.
 
 The code keeps its own names, and it uses `hint4l` for the whole HINT4 family, for example in `src/hint4l/` and
 `quantize_hint4l.py`. The kernels name the layouts `L4G16`, `L4G16-M8` and `L4G32` (`src/hint4l/hint4l.zig:1`,
@@ -61,16 +60,16 @@ The kernels never form this product. They multiply the int8 values `LUT[m][c]` a
 the `B256F` fold of [hint8.md](hint8.md#accumulation-and-fold).
 
 The codes pack two to a byte, the even column in the low nibble (`src/hint4l/lut.metal:330`). The selectors pack in
-block order. For G16, nibble s of a u64 is sub-block s of the 256-block; for G32, nibble s of a u32 is sub-block s
-(`lut.metal:383`). For M8, one u8 holds the selector of each 16 values (`lut.metal:686`). All three take a block of 256
-values, so K must be a multiple of 256 (`src/hint4l/moe.metal:105`).
+block order. For HINT4L, nibble s of a u64 is sub-block s of the 256-block; for HINT4M, nibble s of a u32 is sub-block s
+(`lut.metal:383`). For HINT4XL, one u8 holds the selector of each 16 values (`lut.metal:686`). All three take a block of
+256 values, so K must be a multiple of 256 (`src/hint4l/moe.metal:105`).
 
 The MoE kernels on `main` read expert banks in this layout (the doc comments in `src/hint4l/moe.zig`, for example
 `moe.zig:1520`). The selectors and block scales of a bank are row-major, with the K-blocks last. Scale indices are
 written [block, row] whatever the memory layout, as in `s[g, n]`. `validateGroupAndMs` (`moe.zig:863`) checks the
-selector dtype, and for M8 the selector's last dimension; it does not check the other dimensions.
+selector dtype, and for HINT4XL the selector's last dimension; it does not check the other dimensions.
 
-| Tensor | G16 | G32 | M8 |
+| Tensor | HINT4L | HINT4M | HINT4XL |
 |---|---|---|---|
 | codes | u8 [E, N, K/2] | u8 [E, N, K/2] | u8 [E, N, K/2] |
 | selectors (`mscales`) | u64 [E, N, K/256] | u32 [E, N, K/256] | u8 [E, N, K/16] |
@@ -78,15 +77,15 @@ selector dtype, and for M8 the selector's last dimension; it does not check the 
 
 ## The lookup tables
 
-`src/hint4l/lut.metal` holds the tables as Metal constants, and `src/hint4l/moe.zig:24` holds the same values for
-the host tests. The G16 and G32 tables have 16 rows. Each row is sorted and odd-symmetric (`LUT[m][15 − i] =
-−LUT[m][i]`), so a row has no bias. Row 0 is the narrowest, ±36 for G16 and ±56 for G32, and row 15 spans ±127. The
-rows mostly grow wider with the row index, but not always. In G16, row 10 spans ±100 and row 11 ±94, and row 12 spans
-±110 and row 13 ±104. In G32, row 13 spans ±127 and row 14 ±116. The M8 table has 256 rows of 16 sorted levels, and
-most M8 rows are not symmetric. The sha256 of its 4,096 bytes is
+`src/hint4l/lut.metal` holds the tables as Metal constants, and `src/hint4l/moe.zig:24` holds the same values for the
+host tests. The HINT4L and HINT4M tables have 16 rows. Each row is sorted and odd-symmetric
+(`LUT[m][15 − i] = −LUT[m][i]`), so a row has no bias. Row 0 is the narrowest, ±36 for HINT4L and ±56 for HINT4M, and
+row 15 spans ±127. The rows mostly grow wider with the row index, but not always. In HINT4L, row 10 spans ±100 and row
+11 ±94, and row 12 spans ±110 and row 13 ±104. In HINT4M, row 13 spans ±127 and row 14 ±116. The HINT4XL table has 256
+rows of 16 sorted levels, and most HINT4XL rows are not symmetric. The sha256 of its 4,096 bytes is
 `5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc`.
 
-`HINT4_LUT_G16_BF16` is the G16 table as bf16 (`lut.metal:52`). Every integer in [−127, 127] is exact in bf16, so a
+`HINT4_LUT_G16_BF16` is the HINT4L table as bf16 (`lut.metal:52`). Every integer in [−127, 127] is exact in bf16, so a
 kernel that multiplies in bf16 gets the same values with no cast.
 
 ## How the kernels use the format
@@ -131,7 +130,7 @@ records the trunk and expert formats, `hadamard` 256, `block_size` 256, the roun
 Each converted tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales` (the selectors) and
 `<base>.scales` (F32) (`quantize_hint4l.py:1028-1057`). The quantizer writes 2-D (linear) HINT4 tensors with
 block-major selectors and scales, [K/256, N] (`quantize_hint4l.py:584-585`). No kernel on `main` reads a 2-D HINT4
-tensor. The quantizer requires the M8 table's sha256 above for the table it calls `g16-m8-v1` (`load_m8_lut`,
+tensor. The quantizer requires the HINT4XL table's sha256 above for the table it calls `g16-m8-v1` (`load_m8_lut`,
 `quantize_hint4l.py:131-141`).
 
 RTN is the rule without calibration data. For each 256-block it sets a start scale from the largest sub-block RMS. For

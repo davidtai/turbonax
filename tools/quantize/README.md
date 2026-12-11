@@ -42,14 +42,14 @@ formats, `hadamard` 256, `block_size` 256, the rounding and its settings, and th
 writes `hint4l_report.json`, which lists each tensor's format, size, SQNR and rounding, and the Hessian that each
 expert bank used.
 
-| `--expert-format` | Name | Bits per weight | Kernels on `main` |
-|---|---|---:|---|
-| `hint4l-g16` (default) | `L4G16-H256-B256F` | 4.375 | Yes |
-| `hint4l-g32` | `L4G32-H256-B256F` | 4.250 | Yes |
-| `hint4l-g16-m8` | `L4G16M8-H256-B256F`; needs `--lut-npy` with the `g16-m8-v1` table | 4.625 | Yes |
-| `hint4l-g8` | `L4G8-H256-B256F` | 4.625 | No |
-| `hint4l-g16b` | G16 with a 2-bit bias per 16 weights | 4.500 | No |
-| `hint4l-g16-m6` | A G16 form with a table from `--lut-npy`; not a standard format | 4.500 | No |
+| `--expert-format` | Format | Layout | Bits per weight | Kernels on `main` |
+|---|---|---|---:|---|
+| `hint4l-g16` (default) | HINT4L | `L4G16-H256-B256F` | 4.375 | Yes |
+| `hint4l-g32` | HINT4M | `L4G32-H256-B256F` | 4.250 | Yes |
+| `hint4l-g16-m8` | HINT4XL | `L4G16M8-H256-B256F`; needs `--lut-npy` with the `g16-m8-v1` table | 4.625 | Yes |
+| `hint4l-g8` | Not a standard format | `L4G8-H256-B256F` | 4.625 | No |
+| `hint4l-g16b` | Not a standard format | `L4G16` with a 2-bit bias per 16 weights | 4.500 | No |
+| `hint4l-g16-m6` | Not a standard format | `L4G16` with a table from `--lut-npy` | 4.500 | No |
 
 The bits per weight come from `target_bpw` (`quantize_hint4l.py:692`). The tool checks the `--lut-npy` table of
 `hint4l-g16-m8` against the sha256 in `hint_spec.py:34` and refuses any other table (`load_m8_lut`,
@@ -70,8 +70,8 @@ follows Frantar et al.: it rounds column by column and feeds each error forward 
 inverse Hessian, H = Σ xᵀx of the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py:647`).
 Our GPTQ differs from the paper's in six ways:
 
-- The grid is a HINT4 table, not a uniform grid per group. The table has 16 rows of 16 int8 levels for HINT4L and
-  `L4G32-H256-B256F`, and 256 rows for HINT4XL. Each group has one selector, and each 256 weights have one f32 scale.
+- The grid is a HINT4 table, not a uniform grid per group. The table has 16 rows of 16 int8 levels for HINT4M and
+  HINT4L, and 256 rows for HINT4XL. Each group has one selector, and each 256 weights have one f32 scale.
 - Each block scale is the best of a few multiples of the start scale by the Hessian-weighted error
   (`_init_scales_h_weighted`, `formats/block_lut.py:378`). By default these are RTN's 0.90, 1.0 and 1.10; with
   `--fast`, six multiples from 0.82 to 1.12. GPTQ uses min-max.
@@ -80,7 +80,7 @@ Our GPTQ differs from the paper's in six ways:
 - The Hessians are the 256 × 256 diagonal blocks of the H256-rotated input, and each block is swept on its own
   (`pack_lut_gptq_b256f`, `formats/block_lut.py:770`). The tool also accepts full K × K Hessians, for a linear, a
   whole bank or each expert, and rounds them on the CPU (`pack_lut_gptq_full_k`, `formats/block_lut.py:827`).
-- Act-order moves whole groups (16 columns for G16), in descending mean H diagonal inside each block. GPTQ sorts
+- Act-order moves whole groups (16 columns for HINT4L), in descending mean H diagonal inside each block. GPTQ sorts
   single columns.
 - Each routed expert has its own Hessian (see "Hessian files").
 
@@ -126,7 +126,7 @@ input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#
 | File | What it holds |
 |---|---|
 | `quantize_hint4l.py` | The command line, the tensor rules, the safetensors reader and writer, the Hessian policy and the self-check |
-| `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the M8 table hash and the source guard |
+| `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
 | `formats/block_lut.py` | The HINT4 tables, RTN, GPTQ with coordinate descent, and the decoders |
 | `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4 rounders use |
 | `formats/common.py` | The H256 rotation in float64, the HINT8 quantizer, baseline 4-bit formats and the error metrics |

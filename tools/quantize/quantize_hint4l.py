@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Streaming safetensors quantizer for hybrid HINT8-trunk + HINT4L-expert checkpoints.
+"""Streaming safetensors quantizer for hybrid HINT8-trunk + HINT4-expert checkpoints.
 
 Defaults:
   - Trunk linears (attention, dense MLP, shared_expert, hc, ple, lm_head): HINT8 (I8-H256-B256F / RF)
-  - MoE experts (3D stacked or 2D per-expert): HINT4L-G16 (L4G16-H256-B256F, 4.375 bpw)
+  - MoE experts (3D stacked or 2D per-expert): HINT4L (L4G16-H256-B256F, 4.375 bpw)
   - Quality mode: 3-alpha + 2-pass RTN (or --fast for 1-pass), plus optional --hessians block-wise GPTQ.
   - Expert banks with --hessians: each expert is rounded on its own H by default (resolve_bank_hessian: the collector's
     per-expert files, with the bank H for experts below --min-expert-tokens, every fallback counted in
@@ -123,17 +123,17 @@ _SKIP_RE = re.compile(
     r"(?:norm\.weight|bias$|inv_freq|embed_tokens|ngram_embedding|\.mlp\.gate\.weight|\.block_sparse_moe\.gate\.weight|\.scales$|\.mscales$)"
 )
 
-# Expert formats YAQA rounds (the 16-row tables and M8); G16B's bias search and the non-standard m6 are refused.
+# Expert formats YAQA rounds (the 16-row tables and HINT4XL); L4G16B's bias search and the non-standard m6 are refused.
 YAQA_FORMATS = ("hint4l-g8", "hint4l-g16", "hint4l-g32", "hint4l-g16-m8")
 
 
 def load_m8_lut(path: Path) -> np.ndarray:
-    """The M8 table from a file, refused unless it is g16-m8-v1 (the sha256 of its 4,096 bytes, docs/formats/hint4.md)."""
+    """The HINT4XL table from a file, refused unless it is g16-m8-v1 (the sha256 of its 4,096 bytes, docs/formats/hint4.md)."""
     import hashlib
 
     lut = np.load(path)
     if lut.dtype != np.int8 or lut.shape != (256, 16):
-        raise ValueError(f"{path}: the M8 table must be int8 [256, 16], got {lut.dtype} {lut.shape}")
+        raise ValueError(f"{path}: the HINT4XL table must be int8 [256, 16], got {lut.dtype} {lut.shape}")
     h = hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest()
     if h != hint_spec.LUT_TABLE_SHA256:
         raise ValueError(f"{path}: table sha256 {h} is not {hint_spec.LUT_ID}'s ({hint_spec.LUT_TABLE_SHA256})")
@@ -1151,7 +1151,7 @@ def round_settings(args: argparse.Namespace) -> Tuple[int, Tuple[float, ...], fl
 
 
 def hint4l_group_lut(fmt: str, lut_npy: Optional[Path]) -> Tuple[int, np.ndarray, str]:
-    """(group size, LUT, selector dtype) of a HINT4L format: the one owner, for convert and yaqa_sketch.py group."""
+    """(group size, LUT, selector dtype) of a HINT4 format: the one owner, for convert and yaqa_sketch.py group."""
     if fmt in ("hint4l-g16-m6", "hint4l-g16-m8"):
         if lut_npy is None:
             raise ValueError(f"--lut-npy is required for {fmt}")
@@ -1253,7 +1253,7 @@ def yaqa_paper_of(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     if mode not in YAQA_MODES:
         raise ValueError(f"--yaqa-mode {mode!r}: one of {YAQA_MODES}")
     if rht == "both":
-        raise ValueError("--yaqa-rht both is offline only (formats/yaqa_paper.round_paper): the HINT4L pack has no "
+        raise ValueError("--yaqa-rht both is offline only (formats/yaqa_paper.round_paper): a HINT4 pack has no "
                          "output rotation and its input rotation is H256, so no pack can hold it")
     if mode == "turbonax":
         if ib is not None:
@@ -1652,7 +1652,7 @@ def run_oracle() -> int:
                 f.seek(base + o0)
                 return m["dtype"], m["shape"], f.read(o1 - o0)
 
-        # Case 1: Default hybrid (HINT8 trunk + HINT4L-G16 experts, 3-alpha + 2-pass)
+        # Case 1: Default hybrid (HINT8 trunk + HINT4L experts, 3-alpha + 2-pass)
         dst1 = root / "dst_hybrid"
         rep1 = convert(
             argparse.Namespace(
@@ -1684,7 +1684,7 @@ def run_oracle() -> int:
             dequantize_hint8(np.frombuffer(buf_q, dtype=np.int8).reshape(64, 512), np.frombuffer(buf_qs, dtype=np.float32).reshape(2, 64)),
         )
         assert sq_e3d > 23.0 and sq_tr > 42.5, f"Unexpected SQNR: e3d={sq_e3d}, trunk={sq_tr}"
-        print(f"[oracle 1/5] Default Hybrid OK: trunk HINT8={sq_tr:.2f} dB, experts3d HINT4L-G16={sq_e3d:.2f} dB")
+        print(f"[oracle 1/5] Default Hybrid OK: trunk HINT8={sq_tr:.2f} dB, experts3d HINT4L={sq_e3d:.2f} dB")
 
         # Case 2: Experts-only (--trunk-format raw --expert-format hint4l-g32 --fast)
         dst2 = root / "dst_exp_only_g32"
@@ -1701,7 +1701,7 @@ def run_oracle() -> int:
         assert dt_q2 == "BF16" and dt_em2 == "U32" and sh_em2 == [4, 32, 2]
         sq_g32 = [t["sqnr_db"] for t in rep2["tensors"] if t["name"].endswith("gate_up_proj")][0]
         assert sq_g32 > 22.0, sq_g32
-        print(f"[oracle 2/5] Experts-only HINT4L-G32 OK: trunk=BF16, experts3d={sq_g32:.2f} dB")
+        print(f"[oracle 2/5] Experts-only HINT4M OK: trunk=BF16, experts3d={sq_g32:.2f} dB")
 
         # Case 3: All-HINT4L (--trunk-format hint4l-g16 --expert-format hint4l-g16 --fast)
         dst3 = root / "dst_all_hint4l"
@@ -1823,27 +1823,27 @@ def run_oracle() -> int:
         assert got_mtp is None, "MTP Layer 0 falsely matched Trunk Layer 0 Hessian"
         print("[oracle 8/11] MTP Hessian prefix guard OK: trunk matched, mtp returned None")
 
-        # 9. Option 3 HINT4L-G8 (group_size=8, 4.625 bpw) 3D MoE GPTQ unpack + > +0.5 dB over G16
+        # 9. Option 3 L4G8 (group_size=8, 4.625 bpw) 3D MoE GPTQ unpack + > +0.5 dB over HINT4L
         c_g16_ref, m_g16_ref, s_g16_ref, _ = pack_lut_moe(w3d_rot, group_size=16, H_blocks=H_4d, damp=0.01, cd_iters=0)
         _, deq_g16_ref = unpack_lut_moe(c_g16_ref, m_g16_ref, s_g16_ref, group_size=16)
         c_g8, m_g8, s_g8, q_g8 = pack_lut_moe(w3d_rot, group_size=8, H_blocks=H_4d, damp=0.01, cd_iters=0)
         assert m_g8.shape == (e_cnt, 64, 4) and m_g8.dtype == np.uint64, (m_g8.shape, m_g8.dtype)
         qu_g8, deq_g8 = unpack_lut_moe(c_g8, m_g8, s_g8, group_size=8)
-        assert np.array_equal(qu_g8, q_g8), "HINT4L-G8 unpack int8 mismatch"
+        assert np.array_equal(qu_g8, q_g8), "L4G8 unpack int8 mismatch"
         sq_g16_9 = float(np.mean([eval_metrics(Xh @ w3d_rot[ex].T, Xh @ deq_g16_ref[ex].T)[0] for ex in range(e_cnt)]))
         sq_g8_9 = float(np.mean([eval_metrics(Xh @ w3d_rot[ex].T, Xh @ deq_g8[ex].T)[0] for ex in range(e_cnt)]))
-        assert sq_g8_9 - sq_g16_9 > 0.5, f"G8 gain over G16 too small: {sq_g8_9 - sq_g16_9:.2f} dB"
-        print(f"[oracle 9/11] Option 3 HINT4L-G8 OK: G16={sq_g16_9:.2f} -> G8={sq_g8_9:.2f} dB (+{sq_g8_9 - sq_g16_9:.2f} dB)")
+        assert sq_g8_9 - sq_g16_9 > 0.5, f"L4G8 gain over HINT4L too small: {sq_g8_9 - sq_g16_9:.2f} dB"
+        print(f"[oracle 9/11] Option 3 L4G8 OK: HINT4L={sq_g16_9:.2f} -> L4G8={sq_g8_9:.2f} dB (+{sq_g8_9 - sq_g16_9:.2f} dB)")
 
-        # 10. Option 2 HINT4L-G16B (group_size=16 + 2-bit bias, 4.500 bpw) 3D MoE GPTQ unpack + > +0.5 dB over G16
+        # 10. Option 2 L4G16B (group_size=16 + 2-bit bias, 4.500 bpw) 3D MoE GPTQ unpack + > +0.5 dB over HINT4L
         c_b16, m_b16, b_b16, s_b16, q_b16 = pack_lut_moe_g16b(w3d_rot, H_blocks=H_4d, damp=0.01, cd_iters=0)
         assert b_b16.shape == (e_cnt, 64, 2) and b_b16.dtype == np.uint32, (b_b16.shape, b_b16.dtype)
         assert int(np.max(np.abs(q_b16))) <= 127
         qu_b16, deq_b16 = unpack_lut_moe_g16b(c_b16, m_b16, b_b16, s_b16)
-        assert np.array_equal(qu_b16, q_b16), "HINT4L-G16B unpack int8 mismatch"
+        assert np.array_equal(qu_b16, q_b16), "L4G16B unpack int8 mismatch"
         sq_b16_10 = float(np.mean([eval_metrics(Xh @ w3d_rot[ex].T, Xh @ deq_b16[ex].T)[0] for ex in range(e_cnt)]))
-        assert sq_b16_10 - sq_g16_9 > 0.5, f"G16B gain over G16 too small: {sq_b16_10 - sq_g16_9:.2f} dB"
-        print(f"[oracle 10/11] Option 2 HINT4L-G16B OK: G16={sq_g16_9:.2f} -> G16B={sq_b16_10:.2f} dB (+{sq_b16_10 - sq_g16_9:.2f} dB)")
+        assert sq_b16_10 - sq_g16_9 > 0.5, f"L4G16B gain over HINT4L too small: {sq_b16_10 - sq_g16_9:.2f} dB"
+        print(f"[oracle 10/11] Option 2 L4G16B OK: HINT4L={sq_g16_9:.2f} -> L4G16B={sq_b16_10:.2f} dB (+{sq_b16_10 - sq_g16_9:.2f} dB)")
 
         # 11. --emit-as-hint8 proxy emits bit-exact I8 + F32 tensors matching HINT8 schema and unpack_lut_moe*
         dst_proxy_g8 = root / "dst_proxy_g8"
@@ -1883,7 +1883,7 @@ def run_oracle() -> int:
             group_size=8,
         )
         assert np.allclose(deq_proxy, deq_raw, atol=0.0, rtol=0.0), "--emit-as-hint8 mismatch vs unpack_lut_moe"
-        print("[oracle 11/11] --emit-as-hint8 proxy OK (bit-identical I8+F32 dequant vs HINT4L-G8)")
+        print("[oracle 11/11] --emit-as-hint8 proxy OK (bit-identical I8+F32 dequant vs L4G8)")
 
         # 12. MLX Metal GPU kernels match CPU float64 (< 0.05 dB output SQNR diff) and unpack bit-identically
         if is_gpu_available():
@@ -1910,12 +1910,12 @@ def run_oracle() -> int:
 
             cb_c, mb_c, bb_c, sb_c, _ = pack_lut_moe_g16b(w3d_rot, H_blocks=H_4d, damp=0.01, cd_iters=0)
             cb_g, mb_g, bb_g, sb_g, qb_g = pack_lut_moe_g16b_gpu(w3d_rot, H_blocks=H_4d, damp=0.01, cd_iters=0)
-            assert np.array_equal(unpack_lut_moe_g16b(cb_g, mb_g, bb_g, sb_g)[0], qb_g), "GPU G16B unpack mismatch"
+            assert np.array_equal(unpack_lut_moe_g16b(cb_g, mb_g, bb_g, sb_g)[0], qb_g), "GPU L4G16B unpack mismatch"
             _, deq_bc = unpack_lut_moe_g16b(cb_c, mb_c, bb_c, sb_c)
             _, deq_bg = unpack_lut_moe_g16b(cb_g, mb_g, bb_g, sb_g)
             sq_bc = float(np.mean([eval_metrics(Xh @ w3d_rot[ex].T, Xh @ deq_bc[ex].T)[0] for ex in range(e_cnt)]))
             sq_bg = float(np.mean([eval_metrics(Xh @ w3d_rot[ex].T, Xh @ deq_bg[ex].T)[0] for ex in range(e_cnt)]))
-            assert abs(sq_bc - sq_bg) < 0.05, f"GPU G16B SQNR diff: cpu={sq_bc:.3f} vs gpu={sq_bg:.3f}"
+            assert abs(sq_bc - sq_bg) < 0.05, f"GPU L4G16B SQNR diff: cpu={sq_bc:.3f} vs gpu={sq_bg:.3f}"
 
             dst_gpu_proxy = root / "dst_gpu_proxy"
             convert(
@@ -1928,7 +1928,7 @@ def run_oracle() -> int:
             )
             hdr_gp, _ = read_safetensors_header(dst_gpu_proxy / shard2)
             assert "model.layers.0.mlp.experts.gate_up_proj.weight" in hdr_gp
-            print(f"[oracle 12/12] Metal GPU parity OK (rot_diff={max_rot_diff:.1e}, G16/G8/G16B cd=0/2 <0.05 dB, full convert OK)")
+            print(f"[oracle 12/12] Metal GPU parity OK (rot_diff={max_rot_diff:.1e}, HINT4L/L4G8/L4G16B cd=0/2 <0.05 dB, full convert OK)")
         else:
             print("[oracle 12/12] SKIPPED GPU parity (MLX Metal GPU unavailable)")
 
@@ -1937,7 +1937,7 @@ def run_oracle() -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Quantize safetensors weights to hybrid HINT8 trunk + HINT4L experts.")
+    ap = argparse.ArgumentParser(description="Quantize safetensors weights to hybrid HINT8 trunk + HINT4 experts.")
     ap.add_argument("--src", type=Path, help="Source HF safetensors directory or .safetensors file")
     ap.add_argument("--dst", type=Path, help="Destination output directory")
     ap.add_argument(
@@ -1954,7 +1954,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--emit-as-hint8", action="store_true", help="Emit decoded int8 + f32 HINT8 tensors for zero-kernel proxy eval")
     ap.add_argument("--fast", action="store_true", help="Use 1-pass RTN instead of 3-alpha + 2-pass quality RTN")
-    ap.add_argument("--bf16-scales", action="store_true", help="Round HINT4L outer scales to RNE BF16")
+    ap.add_argument("--bf16-scales", action="store_true", help="Round HINT4 outer scales to RNE BF16")
     ap.add_argument("--hessians", type=Path, default=None,
                     help="Optional .npz or directory of rotated Hessians for GPTQ: per expert bank [E,K//256,256,256] "
                          "with <name>.tokens and <name>.bank (the collector's default), or [K//256,256,256] / [K,K]")
@@ -1977,8 +1977,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--workers", type=int, default=1, help="Number of parallel shard worker processes")
     ap.add_argument("--dry-run", action="store_true", help="Inspect headers and print conversion plan only")
     ap.add_argument("--verify", action="store_true", help="Verify bit-exact unpack round-trip on every quantized tensor")
-    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to custom int8 LUT .npy for hint4l-g16-m6/m8")
-    ap.add_argument("--gpu", action="store_true", help="Accelerate H256 rotation, HINT8, and HINT4L/GPTQ quantization on Metal GPU")
+    ap.add_argument("--lut-npy", type=Path, default=None, help="Path to custom int8 LUT .npy for hint4l-g16-m6 or hint4l-g16-m8 (HINT4XL)")
+    ap.add_argument("--gpu", action="store_true", help="Accelerate H256 rotation, HINT8, and HINT4/GPTQ quantization on Metal GPU")
     ap.add_argument("--rounding", choices=("gptq", "yaqa"), default="gptq",
                     help="gptq: RTN, or GPTQ/LDLQ with --hessians (the default and recommended); yaqa: two-sided LDLQ from --sketch "
                          "(opt-in research option: it lost to GPTQ on the held-out Fisher gate, see README)")
@@ -1994,12 +1994,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="turbonax (the default): formats/yaqa.py's YAQA (row blocks, act-order, CD and refit); paper: "
                          "formats/yaqa_paper.py, YAQA as the official code runs it (output block 1, natural order, "
                          "damping 0.01 added until the factor exists, scales fixed before the sweep, no refinement), "
-                         "HINT4L as the codebook; needs a split gate_up sketch; rounds on the CPU")
+                         "the HINT4 table as the codebook; needs a split gate_up sketch; rounds on the CPU")
     ap.add_argument("--yaqa-input-block", type=int, choices=(16, 1), default=None,
-                    help="paper mode's input-side block: 16 (the default; one HINT4L group per block, as the official "
+                    help="paper mode's input-side block: 16 (the default; one 16-weight HINT4 group per block, as the official "
                          "td_y = 16) or 1 (column mode)")
     ap.add_argument("--yaqa-rht", choices=("input", "both"), default="input",
-                    help="paper mode's incoherence: input (the default: HINT4L's H256 on the input side, the pack's "
+                    help="paper mode's incoherence: input (the default: HINT4's H256 on the input side, the pack's "
                          "basis); both (the official random Hadamard on both sides) is offline only and refused here")
     ap.add_argument("--sketch-truncated-ok", action="store_true",
                     help="accept a TRUNCATED sketch store (yaqa_sketch.py run's crash fallback: down H_O at rank 256): "

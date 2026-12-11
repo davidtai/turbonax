@@ -364,7 +364,7 @@ Table 10a. Smaller gaps and what closes each.
 | GEMM | A matrix-matrix multiply. |
 | GPTQ, YAQA | Rounding methods that feed each weight's rounding error forward through a Hessian; YAQA adds an output-side factor. |
 | h | The rotation block size: the Walsh-Hadamard transform runs on blocks of h values along K. |
-| HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). |
+| HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). Its members are HINT4M, HINT4L and HINT4XL. |
 | HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. In the Qwen4 results, HINT4L also labels our shipped Qwen4 pack HINT4L-GPTQ-RP, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
 | HINT4XL | The HINT4 member with an 8-bit selector per 16 weights into a 256-row table, at 4.625 bits per weight (Appendix D.5). |
 | HINT8-RF | HINT8 with one f32 scale per row, `I8-H<h>-RF`. The published Inkling pack calls it HINT8v0. |
@@ -813,13 +813,13 @@ form of our Qwen4-35B-A3B packs and the quantizer's default, a 4-bit selector pe
 (derived). Prefill decodes the codes into int8 tiles; decode reads the 4-bit codes [QW4-MOE:580-760]. The Inkling test
 case does not use HINT4, so section 5 tests only the HINT8 side of the design, in its row-scale form.
 
-A G16 weight costs 4 + 4/16 + 32/256 = 4.375 bits, against 8.125 for HINT8 [HK-QUANT:692-705]. HINT4XL, the M8 variant
-(`hint4l-g16-m8`), has a 256-row table and an 8-bit selector per 16 weights, for 4.625 bits [HK-QUANT:697-698; HK-LUT].
+A HINT4L weight costs 4 + 4/16 + 32/256 = 4.375 bits, against 8.125 for HINT8 [HK-QUANT:692-705]. HINT4XL
+(`hint4l-g16-m8`) has a 256-row table and an 8-bit selector per 16 weights, for 4.625 bits [HK-QUANT:697-698; HK-LUT].
 Of the six Qwen4-35B-A3B HINT4 pack folders on our two boxes, five are HINT4L and one is HINT4XL (pack markers read
 2026-12-06). No per-group float scale multiply and no zero-point subtraction happen inside a 256-value
 block [PROTO-BLOCKLUT:1052-1087].
 
-Every M8 table value lies in [−127, 127] (we checked all 4,096 entries of `HINT4_LUT_G16_M8` in [HK-LUT]).
+Every HINT4XL table value lies in [−127, 127] (we checked all 4,096 entries of `HINT4_LUT_G16_M8` in [HK-LUT]).
 
 The plugin runs HINT4 experts two ways [QW4-MOE:580-760]:
 

@@ -1,4 +1,4 @@
-"""YAQA rounding for HINT4L: LDLQ with linear feedback along both the output and the input dimension (NumPy, CPU).
+"""YAQA rounding for HINT4: LDLQ with linear feedback along both the output and the input dimension (NumPy, CPU).
 
 Clean-room implementation from the paper only: A. Tseng, Z. Sun, C. De Sa, "Model-Preserving Adaptive Rounding",
 arXiv 2505.22988 (v3). The authors' code (GPL v3) was not opened, read or copied.
@@ -8,7 +8,7 @@ The math. A linear y = x W^T with W [m, n] (m outputs, n inputs) is rounded to W
     L(W_hat) = tr(D^T H_O D H_I),  D = W - W_hat,
 
 the second-order term of the full model's KL in a Kronecker-factored Hessian H ~ H_O (x) H_I (H_O [m, m] from the
-output gradients, H_I [n, n] from the inputs; for HINT4L both act on the H256-rotated weight, and H_I is the
+output gradients, H_I [n, n] from the inputs; for HINT4 both act on the H256-rotated weight, and H_I is the
 rotated-space input factor). With the LDL forms H_O = U_O D_O U_O^T and H_I = U_I D_I U_I^T (U unit upper),
 L = || D_O^1/2 U_O^T D U_I D_I^1/2 ||^2, so element (i, j) can absorb the rounding error of every element (a, b)
 with a <= i and b <= j: the paper's fixed point W_hat = Q(W + ...) with feedback L_O'^T D L_I' + L_O'^T D + D L_I'.
@@ -246,7 +246,7 @@ def pack_lut_yaqa(
     chunk_rows: int = 4096,
     force_blocked: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """YAQA-round one H256-rotated weight [N, K] into HINT4L; returns what the GPTQ functions return
+    """YAQA-round one H256-rotated weight [N, K] into HINT4; returns what the GPTQ functions return
     (codes [N, K/2] u8, selectors block-major, scales [K/256, N] f32, decoded int8 [N, K]).
 
     H_in is the rotated-space input factor, full [K, K] or block-diagonal [K/256, 256, 256]; H_out [N, N] the output
@@ -402,7 +402,7 @@ INPUT_FACTOR_DEFAULT = "full"
 # The gate/up split, the one owner (paper mode): the official code sketches and rounds
 # gate_proj and up_proj as two linears, each with its own H_I and H_O. A split sketch stores a fused gate_up bank
 # [E, 2 I, K] as two banks "<bank>#gate" (rows 0:I) and "<bank>#up" (rows I:2I), each [E, I, K] with its own factors;
-# the pack still holds the fused bank (HINT4L rounds rows independently, so the two halves' codes stack).
+# the pack still holds the fused bank (HINT4 rounds rows independently, so the two halves' codes stack).
 GATE_UP_HALVES = ("gate", "up")
 GATE_UP_FORMS = ("fused", "split")
 

@@ -1,11 +1,12 @@
-"""HINT4L (HINT4-LUT16x16) block champion 4-bit-to-int8 formats on HINT8 (H256 + B256F):
-  - HINT4L-G16  (L4G16-H256-B256F):  group_size=16, 256-byte HINT4_LUT_G16  (4.375 bpw)
-  - HINT4L-G32  (L4G32-H256-B256F):  group_size=32, 256-byte HINT4_LUT_G32  (4.250 bpw)
-  - HINT4L-G8   (L4G8-H256-B256F):   group_size=8,  256-byte HINT4_LUT_G8   (4.625 bpw)
-  - HINT4L-G16B (L4G16B-H256-B256F): group_size=16 + 2b bias, HINT4_LUT_G16B (4.500 bpw)
+"""HINT4 (16x16 lookup table) block 4-bit-to-int8 formats on HINT8 (H256 + B256F):
+  - HINT4L      (L4G16-H256-B256F):  group_size=16, 256-byte HINT4_LUT_G16  (4.375 bpw)
+  - HINT4M      (L4G32-H256-B256F):  group_size=32, 256-byte HINT4_LUT_G32  (4.250 bpw)
+  - L4G8        (L4G8-H256-B256F):   group_size=8,  256-byte HINT4_LUT_G8   (4.625 bpw; no kernels)
+  - L4G16B      (L4G16B-H256-B256F): group_size=16 + 2b bias, HINT4_LUT_G16B (4.500 bpw; no kernels)
+HINT4XL (L4G16M8-H256-B256F, 4.625 bpw) takes its 256-row table from a file (quantize_hint4l.load_m8_lut).
 
 Each 256-weight block uses a single f32 outer scale (identical [K//256, N] layout
-to HINT8-B256F), while per-subblock micro-scales (and optional 2-bit bias for G16B)
+to HINT8-B256F), while per-subblock micro-scales (and optional 2-bit bias for L4G16B)
 are folded directly into the decoded int8 values in [-127, 127].
 """
 
@@ -149,7 +150,7 @@ def _pack_tensors_from_assignments(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pack [B, n_sub, group_size] assignments into row-major codes and block-major scales.
 
-    A 16-row table packs 4-bit selectors into u64/u32 units; a 256-row table (M8, `g16-m8-v1`) stores one u8
+    A 16-row table packs 4-bit selectors into u64/u32 units; a 256-row table (HINT4XL, `g16-m8-v1`) stores one u8
     selector per 16-weight group, block-major [K // 16, N].
     """
     n_blk = K // 256
@@ -165,7 +166,7 @@ def _pack_tensors_from_assignments(
 
     if n_lut > 16:
         if group_size != 16 or n_lut != 256:
-            raise ValueError(f"a {n_lut}-row table needs group_size 16 and 256 rows (M8), got group_size={group_size}")
+            raise ValueError(f"a {n_lut}-row table needs group_size 16 and 256 rows (HINT4XL), got group_size={group_size}")
         mscales_bm = np.ascontiguousarray(m_idx.reshape(rows, K // 16).T, dtype=np.uint8)
     elif group_size == 8:
         # 32 micro-scales of 4 bits per 256-block -> 2 x uint64 per 256-block -> [K//128, N] u64
@@ -214,11 +215,11 @@ def pack_lut_b256f(
     bf16_outer: bool = False,
     alphas: Tuple[float, ...] = (1.0,),
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize and pack H256-rotated weights into HINT4L (L4G{16,32}-H256-B256F).
+    """Quantize and pack H256-rotated weights into HINT4L or HINT4M (L4G{16,32}-H256-B256F).
 
     Args:
         W_rot: [N, K] rotated weights (K % 256 == 0).
-        group_size: 16 (HINT4L-G16, 4.375 bpw) or 32 (HINT4L-G32, 4.250 bpw).
+        group_size: 16 (HINT4L, 4.375 bpw) or 32 (HINT4M, 4.250 bpw).
         lut: optional [16, 16] int8 table; defaults to HINT4_LUT_G16/G32.
         passes: 1 (fast) or 2 (re-assign with refined scale).
         bf16_outer: if True, round outer [K//256, N] scales to RNE BF16 (stored as f32).
@@ -658,7 +659,7 @@ def _ldlq_lut_sweep(
     all_q: np.ndarray,
     err_out: Optional[np.ndarray] = None,
 ) -> None:
-    """The one GPTQ/LDLQ sweep of HINT4L (GPTQ and YAQA both run it).
+    """The one GPTQ/LDLQ sweep of HINT4 (GPTQ and YAQA both run it).
 
     Wg [rows, ncols] holds the targets in processing order (columns permuted by the caller) and is updated in place
     with the input-side feedback. Group p of Wg is the global selector group sb_ids[p] (block sb_ids[p] // n_sub,
@@ -778,7 +779,7 @@ def pack_lut_gptq_b256f(
     alphas: Tuple[float, ...] = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12),
     cd_iters: int = 2,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Option 1: Block-wise GPTQ/LDLQ + CD refinement for HINT4L (0 format change, 0 kernel change)."""
+    """Option 1: Block-wise GPTQ/LDLQ + CD refinement for HINT4 (0 format change, 0 kernel change)."""
     rows, K = W_rot.shape
     n_blk = K // 256
     n_sub = 256 // group_size
@@ -913,7 +914,7 @@ def pack_lut_moe(
     actorder: bool = True,
     cd_iters: int = 2,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize stacked 3D MoE weights [E, N, K] into HINT4L MoE layout.
+    """Quantize stacked 3D MoE weights [E, N, K] into HINT4 MoE layout.
 
     Supports shared `[K, K]` / `[K//256, 256, 256]` and per-expert `[E, K, K]` / `[E, K//256, 256, 256]` Hessians.
     Returns (codes [E, N, K//2] u8, mscales [E, N, K//256] u64/u32, scales [E, N, K//256] f32, q_i8 [E, N, K] i8).
@@ -922,7 +923,7 @@ def pack_lut_moe(
     total_rows = E * N
     flat = W_rot_3d.reshape(total_rows, K)
     n_blk = K // 256
-    if lut is not None and np.asarray(lut).shape[0] > 16:  # M8: one u8 selector per 16-weight group
+    if lut is not None and np.asarray(lut).shape[0] > 16:  # HINT4XL: one u8 selector per 16-weight group
         n_ms, m_dtype = K // 16, np.uint8
     else:
         n_ms = K // 128 if group_size == 8 else n_blk
@@ -1034,7 +1035,7 @@ def unpack_lut_moe(
     group_size: int = 16,
     lut: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode stacked 3D MoE HINT4L weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
+    """Decode stacked 3D MoE HINT4 weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
     E, N, half_K = codes.shape
     K = half_K * 2
     n_blk = K // 256
@@ -1087,7 +1088,7 @@ def unpack_lut_to_int8(
     return q_i8, deq
 
 
-# --- Option 2: HINT4L-G16B (g=16 LUT +-115 + 2-bit signed subblock bias {-12, -4, +4, +12}) ---
+# --- Option 2: L4G16B (g=16 LUT +-115 + 2-bit signed subblock bias {-12, -4, +4, +12}) ---
 
 _G16B_TABLE_CACHE: dict[bytes, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
@@ -1103,7 +1104,7 @@ def _get_g16b_tables(
     lut64_i16 = lut_i8[:, None, :].astype(np.int16) + biases_i8[None, :, None].astype(np.int16)
     max_abs = int(np.max(np.abs(lut64_i16)))
     if max_abs > 127:
-        raise ValueError(f"G16B lut+bias overflows int8 range: max_abs={max_abs} > 127")
+        raise ValueError(f"L4G16B lut+bias overflows int8 range: max_abs={max_abs} > 127")
     lut64_i8 = lut64_i16.astype(np.int8).reshape(64, 16)
     lut64_f64 = lut64_i8.astype(np.float64)
     # Every midpoint between two integers lies on 0.5*k, so evaluating (0.5*k + 0.25) across k in [-256, 255]
@@ -1215,7 +1216,7 @@ def pack_lut_g16b_b256f(
     bf16_outer: bool = False,
     alphas: Tuple[float, ...] = (1.0,),
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize H256-rotated weights [N, K] into HINT4L-G16B (4.500 bpw)."""
+    """Quantize H256-rotated weights [N, K] into L4G16B (4.500 bpw)."""
     rows, K = W_rot.shape
     if K % 256 != 0:
         raise ValueError(f"K={K} must be a multiple of 256")
@@ -1287,7 +1288,7 @@ def pack_lut_gptq_g16b_b256f(
     alphas: Tuple[float, ...] = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12),
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Block-wise GPTQ/LDLQ for HINT4L-G16B."""
+    """Block-wise GPTQ/LDLQ for L4G16B."""
     rows, K = W_rot.shape
     n_blk = K // 256
     if H_blocks.shape != (n_blk, 256, 256):
@@ -1420,7 +1421,7 @@ def pack_lut_moe_g16b(
     actorder: bool = True,
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize 3D MoE weights [E, N, K] into HINT4L-G16B (codes, mscales, mbiases, scales, q_i8)."""
+    """Quantize 3D MoE weights [E, N, K] into L4G16B (codes, mscales, mbiases, scales, q_i8)."""
     E, N, K = W_rot_3d.shape
     total_rows = E * N
     flat = W_rot_3d.reshape(total_rows, K)
@@ -1538,7 +1539,7 @@ def unpack_lut_moe_g16b(
     lut: Optional[np.ndarray] = None,
     biases: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode stacked 3D MoE HINT4L-G16B weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
+    """Decode stacked 3D MoE L4G16B weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
     E, N, half_K = codes.shape
     K = half_K * 2
     n_blk = K // 256
