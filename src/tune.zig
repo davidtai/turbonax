@@ -445,7 +445,7 @@ pub fn parseShapeOverrides(raw: []const u8, out: *ShapeOverrides) ?[]const u8 {
         const n, const k, const bm, const bn, const nsg, const swz = nums;
         if (n <= 0 or k <= 0) return "N and K must be positive";
         if (bm != 32 and bm != 64 and bm != 128 and bm != 256) return "BM is not 32, 64, 128 or 256";
-        if (bn != 32 and bn != 64 and bn != 128) return "BN is not 32, 64 or 128";
+        if (bn != 32 and bn != 64 and bn != 128 and bn != 256) return "BN is not 32, 64, 128 or 256";
         if (nsg < 1 or nsg > 32) return "NSG is not 1..32";
         if (@rem(bm * bn, nsg * 32) != 0 or @divTrunc(bm * bn, nsg * 32) > 64) return "BM x BN is not a multiple of NSG x 32 with at most 64 accumulators a thread";
         if (swz < 0 or swz > 8) return "SWZ is not 0..8";
@@ -604,19 +604,22 @@ test "turbonax tune: every row in rows and block_rows keeps K/split alignment an
 
 test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malformed one by its reason" {
     var o: ShapeOverrides = .{};
-    try std.testing.expectEqual(@as(?[]const u8, null), parseShapeOverrides("12288,2048,64,128,8,4,1;9856,2048,64,128,8,3,1; ;2048,512,64,128,8,3,0", &o));
-    try std.testing.expectEqual(@as(usize, 3), o.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseShapeOverrides("12288,2048,64,128,8,4,1;9856,2048,64,128,8,3,1; ;2048,512,64,128,8,3,0;10240,1024,64,256,16,3,1;2048,4096,128,256,16,3,1", &o));
+    try std.testing.expectEqual(@as(usize, 5), o.len);
     const c = o.get(12288, 2048).?;
     try std.testing.expectEqual(Config{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 4, .two = true }, c);
     try std.testing.expect(!o.get(2048, 512).?.two);
-    try std.testing.expectEqual(@as(?Config, null), o.get(2048, 4096));
+    try std.testing.expectEqual(Config{ .mode = 2, .bm = 64, .bn = 256, .nsg = 16, .swz = 3, .two = true }, o.get(10240, 1024).?);
+    try std.testing.expectEqual(Config{ .mode = 2, .bm = 128, .bn = 256, .nsg = 16, .swz = 3, .two = true }, o.get(2048, 4096).?);
+    try std.testing.expectEqual(@as(?Config, null), o.get(2048, 5120));
     for ([_][]const u8{
         "12288,2048,64,128,8,4", // 6 fields
         "12288,2048,64,128,8,4,1,0", // 8 fields
         "12288,2048,64,x,8,4,1",
         "12288,2048,64,128,8,4,yes",
         "12288,2048,48,128,8,4,1", // BM
-        "12288,2048,64,256,8,4,1", // BN
+        "12288,2048,64,192,8,4,1", // BN
+        "12288,2048,128,256,8,4,1", // 32768 elements > 64 accumulators a thread
         "12288,2048,32,32,3,4,1", // 1024 elements over 96 threads
         "12288,2048,64,128,8,9,1", // SWZ
         "0,2048,64,128,8,4,1",
