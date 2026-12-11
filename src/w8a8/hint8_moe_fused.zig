@@ -2401,7 +2401,7 @@ fn finalizeDetI32Sparse(
 
 /// Returns true when `TNX_MOE_S2_DET_I32 == 5` (compact-log deterministic Stage-2 accumulator).
 pub fn isDet5Active() bool {
-    return parseEnvInt("TNX_MOE_S2_DET_I32", 0) == 5;
+    return parseEnvInt("TNX_MOE_S2_DET_I32", 2) == 5;
 }
 
 /// Intermediate Stage-2 outputs for deferred `DET_I32=5` finalization inside `HC_MODE=15`.
@@ -4457,7 +4457,8 @@ fn coopGemmStage2ScatterB256BmImpl(
         break :blk_s2bm bm_tile;
     } else bm_tile;
 
-    const det_i32_raw = parseEnvInt("TNX_MOE_S2_DET_I32", 0);
+    // DET2 has dense high/low accumulators; DET5's bounded overflow log is opt-in.
+    const det_i32_raw = parseEnvInt("TNX_MOE_S2_DET_I32", 2);
     const det_i32_mode = det_i32_raw != 0;
     const det_i32_det5 = det_i32_raw == 5;
     const det_i32_sparse = det_i32_raw == 4;
@@ -6646,7 +6647,11 @@ pub fn moeRouterTopKGate(
     }
     if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
-    const nsg: c_int = if (k_dim <= 2048 and e_cnt <= 256) 16 else 8;
+    const nsg: c_int = if (k_dim <= 2048 and e_cnt < 128) 16 else 8;
+    const x_pad: i64 = (k_dim + 7) & ~@as(i64, 7);
+    const red_cols: i64 = @min(@as(i64, e_cnt), 256);
+    const smem_bytes: i64 = x_pad * 2 + @as(i64, e_cnt) * 4 + @as(i64, nsg) * red_cols * 4 + @as(i64, nsg) * 4 + @as(i64, topk) * 4;
+    if (smem_bytes > 32768) return error.TurboNaxBadShape;
     const tg: c_int = nsg * 32;
 
     const kern = try getRouterTopKGateKernel();
@@ -7441,7 +7446,7 @@ pub fn prewarmPrefillPsos(st: mlx.mlx_stream) !void {
     const y_add = try moeAddSharedGate(y_s2_bm64, sh_down, gate_1d, m_small, k_dim, .bfloat16, st);
     defer _ = mlx.mlx_array_free(y_add);
 
-    const det_i32_pre = parseEnvInt("TNX_MOE_S2_DET_I32", 0);
+    const det_i32_pre = parseEnvInt("TNX_MOE_S2_DET_I32", 2);
     const pre_pair: c_int = if (parseEnvInt("TNX_MOE_S2_PAIR", -1) == 2) 2 else 1;
     var y_s2_bm64_sh: mlx.mlx_array = .{ .ctx = null };
     defer if (y_s2_bm64_sh.ctx != null) {
@@ -8132,11 +8137,11 @@ fn checkPrefillParityBm(m_rows: usize, n_exp: usize, k_dim: usize, inter: usize,
     }
     var swq_s_bad: usize = 0;
     for (st1_ss, st1_rs) |a_s, b_s| {
-        if (@abs(a_s - b_s) > 1e-6 * @max(@abs(b_s), 1.0)) swq_s_bad += 1;
+        if (!std.math.isFinite(a_s) or !std.math.isFinite(b_s) or @abs(a_s - b_s) > 1e-6 * @max(@abs(b_s), 1.0)) swq_s_bad += 1;
     }
     var fused_s_bad: usize = 0;
     for (st1_fs, st1_rs) |a_s, b_s| {
-        if (@abs(a_s - b_s) > 1e-3 * @max(@abs(b_s), 1.0)) fused_s_bad += 1;
+        if (!std.math.isFinite(a_s) or !std.math.isFinite(b_s) or @abs(a_s - b_s) > 1e-3 * @max(@abs(b_s), 1.0)) fused_s_bad += 1;
     }
 
     // Unfused Stage-2 using st1_ref_q
@@ -8210,10 +8215,18 @@ fn checkPrefillParityBm(m_rows: usize, n_exp: usize, k_dim: usize, inter: usize,
     defer alloc.free(swq_v);
     const ref_v = try alloc.alloc(f64, n_out);
     defer alloc.free(ref_v);
+    var nonfinite: [3]usize = @splat(0); // Fused, SWQ scatter, independent reference.
+    var first_nonfinite: [3]usize = @splat(n_out);
     for (0..n_out) |idx| {
         fused_v[idx] = arrays.outAt(y_fused, out_dt, idx);
         swq_v[idx] = arrays.outAt(y_swq_sc, out_dt, idx);
         ref_v[idx] = arrays.outAt(y_ref, out_dt, idx);
+        for ([_]f64{ fused_v[idx], swq_v[idx], ref_v[idx] }, 0..) |value, side| {
+            if (!std.math.isFinite(value)) {
+                nonfinite[side] += 1;
+                if (first_nonfinite[side] == n_out) first_nonfinite[side] = idx;
+            }
+        }
     }
 
     const fused_l2 = relL2Slice(fused_v, ref_v);
@@ -8228,12 +8241,17 @@ fn checkPrefillParityBm(m_rows: usize, n_exp: usize, k_dim: usize, inter: usize,
     }
     const fused_cos = dot_f / (@sqrt(na_f * nb_f) + 1e-30);
     const lim: f64 = if (out_dt == .float32) 2e-4 else 5e-3;
-    const pass = fused_l2 <= lim and swq_l2 <= lim and fused_cos >= 0.99999 and swq_q_bad == 0 and swq_s_bad == 0 and fused_q_bad == 0 and fused_s_bad == 0;
+    const pass = nonfinite[0] == 0 and nonfinite[1] == 0 and nonfinite[2] == 0 and std.math.isFinite(fused_l2) and std.math.isFinite(swq_l2) and std.math.isFinite(fused_cos) and fused_l2 <= lim and swq_l2 <= lim and fused_cos >= 0.99999 and swq_q_bad == 0 and swq_s_bad == 0 and fused_q_bad == 0 and fused_s_bad == 0;
     if (!pass) {
         std.debug.print(
             "hint8_moe_fused prefill M={d} BM={d} K={d} inter={d} out={d}: fused_l2={e:.3} cos={d:.6} swq_l2={e:.3} swq_bad=({d},{d}) fused_bad=({d},{d}) -> FAIL\n",
             .{ m_rows, bm_tile, k_dim, inter, @backingInt(out_dt), fused_l2, fused_cos, swq_l2, swq_q_bad, swq_s_bad, fused_q_bad, fused_s_bad },
         );
+        std.debug.print("  DET_I32={d} topk={d} max_overflow_records={d} nonfinite(fused,swq,ref)=({d},{d},{d})\n", .{ parseEnvInt("TNX_MOE_S2_DET_I32", 2), topk, total_pairs * k_dim, nonfinite[0], nonfinite[1], nonfinite[2] });
+        for ([_][]const f64{ fused_v, swq_v, ref_v }, [_][]const u8{ "fused", "swq", "ref" }, 0..) |values, label, side| {
+            const idx = first_nonfinite[side];
+            if (idx < n_out) std.debug.print("  {s}: first_nonfinite row={d} col={d} value={d}\n", .{ label, idx / k_dim, idx % k_dim, values[idx] });
+        }
     }
     return pass;
 }
@@ -11384,12 +11402,13 @@ fn checkS1SplitFastSiluPairAndS2Ot64Parity(st: mlx.mlx_stream) !bool {
     _ = setenv("TNX_MOE_S1_PAIR", "0", 1);
     _ = setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
 
-    // 2. S2_OT_ROWS=64 parity (BM=64, BN=128/64, NSG=8/4, TILEX=1, PAIR=1/0/2, OT_F16 auto/0/1)
+    // 2. S2_OT_ROWS=64 parity (BM=64, BN=128/64, NSG=8/4, TILEX=1, PAIR=1/0/2).
+    // BN=128 requires explicit OT_F16=1 with deterministic accumulators.
     const S2OtArm = struct { bn: [*:0]const u8, nsg: [*:0]const u8, pair: [*:0]const u8, ot_f16: ?[*:0]const u8 };
     const s2_ot_arms = [_]S2OtArm{
-        .{ .bn = "128", .nsg = "8", .pair = "1", .ot_f16 = null },
-        .{ .bn = "128", .nsg = "8", .pair = "0", .ot_f16 = null },
-        .{ .bn = "128", .nsg = "8", .pair = "2", .ot_f16 = null },
+        .{ .bn = "128", .nsg = "8", .pair = "1", .ot_f16 = "1" },
+        .{ .bn = "128", .nsg = "8", .pair = "0", .ot_f16 = "1" },
+        .{ .bn = "128", .nsg = "8", .pair = "2", .ot_f16 = "1" },
         .{ .bn = "64", .nsg = "4", .pair = "1", .ot_f16 = "0" },
         .{ .bn = "64", .nsg = "4", .pair = "2", .ot_f16 = "1" },
     };
@@ -13941,4 +13960,356 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
 test "gpu-nax: Wave 5Y MoE S2 compact-smem and S1 M36 overlap parity" {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     if (!(try runWave5yMoeParityAndBench(mlx.gpuStream()))) return error.ParityTestFailed;
+}
+
+/// Regression parity checks for Wave 2C MoE, W8A16_ROT_X, and HINT4L unpack fixes:
+/// (a) `FUSED_MOE_MODE == 29` (`TNX_MOE_S2_FAST=1`) with `DET_I32_MODE == 5` on aligned & unaligned `N_OUT`;
+/// (b) `W8A16_ROT_X == 1` (`hint8_w8a16_b256`) at `K=2048` after the `sg_x_ptr` WAR barrier fix;
+/// (c) HINT4L unpack (`UNPACK_V3_TG_STAGE=1` & default) with non-32-aligned `total_chunks32`.
+pub fn runBugfixMoeDecodeParity(s: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    const env_names = [_][*:0]const u8{
+        "TNX_MOE_S2_FAST",
+        "TNX_MOE_S2_DET_I32",
+        "TNX_MOE_S2_DIRECT",
+        "TNX_MOE_S2_NO_ATOMIC",
+        "TNX_MOE_S2_SORTED",
+        "TNX_MOE_S2_SLOT_SCATTER",
+        "TNX_MOE_EXPERT_PERSIST",
+        "TNX_MOE_S2_FAST_BM",
+        "TNX_MOE_S2_FAST_BM128",
+        "TNX_MOE_S2_FAST_BN",
+        "TNX_MOE_S2_FAST_NSG",
+        "TNX_MOE_S2_FAST_OT_ROWS",
+        "TNX_MOE_S2_FAST_SC_SMEM",
+    };
+    var saved: [env_names.len]SavedEnv = undefined;
+    for (env_names, 0..) |nm, idx| saved[idx] = try SavedEnv.save(nm);
+    defer for (saved) |sv| sv.restore();
+
+    var ok = true;
+
+    // (a) FUSED_MOE_MODE == 29 (TNX_MOE_S2_FAST=1) + DET_I32_MODE == 5 on aligned & unaligned N_OUT
+    _ = setenv("TNX_MOE_S2_DIRECT", "0", 1);
+    _ = setenv("TNX_MOE_S2_NO_ATOMIC", "0", 1);
+    _ = setenv("TNX_MOE_S2_SORTED", "0", 1);
+    _ = setenv("TNX_MOE_S2_SLOT_SCATTER", "0", 1);
+    _ = setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
+    _ = setenv("TNX_MOE_S2_FAST_BM", "64", 1);
+    _ = setenv("TNX_MOE_S2_FAST_BM128", "0", 1);
+    _ = setenv("TNX_MOE_S2_FAST_NSG", "4", 1);
+    _ = setenv("TNX_MOE_S2_FAST_OT_ROWS", "32", 1);
+    _ = setenv("TNX_MOE_S2_FAST_SC_SMEM", "1", 1);
+
+    for ([_]usize{ 512, 260 }) |k_dim| {
+        const m_rows: usize = 33;
+        const n_exp: usize = 8;
+        const inter: usize = 512;
+        const topk: usize = 8;
+        const total_pairs = m_rows * topk;
+        const ig = @divExact(inter, 256);
+
+        var prng = std.Random.DefaultPrng.init(0x2C0A_0000 + k_dim);
+        const rng = prng.random();
+
+        const act_q_buf = try alloc.alloc(i8, total_pairs * inter);
+        defer alloc.free(act_q_buf);
+        const act_s_buf = try alloc.alloc(f32, ig * total_pairs);
+        defer alloc.free(act_s_buf);
+        const dn_q_buf = try alloc.alloc(i8, n_exp * k_dim * inter);
+        defer alloc.free(dn_q_buf);
+        const dn_s_buf = try alloc.alloc(f32, n_exp * k_dim * ig);
+        defer alloc.free(dn_s_buf);
+
+        for (std.mem.bytesAsSlice(u64, act_q_buf)) |*v| v.* = rng.int(u64);
+        for (std.mem.bytesAsSlice(u64, dn_q_buf)) |*v| v.* = rng.int(u64);
+        for (act_s_buf) |*sp| sp.* = 0.01 + 0.005 * rng.float(f32);
+        for (dn_s_buf) |*sp| sp.* = 0.003 + 0.002 * rng.float(f32);
+
+        const inds_buf = try alloc.alloc(u32, total_pairs);
+        defer alloc.free(inds_buf);
+        const scores_buf = try alloc.alloc(f32, total_pairs);
+        defer alloc.free(scores_buf);
+        fillRouting(inds_buf, scores_buf, m_rows, topk, n_exp, 0x2C0A_1000 + k_dim);
+
+        const act_q = mlx.mlx_array_new_data(act_q_buf.ptr, &[_]c_int{ @intCast(total_pairs), @intCast(inter) }, 2, .int8);
+        defer _ = mlx.mlx_array_free(act_q);
+        const act_s = mlx.mlx_array_new_data(act_s_buf.ptr, &[_]c_int{ @intCast(ig), @intCast(total_pairs) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(act_s);
+        const w_dn = mlx.mlx_array_new_data(dn_q_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter) }, 3, .int8);
+        defer _ = mlx.mlx_array_free(w_dn);
+        const ws_dn = mlx.mlx_array_new_data(dn_s_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(ig) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(ws_dn);
+        const inds_arr = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{@intCast(total_pairs)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_arr);
+        const sc_f32 = mlx.mlx_array_new_data(scores_buf.ptr, &[_]c_int{ @intCast(m_rows), @intCast(topk) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(sc_f32);
+        var sc_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_bf);
+        try mlx.check(mlx.mlx_astype(&sc_bf, sc_f32, .bfloat16, s));
+
+        const ovf_scale = mlx.mlx_array_new_float(200.0);
+        defer _ = mlx.mlx_array_free(ovf_scale);
+        var ws_dn_ovf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ws_dn_ovf);
+        try mlx.check(mlx.mlx_multiply(&ws_dn_ovf, ws_dn, ovf_scale, s));
+
+        var rt = try moeRouteTilesB256Bm(inds_arr, @intCast(total_pairs), @intCast(n_exp), @intCast(topk), 64, s);
+        defer rt.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ act_q, act_s, w_dn, ws_dn, ws_dn_ovf, sc_bf, rt.tiles, rt.count, rt.order });
+
+        for ([_]bool{ false, true }) |use_ovf| {
+            const ws_use = if (use_ovf) ws_dn_ovf else ws_dn;
+            _ = setenv("TNX_MOE_S2_FAST", "0", 1);
+            _ = setenv("TNX_MOE_S2_DET_I32", "2", 1);
+            const y_ref = try coopGemmStage2ScatterB256Bm(act_q, w_dn, act_s, ws_use, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, s);
+            defer _ = mlx.mlx_array_free(y_ref);
+
+            _ = setenv("TNX_MOE_S2_FAST", "1", 1);
+            _ = setenv("TNX_MOE_S2_FAST_BN", "64", 1);
+            _ = unsetenv("TNX_MOE_S2_DET_I32");
+            const y_def = try coopGemmStage2ScatterB256Bm(act_q, w_dn, act_s, ws_use, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, s);
+            defer _ = mlx.mlx_array_free(y_def);
+
+            _ = setenv("TNX_MOE_S2_DET_I32", "5", 1);
+            const y_rep = try coopGemmStage2ScatterB256Bm(act_q, w_dn, act_s, ws_use, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, s);
+            defer _ = mlx.mlx_array_free(y_rep);
+
+            try evalSlice(&[_]mlx.mlx_array{ y_ref, y_def, y_rep });
+            var mm: usize = 0;
+            var rep_mm: usize = 0;
+            for (0..m_rows * k_dim) |idx| {
+                const b_ref = host.bf16Bits(@floatCast(arrays.outAt(y_ref, .bfloat16, idx)));
+                const b_def = host.bf16Bits(@floatCast(arrays.outAt(y_def, .bfloat16, idx)));
+                const b_rep = host.bf16Bits(@floatCast(arrays.outAt(y_rep, .bfloat16, idx)));
+                if (b_ref != b_def) mm += 1;
+                if (b_def != b_rep) rep_mm += 1;
+            }
+            if (mm != 0 or rep_mm != 0) {
+                std.debug.print("bugfix MODE29 DET5 K={d} ovf={}: mm={d} rep_mm={d} -> FAIL\n", .{ k_dim, use_ovf, mm, rep_mm });
+                ok = false;
+            }
+        }
+    }
+
+    // (b) W8A16_ROT_X == 1 (hint8_w8a16_b256.metal) at K=2048 after WAR barrier fix
+    {
+        const w8a16 = @import("hint8_w8a16_b256.zig");
+        const k_rot: usize = 2048;
+        const n_rot: usize = 128;
+        const nb_rot: usize = @divExact(k_rot, 256);
+        var prng = std.Random.DefaultPrng.init(0x2C0B_2048);
+        const rng = prng.random();
+
+        const wq_buf = try alloc.alloc(i8, n_rot * k_rot);
+        defer alloc.free(wq_buf);
+        const ws_buf = try alloc.alloc(f32, nb_rot * n_rot);
+        defer alloc.free(ws_buf);
+        for (wq_buf) |*qp| qp.* = rng.intRangeAtMost(i8, -127, 127);
+        for (ws_buf) |*sp| sp.* = 0.005 + 0.01 * rng.float(f32);
+
+        const wq_arr = mlx.mlx_array_new_data(wq_buf.ptr, &[_]c_int{ @intCast(n_rot), @intCast(k_rot) }, 2, .int8);
+        defer _ = mlx.mlx_array_free(wq_arr);
+        const ws_arr = mlx.mlx_array_new_data(ws_buf.ptr, &[_]c_int{ @intCast(nb_rot), @intCast(n_rot) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ws_arr);
+
+        for ([_]usize{ 1, 4 }) |m_rot| {
+            const x_buf = try alloc.alloc(f32, m_rot * k_rot);
+            defer alloc.free(x_buf);
+            fillNormalBuf(x_buf, 0x2C0B_0000 + m_rot, true);
+            const x_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_rot), @intCast(k_rot) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(x_f32);
+            var x_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_bf);
+            try mlx.check(mlx.mlx_astype(&x_bf, x_f32, .bfloat16, s));
+            const x_pre = try hint8_gemv.rotateHint8XWithDtype(x_bf, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(x_pre);
+            try evalSlice(&[_]mlx.mlx_array{ x_bf, x_pre, wq_arr, ws_arr });
+
+            const got_v = try alloc.alloc(f64, m_rot * n_rot);
+            defer alloc.free(got_v);
+            const ref_v = try alloc.alloc(f64, m_rot * n_rot);
+            defer alloc.free(ref_v);
+
+            for ([_][2]c_int{ .{ 64, 2 }, .{ 32, 4 } }) |cfg_bk| {
+                const y_ref = try w8a16.gemvW8a16B256PreRotatedWithOpts(x_pre, wq_arr, ws_arr, .bfloat16, cfg_bk[0], cfg_bk[1], s);
+                defer _ = mlx.mlx_array_free(y_ref);
+                const y_rot = try w8a16.gemvW8a16B256WithOpts(x_bf, wq_arr, ws_arr, .bfloat16, cfg_bk[0], cfg_bk[1], s);
+                defer _ = mlx.mlx_array_free(y_rot);
+                try evalSlice(&[_]mlx.mlx_array{ y_ref, y_rot });
+                for (0..m_rot * n_rot) |idx| {
+                    ref_v[idx] = arrays.outAt(y_ref, .bfloat16, idx);
+                    got_v[idx] = arrays.outAt(y_rot, .bfloat16, idx);
+                }
+                const l2 = relL2Slice(got_v, ref_v);
+                if (!std.math.isFinite(l2) or l2 > 5e-3) {
+                    std.debug.print("bugfix W8A16_ROT_X M={d} K=2048 bn={d} ks={d}: rel_l2={e:.3} -> FAIL\n", .{ m_rot, cfg_bk[0], cfg_bk[1], l2 });
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // (c) HINT4L unpack (UNPACK_V3_TG_STAGE=1 & default) with non-32-aligned total_chunks32
+    try @import("../hint4l/moe.zig").runBugfixUnpackParity(s);
+
+    std.debug.print("gpu-nax hint8_moe_fused: bugfix Wave 2C parity (MODE29 DET5 + W8A16_ROT_X + HINT4L unpack) -> {s}\n", .{
+        if (ok) "ok" else "FAIL",
+    });
+    if (!ok) return error.ParityTestFailed;
+}
+
+test "gpu-nax: hint8_moe_fused Wave 2C bugfix parity" {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    try runBugfixMoeDecodeParity(mlx.gpuStream());
+}
+
+/// DIRECT=1 regression: explicit DET5 and default DET2 against an exact host oracle.
+/// Includes repeated dispatches and overflow beyond DET5's log capacity under default DET2.
+/// Kept separate so callers can run this without the broader MoE parity/benchmark helpers.
+pub fn runDirectScatterDet5Regression(s: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(s) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const settings = [_]struct { name: [*:0]const u8, value: [*:0]const u8 }{
+        .{ .name = "TNX_MOE_S2_DIRECT", .value = "0" },
+        .{ .name = "TNX_MOE_S2_DET_I32", .value = "2" },
+        .{ .name = "TNX_MOE_S2_FAST", .value = "0" },
+        .{ .name = "TNX_MOE_EXPERT_PERSIST", .value = "0" },
+        .{ .name = "TNX_MOE_S2_NO_ATOMIC", .value = "0" },
+        .{ .name = "TNX_MOE_S2_SORTED", .value = "0" },
+        .{ .name = "TNX_MOE_S2_SLOT_SCATTER", .value = "0" },
+        .{ .name = "TNX_MOE_S2_BM", .value = "64" },
+        .{ .name = "TNX_MOE_S2_BM_MIN_PAIRS", .value = "0" },
+        .{ .name = "TNX_MOE_S2_BN", .value = "128" },
+        .{ .name = "TNX_MOE_S2_NSG", .value = "8" },
+        .{ .name = "TNX_MOE_S2_OT_ROWS", .value = "16" },
+        .{ .name = "TNX_MOE_S2_OT_F16", .value = "0" },
+        .{ .name = "TNX_MOE_S2_PAIR", .value = "1" },
+        .{ .name = "TNX_MOE_S2_NREP", .value = "1" },
+        .{ .name = "TNX_MOE_S2_TILEX", .value = "0" },
+        .{ .name = "TNX_MOE_S2_COMPACT_SMEM", .value = "0" },
+        .{ .name = "TNX_MOE_S2_KG2_OVERLAP", .value = "0" },
+        .{ .name = "TNX_MOE_S2_DET5_NO_OVF_ZERO", .value = "0" },
+    };
+    var saved: [settings.len]SavedEnv = undefined;
+    var saved_len: usize = 0;
+    defer for (saved[0..saved_len]) |sv| sv.restore();
+    for (settings, 0..) |setting, i| {
+        saved[i] = try SavedEnv.save(setting.name);
+        saved_len += 1;
+        if (setenv(setting.name, setting.value, 1) != 0) return error.SetEnvFailed;
+    }
+
+    const m_rows = 65; // Each expert has a full BM=64 tile plus one live tail row.
+    const n_exp = 8;
+    const topk = 8;
+    const inter = 512;
+    const total_pairs = m_rows * topk;
+    const ig = inter / 256;
+    const cases = [_]struct { n_out: usize, overflow: bool }{
+        .{ .n_out = 2048, .overflow = false },
+        .{ .n_out = 260, .overflow = false }, // Four live columns in the last BN=128 tile.
+        .{ .n_out = 260, .overflow = true },
+        .{ .n_out = 2048, .overflow = true }, // 1064960 overflow records: exceeds DET5's log.
+    };
+    for (cases) |tc| {
+        const act_q_buf = try alloc.alloc(i8, total_pairs * inter);
+        defer alloc.free(act_q_buf);
+        const act_s_buf = try alloc.alloc(f32, ig * total_pairs);
+        defer alloc.free(act_s_buf);
+        const w_buf = try alloc.alloc(i8, n_exp * tc.n_out * inter);
+        defer alloc.free(w_buf);
+        const ws_buf = try alloc.alloc(f32, n_exp * tc.n_out * ig);
+        defer alloc.free(ws_buf);
+        const ref_bits = try alloc.alloc(u32, m_rows * tc.n_out);
+        defer alloc.free(ref_bits);
+        var inds_buf: [total_pairs]u32 = undefined;
+        const scores_buf: [total_pairs]f32 = @splat(0.125);
+
+        // Powers-of-two scales and small integer dot products make every result exact.
+        // Every row routes once to each expert; expert weights sum to 15, with alternating
+        // output-column signs. Outputs must be nonzero, so silently dropping scatter fails.
+        for (0..total_pairs) |pair| {
+            inds_buf[pair] = @intCast(pair % topk);
+        }
+        @memset(act_s_buf, 0.0625);
+        @memset(ws_buf, if (tc.overflow) 16.0 else 0.0625);
+        for (0..n_exp) |expert| {
+            for (0..tc.n_out) |col| {
+                const magnitude: i8 = @intCast(1 + expert % 3);
+                const value: i8 = if (col % 2 == 0) magnitude else -magnitude;
+                @memset(w_buf[(expert * tc.n_out + col) * inter ..][0..inter], value);
+            }
+        }
+        // Every overflow contribution has magnitude >= 64 and would emit one DET5 record.
+        // Exercise explicit DET5 only within its capacity; default DET2 must handle both.
+        const overflow_records = if (tc.overflow) total_pairs * tc.n_out else 0;
+        const exceeds_det5_capacity = overflow_records > 262144;
+        if (tc.overflow and tc.n_out == 2048) {
+            try std.testing.expectEqual(@as(usize, 1064960), overflow_records);
+            try std.testing.expect(exceeds_det5_capacity);
+        }
+
+        const act_s = mlx.mlx_array_new_data(act_s_buf.ptr, &[_]c_int{ ig, total_pairs }, 2, .float32);
+        defer _ = mlx.mlx_array_free(act_s);
+        const w_dn = mlx.mlx_array_new_data(w_buf.ptr, &[_]c_int{ n_exp, @intCast(tc.n_out), inter }, 3, .int8);
+        defer _ = mlx.mlx_array_free(w_dn);
+        const ws_dn = mlx.mlx_array_new_data(ws_buf.ptr, &[_]c_int{ n_exp, @intCast(tc.n_out), ig }, 3, .float32);
+        defer _ = mlx.mlx_array_free(ws_dn);
+        const inds = mlx.mlx_array_new_data(&inds_buf, &[_]c_int{total_pairs}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+        const scores = mlx.mlx_array_new_data(&scores_buf, &[_]c_int{ m_rows, topk }, 2, .float32);
+        defer _ = mlx.mlx_array_free(scores);
+        var rt = try moeRouteTilesB256Bm(inds, total_pairs, n_exp, topk, 64, s);
+        defer rt.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ act_s, w_dn, ws_dn, scores, rt.tiles, rt.count, rt.order });
+        // Stage 2 consumes Stage 1 activations in routed order, not original token order.
+        const routed_order = mlx.mlx_array_data_uint32(rt.order) orelse return error.NoHostData;
+        for (0..total_pairs) |sorted_pair| {
+            const orig_pair = routed_order[sorted_pair];
+            try std.testing.expect(orig_pair < total_pairs);
+            @memset(act_q_buf[sorted_pair * inter ..][0..inter], @intCast(1 + (orig_pair / topk) % 3));
+        }
+        const act_q = mlx.mlx_array_new_data(act_q_buf.ptr, &[_]c_int{ total_pairs, inter }, 2, .int8);
+        defer _ = mlx.mlx_array_free(act_q);
+        try evalSlice(&[_]mlx.mlx_array{act_q});
+
+        // Separate evaluations force real repeat dispatches: staged DET2 reference, explicit
+        // DIRECT DET5 twice (DET2 for the oversized case), then default DIRECT DET2 twice.
+        // FAST=0 and DIRECT=1 select the MODE2 direct-scatter macro.
+        for (0..5) |arm| {
+            const explicit_det2 = arm == 0 or exceeds_det5_capacity;
+            const expected_det: c_int = if (arm >= 3 or explicit_det2) 2 else 5;
+            if (setenv("TNX_MOE_S2_DIRECT", if (arm == 0) "0" else "1", 1) != 0) return error.SetEnvFailed;
+            if (arm >= 3) {
+                if (unsetenv("TNX_MOE_S2_DET_I32") != 0) return error.SetEnvFailed;
+            } else {
+                if (setenv("TNX_MOE_S2_DET_I32", if (explicit_det2) "2" else "5", 1) != 0) return error.SetEnvFailed;
+            }
+            try std.testing.expectEqual(arm != 0, s2DirectScatterEnabled());
+            try std.testing.expectEqual(expected_det, parseEnvInt("TNX_MOE_S2_DET_I32", 2));
+            const y = try coopGemmStage2ScatterB256Bm(act_q, w_dn, act_s, ws_dn, rt.tiles, rt.count, rt.order, scores, total_pairs, rt.max_tiles, @intCast(tc.n_out), inter, m_rows, topk, .float32, 64, s);
+            defer _ = mlx.mlx_array_free(y);
+            try evalSlice(&[_]mlx.mlx_array{y});
+            const got = mlx.mlx_array_data_float32(y) orelse return error.NoHostData;
+            for (0..m_rows * tc.n_out) |idx| {
+                const row = idx / tc.n_out;
+                const col = idx % tc.n_out;
+                const magnitude: f32 = (if (tc.overflow) @as(f32, 960.0) else 3.75) * @as(f32, @floatFromInt(1 + row % 3));
+                const expected: f32 = if (col % 2 == 0) magnitude else -magnitude;
+                const bits: u32 = @bitCast(got[idx]);
+                const expected_bits: u32 = @bitCast(expected);
+                if (bits != expected_bits or (arm != 0 and bits != ref_bits[idx])) {
+                    std.debug.print("DIRECT DET5 N={d} overflow={} arm={d} row={d} col={d}: got={d} expected={d}\n", .{ tc.n_out, tc.overflow, arm, row, col, got[idx], expected });
+                    return error.ParityTestFailed;
+                }
+                if (arm == 0) ref_bits[idx] = bits;
+            }
+        }
+    }
+    std.debug.print("gpu-nax hint8_moe_fused: DIRECT=1 explicit DET5/default DET2 exact parity and repeatability -> ok\n", .{});
+}
+
+test "gpu-nax: hint8_moe_fused DIRECT=1 DET5 regression" {
+    try runDirectScatterDet5Regression(mlx.gpuStream());
 }

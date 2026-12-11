@@ -20,6 +20,9 @@
 //   HINT4_MOE_MODE == 19: hint4l_moe_stage2_det5_inline_quad_b256      (<=8KB SMEM inline N_LUT=16 GS=16 Stage-2 quad-M + DET_I32=5)
 //   HINT4_MOE_MODE == 20: hint4l_moe_route_quad_tiles                  (group up to QUAD_LIM consecutive same-expert M=64 tiles -> QUADS, QCOUNT)
 
+// Preserve the input address space and packed element width (uint64, uint32, or uint8).
+#define HINT4_MS_BYTE(MS_, IDX_) uchar(((MS_)[size_t(IDX_) / sizeof((MS_)[0])] >> ((uint(IDX_) % uint(sizeof((MS_)[0]))) * 8u)) & 0xFFull)
+
 #ifndef HINT4_N_LUT
 #define HINT4_N_LUT 16
 #endif
@@ -350,7 +353,7 @@ const bool fast_full = (sg_base_p32 + size_t(CHUNKS32_PER_THREAD - 1u) * 256u + 
 
 if (fast_full) {
   uint4 pw_cur = ((const device uint4*)W)[w_off_pair32 + base_p32];
-  uchar mb_cur = ((const device uchar*)MS)[w_off_pair32 + base_p32];
+  uchar mb_cur = HINT4_MS_BYTE(MS, w_off_pair32 + base_p32);
 #pragma clang loop unroll_count(4)
   for (uint u = 0u; u < CHUNKS32_PER_THREAD; ++u) {
     const size_t p32 = base_p32 + size_t(u) * 256u;
@@ -359,7 +362,7 @@ if (fast_full) {
     if (u + 1u < CHUNKS32_PER_THREAD) {
       const size_t nxt_p32 = p32 + 256u;
       pw_nxt = ((const device uint4*)W)[w_off_pair32 + nxt_p32];
-      mb_nxt = ((const device uchar*)MS)[w_off_pair32 + nxt_p32];
+      mb_nxt = HINT4_MS_BYTE(MS, w_off_pair32 + nxt_p32);
     }
     const uint m4_0 = uint(mb_cur & 0xFu);
     const uint m4_1 = uint(mb_cur >> 4);
@@ -391,7 +394,7 @@ if (fast_full) {
     const bool valid = (p32 < total_pairs32);
     const size_t g_p32 = w_off_pair32 + p32;
     const uint4 pw = valid ? ((const device uint4*)W)[g_p32] : uint4(0u);
-    const uchar mb = valid ? ((const device uchar*)MS)[g_p32] : 0u;
+    const uchar mb = valid ? HINT4_MS_BYTE(MS, g_p32) : 0u;
     const uint m4_0 = uint(mb & 0xFu);
     const uint m4_1 = uint(mb >> 4);
     uint4 wr0, wr1;
@@ -418,7 +421,7 @@ if (fast_full) {
   const uint m_sh = (lane & 15u) << 2;
   uint2 pw_cur = ((const device uint2*)W)[w_off16 + base16];
   const size_t m_word0 = (w_off16 + sg_base16) >> 4;
-  uint2 mu_cur = (lane < 2u) ? ((const device uint2*)MS)[m_word0 + lane] : uint2(0u);
+  uint2 mu_cur = (lane < 2u) ? as_type<uint2>(MS[m_word0 + lane]) : uint2(0u);
 #if UNPACK_V4 == 3 || UNPACK_V4 == 6
 #pragma clang loop unroll_count(4)
 #else
@@ -432,7 +435,7 @@ if (fast_full) {
       const size_t nxt16 = idx16 + 256u;
       pw_nxt = ((const device uint2*)W)[w_off16 + nxt16];
       const size_t m_word_nxt = (w_off16 + sg_base16 + size_t(u + 1u) * 256u) >> 4;
-      mu_nxt = (lane < 2u) ? ((const device uint2*)MS)[m_word_nxt + lane] : uint2(0u);
+      mu_nxt = (lane < 2u) ? as_type<uint2>(MS[m_word_nxt + lane]) : uint2(0u);
     }
     const uint2 mu_bcast = simd_shuffle(mu_cur, sg_half);
     const ulong m64 = as_type<ulong>(mu_bcast);
@@ -505,7 +508,7 @@ const size_t total_chunks32 = size_t(TOTAL_ROWS) * (size_t(K) / 32u);
 const size_t w_off32 = size_t(ROW_OFF) * (size_t(K) / 32u);
 const size_t base32 = size_t(threadgroup_position_in_grid.x) * (256u * CHUNKS32_PER_THREAD) + size_t(tid);
 const uint ms_shift = (tid & 7u) << 3;
-#if defined(UNPACK_V3_SHUF) && (UNPACK_V3_SHUF == 1)
+#if (defined(UNPACK_V3_SHUF) && (UNPACK_V3_SHUF == 1)) || (defined(UNPACK_V3_TG_STAGE) && (UNPACK_V3_TG_STAGE == 1))
 const size_t sg_base32 = base32 - size_t(lane);
 const bool fast_full = (sg_base32 + size_t(CHUNKS32_PER_THREAD - 1u) * 256u + 31u) < total_chunks32;
 #else
@@ -613,7 +616,7 @@ if constexpr (GROUP_SIZE == 16) {
 
   if (base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u < total_chunks16) {
     uint2 pw_cur = ((const device uint2*)W)[w_off16 + base16];
-    const uchar mb0_ = ((const device uchar*)MS)[(w_off16 + base16) >> 1];
+    const uchar mb0_ = HINT4_MS_BYTE(MS, (w_off16 + base16) >> 1);
     uint m_cur = ((tid & 1u) == 0u) ? (uint(mb0_) & 0xFu) : (uint(mb0_) >> 4);
 #pragma clang loop unroll(full)
     for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
@@ -623,7 +626,7 @@ if constexpr (GROUP_SIZE == 16) {
       if (u + 1u < CHUNKS16_PER_THREAD) {
         const size_t nxt16 = idx16 + 256u;
         pw_nxt = ((const device uint2*)W)[w_off16 + nxt16];
-        const uchar mb_ = ((const device uchar*)MS)[(w_off16 + nxt16) >> 1];
+        const uchar mb_ = HINT4_MS_BYTE(MS, (w_off16 + nxt16) >> 1);
         m_nxt = ((tid & 1u) == 0u) ? (uint(mb_) & 0xFu) : (uint(mb_) >> 4);
       }
       uint4 wr;
@@ -637,7 +640,7 @@ if constexpr (GROUP_SIZE == 16) {
       const size_t idx16 = base16 + size_t(u) * 256u;
       if (idx16 >= total_chunks16) break;
       const uint2 pw = ((const device uint2*)W)[w_off16 + idx16];
-      const uchar mb_ = ((const device uchar*)MS)[(w_off16 + idx16) >> 1];
+      const uchar mb_ = HINT4_MS_BYTE(MS, (w_off16 + idx16) >> 1);
       const uint m_idx = ((idx16 & 1u) == 0u) ? (uint(mb_) & 0xFu) : (uint(mb_) >> 4);
       uint4 wr;
       H4_DECODE_PACK16(pw, m_idx, wr);
@@ -649,13 +652,14 @@ if constexpr (GROUP_SIZE == 16) {
   const size_t total_chunks32 = size_t(TOTAL_ROWS) * (size_t(K) / 32u);
   const size_t w_off32 = size_t(ROW_OFF) * (size_t(K) / 32u);
   const size_t base32 = size_t(threadgroup_position_in_grid.x) * (256u * CHUNKS32_PER_THREAD) + size_t(tid);
+  const uint lane = tid & 31u;
+  const size_t sg_base32 = base32 - size_t(lane);
 
-  if (base32 + size_t(CHUNKS32_PER_THREAD - 1u) * 256u < total_chunks32) {
-    const uint lane = tid & 31u;
+  if ((sg_base32 + size_t(CHUNKS32_PER_THREAD - 1u) * 256u + 31u) < total_chunks32) {
     const ushort src_lo = ushort(lane >> 1);
     const ushort src_hi = ushort(16u + (lane >> 1));
     uint4 pw_cur = ((const device uint4*)W)[w_off32 + base32];
-    uchar mb_cur = ((const device uchar*)MS)[w_off32 + base32];
+    uchar mb_cur = HINT4_MS_BYTE(MS, w_off32 + base32);
 #pragma clang loop unroll(full)
     for (uint u = 0u; u < CHUNKS32_PER_THREAD; ++u) {
       const size_t idx32 = base32 + size_t(u) * 256u;
@@ -664,7 +668,7 @@ if constexpr (GROUP_SIZE == 16) {
       if (u + 1u < CHUNKS32_PER_THREAD) {
         const size_t nxt32 = idx32 + 256u;
         pw_nxt = ((const device uint4*)W)[w_off32 + nxt32];
-        mb_nxt = ((const device uchar*)MS)[w_off32 + nxt32];
+        mb_nxt = HINT4_MS_BYTE(MS, w_off32 + nxt32);
       }
       uint4 wr0, wr1;
       H4_DECODE_PACK16(pw_cur.xy, uint(mb_cur) & 0xFu, wr0);
@@ -687,7 +691,7 @@ if constexpr (GROUP_SIZE == 16) {
       const size_t idx32 = base32 + size_t(u) * 256u;
       if (idx32 >= total_chunks32) break;
       const uint4 pw = ((const device uint4*)W)[w_off32 + idx32];
-      const uchar mb = ((const device uchar*)MS)[w_off32 + idx32];
+      const uchar mb = HINT4_MS_BYTE(MS, w_off32 + idx32);
       uint4 wr0, wr1;
       H4_DECODE_PACK16(pw.xy, uint(mb) & 0xFu, wr0);
       H4_DECODE_PACK16(pw.zw, uint(mb) >> 4, wr1);
@@ -704,7 +708,7 @@ if constexpr (GROUP_SIZE == 16) {
 
   if (base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u < total_chunks16) {
     uint2 pw_cur = ((const device uint2*)W)[w_off16 + base16];
-    const uchar mb0_ = ((const device uchar*)MS)[(w_off16 + base16) >> 2];
+    const uchar mb0_ = HINT4_MS_BYTE(MS, (w_off16 + base16) >> 2);
     uint m_cur = ((base16 & 2u) == 0u) ? (uint(mb0_) & 0xFu) : (uint(mb0_) >> 4);
 #pragma clang loop unroll(full)
     for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
@@ -714,7 +718,7 @@ if constexpr (GROUP_SIZE == 16) {
       if (u + 1u < CHUNKS16_PER_THREAD) {
         const size_t nxt16 = idx16 + 256u;
         pw_nxt = ((const device uint2*)W)[w_off16 + nxt16];
-        const uchar mb_ = ((const device uchar*)MS)[(w_off16 + nxt16) >> 2];
+        const uchar mb_ = HINT4_MS_BYTE(MS, (w_off16 + nxt16) >> 2);
         m_nxt = ((nxt16 & 2u) == 0u) ? (uint(mb_) & 0xFu) : (uint(mb_) >> 4);
       }
       uint4 wr;
@@ -728,7 +732,7 @@ if constexpr (GROUP_SIZE == 16) {
       const size_t idx16 = base16 + size_t(u) * 256u;
       if (idx16 >= total_chunks16) break;
       const uint2 pw = ((const device uint2*)W)[w_off16 + idx16];
-      const uchar mb_ = ((const device uchar*)MS)[(w_off16 + idx16) >> 2];
+      const uchar mb_ = HINT4_MS_BYTE(MS, (w_off16 + idx16) >> 2);
       const uint m_idx = ((idx16 & 2u) == 0u) ? (uint(mb_) & 0xFu) : (uint(mb_) >> 4);
       uint4 wr;
       H4_DECODE_PACK16(pw, m_idx, wr);
@@ -798,8 +802,8 @@ if constexpr (ROWS_SG == 2) {
   const size_t ms_off1 = ms_off0 + size_t(nb);
   const size_t ms_off_u8_0 = (size_t(ex) * size_t(N) + size_t(n0)) * size_t(K / 16);
   const size_t ms_off_u8_1 = ms_off_u8_0 + size_t(K / 16);
-  const device float* ws_row0 = WS + ms_off0;
-  const device float* ws_row1 = WS + ms_off1;
+  const auto* ws_row0 = WS + ms_off0;
+  const auto* ws_row1 = WS + ms_off1;
   const device XT* x_ptr = X_ROT + size_t(x_row) * size_t(K);
   float acc0 = 0.0f;
   float acc1 = 0.0f;
@@ -811,10 +815,10 @@ if constexpr (ROWS_SG == 2) {
     const float4 x3 = float4(*(const device vec<XT, 4>*)(x_ptr + k0 + 12u));
 
     const uint2 pw0 = *(const device uint2*)(w_row0 + (k0 >> 1));
-    const uchar m_idx0 = ((const device uchar*)MS)[ms_off_u8_0 + size_t(g) * 16u + sub];
+    const uchar m_idx0 = HINT4_MS_BYTE(MS, ms_off_u8_0 + size_t(g) * 16u + sub);
     const float ws0 = ws_row0[g];
     const uint2 pw1 = *(const device uint2*)(w_row1 + (k0 >> 1));
-    const uchar m_idx1 = ((const device uchar*)MS)[ms_off_u8_1 + size_t(g) * 16u + sub];
+    const uchar m_idx1 = HINT4_MS_BYTE(MS, ms_off_u8_1 + size_t(g) * 16u + sub);
     const float ws1 = ws_row1[g];
 
     float4 w0, w1, w2, w3;
@@ -844,12 +848,12 @@ if constexpr (BATCH_TOPK != 0) {
     const device uchar* w_row = W + (size_t(ex) * size_t(N) + size_t(n_bt)) * size_t(K / 2);
     const size_t ms_off = (size_t(ex) * size_t(N) + size_t(n_bt)) * size_t(nb);
     const size_t ms_off_u8 = (size_t(ex) * size_t(N) + size_t(n_bt)) * size_t(K / 16);
-    const device float* ws_row = WS + ms_off;
+    const auto* ws_row = WS + ms_off;
     float acc = 0.0f;
     for (int g = int(half_sg); g < nb; g += 2) {
       const uint k0 = uint(g) * 256u + sub * 16u;
       const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-      const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + sub];
+      const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + sub);
       float4 w0, w1, w2, w3;
       M8_DECODE_F32_16(pw, m_idx, w0, w1, w2, w3);
       const float4 x0 = float4(*(const threadgroup vec<XT, 4>*)(x_tg + k0));
@@ -917,7 +921,7 @@ const uint x_row = (IS_STAGE1 != 0) ? (pair / uint(K_TOP)) : pair;
 
 const device uchar* w_row = W + (size_t(ex) * size_t(N) + size_t(n)) * size_t(K / 2);
 const size_t ms_off = (size_t(ex) * size_t(N) + size_t(n)) * size_t(nb);
-const device float* ws_row = WS + ms_off;
+const auto* ws_row = WS + ms_off;
 const device XT* x_ptr = X_ROT + size_t(x_row) * size_t(K);
 
 float acc = 0.0f;
@@ -932,8 +936,8 @@ for (; step + 1 < n_pairs256; step += 2) {
   const uint k0_b = uint(step + 1) * 512u + half_sg * 256u + sub * 16u;
   const uint2 pw_a = *(const device uint2*)(w_row + (k0_a >> 1));
   const uint2 pw_b = *(const device uint2*)(w_row + (k0_b >> 1));
-  const uchar ma = ((const device uchar*)MS)[ms_off_u8 + size_t(g_a) * 16u + sub];
-  const uchar mb = ((const device uchar*)MS)[ms_off_u8 + size_t(g_b) * 16u + sub];
+  const uchar ma = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g_a) * 16u + sub);
+  const uchar mb = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g_b) * 16u + sub);
   const float ws_a = ws_row[g_a];
   const float ws_b = ws_row[g_b];
   float4 w0, w1, w2, w3;
@@ -956,7 +960,7 @@ for (; step < n_pairs256; ++step) {
   const uint g = uint(step) * 2u + half_sg;
   const uint k0 = uint(step) * 512u + half_sg * 256u + sub * 16u;
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-  const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + sub];
+  const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + sub);
   float4 w0, w1, w2, w3;
   M8_DECODE_F32_16(pw, m_idx, w0, w1, w2, w3);
   const float4 x0 = float4(*(const device vec<XT, 4>*)(x_ptr + k0));
@@ -970,7 +974,7 @@ if ((nb & 1) != 0 && half_sg == 0u) {
   const uint g = uint(n_pairs256 * 2);
   const uint k0 = g * 256u + lane * 16u;
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-  const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + lane];
+  const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + lane);
   float4 w0, w1, w2, w3;
   M8_DECODE_F32_16(pw, m_idx, w0, w1, w2, w3);
   const float4 x0 = float4(*(const device vec<XT, 4>*)(x_ptr + k0));
@@ -994,13 +998,13 @@ for (; step + 1 < n_pairs256; step += 2) {
   const float ws_b = ws_row[g_b];
   float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
   if constexpr (GROUP_SIZE == 16) {
-    const ulong ma64 = ((const device ulong*)MS)[ms_off + g_a];
-    const ulong mb64 = ((const device ulong*)MS)[ms_off + g_b];
+    const ulong ma64 = ulong(MS[ms_off + g_a]);
+    const ulong mb64 = ulong(MS[ms_off + g_b]);
     decode_hint4_g16_tg_f32_16(pw_a, ma64, sub, lut_tg, wa0, wa1, wa2, wa3);
     decode_hint4_g16_tg_f32_16(pw_b, mb64, sub, lut_tg, wb0, wb1, wb2, wb3);
   } else {
-    const uint ma32 = ((const device uint*)MS)[ms_off + g_a];
-    const uint mb32 = ((const device uint*)MS)[ms_off + g_b];
+    const uint ma32 = uint(MS[ms_off + g_a]);
+    const uint mb32 = uint(MS[ms_off + g_b]);
     decode_hint4_g32_tg_f32_16(pw_a, ma32, sub, lut_tg, wa0, wa1, wa2, wa3);
     decode_hint4_g32_tg_f32_16(pw_b, mb32, sub, lut_tg, wb0, wb1, wb2, wb3);
   }
@@ -1022,10 +1026,10 @@ for (; step < n_pairs256; ++step) {
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
   float4 w0, w1, w2, w3;
   if constexpr (GROUP_SIZE == 16) {
-    const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+    const ulong m64 = ulong(MS[ms_off + g]);
     decode_hint4_g16_tg_f32_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
   } else {
-    const uint m32 = ((const device uint*)MS)[ms_off + g];
+    const uint m32 = uint(MS[ms_off + g]);
     decode_hint4_g32_tg_f32_16(pw, m32, sub, lut_tg, w0, w1, w2, w3);
   }
   const float4 x0 = float4(*(const device vec<XT, 4>*)(x_ptr + k0));
@@ -1041,10 +1045,10 @@ if ((nb & 1) != 0 && half_sg == 0u) {
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
   float4 w0, w1, w2, w3;
   if constexpr (GROUP_SIZE == 16) {
-    const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+    const ulong m64 = ulong(MS[ms_off + g]);
     decode_hint4_g16_tg_f32_16(pw, m64, lane, lut_tg, w0, w1, w2, w3);
   } else {
-    const uint m32 = ((const device uint*)MS)[ms_off + g];
+    const uint m32 = uint(MS[ms_off + g]);
     decode_hint4_g32_tg_f32_16(pw, m32, lane, lut_tg, w0, w1, w2, w3);
   }
   const float4 x0 = float4(*(const device vec<XT, 4>*)(x_ptr + k0));
@@ -1154,8 +1158,8 @@ if constexpr (ROWS_SG == 2) {
     const size_t ms_off1 = ms_off0 + size_t(nb);
     const device uchar* w_row0 = W_DN + (size_t(ex) * size_t(K_OUT) + size_t(n0)) * size_t(INTER / 2);
     const device uchar* w_row1 = w_row0 + size_t(INTER / 2);
-    const device float* ws_row0 = WS_DN + ms_off0;
-    const device float* ws_row1 = WS_DN + ms_off1;
+    const auto* ws_row0 = WS_DN + ms_off0;
+    const auto* ws_row1 = WS_DN + ms_off1;
     const size_t ms_off_u8_0 = (size_t(ex) * size_t(K_OUT) + size_t(n0)) * size_t(INTER / 16);
     const size_t ms_off_u8_1 = ms_off_u8_0 + size_t(INTER / 16);
 #if INLINE_ACT_ROT != 0
@@ -1174,9 +1178,9 @@ if constexpr (ROWS_SG == 2) {
       const float4 x3 = float4(*(const H4_ACT_SPACE vec<AT, 4>*)(x_ptr + k0 + 12u));
 
       const uint2 pw0 = *(const device uint2*)(w_row0 + (k0 >> 1));
-      const uchar m_idx0 = ((const device uchar*)MS_DN)[ms_off_u8_0 + size_t(g) * 16u + sub];
+      const uchar m_idx0 = HINT4_MS_BYTE(MS_DN, ms_off_u8_0 + size_t(g) * 16u + sub);
       const uint2 pw1 = *(const device uint2*)(w_row1 + (k0 >> 1));
-      const uchar m_idx1 = ((const device uchar*)MS_DN)[ms_off_u8_1 + size_t(g) * 16u + sub];
+      const uchar m_idx1 = HINT4_MS_BYTE(MS_DN, ms_off_u8_1 + size_t(g) * 16u + sub);
       float4 w0, w1, w2, w3;
       M8_DECODE_F32_16(pw0, m_idx0, w0, w1, w2, w3);
       const float d0 = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
@@ -1283,8 +1287,8 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
 
   uint2 pw_cur_a = *(const device uint2*)(w_row_cur_a + (k0 >> 1));
   uint2 pw_cur_b = *(const device uint2*)(w_row_cur_b + (k0 >> 1));
-  uchar ma_cur = ((const device uchar*)MS_DN)[ms_off_u8_cur_a + size_t(half_sg) * 16u + sub];
-  uchar mb_cur = ((const device uchar*)MS_DN)[ms_off_u8_cur_b + size_t(half_sg) * 16u + sub];
+  uchar ma_cur = HINT4_MS_BYTE(MS_DN, ms_off_u8_cur_a + size_t(half_sg) * 16u + sub);
+  uchar mb_cur = HINT4_MS_BYTE(MS_DN, ms_off_u8_cur_b + size_t(half_sg) * 16u + sub);
   float wsa_cur = WS_DN[ms_off_cur_a + half_sg];
   float wsb_cur = WS_DN[ms_off_cur_b + half_sg];
 
@@ -1306,8 +1310,8 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
       const size_t ms_off_u8_nxt_b = (size_t(ex_nxt_b) * size_t(K_OUT) + size_t(n)) * 32u;
       pw_nxt_a = *(const device uint2*)(w_row_nxt_a + (k0 >> 1));
       pw_nxt_b = *(const device uint2*)(w_row_nxt_b + (k0 >> 1));
-      ma_nxt = ((const device uchar*)MS_DN)[ms_off_u8_nxt_a + size_t(half_sg) * 16u + sub];
-      mb_nxt = ((const device uchar*)MS_DN)[ms_off_u8_nxt_b + size_t(half_sg) * 16u + sub];
+      ma_nxt = HINT4_MS_BYTE(MS_DN, ms_off_u8_nxt_a + size_t(half_sg) * 16u + sub);
+      mb_nxt = HINT4_MS_BYTE(MS_DN, ms_off_u8_nxt_b + size_t(half_sg) * 16u + sub);
       wsa_nxt = WS_DN[ms_off_nxt_a + half_sg];
       wsb_nxt = WS_DN[ms_off_nxt_b + half_sg];
     }
@@ -1354,7 +1358,7 @@ for (int t = 0; t < TOPK; ++t) {
   const float w_score = float(SCORES[pair]);
   const size_t ms_off = (size_t(ex) * size_t(K_OUT) + size_t(n)) * size_t(nb);
   const device uchar* w_row = W_DN + (size_t(ex) * size_t(K_OUT) + size_t(n)) * size_t(INTER / 2);
-  const device float* ws_row = WS_DN + ms_off;
+  const auto* ws_row = WS_DN + ms_off;
 
   float expert_acc = 0.0f;
 #if HINT4_N_LUT == 256
@@ -1368,7 +1372,7 @@ for (int t = 0; t < TOPK; ++t) {
   for (int g = int(half_sg); g < nb; g += 2) {
     const uint k0 = uint(g) * 256u + sub * 16u;
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-    const uchar m_idx = ((const device uchar*)MS_DN)[ms_off_u8 + size_t(g) * 16u + sub];
+    const uchar m_idx = HINT4_MS_BYTE(MS_DN, ms_off_u8 + size_t(g) * 16u + sub);
     float4 w0, w1, w2, w3;
     M8_DECODE_F32_16(pw, m_idx, w0, w1, w2, w3);
     const float4 x0 = float4(*(const H4_ACT_SPACE vec<AT, 4>*)(x_ptr + k0));
@@ -1397,13 +1401,13 @@ for (int t = 0; t < TOPK; ++t) {
     const float ws_b = ws_row[g_b];
     float4 wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong ma64 = ((const device ulong*)MS_DN)[ms_off + g_a];
-      const ulong mb64 = ((const device ulong*)MS_DN)[ms_off + g_b];
+      const ulong ma64 = ulong(MS_DN[ms_off + g_a]);
+      const ulong mb64 = ulong(MS_DN[ms_off + g_b]);
       decode_hint4_g16_tg_f32_16(pw_a, ma64, sub, lut_tg, wa0, wa1, wa2, wa3);
       decode_hint4_g16_tg_f32_16(pw_b, mb64, sub, lut_tg, wb0, wb1, wb2, wb3);
     } else {
-      const uint ma32 = ((const device uint*)MS_DN)[ms_off + g_a];
-      const uint mb32 = ((const device uint*)MS_DN)[ms_off + g_b];
+      const uint ma32 = uint(MS_DN[ms_off + g_a]);
+      const uint mb32 = uint(MS_DN[ms_off + g_b]);
       decode_hint4_g32_tg_f32_16(pw_a, ma32, sub, lut_tg, wa0, wa1, wa2, wa3);
       decode_hint4_g32_tg_f32_16(pw_b, mb32, sub, lut_tg, wb0, wb1, wb2, wb3);
     }
@@ -1425,10 +1429,10 @@ for (int t = 0; t < TOPK; ++t) {
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
     float4 w0, w1, w2, w3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_DN)[ms_off + g];
+      const ulong m64 = ulong(MS_DN[ms_off + g]);
       decode_hint4_g16_tg_f32_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
     } else {
-      const uint m32 = ((const device uint*)MS_DN)[ms_off + g];
+      const uint m32 = uint(MS_DN[ms_off + g]);
       decode_hint4_g32_tg_f32_16(pw, m32, sub, lut_tg, w0, w1, w2, w3);
     }
     const float4 x0 = float4(*(const H4_ACT_SPACE vec<AT, 4>*)(x_ptr + k0));
@@ -1444,10 +1448,10 @@ for (int t = 0; t < TOPK; ++t) {
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
     float4 w0, w1, w2, w3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_DN)[ms_off + g];
+      const ulong m64 = ulong(MS_DN[ms_off + g]);
       decode_hint4_g16_tg_f32_16(pw, m64, lane, lut_tg, w0, w1, w2, w3);
     } else {
-      const uint m32 = ((const device uint*)MS_DN)[ms_off + g];
+      const uint m32 = uint(MS_DN[ms_off + g]);
       decode_hint4_g32_tg_f32_16(pw, m32, lane, lut_tg, w0, w1, w2, w3);
     }
     const float4 x0 = float4(*(const H4_ACT_SPACE vec<AT, 4>*)(x_ptr + k0));
@@ -1602,11 +1606,11 @@ if constexpr (DIRECT_X) {
     const uint chunk0 = (sl_in_256 << 2) | (h_w << 1);
     const uint chunk1 = chunk0 | 1u;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS)[ms_row_off + size_t(g)];
+      const ulong m64 = ulong(MS[ms_row_off + size_t(g)]);
       decode_hint4_g16_tg_32_from_u64(pw0, m64, chunk0, lut_i8, wr0, wr1);
       decode_hint4_g16_tg_32_from_u64(pw1, m64, chunk1, lut_i8, wr2, wr3);
     } else {
-      const uint m32 = ((const device uint*)MS)[ms_row_off + size_t(g)];
+      const uint m32 = uint(MS[ms_row_off + size_t(g)]);
       decode_hint4_g32_tg_32_from_u32(pw0, m32, chunk0, lut_i8, wr0, wr1);
       decode_hint4_g32_tg_32_from_u32(pw1, m32, chunk1, lut_i8, wr2, wr3);
     }
@@ -1814,11 +1818,11 @@ if constexpr (DIRECT_X) {
     const uint chunk0 = (sl_in_256 << 2) | (h_w << 1);
     const uint chunk1 = chunk0 | 1u;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS)[ms_row_off + size_t(g)];
+      const ulong m64 = ulong(MS[ms_row_off + size_t(g)]);
       decode_hint4_g16_tg_32_from_u64(pw0, m64, chunk0, lut_i8, wr0, wr1);
       decode_hint4_g16_tg_32_from_u64(pw1, m64, chunk1, lut_i8, wr2, wr3);
     } else {
-      const uint m32 = ((const device uint*)MS)[ms_row_off + size_t(g)];
+      const uint m32 = uint(MS[ms_row_off + size_t(g)]);
       decode_hint4_g32_tg_32_from_u32(pw0, m32, chunk0, lut_i8, wr0, wr1);
       decode_hint4_g32_tg_32_from_u32(pw1, m32, chunk1, lut_i8, wr2, wr3);
     }
@@ -2013,11 +2017,11 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
     const uint chunk0 = (sl_in_256 << 2) | (h_w << 1);
     const uint chunk1 = chunk0 | 1u;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_GU)[ms_g_off + size_t(g)];
+      const ulong m64 = ulong(MS_GU[ms_g_off + size_t(g)]);
       decode_hint4_g16_32_from_u64(pw0, m64, chunk0, wr0, wr1);
       decode_hint4_g16_32_from_u64(pw1, m64, chunk1, wr2, wr3);
     } else {
-      const uint m32 = ((const device uint*)MS_GU)[ms_g_off + size_t(g)];
+      const uint m32 = uint(MS_GU[ms_g_off + size_t(g)]);
       decode_hint4_g32_32_from_u32(pw0, m32, chunk0, wr0, wr1);
       decode_hint4_g32_32_from_u32(pw1, m32, chunk1, wr2, wr3);
     }
@@ -2079,11 +2083,11 @@ for (int half_idx = 0; half_idx < 2; ++half_idx) {
     const uint chunk0 = (sl_in_256 << 2) | (h_w << 1);
     const uint chunk1 = chunk0 | 1u;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_GU)[ms_u_off + size_t(g)];
+      const ulong m64 = ulong(MS_GU[ms_u_off + size_t(g)]);
       decode_hint4_g16_32_from_u64(pw0, m64, chunk0, wr0, wr1);
       decode_hint4_g16_32_from_u64(pw1, m64, chunk1, wr2, wr3);
     } else {
-      const uint m32 = ((const device uint*)MS_GU)[ms_u_off + size_t(g)];
+      const uint m32 = uint(MS_GU[ms_u_off + size_t(g)]);
       decode_hint4_g32_32_from_u32(pw0, m32, chunk0, wr0, wr1);
       decode_hint4_g32_32_from_u32(pw1, m32, chunk1, wr2, wr3);
     }
@@ -2241,7 +2245,7 @@ const size_t ms_off = (size_t(ex) * size_t(N) + size_t(n)) * size_t(nb);
 #if HINT4_N_LUT == 256
 const size_t ms_off_u8 = (size_t(ex) * size_t(N) + size_t(n)) * size_t(K / 16);
 #endif
-const device float* ws_row = WS + ms_off;
+const auto* ws_row = WS + ms_off;
 
 for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
   const uint chunk = metal::min(4u, p_hi - p0);
@@ -2271,7 +2275,7 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
     const uint k_init = half_sg * 256u + sub * 16u;
     uint2 pw_cur = *(const device uint2*)(w_row + (k_init >> 1));
     float ws_cur = ws_row[half_sg];
-    uchar m_cur = ((const device uchar*)MS)[ms_off_u8 + size_t(half_sg) * 16u + sub];
+    uchar m_cur = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(half_sg) * 16u + sub);
     for (int step = 0; step < n_pairs; ++step) {
       uint2 pw_nxt = uint2(0);
       float ws_nxt = 0.0f;
@@ -2281,7 +2285,7 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
         const uint k_nxt = uint(step + 1) * 512u + half_sg * 256u + sub * 16u;
         pw_nxt = *(const device uint2*)(w_row + (k_nxt >> 1));
         ws_nxt = ws_row[g_nxt];
-        m_nxt = ((const device uchar*)MS)[ms_off_u8 + size_t(g_nxt) * 16u + sub];
+        m_nxt = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g_nxt) * 16u + sub);
       }
       const uint k0 = uint(step) * 512u + half_sg * 256u + sub * 16u;
       float4 w0, w1, w2, w3;
@@ -2333,7 +2337,7 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
     const uint k0 = g * 256u + sub * 16u;
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
     const float wsv = ws_row[g];
-    const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + sub];
+    const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + sub);
     float4 w0, w1, w2, w3;
     M8_DECODE_F32_16(pw, m_idx, w0, w1, w2, w3);
     const float d0 = metal::dot(w0, float4(*(const device vec<XT, 4>*)(xp0 + k0))) +
@@ -2371,10 +2375,10 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
     const float wsv = ws_row[g];
     float4 w0, w1, w2, w3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+      const ulong m64 = ulong(MS[ms_off + g]);
       decode_hint4_g16_tg_f32_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
     } else {
-      const uint m32 = ((const device uint*)MS)[ms_off + g];
+      const uint m32 = uint(MS[ms_off + g]);
       decode_hint4_g32_tg_f32_16(pw, m32, sub, lut_tg, w0, w1, w2, w3);
     }
 
@@ -2423,10 +2427,10 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
     const float wsv = ws_row[g];
     float4 w0, w1, w2, w3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+      const ulong m64 = ulong(MS[ms_off + g]);
       decode_hint4_g16_tg_f32_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
     } else {
-      const uint m32 = ((const device uint*)MS)[ms_off + g];
+      const uint m32 = uint(MS[ms_off + g]);
       decode_hint4_g32_tg_f32_16(pw, m32, sub, lut_tg, w0, w1, w2, w3);
     }
     const float d0 = metal::dot(w0, float4(*(const device vec<XT, 4>*)(xp0 + k0))) +
@@ -2523,8 +2527,8 @@ for (; step + 1 < n_pairs256; step += 2) {
   const uint k0_b = uint(step + 1) * 512u + half_sg * 256u + sub * 16u;
   const uint2 pw_a = *(const device uint2*)(w_row + (k0_a >> 1));
   const uint2 pw_b = *(const device uint2*)(w_row + (k0_b >> 1));
-  const uchar ma = ((const device uchar*)MS)[ms_off_u8 + size_t(g_a) * 16u + sub];
-  const uchar mb = ((const device uchar*)MS)[ms_off_u8 + size_t(g_b) * 16u + sub];
+  const uchar ma = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g_a) * 16u + sub);
+  const uchar mb = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g_b) * 16u + sub);
   const uint4 xqa = *(const device uint4*)(x_ptr + k0_a);
   const uint4 xqb = *(const device uint4*)(x_ptr + k0_b);
   const float sa = (sub == 0u) ? (XS[xs_base + g_a] * WS[ms_off + g_a]) : 0.0f;
@@ -2560,7 +2564,7 @@ for (; step < n_pairs256; ++step) {
   const uint g = uint(step) * 2u + half_sg;
   const uint k0 = uint(step) * 512u + half_sg * 256u + sub * 16u;
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-  const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + sub];
+  const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + sub);
   char4 wc0, wc1, wc2, wc3;
   M8_DECODE_I8_16(pw, m_idx, wc0, wc1, wc2, wc3);
   const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2582,7 +2586,7 @@ if ((nb & 1) != 0 && half_sg == 0u) {
   const uint g = uint(n_pairs256 * 2);
   const uint k0 = g * 256u + sub * 16u;
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-  const uchar m_idx = ((const device uchar*)MS)[ms_off_u8 + size_t(g) * 16u + sub];
+  const uchar m_idx = HINT4_MS_BYTE(MS, ms_off_u8 + size_t(g) * 16u + sub);
   char4 wc0, wc1, wc2, wc3;
   M8_DECODE_I8_16(pw, m_idx, wc0, wc1, wc2, wc3);
   const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2608,10 +2612,10 @@ for (int step = 0; step < n_pairs; ++step) {
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
   char4 wc0, wc1, wc2, wc3;
   if constexpr (GROUP_SIZE == 16) {
-    const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+    const ulong m64 = ulong(MS[ms_off + g]);
     decode_hint4_g16_tg_i8_16(pw, m64, sub, lut_i8, wc0, wc1, wc2, wc3);
   } else {
-    const uint m32 = ((const device uint*)MS)[ms_off + g];
+    const uint m32 = uint(MS[ms_off + g]);
     decode_hint4_g32_tg_i8_16(pw, m32, sub, lut_i8, wc0, wc1, wc2, wc3);
   }
   const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2635,10 +2639,10 @@ if ((nb & 1) != 0 && half_sg == 0u) {
   const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
   char4 wc0, wc1, wc2, wc3;
   if constexpr (GROUP_SIZE == 16) {
-    const ulong m64 = ((const device ulong*)MS)[ms_off + g];
+    const ulong m64 = ulong(MS[ms_off + g]);
     decode_hint4_g16_tg_i8_16(pw, m64, sub, lut_i8, wc0, wc1, wc2, wc3);
   } else {
-    const uint m32 = ((const device uint*)MS)[ms_off + g];
+    const uint m32 = uint(MS[ms_off + g]);
     decode_hint4_g32_tg_i8_16(pw, m32, sub, lut_i8, wc0, wc1, wc2, wc3);
   }
   const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2723,8 +2727,8 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0) {
     const size_t ms_off_u8_b = (size_t(ex_b) * size_t(K_OUT) + size_t(n)) * 32u;
     const uint2 pw_a = *(const device uint2*)(w_row_a + (k0 >> 1));
     const uint2 pw_b = *(const device uint2*)(w_row_b + (k0 >> 1));
-    const uchar ma = ((const device uchar*)MS_DN)[ms_off_u8_a + size_t(half_sg) * 16u + sub];
-    const uchar mb = ((const device uchar*)MS_DN)[ms_off_u8_b + size_t(half_sg) * 16u + sub];
+    const uchar ma = HINT4_MS_BYTE(MS_DN, ms_off_u8_a + size_t(half_sg) * 16u + sub);
+    const uchar mb = HINT4_MS_BYTE(MS_DN, ms_off_u8_b + size_t(half_sg) * 16u + sub);
     const uint4 xqa = *(const device uint4*)(ACT_Q + size_t(pair_a) * 512u + k0);
     const uint4 xqb = *(const device uint4*)(ACT_Q + size_t(pair_b) * 512u + k0);
     const float sa = (sub == 0u) ? (float(ACT_S[size_t(half_sg) * size_t(total_pairs) + size_t(pair_a)]) * WS_DN[ms_off_a + half_sg]) : 0.0f;
@@ -2773,7 +2777,7 @@ for (int t = 0; t < TOPK; ++t) {
   for (int g = int(half_sg); g < nb; g += 2) {
     const uint k0 = uint(g) * 256u + sub * 16u;
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
-    const uchar m_idx = ((const device uchar*)MS_DN)[ms_off_u8 + size_t(g) * 16u + sub];
+    const uchar m_idx = HINT4_MS_BYTE(MS_DN, ms_off_u8 + size_t(g) * 16u + sub);
     char4 wc0, wc1, wc2, wc3;
     M8_DECODE_I8_16(pw, m_idx, wc0, wc1, wc2, wc3);
     const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2800,10 +2804,10 @@ for (int t = 0; t < TOPK; ++t) {
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
     char4 wc0, wc1, wc2, wc3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_DN)[ms_off + g];
+      const ulong m64 = ulong(MS_DN[ms_off + g]);
       decode_hint4_g16_tg_i8_16(pw, m64, sub, lut_i8, wc0, wc1, wc2, wc3);
     } else {
-      const uint m32 = ((const device uint*)MS_DN)[ms_off + g];
+      const uint m32 = uint(MS_DN[ms_off + g]);
       decode_hint4_g32_tg_i8_16(pw, m32, sub, lut_i8, wc0, wc1, wc2, wc3);
     }
     const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2828,10 +2832,10 @@ for (int t = 0; t < TOPK; ++t) {
     const uint2 pw = *(const device uint2*)(w_row + (k0 >> 1));
     char4 wc0, wc1, wc2, wc3;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS_DN)[ms_off + g];
+      const ulong m64 = ulong(MS_DN[ms_off + g]);
       decode_hint4_g16_tg_i8_16(pw, m64, sub, lut_i8, wc0, wc1, wc2, wc3);
     } else {
-      const uint m32 = ((const device uint*)MS_DN)[ms_off + g];
+      const uint m32 = uint(MS_DN[ms_off + g]);
       decode_hint4_g32_tg_i8_16(pw, m32, sub, lut_i8, wc0, wc1, wc2, wc3);
     }
     const uint4 xq = *(const device uint4*)(x_ptr + k0);
@@ -2893,8 +2897,8 @@ const size_t ms_off_g = row_g * size_t(nb);
 const size_t ms_off_u = row_u * size_t(nb);
 const size_t ms_off_u8_g = row_g * size_t(K / 16);
 const size_t ms_off_u8_u = row_u * size_t(K / 16);
-const device float* ws_row_g = WS + ms_off_g;
-const device float* ws_row_u = WS + ms_off_u;
+const auto* ws_row_g = WS + ms_off_g;
+const auto* ws_row_u = WS + ms_off_u;
 const device XT* x_ptr = X_ROT + size_t(x_row) * size_t(K);
 
 float acc_g = 0.0f;
@@ -2907,10 +2911,10 @@ for (int g = int(half_sg); g < nb; g += 2) {
   const float4 x3 = float4(*(const device vec<XT, 4>*)(x_ptr + k0 + 12u));
 
   const uint2 pw_g = *(const device uint2*)(w_row_g + (k0 >> 1));
-  const uchar mg = ((const device uchar*)MS)[ms_off_u8_g + size_t(g) * 16u + sub];
+  const uchar mg = HINT4_MS_BYTE(MS, ms_off_u8_g + size_t(g) * 16u + sub);
   const float wsg = ws_row_g[g];
   const uint2 pw_u = *(const device uint2*)(w_row_u + (k0 >> 1));
-  const uchar mu = ((const device uchar*)MS)[ms_off_u8_u + size_t(g) * 16u + sub];
+  const uchar mu = HINT4_MS_BYTE(MS, ms_off_u8_u + size_t(g) * 16u + sub);
   const float wsu = ws_row_u[g];
 
   float4 w0, w1, w2, w3;
@@ -3074,10 +3078,10 @@ if constexpr (DIRECT_X) {
 #else
           const uint chunk32 = ((uint(sl) & 3u) << 1) | hw;
           if constexpr (GROUP_SIZE == 16) {
-            const ulong m64 = ((const device ulong*)MS_GU)[ms_g_off + size_t(g)];
+            const ulong m64 = ulong(MS_GU[ms_g_off + size_t(g)]);
             decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
           } else {
-            const uint m32 = ((const device uint*)MS_GU)[ms_g_off + size_t(g)];
+            const uint m32 = uint(MS_GU[ms_g_off + size_t(g)]);
             decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
           }
 #endif
@@ -3190,10 +3194,10 @@ if constexpr (DIRECT_X) {
 #else
           const uint chunk32 = ((uint(sl) & 3u) << 1) | hw;
           if constexpr (GROUP_SIZE == 16) {
-            const ulong m64 = ((const device ulong*)MS_GU)[ms_g_off + size_t(g)];
+            const ulong m64 = ulong(MS_GU[ms_g_off + size_t(g)]);
             decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
           } else {
-            const uint m32 = ((const device uint*)MS_GU)[ms_g_off + size_t(g)];
+            const uint m32 = uint(MS_GU[ms_g_off + size_t(g)]);
             decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
           }
 #endif
@@ -3242,10 +3246,10 @@ if constexpr (DIRECT_X) {
 #else
           const uint chunk32 = ((uint(sl) & 3u) << 1) | hw;
           if constexpr (GROUP_SIZE == 16) {
-            const ulong m64 = ((const device ulong*)MS_GU)[ms_u_off + size_t(g)];
+            const ulong m64 = ulong(MS_GU[ms_u_off + size_t(g)]);
             decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
           } else {
-            const uint m32 = ((const device uint*)MS_GU)[ms_u_off + size_t(g)];
+            const uint m32 = uint(MS_GU[ms_u_off + size_t(g)]);
             decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
           }
 #endif
@@ -3460,10 +3464,10 @@ if constexpr (DIRECT_X) {
 #else
         const uint chunk32 = ((uint(sl) & 3u) << 1) | hw;
         if constexpr (GROUP_SIZE == 16) {
-          const ulong m64 = ((const device ulong*)MS_GU)[ms_g_off + size_t(g)];
+          const ulong m64 = ulong(MS_GU[ms_g_off + size_t(g)]);
           decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
         } else {
-          const uint m32 = ((const device uint*)MS_GU)[ms_g_off + size_t(g)];
+          const uint m32 = uint(MS_GU[ms_g_off + size_t(g)]);
           decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
         }
 #endif
@@ -3517,10 +3521,10 @@ if constexpr (DIRECT_X) {
 #else
         const uint chunk32 = ((uint(sl) & 3u) << 1) | hw;
         if constexpr (GROUP_SIZE == 16) {
-          const ulong m64 = ((const device ulong*)MS_GU)[ms_u_off + size_t(g)];
+          const ulong m64 = ulong(MS_GU[ms_u_off + size_t(g)]);
           decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
         } else {
-          const uint m32 = ((const device uint*)MS_GU)[ms_u_off + size_t(g)];
+          const uint m32 = uint(MS_GU[ms_u_off + size_t(g)]);
           decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
         }
 #endif
@@ -3797,10 +3801,10 @@ for (int sl = 0; sl < NSL; ++sl) {
 #else
     const uint chunk32 = (uint(sl & SL_MASK) << W_SUB_SHIFT) | q_w;
     if constexpr (GROUP_SIZE == 16) {
-      const ulong m64 = ((const device ulong*)MS)[ms_row_off + size_t(g)];
+      const ulong m64 = ulong(MS[ms_row_off + size_t(g)]);
       decode_hint4_g16_tg_32_from_u64(pw, m64, chunk32, lut_tg, wr0, wr1);
     } else {
-      const uint m32 = ((const device uint*)MS)[ms_row_off + size_t(g)];
+      const uint m32 = uint(MS[ms_row_off + size_t(g)]);
       decode_hint4_g32_tg_32_from_u32(pw, m32, chunk32, lut_tg, wr0, wr1);
     }
 #endif
@@ -4226,8 +4230,8 @@ if constexpr (NB >= 4) {
   if (has_n1) {
     uint4 pw0_cur = *(const device uint4*)(w_row0 + w_lane_off);
     uint4 pw1_cur = *(const device uint4*)(w_row1 + w_lane_off);
-    ulong m64_0_cur = ((const device ulong*)MS)[ms_base0 + size_t(blk4)];
-    ulong m64_1_cur = ((const device ulong*)MS)[ms_base1 + size_t(blk4)];
+    ulong m64_0_cur = ulong(MS[ms_base0 + size_t(blk4)]);
+    ulong m64_1_cur = ulong(MS[ms_base1 + size_t(blk4)]);
     float ws0_cur = WS[ms_base0 + size_t(blk4)];
     float ws1_cur = WS[ms_base1 + size_t(blk4)];
     for (int g0 = 0; g0 < NB4; g0 += 4) {
@@ -4242,8 +4246,8 @@ if constexpr (NB >= 4) {
         const size_t g_nxt1 = ms_base1 + size_t(g0 + 4) + size_t(blk4);
         pw0_nxt = *(const device uint4*)(w_row0 + size_t(g0 + 4) * 128u + w_lane_off);
         pw1_nxt = *(const device uint4*)(w_row1 + size_t(g0 + 4) * 128u + w_lane_off);
-        m64_0_nxt = ((const device ulong*)MS)[g_nxt0];
-        m64_1_nxt = ((const device ulong*)MS)[g_nxt1];
+        m64_0_nxt = ulong(MS[g_nxt0]);
+        m64_1_nxt = ulong(MS[g_nxt1]);
         ws0_nxt = WS[g_nxt0];
         ws1_nxt = WS[g_nxt1];
       }
@@ -4269,8 +4273,8 @@ if constexpr (NB >= 4) {
       if (g_tail < NB) {
         const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
         const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(NB4) * 128u + w_lane_off);
-        const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
-        const ulong m64_1 = ((const device ulong*)MS)[ms_base1 + size_t(g_tail)];
+        const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
+        const ulong m64_1 = ulong(MS[ms_base1 + size_t(g_tail)]);
         const float ws0 = WS[ms_base0 + size_t(g_tail)];
         const float ws1 = WS[ms_base1 + size_t(g_tail)];
         const device XT* xp = x_ptr + size_t(NB4) * 256u + x_lane_off;
@@ -4287,7 +4291,7 @@ if constexpr (NB >= 4) {
     }
   } else {
     uint4 pw_cur = *(const device uint4*)(w_row0 + w_lane_off);
-    ulong m64_cur = ((const device ulong*)MS)[ms_base0 + blk4];
+    ulong m64_cur = ulong(MS[ms_base0 + blk4]);
     float ws_cur = WS[ms_base0 + blk4];
     for (int g0 = 0; g0 < NB4; g0 += 4) {
       uint4 pw_nxt = uint4(0u);
@@ -4296,7 +4300,7 @@ if constexpr (NB >= 4) {
       if (g0 + 4 < NB4) {
         const size_t g_nxt = ms_base0 + size_t(g0 + 4) + size_t(blk4);
         pw_nxt = *(const device uint4*)(w_row0 + size_t(g0 + 4) * 128u + w_lane_off);
-        m64_nxt = ((const device ulong*)MS)[g_nxt];
+        m64_nxt = ulong(MS[g_nxt]);
         ws_nxt = WS[g_nxt];
       }
       const device XT* xp = x_ptr + size_t(g0) * 256u + x_lane_off;
@@ -4311,7 +4315,7 @@ if constexpr (NB >= 4) {
       const int g_tail = NB4 + int(blk4);
       if (g_tail < NB) {
         const uint4 pw = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
-        const ulong m64 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
+        const ulong m64 = ulong(MS[ms_base0 + size_t(g_tail)]);
         const float ws = WS[ms_base0 + size_t(g_tail)];
         const device XT* xp = x_ptr + size_t(NB4) * 256u + x_lane_off;
         const float d0 = h4_dot16_const_f32_dev(pw.xy, uint((m64 >> m_sh0) & 0xFul), xp);
@@ -4326,12 +4330,12 @@ if constexpr (NB >= 4) {
   for (int g = int(half_sg); g < NB; g += 2) {
     const uint k0 = uint(g) * 256u + sub * 16u;
     const uint2 pw0 = *(const device uint2*)(w_row0 + (k0 >> 1));
-    const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g)];
+    const ulong m64_0 = ulong(MS[ms_base0 + size_t(g)]);
     const float ws0 = WS[ms_base0 + size_t(g)];
     const uint m4_0 = uint((m64_0 >> (sub * 4u)) & 0xFul);
     if (has_n1) {
       const uint2 pw1 = *(const device uint2*)(w_row1 + (k0 >> 1));
-      const ulong m64_1 = ((const device ulong*)MS)[ms_base1 + size_t(g)];
+      const ulong m64_1 = ulong(MS[ms_base1 + size_t(g)]);
       const float ws1 = WS[ms_base1 + size_t(g)];
       const uint m4_1 = uint((m64_1 >> (sub * 4u)) & 0xFul);
       float4 x0, x1, x2, x3;
@@ -4484,8 +4488,8 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
       const size_t row1 = row0 + 1u;
       const uint4 pw0 = *(const device uint4*)(W_DN + row0 * 256u + w_lane_off);
       const uint4 pw1 = *(const device uint4*)(W_DN + row1 * 256u + w_lane_off);
-      const ulong m64_0 = ((const device ulong*)MS_DN)[row0 * 2u + g];
-      const ulong m64_1 = ((const device ulong*)MS_DN)[row1 * 2u + g];
+      const ulong m64_0 = ulong(MS_DN[row0 * 2u + g]);
+      const ulong m64_1 = ulong(MS_DN[row1 * 2u + g]);
       const float ws0 = WS_DN[row0 * 2u + g];
       const float ws1 = WS_DN[row1 * 2u + g];
       float4 x0, x1, x2, x3;
@@ -4515,7 +4519,7 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
     float sc_cur = float(SCORES[pair0]);
     const size_t row0 = size_t(ex0) * size_t(K_OUT) + size_t(n0);
     uint4 pw_cur = *(const device uint4*)(W_DN + row0 * 256u + w_lane_off);
-    ulong m64_cur = ((const device ulong*)MS_DN)[row0 * 2u + g];
+    ulong m64_cur = ulong(MS_DN[row0 * 2u + g]);
     float ws_cur = WS_DN[row0 * 2u + g];
 
     for (int t = 0; t < TOPK; t += 2) {
@@ -4529,7 +4533,7 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
         sc_nxt = float(SCORES[pair_n]);
         const size_t row_n = size_t(ex_n) * size_t(K_OUT) + size_t(n0);
         pw_nxt = *(const device uint4*)(W_DN + row_n * 256u + w_lane_off);
-        m64_nxt = ((const device ulong*)MS_DN)[row_n * 2u + g];
+        m64_nxt = ulong(MS_DN[row_n * 2u + g]);
         ws_nxt = WS_DN[row_n * 2u + g];
       }
 
@@ -4575,12 +4579,12 @@ if constexpr (INTER == 512 && (TOPK % 2) == 0 && TOPK > 0) {
     for (int g = int(half_sg); g < NB; g += 2) {
       const uint k0 = uint(g) * 256u + sub * 16u;
       const uint2 pw0 = *(const device uint2*)(w_row0 + (k0 >> 1));
-      const ulong m64_0 = ((const device ulong*)MS_DN)[ms_base0 + size_t(g)];
+      const ulong m64_0 = ulong(MS_DN[ms_base0 + size_t(g)]);
       const float ws0 = WS_DN[ms_base0 + size_t(g)];
       const uint m4_0 = uint((m64_0 >> (sub * 4u)) & 0xFul);
       if (has_n1) {
         const uint2 pw1 = *(const device uint2*)(w_row1 + (k0 >> 1));
-        const ulong m64_1 = ((const device ulong*)MS_DN)[ms_base1 + size_t(g)];
+        const ulong m64_1 = ulong(MS_DN[ms_base1 + size_t(g)]);
         const float ws1 = WS_DN[ms_base1 + size_t(g)];
         const uint m4_1 = uint((m64_1 >> (sub * 4u)) & 0xFul);
         float4 x0, x1, x2, x3;
@@ -4670,7 +4674,7 @@ if constexpr (NB == 2) {
     const size_t row_my = active_row ? (row_idx0 + size_t(half_sg)) : row_idx0;
     const uint4 pw = *(const device uint4*)(W + row_my * 256u + w_off);
     const size_t ms_idx = row_my * 2u + size_t(g);
-    const ulong m64 = ((const device ulong*)MS)[ms_idx];
+    const ulong m64 = ulong(MS[ms_idx]);
     const float ws = WS[ms_idx];
     const uint m0 = uint((m64 >> m_sh0) & 0xFul);
     const uint m1 = uint((m64 >> m_sh1) & 0xFul);
@@ -4754,8 +4758,8 @@ if constexpr (NB >= 4) {
         const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
         const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
         const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(g0) * 128u + w_lane_off);
-        const ulong m64_0 = ((const device ulong*)MS)[g_idx0];
-        const ulong m64_1 = ((const device ulong*)MS)[g_idx1];
+        const ulong m64_0 = ulong(MS[g_idx0]);
+        const ulong m64_1 = ulong(MS[g_idx1]);
         const float ws0 = WS[g_idx0];
         const float ws1 = WS[g_idx1];
         const device XT* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
@@ -4774,8 +4778,8 @@ if constexpr (NB >= 4) {
         if (g_tail < NB) {
           const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
           const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(NB4) * 128u + w_lane_off);
-          const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
-          const ulong m64_1 = ((const device ulong*)MS)[ms_base1 + size_t(g_tail)];
+          const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
+          const ulong m64_1 = ulong(MS[ms_base1 + size_t(g_tail)]);
           const float ws0 = WS[ms_base0 + size_t(g_tail)];
           const float ws1 = WS[ms_base1 + size_t(g_tail)];
           const device XT* xp = x_ptr0 + size_t(NB4) * 256u + x_lane_off;
@@ -4794,7 +4798,7 @@ if constexpr (NB >= 4) {
       for (int g0 = 0; g0 < NB4; g0 += 4) {
         const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
         const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
-        const ulong m64_0 = ((const device ulong*)MS)[g_idx0];
+        const ulong m64_0 = ulong(MS[g_idx0]);
         const float ws0 = WS[g_idx0];
         const device XT* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
         float4 x0, x1, x2, x3;
@@ -4808,7 +4812,7 @@ if constexpr (NB >= 4) {
         const int g_tail = NB4 + int(blk4);
         if (g_tail < NB) {
           const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
-          const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
+          const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
           const float ws0 = WS[ms_base0 + size_t(g_tail)];
           const device XT* xp = x_ptr0 + size_t(NB4) * 256u + x_lane_off;
           float4 x0, x1, x2, x3;
@@ -4838,8 +4842,8 @@ if constexpr (NB >= 4) {
     do {                                                                                    \
       const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);       \
       const uint4 pw1 = *(const device uint4*)(w_row1 + (W_BYTE_OFF_) + w_lane_off);       \
-      const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + (MS_OFF_)];                  \
-      const ulong m64_1 = ((const device ulong*)MS)[ms_base1 + (MS_OFF_)];                  \
+      const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                  \
+      const ulong m64_1 = ulong(MS[ms_base1 + (MS_OFF_)]);                  \
       const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
       const float ws1 = WS[ms_base1 + (MS_OFF_)];                                           \
       const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);                                      \
@@ -4906,7 +4910,7 @@ if constexpr (NB >= 4) {
 #define H4_M17_8PAIR_N1_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                \
     do {                                                                                    \
       const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);       \
-      const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + (MS_OFF_)];                  \
+      const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                  \
       const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
       const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);                                      \
       const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);                                      \
@@ -5072,8 +5076,8 @@ if constexpr (NB >= 4) {
           const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
           const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
           const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(g0) * 128u + w_lane_off);
-          const ulong m64_0 = ((const device ulong*)MS)[g_idx0];
-          const ulong m64_1 = ((const device ulong*)MS)[g_idx1];
+          const ulong m64_0 = ulong(MS[g_idx0]);
+          const ulong m64_1 = ulong(MS[g_idx1]);
           const float ws0 = WS[g_idx0];
           const float ws1 = WS[g_idx1];
           const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
@@ -5137,8 +5141,8 @@ if constexpr (NB >= 4) {
           if (g_tail < NB) {
             const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
             const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(NB4) * 128u + w_lane_off);
-            const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
-            const ulong m64_1 = ((const device ulong*)MS)[ms_base1 + size_t(g_tail)];
+            const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
+            const ulong m64_1 = ulong(MS[ms_base1 + size_t(g_tail)]);
             const float ws0 = WS[ms_base0 + size_t(g_tail)];
             const float ws1 = WS[ms_base1 + size_t(g_tail)];
             const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
@@ -5202,7 +5206,7 @@ if constexpr (NB >= 4) {
         for (int g0 = 0; g0 < NB4; g0 += 4) {
           const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
           const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
-          const ulong m64_0 = ((const device ulong*)MS)[g_idx0];
+          const ulong m64_0 = ulong(MS[g_idx0]);
           const float ws0 = WS[g_idx0];
           const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
           const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);
@@ -5220,7 +5224,7 @@ if constexpr (NB >= 4) {
           const int g_tail = NB4 + int(blk4);
           if (g_tail < NB) {
             const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
-            const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g_tail)];
+            const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
             const float ws0 = WS[ms_base0 + size_t(g_tail)];
             const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);
             const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);
@@ -5296,8 +5300,8 @@ if constexpr (NB >= 4) {
       const uint k0 = uint(g) * 256u + sub * 16u;
       const uint2 pw0 = *(const device uint2*)(w_row0 + (k0 >> 1));
       const uint2 pw1 = has_n1 ? *(const device uint2*)(w_row1 + (k0 >> 1)) : uint2(0u);
-      const ulong m64_0 = ((const device ulong*)MS)[ms_base0 + size_t(g)];
-      const ulong m64_1 = has_n1 ? ((const device ulong*)MS)[ms_base1 + size_t(g)] : 0ul;
+      const ulong m64_0 = ulong(MS[ms_base0 + size_t(g)]);
+      const ulong m64_1 = has_n1 ? ulong(MS[ms_base1 + size_t(g)]) : 0ul;
       const float ws0 = WS[ms_base0 + size_t(g)];
       const float ws1 = has_n1 ? WS[ms_base1 + size_t(g)] : 0.0f;
       const uint m4_0 = uint((m64_0 >> (sub * 4u)) & 0xFul);

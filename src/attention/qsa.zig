@@ -3092,20 +3092,29 @@ fn storePreQuantBuffers(
     try mlx.check(mlx.mlx_zeros(&p_ks, &[_]c_int{ 1, hkv, use_cap, 4 }, 4, .float32, s));
 
     var u_kq = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(u_kq);
+    errdefer if (u_kq.ctx != null) {
+        _ = mlx.mlx_array_free(u_kq);
+    };
     var u_vq = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(u_vq);
+    errdefer if (u_vq.ctx != null) {
+        _ = mlx.mlx_array_free(u_vq);
+    };
     var u_ks = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(u_ks);
+    errdefer if (u_ks.ctx != null) {
+        _ = mlx.mlx_array_free(u_ks);
+    };
     try mlx.check(mlx.mlx_slice_update(&u_kq, p_kq, kq4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
     _ = mlx.mlx_array_free(p_kq);
     p_kq = u_kq;
+    u_kq = .{ .ctx = null };
     try mlx.check(mlx.mlx_slice_update(&u_vq, p_vq, vq4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
     _ = mlx.mlx_array_free(p_vq);
     p_vq = u_vq;
+    u_vq = .{ .ctx = null };
     try mlx.check(mlx.mlx_slice_update(&u_ks, p_ks, ks4, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 4 }, 4, &st4, 4, s));
     _ = mlx.mlx_array_free(p_ks);
     p_ks = u_ks;
+    u_ks = .{ .ctx = null };
     _ = mlx.mlx_array_free(kq4);
     _ = mlx.mlx_array_free(vq4);
     _ = mlx.mlx_array_free(ks4);
@@ -3201,11 +3210,17 @@ fn prepKvStatsAndQuantI8CachedOpt(
             if (n_blk_tot > cache.cap_blk) {
                 const next_cap: c_int = @max(cache.cap_blk * 2, n_blk_tot + 1024);
                 var n_kq = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(n_kq);
+                errdefer if (n_kq.ctx != null) {
+                    _ = mlx.mlx_array_free(n_kq);
+                };
                 var n_vq = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(n_vq);
+                errdefer if (n_vq.ctx != null) {
+                    _ = mlx.mlx_array_free(n_vq);
+                };
                 var n_ks = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(n_ks);
+                errdefer if (n_ks.ctx != null) {
+                    _ = mlx.mlx_array_free(n_ks);
+                };
                 try mlx.check(mlx.mlx_zeros(&n_kq, &[_]c_int{ 1, hkv, next_cap, 1024 }, 4, .int8, s));
                 try mlx.check(mlx.mlx_zeros(&n_vq, &[_]c_int{ 1, hkv, next_cap, 1024 }, 4, .int8, s));
                 try mlx.check(mlx.mlx_zeros(&n_ks, &[_]c_int{ 1, hkv, next_cap, 4 }, 4, .float32, s));
@@ -3220,27 +3235,39 @@ fn prepKvStatsAndQuantI8CachedOpt(
                     try mlx.check(mlx.mlx_slice(&ovq, cache.vq_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
                     try mlx.check(mlx.mlx_slice(&oks, cache.ks_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 4 }, 4, &st4, 4, s));
                     var u_kq = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(u_kq);
+                    errdefer if (u_kq.ctx != null) {
+                        _ = mlx.mlx_array_free(u_kq);
+                    };
                     var u_vq = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(u_vq);
+                    errdefer if (u_vq.ctx != null) {
+                        _ = mlx.mlx_array_free(u_vq);
+                    };
                     var u_ks = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(u_ks);
+                    errdefer if (u_ks.ctx != null) {
+                        _ = mlx.mlx_array_free(u_ks);
+                    };
                     try mlx.check(mlx.mlx_slice_update(&u_kq, n_kq, okq, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
                     _ = mlx.mlx_array_free(n_kq);
                     n_kq = u_kq;
+                    u_kq = .{ .ctx = null };
                     try mlx.check(mlx.mlx_slice_update(&u_vq, n_vq, ovq, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 1024 }, 4, &st4, 4, s));
                     _ = mlx.mlx_array_free(n_vq);
                     n_vq = u_vq;
+                    u_vq = .{ .ctx = null };
                     try mlx.check(mlx.mlx_slice_update(&u_ks, n_ks, oks, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, start_blk, 4 }, 4, &st4, 4, s));
                     _ = mlx.mlx_array_free(n_ks);
                     n_ks = u_ks;
+                    u_ks = .{ .ctx = null };
                 }
                 _ = mlx.mlx_array_free(cache.kq_buf);
                 _ = mlx.mlx_array_free(cache.vq_buf);
                 _ = mlx.mlx_array_free(cache.ks_buf);
                 cache.kq_buf = n_kq;
+                n_kq = .{ .ctx = null };
                 cache.vq_buf = n_vq;
+                n_vq = .{ .ctx = null };
                 cache.ks_buf = n_ks;
+                n_ks = .{ .ctx = null };
                 cache.cap_blk = next_cap;
             }
             const q_new = try prepKvQuantWithStats(k_new, v_new, cache.k_mu, cache.vm, hkv, new_len, true, blk_kv_vec, q_dt, s);
@@ -3260,20 +3287,29 @@ fn prepKvStatsAndQuantI8CachedOpt(
             try mlx.check(mlx.mlx_reshape(&ks4, q_new.k_s, &[_]c_int{ 1, hkv, n_blk_new, 4 }, 4, s));
 
             var up_kq = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(up_kq);
+            errdefer if (up_kq.ctx != null) {
+                _ = mlx.mlx_array_free(up_kq);
+            };
             var up_vq = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(up_vq);
+            errdefer if (up_vq.ctx != null) {
+                _ = mlx.mlx_array_free(up_vq);
+            };
             var up_ks = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(up_ks);
+            errdefer if (up_ks.ctx != null) {
+                _ = mlx.mlx_array_free(up_ks);
+            };
             try mlx.check(mlx.mlx_slice_update(&up_kq, cache.kq_buf, kq4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
             _ = mlx.mlx_array_free(cache.kq_buf);
             cache.kq_buf = up_kq;
+            up_kq = .{ .ctx = null };
             try mlx.check(mlx.mlx_slice_update(&up_vq, cache.vq_buf, vq4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 1024 }, 4, &st4, 4, s));
             _ = mlx.mlx_array_free(cache.vq_buf);
             cache.vq_buf = up_vq;
+            up_vq = .{ .ctx = null };
             try mlx.check(mlx.mlx_slice_update(&up_ks, cache.ks_buf, ks4, &[_]c_int{ 0, 0, start_blk, 0 }, 4, &[_]c_int{ 1, hkv, n_blk_tot, 4 }, 4, &st4, 4, s));
             _ = mlx.mlx_array_free(cache.ks_buf);
             cache.ks_buf = up_ks;
+            up_ks = .{ .ctx = null };
             cache.kv_len = kv_len;
 
             return .{
@@ -3287,10 +3323,13 @@ fn prepKvStatsAndQuantI8CachedOpt(
             for (0..stat_elems) |si| {
                 cache.vm_host[si] = @max(cache.vm_host[si], nvmp[si] * 1.1);
             }
-            const next_vm = mlx.mlx_array_new_data(&cache.vm_host, &[_]c_int{ 1, hkv, QSA_HEAD_DIM }, 3, .float32);
-            errdefer _ = mlx.mlx_array_free(next_vm);
+            var next_vm = mlx.mlx_array_new_data(&cache.vm_host, &[_]c_int{ 1, hkv, QSA_HEAD_DIM }, 3, .float32);
+            errdefer if (next_vm.ctx != null) {
+                _ = mlx.mlx_array_free(next_vm);
+            };
             _ = mlx.mlx_array_free(cache.vm);
             cache.vm = next_vm;
+            next_vm = .{ .ctx = null };
 
             const full_q = try prepKvQuantWithStats(k, v, cache.k_mu, cache.vm, hkv, kv_len, true, blk_kv_vec, q_dt, s);
             defer {
@@ -3312,10 +3351,14 @@ fn prepKvStatsAndQuantI8CachedOpt(
     }
 
     cache.deinit();
-    const st = try prepKvStatsOnly(k, v, hkv, kv_len, q_dt, s);
+    var st = try prepKvStatsOnly(k, v, hkv, kv_len, q_dt, s);
     errdefer {
-        _ = mlx.mlx_array_free(st.k_mu);
-        _ = mlx.mlx_array_free(st.vm);
+        if (st.k_mu.ctx != null) {
+            _ = mlx.mlx_array_free(st.k_mu);
+        }
+        if (st.vm.ctx != null) {
+            _ = mlx.mlx_array_free(st.vm);
+        }
     }
     const qres = try prepKvQuantWithStats(k, v, st.k_mu, st.vm, hkv, kv_len, true, blk_kv_vec, q_dt, s);
     defer {
@@ -3328,7 +3371,9 @@ fn prepKvStatsAndQuantI8CachedOpt(
     try storePreQuantBuffers(cache, qres, hkv, kv_len, n_blk_tot, init_cap_blk, s);
 
     cache.k_mu = st.k_mu;
+    st.k_mu = .{ .ctx = null };
     cache.vm = st.vm;
+    st.vm = .{ .ctx = null };
     cache.vm_host_valid = false;
     cache.hkv = hkv;
     cache.blk_kv = true;

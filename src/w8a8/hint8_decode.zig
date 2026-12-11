@@ -78,8 +78,7 @@ const SRC_STEP11: [*:0]const u8 = "#define HINT8_STEP 11\n#define IS_ROW_MODE 0\
 const SRC_STEP12: [*:0]const u8 = "#define HINT8_STEP 12\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP13: [*:0]const u8 = "#define HINT8_STEP 13\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP14: [*:0]const u8 = "#define HINT8_STEP 14\n#define IS_ROW_MODE 0\n" ++ SOURCE;
-const SRC_STEP15_LSE: [*:0]const u8 = "#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n" ++ SOURCE;
-const SRC_STEP15_NOLSE: [*:0]const u8 = "#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n#define NEED_LSE 0\n" ++ SOURCE;
+const SRC_STEP15: [*:0]const u8 = "#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP16: [*:0]const u8 = "#define HINT8_STEP 16\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_STEP17_BLK_LSE: [*:0]const u8 = "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n" ++ SOURCE;
 const SRC_STEP17_ROW_LSE: [*:0]const u8 = "#define HINT8_STEP 17\n#define IS_ROW_MODE 1\n#define NEED_LSE 1\n" ++ SOURCE;
@@ -133,7 +132,7 @@ var q4_bmax_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q4_topk_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q4_topk_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hint8_to_q2_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var q2_top32_gemv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var q2_top32_gemv_kernels: [24]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_fast_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q2_top32_rerank_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var swiglu_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -458,18 +457,36 @@ fn hint8ToQ2Kernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn q2Top32GemvKernel(need_lse: bool) !mlx.mlx_fast_metal_kernel {
+fn q2Top32GemvKernel(need_lse: bool, top_k_p1_is_1: bool, stage_x: u8, sum64_tg: bool) !mlx.mlx_fast_metal_kernel {
+    if (stage_x > 2) return error.TurboNaxBadShape;
+    const eff_k1 = !need_lse and top_k_p1_is_1;
+    const slot_idx: usize = (((@as(usize, @intFromBool(need_lse)) * 2 + @as(usize, @intFromBool(eff_k1))) * 3) + @as(usize, stage_x)) * 2 + @as(usize, @intFromBool(sum64_tg));
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &q2_top32_gemv_kernels[@intFromBool(need_lse)];
+    const slot = &q2_top32_gemv_kernels[slot_idx];
     if (slot.*) |kern| return kern;
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "tnx_q2_g64_gemv_top32_lse{d}_k1{d}_sx{d}_sg{d}",
+        .{ @intFromBool(need_lse), @intFromBool(eff_k1), stage_x, @intFromBool(sum64_tg) },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
+    const hdr = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n#define STAGE_X {d}\n#define SUM64_TG {d}\n",
+        .{ @intFromBool(need_lse), @intFromBool(eff_k1), stage_x, @intFromBool(sum64_tg) },
+        0,
+    );
+    defer std.heap.c_allocator.free(hdr);
     const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
     const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
-    const kern = try newKernel(
-        if (need_lse) "tnx_q2_g64_gemv_top32_lse" else "tnx_q2_g64_gemv_top32_nolse",
+    const kern = try newKernelWithHeader(
+        kname.ptr,
         &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" },
         if (need_lse) &outs_lse else &outs_nolse,
-        if (need_lse) SRC_STEP15_LSE else SRC_STEP15_NOLSE,
+        SRC_STEP15,
+        hdr.ptr,
     );
     slot.* = kern;
     return kern;
@@ -1292,6 +1309,29 @@ pub fn q2Pass1ScanWithStageX(
     s: mlx.mlx_stream,
 ) !Q2Pass1Out {
     const xs = mlx.getShape(x);
+    if (xs.len != 2) return error.TurboNaxBadShape;
+    const m = xs[0];
+    const k = xs[1];
+    const stage_x = q2StageXMode(m, k, stage_x_mode_override);
+    const sum64_tg = (k <= 2048);
+    return q2Pass1ScanImpl(x, q2_w, q2_s, q2_b, out_dt, vocab, top_k_p1_in, need_lse, suppress_mask_opt, stage_x, sum64_tg, s);
+}
+
+fn q2Pass1ScanImpl(
+    x: mlx.mlx_array,
+    q2_w: mlx.mlx_array,
+    q2_s: mlx.mlx_array,
+    q2_b: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    vocab: c_int,
+    top_k_p1_in: ?c_int,
+    need_lse: bool,
+    suppress_mask_opt: ?mlx.mlx_array,
+    stage_x: u8,
+    sum64_tg: bool,
+    s: mlx.mlx_stream,
+) !Q2Pass1Out {
+    const xs = mlx.getShape(x);
     const wqs = mlx.getShape(q2_w);
     const wss = mlx.getShape(q2_s);
     const wbs = mlx.getShape(q2_b);
@@ -1299,6 +1339,8 @@ pub fn q2Pass1ScanWithStageX(
     const m = xs[0];
     const k = xs[1];
     if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    if (stage_x > 2 or (stage_x == 1 and (m > 7 or k > 2048)) or (stage_x == 2 and (m > 8 or k > 2048))) return error.TurboNaxBadShape;
+    if (sum64_tg and k > 2048) return error.TurboNaxBadShape;
     if (wqs[1] != @divExact(k, 4) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64) or wbs[0] != wqs[0] or wbs[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
     if (vocab < 1 or vocab > wqs[0]) return error.TurboNaxBadShape;
     if (top_k_p1_in) |tk| {
@@ -1324,12 +1366,11 @@ pub fn q2Pass1ScanWithStageX(
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
     const top_k_p1: c_int = top_k_p1_in orelse if (num_tgs >= 8) 4 else 32;
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
-    const stage_x = q2StageXMode(m, k, stage_x_mode_override);
-    const sum64_tg = (k <= 2048);
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
+    const top_k_p1_is_1 = (top_k_p1 == 1 and !need_lse);
 
-    const kern1 = try q2Top32GemvKernel(need_lse);
+    const kern1 = try q2Top32GemvKernel(need_lse, top_k_p1_is_1, stage_x, sum64_tg);
     const key1 = TopKQ2CfgKey{
         .m = m,
         .vocab = vocab,
@@ -1353,7 +1394,7 @@ pub fn q2Pass1ScanWithStageX(
         }
         const osh_k = [_]c_int{ m, num_tgs, top_k_p1 };
         const osh_s = [_]c_int{ m, num_tgs };
-        const osh_v = if (top_k_p1 == 1 and !need_lse) osh_s[0..2] else osh_k[0..3];
+        const osh_v = if (top_k_p1_is_1) osh_s[0..2] else osh_k[0..3];
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, osh_v.ptr, osh_v.len, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, osh_v.ptr, osh_v.len, .int32));
         if (need_lse) {
@@ -1367,8 +1408,6 @@ pub fn q2Pass1ScanWithStageX(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "VOCAB", vocab));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NUM_TGS", num_tgs));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOP_K_P1", top_k_p1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "STAGE_X", @as(c_int, stage_x)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SUM64_TG", @intFromBool(sum64_tg)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SOFTCAP_BITS", @bitCast(cap_bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SOFTCAP_BITS", @bitCast(inv_cap_bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", xrot_dt));
@@ -2367,4 +2406,217 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;
+}
+
+fn cosineF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const fa: f64 = av;
+        const fb: f64 = bv;
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    return dot / (@sqrt(na * nb) + 1e-30);
+}
+
+fn evalQ2Pass1Out(p: *const Q2Pass1Out, need_lse: bool) !void {
+    var buf: [4]mlx.mlx_array = .{ p.out_v, p.out_i, p.out_max, p.out_sum };
+    const n_arr: usize = if (need_lse) 4 else 2;
+    const ev = mlx.mlx_vector_array_new_data(&buf, n_arr);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+}
+
+fn checkQ2Pass1Parity(
+    ref: *const Q2Pass1Out,
+    got: *const Q2Pass1Out,
+    need_lse: bool,
+    exact_ids: bool,
+    label: []const u8,
+) !bool {
+    try evalQ2Pass1Out(ref, need_lse);
+    try evalQ2Pass1Out(got, need_lse);
+    const n_ms: usize = @intCast(@as(i64, ref.m) * @as(i64, ref.num_tgs));
+    const n_vi: usize = if (ref.top_k_p1 == 1 and !need_lse)
+        n_ms
+    else
+        @intCast(@as(i64, ref.m) * @as(i64, ref.num_tgs) * @as(i64, ref.top_k_p1));
+    const rv = (mlx.mlx_array_data_float32(ref.out_v) orelse return error.NoHostData)[0..n_vi];
+    const gv = (mlx.mlx_array_data_float32(got.out_v) orelse return error.NoHostData)[0..n_vi];
+    const ri = (mlx.mlx_array_data_int32(ref.out_i) orelse return error.NoHostData)[0..n_vi];
+    const gi = (mlx.mlx_array_data_int32(got.out_i) orelse return error.NoHostData)[0..n_vi];
+
+    for (rv, gv) |r_val, g_val| {
+        if (!std.math.isFinite(r_val) or !std.math.isFinite(g_val)) {
+            std.debug.print("[hint8_decode] {s}: non-finite out_v\n", .{label});
+            return false;
+        }
+    }
+    const cos_v = cosineF32(rv, gv);
+    var id_diffs: usize = 0;
+    for (ri, gi) |r_id, g_id| {
+        if (r_id != g_id) id_diffs += 1;
+    }
+    var cos_max: f64 = 1.0;
+    var cos_sum: f64 = 1.0;
+    var cos_lse: f64 = 1.0;
+    var max_abs_lse: f64 = 0.0;
+    var max_rel_lse: f64 = 0.0;
+    if (need_lse) {
+        const rm = (mlx.mlx_array_data_float32(ref.out_max) orelse return error.NoHostData)[0..n_ms];
+        const gm = (mlx.mlx_array_data_float32(got.out_max) orelse return error.NoHostData)[0..n_ms];
+        const rs = (mlx.mlx_array_data_float32(ref.out_sum) orelse return error.NoHostData)[0..n_ms];
+        const gs = (mlx.mlx_array_data_float32(got.out_sum) orelse return error.NoHostData)[0..n_ms];
+        cos_max = cosineF32(rm, gm);
+        cos_sum = cosineF32(rs, gs);
+        const alloc = std.heap.c_allocator;
+        const lse_r = try alloc.alloc(f32, n_ms);
+        defer alloc.free(lse_r);
+        const lse_g = try alloc.alloc(f32, n_ms);
+        defer alloc.free(lse_g);
+        for (0..n_ms) |i| {
+            const lr: f32 = rm[i] + @log(rs[i]);
+            const lg: f32 = gm[i] + @log(gs[i]);
+            lse_r[i] = lr;
+            lse_g[i] = lg;
+            const diff = @abs(@as(f64, lr) - @as(f64, lg));
+            max_abs_lse = @max(max_abs_lse, diff);
+            max_rel_lse = @max(max_rel_lse, diff / @max(1.0, @abs(@as(f64, lr))));
+        }
+        cos_lse = cosineF32(lse_r, lse_g);
+    }
+    const ok = std.math.isFinite(cos_v) and cos_v >= 0.99999 and
+        std.math.isFinite(cos_max) and cos_max >= 0.99999 and
+        std.math.isFinite(cos_lse) and cos_lse >= 0.99999 and
+        std.math.isFinite(max_rel_lse) and max_rel_lse <= 1e-2 and
+        (!exact_ids or (std.math.isFinite(cos_sum) and cos_sum >= 0.99999 and
+            std.math.isFinite(max_abs_lse) and max_abs_lse <= 1e-4 and id_diffs == 0));
+    if (!ok) {
+        std.debug.print(
+            "[hint8_decode] {s} FAIL: cos_v={d:.7} cos_max={d:.7} cos_sum={d:.7} cos_lse={d:.7} max_abs_lse={e:.3} max_rel_lse={e:.3} id_diffs={d}/{d}\n",
+            .{ label, cos_v, cos_max, cos_sum, cos_lse, max_abs_lse, max_rel_lse, id_diffs, n_vi },
+        );
+    }
+    return ok;
+}
+
+/// Parity regression test for `q2Pass1Scan` / `q2Pass1ScanWithStageX` (`HINT8_STEP == 15`)
+/// across `stage_x={0,1,2}`, `need_lse={false,true}`, `top_k_p1={1,4}`, `sum64_tg`, and `k={2048,2560}`.
+pub fn runBugfixQ2StageXParity(s: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    const vocab: usize = 1000;
+    var all_ok = true;
+
+    for ([_]usize{ 2048, 2560 }) |k_cnt| {
+        const nb = k_cnt / 256;
+        const wq_buf = try alloc.alloc(i8, vocab * k_cnt);
+        defer alloc.free(wq_buf);
+        const ws_buf = try alloc.alloc(f32, nb * vocab);
+        defer alloc.free(ws_buf);
+
+        var prng = std.Random.DefaultPrng.init(0xD15EA5E0 + k_cnt);
+        prng.fill(std.mem.sliceAsBytes(wq_buf));
+        const rng = prng.random();
+        for (ws_buf) |*wv| wv.* = 0.005 + 0.015 * rng.float(f32);
+
+        const h8_q = mlx.mlx_array_new_data(wq_buf.ptr, &[_]c_int{ @intCast(vocab), @intCast(k_cnt) }, 2, .int8);
+        defer _ = mlx.mlx_array_free(h8_q);
+        const h8_s = mlx.mlx_array_new_data(ws_buf.ptr, &[_]c_int{ @intCast(nb), @intCast(vocab) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(h8_s);
+        const ev_w = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ h8_q, h8_s }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev_w);
+        try mlx.check(mlx.mlx_eval(ev_w));
+
+        var q2w = try quantizeHint8ToQ2G64(h8_q, h8_s, s);
+        defer q2w.deinit();
+        const ev_q2 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ q2w.q, q2w.s, q2w.b }, 3);
+        defer _ = mlx.mlx_vector_array_free(ev_q2);
+        try mlx.check(mlx.mlx_eval(ev_q2));
+
+        const m_cases: []const usize = if (k_cnt == 2048) &[_]usize{ 1, 4, 8 } else &[_]usize{4};
+        for (m_cases) |m_cnt| {
+            const x_buf = try alloc.alloc(f32, m_cnt * k_cnt);
+            defer alloc.free(x_buf);
+            for (x_buf) |*xv| xv.* = rng.floatNorm(f32) * 0.3;
+            const x_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_cnt), @intCast(k_cnt) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(x_f32);
+            var x_bf16 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_bf16);
+            try mlx.check(mlx.mlx_astype(&x_bf16, x_f32, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(x_bf16));
+
+            for ([_]bool{ false, true }) |need_lse| {
+                for ([_]c_int{ 1, 4 }) |top_k_p1| {
+                    var ref_p1 = try q2Pass1ScanImpl(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, 0, false, s);
+                    defer ref_p1.deinit();
+
+                    if (k_cnt == 2048) {
+                        var ref_sg = try q2Pass1ScanImpl(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, 0, true, s);
+                        defer ref_sg.deinit();
+                        all_ok = (try checkQ2Pass1Parity(&ref_p1, &ref_sg, need_lse, false, "k=2048 sx=0 sum64=1 vs 0")) and all_ok;
+
+                        if (m_cnt == 1) {
+                            for ([_]u8{ 1, 2 }) |sx_val| {
+                                for ([_]bool{ false, true }) |sg_val| {
+                                    var got_p1 = try q2Pass1ScanImpl(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, sx_val, sg_val, s);
+                                    defer got_p1.deinit();
+                                    const base_ref: *const Q2Pass1Out = if (sg_val) &ref_sg else &ref_p1;
+                                    all_ok = (try checkQ2Pass1Parity(base_ref, &got_p1, need_lse, true, "m=1 explicit stage_x")) and all_ok;
+                                }
+                            }
+                            var sx_def = try q2Pass1ScanWithStageX(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, null, s);
+                            defer sx_def.deinit();
+                            all_ok = (try checkQ2Pass1Parity(&ref_sg, &sx_def, need_lse, true, "m=1 q2Pass1ScanWithStageX")) and all_ok;
+                        } else {
+                            const sx_modes: []const u8 = if (m_cnt == 4) &[_]u8{ 0, 1, 2 } else &[_]u8{ 0, 2 };
+                            for (sx_modes) |sx_m| {
+                                var got_sx = try q2Pass1ScanWithStageX(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, sx_m, s);
+                                defer got_sx.deinit();
+                                all_ok = (try checkQ2Pass1Parity(&ref_sg, &got_sx, need_lse, true, "m=4/8 q2Pass1ScanWithStageX")) and all_ok;
+                            }
+                        }
+                    } else {
+                        var got_k2560 = try q2Pass1ScanWithStageX(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), top_k_p1, need_lse, null, null, s);
+                        defer got_k2560.deinit();
+                        all_ok = (try checkQ2Pass1Parity(&ref_p1, &got_k2560, need_lse, true, "k=2560 q2Pass1ScanWithStageX")) and all_ok;
+                    }
+                }
+            }
+
+            const fast_ids = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), null, s);
+            defer _ = mlx.mlx_array_free(fast_ids);
+            var ref_arg = try q2Pass1ScanImpl(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), 1, false, null, 0, k_cnt <= 2048, s);
+            defer ref_arg.deinit();
+            try evalQ2Pass1Out(&ref_arg, false);
+            try mlx.check(mlx.mlx_array_eval(fast_ids));
+            const fid_p = (mlx.mlx_array_data_int32(fast_ids) orelse return error.NoHostData)[0..m_cnt];
+            const n_tgs: usize = @intCast(ref_arg.num_tgs);
+            const rv_a = (mlx.mlx_array_data_float32(ref_arg.out_v) orelse return error.NoHostData)[0 .. m_cnt * n_tgs];
+            const ri_a = (mlx.mlx_array_data_int32(ref_arg.out_i) orelse return error.NoHostData)[0 .. m_cnt * n_tgs];
+            for (0..m_cnt) |row_i| {
+                var bv: f32 = -std.math.inf(f32);
+                var bi: i32 = @intCast(vocab);
+                for (0..n_tgs) |tg_i| {
+                    const idx = row_i * n_tgs + tg_i;
+                    const fv = rv_a[idx];
+                    const iv = ri_a[idx];
+                    if (fv > bv or (fv == bv and iv < bi)) {
+                        bv = fv;
+                        bi = iv;
+                    }
+                }
+                if (fid_p[row_i] != bi) {
+                    all_ok = false;
+                    std.debug.print("[hint8_decode] greedyArgmaxQ2G64Fast mismatch k={d} m={d} row={d}: ref={d} got={d}\n", .{ k_cnt, m_cnt, row_i, bi, fid_p[row_i] });
+                }
+            }
+        }
+    }
+    std.debug.print("gpu-nax hint8_decode: bugfix Q2 STAGE_X / SUM64_TG / TOP_K_P1_IS_1 parity -> {s}\n", .{
+        if (all_ok) "ok" else "FAIL",
+    });
+    if (!all_ok) return error.ParityTestFailed;
 }

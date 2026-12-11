@@ -2120,7 +2120,7 @@ for (int r = 0; r < TOPK; ++r) {
   const uint win = simd_min((lv[0] == best && uint(li[0]) == best_idu) ? lane : 64u);
   if (lane == 0u) {
     const size_t out_at = size_t(m) * size_t(TOPK) + size_t(r);
-    top_ids[out_at] = int(best_idu);
+    top_ids[out_at] = (best > -INFINITY && gm > -INFINITY && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
     top_lps[out_at] = (best > -INFINITY && gm > -INFINITY) ? (best - lse) : -INFINITY;
   }
   if (lane == win) {
@@ -2215,6 +2215,9 @@ for (int q = 0; q < 4; ++q) {
 #ifndef NEED_LSE
 #define NEED_LSE 1
 #endif
+#ifndef TOP_K_P1_IS_1
+#define TOP_K_P1_IS_1 0
+#endif
 #ifndef STAGE_X
 #define STAGE_X 0
 #endif
@@ -2260,7 +2263,9 @@ threadgroup float x_sum64[BM * 32];
   const int sub = int(tid & 7u);
   const bool valid_k = (k_base < K);
   for (int m = 0; m < BM; ++m) {
+#if SUM64_TG != 0
     float s8 = 0.0f;
+#endif
     if (valid_k) {
       const device vec<XT, 4>* xr = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + size_t(k_base));
       const half4 x0 = half4(xr[0]);
@@ -2307,7 +2312,7 @@ const half4 q2_bias_h = half4(1024.0h);
     (h3_) = as_type<half4>(a3_ | q2_mask_h) - q2_bias_h;                                  \
   } while (0)
 
-#if NEED_LSE == 0 && TOP_K_P1 == 1
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
 threadgroup float tg_v[BM * NSG];
 threadgroup int tg_i[BM * NSG];
 float best_v[BM];
@@ -2316,28 +2321,6 @@ int best_i[BM];
 for (int m = 0; m < BM; ++m) {
   best_v[m] = -INFINITY;
   best_i[m] = VOCAB;
-}
-#elif NEED_LSE == 0
-threadgroup float tg_v[BM * ROWS_PASS];
-threadgroup int tg_i[BM * ROWS_PASS];
-constexpr int M_SLOTS = (BM + NSG - 1) / NSG;
-float best_v0[BM];
-float best_v1[BM];
-int best_i0[BM];
-int best_i1[BM];
-#pragma clang loop unroll(full)
-for (int m = 0; m < BM; ++m) {
-  best_v0[m] = -INFINITY;
-  best_v1[m] = -INFINITY;
-  best_i0[m] = VOCAB;
-  best_i1[m] = VOCAB;
-}
-float top_v[M_SLOTS];
-int top_i[M_SLOTS];
-#pragma clang loop unroll(full)
-for (int ms = 0; ms < M_SLOTS; ++ms) {
-  top_v[ms] = -INFINITY;
-  top_i[ms] = VOCAB;
 }
 #else
 threadgroup float tg_v[BM * ROWS_PASS];
@@ -2496,7 +2479,7 @@ for (int p = 0; p < N_PASSES; ++p) {
   }
   const bool active = (lk == 0) && live_n && !masked;
 
-#if NEED_LSE == 0 && TOP_K_P1 == 1
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
   if (lk == 0) {
 #pragma clang loop unroll(full)
     for (int m = 0; m < BM; ++m) {
@@ -2507,27 +2490,6 @@ for (int p = 0; p < N_PASSES; ++p) {
           if (cval > best_v[m] || (cval == best_v[m] && n < best_i[m])) {
             best_v[m] = cval;
             best_i[m] = n;
-          }
-        }
-      }
-    }
-  }
-#elif NEED_LSE == 0
-  if (lk == 0) {
-#pragma clang loop unroll(full)
-    for (int m = 0; m < BM; ++m) {
-      if (active) {
-        const float raw_v = float(TY(acc[m]));
-        const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
-        if (!isnan(cval) && cval != -INFINITY) {
-          if (cval > best_v0[m] || (cval == best_v0[m] && n < best_i0[m])) {
-            best_v1[m] = best_v0[m];
-            best_i1[m] = best_i0[m];
-            best_v0[m] = cval;
-            best_i0[m] = n;
-          } else if (cval > best_v1[m] || (cval == best_v1[m] && n < best_i1[m])) {
-            best_v1[m] = cval;
-            best_i1[m] = n;
           }
         }
       }
@@ -2615,7 +2577,7 @@ for (int p = 0; p < N_PASSES; ++p) {
 }
 #undef Q2_DECODE16
 
-#if NEED_LSE == 0 && TOP_K_P1 == 1
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
 #pragma clang loop unroll(full)
 for (int m = 0; m < BM; ++m) {
   float bv = best_v[m];
@@ -2648,66 +2610,6 @@ for (int m = int(sgi); m < BM; m += NSG) {
   }
 }
 #else
-#if NEED_LSE == 0
-const int tg_row32 = int(sgi) * ROWS_SG + row_in_sg;
-if (lk == 0) {
-#pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) {
-    tg_v[m * ROWS_PASS + tg_row32] = best_v0[m];
-    tg_i[m * ROWS_PASS + tg_row32] = best_i0[m];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int m = int(sgi), slot = 0; m < BM; m += NSG, ++slot) {
-  float v = tg_v[m * ROWS_PASS + int(lane)];
-  int id = tg_i[m * ROWS_PASS + int(lane)];
-  for (uint kb = 2u; kb <= 32u; kb <<= 1) {
-    for (uint jb = kb >> 1; jb > 0u; jb >>= 1) {
-      const float ov = simd_shuffle_xor(v, ushort(jb));
-      const int oi = simd_shuffle_xor(id, ushort(jb));
-      const bool want_hi = ((lane & kb) == 0u) ^ ((lane & jb) != 0u);
-      const bool o_gt = (ov > v) || (ov == v && oi < id);
-      if (o_gt == want_hi) { v = ov; id = oi; }
-    }
-  }
-  top_v[slot] = v;
-  top_i[slot] = id;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (lk == 0) {
-#pragma clang loop unroll(full)
-  for (int m = 0; m < BM; ++m) {
-    tg_v[m * ROWS_PASS + tg_row32] = best_v1[m];
-    tg_i[m * ROWS_PASS + tg_row32] = best_i1[m];
-  }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int m = int(sgi), slot = 0; m < BM; m += NSG, ++slot) {
-  float v = tg_v[m * ROWS_PASS + int(lane)];
-  int id = tg_i[m * ROWS_PASS + int(lane)];
-  for (uint kb = 2u; kb <= 32u; kb <<= 1) {
-    for (uint jb = kb >> 1; jb > 0u; jb >>= 1) {
-      const float ov = simd_shuffle_xor(v, ushort(jb));
-      const int oi = simd_shuffle_xor(id, ushort(jb));
-      const bool want_hi = ((lane & kb) != 0u) ^ ((lane & jb) != 0u);
-      const bool o_gt = (ov > v) || (ov == v && oi < id);
-      if (o_gt == want_hi) { v = ov; id = oi; }
-    }
-  }
-  float mv = top_v[slot];
-  int mi = top_i[slot];
-  if (v > mv || (v == mv && id < mi)) { mv = v; mi = id; }
-  for (uint jb = 16u; jb > 0u; jb >>= 1) {
-    const float ov = simd_shuffle_xor(mv, ushort(jb));
-    const int oi = simd_shuffle_xor(mi, ushort(jb));
-    const bool want_hi = ((lane & jb) == 0u);
-    const bool o_gt = (ov > mv) || (ov == mv && oi < mi);
-    if (o_gt == want_hi) { mv = ov; mi = oi; }
-  }
-  top_v[slot] = mv;
-  top_i[slot] = mi;
-}
-#endif
 for (int m = int(sgi), slot = 0; m < BM; m += NSG, ++slot) {
   const size_t ms_idx = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
 #if NEED_LSE != 0

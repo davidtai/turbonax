@@ -821,14 +821,15 @@ fn resolveH4lS2FastMode(mode: u8, m_rows: c_int, with_shared2: bool, inline_act_
 fn hint4lDetI32Mode() u8 {
     if (std.c.getenv("TNX_HINT4L_MOE_S2_DET_I32")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "0")) return 0;
         if (std.mem.eql(u8, sp, "5")) return 5;
         if (std.mem.eql(u8, sp, "2")) return 2;
     }
-    return 0;
+    return 2;
 }
 
 fn hint4lDetI32Enabled() bool {
-    return hint4lDetI32Mode() == 2;
+    return hint4lDetI32Mode() != 0;
 }
 
 fn h4lPairS1Mode() u8 {
@@ -1868,6 +1869,22 @@ pub fn unpackHint4lMoeToI8WithDepUnpackMode(
     return unpackHint4lMoeToI8Impl(w, ms, dep_opt, 0, e, n, k, group_size, unpack_mode, tg_stage, false, s);
 }
 
+/// Bit-exact GPU decode of 3D HINT4L MoE weights (`[E, N, K/2] uint8` + `mscales`) to `[E, N, K] int8`
+/// with explicit `unpack_v4` variant selection (e.g., `6` = register-LUT `0 B` SMEM).
+pub fn unpackHint4lMoeToI8WithDepV4(
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
+    e: c_int,
+    n: c_int,
+    k: c_int,
+    group_size: u32,
+    unpack_v4: u8,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return unpackHint4lMoeToI8ImplFull(w, ms, dep_opt, 0, e, n, k, group_size, 0, false, false, unpack_v4, s);
+}
+
 /// Bit-exact GPU decode of a contiguous expert slice `[e_off .. e_off + e_count]` from `[E, N, K/2]`
 /// into a standalone `[e_count, N, K] int8` buffer (honoring `TNX_H4L_UNPACK_V3` / `TNX_H4L_UNPACK_V`).
 pub fn unpackHint4lMoeSliceToI8(
@@ -1923,6 +1940,31 @@ pub fn unpackHint4lMoeSliceToI8UnpackMode(
         return error.TurboNaxBadShape;
     }
     return unpackHint4lMoeToI8Impl(w, ms, dep_opt, e_off * n, e_count, n, k, group_size, unpack_mode, tg_stage, false, s);
+}
+
+/// Bit-exact GPU decode of expert slice `[e_off .. e_off + e_count]` with explicit `unpack_v4` selection.
+pub fn unpackHint4lMoeSliceToI8V4(
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
+    e_off: c_int,
+    e_count: c_int,
+    n: c_int,
+    k: c_int,
+    group_size: u32,
+    unpack_v4: u8,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (e_off < 0 or e_count < 1 or n < 1 or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    const w_sh = mlx.getShape(w);
+    const ms_sh = mlx.getShape(ms);
+    if (w_sh.len != 3 or w_sh[0] < e_off + e_count or w_sh[1] != n or w_sh[2] != @divExact(k, 2)) {
+        return error.TurboNaxBadShape;
+    }
+    if (ms_sh.len != 3 or ms_sh[0] < e_off + e_count or ms_sh[1] != n) {
+        return error.TurboNaxBadShape;
+    }
+    return unpackHint4lMoeToI8ImplFull(w, ms, dep_opt, e_off * n, e_count, n, k, group_size, 0, false, false, unpack_v4, s);
 }
 
 fn unpackHint4lMoeToI8Impl(
@@ -7483,4 +7525,177 @@ pub fn runWave5dMoeParity(st: mlx.mlx_stream) !void {
     }
 
     if (!ok) return error.ParityTestFailed;
+}
+
+/// Verifies HINT4L unpack, all G16/LUT16 V4 variants, and focused GEMV address-space cases.
+pub fn runBugfixUnpackParity(s: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    var prng = std.Random.DefaultPrng.init(0x2C41_0001);
+    // Cover both constant-address-space tiny MS banks and larger device banks with partial threadgroups.
+    const cases = [_]struct { e: usize, n: usize, k: usize, gs: u32 = 16, lut: u32 = 16 }{
+        .{ .e = 3, .n = 1, .k = 512 },
+        .{ .e = 3, .n = 1, .k = 512, .gs = 32 },
+        .{ .e = 3, .n = 17, .k = 512, .gs = 32 },
+        .{ .e = 1, .n = 1, .k = 512, .lut = 256 },
+        .{ .e = 3, .n = 17, .k = 512 },
+        .{ .e = 1, .n = 49, .k = 512 },
+        .{ .e = 1, .n = 113, .k = 512 },
+    };
+    var ok = true;
+    for (cases) |uc| {
+        const bank = try makeHint4MoeBank(uc.e, uc.n, uc.k, uc.gs, uc.lut, &prng);
+        defer {
+            _ = mlx.mlx_array_free(bank.w);
+            _ = mlx.mlx_array_free(bank.ms);
+            _ = mlx.mlx_array_free(bank.ws);
+            _ = mlx.mlx_array_free(bank.q_ref);
+            alloc.free(bank.host_q);
+        }
+        const elems = uc.e * uc.n * uc.k;
+        const q_v3_tg = try unpackHint4lMoeToI8WithDepUnpackMode(bank.w, bank.ms, null, @intCast(uc.e), @intCast(uc.n), @intCast(uc.k), uc.gs, 3, true, s);
+        defer _ = mlx.mlx_array_free(q_v3_tg);
+        if (!(try verifyArraysBitExactU8("bugfix unpack V3_TG_STAGE", q_v3_tg, bank.q_ref, elems, s))) ok = false;
+
+        const q_def = try unpackHint4lMoeToI8WithDepUnpackMode(bank.w, bank.ms, null, @intCast(uc.e), @intCast(uc.n), @intCast(uc.k), uc.gs, 0, false, s);
+        defer _ = mlx.mlx_array_free(q_def);
+        if (!(try verifyArraysBitExactU8("bugfix unpack default", q_def, bank.q_ref, elems, s))) ok = false;
+
+        if (uc.gs == 16 and uc.lut == 16) {
+            for (1..9) |variant| {
+                var tag_buf: [128]u8 = undefined;
+                const tag = try std.fmt.bufPrint(&tag_buf, "bugfix unpack V4={d} E={d} N={d} K={d}", .{ variant, uc.e, uc.n, uc.k });
+                // E=3,N=1,K=512 has six MS words. Even its unused fast branch must compile.
+                const q_v4 = unpackHint4lMoeToI8WithDepV4(bank.w, bank.ms, null, @intCast(uc.e), @intCast(uc.n), @intCast(uc.k), 16, @intCast(variant), s) catch |err| {
+                    std.debug.print("{s}: {s}\n", .{ tag, @errorName(err) });
+                    return err;
+                };
+                defer _ = mlx.mlx_array_free(q_v4);
+                const matches = verifyArraysBitExactU8(tag, q_v4, bank.q_ref, elems, s) catch |err| {
+                    std.debug.print("{s}: {s}\n", .{ tag, @errorName(err) });
+                    return err;
+                };
+                if (!matches) ok = false;
+            }
+        }
+    }
+    if (!ok) return error.ParityTestFailed;
+    try runBugfixLut256GemvParity(s);
+    try runBugfixTinyGemvParity(s);
+}
+
+/// Direct uint8-MS GEMV coverage without the broader MoE parity/benchmark sweep.
+pub fn runBugfixLut256GemvParity(s: mlx.mlx_stream) !void {
+    try runBugfixGemvHostParity(4, 3, 3, 32, 512, 16, 256, s);
+}
+
+/// Four MS elements reach MODE2 as constant uint64 (G16) or constant uint32 (G32).
+pub fn runBugfixTinyGemvParity(s: mlx.mlx_stream) !void {
+    try runBugfixGemvHostParity(4, 1, 1, 4, 256, 16, 16, s);
+    try runBugfixGemvHostParity(4, 1, 1, 4, 256, 32, 16, s);
+}
+
+fn runBugfixGemvHostParity(
+    comptime m_rows: usize,
+    comptime n_exp: usize,
+    comptime topk: usize,
+    comptime n_out: usize,
+    comptime k_dim: usize,
+    comptime group_size: u32,
+    comptime n_lut: u32,
+    s: mlx.mlx_stream,
+) !void {
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const nb = k_dim / 256;
+    const total_pairs = m_rows * topk;
+    var prng = std.Random.DefaultPrng.init(0x2C41_0256);
+    const bank = try makeHint4MoeBank(n_exp, n_out, k_dim, group_size, n_lut, &prng);
+    defer {
+        _ = mlx.mlx_array_free(bank.w);
+        _ = mlx.mlx_array_free(bank.ms);
+        _ = mlx.mlx_array_free(bank.ws);
+        _ = mlx.mlx_array_free(bank.q_ref);
+        std.heap.c_allocator.free(bank.host_q);
+    }
+    const expected_ms_dt: mlx.mlx_dtype = if (n_lut == 256) .uint8 else if (group_size == 16) .uint64 else .uint32;
+    try std.testing.expectEqual(expected_ms_dt, mlx.mlx_array_dtype(bank.ms));
+    try mlx.check(mlx.mlx_array_eval(bank.ws));
+    const ws_host = mlx.mlx_array_data_float32(bank.ws) orelse return error.NoHostData;
+
+    var x_host: [m_rows * k_dim]f32 = undefined;
+    for (0..m_rows) |row| {
+        for (0..k_dim) |col| {
+            // Small exact integers with a nonzero mean expose a wrong zero-point correction.
+            const xv: i32 = @as(i32, @intCast((col * 13 + row * 7) % 9)) - 3;
+            x_host[row * k_dim + col] = @floatFromInt(xv);
+        }
+    }
+    var inds_host: [total_pairs]u32 = undefined;
+    for (0..total_pairs) |pair| {
+        inds_host[pair] = @intCast((pair % topk + pair / topk) % n_exp);
+    }
+    const x_arr = mlx.mlx_array_new_data(&x_host, &[_]c_int{ m_rows, k_dim }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_arr);
+    const inds_arr = mlx.mlx_array_new_data(&inds_host, &[_]c_int{total_pairs}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(inds_arr);
+
+    var expected: [total_pairs * n_out]f64 = undefined;
+    var tolerances: [total_pairs * n_out]f64 = undefined;
+    var has_nonzero = false;
+    for (0..total_pairs) |pair| {
+        const expert: usize = @intCast(inds_host[pair]);
+        const row = pair / topk;
+        for (0..n_out) |col| {
+            var ref_sum: f64 = 0.0;
+            var abs_sum: f64 = 0.0;
+            for (0..nb) |block| {
+                const scale: f64 = ws_host[(expert * n_out + col) * nb + block];
+                var block_dot: f64 = 0.0;
+                for (0..256) |kk| {
+                    const k_idx = block * 256 + kk;
+                    // host_q already holds signed LUT values: zero point is 0, not 128.
+                    const qv: f64 = @floatFromInt(bank.host_q[(expert * n_out + col) * k_dim + k_idx]);
+                    const product = @as(f64, x_host[row * k_dim + k_idx]) * qv;
+                    block_dot += product;
+                    abs_sum += @abs(product * scale);
+                }
+                ref_sum += block_dot * scale;
+            }
+            const idx = pair * n_out + col;
+            expected[idx] = ref_sum;
+            // Allow float32 scale/reduction rounding, including cancellation near zero.
+            tolerances[idx] = 1.0e-5 + 2.0e-6 * abs_sum;
+            has_nonzero = has_nonzero or @abs(ref_sum) > tolerances[idx];
+        }
+    }
+    try std.testing.expect(has_nonzero);
+
+    var first_bits: [total_pairs * n_out]u32 = undefined;
+    for (0..3) |repeat| {
+        // Force the general MODE2 path independently of the served preset's fast-GEMV switch.
+        const y = moeGemvHint4lB256Mode(x_arr, bank.w, bank.ms, bank.ws, inds_arr, total_pairs, n_out, k_dim, topk, true, group_size, .float32, 0, s) catch |err| {
+            std.debug.print("HINT4L GEMV LUT={d} G={d} E={d} N={d} K={d}: {s}\n", .{ n_lut, group_size, n_exp, n_out, k_dim, @errorName(err) });
+            return err;
+        };
+        defer _ = mlx.mlx_array_free(y);
+        // Evaluate and release each output before creating the next, forcing separate dispatches.
+        mlx.check(mlx.mlx_array_eval(y)) catch |err| {
+            std.debug.print("HINT4L GEMV LUT={d} G={d} E={d} N={d} K={d}: {s}\n", .{ n_lut, group_size, n_exp, n_out, k_dim, @errorName(err) });
+            return err;
+        };
+        const got = mlx.mlx_array_data_float32(y) orelse return error.NoHostData;
+        for (0..expected.len) |idx| {
+            if (!std.math.isFinite(got[idx]) or @abs(@as(f64, got[idx]) - expected[idx]) > tolerances[idx]) {
+                std.debug.print("HINT4L GEMV LUT={d} G={d} CPU oracle repeat={d} idx={d}: got={d} expected={d} tolerance={d}\n", .{ n_lut, group_size, repeat, idx, got[idx], expected[idx], tolerances[idx] });
+                return error.ParityTestFailed;
+            }
+            const bits: u32 = @bitCast(got[idx]);
+            if (repeat == 0) {
+                first_bits[idx] = bits;
+            } else if (bits != first_bits[idx]) {
+                std.debug.print("HINT4L GEMV LUT={d} G={d} repeat={d} idx={d}: got=0x{x} first=0x{x}\n", .{ n_lut, group_size, repeat, idx, bits, first_bits[idx] });
+                return error.ParityTestFailed;
+            }
+        }
+    }
+    std.debug.print("gpu-nax HINT4L: LUT={d} G={d} E={d} N={d} K={d} GEMV CPU oracle and exact repeats -> ok\n", .{ n_lut, group_size, n_exp, n_out, k_dim });
 }
