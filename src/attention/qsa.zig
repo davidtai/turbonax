@@ -5866,7 +5866,7 @@ fn makeCorrelatedBlocks(
         const base0 = buf[r0 * k_u ..][0..k_u];
         @memset(base0, QSA_SENTINEL);
         if (n0 > 0) {
-            const stride = @max(@as(c_int, 1), @divTrunc(vis0, @as(c_int, @intCast(n0))));
+            const stride: c_int = @max(@as(c_int, 1), @divTrunc(vis0, @as(c_int, @intCast(n0))));
             const start = if (vis0 > @as(c_int, @intCast(n0)) * stride)
                 @as(c_int, @intCast(rnd.uintLessThan(u32, @intCast(vis0 - @as(c_int, @intCast(n0)) * stride + 1))))
             else
@@ -8777,7 +8777,7 @@ pub fn runBatchVerifyParityTests(s: mlx.mlx_stream) !void {
         var ch_idx: usize = 0;
         var c0: usize = 0;
         while (c0 < n_lanes) : (c0 += 8) {
-            const c1 = @min(c0 + 8, n_lanes);
+            const c1: usize = @min(c0 + 8, n_lanes);
             const row0 = sel_lanes[c0].row_off;
             var sel_sub: [8]QsaSelectBatchLane = undefined;
             var ch_m: c_int = 0;

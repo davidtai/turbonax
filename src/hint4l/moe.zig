@@ -2125,7 +2125,7 @@ fn moeGemvHint4lB256Mode(
     }
 
     const batch_topk = false;
-    const est_m = @max(@as(c_int, 1), @divTrunc(total_pairs + topk - 1, topk));
+    const est_m: c_int = @max(@as(c_int, 1), @divTrunc(total_pairs + topk - 1, topk));
     const rows_sg: c_int = if (!batch_topk and gm.n_lut == 256 and is_stage1) m8Stage1RowsSg(total_pairs, n) else 1;
     const grid_y = if (batch_topk) @divExact(total_pairs, topk) else total_pairs;
     const kern = try getGemvKernel(gm.n_lut, est_m);
