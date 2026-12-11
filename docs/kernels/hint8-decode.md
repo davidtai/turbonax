@@ -12,7 +12,7 @@ activation keeps its precision.
 ## How it works
 
 The caller first rotates the activation with the weight's `H<h>` (`rotateHint8`, h of 64, 128 or 256). The result
-`x_rot` is f32, bf16 or f16. `gemvHint8PreRotated` takes the f32 and bf16 forms, and the HINT8 and HINT4L MoE decode
+`x_rot` is f32, bf16 or f16. `gemvHint8PreRotated` takes the f32 and bf16 forms, and the HINT8 and HINT4 MoE decode
 GEMVs also take the f16 form. Several weights that share one input can reuse one `x_rot`. `gemvHint8` rotates x itself
 and rounds `x_rot` to bf16, even when x is f32 (`src/root.zig:695`). To keep an f32 `x_rot`, call
 `rotateHint8XWithDtype(x, .float32)` and then `gemvHint8PreRotated`.

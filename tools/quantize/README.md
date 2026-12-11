@@ -1,8 +1,8 @@
-# tools/quantize: the HINT4L quantizer
+# tools/quantize: the HINT4 quantizer
 
-`quantize_hint4l.py` converts a 16-bit safetensors checkpoint into a pack with a HINT8 trunk and HINT4L expert banks.
-HINT8 is Hadamard int8 ([docs/formats/hint8.md](../../docs/formats/hint8.md)), and HINT4L is Hadamard int4 with a lookup
-table ([docs/formats/hint4.md](../../docs/formats/hint4.md)). We made our Qwen4-35B-A3B HINT4L packs with this tool,
+`quantize_hint4l.py` converts a 16-bit safetensors checkpoint into a pack with a HINT8 trunk and HINT4 expert banks.
+HINT8 is Hadamard int8 ([docs/formats/hint8.md](../../docs/formats/hint8.md)), and HINT4 is Hadamard int4 with a lookup
+table ([docs/formats/hint4.md](../../docs/formats/hint4.md)). We made our Qwen4-35B-A3B HINT4 packs with this tool,
 including the shipped HINT4L-GPTQ-RP pack that the [research report](../../docs/paper/README.md) measures. The tool
 refuses a source that is already quantized, so every pack starts from the 16-bit checkpoint.
 
@@ -10,7 +10,7 @@ The quantizer needs Python 3 and NumPy. The `--gpu` option also needs MLX on an 
 directory; it finds its `formats` package next to itself.
 
 ```bash
-# Default: HINT8 trunk and HINT4L-G16 experts, rounded to nearest (no calibration data)
+# Default: HINT8 trunk and HINT4L experts, rounded to nearest (no calibration data)
 python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dst /path/to/model-hint4l --verify
 
 # Print the plan (each tensor's format and the estimated size) without writing
@@ -32,9 +32,9 @@ are attention, the dense MLP, the shared expert, the hyper-connections, the per-
 whose K is not a multiple of 256 also stays as it is.
 
 The trunk becomes HINT8, `I8-H256-B256F`, with block-major scales [K/256, N], or one scale per row when K is 256
-(`quantize_hint8_2d_from_rot`, `quantize_hint4l.py:237`). The experts become the HINT4L variant that
-`--expert-format` names, HINT4L-G16 by default (`quantize_hint4l.py:1939`). `--mixed-hint8-layers` keeps the experts
-of the named layers in HINT8. Each HINT4L tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales`
+(`quantize_hint8_2d_from_rot`, `quantize_hint4l.py:237`). The experts become the HINT4 variant that
+`--expert-format` names, HINT4L by default (`quantize_hint4l.py:1939`). `--mixed-hint8-layers` keeps the experts
+of the named layers in HINT8. Each HINT4 tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales`
 (the selectors) and `<base>.scales` (F32) (`quantize_hint4l.py:1028`).
 
 The pack's `config.json` gains a `hint4l_quant` object (`quantize_hint4l.py:1534`). It records the trunk and expert
@@ -70,7 +70,7 @@ follows Frantar et al.: it rounds column by column and feeds each error forward 
 inverse Hessian, H = Σ xᵀx of the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py:647`).
 Our GPTQ differs from the paper's in six ways:
 
-- The grid is the HINT4L table (16 rows of 16 int8 levels, one selector per group, one f32 scale per 256 weights), not
+- The grid is the HINT4 table (16 rows of 16 int8 levels, one selector per group, one f32 scale per 256 weights), not
   a uniform grid per group.
 - Each block scale is the best of a few multiples of the start scale by the Hessian-weighted error
   (`_init_scales_h_weighted`, `formats/block_lut.py:378`). By default these are RTN's 0.90, 1.0 and 1.10; with
@@ -96,7 +96,7 @@ YAQA in paper mode (run from that module) scored 19.3% ± 7.2% worse than GPTQ w
 ([Appendix M.5](../../docs/paper/README.md#m5-yaqa-against-its-paper-and-its-official-code)). The YAQA-B pack's KLD was
 0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 of the report).
 
-`--gpu` runs the rotation, the HINT8 quantizer and the HINT4L rounders on MLX Metal (`formats/gpu_lut.py`,
+`--gpu` runs the rotation, the HINT8 quantizer and the HINT4 rounders on MLX Metal (`formats/gpu_lut.py`,
 `formats/yaqa_gpu.py`). The GPU computes the HINT8 scales by the same rule as the CPU, a / 127 with correctly rounded
 division. Its rotation and its GPTQ and YAQA run in float32, so its codes can differ from the CPU's result.
 
@@ -126,9 +126,9 @@ input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#
 | File | What it holds |
 |---|---|
 | `quantize_hint4l.py` | The command line, the tensor rules, the safetensors reader and writer, the Hessian policy and the self-check |
-| `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4L-M8 blocks and layouts, the M8 table hash and the source guard |
-| `formats/block_lut.py` | The HINT4L tables, RTN, GPTQ with coordinate descent, and the decoders |
-| `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4L rounders use |
+| `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the M8 table hash and the source guard |
+| `formats/block_lut.py` | The HINT4 tables, RTN, GPTQ with coordinate descent, and the decoders |
+| `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4 rounders use |
 | `formats/common.py` | The H256 rotation in float64, the HINT8 quantizer, baseline 4-bit formats and the error metrics |
 | `formats/trellis.py` | Trellis-coded 4-bit prototypes that the package exports; the quantizer does not write them |
 | `formats/gpu_lut.py`, `formats/mlx_f32.py` | The MLX Metal kernels, and the MLX import that keeps float32 matmuls at full precision |

@@ -4,7 +4,7 @@ Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX main
 
 ## What problem it solves
 
-Models that are not stored in HINT8 or HINT4L still have MoE layers: banks in MLX's affine formats, MXFP4, NVFP4, or a
+Models that are not stored in HINT8 or HINT4 still have MoE layers: banks in MLX's affine formats, MXFP4, NVFP4, or a
 GGUF block format. MLX's `gather_qmm` serves them, but not on the matrix units for every shape. These modules run the
 gathered GEMMs of such banks on the matrix units. They came from mlx-serve on 2026-11-29, unchanged except for their
 imports ([NOTICE](../../NOTICE) lists them and their oMLX parts).

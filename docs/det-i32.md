@@ -100,7 +100,7 @@ f32 atomics (`hint8_moe_fused.zig:3621`).
 | HINT8 Stage-2 scatter (`FUSED_MOE_MODE 2`) | `coopGemmStage2ScatterB256Bm`, `hint8_moe_fused.zig:3501`, and the `WithShared` form at `:3524` | 1, 2, 4, 5 |
 | HINT8 Stage-2 fast path (`FUSED_MOE_MODE 29`, `TNX_MOE_S2_FAST=1`) | the same entry points | 1, 2, 4, 5 |
 | HINT8 Stage-2 with the finalizer deferred | `coopGemmStage2Det5DeferredB256Bm`, `hint8_moe_fused.zig:3454`, finished by `hcNormWriteDownSiluQuantRfPrefillDet5Fused`, `src/qwen4/hc.zig:4200` | 5 |
-| HINT4L Stage-2 scatter (`HINT4_MOE_MODE 5` and the paired-M `MODE 12`) | `coopGemmHint4lStage2ScatterB256`, `src/hint4l/moe.zig:1849`; `coopGemmHint4lStage2ScatterPairM`, `:2095` | 2, with its own finalizer (`MODE 14`, `moe.metal:2956`) |
+| HINT4 Stage-2 scatter (`HINT4_MOE_MODE 5` and the paired-M `MODE 12`) | `coopGemmHint4lStage2ScatterB256`, `src/hint4l/moe.zig:1849`; `coopGemmHint4lStage2ScatterPairM`, `:2095` | 2, with its own finalizer (`MODE 14`, `moe.metal:2956`) |
 
 ## What it guarantees, and what is tested
 
@@ -130,10 +130,10 @@ does not call it, so a consumer's test binary built with `testModule` does not r
   such an element with no NaN to show it (`hint8_moe_fused.metal:630`).
 - Modes 4 and 5 turn the whole output into NaN when their overflow store is full. A NaN output is the sign of this
   failure.
-- The HINT4L path does not check that `topk` is at most 15 (`src/hint4l/moe.zig:1869`). The HINT8 path refuses such
+- The HINT4 path does not check that `topk` is at most 15 (`src/hint4l/moe.zig:1869`). The HINT8 path refuses such
   a call.
 - The modes serve different callers. Mode 5 is the only mode that the deferred finalizer in the Qwen4
-  hyper-connection kernel takes, and commit d899bed shipped it for Qwen4. The HINT4L path takes only mode 2. Mode 1
+  hyper-connection kernel takes, and commit d899bed shipped it for Qwen4. The HINT4 path takes only mode 2. Mode 1
   clips, and modes 1 and 4 have no output test.
 
 ## Related deterministic paths

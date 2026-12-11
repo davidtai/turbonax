@@ -1,13 +1,13 @@
-# HINT4L mixture-of-experts kernels
+# HINT4 mixture-of-experts kernels
 
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
 
 ## What problem it solves
 
 In a large MoE model, the expert weights are most of the bytes. Storing them in 4 bits instead of 8 roughly halves the
-bytes that decode must read. These kernels read expert banks in the [HINT4L](../formats/hint4.md) formats (`L4G16`,
+bytes that decode must read. These kernels read expert banks in the [HINT4](../formats/hint4.md) formats (`L4G16`,
 `L4G32` and `L4G16-M8`) and use the same activations, rotation and fold as the [HINT8 MoE kernels](hint8-moe.md). So a
-model can keep its trunk in HINT8 and its experts in HINT4L.
+model can keep its trunk in HINT8 and its experts in HINT4.
 
 ## How it works
 
@@ -28,14 +28,14 @@ lane decodes 16 codes to f32, forms four 4-wide dot products, and folds each blo
 then add with `simd_sum`. The W8A8 GEMV reads int8 activations with block scales and sums int32 products per
 256-block. Stage-2 forms add the `topk` rows with their scores in the same launch. Some M8 forms also apply SwiGLU and
 the rotation to the Stage-1 output inline. A `WithShared` form runs the HINT8 shared expert, whose weights are int8,
-in the same launch as the HINT4L routed experts.
+in the same launch as the HINT4 routed experts.
 
 The table can sit in constant memory or be copied once into threadgroup memory. `TNX_HINT4_M8_LUT_MODE` picks one of
 four ways to hold the M8 table (`src/hint4l/moe.metal:20`).
 
 ## Operands and shapes
 
-The table gives the shape and type of each operand of the HINT4L MoE kernels.
+The table gives the shape and type of each operand of the HINT4 MoE kernels.
 
 | Operand | Shape and type |
 |---|---|
