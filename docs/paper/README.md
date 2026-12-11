@@ -17,7 +17,7 @@ release on our build of mlx-serve's builtin runner. These comparisons share the 
 From 1K to 1M, the HINT8 stack's decode ranged from 13% lower to 34% higher, and most of its long-context gain comes
 from a newer server build and attention code. Our BF16 reference is the release on our build c959f2c9 of the builtin
 runner. Against it, the HINT8 stack's KLD was 0.003198, 1.21 times that of AFF8, the nearest 8-bit configuration on that
-build, which differs in more than trunk format. On Qwen4-35B-A3B, a HINT8 pack and a HINT4 pack (HINT4L experts, HINT8
+build, which differs in more than trunk format. On Qwen4-35B-A3B, a HINT8 pack and a HINT4L pack (HINT4L experts, HINT8
 trunk) gave KLDs of 0.02463 and 0.03984, with no baseline Qwen4 pack scored beside them.
 
 ## 1. Why int8 gained less than its peak rate before 2026
@@ -270,11 +270,11 @@ The earlier HINT8 build's decode text differs from the final build's.
 
 ## 6. Results on Qwen4-35B-A3B
 
-We quantized Qwen4-35B-A3B from BF16 into a HINT8 pack (78.8 GB) and a HINT4 pack (63.4 GB), which holds HINT4L
+We quantized Qwen4-35B-A3B from BF16 into a HINT8 pack (78.8 GB) and a HINT4L pack (63.4 GB), which holds HINT4L
 experts and a HINT8 trunk. Both include a 41.0 GB BF16 n-gram (engram) table, an embedding table looked up by token
 n-grams, left unquantized. Without that table, the MTP head and the vision tower, the weights are 36.1 and 21.0 GB.
 
-HINT8 gave a KLD of 0.02463 ± 0.00059 against BF16, and HINT4 0.03984 ± 0.00089 (Table 9).
+HINT8 gave a KLD of 0.02463 ± 0.00059 against BF16, and HINT4L 0.03984 ± 0.00089 (Table 9).
 
 <details>
 <summary>Table 9: Qwen4 KLD</summary>
@@ -285,16 +285,16 @@ tokens of Wikitext-2 (Appendix M). ± is the per-window SE.
 | Pack | Mean KLD ± SE | Same top token | PPL change |
 |---|---:|---:|---:|
 | HINT8 | 0.02463 ± 0.00059 | 93.70% | −0.0828% |
-| HINT4 (HINT4L-GPTQ-RP) | 0.03984 ± 0.00089 | 92.11% | −0.0127% |
+| HINT4L (HINT4L-GPTQ-RP) | 0.03984 ± 0.00089 | 92.11% | −0.0127% |
 
 </details>
 
 No other 8-bit pack was scored by this method, so HINT8's 0.02463 cannot yet be split between the format and the model.
 We expected a lower KLD from an 8-bit format, with 93.70% same top token, but we have no 8-bit baseline on this method
-and have not traced the source. HINT4 adds 0.015 to it, so much of the KLD comes from the path that both packs share.
+and have not traced the source. HINT4L adds 0.015 to it, so much of the KLD comes from the path that both packs share.
 Tables 7 and 9 use different methods, so their values do not compare.
 
-A HINT4 sweep ran on box 2 on 2026-12-09, on a Qwen4 plugin build before its last one, with the pack's DFlash2 drafter.
+A HINT4L sweep ran on box 2 on 2026-12-09, on a Qwen4 plugin build before its last one, with the pack's DFlash2 drafter.
 At 16K greedy it prefilled 19,400 tok/s and decoded 281.9 tok/s, at a peak of 90.6 GB that includes the n-gram table
 (Table M4). No other pack ran beside it, so these numbers show that the pack runs, not that it is faster.
 
@@ -317,7 +317,7 @@ Table 10. The main gaps.
 | The gains are not split between int8 and other changes, and the comparisons cross drafters, server builds and machines. | Both stacks on one build, machine and drafter; A/Bs of each int8 path. |
 | The exact preset, the control on the same server build, has no KLD and no concurrency run in our records. | Both, with records kept. |
 | The release on a newer build differs from our reference by KLD 0.0022. | A KLD of each runner change. |
-| No other Qwen4 pack ran beside the HINT4 sweep or the KLD. | A baseline pack in both. |
+| No other Qwen4 pack ran beside the HINT4L sweep or the KLD. | A baseline pack in both. |
 | Only two models have results. | Runs on more models. |
 
 </details>
@@ -336,7 +336,7 @@ Table 10a. Smaller gaps and what closes each.
 | The net bytes read per decode token are not measured. | A per-token byte count of both stacks. |
 | The RF expert GEMMs and the H64 down conversion are not checked against the oracle; the gate_up conversion is (Appendix D.3). | An oracle test of those kernels. |
 | The Qwen4 KLD arms are not checked for a byte repeat by our harness. | A repeat record for each arm. |
-| The Qwen4 HINT4 sweep ran on a build before the final one, and at 16K it gave two greedy texts in four runs (Table M4). | A sweep and a repeat check on the final Qwen4 build. |
+| The Qwen4 HINT4L sweep ran on a build before the final one, and at 16K it gave two greedy texts in four runs (Table M4). | A sweep and a repeat check on the final Qwen4 build. |
 | No Qwen4 A/B compares HINT4L speed with HINT8 speed. | An A/B of the two packs on one build. |
 | HINT8's Qwen4 PPL is 1.8 per-window SEs below the reference's (Table M2, the DET_I32=2 row that Table 9 uses), unexplained. | A trace of the Qwen4 KLD's source. |
 
@@ -364,8 +364,8 @@ Table 10a. Smaller gaps and what closes each.
 | GEMM | A matrix-matrix multiply. |
 | GPTQ, YAQA | Rounding methods that feed each weight's rounding error forward through a Hessian; YAQA adds an output-side factor. |
 | h | The rotation block size: the Walsh-Hadamard transform runs on blocks of h values along K. |
-| HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). In the Qwen4 results, HINT4 also names our shipped Qwen4 pack HINT4L-GPTQ-RP, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
-| HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. The Qwen4 pack's experts use it. |
+| HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). |
+| HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. In the Qwen4 results, HINT4L also labels our shipped Qwen4 pack HINT4L-GPTQ-RP, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
 | HINT4XL | The HINT4 member with an 8-bit selector per 16 weights into a 256-row table, at 4.625 bits per weight (Appendix D.5). |
 | HINT8-RF | HINT8 with one f32 scale per row, `I8-H<h>-RF`. The published Inkling pack calls it HINT8v0. |
 | HINT8 · 6.5bpw, the HINT8 stack | Our Inkling configuration: the `hint8-rf` pack, converted offline and stored on disk, on the int8 preset of `inkling2_hint8`. |
@@ -831,7 +831,7 @@ The plugin runs HINT4 experts two ways [QW4-MOE:580-760]:
   the rotated bf16 activations, with no activation quantization. A setting (`QWEN4_HINT8_W8A8_MOE=1`) selects an
   int8-activation GEMV instead [QW4-SETTINGS:202; QW4-MOE:204-206,610-613].
 
-Section 6 and Table M4 give one HINT4 sweep on Qwen4-35B-A3B. We have no A/B of HINT4L against HINT8 speed.
+Section 6 and Table M4 give one HINT4L sweep on Qwen4-35B-A3B. We have no A/B of HINT4L against HINT8 speed.
 
 QServe stores 4-bit weights with per-group 8-bit scales and dequantizes them to INT8 so the GEMM runs on INT8 tensor
 cores; it narrows the INT8 range to [−119, 119] so that a subtraction after the multiply cannot overflow [Lin2025 §4.1,
@@ -1643,7 +1643,7 @@ This appendix gives the detail behind section 6.
 Table M1. Pack sizes in GB (10⁹ bytes), read from each shard's safetensors header. "Weights only" leaves out the n-gram
 table, the MTP head and the vision tower.
 
-| Group | HINT4 (HINT4L-GPTQ-RP) | HINT8 |
+| Group | HINT4L (HINT4L-GPTQ-RP) | HINT8 |
 |---|---:|---:|
 | N-gram (engram) table, BF16 | 40.961 | 40.961 |
 | Trunk and experts (weights only) | 21.015 | 36.115 |
@@ -1652,7 +1652,7 @@ table, the MTP head and the vision tower.
 | All shards | 63.365 | 78.842 |
 | Download, with config and tokenizer files | 63.394 | 78.870 |
 
-The HINT4 pack holds HINT4L routed experts and a HINT8 trunk. Its experts were quantized by GPTQ with one input-side
+The HINT4L pack holds HINT4L routed experts and a HINT8 trunk. Its experts were quantized by GPTQ with one input-side
 Hessian per routed expert (H1, for gate_up and down), from 2,048 RedPajama sequences of 2,048 tokens, through a BF16
 forward pass with no int8 paths.
 
@@ -1666,7 +1666,7 @@ The reference serves the BF16 pack on our `qwen4_hint8` plugin (CommunityServe 3
 1eb0d5ef) with every int8 path off and the MTP head on. Before the pairs, it sent all 36 windows twice and got
 byte-identical logits; the harness admits a reference only with such a record. In each pair it re-sent window 1 and got
 the same bytes again. Its perplexity was 6.730049. The harness does not repeat the pack arms. The plugin's owner showed
-the HINT4 pack repeating byte for byte on an earlier build with a sorted MoE sum.
+the HINT4L pack repeating byte for byte on an earlier build with a sorted MoE sum.
 
 Table M2. Every pair against that reference. Arm A is the served build with an f32 MoE scatter; D1 and D2 add
 `TNX_MOE_S2_DET_I32=1` or `=2` (TurboNAX 13834a2, dylib 09f7a80e). I is a later integrated build (CommunityServe
@@ -1675,12 +1675,12 @@ Table M2. Every pair against that reference. Arm A is the served build with an f
 | Pair | Mean KLD ± SE | Same top token ± SE (%) | PPL ratio ± SE | p99 KLD | Max KLD |
 |---|---:|---:|---:|---:|---:|
 | A, HINT8 | 0.024512 ± 0.000577 | 93.711 ± 0.109 | 0.998555 ± 0.000497 | 0.255828 | 9.126638 |
-| A, HINT4 | 0.039721 ± 0.000885 | 92.077 ± 0.130 | 0.999684 ± 0.000674 | 0.436660 | 7.802278 |
+| A, HINT4L | 0.039721 ± 0.000885 | 92.077 ± 0.130 | 0.999684 ± 0.000674 | 0.436660 | 7.802278 |
 | D1, HINT8 | 0.024598 ± 0.000578 | 93.653 ± 0.109 | 0.999509 ± 0.000555 | 0.255141 | 8.950615 |
-| D1, HINT4 | 0.039847 ± 0.000898 | 92.133 ± 0.128 | 0.999637 ± 0.000664 | 0.433495 | 11.294748 |
+| D1, HINT4L | 0.039847 ± 0.000898 | 92.133 ± 0.128 | 0.999637 ± 0.000664 | 0.433495 | 11.294748 |
 | D2, HINT8 | 0.024627 ± 0.000593 | 93.703 ± 0.108 | 0.999172 ± 0.000469 | 0.258019 | 10.301396 |
-| D2, HINT4 | 0.039835 ± 0.000891 | 92.110 ± 0.137 | 0.999873 ± 0.000640 | 0.438615 | 10.064482 |
-| I, HINT4 | 0.039902 ± 0.000900 | 92.077 ± 0.126 | 1.000231 ± 0.000700 | 0.434170 | 6.514197 |
+| D2, HINT4L | 0.039835 ± 0.000891 | 92.110 ± 0.137 | 0.999873 ± 0.000640 | 0.438615 | 10.064482 |
+| I, HINT4L | 0.039902 ± 0.000900 | 92.077 ± 0.126 | 1.000231 ± 0.000700 | 0.434170 | 6.514197 |
 
 Every difference between A, D1, D2 and I in mean KLD, same top token and PPL ratio is within about 1.3 unpaired SEs.
 HINT8's PPL is below the reference's in arm A (ratio 0.9986, about 2.9 per-window SEs below 1), and we have not
@@ -1704,7 +1704,7 @@ Table M3. Five HINT4L packs against the earlier reference, base perplexity 6.720
 A first KLD set of 2026-12-07 (0.0664 to 0.0697) was withdrawn, because its reference ran a fused kernel with a race and
 did not repeat.
 
-### M.3 The HINT4 sweep
+### M.3 The HINT4L sweep
 
 The sweep ran on box 2 from 2026-12-09 01:21 to 03:16 UTC, with CommunityServe dbfae7dc and TurboNAX 02655a3e on
 stock mlx-serve 3834a064 (llm-test-infra cbfc6269). It used the Inkling procedure (Appendix J.1) from
@@ -1716,7 +1716,7 @@ Peak memory includes the 41.0 GB n-gram table. At 16K, the greedy runs gave two 
 the other sizes one. Card runs with the same seed gave different texts, so card sampling in this build does not repeat
 for a seed. We have not traced either result.
 
-Table M4. HINT4 sweep, mean of 4 runs, measured by us on box 2, 2026-12-09, rounded to 4 significant digits. Prefill is
+Table M4. HINT4L sweep, mean of 4 runs, measured by us on box 2, 2026-12-09, rounded to 4 significant digits. Prefill is
 the server's timer.
 
 | Prompt tokens | Mode | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Hit rate (%) | Tokens per round | Output tokens (mean) | Peak memory (GB, max) | Distinct texts in 4 runs |
@@ -1739,7 +1739,7 @@ the server's timer.
 | 128K | card | 18,480 | 226.3 | 7.12 | 24.6 | 51.7 | 3.51 | 3,882 | 94.9 | 4 |
 
 <details>
-<summary>Table M5: every run of the HINT4 sweep</summary>
+<summary>Table M5: every run of the HINT4L sweep</summary>
 
 | Size | Mode | Run | Seed | Prompt tokens | Output tokens | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Hit rate (%) | Tokens per round | Peak memory (GB) | Finish | Text |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -1874,7 +1874,7 @@ not public yet.
 | AFF8 KLD and EvalPlus; HINT8 EvalPlus (Table 8) | mlx-serve build c959f2c9; HINT8 plugin 9396e900 with TurboNAX afdb3be6 |
 | Earlier HINT8 builds (Appendices G, J.5 and K) | Plugin a14d234d with TurboNAX 9bc450b; plugin 9396e900 with TurboNAX afdb3be6 |
 | Qwen4 KLD (Tables 9, M2) | CommunityServe 36cbf6c8 with TurboNAX e99af6f (arm A and the reference); TurboNAX 13834a2 (D1, D2); CommunityServe 527065ef with TurboNAX c655094 (I) |
-| Qwen4 HINT4 sweep (Tables M4, M5) | CommunityServe dbfae7dc, TurboNAX 02655a3e, stock mlx-serve 3834a064 |
+| Qwen4 HINT4L sweep (Tables M4, M5) | CommunityServe dbfae7dc, TurboNAX 02655a3e, stock mlx-serve 3834a064 |
 | Quantizer checks (M.4, M.5) | TurboNAX quantizer branches at 9f5cb63, 4655a34, edde28e, 0e39780 and 47bc879; the published quantizer in [`tools/quantize/`](../../tools/quantize/README.md) is f1b8a0c's |
 | Test harness | llm-test-infra af9eb165 (release sweeps), ce932e56 and 6a9b1088 (HINT8 sweep), a68dae8d (Inkling KLD and concurrency), cbfc6269 (Qwen4 sweep) |
 

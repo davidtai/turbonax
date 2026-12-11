@@ -70,8 +70,8 @@ follows Frantar et al.: it rounds column by column and feeds each error forward 
 inverse Hessian, H = Σ xᵀx of the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py:647`).
 Our GPTQ differs from the paper's in six ways:
 
-- The grid is the HINT4 table (16 rows of 16 int8 levels, one selector per group, one f32 scale per 256 weights), not
-  a uniform grid per group.
+- The grid is a HINT4 table, not a uniform grid per group. The table has 16 rows of 16 int8 levels for HINT4L and
+  `L4G32-H256-B256F`, and 256 rows for HINT4XL. Each group has one selector, and each 256 weights have one f32 scale.
 - Each block scale is the best of a few multiples of the start scale by the Hessian-weighted error
   (`_init_scales_h_weighted`, `formats/block_lut.py:378`). By default these are RTN's 0.90, 1.0 and 1.10; with
   `--fast`, six multiples from 0.82 to 1.12. GPTQ uses min-max.
