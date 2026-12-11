@@ -51,7 +51,7 @@ struct MulOp {
 struct ExpSubOp {
   template <typename T>
   METAL_FUNC static constexpr T apply(T x, T y) {
-    return fast::exp2(x - y);
+    return (y <= T(-1e30f)) ? T(0) : fast::exp2(x - y);
   }
 };
 
@@ -499,8 +499,12 @@ METAL_FUNC void attention_nax_bdv_qt(
     // Factor exp(rowmax(Si) - rowmax(Si-1))
     OMLX_NAX_UNROLL
     for (short i = 0; i < kRowsPT; ++i) {
-      factor[i] = fast::exp2(max_score[i] - new_max[i]);
-      max_score[i] = new_max[i];
+      if (new_max[i] <= AccumType(-1e30f)) {
+        factor[i] = AccumType(1);
+      } else {
+        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        max_score[i] = new_max[i];
+      }
     }
 
     // Row Sum
@@ -579,7 +583,7 @@ METAL_FUNC void attention_nax_bdv_qt(
   metal::vec<AccumType, kRowsPT> rcp;
   OMLX_NAX_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
-    rcp[i] = 1.f / sum_score[i];
+    rcp[i] = (sum_score[i] > AccumType(0)) ? (1.f / sum_score[i]) : 0.0f;
   }
 
   Otile.template row_bin_op<MulOp>(rcp);

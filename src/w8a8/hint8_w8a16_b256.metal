@@ -198,6 +198,9 @@ if (n_live > 0) {
         dextents<int32_t, 2>(FG, safe_n),
         array<int32_t, 2>({1, K}));
     gemm_op.run(tA, tB, ct_c);
+#if W8A16_ROT_X
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 #pragma clang loop unroll(full)
     TNX_FOR_HELD_IN(hm, 16, ct_c, idx_, row_, col_) {
       const int col = safe_col0 + col_;

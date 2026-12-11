@@ -604,21 +604,21 @@ for (int c = 0; c < MAX_C; ++c) {
     for (int r = 0; r < 4; ++r) {
       const device bfloat* cwp0 = conv_w + (c_base + size_t(r)) * size_t(K_SIZE);
       const device bfloat* cwp1 = conv_w + (c_base + 4u + size_t(r)) * size_t(K_SIZE);
-#if K_SIZE == 4
-      const vec<bfloat, 4> w0v = *(const device vec<bfloat, 4>*)cwp0;
-      const vec<bfloat, 4> w1v = *(const device vec<bfloat, 4>*)cwp1;
+      if constexpr (K_SIZE == 4) {
+        const vec<bfloat, 4> w0v = *(const device vec<bfloat, 4>*)cwp0;
+        const vec<bfloat, 4> w1v = *(const device vec<bfloat, 4>*)cwp1;
 #pragma clang loop unroll(full)
-      for (int k = 0; k < 4; ++k) {
-        cw0[c][r][k] = float(w0v[k]);
-        cw1[c][r][k] = float(w1v[k]);
-      }
-#else
+        for (int k = 0; k < 4; ++k) {
+          cw0[c][r][k] = float(w0v[k]);
+          cw1[c][r][k] = float(w1v[k]);
+        }
+      } else {
 #pragma clang loop unroll(full)
-      for (int k = 0; k < K_SIZE; ++k) {
-        cw0[c][r][k] = float(cwp0[k]);
-        cw1[c][r][k] = float(cwp1[k]);
+        for (int k = 0; k < K_SIZE; ++k) {
+          cw0[c][r][k] = float(cwp0[k]);
+          cw1[c][r][k] = float(cwp1[k]);
+        }
       }
-#endif
     }
   }
 }

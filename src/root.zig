@@ -369,6 +369,7 @@ fn noDeadTgEnabled() bool {
 pub fn resetGemmEnvCacheForTest() void {
     g_mode2_pipe.store(255, .release);
     g_no_dead_tg.store(255, .release);
+    g_w17h_tune_mode.store(255, .release);
     _ = std.c.pthread_mutex_lock(&g_w17h_ovr_mu);
     g_w17h_ovr.len = 0;
     g_w17h_ovr_state.store(0, .release);

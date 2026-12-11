@@ -707,6 +707,13 @@ for (int gqa_i = 0; gqa_i < GQA; ++gqa_i) {
   const float beta1 = smem.wy.meta[0].beta_s[r1_t];
   const float exp_g0 = smem.wy.meta[0].exp_lb_s[r0_t];
   const float exp_g1 = smem.wy.meta[0].exp_lb_s[r1_t];
+  float beta_f4[4];
+  if constexpr (sizeof(InT) == 4) {
+#pragma clang loop unroll(full)
+    for (int e = 0; e < 4; ++e) {
+      beta_f4[e] = smem.wy.meta[0].beta_s[(uint(tid) / 16u) + uint(e) * 16u];
+    }
+  }
 #endif
 
   // 2B: Populate f_blk[0..1] (float 32x32 diag blocks) and scratch32 (bfloat 32x32 L10 block).
@@ -1775,7 +1782,7 @@ for (int gqa_i = 0; gqa_i < GQA; ++gqa_i) {
           const int r = v_idx / 16;
           const int d4 = d0 + (v_idx % 16) * 4;
           const vec<InT, 4> vv = *(const device vec<InT, 4>*)(v + v_base + size_t(r) * size_t(HV) * 128u + size_t(d4));
-          const float bt = (r < 32) ? beta0 : beta1;
+          const float bt = beta_f4[e];
           *(threadgroup vec<bfloat, 4>*)(smem.mat.rhs64 + size_t(v_idx) * 4u) = vec<bfloat, 4>(
               bfloat(float(vv[0]) * bt),
               bfloat(float(vv[1]) * bt),
@@ -2910,21 +2917,40 @@ const size_t gc_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) 
 #endif
 
 #if WY_FAST
+constexpr bool USE_V4_SMEM = (WY_GQA_PAIR != 0) || (WY_V4 && (DV_SPLIT >= 4));
 struct StateOutSmem {
-  bfloat tg_h[DV_ROWS * 128];   // 16,384 B (DV2) | 8,192 B (DV4) | 4,096 B (DV8)
-  bfloat tg_vn[64 * DV_ROWS];   //  8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
 #if WY_DV8_SMEM
+  bfloat tg_h[DV_ROWS * 128];   // 4,096 B (DV8)
+  bfloat tg_vn[64 * DV_ROWS];   // 2,048 B (DV8)
   union {
     bfloat tg_vn_dec[64 * DV_ROWS]; // 2,048 B (DV8)
     bfloat tg_u[64 * DV_ROWS];      // 2,048 B (DV8)
   } u_dec;
-#else
-  bfloat tg_vn_dec[64 * DV_ROWS]; // 8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
-#if WY_GQA_PAIR || (WY_V4 && (DV_SPLIT >= 4))
-  bfloat tg_u[64 * DV_ROWS];    // 2,048 B (DV8) | 4,096 B (DV4)
+#elif WY_GQA_PAIR
+  bfloat tg_h[DV_ROWS * 128];   // 4,096 B (DV8)
+  bfloat tg_vn[64 * DV_ROWS];   // 2,048 B (DV8)
+  bfloat tg_vn_dec[64 * DV_ROWS]; // 2,048 B (DV8)
+  bfloat tg_u[64 * DV_ROWS];    // 2,048 B (DV8)
   float exp_g[64];              //   256 B
   float exp_dec[64];            //   256 B
-#endif
+#elif WY_V4
+  union {
+    struct {
+      bfloat tg_h[DV_ROWS * 128];   // 16,384 B (DV2) | 8,192 B (DV4) | 4,096 B (DV8)
+      bfloat tg_vn[64 * DV_ROWS];   //  8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
+      bfloat tg_vn_dec[64 * DV_ROWS]; // 8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
+    } base;
+    struct {
+      bfloat pad_base[USE_V4_SMEM ? (DV_ROWS * 128 + 64 * DV_ROWS + 64 * DV_ROWS) : 1];
+      bfloat tg_u[USE_V4_SMEM ? (64 * DV_ROWS) : 1]; // 2,048 B (DV8) | 4,096 B (DV4)
+      float exp_g[USE_V4_SMEM ? 64 : 1];             //   256 B
+      float exp_dec[USE_V4_SMEM ? 64 : 1];           //   256 B
+    } v4;
+  } u_v4;
+#else
+  bfloat tg_h[DV_ROWS * 128];   // 16,384 B (DV2) | 8,192 B (DV4) | 4,096 B (DV8)
+  bfloat tg_vn[64 * DV_ROWS];   //  8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
+  bfloat tg_vn_dec[64 * DV_ROWS]; // 8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
 #endif
 };
 static_assert(sizeof(StateOutSmem) <= 32768, "StateOutSmem(WY_FAST) must stay <= 32 KB");
@@ -2945,6 +2971,11 @@ matmul2d<wh_acc_desc, execution_simdgroups<NSG>> op_wh_acc;
 constexpr auto av_desc = matmul2d_descriptor(64, DV_ROWS, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<av_desc, execution_simdgroups<NSG>> op_av;
 
+#if WY_V4
+threadgroup bfloat* const p_tg_h = smem.u_v4.base.tg_h;
+threadgroup bfloat* const p_tg_vn = smem.u_v4.base.tg_vn;
+threadgroup bfloat* const p_tg_vn_dec = smem.u_v4.base.tg_vn_dec;
+#else
 threadgroup bfloat* const p_tg_h = smem.tg_h;
 threadgroup bfloat* const p_tg_vn = smem.tg_vn;
 #if WY_DV8_SMEM
@@ -2952,6 +2983,7 @@ threadgroup bfloat* const p_tg_vn_dec = smem.u_dec.tg_vn_dec;
 threadgroup bfloat* const p_tg_u = smem.u_dec.tg_u;
 #else
 threadgroup bfloat* const p_tg_vn_dec = smem.tg_vn_dec;
+#endif
 #endif
 #else
 struct StateOutSmem {
@@ -3585,35 +3617,39 @@ for (int c = start_c; c < end_c; ++c) {
 #endif
 
 #elif WY_FAST
-#if WY_V4 && (DV_SPLIT >= 4)
-  {
+#if WY_V4
+  static_assert(!WY_V5, "WY_V4 and WY_V5 are mutually exclusive");
+  if constexpr (DV_SPLIT >= 4) {
     constexpr int U_VECS_PER_ROW = DV_ROWS / 8;
     constexpr int U_VECS_TOT = 64 * U_VECS_PER_ROW;
 #pragma clang loop unroll(full)
     for (int v_idx = tid; v_idx < U_VECS_TOT; v_idx += TG_THREADS) {
       const int u_r = v_idx / U_VECS_PER_ROW;
       const int u_c8 = (v_idx % U_VECS_PER_ROW) * 8;
-      *(threadgroup uint4*)(smem.tg_u + size_t(u_r) * size_t(DV_ROWS) + size_t(u_c8)) =
+      *(threadgroup uint4*)(smem.u_v4.v4.tg_u + size_t(u_r) * size_t(DV_ROWS) + size_t(u_c8)) =
           *(const device uint4*)(u + wuk_off + size_t(u_r) * 128u + size_t(dv0 + u_c8));
     }
-  }
-  if (tid < 64) {
-    const float gc = g_cum[gc_off + size_t(tid)];
-    smem.exp_g[tid] = metal::exp(gc);
-    if (need_upd) {
-      const float gc_last = g_cum[gc_off + 63u];
-      smem.exp_dec[tid] = metal::exp(gc_last - gc);
+    if (tid < 64) {
+      const float gc = g_cum[gc_off + size_t(tid)];
+      smem.u_v4.v4.exp_g[tid] = metal::exp(gc);
+      if (need_upd) {
+        const float gc_last_v4 = g_cum[gc_off + 63u];
+        smem.u_v4.v4.exp_dec[tid] = metal::exp(gc_last_v4 - gc);
+      }
     }
   }
-#else
+#endif
 #if WY_V5
   constexpr float LOG2E = 1.4426950408889634f;
   const float gc_last_l2 = need_upd ? (g_cum[gc_off + 63u] * LOG2E) : 0.0f;
   const float decay_last = need_upd ? metal::fast::exp2(gc_last_l2) : 1.0f;
 #else
-  const float gc_last = need_upd ? g_cum[gc_off + 63u] : 0.0f;
-  const float decay_last = need_upd ? metal::exp(gc_last) : 1.0f;
-#endif
+  float gc_last = 0.0f;
+  float decay_last = 1.0f;
+  if constexpr (!USE_V4_SMEM) {
+    gc_last = need_upd ? g_cum[gc_off + 63u] : 0.0f;
+    decay_last = need_upd ? metal::exp(gc_last) : 1.0f;
+  }
 #endif
 
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tW((device bfloat*)w + wuk_off, dextents<int32_t, 2>(128, 64), array<int32_t, 2>({1, 128}));
@@ -3631,11 +3667,13 @@ for (int c = start_c; c < end_c; ++c) {
     d_H.store(tH_tg);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-#if WY_V4 && (DV_SPLIT >= 4)
-  const float decay_last = need_upd ? smem.exp_g[63] : 1.0f;
+#if WY_V4
+  if constexpr (DV_SPLIT >= 4) {
+    decay_last = need_upd ? smem.u_v4.v4.exp_g[63] : 1.0f;
+  }
 #endif
 
-#if WY_V5 && !(WY_V4 && (DV_SPLIT >= 4))
+#if WY_V5
   auto c_av = op_av.template get_destination_cooperative_tensor<decltype(tA), decltype(tVN_tg), float>();
   {
     auto c_wh = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), float>();
@@ -3694,75 +3732,78 @@ for (int c = start_c; c < end_c; ++c) {
 
   auto d_vn = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
   auto d_vn_dec = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
-#if WY_V4 && (DV_SPLIT >= 4)
-  if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
-    int prev_r = -1;
-    float prev_eg = 1.0f;
-    float prev_dec = 1.0f;
+#if WY_V4
+  if constexpr (DV_SPLIT >= 4) {
+    if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
+      int prev_r = -1;
+      float prev_eg = 1.0f;
+      float prev_dec = 1.0f;
 #pragma clang loop unroll(full)
-    TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
-      if (row != prev_r) {
-        prev_r = row;
-        prev_eg = smem.exp_g[row];
-        prev_dec = need_upd ? smem.exp_dec[row] : 1.0f;
+      TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
+        if (row != prev_r) {
+          prev_r = row;
+          prev_eg = smem.u_v4.v4.exp_g[row];
+          prev_dec = need_upd ? smem.u_v4.v4.exp_dec[row] : 1.0f;
+        }
+        const float vn_val = float(smem.u_v4.v4.tg_u[row * DV_ROWS + col]) - c_wh[i];
+        d_vn[i] = bfloat(vn_val);
+        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
+        c_qh[i] *= prev_eg;
       }
-      const float vn_val = float(smem.tg_u[row * DV_ROWS + col]) - c_wh[i];
-      d_vn[i] = bfloat(vn_val);
-      if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
-      c_qh[i] *= prev_eg;
-    }
-  } else {
-    int prev_r = -1;
-    float prev_eg = 1.0f;
-    float prev_dec = 1.0f;
-    TNX_FOR_HELD(c_wh, i, row, col) {
-      if (row != prev_r) {
-        prev_r = row;
-        prev_eg = smem.exp_g[row];
-        prev_dec = need_upd ? smem.exp_dec[row] : 1.0f;
+    } else {
+      int prev_r = -1;
+      float prev_eg = 1.0f;
+      float prev_dec = 1.0f;
+      TNX_FOR_HELD(c_wh, i, row, col) {
+        if (row != prev_r) {
+          prev_r = row;
+          prev_eg = smem.u_v4.v4.exp_g[row];
+          prev_dec = need_upd ? smem.u_v4.v4.exp_dec[row] : 1.0f;
+        }
+        const float vn_val = float(smem.u_v4.v4.tg_u[row * DV_ROWS + col]) - c_wh[i];
+        d_vn[i] = bfloat(vn_val);
+        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
+        c_qh[i] *= prev_eg;
       }
-      const float vn_val = float(smem.tg_u[row * DV_ROWS + col]) - c_wh[i];
-      d_vn[i] = bfloat(vn_val);
-      if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
-      c_qh[i] *= prev_eg;
     }
-  }
-#else
-  if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
-    int prev_r = -1;
-    float prev_eg = 1.0f;
-    float prev_dec = 1.0f;
-#pragma clang loop unroll(full)
-    TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
-      if (row != prev_r) {
-        prev_r = row;
-        const float gc = g_cum[gc_off + size_t(row)];
-        prev_eg = metal::exp(gc);
-        prev_dec = need_upd ? metal::exp(gc_last - gc) : 1.0f;
-      }
-      const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
-      d_vn[i] = bfloat(vn_val);
-      if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
-      c_qh[i] *= prev_eg;
-    }
-  } else {
-    int prev_r = -1;
-    float prev_eg = 1.0f;
-    float prev_dec = 1.0f;
-    TNX_FOR_HELD(c_wh, i, row, col) {
-      if (row != prev_r) {
-        prev_r = row;
-        const float gc = g_cum[gc_off + size_t(row)];
-        prev_eg = metal::exp(gc);
-        prev_dec = need_upd ? metal::exp(gc_last - gc) : 1.0f;
-      }
-      const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
-      d_vn[i] = bfloat(vn_val);
-      if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
-      c_qh[i] *= prev_eg;
-    }
-  }
+  } else
 #endif
+  {
+    if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
+      int prev_r = -1;
+      float prev_eg = 1.0f;
+      float prev_dec = 1.0f;
+#pragma clang loop unroll(full)
+      TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
+        if (row != prev_r) {
+          prev_r = row;
+          const float gc = g_cum[gc_off + size_t(row)];
+          prev_eg = metal::exp(gc);
+          prev_dec = need_upd ? metal::exp(gc_last - gc) : 1.0f;
+        }
+        const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
+        d_vn[i] = bfloat(vn_val);
+        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
+        c_qh[i] *= prev_eg;
+      }
+    } else {
+      int prev_r = -1;
+      float prev_eg = 1.0f;
+      float prev_dec = 1.0f;
+      TNX_FOR_HELD(c_wh, i, row, col) {
+        if (row != prev_r) {
+          prev_r = row;
+          const float gc = g_cum[gc_off + size_t(row)];
+          prev_eg = metal::exp(gc);
+          prev_dec = need_upd ? metal::exp(gc_last - gc) : 1.0f;
+        }
+        const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
+        d_vn[i] = bfloat(vn_val);
+        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
+        c_qh[i] *= prev_eg;
+      }
+    }
+  }
   d_vn.store(tVN_tg);
   if (need_upd) d_vn_dec.store(tVNdec_tg);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4235,18 +4276,18 @@ for (int c = start_c; c < end_c; ++c) {
 }
 #else
 if (STACKED_BM && !is_s0) {
-  auto d_H = op_upd.template get_destination_cooperative_tensor<decltype(tVNdec_tg), decltype(tK_dummy), SegT>();
-  if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
-#pragma clang loop unroll(full)
-    for (short i = 0; i < short(H_CAP); ++i) d_H[i] = SegT(c_H[i]);
-  } else {
-    TNX_FOR_HELD_V(c_H, i) d_H[i] = SegT(c_H[i]);
-  }
-  tensor<threadgroup SegT, dextents<int32_t, 2>, tensor_inline> tH_seg_tg((threadgroup SegT*)smem.tg_h, dextents<int32_t, 2>(128, P2A_ROWS), array<int32_t, 2>({1, 128}));
-  d_H.store(tH_seg_tg);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   const size_t seg_off = (((size_t(b) * size_t(HV) + size_t(hv)) * size_t(SEG_G - 1) + size_t(seg - 1)) * 128u + size_t(dv0)) * 128u;
   if constexpr (sizeof(SegT) == 2) {
+    auto d_H = op_upd.template get_destination_cooperative_tensor<decltype(tVNdec_tg), decltype(tK_dummy), SegT>();
+    if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
+#pragma clang loop unroll(full)
+      for (short i = 0; i < short(H_CAP); ++i) d_H[i] = SegT(c_H[i]);
+    } else {
+      TNX_FOR_HELD_V(c_H, i) d_H[i] = SegT(c_H[i]);
+    }
+    tensor<threadgroup SegT, dextents<int32_t, 2>, tensor_inline> tH_seg_tg((threadgroup SegT*)smem.tg_h, dextents<int32_t, 2>(128, P2A_ROWS), array<int32_t, 2>({1, 128}));
+    d_H.store(tH_seg_tg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     constexpr int OUT_VECS = (STACK_HALF * 128) / 8;
     constexpr int OUT_ITERS = OUT_VECS / TG_THREADS;
 #pragma clang loop unroll(full)
@@ -4259,16 +4300,24 @@ if (STACKED_BM && !is_s0) {
       *(device uint4*)(m_seg + out_off) = *(const threadgroup uint4*)((const threadgroup SegT*)smem.tg_h + size_t(STACK_HALF + r) * 128u + size_t(c8));
     }
   } else {
-    constexpr int OUT_VECS = (STACK_HALF * 128) / 4;
-    constexpr int OUT_ITERS = OUT_VECS / TG_THREADS;
+    // 4-byte SegT (float) would overrun smem.tg_h (sized for 2-byte bfloat); write c_H directly to b_seg/m_seg.
+    if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
 #pragma clang loop unroll(full)
-    for (int e = 0; e < OUT_ITERS; ++e) {
-      const int v_idx = tid + e * TG_THREADS;
-      const int r = v_idx / 32;
-      const int c4 = (v_idx % 32) * 4;
-      const size_t out_off = seg_off + size_t(r) * 128u + size_t(c4);
-      *(device uint4*)(b_seg + out_off) = *(const threadgroup uint4*)((const threadgroup SegT*)smem.tg_h + size_t(r) * 128u + size_t(c4));
-      *(device uint4*)(m_seg + out_off) = *(const threadgroup uint4*)((const threadgroup SegT*)smem.tg_h + size_t(STACK_HALF + r) * 128u + size_t(c4));
+      TNX_FOR_ALL_IN(H_CAP, c_H, i, row, col) {
+        if (row < STACK_HALF) {
+          b_seg[seg_off + size_t(row) * 128u + size_t(col)] = SegT(c_H[i]);
+        } else {
+          m_seg[seg_off + size_t(row - STACK_HALF) * 128u + size_t(col)] = SegT(c_H[i]);
+        }
+      }
+    } else {
+      TNX_FOR_HELD(c_H, i, row, col) {
+        if (row < STACK_HALF) {
+          b_seg[seg_off + size_t(row) * 128u + size_t(col)] = SegT(c_H[i]);
+        } else {
+          m_seg[seg_off + size_t(row - STACK_HALF) * 128u + size_t(col)] = SegT(c_H[i]);
+        }
+      }
     }
   }
 } else {

@@ -68,7 +68,6 @@ const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sgid * 32u + lane;
 const int n = int(threadgroup_position_in_grid.x) * 8 + int(sgid);
-if (n >= K_OUT) return;
 
 const int tok = int(threadgroup_position_in_grid.y);
 threadgroup uint ex_tg[16];
@@ -78,6 +77,7 @@ if (TOPK <= 16 && tid < uint(TOPK)) {
   sc_tg[tid] = float(SCORES[tok * TOPK + int(tid)]);
 }
 if constexpr (TOPK <= 16) threadgroup_barrier(mem_flags::mem_threadgroup);
+if (n >= K_OUT) return;
 
 float tok_acc = 0.0f;
 if constexpr (INTER == 512 && TOPK >= 1 && TOPK <= 16) {

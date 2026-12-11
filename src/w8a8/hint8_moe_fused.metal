@@ -652,9 +652,9 @@ static_assert(INPLACE_ACC == 0 || (DET_I32_MODE == 5 && SLOT_SCATTER == 0), "INP
 #define TNX_M2_PAIR_TO_ROW(P_) (P_)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]))
 #define TNX_M2_Y_PTR_T device SLOT_T*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       *(PTR_) = SLOT_T(RAW_VAL_);                                                                                \
     }                                                                                                            \
   } while (0)
@@ -664,9 +664,9 @@ static_assert(INPLACE_ACC == 0 || (DET_I32_MODE == 5 && SLOT_SCATTER == 0), "INP
 #define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
 #define TNX_M2_Y_PTR_T device atomic_int*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = metal::clamp((RAW_VAL_), -1023.99f, 1023.99f);                                           \
       atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 262144.0f)), memory_order_relaxed);                \
     }                                                                                                            \
@@ -677,9 +677,9 @@ static_assert(INPLACE_ACC == 0 || (DET_I32_MODE == 5 && SLOT_SCATTER == 0), "INP
 #define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
 #define TNX_M2_Y_PTR_T device atomic_int*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = (RAW_VAL_);                                                                              \
       if (metal::abs(fv_) < 32.0f) {                                                                             \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
@@ -703,9 +703,9 @@ constexpr uint DET4_HT_SIZE = 524288u;
 #define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
 #define TNX_M2_Y_PTR_T device atomic_int*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = (RAW_VAL_);                                                                              \
       if (metal::abs(fv_) < 32.0f) {                                                                             \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
@@ -748,18 +748,19 @@ constexpr uint DET4_HT_SIZE = 524288u;
 #define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
 #define TNX_M2_Y_PTR_T device atomic_int*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    const float fv_ = (RAW_VAL_);                                                                                \
-    const bool is_ovf_ = (!(HOVER_)) && !(metal::abs(fv_) < 32.0f);                                              \
+    const bool tnx_m2_live = (LIVE_);                                                                            \
+    const float fv_ = tnx_m2_live ? (RAW_VAL_) : 0.0f;                                                           \
+    const bool is_ovf_ = tnx_m2_live && ((HOVER_) || !(metal::abs(fv_) < 32.0f));                                \
     if (!simd_any(is_ovf_)) {                                                                                    \
-      if (!(HOVER_)) {                                                                                           \
+      if (tnx_m2_live) {                                                                                         \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
       }                                                                                                          \
-    } else if (!(HOVER_)) {                                                                                      \
+    } else if (tnx_m2_live) {                                                                                    \
       if (!is_ovf_) {                                                                                            \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
-      } else if (metal::isnan(fv_)) {                                                                            \
+      } else if ((HOVER_) || metal::isnan(fv_)) {                                                                \
         atomic_fetch_or_explicit(&TNX_M2_OVF_CNT_ARR[0], 0x80000000u, memory_order_relaxed);                     \
       } else {                                                                                                   \
         const size_t idx_ = size_t((const device int*)(PTR_) - TNX_M2_Y_INT_PTR);                                \
@@ -781,10 +782,12 @@ constexpr uint DET4_HT_SIZE = 524288u;
 #define TNX_M2_PAIR_TO_ROW(P_) ((P_) / TOPK)
 #define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)
 #define TNX_M2_Y_PTR_T device atomic_float*
-#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                            \
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
   do {                                                                                                           \
-    const float fv_ = (HOVER_) ? TNX_NAN : (RAW_VAL_);                                                           \
-    atomic_fetch_add_explicit((PTR_), fv_, memory_order_relaxed);                                                \
+    if (LIVE_) {                                                                                                 \
+      const float fv_ = (HOVER_) ? TNX_NAN : (RAW_VAL_);                                                         \
+      atomic_fetch_add_explicit((PTR_), fv_, memory_order_relaxed);                                              \
+    }                                                                                                            \
   } while (0)
 #endif
 
@@ -858,25 +861,36 @@ static_assert(COMPACT_SMEM == 0 || SMEM <= 16384, "Stage-2 COMPACT_SMEM_T exceed
 
 #define TNX_M2_DIRECT_SCATTER(C_OP_, ACC_, T_ROWS_, META_BASE_, N_ALIGN_, N_LIVE_, TOK_T_, WT_T_)                \
   do {                                                                                                           \
-    if (hfull) {                                                                                                 \
+    if (simd_all(hfull)) {                                                                                       \
       _Pragma("clang loop unroll(full)")                                                                         \
       TNX_FOR_ALL_IN(CAP, (C_OP_), i_, r_c_, n_c_) {                                                             \
-        if (r_c_ < (T_ROWS_) && ((N_ALIGN_) || n_c_ < (N_LIVE_))) {                                              \
-          const int tok_ = (TOK_T_)[(META_BASE_) + r_c_];                                                        \
-          if (tok_ >= 0 && tok_ < m_rows) {                                                                      \
-            TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_)], (ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_], hover); \
-          }                                                                                                      \
-        }                                                                                                        \
+        const bool in_bounds_ = (r_c_ < (T_ROWS_)) && ((N_ALIGN_) || n_c_ < (N_LIVE_));                        \
+        const int tok_ = in_bounds_ ? (TOK_T_)[(META_BASE_) + r_c_] : -1;                                        \
+        const bool live_ = in_bounds_ && (tok_ >= 0 && tok_ < m_rows);                                           \
+        const size_t safe_idx_ = live_ ? (size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_)) : 0ul;        \
+        const float val_ = live_ ? ((ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_]) : 0.0f;                           \
+        TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[safe_idx_], val_, hover, live_);                                     \
       }                                                                                                          \
     } else {                                                                                                     \
       _Pragma("clang loop unroll(full)")                                                                         \
-      TNX_FOR_HELD_IN(hm, CAP, (C_OP_), i_, r_c_, n_c_) {                                                        \
-        if (r_c_ < (T_ROWS_) && ((N_ALIGN_) || n_c_ < (N_LIVE_))) {                                              \
-          const int tok_ = (TOK_T_)[(META_BASE_) + r_c_];                                                        \
-          if (tok_ >= 0 && tok_ < m_rows) {                                                                      \
-            TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_)], (ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_], hover); \
+      for (short i_ = 0; i_ < short(CAP); ++i_) {                                                                \
+        bool live_ = false;                                                                                      \
+        size_t safe_idx_ = 0ul;                                                                                  \
+        float val_ = 0.0f;                                                                                       \
+        if (TNX_HELD_BIT(hm, i_)) {                                                                              \
+          const auto ids_ = (C_OP_).get_multidimensional_index(i_);                                              \
+          const int n_c_ = int(ids_[0]);                                                                         \
+          const int r_c_ = int(ids_[1]);                                                                         \
+          if (r_c_ < (T_ROWS_) && ((N_ALIGN_) || n_c_ < (N_LIVE_))) {                                            \
+            const int tok_ = (TOK_T_)[(META_BASE_) + r_c_];                                                      \
+            if (tok_ >= 0 && tok_ < m_rows) {                                                                    \
+              live_ = true;                                                                                      \
+              safe_idx_ = size_t(tok_) * size_t(TNX_M2_OUT_W) + size_t(n0 + n_c_);                               \
+              val_ = (ACC_)[i_] * (WT_T_)[(META_BASE_) + r_c_];                                                  \
+            }                                                                                                    \
           }                                                                                                      \
         }                                                                                                        \
+        TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[safe_idx_], val_, hover, live_);                                     \
       }                                                                                                          \
     }                                                                                                            \
   } while (0)
@@ -1059,9 +1073,12 @@ if constexpr (EXPERT_PERSIST != 0) {
             #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = col_base_sg + chunk * 32 + int(lane);
-              if (col_local < n_live) {
-                TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
-              }
+              const bool col_live = ((TNX_M2_OUT_W % BN) == 0) || (col_local < n_live);
+              TNX_M2_ATOMIC_SCATTER(
+                  &TNX_M2_Y_ARR[y_base + (col_live ? size_t(col_local) : 0ul)],
+                  col_live ? (float(ot[lr * OTP + col_local]) * w_row) : 0.0f,
+                  hover,
+                  col_live);
             }
           }
         }
@@ -1080,9 +1097,12 @@ if constexpr (EXPERT_PERSIST != 0) {
             #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = chunk * 32 + int(lane);
-              if (col_local < n_live) {
-                TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
-              }
+              const bool col_live = ((TNX_M2_OUT_W % BN) == 0) || (col_local < n_live);
+              TNX_M2_ATOMIC_SCATTER(
+                  &TNX_M2_Y_ARR[y_base + (col_live ? size_t(col_local) : 0ul)],
+                  col_live ? (float(ot[lr * OTP + col_local]) * w_row) : 0.0f,
+                  hover,
+                  col_live);
             }
           }
         }
@@ -1522,9 +1542,12 @@ for (int p = 0; p < n_sub; ++p) {
             #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = col_base_sg + chunk * 32 + int(lane);
-              if (N_ALIGNED || col_local < n_live) {
-                TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
-              }
+              const bool col_live = (N_ALIGNED || col_local < n_live);
+              TNX_M2_ATOMIC_SCATTER(
+                  &TNX_M2_Y_ARR[y_base + (col_live ? size_t(col_local) : 0ul)],
+                  col_live ? (float(ot[lr * OTP + col_local]) * w_row) : 0.0f,
+                  hover,
+                  col_live);
             }
           }
         }
@@ -1583,7 +1606,7 @@ for (int p = 0; p < n_sub; ++p) {
               } else {
                 const float vals[4] = { v0, v1, v2, v3 };
                 for (int chunk = 0; chunk < 4; ++chunk) {
-                  TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover);
+                  TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover, true);
                 }
               }
             } else
@@ -1592,9 +1615,12 @@ for (int p = 0; p < n_sub; ++p) {
               #pragma clang loop unroll(full)
               for (int chunk = 0; chunk < CHUNKS; ++chunk) {
                 const int col_local = chunk * 32 + int(lane);
-                if (N_ALIGNED || col_local < n_live) {
-                  TNX_M2_ATOMIC_SCATTER(&TNX_M2_Y_ARR[y_base + size_t(col_local)], float(ot[lr * OTP + col_local]) * w_row, hover);
-                }
+                const bool col_live = (N_ALIGNED || col_local < n_live);
+                TNX_M2_ATOMIC_SCATTER(
+                    &TNX_M2_Y_ARR[y_base + (col_live ? size_t(col_local) : 0ul)],
+                    col_live ? (float(ot[lr * OTP + col_local]) * w_row) : 0.0f,
+                    hover,
+                    col_live);
               }
             }
           }
@@ -1977,9 +2003,12 @@ for (int h = 0; h < (BM + OT_ROWS - 1) / OT_ROWS; ++h) {
 #pragma clang loop unroll(full)
             for (int chunk = 0; chunk < CHUNKS; ++chunk) {
               const int col_local = col_base_sg + chunk * 32 + int(lane);
-              if (N_ALIGNED || col_local < n_live) {
-                TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
-              }
+              const bool col_live = (N_ALIGNED || col_local < n_live);
+              TNX_M2_ATOMIC_SCATTER(
+                  col_live ? &y_ptr[chunk * 32] : &TNX_M2_Y_ARR[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0)],
+                  col_live ? (float(ot_row[chunk * 32]) * w_row) : 0.0f,
+                  hover,
+                  col_live);
             }
           }
         }
@@ -2054,7 +2083,7 @@ for (int h = 0; h < (BM + OT_ROWS - 1) / OT_ROWS; ++h) {
                 } else {
                   const float vals[4] = { v0, v1, v2, v3 };
                   for (int chunk = 0; chunk < 4; ++chunk) {
-                    TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover);
+                    TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], vals[chunk], hover, true);
                   }
                 }
               } else
@@ -2063,9 +2092,12 @@ for (int h = 0; h < (BM + OT_ROWS - 1) / OT_ROWS; ++h) {
 #pragma clang loop unroll(full)
                 for (int chunk = 0; chunk < CHUNKS; ++chunk) {
                   const int col_local = chunk * 32 + int(lane);
-                  if (N_ALIGNED || col_local < n_live) {
-                    TNX_M2_ATOMIC_SCATTER(&y_ptr[chunk * 32], float(ot_row[chunk * 32]) * w_row, hover);
-                  }
+                  const bool col_live = (N_ALIGNED || col_local < n_live);
+                  TNX_M2_ATOMIC_SCATTER(
+                      col_live ? &y_ptr[chunk * 32] : &TNX_M2_Y_ARR[size_t(tok) * size_t(TNX_M2_OUT_W) + size_t(n0)],
+                      col_live ? (float(ot_row[chunk * 32]) * w_row) : 0.0f,
+                      hover,
+                      col_live);
                 }
               }
             }
@@ -5667,6 +5699,8 @@ const int m = int(threadgroup_position_in_grid.y);
 
 constexpr int RED_COLS = (E <= 256) ? E : 256;
 constexpr int X_PAD = (K + 7) & ~7;
+constexpr size_t MODE27_SMEM_BYTES = size_t(X_PAD) * sizeof(XT) + size_t(E) * 4u + size_t(NSG * RED_COLS) * 4u + size_t(NSG) * 4u + size_t(NK) * 4u;
+static_assert(MODE27_SMEM_BYTES <= 32768u, "MODE 27 SMEM exceeds 32 KB");
 threadgroup XT x_tg[X_PAD] __attribute__((aligned(16)));
 threadgroup float rk[E];
 threadgroup float red_r[NSG * RED_COLS];
@@ -6189,18 +6223,18 @@ for (int h = 0; h < N_OT_CH; ++h) {
 #endif
 #if DET_I32_MODE == 1
 #define TNX_M29_Y_PTR_T device atomic_int*
-#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                    \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = metal::clamp((RAW_VAL_), -1023.99f, 1023.99f);                                           \
       atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 262144.0f)), memory_order_relaxed);                \
     }                                                                                                            \
   } while (0)
 #elif DET_I32_MODE == 2
 #define TNX_M29_Y_PTR_T device atomic_int*
-#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                    \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = (RAW_VAL_);                                                                              \
       if (metal::abs(fv_) < 32.0f) {                                                                             \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
@@ -6220,9 +6254,9 @@ for (int h = 0; h < N_OT_CH; ++h) {
 #elif DET_I32_MODE == 4
 constexpr uint DET4_HT_SIZE = 524288u;
 #define TNX_M29_Y_PTR_T device atomic_int*
-#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                    \
   do {                                                                                                           \
-    if (!(HOVER_)) {                                                                                             \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
       const float fv_ = (RAW_VAL_);                                                                              \
       if (metal::abs(fv_) < 32.0f) {                                                                             \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
@@ -6261,38 +6295,42 @@ constexpr uint DET4_HT_SIZE = 524288u;
   } while (0)
 #elif DET_I32_MODE == 5
 #define TNX_M29_Y_PTR_T device atomic_int*
-#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                    \
   do {                                                                                                           \
-    const float fv_ = (RAW_VAL_);                                                                                \
-    const bool is_ovf_ = (!(HOVER_)) && !(metal::abs(fv_) < 32.0f);                                              \
+    const bool tnx_m29_live = (LIVE_);                                                                           \
+    const float fv_ = tnx_m29_live ? (RAW_VAL_) : 0.0f;                                                          \
+    const bool is_ovf_ = tnx_m29_live && ((HOVER_) || !(metal::abs(fv_) < 32.0f));                               \
     if (!simd_any(is_ovf_)) {                                                                                    \
-      if (!(HOVER_)) {                                                                                           \
+      if (tnx_m29_live) {                                                                                        \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
       }                                                                                                          \
-    } else if (!(HOVER_)) {                                                                                      \
+    } else if (tnx_m29_live) {                                                                                   \
       if (!is_ovf_) {                                                                                            \
         atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
-      } else if (metal::isnan(fv_)) {                                                                            \
-        atomic_fetch_or_explicit(&TNX_M2_OVF_CNT_ARR[0], 0x80000000u, memory_order_relaxed);                     \
+      } else if ((HOVER_) || metal::isnan(fv_)) {                                                                \
+        atomic_fetch_or_explicit(&OVF_CNT[0], 0x80000000u, memory_order_relaxed);                                \
       } else {                                                                                                   \
-        const size_t idx_ = size_t((const device int*)(PTR_) - TNX_M2_Y_INT_PTR);                                \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
         const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
         const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
         const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
         atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
-        const uint pos_ = atomic_fetch_add_explicit(&TNX_M2_OVF_CNT_ARR[0], 1u, memory_order_relaxed);           \
+        const uint pos_ = atomic_fetch_add_explicit(&OVF_CNT[0], 1u, memory_order_relaxed);                      \
         if (pos_ < 262144u) {                                                                                    \
-          atomic_store_explicit(&TNX_M2_OVF_IDX_ARR[pos_], uint(idx_), memory_order_relaxed);                    \
-          atomic_store_explicit(&TNX_M2_OVF_VAL_ARR[pos_], hi_, memory_order_relaxed);                           \
+          atomic_store_explicit(&OVF_IDX[pos_], uint(idx_), memory_order_relaxed);                               \
+          atomic_store_explicit(&OVF_VAL[pos_], hi_, memory_order_relaxed);                                      \
         }                                                                                                        \
       }                                                                                                          \
     }                                                                                                            \
   } while (0)
 #else
 #define TNX_M29_Y_PTR_T device atomic_float*
-#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_)                                                           \
+#define TNX_M29_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                    \
   do {                                                                                                           \
-    atomic_fetch_add_explicit((PTR_), (RAW_VAL_), memory_order_relaxed);                                         \
+    if (LIVE_) {                                                                                                 \
+      const float fv_ = (HOVER_) ? TNX_NAN : (RAW_VAL_);                                                         \
+      atomic_fetch_add_explicit((PTR_), fv_, memory_order_relaxed);                                              \
+    }                                                                                                            \
   } while (0)
 #endif
 
@@ -6312,9 +6350,12 @@ constexpr uint DET4_HT_SIZE = 524288u;
         #pragma clang loop unroll(full)
         for (int chunk = 0; chunk < CHUNKS; ++chunk) {
           const int col_local = col_base_sg + chunk * 32 + int(lane);
-          if (N_ALIGNED || col_local < n_live) {
-            TNX_M29_ATOMIC_SCATTER(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, hover);
-          }
+          const bool col_live = (N_ALIGNED || col_local < n_live);
+          TNX_M29_ATOMIC_SCATTER(
+              col_live ? &y_ptr[chunk * 32] : &Y[size_t(tok) * size_t(N_OUT) + size_t(n0)],
+              col_live ? (ot_row[chunk * 32] * w_row) : 0.0f,
+              hover,
+              col_live);
         }
       }
     }
@@ -6335,9 +6376,12 @@ constexpr uint DET4_HT_SIZE = 524288u;
           #pragma clang loop unroll(full)
           for (int chunk = 0; chunk < CHUNKS; ++chunk) {
             const int col_local = chunk * 32 + int(lane);
-            if (N_ALIGNED || col_local < n_live) {
-              TNX_M29_ATOMIC_SCATTER(&y_ptr[chunk * 32], ot_row[chunk * 32] * w_row, hover);
-            }
+            const bool col_live = (N_ALIGNED || col_local < n_live);
+            TNX_M29_ATOMIC_SCATTER(
+                col_live ? &y_ptr[chunk * 32] : &Y[size_t(tok) * size_t(N_OUT) + size_t(n0)],
+                col_live ? (ot_row[chunk * 32] * w_row) : 0.0f,
+                hover,
+                col_live);
           }
         }
       }

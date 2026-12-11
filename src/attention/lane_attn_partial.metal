@@ -12,14 +12,12 @@
   const int r0 = tile * 16 + fm, r1 = r0 + 8;
   const int n0 = r0 < G * NQ ? L : 0;
   const int n1 = r1 < G * NQ ? L : 0;
-  threadgroup half Ps[SG * 16 * TK];
-  threadgroup half* myP = Ps + sg * 16 * TK;
   if (tile >= SGA) return;
   // a key head's query rows g * NQ + node, where q [1, H, NQ, D] keeps them; rows past them read as 0
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)Qp + (int64_t)hk * G * NQ * D, dextents<int32_t, 2>(D, G * NQ));
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK((device bfloat*)K + (int64_t)hk * K_strides[1], dextents<int32_t, 2>(D, L), array<int32_t, 2>({1, int32_t(K_strides[2])}));
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV((device bfloat*)V + (int64_t)hk * V_strides[1], dextents<int32_t, 2>(D, L), array<int32_t, 2>({1, int32_t(V_strides[2])}));
-  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(myP, dextents<int32_t, 2>(TK, 16));
+  using p_tensor = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
   constexpr auto dS = matmul2d_descriptor(16, TK, D, false, true, false, matmul2d_descriptor::mode::multiply);
   constexpr auto dO = matmul2d_descriptor(16, 128, TK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<dS, execution_simdgroup> opS;
@@ -27,8 +25,8 @@
   auto aQ = tQ.slice(0, tile * 16);
   auto bV0 = tV.slice(0, 0);
   // the op is exact up to 128 output columns: the head dimension goes in two halves
-  auto Olo = opO.template get_destination_cooperative_tensor<decltype(tP), decltype(bV0), float>();
-  auto Ohi = opO.template get_destination_cooperative_tensor<decltype(tP), decltype(bV0), float>();
+  auto Olo = opO.template get_destination_cooperative_tensor<p_tensor, decltype(bV0), float>();
+  auto Ohi = opO.template get_destination_cooperative_tensor<p_tensor, decltype(bV0), float>();
   for (int i = 0; i < 64; i++) { Olo[i] = 0.0f; Ohi[i] = 0.0f; }
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
   const int kbeg = int(c) * CK;

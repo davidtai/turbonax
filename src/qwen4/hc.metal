@@ -2236,6 +2236,9 @@ const size_t base = size_t(m_idx) * 256u + size_t(lane) * 8u;
 #ifndef QUANT_OUT
 #define QUANT_OUT 0
 #endif
+#ifndef WRITE_MIXED
+#define WRITE_MIXED 1
+#endif
 
 // Prefill fused up-GEMM (act_q [M, 256], act_s [M] @ up_q [HC*HIDDEN, 256], up_s [HC*HIDDEN])
 // + sigmoid(up) * n4 + mean_hc -> mixed [1, M, HIDDEN] bf16.
@@ -2707,10 +2710,12 @@ if constexpr (UP_FAST != 0 && QUANT_OUT == 0) {
 #pragma clang loop unroll(full)
       for (int p = 0; p < H_PREF_CNT; ++p) {
         const int r_bm = p * H_ROWS_PASS + hr0;
+#if WRITE_MIXED != 0
         if (r_bm < m_live) {
           *(device uint4*)(mixed + size_t(m0 + r_bm) * size_t(HIDDEN) + size_t(d0) + size_t(hc0)) =
               *(const threadgroup uint4*)(ot_ptr + r_bm * HTP + hc0);
         }
+#endif
       }
     } else {
       for (int ch = 0; ch < N_OT_CHUNKS; ++ch) {
@@ -2727,10 +2732,12 @@ if constexpr (UP_FAST != 0 && QUANT_OUT == 0) {
         for (int p = 0; p < H_PREF_CNT; ++p) {
           const int r_ht = p * H_ROWS_PASS + hr0;
           const int r_bm = row_base + r_ht;
+#if WRITE_MIXED != 0
           if (r_bm < m_live) {
             *(device uint4*)(mixed + size_t(m0 + r_bm) * size_t(HIDDEN) + size_t(d0) + size_t(hc0)) =
                 *(const threadgroup uint4*)(h_tile + r_ht * HTP + hc0);
           }
+#endif
         }
       }
     }
@@ -2828,8 +2835,8 @@ if (tid < uint(BM)) {
 }
 if constexpr (!(DIRECT_OUT_IO && !Q_STREAM_SC)) {
 if constexpr (Q_STREAM_SC) {
-  if (tid < uint(BN)) {
-    ws_t[tid] = up_s[size_t(d0) + size_t(tid)];
+  if (tid < uint(BN / 4)) {
+    *(threadgroup float4*)(ws_t + tid * 4u) = *(const device float4*)(up_s + size_t(d0) + size_t(tid) * 4u);
   }
 } else {
   constexpr uint WS_VECS = uint(HC * BN) / 4u;
@@ -2946,7 +2953,7 @@ if constexpr (USE_H_TILE && N_HT_CHUNKS > 1) {
   }
 }
 
-float ws_pref = 0.0f;
+float4 ws_pref = float4(0.0f);
 uint4 nw_pref = uint4(0);
 if constexpr (!USE_H_TILE && DIRECT_H_LOAD && (MT_UP > 1) && (CAP <= 32)) {
   if (m_live == BM) {
@@ -3042,7 +3049,7 @@ for (int s = 0; s < HC; ++s) {
       if (s > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
       if constexpr (Q_STREAM_SC) {
         if (s > 0) {
-          if (tid < uint(BN)) ws_t[tid] = ws_pref;
+          if (tid < uint(BN / 4)) *(threadgroup float4*)(ws_t + tid * 4u) = ws_pref;
 #if FROM_H != 0
           if (tid < uint(BN / 8)) {
             if constexpr (UP_EXP2 != 0) {
@@ -3092,7 +3099,7 @@ for (int s = 0; s < HC; ++s) {
           if (r_bm < m_live) TNX_HC6_LOAD_H_VEC4(h_pref[p], h_nxt_base + size_t(r_bm) * size_t(HC * HIDDEN) + size_t(hc0));
         }
         if constexpr (Q_STREAM_SC) {
-          if (tid < uint(BN)) ws_pref = up_s[size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid)];
+          if (tid < uint(BN / 4)) ws_pref = *(const device float4*)(up_s + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 4u);
 #if FROM_H != 0
           if (tid < uint(BN / 8)) nw_pref = *(const device uint4*)(norm_w + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 8u);
 #endif
@@ -3118,7 +3125,7 @@ for (int s = 0; s < HC; ++s) {
             if (r_bm < m_live) TNX_HC6_LOAD_H_VEC4(h_pref[p], h_nxt_base + size_t(r_bm) * size_t(HC * HIDDEN) + size_t(hc0));
           }
           if constexpr (Q_STREAM_SC) {
-            if (tid < uint(BN)) ws_pref = up_s[size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid)];
+            if (tid < uint(BN / 4)) ws_pref = *(const device float4*)(up_s + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 4u);
 #if FROM_H != 0
             if (tid < uint(BN / 8)) nw_pref = *(const device uint4*)(norm_w + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 8u);
 #endif
@@ -3184,7 +3191,7 @@ for (int s = 0; s < HC; ++s) {
             if (r_bm < m_live) TNX_HC6_LOAD_H_VEC4(h_pref[p], h_nxt_base + size_t(r_bm) * size_t(HC * HIDDEN) + size_t(hc0));
           }
           if constexpr (Q_STREAM_SC) {
-            if (tid < uint(BN)) ws_pref = up_s[size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid)];
+            if (tid < uint(BN / 4)) ws_pref = *(const device float4*)(up_s + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 4u);
 #if FROM_H != 0
             if (tid < uint(BN / 8)) nw_pref = *(const device uint4*)(norm_w + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 8u);
 #endif
@@ -3226,7 +3233,7 @@ for (int s = 0; s < HC; ++s) {
           if (s > 0 || hch > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
           if constexpr (Q_STREAM_SC) {
             if (hch == 0 && s > 0) {
-              if (tid < uint(BN)) ws_t[tid] = ws_pref;
+              if (tid < uint(BN / 4)) *(threadgroup float4*)(ws_t + tid * 4u) = ws_pref;
 #if FROM_H != 0
               if (tid < uint(BN / 8)) {
                 if constexpr (UP_EXP2 != 0) {
@@ -3260,7 +3267,7 @@ for (int s = 0; s < HC; ++s) {
             }
             if constexpr (Q_STREAM_SC) {
               if (hch == 0 && s + 1 < HC) {
-                if (tid < uint(BN)) ws_pref = up_s[size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid)];
+                if (tid < uint(BN / 4)) ws_pref = *(const device float4*)(up_s + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 4u);
 #if FROM_H != 0
                 if (tid < uint(BN / 8)) nw_pref = *(const device uint4*)(norm_w + size_t(s + 1) * size_t(HIDDEN) + size_t(d0) + size_t(tid) * 8u);
 #endif
@@ -3284,7 +3291,7 @@ for (int s = 0; s < HC; ++s) {
           if (s + 1 < HC) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (Q_STREAM_SC) {
-              if (tid < uint(BN)) ws_t[tid] = ws_pref;
+              if (tid < uint(BN / 4)) *(threadgroup float4*)(ws_t + tid * 4u) = ws_pref;
 #if FROM_H != 0
               if (tid < uint(BN / 8)) {
                 if constexpr (UP_EXP2 != 0) {
@@ -3470,7 +3477,9 @@ for (int ch = 0; ch < N_OT_CHUNKS; ++ch) {
       const size_t k_off = size_t(lane) * 8u;
       const uint4 mu = *(const threadgroup uint4*)(ot + lr * OTP + int(k_off));
       const int m_out = m0 + row;
+#if WRITE_MIXED != 0
       *(device uint4*)(mixed + size_t(m_out) * size_t(HIDDEN) + size_t(d0) + k_off) = mu;
+#endif
 
       const vec<bfloat, 4> m_v0 = as_type<vec<bfloat, 4>>(mu.xy);
       const vec<bfloat, 4> m_v1 = as_type<vec<bfloat, 4>>(mu.zw);
@@ -3531,6 +3540,7 @@ if constexpr (DIRECT_OUT_IO) {
     TNX_FOR_HELD_IN_V(hm, CAP, i) dT[i] = bfloat(mix_acc[i]);
   }
   if (hover) TNX_FOR_HELD_V(dT, i) dT[i] = bfloat(TNX_NAN);
+#if WRITE_MIXED != 0
   if (m_live == BM) {
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tC(
         (device bfloat*)mixed + size_t(m0) * size_t(HIDDEN) + size_t(d0),
@@ -3542,6 +3552,7 @@ if constexpr (DIRECT_OUT_IO) {
       if (r_c < m_live) mixed[size_t(m0 + r_c) * size_t(HIDDEN) + size_t(d0 + n_c)] = dT[i];
     }
   }
+#endif
 } else {
 for (int ch = 0; ch < N_OT_CHUNKS; ++ch) {
   const int row_base = ch * OT_ROWS;
@@ -3568,12 +3579,14 @@ for (int ch = 0; ch < N_OT_CHUNKS; ++ch) {
 #pragma clang loop unroll(full)
   for (int p = 0; p < OT_N_PASS; ++p) {
     const int nr = p * ROWS_PASS + nr0;
+#if WRITE_MIXED != 0
     if (nr < OT_ROWS && (row_base + nr) < m_live) {
       const threadgroup uint4* osrc = (const threadgroup uint4*)(ot + nr * OTP + nc);
       device uint4* odst = (device uint4*)(mixed + size_t(m0 + row_base + nr) * size_t(HIDDEN) + size_t(d0 + nc));
       odst[0] = osrc[0];
       odst[1] = osrc[1];
     }
+#endif
   }
 }
 }
@@ -6424,6 +6437,55 @@ if (INJ_FLOATS > 0) {
   for (int idx = int(tid); idx < INJ_FLOATS; idx += NT) inj_t[idx] = 0.0f;
 }
 
+#if PART_F16 != 0
+#define TNX_HC15_COMBINE_STREAM_F16(si_var_, n_s_, acc_pair_, val_expr_) \
+  do {                                                                     \
+    if (all_held) {                                                        \
+      _Pragma("clang loop unroll(full)")                                   \
+      TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {                              \
+        const float hv_ = float(half((val_expr_)));                        \
+        if constexpr ((n_s_) == 4) {                                       \
+          if ((si_var_) == 0) acc[i_] = hv_;                               \
+          else if ((si_var_) == 1) acc[i_] += hv_;                         \
+          else if ((si_var_) == 2) (acc_pair_)[i_] = hv_;                  \
+          else acc[i_] += ((acc_pair_)[i_] + hv_);                         \
+        } else {                                                           \
+          if ((si_var_) == 0) acc[i_] = hv_;                               \
+          else acc[i_] += hv_;                                             \
+        }                                                                  \
+      }                                                                    \
+    } else {                                                               \
+      _Pragma("clang loop unroll(full)")                                   \
+      TNX_FOR_HELD_IN(hm, CAP, cT, i_, r_c, n_c) {                         \
+        const float hv_ = float(half((val_expr_)));                        \
+        if constexpr ((n_s_) == 4) {                                       \
+          if ((si_var_) == 0) acc[i_] = hv_;                               \
+          else if ((si_var_) == 1) acc[i_] += hv_;                         \
+          else if ((si_var_) == 2) (acc_pair_)[i_] = hv_;                  \
+          else acc[i_] += ((acc_pair_)[i_] + hv_);                         \
+        } else {                                                           \
+          if ((si_var_) == 0) acc[i_] = hv_;                               \
+          else acc[i_] += hv_;                                             \
+        }                                                                  \
+      }                                                                    \
+    }                                                                      \
+  } while (0)
+#define TNX_HC15_ACCUM_TILE(dst_, xs_ptr_, ws_ptr_)                                                  \
+  do {                                                                                               \
+    if (all_held) {                                                                                  \
+      _Pragma("clang loop unroll(full)")                                                             \
+      TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {                                                        \
+        (dst_)[i_] = metal::fma(float(cT[i_]), (xs_ptr_)[r_c] * (ws_ptr_)[n_c], (dst_)[i_]);         \
+      }                                                                                              \
+    } else {                                                                                         \
+      _Pragma("clang loop unroll(full)")                                                             \
+      TNX_FOR_HELD_IN(hm, CAP, cT, i_, r_c, n_c) {                                                   \
+        (dst_)[i_] = metal::fma(float(cT[i_]), (xs_ptr_)[r_c] * (ws_ptr_)[n_c], (dst_)[i_]);         \
+      }                                                                                              \
+    }                                                                                                \
+  } while (0)
+#endif
+
 if constexpr (MEGA_FAST != 0) {
 if constexpr (MEGA_1PASS != 0) {
 #if HC_WITH_WRITE == 1
@@ -6632,6 +6694,9 @@ if constexpr (MEGA_1PASS != 0) {
     }                                                                                                \
   } while (0)
 
+#if PART_F16 != 0
+  float acc_pair[(S_PER_SK == 4) ? CAP : 1];
+#endif
   for (int si = 0; si < S_PER_SK; ++si) {
     const int s_idx = s_begin + si;
     const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
@@ -6757,6 +6822,9 @@ if constexpr (MEGA_1PASS != 0) {
 #pragma clang loop unroll(full)
       for (short i_ = 0; i_ < CAP; ++i_) acc_s[i_] = 0.0f;
       TNX_HC15_RUN_1PASS(acc_s);
+#if PART_F16 != 0
+      TNX_HC15_COMBINE_STREAM_F16(si, S_PER_SK, acc_pair, acc_s[i_] * ir_t[r_c]);
+#else
       if (all_held) {
 #pragma clang loop unroll(full)
         TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {
@@ -6768,6 +6836,7 @@ if constexpr (MEGA_1PASS != 0) {
           acc[i_] = metal::fma(acc_s[i_], ir_t[r_c], acc[i_]);
         }
       }
+#endif
     }
 #undef TNX_HC15_RUN_1PASS
 
@@ -6997,10 +7066,20 @@ if constexpr (MEGA_1PASS != 0) {
     }                                                                                              \
   } while (0)
 
+#if PART_F16 != 0
+  float acc_pair[(S_PER_SK == 4) ? CAP : 1];
+#endif
   for (int si = 0; si < S_PER_SK; ++si) {
     const int s_idx = s_begin + si;
     const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
     float inv_rms_reg[ROWS_SG];
+#if PART_F16 != 0
+    float acc_s[(S_PER_SK > 1) ? CAP : 1];
+    if constexpr (S_PER_SK > 1) {
+#pragma clang loop unroll(full)
+      for (short i_ = 0; i_ < CAP; ++i_) acc_s[i_] = 0.0f;
+    }
+#endif
     float inj_s[ROWS_SG][HC];
     if (WITH_INJ != 0) {
 #pragma clang loop unroll(full)
@@ -7075,6 +7154,13 @@ if constexpr (MEGA_1PASS != 0) {
         a_tensor sA(xq_cur, extents<int, FB, BM>(), array<int, 2>({1, XQ_STRIDE}));
         auto sW = tW.template slice<FB, BN>(g * FB, 0);
         op_m.run(sA, sW, cT);
+#if PART_F16 != 0
+        if constexpr (S_PER_SK > 1) {
+          TNX_HC15_ACCUM_TILE(acc_s, xs_cur, ws_cur);
+        } else {
+          TNX_HC15_ACCUM_TILE(acc, xs_cur, ws_cur);
+        }
+#else
         if (all_held) {
 #pragma clang loop unroll(full)
           TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {
@@ -7086,6 +7172,7 @@ if constexpr (MEGA_1PASS != 0) {
             acc[i_] = metal::fma(float(cT[i_]), xs_cur[r_c] * ws_cur[n_c], acc[i_]);
           }
         }
+#endif
         if (b + 1 < NB_STREAM) {
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -7103,6 +7190,13 @@ if constexpr (MEGA_1PASS != 0) {
         a_tensor sA(xq_t_base, extents<int, FB, BM>(), array<int, 2>({1, XQ_STRIDE}));
         auto sW = tW.template slice<FB, BN>(g * FB, 0);
         op_m.run(sA, sW, cT);
+#if PART_F16 != 0
+        if constexpr (S_PER_SK > 1) {
+          TNX_HC15_ACCUM_TILE(acc_s, xs_t_base, ws_t_base);
+        } else {
+          TNX_HC15_ACCUM_TILE(acc, xs_t_base, ws_t_base);
+        }
+#else
         if (all_held) {
 #pragma clang loop unroll(full)
           TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {
@@ -7114,8 +7208,14 @@ if constexpr (MEGA_1PASS != 0) {
             acc[i_] = metal::fma(float(cT[i_]), xs_t_base[r_c] * ws_t_base[n_c], acc[i_]);
           }
         }
+#endif
       }
     }
+#if PART_F16 != 0
+    if constexpr (S_PER_SK > 1) {
+      TNX_HC15_COMBINE_STREAM_F16(si, S_PER_SK, acc_pair, acc_s[i_]);
+    }
+#endif
 
     if (WITH_INJ != 0) {
 #pragma clang loop unroll(full)
@@ -7207,7 +7307,17 @@ const device bfloat* h_cur = h_next;
 const device bfloat* h_cur = h_in;
 #endif
 
+#if PART_F16 != 0
+float acc_pair[(HC == 4) ? CAP : 1];
+#endif
 for (int s_idx = 0; s_idx < HC; ++s_idx) {
+#if PART_F16 != 0
+  float acc_s[(HC > 1) ? CAP : 1];
+  if constexpr (HC > 1) {
+#pragma clang loop unroll(full)
+    for (short i_ = 0; i_ < CAP; ++i_) acc_s[i_] = 0.0f;
+  }
+#endif
   const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
   float inv_rms_reg[ROWS_SG];
   float inj_s[ROWS_SG][HC];
@@ -7377,6 +7487,13 @@ for (int s_idx = 0; s_idx < HC; ++s_idx) {
     a_tensor sA(xq_t, extents<int, FB, BM>(), array<int, 2>({1, XQ_STRIDE}));
     auto sW = tW.template slice<FB, BN>(g * FB, 0);
     op_m.run(sA, sW, cT);
+#if PART_F16 != 0
+    if constexpr (HC > 1) {
+      TNX_HC15_ACCUM_TILE(acc_s, xs_t, ws_t);
+    } else {
+      TNX_HC15_ACCUM_TILE(acc, xs_t, ws_t);
+    }
+#else
     if (all_held) {
 #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(CAP, cT, i_, r_c, n_c) {
@@ -7388,7 +7505,13 @@ for (int s_idx = 0; s_idx < HC; ++s_idx) {
         acc[i_] = metal::fma(float(cT[i_]), xs_t[r_c] * ws_t[n_c], acc[i_]);
       }
     }
+#endif
   }
+#if PART_F16 != 0
+  if constexpr (HC > 1) {
+    TNX_HC15_COMBINE_STREAM_F16(s_idx, HC, acc_pair, acc_s[i_]);
+  }
+#endif
   if (WITH_INJ != 0) {
 #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS_SG; ++r) {
@@ -7404,6 +7527,10 @@ for (int s_idx = 0; s_idx < HC; ++s_idx) {
   }
 }
 }
+#if PART_F16 != 0
+#undef TNX_HC15_COMBINE_STREAM_F16
+#undef TNX_HC15_ACCUM_TILE
+#endif
 
 #if SPLIT_K_PART != 0
 if (INJ_FLOATS > 0 && WITH_INJ != 0) {

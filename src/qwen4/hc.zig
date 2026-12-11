@@ -4858,7 +4858,7 @@ fn resolveHc15TileCfg(
     const xq_stride: c_int = 256 + xq_pad;
     const xq_bytes: c_int = bm * xq_stride;
     const ir_floats: c_int = if (mega_1pass) bm else if (with_write and !mega_regh) (bm * s_per_sk) else 0;
-    const inj_floats: c_int = if (with_inj and (!mega_fast or s_per_sk > 1)) (bm * hc) else 0;
+    const inj_floats: c_int = if (with_inj and !(split_k > 1 and mega_fast and s_per_sk == 1)) (bm * hc) else 0;
     const single_buf: c_int = xq_bytes + (bm + 256) * 4;
     const db_max_bytes: c_int = if (mega_db2 and bm == 32) 20480 else 16384;
     const db_nbuf: c_int = if ((bm == 16 or (mega_db2 and bm == 32)) and (2 * single_buf + (ir_floats + inj_floats) * 4) <= db_max_bytes) 2 else 1;
@@ -9472,6 +9472,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
     try runUpVec4Parity(st);
     try runMegaBm16MtParity(st);
     try runUpDirectMtParity(st);
+    try runBugfixHcQsaParity(st);
 }
 
 const HcTestEnvC = struct {
@@ -10480,4 +10481,142 @@ test "gpu-nax: hint8_hc HC5_FAST=1 0-ULP parity" {
     try checkEq(np_ref.act_q, np_ref.act_s, null, np_fast.act_q, np_fast.act_s, null, @intCast(m_rows), @intCast(hc), st);
 
     std.debug.print("gpu-nax hint8_hc: HC5_FAST=1 0-ULP parity (down_out + split f32/f16 +/- inj, M=53) -> ok\n", .{});
+}
+
+/// Regression parity tests for Wave 2B HC + QSA bugfixes:
+///   (a) `hcUpMixQuantOnlyPrefillFromH` (`HC_MODE=6`, `WRITE_MIXED=0`) compiles & matches `hcUpMixQuantPrefillFromH` 0-ULP;
+///   (b) `HC_MODE=6` with `Q_USE_HTILE=1, BM=32, NSG=4` matches `NSG=8` 0-ULP (`ws_t[128..255]`, restoring env vars);
+///   (c) `QSA_KERNEL == 31` (`TNX_QSA_K26_FAST=1`) matches `K26` (`TNX_QSA_K26_FAST=0`) 0-ULP on V (`v_t`); K preserves MLX rounding.
+pub fn runBugfixHcQsaParity(s: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(s) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const qsa = @import("../attention/qsa.zig");
+
+    const saved = [_]HcSavedEnv{
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_V2"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_VEC4"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UPQ_CFG"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_HTILE"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_BM"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_HT_ROWS"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_OT_ROWS"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_SWZ"),
+        try HcSavedEnv.save(alloc, "TNX_HC_UP_Q_NSG"),
+        try HcSavedEnv.save(alloc, "TNX_QSA_K26_FAST"),
+    };
+    defer for (saved) |sv| sv.restore(alloc);
+
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_V2");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_VEC4");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UPQ_CFG");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_HTILE");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_BM");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_HT_ROWS");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_OT_ROWS");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_SWZ");
+    _ = HcTestEnvC.unsetenv("TNX_HC_UP_Q_NSG");
+
+    // (a) & (b): HC_MODE == 6 WRITE_MIXED=0 + Q_STREAM_SC NSG=4 vs NSG=8
+    {
+        const hc: c_int = 4;
+        const hidden: c_int = 2048;
+        const k_w: c_int = hc * hidden;
+        const low: c_int = 256;
+        const eps: f32 = 1e-6;
+        const m_pf: c_int = 77;
+
+        const nw = try hcMakeTestBf(alloc, 0xB201, &.{ hc, hidden }, 0.4, s);
+        defer _ = mlx.mlx_array_free(nw);
+        const dw_bf = try hcMakeTestBf(alloc, 0xB202, &.{ low, k_w }, 0.05, s);
+        defer _ = mlx.mlx_array_free(dw_bf);
+        const uw_bf = try hcMakeTestBf(alloc, 0xB203, &.{ k_w, low }, 0.1, s);
+        defer _ = mlx.mlx_array_free(uw_bf);
+        const iw_nk = try hcMakeTestBf(alloc, 0xB204, &.{ hc, k_w }, 0.05, s);
+        defer _ = mlx.mlx_array_free(iw_nk);
+        var iw_kn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(iw_kn);
+        try mlx.check(mlx.mlx_transpose(&iw_kn, iw_nk, s));
+        var iw_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(iw_t);
+        try mlx.check(mlx.mlx_contiguous(&iw_t, iw_kn, true, s));
+
+        var q_dn = try @import("../root.zig").quantizeI8(dw_bf, @import("../root.zig").hint8Format(@intCast(k_w)).?, .w, s);
+        defer q_dn.deinit();
+        var q_up = try @import("../root.zig").quantizeI8(uw_bf, @import("../root.zig").hint8Format(@intCast(low)).?, .w, s);
+        defer q_up.deinit();
+
+        const h0 = try hcMakeTestBf(alloc, 0xB205, &.{ 1, m_pf, k_w }, 0.3, s);
+        defer _ = mlx.mlx_array_free(h0);
+        var nq = try hcNormQuantPrefillNoN4(h0, nw, iw_t, null, null, hc, hidden, m_pf, eps, s);
+        defer nq.deinit();
+        var sq = try hcDownSiluQuantRfPrefill(nq.xq, nq.xs, q_dn.q, q_dn.s, k_w, m_pf, s);
+        defer sq.deinit();
+
+        var q_ref = try hcUpMixQuantPrefillFromH(sq.act_q, sq.act_s, q_up.q, q_up.s, h0, nw, nq.inv_rms, hc, hidden, m_pf, s);
+        defer q_ref.deinit();
+        var q_only = try hcUpMixQuantOnlyPrefillFromH(sq.act_q, sq.act_s, q_up.q, q_up.s, h0, nw, nq.inv_rms, hc, hidden, m_pf, s);
+        defer q_only.deinit();
+        try hcExpectEqualI8Bits(q_only.xq, q_ref.xq, @intCast(m_pf * hidden), "bugfix_hc6_quant_only.xq");
+        try hcExpectEqualF32Bits(q_only.xs, q_ref.xs, @intCast(@divExact(hidden, 256) * m_pf), "bugfix_hc6_quant_only.xs");
+
+        _ = HcTestEnvC.setenv("TNX_HC_UP_Q_HTILE", "1", 1);
+        _ = HcTestEnvC.setenv("TNX_HC_UP_Q_BM", "32", 1);
+        _ = HcTestEnvC.setenv("TNX_HC_UP_Q_NSG", "8", 1);
+        var q_nsg8 = try hcUpMixQuantPrefillFromHWithBm(sq.act_q, sq.act_s, q_up.q, q_up.s, h0, nw, nq.inv_rms, hc, hidden, m_pf, 32, s);
+        defer q_nsg8.deinit();
+
+        _ = HcTestEnvC.setenv("TNX_HC_UP_Q_NSG", "4", 1);
+        var q_nsg4 = try hcUpMixQuantPrefillFromHWithBm(sq.act_q, sq.act_s, q_up.q, q_up.s, h0, nw, nq.inv_rms, hc, hidden, m_pf, 32, s);
+        defer q_nsg4.deinit();
+
+        try hcExpectEqualBf16Bits(q_nsg4.mixed, q_nsg8.mixed, @intCast(m_pf * hidden), "bugfix_hc6_qstream_nsg4.mixed");
+        try hcExpectEqualI8Bits(q_nsg4.xq, q_nsg8.xq, @intCast(m_pf * hidden), "bugfix_hc6_qstream_nsg4.xq");
+        try hcExpectEqualF32Bits(q_nsg4.xs, q_nsg8.xs, @intCast(@divExact(hidden, 256) * m_pf), "bugfix_hc6_qstream_nsg4.xs");
+
+        var qo_nsg4 = try hcUpMixQuantOnlyPrefillFromHWithBm(sq.act_q, sq.act_s, q_up.q, q_up.s, h0, nw, nq.inv_rms, hc, hidden, m_pf, 32, s);
+        defer qo_nsg4.deinit();
+        try hcExpectEqualI8Bits(qo_nsg4.xq, q_nsg8.xq, @intCast(m_pf * hidden), "bugfix_hc6_qstream_only_nsg4.xq");
+        try hcExpectEqualF32Bits(qo_nsg4.xs, q_nsg8.xs, @intCast(@divExact(hidden, 256) * m_pf), "bugfix_hc6_qstream_only_nsg4.xs");
+    }
+
+    // (c): QSA_KERNEL == 31 (TNX_QSA_K26_FAST=1) vs K26 (TNX_QSA_K26_FAST=0) 0-ULP on V. K is NOT compared: K31's
+    // K RMSNorm deliberately rounds like MLX's rms_norm (`w * T(x * inv)` in T), which the served model and its
+    // drafter are tuned to; making it fp32 like K26 lowered p01/p14/p21 acceptance (w2-bisect arm A, 2026-12-11).
+    {
+        const hq: c_int = 16;
+        const hk: c_int = 2;
+        const hd: c_int = 256;
+        const s_len: c_int = 65;
+        const off_qsa: c_int = 7;
+        const rd_qsa: c_int = 64;
+        const theta_qsa: f32 = 10000000.0;
+        const eps_qsa: f32 = 1e-6;
+
+        const qp = try hcMakeTestBf(alloc, 0xB601, &.{ 1, s_len, hq * 512 }, 0.5, s);
+        defer _ = mlx.mlx_array_free(qp);
+        const kp = try hcMakeTestBf(alloc, 0xB602, &.{ 1, s_len, hk * hd }, 0.5, s);
+        defer _ = mlx.mlx_array_free(kp);
+        const vp = try hcMakeTestBf(alloc, 0xB603, &.{ 1, s_len, hk * hd }, 0.5, s);
+        defer _ = mlx.mlx_array_free(vp);
+        const qw = try hcMakeTestBf(alloc, 0xB604, &.{hd}, 0.8, s);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try hcMakeTestBf(alloc, 0xB605, &.{hd}, 0.8, s);
+        defer _ = mlx.mlx_array_free(kw);
+
+        _ = HcTestEnvC.setenv("TNX_QSA_K26_FAST", "0", 1);
+        var k26_ref = (try qsa.attnPrefillQkvPrepQuant(qp, kp, vp, qw, kw, hq, hk, s_len, off_qsa, rd_qsa, theta_qsa, eps_qsa, s)) orelse return error.ParityTestFailed;
+        defer k26_ref.deinit();
+
+        _ = HcTestEnvC.setenv("TNX_QSA_K26_FAST", "1", 1);
+        var k31_fast = (try qsa.attnPrefillQkvPrepQuant(qp, kp, vp, qw, kw, hq, hk, s_len, off_qsa, rd_qsa, theta_qsa, eps_qsa, s)) orelse return error.ParityTestFailed;
+        defer k31_fast.deinit();
+
+        try hcExpectEqualBf16Bits(k31_fast.v_t, k26_ref.v_t, @intCast(hk * s_len * hd), "bugfix_qsa_k31_vs_k26.v_t");
+    }
+
+    std.debug.print("gpu-nax hint8_hc: bugfix HC6 WRITE_MIXED=0 + Q_STREAM_SC NSG=4 + QSA K31 0-ULP V parity -> ok\n", .{});
+}
+
+test "gpu-nax: qwen4/hc: bugfix HC and QSA parity" {
+    try runBugfixHcQsaParity(mlx.gpuStream());
 }

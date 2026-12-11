@@ -314,20 +314,15 @@ if constexpr (NGQ_FAST == 2) {
       v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
     }
 
+    vec<YT, 4> y0_nxt, y1_nxt;
+    vec<ZT, 4> z0_nxt, z1_nxt;
     if constexpr (ROWS_PER_SG > 1) {
-      vec<YT, 4> y0_nxt, y1_nxt;
-      vec<ZT, 4> z0_nxt, z1_nxt;
       if (rr + 1 < ROWS_PER_SG && m + 8 < M_ROWS) {
         TNX_LOAD_YZ(m + 8, y0_nxt, y1_nxt, z0_nxt, z1_nxt);
       }
-      TNX_FWHT256_UNSCALED(v, 0, lane);
-      y0 = y0_nxt;
-      y1 = y1_nxt;
-      z0 = z0_nxt;
-      z1 = z1_nxt;
-    } else {
-      TNX_FWHT256_UNSCALED(v, 0, lane);
     }
+
+    TNX_FWHT256_UNSCALED(v, 0, lane);
 
     float amax = 0.0f;
 #pragma clang loop unroll(full)
@@ -345,6 +340,15 @@ if constexpr (NGQ_FAST == 2) {
     const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
     *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
     if (lane == 0u) xs[size_t(blk) * size_t(M_ROWS) + size_t(m)] = sv;
+
+    if constexpr (ROWS_PER_SG > 1) {
+      if (rr + 1 < ROWS_PER_SG) {
+        y0 = y0_nxt;
+        y1 = y1_nxt;
+        z0 = z0_nxt;
+        z1 = z1_nxt;
+      }
+    }
   }
 } else {
   const int m_base = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid);
@@ -488,20 +492,14 @@ if constexpr (EPIQ_FAST != 0) {
       v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
     }
 
+    vec<AT, 4> a0_nxt, a1_nxt;
+    vec<QT, 4> g0_nxt, g1_nxt;
     if constexpr (ROWS_PER_SG > 1) {
-      vec<AT, 4> a0_nxt, a1_nxt;
-      vec<QT, 4> g0_nxt, g1_nxt;
       if (rr + 1 < ROWS_PER_SG && m + 1 < M_ROWS) {
         TNX_LOAD_AG(m + 1, a0_nxt, a1_nxt, g0_nxt, g1_nxt);
       }
-      TNX_FWHT256_UNSCALED(v, 0, lane);
-      a0 = a0_nxt;
-      a1 = a1_nxt;
-      g0 = g0_nxt;
-      g1 = g1_nxt;
-    } else {
-      TNX_FWHT256_UNSCALED(v, 0, lane);
     }
+    TNX_FWHT256_UNSCALED(v, 0, lane);
 
     float amax = 0.0f;
 #pragma clang loop unroll(full)
@@ -525,6 +523,13 @@ if constexpr (EPIQ_FAST != 0) {
     const size_t out_off = size_t(m) * size_t(H_COUNT * 256) + k_global;
     *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
     if (lane == 0u) xs[size_t(h) * size_t(M_ROWS) + size_t(m)] = sv;
+
+    if constexpr (ROWS_PER_SG > 1) {
+      a0 = a0_nxt;
+      a1 = a1_nxt;
+      g0 = g0_nxt;
+      g1 = g1_nxt;
+    }
   }
 
 #undef TNX_LOAD_AG
@@ -744,15 +749,17 @@ if (comp < 2) {
     const T bsig = bv < T(0) ? by : T(1) - by;
     pg[(size_t(t) * size_t(HV) + h) * 2u + 1u] = float(bsig);
     const GT apd = GT(float(av) + float(dt_bias[h]));
-    const float ex = metal::precise::exp(float(apd));
-    const float xp1 = 1.0f + ex;
     float sp;
-    if (xp1 == metal::numeric_limits<float>::max()) {
-      sp = metal::numeric_limits<float>::max();
-    } else if (xp1 == 1.0f) {
-      sp = ex;
+    if (float(apd) > 20.0f) {
+      sp = float(apd);
     } else {
-      sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+      const float ex = metal::precise::exp(float(apd));
+      const float xp1 = 1.0f + ex;
+      if (xp1 == 1.0f) {
+        sp = ex;
+      } else {
+        sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+      }
     }
     pg[(size_t(t) * size_t(HV) + h) * 2u] = float(GT(metal::precise::exp(-(ea * sp))));
   }
@@ -862,11 +869,23 @@ if (row >= q_rows + k_rows + v_rows + kraw_rows) {
   const float eps = as_type<float>(uint(EPS_BITS));
   const float ss = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
   const float inv_rms = metal::rsqrt(ss * (1.0f / 128.0f) + eps);
-  v0 = float(bfloat((v0 * inv_rms) * float(iqw[lane])));
-  v1 = float(bfloat((v1 * inv_rms) * float(iqw[lane + 32u])));
-  v2 = float(bfloat((v2 * inv_rms) * float(iqw[lane + 64u])));
-  v3 = float(bfloat((v3 * inv_rms) * float(iqw[lane + 96u])));
-  if constexpr (RD == 64) {
+  v0 = float(T((v0 * inv_rms) * float(iqw[lane])));
+  v1 = float(T((v1 * inv_rms) * float(iqw[lane + 32u])));
+  v2 = float(T((v2 * inv_rms) * float(iqw[lane + 64u])));
+  v3 = float(T((v3 * inv_rms) * float(iqw[lane + 96u])));
+  if constexpr (RD == 32) {
+    const device float* arow = angles + size_t(seq) * size_t(RD);
+    const float partner = simd_shuffle_xor(v0, ushort(16));
+    if (lane < 16u) {
+      const float cs = arow[lane];
+      const float sn = arow[16u + lane];
+      v0 = v0 * cs - partner * sn;
+    } else {
+      const float cs = arow[lane - 16u];
+      const float sn = arow[lane];
+      v0 = partner * sn + v0 * cs;
+    }
+  } else if constexpr (RD == 64) {
     const device float* arow = angles + size_t(seq) * size_t(RD);
     const float cs = arow[lane];
     const float sn = arow[32u + lane];
@@ -874,6 +893,20 @@ if (row >= q_rows + k_rows + v_rows + kraw_rows) {
     const float r1 = v0 * sn + v1 * cs;
     v0 = r0;
     v1 = r1;
+  } else if constexpr (RD == 128) {
+    const device float* arow = angles + size_t(seq) * size_t(RD);
+    const float cs0 = arow[lane];
+    const float sn0 = arow[64u + lane];
+    const float r0 = v0 * cs0 - v2 * sn0;
+    const float r2 = v0 * sn0 + v2 * cs0;
+    const float cs1 = arow[32u + lane];
+    const float sn1 = arow[96u + lane];
+    const float r1 = v1 * cs1 - v3 * sn1;
+    const float r3 = v1 * sn1 + v3 * cs1;
+    v0 = r0;
+    v1 = r1;
+    v2 = r2;
+    v3 = r3;
   }
   const size_t out_base = (size_t(ih) * size_t(S) + size_t(seq)) * 128u;
   oq_idx[out_base + lane] = T(v0);
@@ -1417,15 +1450,17 @@ if (sgid < uint(2 * TL) && lane == 0u) {
   const T by = T(1) / (T(1) + metal::exp(metal::abs(bv)));
   const T bsig = (bv < T(0)) ? by : (T(1) - by);
   const GT apd = GT(float(av) + float(dt_bias[h_ab]));
-  const float ex = metal::precise::exp(float(apd));
-  const float xp1 = 1.0f + ex;
   float sp;
-  if (xp1 == metal::numeric_limits<float>::max()) {
-    sp = metal::numeric_limits<float>::max();
-  } else if (xp1 == 1.0f) {
-    sp = ex;
+  if (float(apd) > 20.0f) {
+    sp = float(apd);
   } else {
-    sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+    const float ex = metal::precise::exp(float(apd));
+    const float xp1 = 1.0f + ex;
+    if (xp1 == 1.0f) {
+      sp = ex;
+    } else {
+      sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+    }
   }
   const float gf = float(GT(metal::precise::exp(-(ea * sp))));
   const float bf = float(bsig);
