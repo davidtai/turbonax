@@ -33,7 +33,7 @@
   for (int t = 0; t < nr; t++)
     for (int u = 0; u < C4; u++) {
       const float4 v = KEEP ? y[t * C4 + u] : LD(t, u) - m[u];
-      *(device char4*)(ob + t * D + 4 * u) = char4(rint(DIVIDE ? v / sc : v * inv));
+      *(device char4*)(ob + t * D + 4 * u) = char4(clamp(int4(rint(DIVIDE ? v / sc : v * inv)), int4(-127), int4(127)));
     }
   #undef LD
   if (lane == 0) scales[id] = sc;

@@ -7,8 +7,10 @@
 //   MODE 0     device tensors, the library's own K loop (one run over the whole K, or the whole K slice);
 //   MODE 1     device tensors, a K loop of BK-deep slices (multiply_accumulate);
 //   MODE 2     a block fold (gemmI8Block, below): FB (the K-block: 32, 64, 128 or 256), WROW;
+//   MODE2_PIPE 1: double-buffers c0/c1 and caches tile coords in MODE 2 (CAP <= 32), 0-ULP bit-exact;
 //   SWZ        tiles in groups of 2^SWZ tile rows (consecutive threadgroups share w's rows: cache reuse);
 //   ORDER2D 1  tiles in blocks of 2^SWZ x 2^SWZ, the blocks row-major, each block's tiles column-major;
+//   NO_DEAD_TG 1: exact TM * TN grid with compact partial end bands (zero wasted threadgroups);
 //   SPLIT S    S > 1: split-K. The threadgroups run slice-major (every tile of K slice 0, then of slice 1, ...); each
 //              stores its slice's raw sums (TACC) to y[slice * M + m, n], and kernels/reduce.metal adds the slices and
 //              applies the epilogue.
@@ -17,10 +19,52 @@
 // destination element as an output or a coordinate follows src/mpp.metal's rule (TNX_FOR_HELD: MPP may leave elements
 // of a thread unused).
 using namespace mpp::tensor_ops;
+#ifndef MODE2_PIPE
+#define MODE2_PIPE 0
+#endif
+#ifndef NO_DEAD_TG
+#define NO_DEAD_TG 0
+#endif
 const int M = x_shape[0];
 constexpr int TN = (N + BN - 1) / BN;
 const int TM = (M + BM - 1) / BM;
 const int GRP = min(1 << SWZ, TM);
+#if NO_DEAD_TG
+const int per_slice = TM * TN;
+const int ks = int(threadgroup_position_in_grid.x) / per_slice;
+const int t = int(threadgroup_position_in_grid.x) % per_slice;
+const int full_m_tiles = (TM / GRP) * GRP * TN;
+int tm_base, band_h, t_band;
+if (t < full_m_tiles) {
+  const int row_band = t / (GRP * TN);
+  tm_base = row_band * GRP;
+  band_h = GRP;
+  t_band = t % (GRP * TN);
+} else {
+  tm_base = (TM / GRP) * GRP;
+  band_h = TM - tm_base;
+  t_band = t - full_m_tiles;
+}
+#if ORDER2D
+constexpr int GC = (1 << SWZ) < TN ? (1 << SWZ) : TN;
+constexpr int BC_FULL = TN / GC;
+const int full_n_tiles = band_h * (BC_FULL * GC);
+int tn_base, w_;
+if (t_band < full_n_tiles) {
+  const int col_blk = t_band / (band_h * GC);
+  tn_base = col_blk * GC;
+  w_ = t_band % (band_h * GC);
+} else {
+  tn_base = BC_FULL * GC;
+  w_ = t_band - full_n_tiles;
+}
+const int tm = tm_base + (w_ % band_h);
+const int tn = tn_base + (w_ / band_h);
+#else
+const int tm = tm_base + (t_band % band_h);
+const int tn = t_band / band_h;
+#endif
+#else
 #if ORDER2D
 constexpr int GC = (1 << SWZ) < TN ? (1 << SWZ) : TN;
 constexpr int BC = (TN + GC - 1) / GC;
@@ -40,6 +84,7 @@ const int gi = t / (GRP * TN);
 const int rr = t % (GRP * TN);
 const int tm = gi * GRP + rr % GRP;
 const int tn = rr / GRP;
+#endif
 #endif
 if (tm >= TM || tn >= TN) return;
 constexpr int KL = K / SPLIT;
@@ -75,6 +120,9 @@ matmul2d<desc, execution_simdgroups<NSG>> op;
 auto a0 = tA.template slice<FB, BM>(0, 0);
 auto b0 = tB.template slice<FB, BN>(0, 0);
 auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+#if MODE2_PIPE && ((BM * BN) / (NSG * 32) <= 32)
+auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+#endif
 // The used elements of the op's destinations (c0 and the T or float ones below share its map: src/mpp_layout.zig);
 // a capacity past CAP poisons the outputs (src/mpp.metal). When all CAP elements are held (every NSG <= 16 tile),
 // `all_held` takes the unpredicated TNX_FOR_ALL_IN fast path inside the K loop.
@@ -88,10 +136,64 @@ threadgroup float sw[SG_B][BN];
 #endif
 #pragma clang loop unroll(full)
 for (int i = 0; i < CAP; ++i) acc[i] = 0.0f;
+#if MODE2_PIPE && ((BM * BN) / (NSG * 32) <= 32)
+#if BM <= 256 && BN <= 256
+typedef ushort tnx_rn_t;
+#define TNX_RN_PACK(r_, n_) ushort(((r_) << 8) | (n_))
+#define TNX_RN_R(v_) int((v_) >> 8)
+#define TNX_RN_N(v_) int((v_) & 0xff)
+#else
+typedef uint tnx_rn_t;
+#define TNX_RN_PACK(r_, n_) uint(((r_) << 16) | (n_))
+#define TNX_RN_R(v_) int((v_) >> 16)
+#define TNX_RN_N(v_) int((v_) & 0xffff)
+#endif
+tnx_rn_t rn_[CAP];
+#pragma clang loop unroll(full)
+for (int i = 0; i < CAP; ++i) rn_[i] = 0;
+if (all_held) {
+#pragma clang loop unroll(full)
+  TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) rn_[i_] = TNX_RN_PACK(r_, n_);
+} else {
+#pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) rn_[i_] = TNX_RN_PACK(r_, n_);
+}
+#if WROW
+#define TNX_FOLD_ELEM(CT_, i_, sxb_, swb_) acc[i_] = metal::fma(float((CT_)[i_]), (sxb_)[TNX_RN_R(rn_[i_])], acc[i_])
+#define TNX_DECL_SWB(B_) const threadgroup float* swb_ = sxb_
+#else
+#define TNX_FOLD_ELEM(CT_, i_, sxb_, swb_) acc[i_] = metal::fma(float((CT_)[i_]), (sxb_)[TNX_RN_R(rn_[i_])] * (swb_)[TNX_RN_N(rn_[i_])], acc[i_])
+#define TNX_DECL_SWB(B_) const threadgroup float* swb_ = sw[(B_)]
+#endif
+#define TNX_FOLD_CT(CT_, B_)                                                  \
+  do {                                                                        \
+    const threadgroup float* sxb_ = sx[(B_)];                                 \
+    TNX_DECL_SWB(B_);                                                         \
+    (void)swb_;                                                               \
+    if (all_held) {                                                           \
+      _Pragma("clang loop unroll(full)")                                      \
+      for (short i_ = 0; i_ < CAP; ++i_) {                                    \
+        TNX_FOLD_ELEM(CT_, i_, sxb_, swb_);                                   \
+      }                                                                       \
+    } else {                                                                  \
+      _Pragma("clang loop unroll(full)")                                      \
+      TNX_FOR_HELD_IN_V(hm, CAP, i_) {                                        \
+        TNX_FOLD_ELEM(CT_, i_, sxb_, swb_);                                   \
+      }                                                                       \
+    }                                                                         \
+  } while (0)
+#elif MODE2_PIPE
+#if WROW
+#define TNX_FOLD_ONE(i_, r_, n_, sxb_, swb_) acc[i_] = metal::fma(float(c0[i_]), (sxb_)[r_], acc[i_])
+#else
+#define TNX_FOLD_ONE(i_, r_, n_, sxb_, swb_) acc[i_] = metal::fma(float(c0[i_]), (sxb_)[r_] * (swb_)[n_], acc[i_])
+#endif
+#else
 #if WROW
 #define TNX_FOLD_ONE(i_, r_, n_, b_) acc[i_] = metal::fma(float(c0[i_]), sx[b_][r_], acc[i_])
 #else
 #define TNX_FOLD_ONE(i_, r_, n_, b_) acc[i_] = metal::fma(float(c0[i_]), sx[b_][r_] * sw[b_][n_], acc[i_])
+#endif
 #endif
 for (int g0 = 0; g0 < NB; g0 += SG_B) {
   if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -109,11 +211,50 @@ for (int g0 = 0; g0 < NB; g0 += SG_B) {
   }
 #endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
+#if MODE2_PIPE && ((BM * BN) / (NSG * 32) <= 32)
+  {
+    auto sa0 = tA.template slice<FB, BM>(g0 * FB, 0);
+    auto sb0 = tB.template slice<FB, BN>(g0 * FB, 0);
+    op.run(sa0, sb0, c0);
+  }
+  for (int b = 1; b < cnt; ++b) {
+    const int g = g0 + b;
+    auto sa = tA.template slice<FB, BM>(g * FB, 0);
+    auto sb = tB.template slice<FB, BN>(g * FB, 0);
+    if ((b & 1) != 0) {
+      op.run(sa, sb, c1);
+      TNX_FOLD_CT(c0, b - 1);
+    } else {
+      op.run(sa, sb, c0);
+      TNX_FOLD_CT(c1, b - 1);
+    }
+  }
+  if (((cnt - 1) & 1) != 0) {
+    TNX_FOLD_CT(c1, cnt - 1);
+  } else {
+    TNX_FOLD_CT(c0, cnt - 1);
+  }
+#else
   for (int b = 0; b < cnt; ++b) {
     const int g = g0 + b;
     auto sa = tA.template slice<FB, BM>(g * FB, 0);
     auto sb = tB.template slice<FB, BN>(g * FB, 0);
     op.run(sa, sb, c0);
+#if MODE2_PIPE
+    const threadgroup float* sxb = sx[b];
+#if !WROW
+    const threadgroup float* swb = sw[b];
+#else
+    const threadgroup float* swb = sxb;
+#endif
+    if (all_held) {
+#pragma clang loop unroll(full)
+      TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, sxb, swb);
+    } else {
+#pragma clang loop unroll(full)
+      TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, sxb, swb);
+    }
+#else
     if (all_held) {
 #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, b);
@@ -121,7 +262,9 @@ for (int g0 = 0; g0 < NB; g0 += SG_B) {
 #pragma clang loop unroll(full)
       TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) TNX_FOLD_ONE(i_, r_, n_, b);
     }
+#endif
   }
+#endif
 }
 #if SPLIT > 1
 // The slice's acc, at rows ks * M + m of y ([SPLIT * M, N] of f32).

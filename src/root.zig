@@ -204,7 +204,7 @@ pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: 
     if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
     if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
     if (cfg.mode == 1 and @rem(@divTrunc(d.k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
-    if (threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
+    if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
     if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
     if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
@@ -234,6 +234,11 @@ pub fn threadgroups(cfg: Config, m: c_int, n: c_int) i64 {
     return ceilDiv(tm, g) * g * tn;
 }
 
+fn gemmThreadgroups(cfg: Config, m: c_int, n: c_int, no_dead_tg: bool) i64 {
+    if (no_dead_tg) return ceilDiv(m, cfg.bm) * ceilDiv(n, cfg.bn);
+    return threadgroups(cfg, m, n);
+}
+
 fn ceilDiv(a: i64, b: i64) i64 {
     return @divTrunc(a + b - 1, b);
 }
@@ -254,7 +259,7 @@ pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs:
     // Split-K: the GEMM's output is the [split * M, N] slice sums; `reduce` adds them and applies the epilogue.
     const osh = [_]c_int{ d.m * cfg.split, d.n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, if (split) acc else out));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
@@ -329,6 +334,46 @@ var g_w17h_tune_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
 var g_w17h_ovr_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
 var g_w17h_ovr_mu: std.c.pthread_mutex_t = .{};
 var g_w17h_ovr: tune.ShapeOverrides = .{};
+var g_mode2_pipe: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
+var g_no_dead_tg: std.atomic.Value(u8) = std.atomic.Value(u8).init(255);
+
+fn envBoolFlag(cache: *std.atomic.Value(u8), name: [*:0]const u8) bool {
+    const cached = cache.load(.acquire);
+    if (cached != 255) return cached != 0;
+    var parsed: u8 = 0;
+    if (std.c.getenv(name)) |ptr| {
+        const val = std.mem.span(ptr);
+        if (std.mem.eql(u8, val, "1")) {
+            parsed = 1;
+        } else if (std.mem.eql(u8, val, "0")) {
+            parsed = 0;
+        } else {
+            std.debug.panic("turbonax: refused: {s}=\"{s}\" is not 0 or 1\n", .{ name, val });
+        }
+    }
+    cache.store(parsed, .release);
+    return parsed != 0;
+}
+
+/// `TNX_GEMM_MODE2_PIPE`: unset or 0 (default), or 1 (double-buffered mode-2 fold). Any other value is refused by name.
+fn mode2PipeEnabled() bool {
+    return envBoolFlag(&g_mode2_pipe, "TNX_GEMM_MODE2_PIPE");
+}
+
+/// `TNX_GEMM_NO_DEAD_TG`: unset or 0 (default), or 1 (exact TM * TN grid with compact partial end bands). Any other value is refused by name.
+fn noDeadTgEnabled() bool {
+    return envBoolFlag(&g_no_dead_tg, "TNX_GEMM_NO_DEAD_TG");
+}
+
+/// Test helper: clear once-cached GEMM env flags so parity tests can toggle them within one process.
+pub fn resetGemmEnvCacheForTest() void {
+    g_mode2_pipe.store(255, .release);
+    g_no_dead_tg.store(255, .release);
+    _ = std.c.pthread_mutex_lock(&g_w17h_ovr_mu);
+    g_w17h_ovr.len = 0;
+    g_w17h_ovr_state.store(0, .release);
+    _ = std.c.pthread_mutex_unlock(&g_w17h_ovr_mu);
+}
 
 /// `TNX_GEMM_W17H_TUNE`: unset or 0 (no preset), or preset 1..4 (w17hPreset). Any other value is refused by name.
 fn w17hTuneMode() u8 {
@@ -443,7 +488,7 @@ pub fn gemmI8Block(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: ml
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FB", cfg.fb));
     } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
     }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
@@ -484,7 +529,7 @@ pub fn refusalBlock(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx
         if (@rem(cfg.bm * cfg.bn, 32 * cfg.nsg) != 0) return "the tile must split evenly over the threads";
         const cap = @divTrunc(cfg.bm * cfg.bn, 32 * cfg.nsg);
         if (cap > 64) return "too many sums a thread for the fold (64 at most)";
-        if (threadgroups(cfg, d.m, d.n) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
+        if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
         if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
         if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
     }
@@ -571,6 +616,24 @@ pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
     return null;
 }
 
+fn quantFastMode() u8 {
+    if (std.c.getenv("TNX_QUANT_FAST")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (std.mem.eql(u8, val, "2")) return 2;
+        if (std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true")) return 1;
+    }
+    return 0;
+}
+
+const QuantCfgKey = struct {
+    m: c_int,
+    k: c_int,
+    h: c_int,
+    b: c_int,
+    fast_mode: u8,
+};
+var g_quant_cfgs: std.AutoHashMapUnmanaged(QuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
 /// One side of format `f` quantized on the GPU, by docs/int8-formats.md's steps (the H<h> rotation, then F), with the
 /// codes and scales of `w8a8_block_f64.quantize` bit for bit: `x` [M, K] bf16 or f32 (activations: side x; weights:
 /// side w, which takes the per-row scale of a `B/R` name). Refuses by name (`refusalQuant`) with error.TurboNaxBadShape.
@@ -584,22 +647,43 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
     const k = sh[1];
     const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
     const b: c_int = if (per_row) 0 else @intCast(f.b);
-    const kern = try quantKernel(mlx.mlx_array_dtype(x) == .float32);
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    const qsh = [_]c_int{ m, k };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &qsh, qsh.len, .int8));
-    const nb: c_int = if (b == 0) 1 else @divExact(k, b);
-    const ssh_block = [_]c_int{ nb, m };
-    const ssh_row = [_]c_int{m};
-    if (b == 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh_row, ssh_row.len, .float32)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh_block, ssh_block.len, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m * 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", @intCast(f.h)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "B", b));
-    const invb: u32 = if (f.h == 0) 0 else @bitCast(w8a8_block_f64.invSqrt(f.h));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INVB", @bitCast(invb)));
+    const h_val: c_int = @intCast(f.h);
+    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 64) quantFastMode() else 0;
+    const kern = try quantKernel(mlx.mlx_array_dtype(x) == .float32, fast_mode);
+    const cfg_key = QuantCfgKey{ .m = m, .k = k, .h = h_val, .b = b, .fast_mode = fast_mode };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    const c = g_quant_cfgs.get(cfg_key) orelse blk_qcfg: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+        }
+        const qsh = [_]c_int{ m, k };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &qsh, qsh.len, .int8));
+        const nb: c_int = if (b == 0) 1 else @divExact(k, b);
+        const ssh_block = [_]c_int{ nb, m };
+        const ssh_row = [_]c_int{m};
+        if (b == 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_row, ssh_row.len, .float32)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_block, ssh_block.len, .float32));
+        const sg0: c_int = if (h_val > 32) h_val else 32;
+        const sg: c_int = if (b > sg0) b else sg0;
+        const nseg: c_int = @divExact(k, sg);
+        const grid_x: c_int = switch (fast_mode) {
+            2 => @divTrunc(m + 3, 4) * 256,
+            1 => @divTrunc(m + 7, 8) * 256,
+            else => m * 256,
+        };
+        const grid_y: c_int = if (b > 0) @divTrunc(nseg + 7, 8) else 1;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h_val));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", b));
+        const invb: u32 = if (f.h == 0) 0 else @bitCast(w8a8_block_f64.invSqrt(f.h));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INVB", @bitCast(invb)));
+        try g_quant_cfgs.put(std.heap.c_allocator, cfg_key, cfg);
+        break :blk_qcfg cfg;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const ins = [2]mlx.mlx_array{ x, try signTable(k) };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -612,12 +696,13 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
     return out;
 }
 
-var quant_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var quant_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
 
-fn quantKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
+fn quantKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    const slot = &quant_kernels[@intFromBool(f32_in)];
+    const idx: usize = (@as(usize, fast_mode) << 1) | @as(usize, @intFromBool(f32_in));
+    const slot = &quant_kernels[idx];
     if (slot.*) |kern| return kern;
     const names = [_][*:0]const u8{ "x", "sgn" };
     const outs = [_][*:0]const u8{ "q", "s" };
@@ -625,7 +710,17 @@ fn quantKernel(f32_in: bool) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const kern = mlx.mlx_fast_metal_kernel_new(if (f32_in) "turbonax_quant_f32" else "turbonax_quant_bf16", iv, ov, sources.quant, w8a8.HEADER, true, false);
+    const kname: [*:0]const u8 = switch (fast_mode) {
+        2 => if (f32_in) "turbonax_quant_fast2_f32" else "turbonax_quant_fast2_bf16",
+        1 => if (f32_in) "turbonax_quant_fast_f32" else "turbonax_quant_fast_bf16",
+        else => if (f32_in) "turbonax_quant_f32" else "turbonax_quant_bf16",
+    };
+    const hdr: [*:0]const u8 = switch (fast_mode) {
+        2 => "#define QUANT_FAST 2\n" ++ w8a8.HEADER,
+        1 => "#define QUANT_FAST 1\n" ++ w8a8.HEADER,
+        else => w8a8.HEADER,
+    };
+    const kern = mlx.mlx_fast_metal_kernel_new(kname, iv, ov, sources.quant, hdr, true, false);
     if (kern.ctx == null) return error.TurboNaxKernelRefused;
     slot.* = kern;
     return kern;
@@ -876,44 +971,55 @@ pub fn gemmI8NarrowMulti3(
 }
 // ── the kernel of each (kind, config), made once a process ──
 
-const Made = struct { kind: Kind, cfg: Config, kernel: mlx.mlx_fast_metal_kernel };
+const Made = struct { kind: Kind, cfg: Config, mode2_pipe: bool, no_dead_tg: bool, kernel: mlx.mlx_fast_metal_kernel };
 var made: [1024]Made = undefined;
 var n_made: usize = 0;
 
 /// The `#define` lines of a config (gemm.metal's file comment); the caller frees them.
 pub fn defines(a: std.mem.Allocator, kind: Kind, cfg: Config) ![]u8 {
+    return definesWithOpts(a, kind, cfg, false, false);
+}
+
+fn definesWithOpts(a: std.mem.Allocator, kind: Kind, cfg: Config, mode2_pipe: bool, no_dead_tg: bool) ![]u8 {
     const i8k = kind == .int8;
     if (cfg.mode == 3) return std.fmt.allocPrint(a, "#define WROW {d}\n", .{@intFromBool(cfg.wrow)});
-    if (cfg.mode == 2) return std.fmt.allocPrint(a, "#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n#define FB {d}\n#define WROW {d}\n", .{
-        cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split, cfg.fb, @intFromBool(cfg.wrow),
+    if (cfg.mode == 2) return std.fmt.allocPrint(a, "#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n#define FB {d}\n#define WROW {d}\n#define MODE2_PIPE {d}\n#define NO_DEAD_TG {d}\n", .{
+        cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split, cfg.fb, @intFromBool(cfg.wrow), @intFromBool(mode2_pipe), @intFromBool(no_dead_tg),
     });
-    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n", .{
-        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split,
+    return std.fmt.allocPrint(a, "#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define SPLIT {d}\n#define NO_DEAD_TG {d}\n", .{
+        if (i8k) "int8_t" else "bfloat", if (i8k) "int32_t" else "float", @intFromBool(i8k), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, @intFromBool(cfg.two), cfg.split, @intFromBool(no_dead_tg),
     });
 }
 
 /// The kernel's name: one name a text (MLX caches its libraries by name).
 pub fn kernelName(a: std.mem.Allocator, kind: Kind, cfg: Config) ![:0]u8 {
+    return kernelNameWithOpts(a, kind, cfg, false, false);
+}
+
+fn kernelNameWithOpts(a: std.mem.Allocator, kind: Kind, cfg: Config, mode2_pipe: bool, no_dead_tg: bool) ![:0]u8 {
     if (cfg.mode == 3) return std.fmt.allocPrintSentinel(a, "turbonax_fold_s_b{d}{s}", .{ cfg.fb, if (cfg.wrow) "_wr" else "" }, 0);
-    if (cfg.mode == 2) return std.fmt.allocPrintSentinel(a, "turbonax_gemm_fold_m2_{d}x{d}_sg{d}_s{d}{s}_k{d}_b{d}{s}", .{
-        cfg.bm, cfg.bn, cfg.nsg, cfg.swz, if (cfg.two) "_2d" else "", cfg.split, cfg.fb, if (cfg.wrow) "_wr" else "",
+    const nd = if (no_dead_tg) "_nd" else "";
+    if (cfg.mode == 2) return std.fmt.allocPrintSentinel(a, "turbonax_gemm_fold_m2_{d}x{d}_sg{d}_s{d}{s}_k{d}_b{d}{s}{s}{s}", .{
+        cfg.bm, cfg.bn, cfg.nsg, cfg.swz, if (cfg.two) "_2d" else "", cfg.split, cfg.fb, if (cfg.wrow) "_wr" else "", if (mode2_pipe) "_p" else "", nd,
     }, 0);
-    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}", .{
-        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split,
+    return std.fmt.allocPrintSentinel(a, "turbonax_gemm_{s}_m{d}_{d}x{d}_sg{d}_bk{d}_s{d}{s}_k{d}{s}", .{
+        @tagName(kind), cfg.mode, cfg.bm, cfg.bn, cfg.nsg, cfg.bk, cfg.swz, if (cfg.two) "_2d" else "", cfg.split, nd,
     }, 0);
 }
 
 fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg)) return e.kernel;
+    const pipe = (cfg.mode == 2) and mode2PipeEnabled();
+    const no_dead_tg = (cfg.mode != 3) and noDeadTgEnabled();
+    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg) and e.mode2_pipe == pipe and e.no_dead_tg == no_dead_tg) return e.kernel;
     if (n_made == made.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
-    const defs = try defines(a, kind, cfg);
+    const defs = try definesWithOpts(a, kind, cfg, pipe, no_dead_tg);
     defer a.free(defs);
     const src = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ defs, if (cfg.mode == 3) sources.fold else sources.gemm }, 0);
     defer a.free(src);
-    const name = try kernelName(a, kind, cfg);
+    const name = try kernelNameWithOpts(a, kind, cfg, pipe, no_dead_tg);
     defer a.free(name);
     const in4 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
     const ins: []const [*:0]const u8 = if (cfg.mode >= 2 or (kind == .int8 and cfg.split == 1)) in4[0..4] else in4[0..2];
@@ -925,7 +1031,7 @@ fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
     const hdr: [*:0]const u8 = if (cfg.mode == 3) w8a8.HEADER else sources.header;
     const kern = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, hdr, true, false);
     if (kern.ctx == null) return error.TurboNaxKernelRefused;
-    made[n_made] = .{ .kind = kind, .cfg = cfg, .kernel = kern };
+    made[n_made] = .{ .kind = kind, .cfg = cfg, .mode2_pipe = pipe, .no_dead_tg = no_dead_tg, .kernel = kern };
     n_made += 1;
     return kern;
 }

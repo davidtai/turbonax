@@ -16,17 +16,20 @@ const GateNormCfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden:
 const GateNormV2CfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden: c_int, eps_bits: u32, has_write: bool };
 const ConvAddCfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool };
 const ConvAddV2CfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool };
+const GateNormConvAddV2CfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden: c_int, state_len: c_int, k_size: c_int, dilation: c_int, eps_bits: u32, has_write: bool, has_prev: bool };
 
 var g_gate_norm_cfgs: std.AutoHashMapUnmanaged(GateNormCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gate_norm_v2_cfgs: std.AutoHashMapUnmanaged(GateNormV2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_conv_add_cfgs: std.AutoHashMapUnmanaged(ConvAddCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_conv_add_v2_cfgs: std.AutoHashMapUnmanaged(ConvAddV2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gate_norm_conv_add_v2_cfgs: std.AutoHashMapUnmanaged(GateNormConvAddV2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 var gate_norm_sep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gate_norm_joined_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gate_norm_v2_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var conv_add_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var conv_add_v2_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var gate_norm_conv_add_v2_kernel: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
 fn buildKernel(
     kname: [*:0]const u8,
@@ -112,6 +115,35 @@ fn getConvAddV2Kernel(has_prev: bool) !mlx.mlx_fast_metal_kernel {
         if (has_prev) "#define PLE_MODE 4\n#define HAS_PREV 1\n" else "#define PLE_MODE 4\n#define HAS_PREV 0\n",
     );
     conv_add_v2_kernel[idx] = k;
+    return k;
+}
+
+fn getGateNormConvAddV2Kernel(has_write: bool, has_prev: bool) !mlx.mlx_fast_metal_kernel {
+    const idx: usize = (@as(usize, @intFromBool(has_write)) << 1) | @as(usize, @intFromBool(has_prev));
+    _ = std.c.pthread_mutex_lock(&g_ple_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_ple_mu);
+    if (gate_norm_conv_add_v2_kernel[idx]) |k| return k;
+    const ins_write = [_][*:0]const u8{ "prev_state", "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "conv_w", "prev_out", "prev_inj" };
+    const ins_nowrite = [_][*:0]const u8{ "prev_state", "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "conv_w" };
+    const names = [_][*:0]const u8{
+        "tnx_ple_gate_norm_conv_add_v2",
+        "tnx_ple_gate_norm_conv_add_v2_prev",
+        "tnx_ple_gate_norm_conv_add_v2_write",
+        "tnx_ple_gate_norm_conv_add_v2_write_prev",
+    };
+    const hdrs = [_][:0]const u8{
+        "#define PLE_MODE 5\n#define HAS_WRITE 0\n#define HAS_PREV 0\n",
+        "#define PLE_MODE 5\n#define HAS_WRITE 0\n#define HAS_PREV 1\n",
+        "#define PLE_MODE 5\n#define HAS_WRITE 1\n#define HAS_PREV 0\n",
+        "#define PLE_MODE 5\n#define HAS_WRITE 1\n#define HAS_PREV 1\n",
+    };
+    const k = try buildKernel(
+        names[idx],
+        if (has_write) &ins_write else &ins_nowrite,
+        &.{ "out", "new_state" },
+        hdrs[idx],
+    );
+    gate_norm_conv_add_v2_kernel[idx] = k;
     return k;
 }
 
@@ -433,6 +465,106 @@ pub fn pleDilatedConvAddV2(
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    var out: ConvAddOut = .{ .out = mlx.mlx_array_new(), .new_state = mlx.mlx_array_new() };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.out, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.new_state, ov, 1));
+    return out;
+}
+
+/// Fused V2 GateNorm + dilated conv1d + SiLU + stream_gv add + next conv state (`PLE_MODE == 5`).
+/// Eliminates the intermediate `[batch, seq_len, hc * hidden]` `gvn` and `stream_gv` DRAM round-trips.
+/// Requires `k_size in 2..8` and `seq_len >= (k_size - 1) * dilation`.
+pub fn pleGateNormConvAddV2(
+    prev_state_opt: ?mlx.mlx_array,
+    j_out: mlx.mlx_array,
+    stream_in: mlx.mlx_array,
+    prev_out_opt: ?mlx.mlx_array,
+    prev_inj_opt: ?mlx.mlx_array,
+    norm_key: mlx.mlx_array,
+    norm_query: mlx.mlx_array,
+    norm_conv: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    k_size: c_int,
+    dilation: c_int,
+    eps: f32,
+    st: mlx.mlx_stream,
+) !ConvAddOut {
+    const m_rows = batch * seq_len;
+    if (m_rows < 1 or batch < 1 or seq_len < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    if (k_size < 2 or k_size > 8 or dilation < 1) {
+        return error.TurboNaxBadShape;
+    }
+    const state_len: c_int = (k_size - 1) * dilation;
+    if (seq_len < state_len) return error.TurboNaxBadShape;
+    if ((prev_out_opt != null) != (prev_inj_opt != null)) {
+        return error.TurboNaxBadShape;
+    }
+    const has_write = prev_out_opt != null;
+    const has_prev = prev_state_opt != null;
+    const kern = try getGateNormConvAddV2Kernel(has_write, has_prev);
+    const eps_bits: u32 = @bitCast(eps);
+    const key = GateNormConvAddV2CfgKey{
+        .batch = batch,
+        .seq_len = seq_len,
+        .hc = hc,
+        .hidden = hidden,
+        .state_len = state_len,
+        .k_size = k_size,
+        .dilation = dilation,
+        .eps_bits = eps_bits,
+        .has_write = has_write,
+        .has_prev = has_prev,
+    };
+    _ = std.c.pthread_mutex_lock(&g_ple_mu);
+    const cfg = g_gate_norm_conv_add_v2_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_ple_mu);
+        }
+        const c_tot: c_int = hc * hidden;
+        const out_sh = [_]c_int{ batch, seq_len, c_tot };
+        const st_sh = [_]c_int{ batch, state_len, c_tot };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_sh, 3, .bfloat16));
+        const t_tile: c_int = 32;
+        const tile_span = t_tile * dilation;
+        const n_blk = @divTrunc(seq_len + tile_span - 1, tile_span);
+        const grid_y = dilation * n_blk;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, hc * 256, grid_y, batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "STATE_LEN", state_len));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_SIZE", k_size));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DILATION", dilation));
+        try g_gate_norm_conv_add_v2_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_ple_mu);
+
+    const prev_in = prev_state_opt orelse stream_in;
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    if (has_write) {
+        const ins = [_]mlx.mlx_array{ prev_in, j_out, stream_in, norm_key, norm_query, norm_conv, conv_w, prev_out_opt.?, prev_inj_opt.? };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    } else {
+        const ins = [_]mlx.mlx_array{ prev_in, j_out, stream_in, norm_key, norm_query, norm_conv, conv_w };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    }
     var out: ConvAddOut = .{ .out = mlx.mlx_array_new(), .new_state = mlx.mlx_array_new() };
     errdefer out.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&out.out, ov, 0));
@@ -902,4 +1034,175 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         return error.PleParityFailed;
     }
     std.debug.print("gpu-nax qwen4/ple: gate-norm (modes 1 and 3) unfused parity -> ok\n", .{});
+}
+
+fn checkWave4zPleCase(
+    alloc: std.mem.Allocator,
+    label: []const u8,
+    batch: c_int,
+    seq_len: c_int,
+    has_write: bool,
+    has_prev: bool,
+    reps: usize,
+    st: mlx.mlx_stream,
+) !void {
+    const hc: c_int = 4;
+    const hidden: c_int = 2048;
+    const k_size: c_int = 4;
+    const dilation: c_int = 3;
+    const state_len: c_int = (k_size - 1) * dilation;
+    const eps: f32 = 1e-6;
+    const c_tot: c_int = hc * hidden;
+    const n_out: usize = @intCast(batch * seq_len * c_tot);
+    const n_st: usize = @intCast(batch * state_len * c_tot);
+
+    const seed_base: u64 = 0x5100 + @as(u64, @intCast(batch)) * 97 + @as(u64, @intCast(seq_len));
+    const j_out = try makeRandBf16Array(alloc, seed_base + 1, &.{ batch, seq_len, (hc + 1) * hidden }, 0.0, 0.5);
+    defer _ = mlx.mlx_array_free(j_out);
+    const stream_in = try makeRandBf16Array(alloc, seed_base + 2, &.{ batch, seq_len, c_tot }, 0.0, 0.5);
+    defer _ = mlx.mlx_array_free(stream_in);
+    const prev_state = try makeRandBf16Array(alloc, seed_base + 3, &.{ batch, state_len, c_tot }, 0.0, 0.4);
+    defer _ = mlx.mlx_array_free(prev_state);
+    const prev_out = try makeRandBf16Array(alloc, seed_base + 4, &.{ batch, seq_len, hidden }, 0.0, 0.25);
+    defer _ = mlx.mlx_array_free(prev_out);
+    const prev_inj = try makeRandBf16Array(alloc, seed_base + 5, &.{ batch, seq_len, hc, 1 }, 0.5, 0.25);
+    defer _ = mlx.mlx_array_free(prev_inj);
+    const norm_key = try makeRandBf16Array(alloc, 0x5201, &.{ hc, hidden }, 1.0, 0.2);
+    defer _ = mlx.mlx_array_free(norm_key);
+    const norm_query = try makeRandBf16Array(alloc, 0x5202, &.{ hc, hidden }, 1.0, 0.2);
+    defer _ = mlx.mlx_array_free(norm_query);
+    const norm_conv = try makeRandBf16Array(alloc, 0x5203, &.{ hc, hidden }, 1.0, 0.2);
+    defer _ = mlx.mlx_array_free(norm_conv);
+    const conv_w = try makeRandBf16Array(alloc, 0x5204, &.{ c_tot, k_size, 1 }, 0.0, 0.3);
+    defer _ = mlx.mlx_array_free(conv_w);
+
+    try evalPair(j_out, stream_in);
+    try evalPair(prev_state, prev_out);
+    try evalPair(prev_inj, norm_key);
+    try evalPair(norm_query, norm_conv);
+    try evalPair(conv_w, conv_w);
+
+    const po_arg: ?mlx.mlx_array = if (has_write) prev_out else null;
+    const pi_arg: ?mlx.mlx_array = if (has_write) prev_inj else null;
+    const ps_arg: ?mlx.mlx_array = if (has_prev) prev_state else null;
+
+    var ref_gn = try pleGateNormJoinedV2(j_out, stream_in, po_arg, pi_arg, norm_key, norm_query, norm_conv, hc, hidden, batch, seq_len, eps, st);
+    defer ref_gn.deinit();
+    var ref_ca = try pleDilatedConvAddV2(ps_arg, ref_gn.gvn, ref_gn.gv, conv_w, batch, seq_len, c_tot, k_size, dilation, st);
+    defer ref_ca.deinit();
+    try evalPair(ref_ca.out, ref_ca.new_state);
+
+    const ref_out_s = bf16Slice(ref_ca.out, n_out);
+    const ref_st_s = bf16Slice(ref_ca.new_state, n_st);
+    for (0..n_out) |el_i| {
+        if (!std.math.isFinite(host.bf16Value(ref_out_s[el_i]))) return error.PleParityNonFinite;
+    }
+    for (0..n_st) |el_i| {
+        if (!std.math.isFinite(host.bf16Value(ref_st_s[el_i]))) return error.PleParityNonFinite;
+    }
+    const ref_out_copy = try alloc.dupe(u16, ref_out_s);
+    defer alloc.free(ref_out_copy);
+    const ref_st_copy = try alloc.dupe(u16, ref_st_s);
+    defer alloc.free(ref_st_copy);
+
+    ref_ca.deinit();
+    ref_gn.deinit();
+
+    for (0..reps) |rep_i| {
+        var got = try pleGateNormConvAddV2(ps_arg, j_out, stream_in, po_arg, pi_arg, norm_key, norm_query, norm_conv, conv_w, hc, hidden, batch, seq_len, k_size, dilation, eps, st);
+        defer got.deinit();
+        try evalPair(got.out, got.new_state);
+
+        const got_out_s = bf16Slice(got.out, n_out);
+        const got_st_s = bf16Slice(got.new_state, n_st);
+        if (firstDiffIdx(ref_out_copy, got_out_s)) |bad_i| {
+            std.debug.print(
+                "wave4z ple {s} rep={d}: out mismatch at {d} (ref=0x{x:0>4} got=0x{x:0>4})\n",
+                .{ label, rep_i, bad_i, ref_out_copy[bad_i], got_out_s[bad_i] },
+            );
+            return error.PleParityFailed;
+        }
+        if (firstDiffIdx(ref_st_copy, got_st_s)) |bad_i| {
+            std.debug.print(
+                "wave4z ple {s} rep={d}: new_state mismatch at {d} (ref=0x{x:0>4} got=0x{x:0>4})\n",
+                .{ label, rep_i, bad_i, ref_st_copy[bad_i], got_st_s[bad_i] },
+            );
+            return error.PleParityFailed;
+        }
+    }
+}
+
+/// Wave 4Z-C GPU parity & bit-for-bit repeatability test for fused `pleGateNormConvAddV2` (`PLE_MODE == 5`)
+/// against unfused V2 (`pleGateNormJoinedV2` + `pleDilatedConvAddV2`).
+pub fn runWave4zPleParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    try checkWave4zPleCase(alloc, "B1_S64_nw_np", 1, 64, false, false, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S64_w_np", 1, 64, true, false, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S64_nw_p", 1, 64, false, true, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S64_w_p", 1, 64, true, true, 2, st);
+
+    try checkWave4zPleCase(alloc, "B1_S256_nw_np", 1, 256, false, false, 16, st);
+    try checkWave4zPleCase(alloc, "B1_S256_w_np", 1, 256, true, false, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S256_nw_p", 1, 256, false, true, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S256_w_p", 1, 256, true, true, 16, st);
+
+    try checkWave4zPleCase(alloc, "B1_S1000_w_p", 1, 1000, true, true, 2, st);
+    try checkWave4zPleCase(alloc, "B2_S256_w_p", 2, 256, true, true, 2, st);
+    try checkWave4zPleCase(alloc, "B1_S8192_nw_np", 1, 8192, false, false, 4, st);
+    try checkWave4zPleCase(alloc, "B1_S8192_w_p", 1, 8192, true, true, 4, st);
+
+    std.debug.print("gpu-nax qwen4/ple: wave4z fused gate-norm+conv parity & repeatability (S=64,256,1000,8192; B=1,2) -> ok\n", .{});
+}
+
+/// Wave 5D PLE audit: runs repeatability (`PLE_MODE=1/3`, 32x at S=256, 8x at S=8192), unfused parity (`f32` gate dot),
+/// Wave 4Z fused V2 parity (`PLE_MODE=5` vs `3+4`), and measures `PLE_MODE=1+2` vs `PLE_MODE=5` divergence on `S=256` & `S=8192`.
+pub fn runWave5dPleAudit(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    try runRepeatTests(st);
+    try runParityTests(st);
+    try runWave4zPleParity(st);
+
+    const hc: c_int = 4;
+    const hidden: c_int = 2048;
+    const k_size: c_int = 4;
+    const dilation: c_int = 3;
+    const eps: f32 = 1e-6;
+    const c_tot: c_int = hc * hidden;
+
+    for ([_]c_int{ 256, 8192 }) |seq_len| {
+        const n_out: usize = @intCast(seq_len * c_tot);
+        const j_out = try makeRandBf16Array(alloc, 0x9100 + @as(u64, @intCast(seq_len)), &.{ 1, seq_len, (hc + 1) * hidden }, 0.0, 0.5);
+        defer _ = mlx.mlx_array_free(j_out);
+        const stream_in = try makeRandBf16Array(alloc, 0x9200 + @as(u64, @intCast(seq_len)), &.{ 1, seq_len, c_tot }, 0.0, 0.5);
+        defer _ = mlx.mlx_array_free(stream_in);
+        const norm_key = try makeRandBf16Array(alloc, 0x9301, &.{ hc, hidden }, 1.0, 0.2);
+        defer _ = mlx.mlx_array_free(norm_key);
+        const norm_query = try makeRandBf16Array(alloc, 0x9302, &.{ hc, hidden }, 1.0, 0.2);
+        defer _ = mlx.mlx_array_free(norm_query);
+        const norm_conv = try makeRandBf16Array(alloc, 0x9303, &.{ hc, hidden }, 1.0, 0.2);
+        defer _ = mlx.mlx_array_free(norm_conv);
+        const conv_w = try makeRandBf16Array(alloc, 0x9304, &.{ c_tot, k_size, 1 }, 0.0, 0.3);
+        defer _ = mlx.mlx_array_free(conv_w);
+        try evalPair(j_out, stream_in);
+        try evalPair(norm_key, norm_query);
+        try evalPair(norm_conv, conv_w);
+
+        var gn1 = try pleGateNormJoined(j_out, stream_in, norm_key, norm_query, norm_conv, hc, hidden, 1, seq_len, eps, st);
+        defer gn1.deinit();
+        var ca1 = try pleDilatedConvAdd(null, gn1.gvn, gn1.gv, stream_in, conv_w, 1, seq_len, c_tot, k_size, dilation, st);
+        defer ca1.deinit();
+
+        var fc5 = try pleGateNormConvAddV2(null, j_out, stream_in, null, null, norm_key, norm_query, norm_conv, conv_w, hc, hidden, 1, seq_len, k_size, dilation, eps, st);
+        defer fc5.deinit();
+
+        try evalPair(ca1.out, fc5.out);
+        const label = if (seq_len == 256) "S256" else "S8192";
+        const ok_diff = checkArrayParity("mode5_vs_mode1+2", label, fc5.out, ca1.out, n_out, 0.9999, 5e-2, 5e-3);
+        if (!ok_diff) return error.PleParityFailed;
+    }
+    std.debug.print("gpu-nax qwen4/ple: Wave 5D PLE audit (modes 1-5 repeat + unfused parity + mode5 vs mode1+2) -> ok\n", .{});
 }

@@ -37,6 +37,15 @@
 #ifndef WY_V6_VCONV4
 #define WY_V6_VCONV4 0
 #endif
+#ifndef WY_H_SPLIT2
+#define WY_H_SPLIT2 0
+#endif
+#ifndef WY_P1_SMEM_QK
+#define WY_P1_SMEM_QK 0
+#endif
+#ifndef WY_P2_REG_U
+#define WY_P2_REG_U 0
+#endif
 #ifndef NGQ_NSG
 #define NGQ_NSG 16
 #endif
@@ -74,7 +83,7 @@ constexpr int F_STR = 32;
 
 union PrepSmem {
   struct {
-    bfloat k64[64 * 64]; // 8,192 B (only used when !PREWORK && InT != bfloat)
+    bfloat k64[64 * 64]; // 8,192 B (used when WY_P1_SMEM_QK || (!PREWORK && InT != bfloat))
     bfloat q64[64 * 64]; // 8,192 B
   } qk;                  // 16,384 B
   struct {
@@ -226,11 +235,22 @@ auto eval_conv_silu2 = [&](vec<InT, 2> t0, vec<InT, 2> t1, vec<InT, 2> t2, vec<I
 #endif
   return act;
 };
+#if WY_P1_SMEM_QK
+vec<bfloat, 4> k_hi_reg[8];
+vec<bfloat, 4> q_hi_reg[8];
+#endif
 #pragma clang loop unroll(disable)
 for (int qk_pass = 0; qk_pass < 2; ++qk_pass) {
+#if WY_P1_SMEM_QK
+  const bool is_k = (qk_pass == 0);
+  const size_t ch_base = is_k ? (size_t(HK + hk) * 128u) : (size_t(hk) * 128u);
+  const InT scale_val = is_k ? k_sc : q_sc;
+  device bfloat* out_ptr = is_k ? k_out : q_out;
+#else
   const size_t ch_base = (qk_pass == 0) ? (size_t(hk) * 128u) : (size_t(HK + hk) * 128u);
   const InT scale_val = (qk_pass == 0) ? q_sc : k_sc;
   device bfloat* out_ptr = (qk_pass == 0) ? q_out : k_out;
+#endif
   const size_t ch = ch_base + size_t(lane) * 4u;
   vec<InT, 4> cw[4];
   {
@@ -254,6 +274,42 @@ for (int qk_pass = 0; qk_pass < 2; ++qk_pass) {
   for (int rr = 0; rr < 8; ++rr) {
     const int lr = r_sg + rr;
     const int gr = c * 64 + lr;
+#if WY_P1_SMEM_QK
+    vec<bfloat, 4> out_v = vec<bfloat, 4>(bfloat(0.0f));
+    if (gr < S) {
+      const vec<InT, 4> t3 = load_qkv_row(lr, ch);
+      if (gr >= S - 3) {
+        *(device vec<InT, 4>*)(conv_out + (size_t(b) * 3u + size_t(gr - (S - 3))) * size_t(C_DIM) + ch) = t3;
+      }
+      const vec<InT, 4> act = eval_conv_silu4(t0, t1, t2, t3, cw);
+      float sumsq = metal::fma(float(act[0]), float(act[0]),
+                    metal::fma(float(act[1]), float(act[1]),
+                    metal::fma(float(act[2]), float(act[2]), float(act[3]) * float(act[3]))));
+      sumsq = simd_sum(sumsq);
+#if WY_V5 || WY_V6
+      const float inv = metal::rsqrt(sumsq * 0.0078125f + qk_eps);
+#else
+      const float inv = metal::precise::rsqrt(sumsq / 128.0f + qk_eps);
+#endif
+      out_v = vec<bfloat, 4>(
+          bfloat(scale_val * InT(float(act[0]) * inv)),
+          bfloat(scale_val * InT(float(act[1]) * inv)),
+          bfloat(scale_val * InT(float(act[2]) * inv)),
+          bfloat(scale_val * InT(float(act[3]) * inv)));
+      t0 = t1; t1 = t2; t2 = t3;
+    }
+    *(device vec<bfloat, 4>*)(out_ptr + qk_base + size_t(lr) * size_t(QK_ROW_STRIDE) + size_t(lane) * 4u) = out_v;
+    if (lane < 16u) {
+      threadgroup bfloat* smem_qk_dst = is_k ? smem.qk.k64 : smem.qk.q64;
+      *(threadgroup vec<bfloat, 4>*)(smem_qk_dst + size_t(lr) * 64u + size_t(lane) * 4u) = out_v;
+    } else {
+      if (is_k) {
+        k_hi_reg[rr] = out_v;
+      } else {
+        q_hi_reg[rr] = out_v;
+      }
+    }
+#else
     if (gr < S) {
       const vec<InT, 4> t3 = load_qkv_row(lr, ch);
       if (gr >= S - 3) {
@@ -279,11 +335,43 @@ for (int qk_pass = 0; qk_pass < 2; ++qk_pass) {
     } else {
       *(device vec<bfloat, 4>*)(out_ptr + qk_base + size_t(lr) * size_t(QK_ROW_STRIDE) + size_t(lane) * 4u) = vec<bfloat, 4>(bfloat(0.0f));
     }
+#endif
   }
 }
+#if WY_P1_SMEM_QK
+threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
 threadgroup_barrier(mem_flags::mem_device);
 #endif
+#endif
 
+#if PREWORK && WY_P1_SMEM_QK
+constexpr auto qk64_mul_desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto qk64_acc_desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<qk64_mul_desc, execution_simdgroups<8>> op_qk64;
+matmul2d<qk64_acc_desc, execution_simdgroups<8>> op_qk64_acc;
+tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK64(smem.qk.k64, dextents<int32_t, 2>(64, 64), array<int32_t, 2>({1, 64}));
+tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tQ64(smem.qk.q64, dextents<int32_t, 2>(64, 64), array<int32_t, 2>({1, 64}));
+auto c_kkt = op_qk64.template get_destination_cooperative_tensor<decltype(tK64), decltype(tK64), float>();
+auto c_qkt = op_qk64.template get_destination_cooperative_tensor<decltype(tQ64), decltype(tK64), float>();
+op_qk64.run(tK64, tK64, c_kkt);
+op_qk64.run(tQ64, tK64, c_qkt);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane >= 16u) {
+  const int r_sg = int(sg) * 8;
+  const size_t col4 = size_t(lane - 16u) * 4u;
+#pragma clang loop unroll(full)
+  for (int rr = 0; rr < 8; ++rr) {
+    const size_t off = size_t(r_sg + rr) * 64u + col4;
+    *(threadgroup vec<bfloat, 4>*)(smem.qk.k64 + off) = k_hi_reg[rr];
+    *(threadgroup vec<bfloat, 4>*)(smem.qk.q64 + off) = q_hi_reg[rr];
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+op_qk64_acc.run(tK64, tK64, c_kkt);
+op_qk64_acc.run(tQ64, tK64, c_qkt);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
 constexpr auto qk128_desc = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<qk128_desc, execution_simdgroups<8>> op_qk128;
 #if PREWORK
@@ -354,6 +442,7 @@ if constexpr (metal::is_same_v<InT, bfloat>) {
   }
 }
 #endif
+#endif
 
 // Phase 2A helper: compute g_cum, beta, and factored exp tables in 1 simdgroup.
 auto compute_2a = [&](int hv_h, int m_slot, bool write_g_cum) {
@@ -367,8 +456,12 @@ auto compute_2a = [&](int hv_h, int m_slot, bool write_g_cum) {
     const size_t row0 = size_t(b) * size_t(S) + size_t(r0);
     const size_t a_idx0 = row0 * size_t(A_STRIDE) + size_t(A_OFF) + size_t(hv_h);
     const size_t b_idx0 = row0 * size_t(B_STRIDE) + size_t(B_OFF) + size_t(hv_h);
+#if WY_H_SPLIT2 != 0
+    const float apd0 = float(a_in[a_idx0]) + dtb;
+#else
     const float apd0 = float(InT(float(a_in[a_idx0]) + dtb));
-#if WY_V5 || WY_V6
+#endif
+#if (WY_V5 || WY_V6) && (WY_H_SPLIT2 == 0)
     const float sp0 = (apd0 > 20.0f) ? apd0 : ((apd0 < -20.0f) ? metal::fast::exp(apd0) : metal::fast::log(1.0f + metal::fast::exp(apd0)));
     lg0 = -(ea * sp0);
     const float bv0_f = float(b_in[b_idx0]);
@@ -378,17 +471,28 @@ auto compute_2a = [&](int hv_h, int m_slot, bool write_g_cum) {
 #else
     const float sp0 = (apd0 > 20.0f) ? apd0 : ((apd0 < -20.0f) ? metal::precise::exp(apd0) : metal::log(1.0f + metal::precise::exp(apd0)));
     lg0 = -(ea * sp0);
+#if WY_H_SPLIT2 != 0
+    const float bv0_f = float(b_in[b_idx0]);
+    const float em0 = metal::exp(-metal::abs(bv0_f));
+    const float sy0 = em0 / (1.0f + em0);
+    b0 = (bv0_f < 0.0f) ? sy0 : (1.0f - sy0);
+#else
     const InT bv0 = b_in[b_idx0];
     const InT by0 = InT(1) / (InT(1) + metal::exp(metal::abs(bv0)));
     b0 = float(bv0 < InT(0) ? by0 : InT(1) - by0);
+#endif
 #endif
   }
   if (r1 < S) {
     const size_t row1 = size_t(b) * size_t(S) + size_t(r1);
     const size_t a_idx1 = row1 * size_t(A_STRIDE) + size_t(A_OFF) + size_t(hv_h);
     const size_t b_idx1 = row1 * size_t(B_STRIDE) + size_t(B_OFF) + size_t(hv_h);
+#if WY_H_SPLIT2 != 0
+    const float apd1 = float(a_in[a_idx1]) + dtb;
+#else
     const float apd1 = float(InT(float(a_in[a_idx1]) + dtb));
-#if WY_V5 || WY_V6
+#endif
+#if (WY_V5 || WY_V6) && (WY_H_SPLIT2 == 0)
     const float sp1 = (apd1 > 20.0f) ? apd1 : ((apd1 < -20.0f) ? metal::fast::exp(apd1) : metal::fast::log(1.0f + metal::fast::exp(apd1)));
     lg1 = -(ea * sp1);
     const float bv1_f = float(b_in[b_idx1]);
@@ -398,15 +502,22 @@ auto compute_2a = [&](int hv_h, int m_slot, bool write_g_cum) {
 #else
     const float sp1 = (apd1 > 20.0f) ? apd1 : ((apd1 < -20.0f) ? metal::precise::exp(apd1) : metal::log(1.0f + metal::precise::exp(apd1)));
     lg1 = -(ea * sp1);
+#if WY_H_SPLIT2 != 0
+    const float bv1_f = float(b_in[b_idx1]);
+    const float em1 = metal::exp(-metal::abs(bv1_f));
+    const float sy1 = em1 / (1.0f + em1);
+    b1 = (bv1_f < 0.0f) ? sy1 : (1.0f - sy1);
+#else
     const InT bv1 = b_in[b_idx1];
     const InT by1 = InT(1) / (InT(1) + metal::exp(metal::abs(bv1)));
     b1 = float(bv1 < InT(0) ? by1 : InT(1) - by1);
+#endif
 #endif
   }
 #else
   const size_t gb0 = ((size_t(b) * size_t(S) + size_t(c) * 64u + size_t(lane)) * size_t(HV) + size_t(hv_h));
   const size_t gb1 = gb0 + 32u * size_t(HV);
-#if WY_V5 || WY_V6
+#if (WY_V5 || WY_V6) && (WY_H_SPLIT2 == 0)
   const float lg0 = metal::fast::log(metal::max(float(g[gb0]), 1e-20f));
   const float lg1 = metal::fast::log(metal::max(float(g[gb1]), 1e-20f));
 #else
@@ -431,7 +542,7 @@ auto compute_2a = [&](int hv_h, int m_slot, bool write_g_cum) {
   const float mn = metal::min(simd_min(p0), simd_min(p1));
   const float mx = metal::max(simd_max(p0), simd_max(p1));
   const bool ok = (mn > -75.0f && mx < 75.0f);
-#if WY_V5 || WY_V6
+#if (WY_V5 || WY_V6) && (WY_H_SPLIT2 == 0)
   constexpr float LOG2E_2A = 1.4426950408889634f;
   const float p0_l2 = p0 * LOG2E_2A;
   const float p1_l2 = p1 * LOG2E_2A;
@@ -481,7 +592,11 @@ if constexpr (metal::is_same_v<InT, bfloat>) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const bool use_factored = (smem.wy.meta[m_idx].ok_flag != 0);
+#if PREWORK && WY_P1_SMEM_QK
+    auto d_a = op_qk64_acc.template get_destination_cooperative_tensor<decltype(tQ64), decltype(tK64), bfloat>();
+#else
     auto d_a = op_qk128.template get_destination_cooperative_tensor<decltype(tQ_in128), decltype(tK_in128), bfloat>();
+#endif
     if (!over_qk && hm_qk == TNX_FULL_MASK(16)) {
 #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(16, c_qkt, i, row, col) {
@@ -1050,7 +1165,15 @@ for (int gqa_i = 0; gqa_i < GQA; ++gqa_i) {
         }
       }
     }
+#if PREWORK && WY_P1_SMEM_QK
+    if (gqa_i == 0) {
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
     // W = T_w @ K_dev ([64, 64] @ [64, 128])
     {
@@ -1127,7 +1250,15 @@ for (int gqa_i = 0; gqa_i < GQA; ++gqa_i) {
     *(threadgroup vec<bfloat, 4>*)(smem.mat.t_bf + r_s3 * 64 + c4_s3) = b0_w;
     *(threadgroup vec<bfloat, 4>*)(smem.mat.t_bf + (32 + r_s3) * 64 + 32 + c4_s3) = b1_w;
     d_t10_w.store(tT10);
+#if PREWORK && WY_P1_SMEM_QK
+    if (gqa_i == 0) {
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
     // W = T_w @ K_dev ([64, 64] @ [64, 128])
     {
@@ -1415,7 +1546,15 @@ for (int gqa_i = 0; gqa_i < GQA; ++gqa_i) {
 #if PREWORK
     const float exp_g0 = smem.wy.meta[0].exp_lb_s[r_s3];
     const float exp_g1 = smem.wy.meta[0].exp_lb_s[32 + r_s3];
+#if WY_P1_SMEM_QK
+    if (gqa_i == 0) {
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 #pragma clang loop unroll(full)
     for (int h = 0; h < 2; ++h) {
       const int d0 = h * 64;
@@ -2700,6 +2839,12 @@ static_assert((HV % HK) == 0 && (HV / HK) == 2, "WY_GQA_PAIR requires GQA == 2 (
 #endif
 #if WY_DV8_SMEM
 static_assert(DV_SPLIT == 8, "WY_DV8_SMEM requires DV_SPLIT == 8");
+static_assert(!WY_GQA_PAIR && !WY_V4, "WY_DV8_SMEM is for !WY_GQA_PAIR && !WY_V4");
+#endif
+#if WY_P2_REG_U
+static_assert(DV_SPLIT == 8, "WY_P2_REG_U requires DV_SPLIT == 8");
+static_assert(!WY_GQA_PAIR && !WY_V4, "WY_P2_REG_U is for !WY_GQA_PAIR && !WY_V4");
+static_assert(!WY_DV8_SMEM, "WY_P2_REG_U replaces WY_DV8_SMEM");
 #endif
 
 const int gx = int(threadgroup_position_in_grid.x);
@@ -2768,27 +2913,46 @@ const size_t gc_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) 
 struct StateOutSmem {
   bfloat tg_h[DV_ROWS * 128];   // 16,384 B (DV2) | 8,192 B (DV4) | 4,096 B (DV8)
   bfloat tg_vn[64 * DV_ROWS];   //  8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
+#if WY_DV8_SMEM
+  union {
+    bfloat tg_vn_dec[64 * DV_ROWS]; // 2,048 B (DV8)
+    bfloat tg_u[64 * DV_ROWS];      // 2,048 B (DV8)
+  } u_dec;
+#else
   bfloat tg_vn_dec[64 * DV_ROWS]; // 8,192 B (DV2) | 4,096 B (DV4) | 2,048 B (DV8)
-#if WY_GQA_PAIR || WY_DV8_SMEM || (WY_V4 && (DV_SPLIT >= 4))
+#if WY_GQA_PAIR || (WY_V4 && (DV_SPLIT >= 4))
   bfloat tg_u[64 * DV_ROWS];    // 2,048 B (DV8) | 4,096 B (DV4)
   float exp_g[64];              //   256 B
   float exp_dec[64];            //   256 B
 #endif
+#endif
 };
 static_assert(sizeof(StateOutSmem) <= 32768, "StateOutSmem(WY_FAST) must stay <= 32 KB");
 static_assert(DV_SPLIT != 8 || sizeof(StateOutSmem) <= 16384, "StateOutSmem(DV8) must stay <= 16 KB");
+#if WY_DV8_SMEM || WY_P2_REG_U
+static_assert(sizeof(StateOutSmem) <= 8192, "StateOutSmem must fit 8KB for 4 TGs/core 1-wave occupancy");
+#endif
 threadgroup StateOutSmem smem __attribute__((aligned(16)));
 
 constexpr auto upd_desc = matmul2d_descriptor(DV_ROWS, 128, 64, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<upd_desc, execution_simdgroups<NSG>> op_upd;
 constexpr auto wh_desc = matmul2d_descriptor(64, DV_ROWS, 128, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<wh_desc, execution_simdgroups<NSG>> op_wh;
+#if (WY_H_SPLIT2 == 1 || WY_H_SPLIT2 == 2)
+constexpr auto wh_acc_desc = matmul2d_descriptor(64, DV_ROWS, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<wh_acc_desc, execution_simdgroups<NSG>> op_wh_acc;
+#endif
 constexpr auto av_desc = matmul2d_descriptor(64, DV_ROWS, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<av_desc, execution_simdgroups<NSG>> op_av;
 
 threadgroup bfloat* const p_tg_h = smem.tg_h;
 threadgroup bfloat* const p_tg_vn = smem.tg_vn;
+#if WY_DV8_SMEM
+threadgroup bfloat* const p_tg_vn_dec = smem.u_dec.tg_vn_dec;
+threadgroup bfloat* const p_tg_u = smem.u_dec.tg_u;
+#else
 threadgroup bfloat* const p_tg_vn_dec = smem.tg_vn_dec;
+#endif
 #else
 struct StateOutSmem {
   union {
@@ -2819,6 +2983,10 @@ constexpr auto upd_desc = matmul2d_descriptor(DV_ROWS, 128, 64, true, false, fal
 matmul2d<upd_desc, execution_simdgroups<NSG>> op_upd;
 constexpr auto wh_desc = matmul2d_descriptor(64, DV_ROWS, 128, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<wh_desc, execution_simdgroups<NSG>> op_wh;
+#if (WY_H_SPLIT2 == 1 || WY_H_SPLIT2 == 2)
+constexpr auto wh_acc_desc = matmul2d_descriptor(64, DV_ROWS, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<wh_acc_desc, execution_simdgroups<NSG>> op_wh_acc;
+#endif
 constexpr auto av_desc = matmul2d_descriptor(64, DV_ROWS, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<av_desc, execution_simdgroups<NSG>> op_av;
 
@@ -3183,14 +3351,27 @@ store_h(h1, c_H1);
 const int u_r = tid / 2;
 const int u_c8 = (tid % 2) * 8;
 uint4 u_pref = uint4(0u);
-float gc_pref = 0.0f;
-float gc_last_pref = 0.0f;
 if (start_c < end_c) {
   u_pref = *(const device uint4*)(u + wuk_head + size_t(start_c) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0 + u_c8));
-  if (tid < 64) {
-    gc_pref = g_cum[gc_head + size_t(start_c) * 64u + size_t(tid)];
-    gc_last_pref = g_cum[gc_head + size_t(start_c) * 64u + 63u];
+}
+#elif WY_P2_REG_U && (WY_V3 || WY_V6) && !WY_V4
+bfloat u_reg[WH_CAP];
+auto load_u_reg = [&](int ch_idx) {
+  auto c_wh_probe_u = op_wh.template get_destination_cooperative_tensor<decltype(tW_dummy), decltype(tH_tg), float>();
+  const size_t u_off = wuk_head + size_t(ch_idx) * 64u * 128u;
+  if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
+#pragma clang loop unroll(full)
+    TNX_FOR_ALL_IN(WH_CAP, c_wh_probe_u, i, row, col) {
+      u_reg[i] = u[u_off + size_t(row) * 128u + size_t(dv0 + col)];
+    }
+  } else if (!over_wh) {
+    TNX_FOR_HELD_IN(hm_wh, WH_CAP, c_wh_probe_u, i, row, col) {
+      u_reg[i] = u[u_off + size_t(row) * 128u + size_t(dv0 + col)];
+    }
   }
+};
+if (start_c < end_c) {
+  load_u_reg(start_c);
 }
 #endif
 
@@ -3228,26 +3409,12 @@ for (int c = start_c; c < end_c; ++c) {
     d_H.store(tH_tg);
   }
 #if WY_DV8_SMEM
-  *(threadgroup uint4*)(smem.tg_u + size_t(u_r) * 16u + size_t(u_c8)) = u_pref;
-  if (tid < 64) {
-#if WY_V6
-    constexpr float LOG2E_V6 = 1.4426950408889634f;
-    const float gc_l2 = gc_pref * LOG2E_V6;
-    const float gc_last_l2 = simd_broadcast(gc_last_pref * LOG2E_V6, ushort(0));
-    smem.exp_g[tid] = metal::fast::exp2(gc_l2);
-    smem.exp_dec[tid] = need_upd ? metal::fast::exp2(gc_last_l2 - gc_l2) : 1.0f;
-#else
-    smem.exp_g[tid] = metal::exp(gc_pref);
-    smem.exp_dec[tid] = need_upd ? metal::exp(gc_last_pref - gc_pref) : 1.0f;
+  *(threadgroup uint4*)(p_tg_u + size_t(u_r) * 16u + size_t(u_c8)) = u_pref;
 #endif
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float decay_last = need_upd ? smem.exp_g[63] : 1.0f;
-#else
   const float gc0 = g_cum[gc_off + size_t(lane)];
   const float gc1 = g_cum[gc_off + 32u + size_t(lane)];
   const float gc_last = simd_broadcast(gc1, ushort(31));
-#if WY_V6
+#if WY_V6 && (WY_H_SPLIT2 == 0)
   constexpr float LOG2E_V6 = 1.4426950408889634f;
   const float gc0_l2 = gc0 * LOG2E_V6;
   const float gc1_l2 = gc1 * LOG2E_V6;
@@ -3264,93 +3431,88 @@ for (int c = start_c; c < end_c; ++c) {
 #endif
   const float decay_last = need_upd ? simd_broadcast(eg1, ushort(31)) : 1.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
 
+  auto d_vn_dec = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
+#if WY_H_SPLIT2 >= 2
+  auto d_vn_dec_lo = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
+#endif
+  auto c_av = op_av.template get_destination_cooperative_tensor<decltype(tA), decltype(tVN_tg), float>();
   {
     auto c_wh = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), float>();
+    auto c_qh = op_wh.template get_destination_cooperative_tensor<decltype(tQ), decltype(tH_tg), float>();
     op_wh.run(tW, tH_tg, c_wh);
-    auto d_vn = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
-    auto d_vn_dec = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
-#if WY_DV8_SMEM
-    if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP)) {
-      int prev_r = -1;
-      float prev_dec = 1.0f;
+    op_wh.run(tQ, tH_tg, c_qh);
+#if (WY_H_SPLIT2 == 1 || WY_H_SPLIT2 == 2)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      auto d_H_lo = op_upd.template get_destination_cooperative_tensor<decltype(tVNdec_tg), decltype(tK_dummy), bfloat>();
+      if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
 #pragma clang loop unroll(full)
-      TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
-        if (row != prev_r) {
-          prev_r = row;
-          prev_dec = smem.exp_dec[row];
-        }
-        const float vn_val = float(smem.tg_u[row * DV_ROWS + col]) - c_wh[i];
-        d_vn[i] = bfloat(vn_val);
-        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
+        for (short i = 0; i < short(H_CAP); ++i) d_H_lo[i] = bfloat(c_H[i] - float(bfloat(c_H[i])));
+      } else {
+        TNX_FOR_HELD_V(c_H, i) d_H_lo[i] = bfloat(c_H[i] - float(bfloat(c_H[i])));
       }
-    } else {
-      int prev_r = -1;
-      float prev_dec = 1.0f;
-      TNX_FOR_HELD(c_wh, i, row, col) {
-        if (row != prev_r) {
-          prev_r = row;
-          prev_dec = smem.exp_dec[row];
-        }
-        const float vn_val = float(smem.tg_u[row * DV_ROWS + col]) - c_wh[i];
-        d_vn[i] = bfloat(vn_val);
-        if (need_upd) d_vn_dec[i] = bfloat(vn_val * prev_dec);
-      }
+      d_H_lo.store(tH_tg);
     }
-#else
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op_wh_acc.run(tW, tH_tg, c_wh);
+    op_wh_acc.run(tQ, tH_tg, c_qh);
+#endif
+    auto d_vn = op_wh.template get_destination_cooperative_tensor<decltype(tW), decltype(tH_tg), bfloat>();
     if (metal::simd_all(!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP))) {
 #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(WH_CAP, c_wh, i, row, col) {
         const float ed_lo = simd_shuffle(ed0, ushort(row & 31));
         const float ed_hi = simd_shuffle(ed1, ushort(row & 31));
         const float dec = (row < 32) ? ed_lo : ed_hi;
-        const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
+#if WY_DV8_SMEM
+        const float u_val = float(p_tg_u[row * DV_ROWS + col]);
+#elif WY_P2_REG_U
+        const float u_val = float(u_reg[i]);
+#else
+        const float u_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]);
+#endif
+        const float vn_val = u_val - c_wh[i];
         d_vn[i] = bfloat(vn_val);
-        if (need_upd) d_vn_dec[i] = bfloat(vn_val * dec);
+        if (need_upd) {
+          const float vn_dec_val = vn_val * dec;
+          const bfloat vnd_hi = bfloat(vn_dec_val);
+          d_vn_dec[i] = vnd_hi;
+#if WY_H_SPLIT2 >= 2
+          d_vn_dec_lo[i] = bfloat(vn_dec_val - float(vnd_hi));
+#endif
+        }
       }
     } else {
       TNX_FOR_HELD(c_wh, i, row, col) {
-#if WY_V6
+#if WY_V6 && (WY_H_SPLIT2 == 0)
         const float dec = need_upd ? metal::fast::exp2((gc_last - g_cum[gc_off + size_t(row)]) * 1.4426950408889634f) : 1.0f;
 #else
         const float dec = need_upd ? metal::exp(gc_last - g_cum[gc_off + size_t(row)]) : 1.0f;
 #endif
-        const float vn_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]) - c_wh[i];
-        d_vn[i] = bfloat(vn_val);
-        if (need_upd) d_vn_dec[i] = bfloat(vn_val * dec);
-      }
-    }
-#endif
-    d_vn.store(tVN_tg);
-    if (need_upd) d_vn_dec.store(tVNdec_tg);
-  }
-
-  auto c_av = op_av.template get_destination_cooperative_tensor<decltype(tA), decltype(tVN_tg), float>();
-  {
-    auto c_qh = op_wh.template get_destination_cooperative_tensor<decltype(tQ), decltype(tH_tg), float>();
-    op_wh.run(tQ, tH_tg, c_qh);
 #if WY_DV8_SMEM
-    if (!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP) && !over_av && hm_av == TNX_FULL_MASK(WH_CAP)) {
-      int prev_r = -1;
-      float prev_eg = 1.0f;
-#pragma clang loop unroll(full)
-      TNX_FOR_ALL_IN(WH_CAP, c_qh, i, row, col) {
-        (void)col;
-        if (row != prev_r) {
-          prev_r = row;
-          prev_eg = smem.exp_g[row];
-        }
-        c_av[i] = c_qh[i] * prev_eg;
-      }
-    } else {
-      TNX_FOR_HELD(c_qh, i, row, col) {
-        (void)col;
-        c_qh[i] *= smem.exp_g[row];
-      }
-      TNX_FOR_HELD_V(c_av, i) c_av[i] = c_qh[i];
-    }
+        const float u_val = float(p_tg_u[row * DV_ROWS + col]);
+#elif WY_P2_REG_U
+        const float u_val = !over_wh ? float(u_reg[i]) : float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]);
 #else
+        const float u_val = float(u[wuk_off + size_t(row) * 128u + size_t(dv0 + col)]);
+#endif
+        const float vn_val = u_val - c_wh[i];
+        d_vn[i] = bfloat(vn_val);
+        if (need_upd) {
+          const float vn_dec_val = vn_val * dec;
+          const bfloat vnd_hi = bfloat(vn_dec_val);
+          d_vn_dec[i] = vnd_hi;
+#if WY_H_SPLIT2 >= 2
+          d_vn_dec_lo[i] = bfloat(vn_dec_val - float(vnd_hi));
+#endif
+        }
+      }
+    }
+    d_vn.store(tVN_tg);
+#if !WY_DV8_SMEM
+    if (need_upd) d_vn_dec.store(tVNdec_tg);
+#endif
     if (metal::simd_all(!over_wh && hm_wh == TNX_FULL_MASK(WH_CAP) && !over_av && hm_av == TNX_FULL_MASK(WH_CAP))) {
 #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(WH_CAP, c_qh, i, row, col) {
@@ -3363,7 +3525,7 @@ for (int c = start_c; c < end_c; ++c) {
     } else {
       TNX_FOR_HELD(c_qh, i, row, col) {
         (void)col;
-#if WY_V6
+#if WY_V6 && (WY_H_SPLIT2 == 0)
         c_qh[i] *= metal::fast::exp2(g_cum[gc_off + size_t(row)] * 1.4426950408889634f);
 #else
         c_qh[i] *= metal::exp(g_cum[gc_off + size_t(row)]);
@@ -3371,18 +3533,21 @@ for (int c = start_c; c < end_c; ++c) {
       }
       TNX_FOR_HELD_V(c_av, i) c_av[i] = c_qh[i];
     }
-#endif
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #if WY_DV8_SMEM
+  // p_tg_u reads finished before the barrier above; safe to overwrite the union with tVNdec_tg.
+  if (need_upd) {
+    d_vn_dec.store(tVNdec_tg);
+  }
   if (c + 1 < end_c) {
     const int nc = c + 1;
     u_pref = *(const device uint4*)(u + wuk_head + size_t(nc) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0 + u_c8));
-    if (tid < 64) {
-      gc_pref = g_cum[gc_head + size_t(nc) * 64u + size_t(tid)];
-      gc_last_pref = g_cum[gc_head + size_t(nc) * 64u + 63u];
-    }
+  }
+#elif WY_P2_REG_U
+  if (c + 1 < end_c) {
+    load_u_reg(c + 1);
   }
 #endif
 
@@ -3390,6 +3555,9 @@ for (int c = start_c; c < end_c; ++c) {
 
 #if WY_KERNEL == 5
   if (need_upd) {
+#endif
+#if WY_DV8_SMEM
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK((device bfloat*)k + qk_base, dextents<int32_t, 2>(128, 64), array<int32_t, 2>({1, QK_ROW_STRIDE}));
     if (!over_h && hm_h == TNX_FULL_MASK(H_CAP)) {
@@ -3399,11 +3567,22 @@ for (int c = start_c; c < end_c; ++c) {
       TNX_FOR_HELD_V(c_H, i) c_H[i] *= decay_last;
     }
     op_upd.run(tVNdec_tg, tK, c_H);
+#if WY_H_SPLIT2 >= 2
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    d_vn_dec_lo.store(tVNdec_tg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op_upd.run(tVNdec_tg, tK, c_H);
+#endif
 #if WY_KERNEL == 5
   }
 #endif
 
   store_y(c, y_base, c_av);
+#if WY_DV8_SMEM
+  if (c + 1 < end_c) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#endif
 
 #elif WY_FAST
 #if WY_V4 && (DV_SPLIT >= 4)

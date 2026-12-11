@@ -1,4 +1,4 @@
-// turbonax_hint8_epilogue: Fused attention/GDN epilogue + H=256 FWHT rotation kernels for decode/verify (`M = 1..16`):
+// turbonax_hint8_epilogue: Fused attention/GDN epilogue + H=256 FWHT rotation kernels for decode/verify (`M = 1..64`):
 //   EPI_MODE == 1: gdnNormGateRot  (per-head RMSNorm(128) * norm_w * sigmoid(z) -> H=256 FWHT -> x_rot [M, HV*128])
 //   EPI_MODE == 2: attnGateMulRot  (untransposed SDPA [1, H, M, 256] * sigmoid(q_proj_gate) -> H=256 FWHT -> x_rot [M, H*256])
 //   EPI_MODE == 5: gdnRotAndAb     (RotateBlock(x) -> x_rot + joined_ab GEMV -> a_out [1, M, HV], b_out [1, M, HV])
@@ -158,8 +158,6 @@ const int M_ROWS = y_shape[1];
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const int blk = int(threadgroup_position_in_grid.x);
-const int m_base = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid);
-if (m_base >= M_ROWS) return;
 
 const uint half_sg = lane >> 4;
 const uint sub = lane & 15u;
@@ -201,7 +199,85 @@ if constexpr (sizeof(NT) == 2) {
     }                                                                                             \
   } while (0)
 
-if constexpr (NGQ_FAST != 0) {
+if constexpr (NGQ_FAST == 2) {
+  // 0-ULP bit-exact fast path: contiguous rows per SG, exact exp/divide, unscaled FWHT (-8 FMUL/row), and post-store prefetch commit.
+  const int m0 = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid) * ROWS_PER_SG;
+  if (m0 >= M_ROWS) return;
+
+  vec<YT, 4> y0, y1;
+  vec<ZT, 4> z0, z1;
+  TNX_LOAD_YZ(m0, y0, y1, z0, z1);
+
+  for (int rr = 0; rr < ROWS_PER_SG; ++rr) {
+    const int m = m0 + rr;
+    if (m >= M_ROWS) break;
+
+    float sum_sq = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float a = float(y0[r]);
+      const float b = float(y1[r]);
+      sum_sq = metal::fma(a, a, sum_sq);
+      sum_sq = metal::fma(b, b, sum_sq);
+    }
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(1));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(2));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(4));
+    sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
+
+    const float inv_rms = metal::rsqrt(sum_sq * 0.0078125f + eps);
+
+    float v[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      const float n0 = float(bfloat(float(y0[r]) * inv_rms)) * float(nw0[r]);
+      const float n1 = float(bfloat(float(y1[r]) * inv_rms)) * float(nw1[r]);
+      const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
+      const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+      const float p0 = float(bfloat(n0 * g0));
+      const float p1 = float(bfloat(n1 * g1));
+      v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
+      v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -p1 : p1;
+    }
+
+    vec<YT, 4> y0_nxt, y1_nxt;
+    vec<ZT, 4> z0_nxt, z1_nxt;
+    if constexpr (ROWS_PER_SG > 1) {
+      if (rr + 1 < ROWS_PER_SG && m + 1 < M_ROWS) {
+        TNX_LOAD_YZ(m + 1, y0_nxt, y1_nxt, z0_nxt, z1_nxt);
+      }
+    }
+
+    TNX_FWHT256_UNSCALED(v, 0, lane);
+
+    float amax = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    amax = simd_max(amax);
+    const float amax_scaled = amax * 0.0625f;
+    const float sv = metal::max(precise::divide(amax_scaled, 127.0f), 1e-20f);
+    const float inv = precise::divide(0.0625f, sv);
+    char4 q0, q1;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+      q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+    }
+    const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
+    *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane == 0u) xs[size_t(blk) * size_t(M_ROWS) + size_t(m)] = sv;
+
+    if constexpr (ROWS_PER_SG > 1) {
+      y0 = y0_nxt;
+      y1 = y1_nxt;
+      z0 = z0_nxt;
+      z1 = z1_nxt;
+    }
+  }
+} else if constexpr (NGQ_FAST == 1) {
+  const int m_base = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid);
+  if (m_base >= M_ROWS) return;
+
   vec<YT, 4> y0, y1;
   vec<ZT, 4> z0, z1;
   TNX_LOAD_YZ(m_base, y0, y1, z0, z1);
@@ -271,6 +347,9 @@ if constexpr (NGQ_FAST != 0) {
     if (lane == 0u) xs[size_t(blk) * size_t(M_ROWS) + size_t(m)] = sv;
   }
 } else {
+  const int m_base = int(threadgroup_position_in_grid.y) * (8 * ROWS_PER_SG) + int(sgid);
+  if (m_base >= M_ROWS) return;
+
   vec<YT, 4> y0, y1;
   vec<ZT, 4> z0, z1;
   TNX_LOAD_YZ(m_base, y0, y1, z0, z1);
@@ -395,8 +474,14 @@ if constexpr (EPIQ_FAST != 0) {
     float v[8];
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-      const float sig0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[r])));
-      const float sig1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[r])));
+      float sig0, sig1;
+      if constexpr (EPIQ_FAST == 2) {
+        sig0 = 1.0f / (1.0f + metal::exp(-float(g0[r])));
+        sig1 = 1.0f / (1.0f + metal::exp(-float(g1[r])));
+      } else {
+        sig0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[r])));
+        sig1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[r])));
+      }
       const float p0 = float(a0[r]) * sig0;
       const float p1 = float(a1[r]) * sig1;
       v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -p0 : p0;
@@ -422,8 +507,15 @@ if constexpr (EPIQ_FAST != 0) {
 #pragma clang loop unroll(full)
     for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
     amax = simd_max(amax);
-    const float sv = metal::max(amax * (1.0f / (127.0f * 16.0f)), 1e-20f);
-    const float inv = metal::fast::divide(1.0f / 16.0f, sv);
+    float sv, inv;
+    if constexpr (EPIQ_FAST == 2) {
+      const float amax_scaled = amax * 0.0625f;
+      sv = metal::max(precise::divide(amax_scaled, 127.0f), 1e-20f);
+      inv = precise::divide(0.0625f, sv);
+    } else {
+      sv = metal::max(amax * (1.0f / (127.0f * 16.0f)), 1e-20f);
+      inv = metal::fast::divide(1.0f / 16.0f, sv);
+    }
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
@@ -1141,6 +1233,9 @@ device T* conv_in_b = conv_in + size_t(b_idx) * size_t(3 + TL) * size_t(C);
 device T* conv_out_b = conv_out + size_t(b_idx) * size_t(3) * size_t(C);
 device StT* state_out_b = state_out + size_t(b_idx) * size_t(HV) * 128u * 128u;
 #endif
+#if STATE_OUT == 3
+device StT* state_root_b = state_root + size_t(b_idx) * size_t(HV) * 128u * 128u;
+#endif
 
 threadgroup T q_smem[TL][KH_BLK * 128] __attribute__((aligned(16)));
 threadgroup T k_smem[TL][KH_BLK * 128] __attribute__((aligned(16)));
@@ -1477,6 +1572,16 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
         if (parents[5 * TL + t] != 0) kept[t][r] = st_r;
       }
     }
+#if STATE_OUT == 3
+    if (t == 0) {
+  #pragma clang loop unroll(full)
+      for (int r = 0; r < 8; ++r) {
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+        *(device vec<StT, 4>*)(state_root_b + base) = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+      }
+    }
+#endif
   }
 
   #if STATE_OUT != 0
