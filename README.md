@@ -6,8 +6,8 @@ Primitives, run on these units. MLX calls the units NAX, and this README does th
 custom Metal kernel.
 
 The library has dense int8 and bf16 GEMMs, whose kernel config comes from a table keyed by machine and shape. It defines
-the int8 format `HINT8` (Hadamard int8) and the 4-bit format `HINT4L` (Hadamard int4 with a lookup table), with a host
-oracle that computes their bits. Around them it has decode GEMVs, narrow GEMMs, mixture-of-experts kernels, Qwen4's
+the int8 format `HINT8` (Hadamard int8) and the 4-bit format family `HINT4` (Hadamard int4 with a lookup table), with a
+host oracle that computes their bits. Around them it has decode GEMVs, narrow GEMMs, mixture-of-experts kernels, Qwen4's
 fused kernels and query-sparse attention. It also has the `hint8-rf` pack and the GPU converters that make the pack's
 tensors. Other modules came from mlx-serve, such as the gathered MoE GEMMs and several attention kernels.
 [docs/README.md](docs/README.md) is the index of the formats, the kernel families and the integer math.
@@ -38,7 +38,7 @@ The table lists the kernel families, their main entry points and the page that d
 | Decode GEMVs, 1 to 16 rows | `rotateHint8`, `gemvHint8`, `hint8_decode` | [docs/kernels/hint8-decode.md](docs/kernels/hint8-decode.md) |
 | Narrow int8 GEMMs, 1 to 64 rows | `quantizeActSmallM`, `gemmI8Narrow`, `gemmI8NarrowFused` | [docs/kernels/narrow.md](docs/kernels/narrow.md) |
 | HINT8 MoE | `hint8_moe_fused` | [docs/kernels/hint8-moe.md](docs/kernels/hint8-moe.md) |
-| HINT4L MoE | `hint4l.moe` | [docs/kernels/hint4l-moe.md](docs/kernels/hint4l-moe.md) |
+| HINT4 MoE | `hint4l.moe` | [docs/kernels/hint4-moe.md](docs/kernels/hint4-moe.md) |
 | Qwen4 kernels | `qwen4.hc`, `.epilogue`, `.ple`, `.gdn_chunk` | [docs/kernels/qwen4.md](docs/kernels/qwen4.md) |
 | Attention | `qsa`, `nax_attention`, `lane_attn`, `qkv_mpp`, `int8_attn` | [docs/kernels/attention.md](docs/kernels/attention.md) |
 | Gathered MoE GEMMs | `gather`, `decoded_gather` | [docs/kernels/gather.md](docs/kernels/gather.md) |
@@ -270,4 +270,5 @@ Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party components keep their own licenses, which
+NOTICE lists; the MIT text they use is in [LICENSE-MIT](LICENSE-MIT).

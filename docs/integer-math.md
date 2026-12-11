@@ -102,7 +102,7 @@ int32 value before the atomic add, so the sum does not depend on the order of th
 
 ## 8. Lookup-table decode for 4-bit weights
 
-HINT4L decodes each 4-bit code through a table row that a per-group selector picks. Every table entry is an int8 in
+HINT4 decodes each 4-bit code through a table row that a per-group selector picks. Every table entry is an int8 in
 the units of the block scale, so the decoded block feeds the int8 MMA and the B256F fold with no extra multiply. The
 kernels keep the table in constant memory or copy it to threadgroup memory once per threadgroup. The bf16 copy of the
 G16 table is exact, because every integer in [−127, 127] is exact in bf16 (`src/hint4l/lut.metal:52`).
@@ -142,12 +142,12 @@ per block).
 
 | Technique | Main kernels | Section |
 |---|---|---|
-| Exact int32 sums | `gemmI8`, `gemmI8Block`, the W8A8 tile, the narrow GEMMs, the HINT8 and HINT4L MoE GEMMs, the int8 attention kernels | 1 |
+| Exact int32 sums | `gemmI8`, `gemmI8Block`, the W8A8 tile, the narrow GEMMs, the HINT8 and HINT4 MoE GEMMs, the int8 attention kernels | 1 |
 | Signed block Hadamard | `quantizeI8`, `quantizeActSmallM`, `rotateHint8`, `rq.metal`, MoE Stage 1, Qwen4 epilogues | 2 |
 | Correctly rounded quantizer | `quantizeI8`, `quantizeActSmallM`, `rq.metal`, and the fused producers except the opt-in fast paths `TNX_GDN_NGQ_FAST`, `TNX_ATTN_EPIQ_FAST`, `TNX_MOE_SWQ_FAST` and two hyper-connection modes | 3 |
-| Row and block scales | `gemmI8` (`RF`); `gemmI8Block` (`B<b>F` and `B<b>F/RF`, b 32 to 256); the narrow GEMMs (`RF` or `B256F`); the HINT8 and HINT4L MoE GEMMs (`B256F`); `gemvHint8` reads both forms but sums in f32 | 4 |
+| Row and block scales | `gemmI8` (`RF`); `gemmI8Block` (`B<b>F` and `B<b>F/RF`, b 32 to 256); the narrow GEMMs (`RF` or `B256F`); the HINT8 and HINT4 MoE GEMMs (`B256F`); `gemvHint8` reads both forms but sums in f32 | 4 |
 | Fixed fold orders | dense, narrow and GEMV kernels, split-K reduce | 5 |
 | Fused quantize | MoE Stage 1, Qwen4 epilogues and hyper-connections, `gemmI8NarrowFused` | 6 |
-| Fixed-point MoE sums | HINT8 and HINT4L Stage-2 scatter | 7 |
-| LUT decode | HINT4L kernels | 8 |
-| W8A16 | `gemvHint8`, `gemvHint8W8a16HwPreRotated`, `gemvW8a16B256PreRotated`, HINT4L decode GEMV | 9 |
+| Fixed-point MoE sums | HINT8 and HINT4 Stage-2 scatter | 7 |
+| LUT decode | HINT4 kernels | 8 |
+| W8A16 | `gemvHint8`, `gemvHint8W8a16HwPreRotated`, `gemvW8a16B256PreRotated`, HINT4 decode GEMV | 9 |

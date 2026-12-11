@@ -1,7 +1,7 @@
 # TurboNAX documentation
 
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These pages are the reference
-documentation of the kernels that mlx-serve plugins call to serve HINT8 (Hadamard int8) and HINT4L (Hadamard int4 with a
+documentation of the kernels that mlx-serve plugins call to serve HINT8 (Hadamard int8) and HINT4 (Hadamard int4 with a
 lookup table) packs, and of the other kernels in the library. They describe the code on `main`; where a page uses a
 branch, it says so.
 
@@ -55,15 +55,15 @@ block.
 
 `HINT8` and `HINT8-RF` are short names. `HINT8` is `I8-H256-B256F` when K is larger than 256 and 256 divides K, and
 `HINT8-RF` is `I8-H256-RF` when 256 divides K. Other K take smaller blocks, as
-[formats/hint8.md](formats/hint8.md#names) sets out. `HINT4L` stores weights in 4 bits, and a lookup table decodes each
-code to an int8 value in the units of a HINT8 block scale. So a HINT4L weight multiplies the same activations on the
-same int8 units, and a model can hold a HINT8 trunk beside HINT4L experts.
+[formats/hint8.md](formats/hint8.md#names) sets out. `HINT4` stores weights in 4 bits, and a lookup table decodes each
+code to an int8 value in the units of a HINT8 block scale. So a HINT4 weight multiplies the same activations on the
+same int8 units, and a model can hold a HINT8 trunk beside HINT4 experts.
 
 | Format | What it is | Specification |
 |---|---|---|
 | `HINT8` | Signed Hadamard rotation, int8 codes, one f32 scale per 256-value block (`I8-H256-B256F`), or per row when K is a power of two from 32 to 256 | [formats/hint8.md](formats/hint8.md) |
 | `HINT8-RF` | The same rotation with one f32 scale per row (`I8-H<h>-RF`); the form of the `hint8-rf` pack | [formats/hint8.md](formats/hint8.md) |
-| `HINT4L` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants `L4G16`, `L4G32` and `L4G16-M8` | [formats/hint4.md](formats/hint4.md) |
+| `HINT4` | 4-bit codes decoded by a lookup table to int8, one f32 scale per 256-value block; variants HINT4L, HINT4XL and `L4G32-H256-B256F` | [formats/hint4.md](formats/hint4.md) |
 
 ### Row scales or block scales
 
@@ -72,7 +72,7 @@ K in int32 and applies the scales once. But one large region of a row then sets 
 stores 4 bytes per 256 values, which is 0.125 bits per weight, and the kernel does one f32 fold per block. In
 exchange, a large value changes the scale of its own block only. The oracle's test `caseUneven`
 (`src/w8a8/w8a8_block_f64.zig:812`) uses rows in which one 256-value region is 3 times larger than the rest. On them,
-the `B256F` error is at least 1.65 times smaller than the `RF` error. HINT4L needs a block scale, because its table
+the `B256F` error is at least 1.65 times smaller than the `RF` error. HINT4 needs a block scale, because its table
 levels are in the units of that scale.
 
 ## How the pieces fit
@@ -97,9 +97,9 @@ The output projection of a Qwen4 full-attention layer shows each format by name.
    a float `x_rot` [M, K].
 4. `gemvHint8PreRotated` reads the same int8 weight and its block-major scales, and multiplies them by `x_rot` in f32.
 
-The MoE layers need expert banks in `I8-H256-B256F` or HINT4L, with row-major scales. The same quantizer writes these
+The MoE layers need expert banks in `I8-H256-B256F` or HINT4, with row-major scales. The same quantizer writes these
 banks (`tools/quantize/quantize_hint4l.py:250-258` for HINT8 and `tools/quantize/formats/block_lut.py:903-1027` for
-HINT4L). Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters write
+HINT4). Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters write
 `I8-H<h>-RF`, at load time or into a `hint8-rf` pack, and both paths hold the same bits. `convertBank` writes only
 `I8-H<h>-RF` banks [E, N, K] with row scales [E, N]. No MoE kernel in TurboNAX reads such banks, so the consumer runs
 them with its own expert kernels.
@@ -118,7 +118,7 @@ modules came from mlx-serve and serve formats outside HINT8, such as MLX's affin
 | HINT8 decode GEMVs | W8A16 GEMVs at 1 to 16 rows, the rotation, LM-head argmax and top-k, and the bf16 × int8 matrix-unit GEMVs | [kernels/hint8-decode.md](kernels/hint8-decode.md) |
 | Narrow int8 GEMMs | The small-M quantizer and int8 GEMMs at 1 to 64 rows, including the fused rotate, quantize and GEMM | [kernels/narrow.md](kernels/narrow.md) |
 | HINT8 MoE | Router, expert sort, fused Stage 1 with SwiGLU and quantizer, Stage 2 with the weighted sum, and the decode forms | [kernels/hint8-moe.md](kernels/hint8-moe.md) |
-| HINT4L MoE | The same MoE stages over 4-bit lookup-table experts, at prefill and decode | [kernels/hint4l-moe.md](kernels/hint4l-moe.md) |
+| HINT4 MoE | The same MoE stages over 4-bit lookup-table experts, at prefill and decode | [kernels/hint4-moe.md](kernels/hint4-moe.md) |
 | Qwen4 kernels | Hyper-connections, GDN and attention epilogues, per-layer embedding and the chunked GDN prefill | [kernels/qwen4.md](kernels/qwen4.md) |
 | Attention | Query-sparse attention, NAX prefill attention, row-exact decode attention, packed-KV attention and the DiTs' int8 attention | [kernels/attention.md](kernels/attention.md) |
 | Gathered MoE GEMMs | Expert-indexed GEMMs over MLX affine, MXFP4, NVFP4 and GGUF banks | [kernels/gather.md](kernels/gather.md) |
@@ -170,8 +170,8 @@ K is H for Stage 1 and inter for Stage 2.
 | `gemmI8NarrowFused` | 1 to 16 | float, quantized inside the kernel | `I8-H256-RF` | `ws` [N] |
 | HINT8 MoE, prefill | any | `I8-H256-B256F` | expert banks `I8-H256-B256F` | `xs` block-major [H/256, M]; banks row-major [E, N, K/256] |
 | HINT8 MoE, decode | 1 to 8, or 1 to 16 with the shared expert | rotated f32, bf16 or f16 | expert banks `I8-H256-B256F`; shared expert `I8-H256-B256F` | banks row-major [E, N, K/256]; shared expert block-major [H/256, 2 × inter] |
-| HINT4L MoE, prefill | any | `I8-H256-B256F` | HINT4L banks | `xs` block-major [K/256, rows]; banks row-major [E, N, K/256] |
-| HINT4L MoE, W8A8 decode | 1 to 16 | `I8-H256-B256F` | HINT4L banks | `xs` row-major [M, K/256]; banks row-major [E, N, K/256] |
+| HINT4 MoE, prefill | any | `I8-H256-B256F` | HINT4 banks | `xs` block-major [K/256, rows]; banks row-major [E, N, K/256] |
+| HINT4 MoE, W8A8 decode | 1 to 16 | `I8-H256-B256F` | HINT4 banks | `xs` row-major [M, K/256]; banks row-major [E, N, K/256] |
 | Qwen4 prefill epilogues (write) | any | `I8-H256-B256F`, or `I8-H256-RF` at K 256 | | block-major [K/256, M], or [M] |
 | `convertBank` (writes) | weights only | | `I8-H<h>-RF` banks | [E, N] |
 | `convertLinear` (writes) | weights only | | `I8-H<h>-RF` or the HINT8 block format | [N] or block-major [K/b, N] |
@@ -231,7 +231,7 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `src/w8a8/hint8_gemv*`, `hint8_decode*`, `hint8_w8a16_*`, `hint8_nax_narrow.metal` | The rotation, the decode GEMVs and the narrow GEMMs | [kernels/hint8-decode.md](kernels/hint8-decode.md), [kernels/narrow.md](kernels/narrow.md) |
 | `src/w8a8/hint8_moe*`, `bf16_moe*` | The HINT8 and bf16 MoE kernels | [kernels/hint8-moe.md](kernels/hint8-moe.md) |
 | `src/w8a8/hint8_convert*`, `src/pack/` | The retrofit converters and the `hint8-rf` pack | [kernels/pack.md](kernels/pack.md) |
-| `src/hint4l/` | The HINT4L tables and MoE kernels | [kernels/hint4l-moe.md](kernels/hint4l-moe.md) |
+| `src/hint4l/` | The HINT4 tables and MoE kernels | [kernels/hint4-moe.md](kernels/hint4-moe.md) |
 | `src/qwen4/` | The hyper-connection, epilogue, per-layer embedding and GDN chunk kernels | [kernels/qwen4.md](kernels/qwen4.md) |
 | `src/attention/`, `src/dit/` | QSA, the NAX prefill attention, the lane decode attention, the packed-KV attention and the DiTs' int8 attention | [kernels/attention.md](kernels/attention.md) |
 | `src/gather/`, `src/decoded_gather/` | The gathered MoE GEMMs | [kernels/gather.md](kernels/gather.md) |
@@ -239,5 +239,5 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `src/batched/`, `src/mlx_gemm/`, `src/narrow/` | The bf16 GEMMs | [kernels/bf16-gemms.md](kernels/bf16-gemms.md) |
 | `src/mpp.metal`, `src/mpp_layout.*`, `src/sources.zig` | The shared header of every tensor-op kernel, its layout test, and the embedded Metal texts | repository [README](../README.md#tests) |
 | `src/digests.txt`, `src/digests.zig` | The sha256 of every .metal file and its test | repository [README](../README.md#tests) |
-| `tools/quantize/` | The HINT4L quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
+| `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
 | `src/suite.zig`, `src/tests.zig`, `src/pack_test.zig`, `src/host.zig`, `src/arrays.zig` | The tests as functions, the GPU test root, the MLX-free pack test root, and the CPU references and operands | repository [README](../README.md#tests) |
