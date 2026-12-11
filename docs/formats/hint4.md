@@ -109,7 +109,7 @@ rotated activation (`moe.zig:1003`).
 The quantizer [`tools/quantize/quantize_hint4l.py`](../../tools/quantize/quantize_hint4l.py) makes the Qwen4 packs. This
 section cites the quantizer's files by their path inside `tools/quantize/`. It writes the trunk linears as `HINT8` and
 the MoE experts as HINT4L by default (`quantize_hint4l.py:1939-1950`), and it rounds with GPTQ by default
-(`quantize_hint4l.py:1978-1980`). The shipped Qwen4 pack HINT4L-GPTQ-RP is such a pack. Its `hint4l_quant` marker has
+(`quantize_hint4l.py:1978-1980`). The Qwen4 pack Qwen4-35B-A3B-HINT4L is such a pack. Its `hint4l_quant` marker has
 `"trunk_format": "hint8"`, `"expert_format": "hint4l-g16"`, `"hadamard": 256` and `"block_size": 256`, and its experts
 were rounded with GPTQ. These values come from the pack's `config.json`, and the pack is not in this repository.
 

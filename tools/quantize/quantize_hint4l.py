@@ -1229,10 +1229,10 @@ def yaqa_round_bank(rot_f32: np.ndarray, sketch: Any, bank: str, k: str, kind: s
 
 def chain_args(src: Path, dst: Path, use: str, gpu: bool = True, row_block: int = 64,
                paper: Optional[Dict[str, Any]] = None) -> argparse.Namespace:
-    """The YAQA chain's quantize settings for its two arms (use "yaqa": YAQA-B; "h1": GPTQ-RP): the one owner, for
-    yaqa_sketch.py run, group (the banks rounded ahead and saved) and pack (convert with the saved codes). row_block:
-    YAQA's output-side block (64 the default; 1 the paper's g_x = 1, an option until measured). paper: None
-    (turbonax mode) or {"input_block": ...} (--yaqa-mode paper)."""
+    """The YAQA chain's quantize settings for its two arms (use "yaqa": YAQA-B; "h1": GPTQ on the per-expert H1): the
+    one owner, for yaqa_sketch.py run, group (the banks rounded ahead and saved) and pack (convert with the saved
+    codes). row_block: YAQA's output-side block (64 the default; 1 the paper's g_x = 1, an option until measured).
+    paper: None (turbonax mode) or {"input_block": ...} (--yaqa-mode paper)."""
     return build_parser().parse_args(
         ["--src", str(src), "--dst", str(dst), "--trunk-format", "hint8", "--expert-format", "hint4l-g16",
          "--rounding", "yaqa" if use == "yaqa" else "gptq", "--gptq-damp", "0.01", "--cd-iters", "2", "--verify",

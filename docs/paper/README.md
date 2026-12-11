@@ -365,7 +365,7 @@ Table 10a. Smaller gaps and what closes each.
 | GPTQ, YAQA | Rounding methods that feed each weight's rounding error forward through a Hessian; YAQA adds an output-side factor. |
 | h | The rotation block size: the Walsh-Hadamard transform runs on blocks of h values along K. |
 | HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). Its members are HINT4M, HINT4L and HINT4XL. |
-| HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. In the Qwen4 results, HINT4L also labels our shipped Qwen4 pack HINT4L-GPTQ-RP, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
+| HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. In the Qwen4 results, HINT4L also labels the Qwen4 pack we measured, HINT4L-GPTQ-RP: the round-to-nearest-trunk build of Qwen4-35B-A3B-HINT4L, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
 | HINT4XL | The HINT4 member with an 8-bit selector per 16 weights into a 256-row table, at 4.625 bits per weight (Appendix D.5). |
 | HINT8-RF | HINT8 with one f32 scale per row, `I8-H<h>-RF`. The published Inkling pack calls it HINT8v0. |
 | HINT8 · 6.5bpw, the HINT8 stack | Our Inkling configuration: the `hint8-rf` pack, converted offline and stored on disk, on the int8 preset of `inkling2_hint8`. |
@@ -1826,7 +1826,7 @@ group's scale from weights that do not yet carry the earlier columns' updates. W
 size, the reference matches us bit for bit.
 
 By default the GPTQ scale search tries the RTN pass's three multiples of each 256-block's scale (0.90, 1.0 and 1.10),
-as the shipped HINT4L-GPTQ-RP pack did. When the RTN pass uses one multiple (`--fast`), GPTQ tries six, 0.82 to 1.12
+as the measured HINT4L pack did. When the RTN pass uses one multiple (`--fast`), GPTQ tries six, 0.82 to 1.12
 (`tools/quantize/quantize_hint4l.py:568`). On expert 171's down projection in layer 20, six multiples lowered the
 layer error from 0.118499 to 0.116810, by 1.4%.
 

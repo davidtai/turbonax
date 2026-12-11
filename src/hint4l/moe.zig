@@ -1,4 +1,4 @@
-//! TurboNAX HINT4L (L4G16-H256-B256F & L4G32-H256-B256F) 3D MoE kernels:
+//! TurboNAX HINT4 (L4G16-H256-B256F & L4G32-H256-B256F) 3D MoE kernels:
 //!   - `unpackHint4lMoeToI8`: decode packed U8 + U64/U32 micro-scales -> exact INT8 [E, N, K]
 //!   - `moeGemvHint4lB256`: decode gather-GEMV (M=1..16, Stage-1 or Stage-2)
 //!   - `moeGemvHint4lStage2WeightedSum`: decode Stage-2 across topk + weighted sum -> [M, K_OUT]
@@ -873,7 +873,7 @@ fn validateGroupAndMs(ms: mlx.mlx_array, group_size: u32, k: c_int) !GroupMsInfo
     return .{ .gs = @intCast(group_size), .n_lut = 16 };
 }
 
-/// Bit-exact GPU decode of 3D HINT4L MoE weights (`[E, N, K/2] uint8` + `mscales`) to `[E, N, K] int8`.
+/// Bit-exact GPU decode of 3D HINT4 MoE weights (`[E, N, K/2] uint8` + `mscales`) to `[E, N, K] int8`.
 pub fn unpackHint4lMoeToI8(
     w: mlx.mlx_array,
     ms: mlx.mlx_array,
@@ -928,7 +928,7 @@ pub fn unpackHint4lMoeToI8(
     return q;
 }
 
-/// Gather-GEMV over pre-rotated activations (`X_ROT`) for HINT4L 3D experts (`M = 1..16`).
+/// Gather-GEMV over pre-rotated activations (`X_ROT`) for HINT4 3D experts (`M = 1..16`).
 pub fn moeGemvHint4lB256(
     x_rot: mlx.mlx_array,
     w: mlx.mlx_array,
@@ -999,7 +999,7 @@ pub fn moeGemvHint4lB256(
     return y;
 }
 
-/// Fused Stage-1 gather-GEMV over HINT4L routed experts + dense HINT8 `shared_gate_up [N, K]` -> `[M*topk + M, N]`.
+/// Fused Stage-1 gather-GEMV over HINT4 routed experts + dense HINT8 `shared_gate_up [N, K]` -> `[M*topk + M, N]`.
 pub fn moeGemvHint4lB256WithShared(
     x_rot: mlx.mlx_array,
     w: mlx.mlx_array,
@@ -1139,7 +1139,7 @@ pub fn moeGemvHint4lStage1Swiglu(
     return y;
 }
 
-/// Expert-grouped small-M HINT4L GEMV (`M = 4..16`, Stage-1 or Stage-2 with optional score scaling).
+/// Expert-grouped small-M HINT4 GEMV (`M = 4..16`, Stage-1 or Stage-2 with optional score scaling).
 pub fn moeGroupedGemvHint4lB256(
     x_rot: mlx.mlx_array,
     w: mlx.mlx_array,
@@ -1332,7 +1332,7 @@ pub fn moeGemvHint4lStage2WeightedSum(
     return launchHint4lStage2Wsum(act_rot, w_dn, ms_dn, ws_dn, inds, scores, null, null, m_rows, k_out, inter, topk, group_size, out_dt, 0, s);
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L Stage-2 gather-GEMV + inline HINT8 `shared_down [k_out, inter]` + `sigmoid(gate)` add.
+/// Decode multi-row (`M = 1..16`) HINT4 Stage-2 gather-GEMV + inline HINT8 `shared_down [k_out, inter]` + `sigmoid(gate)` add.
 pub fn moeGemvHint4lStage2WeightedSumInlineShared(
     act_rot_all: mlx.mlx_array, // [M*topk + M, inter]
     w_dn: mlx.mlx_array,
@@ -1415,7 +1415,7 @@ pub fn moeGemvHint4lStage2WeightedSumInlineShared(
     return out;
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L Stage-2 gather-GEMV across `topk` experts + weighted sum + fused shared-expert sigmoid-gated add.
+/// Decode multi-row (`M = 1..16`) HINT4 Stage-2 gather-GEMV across `topk` experts + weighted sum + fused shared-expert sigmoid-gated add.
 pub fn moeGemvHint4lStage2WeightedSumShared(
     act_rot: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -1436,7 +1436,7 @@ pub fn moeGemvHint4lStage2WeightedSumShared(
     return launchHint4lStage2Wsum(act_rot, w_dn, ms_dn, ws_dn, inds, scores, shared_down, gate_logit, m_rows, k_out, inter, topk, group_size, out_dt, 0, s);
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L-M8 Stage-2 gather-GEMV with inline `splitmix64 + FWHT256` over unrotated `[total_pairs, 512]` activations.
+/// Decode multi-row (`M = 1..16`) HINT4XL Stage-2 gather-GEMV with inline `splitmix64 + FWHT256` over unrotated `[total_pairs, 512]` activations.
 pub fn moeGemvHint4lStage2RotWsum(
     act: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -1455,7 +1455,7 @@ pub fn moeGemvHint4lStage2RotWsum(
     return launchHint4lStage2Wsum(act, w_dn, ms_dn, ws_dn, inds, scores, null, null, m_rows, k_out, inter, topk, group_size, out_dt, 1, s);
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L-M8 Stage-2 gather-GEMV with inline rotation + fused shared-expert sigmoid-gated add.
+/// Decode multi-row (`M = 1..16`) HINT4XL Stage-2 gather-GEMV with inline rotation + fused shared-expert sigmoid-gated add.
 pub fn moeGemvHint4lStage2RotWsumShared(
     act: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -1476,7 +1476,7 @@ pub fn moeGemvHint4lStage2RotWsumShared(
     return launchHint4lStage2Wsum(act, w_dn, ms_dn, ws_dn, inds, scores, shared_down, gate_logit, m_rows, k_out, inter, topk, group_size, out_dt, 1, s);
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L-M8 Stage-2 gather-GEMV with inline `SwiGLU + splitmix64 + FWHT256` over `[total_pairs, 1024]` Gate+Up output.
+/// Decode multi-row (`M = 1..16`) HINT4XL Stage-2 gather-GEMV with inline `SwiGLU + splitmix64 + FWHT256` over `[total_pairs, 1024]` Gate+Up output.
 pub fn moeGemvHint4lStage2SwigluRotWsum(
     act_gate_up: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -1495,7 +1495,7 @@ pub fn moeGemvHint4lStage2SwigluRotWsum(
     return launchHint4lStage2Wsum(act_gate_up, w_dn, ms_dn, ws_dn, inds, scores, null, null, m_rows, k_out, inter, topk, group_size, out_dt, 2, s);
 }
 
-/// Decode multi-row (`M = 1..16`) HINT4L-M8 Stage-2 gather-GEMV with inline `SwiGLU + splitmix64 + FWHT256` + fused shared-expert sigmoid-gated add.
+/// Decode multi-row (`M = 1..16`) HINT4XL Stage-2 gather-GEMV with inline `SwiGLU + splitmix64 + FWHT256` + fused shared-expert sigmoid-gated add.
 pub fn moeGemvHint4lStage2SwigluRotWsumShared(
     act_gate_up: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -1516,7 +1516,7 @@ pub fn moeGemvHint4lStage2SwigluRotWsumShared(
     return launchHint4lStage2Wsum(act_gate_up, w_dn, ms_dn, ws_dn, inds, scores, shared_down, gate_logit, m_rows, k_out, inter, topk, group_size, out_dt, 2, s);
 }
 
-/// W8A8 HINT4L decode gather-GEMV (`int8 x int8 -> int32` per 256-block, `M = 1..16`):
+/// W8A8 HINT4 decode gather-GEMV (`int8 x int8 -> int32` per 256-block, `M = 1..16`):
 /// `xq [M, K]` int8, `xs [M, K/256]` f32, `w [E, N, K/2]` uint8, `ms` u64/u32, `ws [E, N, K/256]` f32, `inds [total_pairs]`.
 pub fn moeGemvHint4lB256I8(
     xq: mlx.mlx_array,
@@ -1669,7 +1669,7 @@ fn launchHint4lStage2WsumI8(
     return out;
 }
 
-/// W8A8 HINT4L decode Stage-2 across `topk` experts + weighted sum (`int8 x int8 -> int32` per 256-block).
+/// W8A8 HINT4 decode Stage-2 across `topk` experts + weighted sum (`int8 x int8 -> int32` per 256-block).
 pub fn moeGemvHint4lStage2WeightedSumI8(
     act_q: mlx.mlx_array,
     act_s: mlx.mlx_array,
@@ -1689,7 +1689,7 @@ pub fn moeGemvHint4lStage2WeightedSumI8(
     return launchHint4lStage2WsumI8(act_q, act_s, w_dn, ms_dn, ws_dn, inds, scores, null, null, m_rows, k_out, inter, topk, group_size, out_dt, s);
 }
 
-/// W8A8 HINT4L decode Stage-2 across `topk` experts + weighted sum + fused shared-expert sigmoid-gated add.
+/// W8A8 HINT4 decode Stage-2 across `topk` experts + weighted sum + fused shared-expert sigmoid-gated add.
 pub fn moeGemvHint4lStage2WeightedSumSharedI8(
     act_q: mlx.mlx_array,
     act_s: mlx.mlx_array,
@@ -1711,7 +1711,7 @@ pub fn moeGemvHint4lStage2WeightedSumSharedI8(
     return launchHint4lStage2WsumI8(act_q, act_s, w_dn, ms_dn, ws_dn, inds, scores, shared_down, gate_logit, m_rows, k_out, inter, topk, group_size, out_dt, s);
 }
 
-/// Cooperative BM=64 BN=128 NAX grouped GEMM over HINT4L 3D experts (`WS [E, N, K/256]`).
+/// Cooperative BM=64 BN=128 NAX grouped GEMM over HINT4 3D experts (`WS [E, N, K/256]`).
 pub fn coopGemmHint4lB256(
     xq: mlx.mlx_array,
     w: mlx.mlx_array,
@@ -1775,7 +1775,7 @@ pub fn coopGemmHint4lB256(
     return y;
 }
 
-/// Fused Stage-1 cooperative NAX GEMM (`BM=64, block_inter=256`) over HINT4L 3D experts + SwiGLU +
+/// Fused Stage-1 cooperative NAX GEMM (`BM=64, block_inter=256`) over HINT4 3D experts + SwiGLU +
 /// `splitmix64` sign + `H=256` FWHT + symmetric INT8 quantization (`F`), emitting
 /// `(act_q [total_pairs, inter] int8, act_s [inter / 256, total_pairs] f32)`.
 pub fn coopGemmHint4lStage1SwigluQuantB256(
@@ -1845,7 +1845,7 @@ pub fn coopGemmHint4lStage1SwigluQuantB256(
     return .{ .q = act_q, .s = act_s };
 }
 
-/// Fused Stage-2 cooperative NAX grouped GEMM over HINT4L 3D experts + weighted atomic scatter-reduce -> `[m_rows, k_out]`.
+/// Fused Stage-2 cooperative NAX grouped GEMM over HINT4 3D experts + weighted atomic scatter-reduce -> `[m_rows, k_out]`.
 pub fn coopGemmHint4lStage2ScatterB256(
     act_q: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -2022,7 +2022,7 @@ pub fn routePairTilesHint4l(
     return .{ .ptiles = ptiles, .pcount = pcount, .max_ptiles = max_tiles };
 }
 
-/// Paired-M (`BM=128`) weight-stationary HINT4L-M8 Stage-1 cooperative NAX GEMM + SwiGLU + H256 + F quant.
+/// Paired-M (`BM=128`) weight-stationary HINT4XL Stage-1 cooperative NAX GEMM + SwiGLU + H256 + F quant.
 pub fn coopGemmHint4lStage1SwigluQuantPairM(
     xq: mlx.mlx_array,
     w_gu: mlx.mlx_array,
@@ -2091,7 +2091,7 @@ pub fn coopGemmHint4lStage1SwigluQuantPairM(
     return .{ .q = act_q, .s = act_s };
 }
 
-/// Paired-M (`BM=128`) weight-stationary HINT4L-M8 Stage-2 cooperative NAX GEMM + weighted atomic scatter-reduce -> `[m_rows, k_out]`.
+/// Paired-M (`BM=128`) weight-stationary HINT4XL Stage-2 cooperative NAX GEMM + weighted atomic scatter-reduce -> `[m_rows, k_out]`.
 pub fn coopGemmHint4lStage2ScatterPairM(
     act_q: mlx.mlx_array,
     w_dn: mlx.mlx_array,
@@ -2811,7 +2811,7 @@ pub fn suiteParity() !void {
     return runParityTests(mlx.gpuStream());
 }
 
-/// Runs parity tests for HINT4L-G16 (`uint64` mscales) and HINT4L-G32 (`uint32` mscales)
+/// Runs parity tests for HINT4L (`uint64` mscales) and HINT4M (`uint32` mscales)
 /// against host LUT unpack + unpacked HINT8 kernels across unpack, decode GEMV, Stage2 wsum,
 /// prefill cooperative NAX GEMM, and Stage2 atomic scatter-reduce.
 pub fn runParityTests(s: mlx.mlx_stream) !void {

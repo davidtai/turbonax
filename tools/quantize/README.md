@@ -3,8 +3,9 @@
 `quantize_hint4l.py` converts a 16-bit safetensors checkpoint into a pack with a HINT8 trunk and HINT4 expert banks.
 HINT8 is Hadamard int8 ([docs/formats/hint8.md](../../docs/formats/hint8.md)), and HINT4 is Hadamard int4 with a lookup
 table ([docs/formats/hint4.md](../../docs/formats/hint4.md)). We made our Qwen4-35B-A3B HINT4 packs with this tool,
-including the shipped HINT4L-GPTQ-RP pack that the [research report](../../docs/paper/README.md) measures. The tool
-refuses a source that is already quantized, so every pack starts from the 16-bit checkpoint.
+including the round-to-nearest build of Qwen4-35B-A3B-HINT4L, which the [research report](../../docs/paper/README.md)
+measures as HINT4L-GPTQ-RP. The tool refuses a source that is already quantized, so every pack starts from the 16-bit
+checkpoint.
 
 The quantizer needs Python 3 and NumPy. The `--gpu` option also needs MLX on an Apple silicon Mac. Run it from any
 directory; it finds its `formats` package next to itself.
@@ -118,8 +119,8 @@ rules:
 - `--expert-h-shrink` mixes each expert's Hessian with the bank's, a H_e + (1 − a) H_bank with a = n / (n + d), where n
   is the expert's token count and d the Hessian's block width. It is off by default.
 
-The calibration data is the collector's choice. HINT4L-GPTQ-RP used 2,048 RedPajama sequences of 2,048 tokens and one
-input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#m1-the-packs)).
+The calibration data is the collector's choice. The HINT4L pack in the report used 2,048 RedPajama sequences of 2,048
+tokens and one input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#m1-the-packs)).
 
 ## Files
 
