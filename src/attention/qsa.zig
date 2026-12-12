@@ -7346,7 +7346,10 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
             var got_qkv_qf = (try attnPrefillQkvPrepQuantMode(qp_sl, kp_sl, vp_sl, qw, kw, hq, hkv, s_qkv, off_qkv, rd_qkv, theta_qkv, eps_qkv, true, s)).?;
             defer got_qkv_qf.deinit();
             try expectF32Close(alloc, got_qkv_qf.v_t, got_qkv_q.v_t, 0.0, 0.0, s);
-            try expectF32Close(alloc, got_qkv_qf.k_rope, got_qkv_q.k_rope, 1e-4, 1e-4, s);
+            // K31 rounds x*inv to bf16 before multiplying by the norm weight,
+            // matching MLX RMSNorm. K26 retains the f32 product, so it is not
+            // a strict reference for K31. Compare with the composed MLX result.
+            try expectF32Close(alloc, got_qkv_qf.k_rope, k_ref, 1e-4, 1e-4, s);
             try expectF32Close(alloc, got_qkv_qf.q_s, got_qkv_q.q_s, 1e-5, 1e-4, s);
             var q_qf_f = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(q_qf_f);

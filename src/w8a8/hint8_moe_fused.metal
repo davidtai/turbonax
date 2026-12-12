@@ -10743,9 +10743,9 @@ w_tensor sW0(smem.w_tg[0], extents<int, BK, BN>(), array<int, 2>({1, BK}));
 w_tensor sW1(smem.w_tg[1], extents<int, BK, BN>(), array<int, 2>({1, BK}));
 
 constexpr auto desc_m = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply);
-constexpr auto desc_a = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<desc_m, execution_simdgroups<NSG>> op_m;
-matmul2d<desc_a, execution_simdgroups<NSG>> op_a;
+// Match MODE 36 PIPE_T=2: scale and fold each BK=64 partial into float.
+// Accumulating all four partials in int before scaling changes bf16 SwiGLU rounding.
 auto c_g0 = op_m.template get_destination_cooperative_tensor<a_tensor, w_tensor, int>();
 auto c_u0 = op_m.template get_destination_cooperative_tensor<a_tensor, w_tensor, int>();
 bool hover = false;
@@ -10898,11 +10898,8 @@ if constexpr (TILE_PAIR_T == 1) {
     }
 
     a_tensor sXa_cur(smem.xa[cur], extents<int, BK, BM>(), array<int, 2>({1, BK}));
-    if (hk == 0) op_m.run(sXa_cur, sW0, c_g0);
-    else op_a.run(sXa_cur, sW0, c_g0);
-    if (hk == 3) {
-      TNX_M49_ACC_STEP(g == 0, row_s0, tr0, g, false, c_g0, acc_g0);
-    }
+    op_m.run(sXa_cur, sW0, c_g0);
+    TNX_M49_ACC_STEP(sl == 0, row_s0, tr0, g, false, c_g0, acc_g0);
 
     {
       const uint st16 = (uint(hk) << 2) | c_w;
@@ -10923,11 +10920,8 @@ if constexpr (TILE_PAIR_T == 1) {
       pw_g = wsrc_g[size_t(sl + 1) * 4u];
     }
 
-    if (hk == 0) op_m.run(sXa_cur, sW1, c_u0);
-    else op_a.run(sXa_cur, sW1, c_u0);
-    if (hk == 3) {
-      TNX_M49_ACC_STEP(g == 0, row_s0, tr0, g, true, c_u0, acc_u0);
-    }
+    op_m.run(sXa_cur, sW1, c_u0);
+    TNX_M49_ACC_STEP(sl == 0, row_s0, tr0, g, true, c_u0, acc_u0);
 
     if (sl + 1 < NSL) {
       const uint st16 = (uint(nhk) << 2) | c_w;
@@ -10999,17 +10993,10 @@ if constexpr (TILE_PAIR_T == 1) {
       }
     }
 
-    if (hk == 0) {
-      op_m.run(sXa0, sW0, c_g0);
-      if (has_t1) op_m.run(sXa1, sW0, c_g1);
-    } else {
-      op_a.run(sXa0, sW0, c_g0);
-      if (has_t1) op_a.run(sXa1, sW0, c_g1);
-    }
-    if (hk == 3) {
-      TNX_M49_ACC_STEP(g == 0, row_s0, tr0, g, false, c_g0, acc_g0);
-      if (has_t1) TNX_M49_ACC_STEP(g == 0, row_s1, tr1, g, false, c_g1, acc_g1);
-    }
+    op_m.run(sXa0, sW0, c_g0);
+    if (has_t1) op_m.run(sXa1, sW0, c_g1);
+    TNX_M49_ACC_STEP(sl == 0, row_s0, tr0, g, false, c_g0, acc_g0);
+    if (has_t1) TNX_M49_ACC_STEP(sl == 0, row_s1, tr1, g, false, c_g1, acc_g1);
 
     {
       const uint st16 = (uint(hk) << 2) | c_w;
@@ -11029,17 +11016,10 @@ if constexpr (TILE_PAIR_T == 1) {
       pw_g = wsrc_g[size_t(sl + 1) * 4u];
     }
 
-    if (hk == 0) {
-      op_m.run(sXa0, sW1, c_u0);
-      if (has_t1) op_m.run(sXa1, sW1, c_u1);
-    } else {
-      op_a.run(sXa0, sW1, c_u0);
-      if (has_t1) op_a.run(sXa1, sW1, c_u1);
-    }
-    if (hk == 3) {
-      TNX_M49_ACC_STEP(g == 0, row_s0, tr0, g, true, c_u0, acc_u0);
-      if (has_t1) TNX_M49_ACC_STEP(g == 0, row_s1, tr1, g, true, c_u1, acc_u1);
-    }
+    op_m.run(sXa0, sW1, c_u0);
+    if (has_t1) op_m.run(sXa1, sW1, c_u1);
+    TNX_M49_ACC_STEP(sl == 0, row_s0, tr0, g, true, c_u0, acc_u0);
+    if (has_t1) TNX_M49_ACC_STEP(sl == 0, row_s1, tr1, g, true, c_u1, acc_u1);
 
     if (sl + 1 < NSL) {
       const uint st16 = (uint(nhk) << 2) | c_w;
