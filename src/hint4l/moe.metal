@@ -4680,6 +4680,32 @@ if constexpr (NB == 2) {
     const uint m1 = uint((m64 >> m_sh1) & 0xFul);
 
     uint p = p_lo;
+#ifdef H4_S2_REUSE
+    if (p_hi - p >= 4u) {
+      float4 a,b,c,d,e,f,g1,h;
+      h4_decode16_const_f32(pw.xy, m0, a,b,c,d);
+      h4_decode16_const_f32(pw.zw, m1, e,f,g1,h);
+      for (; p + 4u <= p_hi; p += 4u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+          const uint id = SORTED_PAIR[p+j];
+          const device XT* x = X_ROT + size_t(id)*512u + x_off;
+          float4 x0,x1,x2,x3;
+          h4_load_x16_dev(x,x0,x1,x2,x3);
+          const float lo = h4_dot16_wregs_f32(a,b,c,d,x0,x1,x2,x3);
+          h4_load_x16_dev(x+16u,x0,x1,x2,x3);
+          const float hi = h4_dot16_wregs_f32(e,f,g1,h,x0,x1,x2,x3);
+          float v = (lo+hi)*ws;
+          v += simd_shuffle_xor(v, ushort(8));
+          v += simd_shuffle_xor(v, ushort(4));
+          v += simd_shuffle_xor(v, ushort(2));
+          v += simd_shuffle_xor(v, ushort(1));
+          if (sub16 == 0u && active_row)
+            Y[size_t(id)*size_t(N)+row_my%size_t(N)] = T(v*float(SCORES[id]));
+        }
+      }
+    }
+#endif
     for (; p + 2u <= p_hi; p += 2u) {
       const uint id0 = SORTED_PAIR[p];
       const uint id1 = SORTED_PAIR[p + 1u];

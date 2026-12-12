@@ -604,7 +604,7 @@ const GemvH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_in
 const Stage2H4CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, rows_sg: c_int, gs: c_int, n_lut: u32, with_shared: bool, inline_act_rot: u8, act_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage1SwigluH4CfgKey = struct { total_pairs: c_int, inter: c_int, k: c_int, topk: c_int, gs: c_int, n_lut: u32, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const UnpackH4CfgKey = struct { e: c_int, n: c_int, k: c_int, row_off: c_int, gs: c_int, n_lut: u32, with_dep: bool, unpack_mode: u8, tg_stage: bool, v3_shuf: bool, unpack_v4: u8 };
-const GroupedH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, apply_score: bool, gs: c_int, n_lut: u32, max_u: c_int, s2_iters: c_int, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const GroupedH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, apply_score: bool, gs: c_int, n_lut: u32, max_u: c_int, s2_iters: c_int, reuse: bool = false, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const GemvH4I8CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, gs: c_int, n_lut: u32, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2H4I8CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, gs: c_int, n_lut: u32, with_shared: bool, out_dt: mlx.mlx_dtype };
 const CoopGemmH4CfgKey = struct { total_pairs: c_int, max_tiles: c_int, n: c_int, k: c_int, is_mapped: bool, gs: c_int, n_lut: u32, out_dt: mlx.mlx_dtype };
@@ -692,7 +692,8 @@ var stage2_det_i32_fin_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
-var grouped_gemv_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var grouped_gemv_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var reuse_logged = std.atomic.Value(bool).init(false);
 var gemv_s1_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var gemv_s1_shared_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var stage2_s2_fast_kernel: [2][2][3]?mlx.mlx_fast_metal_kernel = .{
@@ -1773,18 +1774,22 @@ fn getGroupedGemvKernel(n_lut: u32, m_rows: c_int) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGroupedGemvFastKernel() !mlx.mlx_fast_metal_kernel {
+fn getGroupedGemvFastKernel(reuse: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (grouped_gemv_fast_kernel) |k| return k;
+    const slot = @intFromBool(reuse);
+    if (grouped_gemv_fast_kernel[slot]) |k| return k;
     const k = try buildKernel(
-        "hint4l_moe_grouped_gemv_fast",
+        if (reuse) "hint4l_moe_s2_reuse" else "hint4l_moe_grouped_gemv_fast",
         &.{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" },
         &.{"Y"},
-        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ H4L_FAST_HEADER,
+        if (reuse)
+            "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER
+        else
+            "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ H4L_FAST_HEADER,
         false,
     );
-    grouped_gemv_fast_kernel = k;
+    grouped_gemv_fast_kernel[slot] = k;
     return k;
 }
 
@@ -2480,6 +2485,32 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     req_s2_iters: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    const enable = if (k == 512 and !is_stage1 and total_pairs >= 128) blk: {
+        const raw = std.c.getenv("TNX_H4L_S2_REUSE") orelse break :blk false;
+        break :blk raw[0] == '1';
+    } else false;
+    return groupedWithReuse(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, req_s2_iters, enable, s);
+}
+
+fn groupedWithReuse(
+    x_rot: mlx.mlx_array,
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    scores_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    n: c_int,
+    k: c_int,
+    topk: c_int,
+    is_stage1: bool,
+    group_size: u32,
+    out_dt: mlx.mlx_dtype,
+    fast: bool,
+    req_s2_iters: c_int,
+    enable: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
     if (total_pairs < 1 or n < 1 or k < 256 or @rem(k, 256) != 0 or topk < 1) return error.TurboNaxBadShape;
     const x_dt = mlx.mlx_array_dtype(x_rot);
     if (x_dt != .float32 and x_dt != .bfloat16 and x_dt != .float16) return error.TurboNaxBadShape;
@@ -2505,16 +2536,21 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
 
     if (fast and gm.n_lut == 16 and gs == 16) {
-        const kern = try getGroupedGemvFastKernel();
+
         const sgs: c_int = 8;
         const s2_iters: c_int = if (k == 512) blk_s2i: {
             if (req_s2_iters == 4 and @rem(n, sgs * 8) == 0) break :blk_s2i 4;
             if (req_s2_iters >= 2 and @rem(n, sgs * 4) == 0) break :blk_s2i 2;
             break :blk_s2i 1;
         } else 1;
+        const reuse = enable and !is_stage1 and k == 512 and s2_iters == 2 and @rem(n, 32) == 0 and
+            topk == 8 and x_dt == .bfloat16 and out_dt == .bfloat16 and scores_opt != null and sdk.mlx_device.naxAvailable();
+        const kern = try getGroupedGemvFastKernel(reuse);
+        if (reuse and !reuse_logged.swap(true, .monotonic))
+            std.debug.print("[H4L_S2_REUSE] grouped K=512 N={d} pairs={d} threshold=4\n", .{ n, total_pairs });
         const rows_per_sg: c_int = 2 * s2_iters;
         const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
-        const key = GroupedH4CfgKey{ .total_pairs = total_pairs, .n = n, .k = k, .topk = topk, .is_stage1 = is_stage1, .apply_score = scores_opt != null, .gs = gs, .n_lut = gm.n_lut, .max_u = grp.max_u, .s2_iters = s2_iters, .x_dt = x_dt, .sc_dt = sc_dt, .out_dt = out_dt };
+        const key = GroupedH4CfgKey{ .total_pairs = total_pairs, .n = n, .k = k, .topk = topk, .is_stage1 = is_stage1, .apply_score = scores_opt != null, .gs = gs, .n_lut = gm.n_lut, .max_u = grp.max_u, .s2_iters = s2_iters, .reuse = reuse, .x_dt = x_dt, .sc_dt = sc_dt, .out_dt = out_dt };
         _ = std.c.pthread_mutex_lock(&g_mu);
         const kcfg = g_grouped_h4_fast_cfgs.get(key) orelse blk_fcfg: {
             const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -7698,4 +7734,84 @@ fn runBugfixGemvHostParity(
         }
     }
     std.debug.print("gpu-nax HINT4L: LUT={d} G={d} E={d} N={d} K={d} GEMV CPU oracle and exact repeats -> ok\n", .{ n_lut, group_size, n_exp, n_out, k_dim });
+}
+
+/// Compare both sides of the four-row crossover using actual S2 dimensions.
+pub fn checkReuseS2(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.NaxRequired;
+    const alloc = std.heap.c_allocator;
+    var ok = true;
+    for (0..3) |distribution| {
+        const n_exp: usize = 32;
+        const topk: usize = 8;
+        const k_s2: usize = 512;
+        const n_s2: usize = 2048;
+
+        var prng_g = std.Random.DefaultPrng.init(0x5F446401 + distribution);
+        const rng_g = prng_g.random();
+        const w2_g = try makeHint4MoeBank(n_exp, n_s2, k_s2, 16, 16, &prng_g);
+        defer {
+            _ = mlx.mlx_array_free(w2_g.w);
+            _ = mlx.mlx_array_free(w2_g.ms);
+            _ = mlx.mlx_array_free(w2_g.ws);
+            _ = mlx.mlx_array_free(w2_g.q_ref);
+            alloc.free(w2_g.host_q);
+        }
+
+        for ([_]usize{ 8, 16, 32, 48, 62, 64 }) |m_g| {
+            const g_pairs = m_g * topk;
+            const inds_buf = try alloc.alloc(u32, g_pairs);
+            defer alloc.free(inds_buf);
+            const scores_buf = try alloc.alloc(f32, g_pairs);
+            defer alloc.free(scores_buf);
+            for (0..m_g) |tok| {
+                for (0..topk) |ti| {
+                    inds_buf[tok * topk + ti] = @intCast(if (ti < 2) ti else 2 + (tok * 5 + ti) % (n_exp - 2));
+                    scores_buf[tok * topk + ti] = 0.05 + 0.02 * @as(f32, @floatFromInt(ti));
+                }
+            }
+            const inds_arr = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(inds_arr);
+            const scores_f32 = mlx.mlx_array_new_data(scores_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .float32);
+            defer _ = mlx.mlx_array_free(scores_f32);
+            var scores_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(scores_bf);
+            try mlx.check(mlx.mlx_astype(&scores_bf, scores_f32, .bfloat16, st));
+
+            var grp = try hint8_moe_fused.moeGroupSmallM(inds_arr, @intCast(g_pairs), @intCast(n_exp), st);
+            defer grp.deinit();
+
+            const x2_buf = try alloc.alloc(f32, g_pairs * k_s2);
+            defer alloc.free(x2_buf);
+            for (x2_buf) |*xp| xp.* = 0.02 * (rng_g.float(f32) * 2.0 - 1.0);
+            // Stress both accumulation paths. The first stress distribution
+            // stays within one exponent. The second forces cancellation and
+            // mixes zeroes with small values on alternating 32-wide blocks.
+            if (distribution == 1) {
+                for (x2_buf) |*xp| xp.* += if (xp.* < 0) @as(f32, -0.03125) else @as(f32, 0.03125);
+            } else if (distribution == 2) {
+                for (x2_buf, 0..) |*xp, i| {
+                    if (i % 64 == 0) xp.* *= 0.000001;
+                    if (i % 13 == 1) xp.* = 0.0;
+                    if (i % 32 == 5) xp.* *= 64.0;
+                }
+            }
+            const x2_f32 = mlx.mlx_array_new_data(x2_buf.ptr, &[_]c_int{ @intCast(g_pairs), @intCast(k_s2) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(x2_f32);
+            var x2_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x2_bf);
+            try mlx.check(mlx.mlx_astype(&x2_bf, x2_f32, .bfloat16, st));
+
+            const y2_grp = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, false, st);
+            defer _ = mlx.mlx_array_free(y2_grp);
+            for (0..2) |_| {
+                const candidate = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, true, st);
+                defer _ = mlx.mlx_array_free(candidate);
+                const exact = try verifyArraysBitExactBf16("S2 reuse", candidate, y2_grp, g_pairs * n_s2);
+                std.debug.print("REUSE_S2 M={d} exact={} pairs={d} distribution={d}\n", .{ m_g, exact, g_pairs, distribution });
+                ok = ok and exact;
+            }
+        }
+    }
+    if (!ok) return error.ParityTestFailed;
 }
