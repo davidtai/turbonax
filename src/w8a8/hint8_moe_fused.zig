@@ -7163,7 +7163,7 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
 
     const splitn_mode = if (allow_splitn) parseEnvInt("TNX_ROUTER_NAX_SPLITN", 0) else 0;
     if ((splitn_mode == 1 or splitn_mode == 2) and
-        m_rows >= 16 and m_rows <= 128 and e_cnt == 256 and k_dim == 2048)
+        m_rows >= 16 and m_rows <= 256 and e_cnt == 256 and k_dim == 2048)
     {
         const bm_sn: c_int = 32;
         const bn_sn: c_int = if (splitn_mode == 2) 32 else 64;
