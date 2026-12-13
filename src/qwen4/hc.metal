@@ -8689,9 +8689,12 @@ constexpr int N_PAIRS = NB_STREAM / 2;
 constexpr int MAX_C = (NB_STREAM + NSG - 1) / NSG;
 constexpr int N_RG = N_DOWN / NSG;
 static_assert(FAST3 == 0 || N_RG >= 8, "HC_MODE 18 FAST3 requires N_DOWN / NSG >= 8");
+static_assert(ROW_PAR == 0 || BM == 1, "HC_MODE 18 ROW_PAR requires BM == 1");
 
-const int tg_x = int(threadgroup_position_in_grid.x);
-const int m_base = int(threadgroup_position_in_grid.y) * BM;
+// Dual-die row-parallel layout (#1751, ROW_PAR != 0): grid.x = M rows (fastest-varying to keep
+// each down_q weight tile hot across all M tokens), grid.y = total_tgs with injection TGs first.
+const int tg_x = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
+const int m_base = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.x) : (int(threadgroup_position_in_grid.y) * BM);
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sgid * 32u + lane;

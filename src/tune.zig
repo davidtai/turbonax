@@ -8,6 +8,7 @@
 //!   3. `fallback` (any NAX machine without rows).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The operand kinds of the library's GEMM.
 pub const Kind = enum { int8, bf16 };
@@ -380,7 +381,37 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
 };
 
-/// Opt-in small-M (`M = 16..128` for modes 1..4; `M = 16..256` for mode 5; `M = 16..512` for mode 6) block-fold NAX tile presets for
+var g_smallm_blk_max_m_env: std.atomic.Value(c_int) = .init(0);
+
+/// Opt-in max `M` for `qwen4SmallMBlockConfig` mode 6 (`512` default; `512..1024` via
+/// `TNX_SMALLM_BLK_TILE_MAX_M` or `1024` via `TNX_SMALLM_BLK_M1024=1`).
+pub fn smallMBlockMode6MaxM() c_int {
+    const cached = g_smallm_blk_max_m_env.load(.acquire);
+    if (cached > 0) return cached;
+    const val: c_int = if (builtin.link_libc) blk: {
+        if (std.c.getenv("TNX_SMALLM_BLK_TILE_MAX_M")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            const parsed = std.fmt.parseInt(c_int, sp, 10) catch 512;
+            break :blk @max(@as(c_int, 512), @min(@as(c_int, 1024), parsed));
+        }
+        if (std.c.getenv("TNX_SMALLM_BLK_M1024")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            if (std.mem.eql(u8, sp, "1") or std.mem.eql(u8, sp, "true")) break :blk 1024;
+        }
+        break :blk 512;
+    } else 512;
+    g_smallm_blk_max_m_env.store(val, .release);
+    return val;
+}
+
+/// Explicit override for `smallMBlockMode6MaxM` (tests & benchmarks; `null` restores env-driven cache).
+pub fn setSmallMBlkMaxMOverride(max_m: ?c_int) void {
+    const v: c_int = if (max_m) |m_val| @max(@as(c_int, 512), @min(@as(c_int, 1024), m_val)) else 0;
+    g_smallm_blk_max_m_env.store(v, .release);
+}
+
+/// Opt-in small-M (`M = 16..128` for modes 1..4; `M = 16..256` for mode 5; `M = 16..512` default or up to `1024` via
+/// `TNX_SMALLM_BLK_M1024=1` / `TNX_SMALLM_BLK_TILE_MAX_M` for mode 6) block-fold NAX tile presets for
 /// Qwen4-35B-A3B verify & DFlash2 shapes on M5 Ultra:
 ///   - `N=2048, K=4096` (30x GDN `out_proj` + 10x Attn `o_proj`): baseline `BM=128, BN=64, split=1` launches only
 ///     32 TGs on 80 cores; `BM=32/64` + `split=2/4` lifts occupancy to 64..128 TGs with less M-padding waste.
@@ -400,7 +431,8 @@ pub const block_rows = [_]Row{
 /// Mode `0` returns `null` so default `block_rows` selection is untouched until A/B-verified.
 pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Format, m: c_int, n: c_int, k: c_int) ?Config {
     if (mode < 1 or mode > 6) return null;
-    if (m < 16 or (mode <= 4 and m > 128) or (mode <= 5 and m > 256) or m > 512) return null;
+    const mode6_max_m: c_int = if (mode == 6) smallMBlockMode6MaxM() else 512;
+    if (m < 16 or (mode <= 4 and m > 128) or (mode <= 5 and m > 256) or m > mode6_max_m) return null;
     if (f.scale != .block or f.b != 256 or f.wrow) return null;
     const base: ?Config = if (n == 2048 and k == 4096) switch (mode) {
         1, 2 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
@@ -943,4 +975,36 @@ test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512
             try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(mv, fmt, m_off, 12288, 2048));
         }
     }
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    defer setSmallMBlkMaxMOverride(null);
+
+    // Default (512): M=513..1024 returns null.
+    setSmallMBlkMaxMOverride(null);
+    try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 513, 2048, 4096));
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 1024, 1024, 2048));
+
+    // Opt-in 1024: (2048, 4096), (1024, 2048), (2048, 512) get BM=64, BN=64, NSG=4, swz=3, split=1 at M=513..1024.
+    setSmallMBlkMaxMOverride(1024);
+    try std.testing.expectEqual(@as(c_int, 1024), smallMBlockMode6MaxM());
+    for ([_][2]c_int{ .{ 2048, 4096 }, .{ 1024, 2048 }, .{ 2048, 512 } }) |sh| {
+        for ([_]c_int{ 513, 768, 1024 }) |m_ext| {
+            const cfg = qwen4SmallMBlockConfig(6, fmt, m_ext, sh[0], sh[1]).?;
+            try std.testing.expect(cfg.mode == 2 and cfg.bm == 64 and cfg.bn == 64 and cfg.nsg == 4 and cfg.swz == 3 and cfg.split == 1);
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_ext, sh[0], sh[1]));
+        }
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 1025, sh[0], sh[1]));
+    }
+    // Wide projections remain null above M=128 even with 1024 extension enabled.
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 768, 9856, 2048));
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 768, 12288, 2048));
+    // Clamp bounds check.
+    setSmallMBlkMaxMOverride(2048);
+    try std.testing.expectEqual(@as(c_int, 1024), smallMBlockMode6MaxM());
+    setSmallMBlkMaxMOverride(128);
+    try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
 }

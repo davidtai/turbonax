@@ -7465,13 +7465,13 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
 
     const splitn_mode = if (allow_splitn) parseEnvInt("TNX_ROUTER_NAX_SPLITN", 0) else 0;
     const splitk_mode = if (allow_splitn) parseEnvInt("TNX_ROUTER_NAX_SPLITK", 0) else 0;
-    const sk_sn: c_int = if (splitk_mode == 2 or splitk_mode == 4 or splitk_mode == 8) splitk_mode else 1;
-    if ((splitn_mode == 1 or splitn_mode == 2 or sk_sn > 1) and
-        m_rows >= 16 and m_rows <= 256 and e_cnt == 256 and k_dim == 2048 and
-        @rem(nb_k, sk_sn) == 0)
-    {
+    const raw_sk_sn: c_int = if (splitk_mode == 2 or splitk_mode == 4 or splitk_mode == 8) splitk_mode else 1;
+    const sk_sn: c_int = if (m_rows > 256) 1 else raw_sk_sn;
+    const use_splitn_router = ((splitn_mode == 1 or splitn_mode == 2) and m_rows >= 16 and m_rows <= 1024) or
+        (raw_sk_sn > 1 and m_rows >= 16 and m_rows <= 256);
+    if (use_splitn_router and e_cnt == 256 and k_dim == 2048 and @rem(nb_k, sk_sn) == 0) {
         const bm_sn: c_int = 32;
-        const bn_sn: c_int = if (splitn_mode == 1) 64 else 32;
+        const bn_sn: c_int = if (m_rows > 256) 32 else if (splitn_mode == 1) 64 else 32;
         const nsg_sn: c_int = 4;
 
         // Launch 1: FUSED_MOE_MODE == 51 (NAX INT8 GEMM split across N and optionally K -> L2-resident LOGITS f32)
