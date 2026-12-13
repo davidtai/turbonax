@@ -3108,7 +3108,7 @@ fn moeGroupSmallM2048Impl(
         else
             hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e_cnt, st);
     }
-    if (e_cnt < 1 or e_cnt > 256 or total_pairs > 2048) return error.TurboNaxBadShape;
+    if (e_cnt < 1 or e_cnt > 256 or total_pairs > 4096) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
@@ -3195,7 +3195,7 @@ fn moeGroupSmallM2048Impl(
     };
 }
 
-/// Deterministic expert grouping for up to 2048 pairs (`M <= 256, topk = 8, E <= 256`).
+/// Deterministic expert grouping for up to 4096 pairs (`M <= 512, topk = 8, E <= 256`).
 pub fn moeGroupSmallM2048(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3205,7 +3205,7 @@ pub fn moeGroupSmallM2048(
     return moeGroupSmallM2048Impl(inds_u32, total_pairs, e_cnt, false, st);
 }
 
-/// Deterministic expert grouping with inverse pair mapping (`inv_pair[orig_pair] = p_sorted`) for up to 2048 pairs.
+/// Deterministic expert grouping with inverse pair mapping (`inv_pair[orig_pair] = p_sorted`) for up to 4096 pairs.
 pub fn moeGroupSmallM2048WithInv(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3215,7 +3215,7 @@ pub fn moeGroupSmallM2048WithInv(
     return moeGroupSmallM2048Impl(inds_u32, total_pairs, e_cnt, true, st);
 }
 
-/// Deterministic expert-grouped + Hot/Cold tile routing for `total_pairs <= 2048` (`M <= 256, topk = 8, E <= 256`).
+/// Deterministic expert-grouped + Hot/Cold tile routing for `total_pairs <= 4096` (`M <= 512, topk = 8, E <= 256`).
 pub const GroupHybridOut = struct {
     grp: hint8_moe_fused.GroupSmallMOut,
     hot_tiles: mlx.mlx_array, // [max_hot_tiles, 4] uint32: (ex_id, p_base, cnt, 0)
@@ -3236,7 +3236,7 @@ pub const GroupHybridOut = struct {
     }
 };
 
-/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= 2048`.
+/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= 4096`.
 pub fn moeGroupSmallMHybrid(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3244,7 +3244,7 @@ pub fn moeGroupSmallMHybrid(
     t_hot: c_int,
     st: mlx.mlx_stream,
 ) !GroupHybridOut {
-    if (total_pairs < 1 or total_pairs > 2048 or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
+    if (total_pairs < 1 or total_pairs > 4096 or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
         return error.TurboNaxBadShape;
     }
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
@@ -11618,7 +11618,7 @@ pub fn runWave10MoeFix57SortedParity(st: mlx.mlx_stream) !void {
     if (!ok) return error.ParityTestFailed;
 }
 /// Wave-11 Zero-Matrix-Materialization Weight-Stationary BF16 NAX Hybrid Hot/Cold Zipf MoE
-/// parity, edge-case coverage, 4x 0-ULP repeat determinism, and 40-layer pipelined async GPU benchmark (`M = 64, 128, 256`).
+/// parity, edge-case coverage, 4x 0-ULP repeat determinism, and 40-layer pipelined async GPU benchmark (`M = 64, 128, 256, 512`).
 pub fn runWave11HybridMoeParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     defer setH4lS1Fix57Override(null);
@@ -12023,12 +12023,13 @@ pub fn runWave11HybridMoeParity(st: mlx.mlx_stream) !void {
         });
     }
 
-    // --- Part B: Zipf M in {64, 128, 256} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
+    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
     const MCase = struct { m_cur: usize, target_act: usize };
     const cases = [_]MCase{
         .{ .m_cur = 64, .target_act = 153 },
         .{ .m_cur = 128, .target_act = 192 },
         .{ .m_cur = 256, .target_act = 224 },
+        .{ .m_cur = 512, .target_act = 248 },
     };
     const t_hots = [_]c_int{ 1, 4, 8, 9, 12, 16 };
 
@@ -12750,12 +12751,13 @@ pub fn runWave12NaxV2MoeParity(st: mlx.mlx_stream) !void {
         });
     }
 
-    // --- Part B: Zipf M in {64, 128, 256} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
+    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
     const MCase = struct { m_cur: usize, target_act: usize };
     const cases = [_]MCase{
         .{ .m_cur = 64, .target_act = 153 },
         .{ .m_cur = 128, .target_act = 192 },
         .{ .m_cur = 256, .target_act = 224 },
+        .{ .m_cur = 512, .target_act = 248 },
     };
 
     const n_layers: usize = 40;

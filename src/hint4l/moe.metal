@@ -21,7 +21,7 @@
 //   HINT4_MOE_MODE == 20: hint4l_moe_route_quad_tiles                  (group up to QUAD_LIM consecutive same-expert M=64 tiles -> QUADS, QCOUNT)
 //   HINT4_MOE_MODE == 21: hint4l_moe_grouped_s1_swiglu_rot_reglut      (grouped N_LUT=16 GS=16 Stage-1 Reg-LUT + fused SwiGLU + SplitMix64 + FWHT256 -> sorted act_rot)
 //   HINT4_MOE_MODE == 22: hint4l_moe_grouped_s2_reglut_det5            (grouped N_LUT=16 GS=16 Stage-2 Reg-LUT + SMEM act staging + deterministic int32 scatter)
-//   HINT4_MOE_MODE == 23: hint4l_moe_group_small_m_2048                (deterministic expert grouping for total_pairs <= 2048 + optional INV_PAIR & HOT_TILES/HOT_META)
+//   HINT4_MOE_MODE == 23: hint4l_moe_group_small_m_2048                (deterministic expert grouping for total_pairs <= 4096 + optional INV_PAIR & HOT_TILES/HOT_META)
 //   HINT4_MOE_MODE == 24: hint4l_moe_hot_s1_ws_bf16                    (weight-stationary K-outer/M-inner BF16 NAX W4A16 Hot Stage-1 -> in-place Y_IN + SYNC or H4_HOT_PURE_OUT=1 Y_OUT)
 //   HINT4_MOE_MODE == 25: hint4l_moe_hot_s2_ws_bf16                    (weight-stationary K-outer/M-inner BF16 NAX W4A16 DIRECT_X double-buffered Hot Stage-2 -> in-place Y_IN + SYNC or H4_HOT_PURE_OUT=1 Y_OUT)
 //   HINT4_MOE_MODE == 26: hint4l_moe_route_nax_v2                      (3..11-barrier deterministic bitmask route + BM=32 tile emitter for total_pairs <= 2048, E <= 256)
@@ -7645,7 +7645,7 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += P_CHUNK_MAX) {
 
 #elif HINT4_MOE_MODE == 23
 
-// Deterministic expert-grouped routing for small-M up to M=256 (total_pairs <= 2048, E <= 256).
+// Deterministic expert-grouped routing for small-M up to M=512 (total_pairs <= 4096, E <= 256).
 // Grid: (256, 1, 1), TG: (256, 1, 1).
 // Sorts active experts descending by token count (ties broken by ascending expert ID) and emits
 // deterministic ascending-pair SORTED_PAIR (and optional INV_PAIR) via SMEM broadcast (zero scatter atomics).
@@ -7675,14 +7675,14 @@ threadgroup uint w_htile[8];
 #endif
 threadgroup uint sort_cnt[256];
 threadgroup uint sort_ex[256];
-threadgroup uint s_inds[2048];
+threadgroup ushort s_inds[4096];
 
 atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 for (uint p = tid; p < total_pairs; p += 256u) {
   const uint ex = uint(INDS[p]);
-  if (p < 2048u) s_inds[p] = ex;
+  if (p < 4096u) s_inds[p] = ushort(metal::min(ex, uint(E)));
   if (ex < uint(E)) {
     atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);
   }
@@ -7788,10 +7788,11 @@ if (tid == 255u) {
   HOT_META[1] = ht_base + n_htiles;
 #endif
 }
-if (is_a != 0u && total_pairs <= 2048u) {
+if (is_a != 0u && total_pairs <= 4096u) {
+  const ushort ex_u16 = ushort(ex_id);
   uint wp = p_base;
   for (uint p = 0u; p < total_pairs; ++p) {
-    if (s_inds[p] == ex_id) {
+    if (s_inds[p] == ex_u16) {
 #if EMIT_INV != 0
       INV_PAIR[p] = wp;
 #endif
