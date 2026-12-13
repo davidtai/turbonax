@@ -3457,7 +3457,7 @@ pub fn hcSmallMNax(
     const mixed = try hcUpMixPrefillFromHSmallM(sq.act_q, sq.act_s, up_q, up_s, h_for_up, norm_w, nq.inv_rms, hc, hidden, m_rows, st);
     errdefer _ = mlx.mlx_array_free(mixed);
 
-    var out: HcSmallMNaxOut = .{
+    const out: HcSmallMNaxOut = .{
         .h_next = nq.h_next,
         .mixed = mixed,
         .inj = sq.inj,
