@@ -3691,7 +3691,7 @@ pub fn hcSmallMNormDownFused(
     const kern = try getSmallMNormDownFusedKernel(with_write, with_inj);
     const bm: c_int = if (fuse_mode == 2) 32 else 16;
     const bn: c_int = 32;
-    const nsg: c_int = 4;
+    const nsg: c_int = if (bm == 16) 2 else 4;
     const bm_idx: usize = if (bm == 32) 1 else 0;
     const eps_bits: u32 = @bitCast(eps);
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 128 and eps_bits != 0);

@@ -10024,7 +10024,7 @@ static_assert(HC >= 1 && HC <= 8, "HC_MODE 25 requires HC in 1..8");
 static_assert(HIDDEN >= 256 && (HIDDEN % 256) == 0 && HIDDEN <= 4096, "HC_MODE 25 requires HIDDEN multiple of 256 up to 4096");
 static_assert(BM == 16 || BM == 32, "HC_MODE 25 requires BM in {16, 32}");
 static_assert(BN == 32, "HC_MODE 25 requires BN == 32");
-static_assert(NSG == 4, "HC_MODE 25 requires NSG == 4");
+static_assert((BM == 16 && NSG == 2) || (BM == 32 && NSG == 4), "HC_MODE 25 requires (BM=16,NSG=2) or (BM=32,NSG=4)");
 
 constexpr int FB_25 = 256;
 constexpr int NB_STREAM_25 = HIDDEN / FB_25;
