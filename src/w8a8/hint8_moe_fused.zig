@@ -1716,14 +1716,14 @@ pub const GroupSmallMOut = struct {
     }
 };
 
-/// Groups up to 512 `(token, topk)` pairs by unique expert index (`E <= 256`).
+/// Groups up to 1024 `(token, topk)` pairs by unique expert index (`E <= 256`).
 pub fn moeGroupSmallM(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
     e_cnt: c_int,
     st: mlx.mlx_stream,
 ) !GroupSmallMOut {
-    if (e_cnt < 1 or e_cnt > 256 or total_pairs < 1 or total_pairs > 512) return error.TurboNaxBadShape;
+    if (e_cnt < 1 or e_cnt > 256 or total_pairs < 1 or total_pairs > 1024) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     var inds_u = mlx.mlx_array_new();
@@ -1754,9 +1754,7 @@ pub fn moeGroupSmallM(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOTAL_PAIRS", total_pairs));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", e_cnt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_U", max_u));
         try g_group_sm_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
     };

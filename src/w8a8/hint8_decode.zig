@@ -35,6 +35,8 @@ pub const W8A16_HW_SOURCE = @embedFile("hint8_w8a16_hw.metal");
 pub const suite = @import("hint8_decode_test.zig");
 
 pub const max_m = hint8_gemv.max_m;
+/// Maximum M supported by the single-pass Q2-G64 LM-head scan/rerank kernels (`HINT8_STEP == 15..17`).
+pub const q2_max_m: c_int = 128;
 const max_k = lib.max_k;
 /// The block-major narrow GEMM's rows: two 16-row tiles.
 pub const narrow_max_m: c_int = 32;
@@ -101,7 +103,7 @@ const BmaxH8CfgKey = struct { m: c_int, b_blk: c_int, vocab: c_int, num_tgs: c_i
 const BmaxQ4CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4CfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4ReduceCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int };
-const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, wide_reg_w: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Top32RerankCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, is_row: bool, need_lse: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Q2FastReduceCfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int };
 const NarrowCfgKey = struct { m: c_int, n: c_int, bn: c_int, nsg: c_int, is_block: bool, out_dt: mlx.mlx_dtype };
@@ -133,6 +135,7 @@ var q4_topk_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q4_topk_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hint8_to_q2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q2_top32_gemv_kernels: [24]?mlx.mlx_fast_metal_kernel = @splat(null);
+var q2_top32_wide_gemv_kernels: [12]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_fast_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q2_top32_rerank_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var swiglu_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -476,6 +479,42 @@ fn q2Top32GemvKernel(need_lse: bool, top_k_p1_is_1: bool, stage_x: u8, sum64_tg:
         std.heap.c_allocator,
         "#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n#define STAGE_X {d}\n#define SUM64_TG {d}\n",
         .{ @intFromBool(need_lse), @intFromBool(eff_k1), stage_x, @intFromBool(sum64_tg) },
+        0,
+    );
+    defer std.heap.c_allocator.free(hdr);
+    const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
+    const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
+    const kern = try newKernelWithHeader(
+        kname.ptr,
+        &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" },
+        if (need_lse) &outs_lse else &outs_nolse,
+        SRC_STEP15,
+        hdr.ptr,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn q2Top32WideGemvKernel(need_lse: bool, top_k_p1_is_1: bool, wide_reg_w: bool, sum64_tg: bool) !mlx.mlx_fast_metal_kernel {
+    if (wide_reg_w and !sum64_tg) return error.TurboNaxBadShape;
+    const eff_k1 = !need_lse and top_k_p1_is_1;
+    const mode_idx: usize = if (wide_reg_w) 2 else @as(usize, @intFromBool(sum64_tg));
+    const slot_idx: usize = (@as(usize, @intFromBool(need_lse)) * 2 + @as(usize, @intFromBool(eff_k1))) * 3 + mode_idx;
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot = &q2_top32_wide_gemv_kernels[slot_idx];
+    if (slot.*) |kern| return kern;
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "tnx_q2_g64_gemv_top32_wide_lse{d}_k1{d}_rw{d}_sg{d}",
+        .{ @intFromBool(need_lse), @intFromBool(eff_k1), @intFromBool(wide_reg_w), @intFromBool(sum64_tg) },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
+    const hdr = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "#define Q2_WIDE_M 1\n#define WIDE_REG_W {d}\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n#define STAGE_X 0\n#define SUM64_TG {d}\n",
+        .{ @intFromBool(wide_reg_w), @intFromBool(need_lse), @intFromBool(eff_k1), @intFromBool(sum64_tg) },
         0,
     );
     defer std.heap.c_allocator.free(hdr);
@@ -1338,7 +1377,7 @@ fn q2Pass1ScanImpl(
     if (xs.len != 2 or wqs.len != 2 or wss.len != 2 or wbs.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
     const k = xs[1];
-    if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    if (m < 1 or m > q2_max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
     if (stage_x > 2 or (stage_x == 1 and (m > 7 or k > 2048)) or (stage_x == 2 and (m > 8 or k > 2048))) return error.TurboNaxBadShape;
     if (sum64_tg and k > 2048) return error.TurboNaxBadShape;
     if (wqs[1] != @divExact(k, 4) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64) or wbs[0] != wqs[0] or wbs[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
@@ -1349,7 +1388,12 @@ fn q2Pass1ScanImpl(
     if (mlx.mlx_array_dtype(q2_w) != .uint8 or mlx.mlx_array_dtype(q2_s) != .float16 or mlx.mlx_array_dtype(q2_b) != .float16) return error.TurboNaxBadShape;
     if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
-    const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
+    const x_rot = if (m <= max_m)
+        try hint8_gemv.rotateHint8XWithDtype(x, .float16, s)
+    else blk_rot: {
+        const f = bf64.Format.hint8(@intCast(k)) orelse return error.TurboNaxBadShape;
+        break :blk_rot try hint8_gemv.rotateHint8(x, @intCast(f.h), .float16, s);
+    };
     errdefer _ = mlx.mlx_array_free(x_rot);
 
     var dummy_val: bool = false;
@@ -1369,8 +1413,14 @@ fn q2Pass1ScanImpl(
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
     const top_k_p1_is_1 = (top_k_p1 == 1 and !need_lse);
+    const is_wide = (m > max_m);
+    const wide_reg_w = is_wide and sum64_tg and k <= 2048 and top_k_p1 <= 8;
+    const wide_cap: c_int = if (m <= 80) 80 else q2_max_m;
 
-    const kern1 = try q2Top32GemvKernel(need_lse, top_k_p1_is_1, stage_x, sum64_tg);
+    const kern1 = if (is_wide)
+        try q2Top32WideGemvKernel(need_lse, top_k_p1_is_1, wide_reg_w, sum64_tg)
+    else
+        try q2Top32GemvKernel(need_lse, top_k_p1_is_1, stage_x, sum64_tg);
     const key1 = TopKQ2CfgKey{
         .m = m,
         .vocab = vocab,
@@ -1380,6 +1430,7 @@ fn q2Pass1ScanImpl(
         .need_lse = need_lse,
         .stage_x = stage_x,
         .sum64_tg = sum64_tg,
+        .wide_reg_w = wide_reg_w,
         .cap_bits = cap_bits,
         .inv_cap_bits = inv_cap_bits,
         .x_dt = xrot_dt,
@@ -1403,7 +1454,11 @@ fn q2Pass1ScanImpl(
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, num_tgs * 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+        if (!is_wide) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", m));
+        } else if (wide_reg_w) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WIDE_CAP", wide_cap));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HAS_MASK", @intFromBool(has_mask)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "VOCAB", vocab));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NUM_TGS", num_tgs));
@@ -1531,7 +1586,7 @@ pub fn q2Top32RerankPass2(
     return ov2;
 }
 
-/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..16`, `top_k = 1..8`).
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`).
 pub fn gemvQ2G64Top32RerankHint8(
     x: mlx.mlx_array,
     q2_w: mlx.mlx_array,
@@ -1562,7 +1617,7 @@ pub fn gemvQ2G64Top32RerankHint8(
     return .{ .ids = top_ids, .logprobs = top_lps };
 }
 
-/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..16`) -> `[M]` int32 (no LSE).
+/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..q2_max_m`) -> `[M]` int32 (no LSE).
 pub fn greedyArgmaxQ2G64RerankHint8(
     x: mlx.mlx_array,
     q2_w: mlx.mlx_array,
@@ -1588,7 +1643,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     return top_ids;
 }
 
-/// Fast no-rerank Q2-G64 greedy argmax (`M = 1..16`) -> `[M]` int32 (Pass 1 TOP_K_P1=1 + 1-pass argmax merge, 0 HINT8 reads).
+/// Fast no-rerank Q2-G64 greedy argmax (`M = 1..q2_max_m`) -> `[M]` int32 (Pass 1 TOP_K_P1=1 + 1-pass argmax merge, 0 HINT8 reads).
 pub fn greedyArgmaxQ2G64Fast(
     x: mlx.mlx_array,
     q2_w: mlx.mlx_array,
@@ -2612,6 +2667,110 @@ pub fn runBugfixQ2StageXParity(s: mlx.mlx_stream) !void {
                     all_ok = false;
                     std.debug.print("[hint8_decode] greedyArgmaxQ2G64Fast mismatch k={d} m={d} row={d}: ref={d} got={d}\n", .{ k_cnt, m_cnt, row_i, bi, fid_p[row_i] });
                 }
+            }
+        }
+
+        // Wide-M (M > 16) 0-ULP parity vs chunked M <= 16 across WIDE_REG_W={1,0}, need_lse={false,true}, top_k_p1={1,4,16}.
+        const wide_ms: []const usize = if (k_cnt == 2048) &[_]usize{ 20, 48, 80, 96 } else &[_]usize{20};
+        for (wide_ms) |wm_cnt| {
+            const wx_buf = try alloc.alloc(f32, wm_cnt * k_cnt);
+            defer alloc.free(wx_buf);
+            for (wx_buf) |*wxv| wxv.* = rng.floatNorm(f32) * 0.3;
+            const wx_f32 = mlx.mlx_array_new_data(wx_buf.ptr, &[_]c_int{ @intCast(wm_cnt), @intCast(k_cnt) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(wx_f32);
+            var wx_bf16 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wx_bf16);
+            try mlx.check(mlx.mlx_astype(&wx_bf16, wx_f32, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(wx_bf16));
+
+            const wide_got_rr = try greedyArgmaxQ2G64RerankHint8(wx_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, @intCast(vocab), null, s);
+            defer _ = mlx.mlx_array_free(wide_got_rr);
+            const wide_got_fast = try greedyArgmaxQ2G64Fast(wx_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), null, s);
+            defer _ = mlx.mlx_array_free(wide_got_fast);
+            var wide_p1_lse = try q2Pass1Scan(wx_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), 4, true, null, s);
+            defer wide_p1_lse.deinit();
+            var wide_p1_k16 = try q2Pass1Scan(wx_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), 16, false, null, s);
+            defer wide_p1_k16.deinit();
+            try mlx.check(mlx.mlx_array_eval(wide_got_rr));
+            try mlx.check(mlx.mlx_array_eval(wide_got_fast));
+            try evalQ2Pass1Out(&wide_p1_lse, true);
+            try evalQ2Pass1Out(&wide_p1_k16, false);
+
+            const wg_rr = (mlx.mlx_array_data_int32(wide_got_rr) orelse return error.NoHostData)[0..wm_cnt];
+            const wg_fast = (mlx.mlx_array_data_int32(wide_got_fast) orelse return error.NoHostData)[0..wm_cnt];
+            const wn_tgs: usize = @intCast(wide_p1_lse.num_tgs);
+            const wv_lse = (mlx.mlx_array_data_float32(wide_p1_lse.out_v) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs * 4];
+            const wi_lse = (mlx.mlx_array_data_int32(wide_p1_lse.out_i) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs * 4];
+            const wm_lse = (mlx.mlx_array_data_float32(wide_p1_lse.out_max) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs];
+            const ws_lse = (mlx.mlx_array_data_float32(wide_p1_lse.out_sum) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs];
+            const wv_k16 = (mlx.mlx_array_data_float32(wide_p1_k16.out_v) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs * 16];
+            const wi_k16 = (mlx.mlx_array_data_int32(wide_p1_k16.out_i) orelse return error.NoHostData)[0 .. wm_cnt * wn_tgs * 16];
+
+            var row_beg: usize = 0;
+            while (row_beg < wm_cnt) {
+                const row_end = @min(row_beg + @as(usize, @intCast(max_m)), wm_cnt);
+                const cm = row_end - row_beg;
+                var sub_x = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub_x);
+                try mlx.check(mlx.mlx_slice(&sub_x, wx_bf16, &[_]c_int{ @intCast(row_beg), 0 }, 2, &[_]c_int{ @intCast(row_end), @intCast(k_cnt) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                var sub_xc = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub_xc);
+                try mlx.check(mlx.mlx_contiguous(&sub_xc, sub_x, false, s));
+
+                const ref_rr = try greedyArgmaxQ2G64RerankHint8(sub_xc, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, @intCast(vocab), null, s);
+                defer _ = mlx.mlx_array_free(ref_rr);
+                const ref_fast = try greedyArgmaxQ2G64Fast(sub_xc, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), null, s);
+                defer _ = mlx.mlx_array_free(ref_fast);
+                var ref_lse = try q2Pass1ScanImpl(sub_xc, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), 4, true, null, 0, k_cnt <= 2048, s);
+                defer ref_lse.deinit();
+                var ref_k16 = try q2Pass1ScanImpl(sub_xc, q2w.q, q2w.s, q2w.b, .bfloat16, @intCast(vocab), 16, false, null, 0, k_cnt <= 2048, s);
+                defer ref_k16.deinit();
+                try mlx.check(mlx.mlx_array_eval(ref_rr));
+                try mlx.check(mlx.mlx_array_eval(ref_fast));
+                try evalQ2Pass1Out(&ref_lse, true);
+                try evalQ2Pass1Out(&ref_k16, false);
+
+                const rr_p = (mlx.mlx_array_data_int32(ref_rr) orelse return error.NoHostData)[0..cm];
+                const rf_p = (mlx.mlx_array_data_int32(ref_fast) orelse return error.NoHostData)[0..cm];
+                const rv_l = (mlx.mlx_array_data_float32(ref_lse.out_v) orelse return error.NoHostData)[0 .. cm * wn_tgs * 4];
+                const ri_l = (mlx.mlx_array_data_int32(ref_lse.out_i) orelse return error.NoHostData)[0 .. cm * wn_tgs * 4];
+                const rm_l = (mlx.mlx_array_data_float32(ref_lse.out_max) orelse return error.NoHostData)[0 .. cm * wn_tgs];
+                const rs_l = (mlx.mlx_array_data_float32(ref_lse.out_sum) orelse return error.NoHostData)[0 .. cm * wn_tgs];
+                const rv_16 = (mlx.mlx_array_data_float32(ref_k16.out_v) orelse return error.NoHostData)[0 .. cm * wn_tgs * 16];
+                const ri_16 = (mlx.mlx_array_data_int32(ref_k16.out_i) orelse return error.NoHostData)[0 .. cm * wn_tgs * 16];
+
+                for (0..cm) |cr| {
+                    const gr = row_beg + cr;
+                    if (wg_rr[gr] != rr_p[cr] or wg_fast[gr] != rf_p[cr]) {
+                        all_ok = false;
+                        std.debug.print("[hint8_decode] wide-M argmax mismatch k={d} m={d} row={d}: rr ref={d} got={d}, fast ref={d} got={d}\n", .{ k_cnt, wm_cnt, gr, rr_p[cr], wg_rr[gr], rf_p[cr], wg_fast[gr] });
+                    }
+                }
+                const lse_off4 = row_beg * wn_tgs * 4;
+                for (0 .. cm * wn_tgs * 4) |ci| {
+                    if (@as(u32, @bitCast(wv_lse[lse_off4 + ci])) != @as(u32, @bitCast(rv_l[ci])) or wi_lse[lse_off4 + ci] != ri_l[ci]) {
+                        all_ok = false;
+                        std.debug.print("[hint8_decode] wide-M p1(k=4,lse) 0-ULP mismatch k={d} m={d} idx={d}\n", .{ k_cnt, wm_cnt, lse_off4 + ci });
+                        break;
+                    }
+                }
+                const lse_off1 = row_beg * wn_tgs;
+                for (0 .. cm * wn_tgs) |ci| {
+                    if (@as(u32, @bitCast(wm_lse[lse_off1 + ci])) != @as(u32, @bitCast(rm_l[ci])) or @as(u32, @bitCast(ws_lse[lse_off1 + ci])) != @as(u32, @bitCast(rs_l[ci]))) {
+                        all_ok = false;
+                        std.debug.print("[hint8_decode] wide-M p1 LSE 0-ULP mismatch k={d} m={d} idx={d}\n", .{ k_cnt, wm_cnt, lse_off1 + ci });
+                        break;
+                    }
+                }
+                const k16_off = row_beg * wn_tgs * 16;
+                for (0 .. cm * wn_tgs * 16) |ci| {
+                    if (@as(u32, @bitCast(wv_k16[k16_off + ci])) != @as(u32, @bitCast(rv_16[ci])) or wi_k16[k16_off + ci] != ri_16[ci]) {
+                        all_ok = false;
+                        std.debug.print("[hint8_decode] wide-M p1(k=16) 0-ULP mismatch k={d} m={d} idx={d}\n", .{ k_cnt, wm_cnt, k16_off + ci });
+                        break;
+                    }
+                }
+                row_beg = row_end;
             }
         }
     }

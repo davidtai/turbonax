@@ -2956,11 +2956,14 @@ for (int i = s_lo + int(lane); i < s_hi; i += 32) {
 
 #elif FUSED_MOE_MODE == 11
 
-// Expert-grouped routing for small-M (M <= 64, TOTAL_PAIRS <= 512, E <= 256).
+// Expert-grouped routing for small-M (M <= 128, total_pairs <= 1024, E <= 256).
 // Grid: (256, 1, 1), TG: (256, 1, 1).
-// Emits: ACTIVE_EXP [MAX_U], EXP_OFF [MAX_U + 1], NUM_ACTIVE [1], SORTED_PAIR [TOTAL_PAIRS].
-static_assert(E >= 1 && E <= 256 && MAX_U >= 1 && TOTAL_PAIRS >= 1 && TOTAL_PAIRS <= 512, "invalid small_m group args");
+// Emits: ACTIVE_EXP [max_u], EXP_OFF [max_u + 1], NUM_ACTIVE [1], SORTED_PAIR [total_pairs].
+// Reads total_pairs from INDS_shape[0] so one PSO serves every M = 1..128 without drain recompiles.
+static_assert(E >= 1 && E <= 256, "invalid small_m group args");
 
+const uint total_pairs = uint(INDS_shape[0]);
+const uint max_u = metal::min(uint(E), total_pairs);
 const uint tid = thread_index_in_threadgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -2972,7 +2975,7 @@ threadgroup uint w_cnt[8];
 atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (uint p = tid; int(p) < TOTAL_PAIRS; p += 256u) {
+for (uint p = tid; p < total_pairs; p += 256u) {
   const uint ex = uint(INDS[p]);
   if (ex < uint(E)) {
     atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);
@@ -3004,7 +3007,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint u_idx = pu + w_act[sg];
 const uint p_base = pp + w_cnt[sg];
 if (is_a != 0u) {
-  if (u_idx < uint(MAX_U)) {
+  if (u_idx < max_u) {
     ACTIVE_EXP[u_idx] = tid;
     EXP_OFF[u_idx] = p_base;
   }
@@ -3014,11 +3017,11 @@ if (tid == 255u) {
   const uint tot_u = u_idx + is_a;
   const uint tot_p = p_base + c;
   NUM_ACTIVE[0] = tot_u;
-  EXP_OFF[metal::min(tot_u, uint(MAX_U))] = tot_p;
+  EXP_OFF[metal::min(tot_u, max_u)] = tot_p;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (uint p = tid; int(p) < TOTAL_PAIRS; p += 256u) {
+for (uint p = tid; p < total_pairs; p += 256u) {
   const uint ex = uint(INDS[p]);
   if (ex < uint(E)) {
     const uint pos = atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);

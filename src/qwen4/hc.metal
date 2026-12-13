@@ -14,6 +14,9 @@
 //   HC_MODE == 18: hcNormRotDownFast (Wave 4B L1 load-first RPS=1 KSPLIT=1 high-BW decode: all 4 uint4 down_q + down_s + norm_w pre-issued before RMSNorm+FWHT256, BM=M for M=1..8; FAST3=1 eliminates 4-TG tail)
 //   HC_MODE == 19: hcMixedRot256 (Wave 4B-1b 0-barrier 0-SMEM block-256 SplitMix64 sign + FWHT256 on mixed [1, M, HIDDEN] bf16 -> mixed_rot [M, HIDDEN] ROT_T)
 //   HC_MODE == 20: hcRouterPartsReduceTopKGate (deterministic reduction of r_part[M, L2_NTG, E] + sg_part[M, L2_NTG] -> inds_u32, scores, sg_logit)
+//   HC_MODE == 21: hcSmallMNormQuant (parallel (HC, M) TG grid for M=16..128: 1-pass optional hcWrite + per-stream RMSNorm -> inv_rms + norm_w + SplitMix64 + FWHT256 + INT8-B256F quant -> xq, xs + optional inj_part; ZERO M-templated PSOs)
+//   HC_MODE == 22: hcSmallMDownSplitK (small-M NAX down GEMM with BN=64 x SPLIT_K=16 -> 64 TGs, BM in {32,64,128} so W_down [256, 8192] is read ONCE across all M rows; ZERO M-templated PSOs)
+//   HC_MODE == 23: hcSmallMSiluQuantRf (M-TG 1-SG/row deterministic down_part reduction + SiLU + SplitMix64 + FWHT256 + INT8-RF quant -> act_q, act_s + optional inj_part reduction -> inj)
 
 #ifndef TNX_SPLITMIX_SIGN
 #define TNX_SPLITMIX_SIGN(k_idx_, out_sgn_)              \
@@ -9230,6 +9233,448 @@ if (tid < 32u) {
     scores[size_t(m) * size_t(NK) + size_t(lane)] = TOUT(w);
   }
 }
+
+#elif HC_MODE == 21
+
+// Small-M parallel (HC, M) 1-pass optional hcWrite + per-stream RMSNorm (inv_rms [M, HC] f32)
+// + norm_w + SplitMix64 + H=256 FWHT + INT8-B256F quant -> (xq [M, HC*HIDDEN] int8, xs [NB_TOT, M] f32)
+// + optional inj_part [HC, M, HC] f32.
+// Grid: (HC * 256, M, 1), TG: (256, 1, 1) (NSG == 8). M read dynamically from h_in_shape[0].
+#ifndef HC_WITH_INJ_OUT
+#define HC_WITH_INJ_OUT 0
+#endif
+
+static_assert(HC >= 1 && HC <= 8, "HC_MODE 21 requires HC in 1..8");
+static_assert(HIDDEN >= 256 && (HIDDEN % 256) == 0 && HIDDEN <= 4096, "HC_MODE 21 requires HIDDEN multiple of 256 up to 4096");
+constexpr int NSG_21 = 8;
+constexpr int NB_STREAM_21 = HIDDEN / 256;
+constexpr int MAX_C_21 = (NB_STREAM_21 + NSG_21 - 1) / NSG_21;
+constexpr float FLOOR_S_21 = 1e-20f;
+
+const int M_21 = int(h_in_shape[0]);
+const int s_idx_21 = int(threadgroup_position_in_grid.x);
+const int m_idx_21 = int(threadgroup_position_in_grid.y);
+if (s_idx_21 >= HC || m_idx_21 >= M_21) return;
+
+const uint sgid_21 = simdgroup_index_in_threadgroup;
+const uint lane_21 = thread_index_in_simdgroup;
+const uint tid_21 = sgid_21 * 32u + lane_21;
+
+const size_t stream_off_21 = (size_t(m_idx_21) * size_t(HC) + size_t(s_idx_21)) * size_t(HIDDEN);
+const size_t nw_off_21 = size_t(s_idx_21) * size_t(HIDDEN);
+#if HC_WITH_WRITE != 0
+const size_t out_off_21 = size_t(m_idx_21) * size_t(HIDDEN);
+const float inj_s_21 = float(prev_inj[size_t(m_idx_21) * size_t(HC) + size_t(s_idx_21)]);
+#endif
+
+float x_reg_21[MAX_C_21 * 8];
+float sum_sq_21 = 0.0f;
+
+#pragma clang loop unroll(full)
+for (int c_i = 0; c_i < MAX_C_21; ++c_i) {
+  const int b_i = c_i * NSG_21 + int(sgid_21);
+  if (b_i < NB_STREAM_21) {
+    const size_t k_loc = size_t(b_i) * 256u + size_t(lane_21) * 8u;
+    const uint4 hu = *(const device uint4*)(h_in + stream_off_21 + k_loc);
+    const vec<bfloat, 4> h0 = as_type<vec<bfloat, 4>>(hu.xy);
+    const vec<bfloat, 4> h1 = as_type<vec<bfloat, 4>>(hu.zw);
+#if HC_WITH_WRITE != 0
+    const uint4 pu = *(const device uint4*)(prev_out + out_off_21 + k_loc);
+    const float4 p0 = float4(as_type<vec<bfloat, 4>>(pu.xy));
+    const float4 p1 = float4(as_type<vec<bfloat, 4>>(pu.zw));
+    const vec<bfloat, 4> w0 = vec<bfloat, 4>(metal::fma(p0, float4(inj_s_21), float4(h0)));
+    const vec<bfloat, 4> w1 = vec<bfloat, 4>(metal::fma(p1, float4(inj_s_21), float4(h1)));
+    *(device uint4*)(h_next + stream_off_21 + k_loc) = uint4(as_type<uint2>(w0), as_type<uint2>(w1));
+    const float4 f0 = float4(w0);
+    const float4 f1 = float4(w1);
+#else
+    const float4 f0 = float4(h0);
+    const float4 f1 = float4(h1);
+#endif
+    x_reg_21[c_i * 8 + 0] = f0[0];
+    x_reg_21[c_i * 8 + 1] = f0[1];
+    x_reg_21[c_i * 8 + 2] = f0[2];
+    x_reg_21[c_i * 8 + 3] = f0[3];
+    x_reg_21[c_i * 8 + 4] = f1[0];
+    x_reg_21[c_i * 8 + 5] = f1[1];
+    x_reg_21[c_i * 8 + 6] = f1[2];
+    x_reg_21[c_i * 8 + 7] = f1[3];
+    sum_sq_21 += metal::dot(f0, f0) + metal::dot(f1, f1);
+  }
+}
+
+threadgroup float red_21[NSG_21];
+const float ss_sg_21 = simd_sum(sum_sq_21);
+if (lane_21 == 0u) red_21[sgid_21] = ss_sg_21;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+float total_sq_21 = 0.0f;
+#pragma clang loop unroll(full)
+for (int g_i = 0; g_i < NSG_21; ++g_i) total_sq_21 += red_21[g_i];
+const float eps_21 = as_type<float>(uint(EPS_BITS));
+const float inv_rms_21 = metal::rsqrt(total_sq_21 / float(HIDDEN) + eps_21);
+if (tid_21 == 0u) inv_rms[size_t(m_idx_21) * size_t(HC) + size_t(s_idx_21)] = inv_rms_21;
+
+#if HC_WITH_INJ_OUT != 0
+float inj_acc_21[HC];
+#pragma clang loop unroll(full)
+for (int o_i = 0; o_i < HC; ++o_i) inj_acc_21[o_i] = 0.0f;
+#endif
+
+#pragma clang loop unroll(full)
+for (int c_i = 0; c_i < MAX_C_21; ++c_i) {
+  const int b_i = c_i * NSG_21 + int(sgid_21);
+  if (b_i < NB_STREAM_21) {
+    const size_t k_loc = size_t(b_i) * 256u + size_t(lane_21) * 8u;
+    const uint4 nwu = *(const device uint4*)(norm_w + nw_off_21 + k_loc);
+    const vec<bfloat, 4> nw0 = as_type<vec<bfloat, 4>>(nwu.xy);
+    const vec<bfloat, 4> nw1 = as_type<vec<bfloat, 4>>(nwu.zw);
+    const uint smask_21 = tnx_sign_mask8(nw_off_21 + k_loc);
+    float rot_v[8];
+    bfloat n4_0[4];
+    bfloat n4_1[4];
+#pragma clang loop unroll(full)
+    for (int r_i = 0; r_i < 4; ++r_i) {
+      const bfloat bf0 = bfloat(float(bfloat(x_reg_21[c_i * 8 + r_i] * inv_rms_21)) * float(nw0[r_i]));
+      const bfloat bf1 = bfloat(float(bfloat(x_reg_21[c_i * 8 + 4 + r_i] * inv_rms_21)) * float(nw1[r_i]));
+      n4_0[r_i] = bf0;
+      n4_1[r_i] = bf1;
+      rot_v[r_i] = (((smask_21 >> uint(r_i)) & 1u) != 0u) ? -float(bf0) : float(bf0);
+      rot_v[4 + r_i] = (((smask_21 >> uint(4 + r_i)) & 1u) != 0u) ? -float(bf1) : float(bf1);
+    }
+#if HC_WITH_INJ_OUT != 0
+    if constexpr (HC == 4) {
+      const device uint4* iw_ptr = (const device uint4*)(inj_w + (nw_off_21 + k_loc) * 4u);
+      const uint4 iw0 = iw_ptr[0];
+      const uint4 iw1 = iw_ptr[1];
+      const uint4 iw2 = iw_ptr[2];
+      const uint4 iw3 = iw_ptr[3];
+      float4 ia = float4(inj_acc_21[0], inj_acc_21[1], inj_acc_21[2], inj_acc_21[3]);
+      ia = metal::fma(float4(float(n4_0[0])), float4(as_type<vec<bfloat, 4>>(iw0.xy)), ia);
+      ia = metal::fma(float4(float(n4_0[1])), float4(as_type<vec<bfloat, 4>>(iw0.zw)), ia);
+      ia = metal::fma(float4(float(n4_0[2])), float4(as_type<vec<bfloat, 4>>(iw1.xy)), ia);
+      ia = metal::fma(float4(float(n4_0[3])), float4(as_type<vec<bfloat, 4>>(iw1.zw)), ia);
+      ia = metal::fma(float4(float(n4_1[0])), float4(as_type<vec<bfloat, 4>>(iw2.xy)), ia);
+      ia = metal::fma(float4(float(n4_1[1])), float4(as_type<vec<bfloat, 4>>(iw2.zw)), ia);
+      ia = metal::fma(float4(float(n4_1[2])), float4(as_type<vec<bfloat, 4>>(iw3.xy)), ia);
+      ia = metal::fma(float4(float(n4_1[3])), float4(as_type<vec<bfloat, 4>>(iw3.zw)), ia);
+      inj_acc_21[0] = ia[0];
+      inj_acc_21[1] = ia[1];
+      inj_acc_21[2] = ia[2];
+      inj_acc_21[3] = ia[3];
+    } else {
+      for (int r_i = 0; r_i < 4; ++r_i) {
+        const size_t w0_row = (nw_off_21 + k_loc + size_t(r_i)) * size_t(HC);
+        const size_t w1_row = (nw_off_21 + k_loc + 4u + size_t(r_i)) * size_t(HC);
+        for (int o_i = 0; o_i < HC; ++o_i) {
+          inj_acc_21[o_i] = metal::fma(float(n4_0[r_i]), float(inj_w[w0_row + size_t(o_i)]), inj_acc_21[o_i]);
+          inj_acc_21[o_i] = metal::fma(float(n4_1[r_i]), float(inj_w[w1_row + size_t(o_i)]), inj_acc_21[o_i]);
+        }
+      }
+    }
+#endif
+    TNX_FWHT256(rot_v, 0, lane_21);
+    float t_max = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r_i = 0; r_i < 8; ++r_i) t_max = metal::max(t_max, metal::abs(rot_v[r_i]));
+    const float a_max = simd_max(t_max);
+    const float sv = metal::max(precise::divide(a_max, 127.0f), FLOOR_S_21);
+    const float inv_s = precise::divide(1.0f, sv);
+    char4 q0, q1;
+#pragma clang loop unroll(full)
+    for (int r_i = 0; r_i < 4; ++r_i) {
+      q0[r_i] = char(clamp(rint(rot_v[r_i] * inv_s), -127.0f, 127.0f));
+      q1[r_i] = char(clamp(rint(rot_v[4 + r_i] * inv_s), -127.0f, 127.0f));
+    }
+    *(device uint2*)(xq + stream_off_21 + k_loc) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    if (lane_21 == 0u) {
+      xs[size_t(s_idx_21 * NB_STREAM_21 + b_i) * size_t(M_21) + size_t(m_idx_21)] = sv;
+    }
+  }
+}
+
+#if HC_WITH_INJ_OUT != 0
+threadgroup float red_inj_21[NSG_21 * HC];
+#pragma clang loop unroll(full)
+for (int o_i = 0; o_i < HC; ++o_i) {
+  const float ss_i = simd_sum(inj_acc_21[o_i]);
+  if (lane_21 == 0u) red_inj_21[int(sgid_21) * HC + o_i] = ss_i;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid_21 < uint(HC)) {
+  const int o_i = int(tid_21);
+  float tot_inj = 0.0f;
+#pragma clang loop unroll(full)
+  for (int g_i = 0; g_i < NSG_21; ++g_i) tot_inj += red_inj_21[g_i * HC + o_i];
+  inj_part[(size_t(s_idx_21) * size_t(M_21) + size_t(m_idx_21)) * size_t(HC) + size_t(o_i)] = tot_inj;
+}
+#endif
+
+#elif HC_MODE == 22
+
+// Small-M NAX down GEMM (B256F) tiled over N (BN=64 -> 4 N-tiles) x SPLIT_K (16 -> 64 TGs total):
+//   xq [M, K] int8, xs [K/256, M] f32 @ down_q [256, K] int8, down_s [K/256, 256] f32
+//   -> down_part [SPLIT_K, M, 256] f32.
+// BM in {32, 64, 128} so grid_y == 1 for all M <= 128 (W_down read ONCE, ZERO M-templated PSOs).
+// Grid: ((256 / BN) * NT, (M + BM - 1) / BM, SPLIT_K), TG: (NT, 1, 1). M read dynamically from xq_shape[0].
+using namespace mpp::tensor_ops;
+static_assert(K >= 256 && (K % 256) == 0, "HC_MODE 22 requires K multiple of 256");
+static_assert(BM == 32 || BM == 64 || BM == 128, "HC_MODE 22 requires BM in {32, 64, 128}");
+static_assert(BN == 64, "HC_MODE 22 requires BN == 64");
+static_assert(NSG == 4 || NSG == 8, "HC_MODE 22 requires NSG in {4, 8}");
+static_assert(SPLIT_K >= 1 && SPLIT_K <= (K / 256), "HC_MODE 22 SPLIT_K out of range");
+
+constexpr int FB_22 = 256;
+constexpr int NB_22 = K / FB_22;
+constexpr int NT_22 = 32 * NSG;
+constexpr int CAP_22 = (BM * BN) / NT_22;
+static_assert(CAP_22 <= 64, "HC_MODE 22 CAP must fit in ulong");
+constexpr int MAX_SG_B_22 = 4;
+constexpr int XS_SLOT_22 = MAX_SG_B_22 * BM;
+constexpr int WS_SLOT_22 = MAX_SG_B_22 * BN;
+constexpr int C_SC_22 = (XS_SLOT_22 + WS_SLOT_22) * 4;
+constexpr int OT_ROWS_22 = 16;
+constexpr int OTP_22 = BN + 4;
+constexpr int OT_BYTES_22 = OT_ROWS_22 * OTP_22 * 4;
+constexpr int SMEM_22 = C_SC_22 > OT_BYTES_22 ? C_SC_22 : OT_BYTES_22;
+static_assert(SMEM_22 <= 8192, "HC_MODE 22 SMEM exceeds 8 KB");
+
+const int M_22 = int(xq_shape[0]);
+const int n0_22 = int(threadgroup_position_in_grid.x) * BN;
+const int m0_22 = int(threadgroup_position_in_grid.y) * BM;
+const int sk_idx_22 = int(threadgroup_position_in_grid.z);
+const int m_live_22 = min(BM, M_22 - m0_22);
+if (m_live_22 <= 0 || n0_22 >= 256 || sk_idx_22 >= SPLIT_K) return;
+
+const int g_begin_22 = (NB_22 * sk_idx_22) / SPLIT_K;
+const int g_end_22 = (NB_22 * (sk_idx_22 + 1)) / SPLIT_K;
+
+const uint sgid_22 = simdgroup_index_in_threadgroup;
+const uint lane_22 = thread_index_in_simdgroup;
+const uint tid_22 = sgid_22 * 32u + lane_22;
+
+using a_tensor_22 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+using w_tensor_22 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+a_tensor_22 tX_22(
+    (device int8_t*)xq + size_t(m0_22) * size_t(K),
+    dextents<int32_t, 2>(K, m_live_22),
+    array<int32_t, 2>({1, K}));
+w_tensor_22 tW_22(
+    (device int8_t*)down_q + size_t(n0_22) * size_t(K),
+    dextents<int32_t, 2>(K, BN),
+    array<int32_t, 2>({1, K}));
+
+constexpr auto desc_m_22 = matmul2d_descriptor(BM, BN, FB_22, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_m_22, execution_simdgroups<NSG>> op_m_22;
+auto a0_22 = tX_22.template slice<FB_22, BM>(0, 0);
+auto b0_22 = tW_22.template slice<FB_22, BN>(0, 0);
+auto cT_22 = op_m_22.template get_destination_cooperative_tensor<decltype(a0_22), decltype(b0_22), int32_t>();
+
+bool hover_22 = false;
+const ulong hm_22 = tnx_held_mask<CAP_22>(cT_22, hover_22);
+const bool all_held_22 = (hm_22 == TNX_FULL_MASK(CAP_22));
+
+float acc_22[CAP_22];
+#pragma clang loop unroll(full)
+for (short i_ = 0; i_ < CAP_22; ++i_) acc_22[i_] = 0.0f;
+
+threadgroup uchar smem_22[SMEM_22] __attribute__((aligned(16)));
+threadgroup float* xs_t_22 = (threadgroup float*)smem_22;
+threadgroup float* ws_t_22 = xs_t_22 + XS_SLOT_22;
+
+const bool xs_vec4_22 = ((M_22 & 3) == 0) && ((m0_22 & 3) == 0) && (m0_22 + BM <= M_22);
+for (int g0_22 = g_begin_22; g0_22 < g_end_22; g0_22 += MAX_SG_B_22) {
+  if (g0_22 > g_begin_22) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int cnt_22 = min(MAX_SG_B_22, g_end_22 - g0_22);
+  if (xs_vec4_22) {
+    constexpr int XM4_22 = BM / 4;
+    for (int idx = int(tid_22); idx < cnt_22 * XM4_22; idx += NT_22) {
+      const int b_l = idx / XM4_22;
+      const int r4_l = idx % XM4_22;
+      *(threadgroup float4*)(xs_t_22 + b_l * BM + r4_l * 4) =
+          *(const device float4*)(xs + size_t(g0_22 + b_l) * size_t(M_22) + size_t(m0_22 + r4_l * 4));
+    }
+  } else {
+    for (int idx = int(tid_22); idx < cnt_22 * BM; idx += NT_22) {
+      const int b_l = idx / BM;
+      const int r_l = idx % BM;
+      xs_t_22[b_l * BM + r_l] = float(xs[size_t(g0_22 + b_l) * size_t(M_22) + size_t(min(m0_22 + r_l, M_22 - 1))]);
+    }
+  }
+  constexpr int WN4_22 = BN / 4;
+  for (int idx = int(tid_22); idx < cnt_22 * WN4_22; idx += NT_22) {
+    const int b_l = idx / WN4_22;
+    const int c4_l = idx % WN4_22;
+    *(threadgroup float4*)(ws_t_22 + b_l * BN + c4_l * 4) =
+        *(const device float4*)(down_s + size_t(g0_22 + b_l) * 256u + size_t(n0_22) + size_t(c4_l * 4));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int b_l = 0; b_l < cnt_22; ++b_l) {
+    const int g_cur = g0_22 + b_l;
+    auto sa_22 = tX_22.template slice<FB_22, BM>(g_cur * FB_22, 0);
+    auto sb_22 = tW_22.template slice<FB_22, BN>(g_cur * FB_22, 0);
+    op_m_22.run(sa_22, sb_22, cT_22);
+    const threadgroup float* xsb_22 = xs_t_22 + b_l * BM;
+    const threadgroup float* wsb_22 = ws_t_22 + b_l * BN;
+    if (all_held_22) {
+#pragma clang loop unroll(full)
+      TNX_FOR_ALL_IN(CAP_22, cT_22, i_, r_c, n_c) {
+        acc_22[i_] = metal::fma(float(cT_22[i_]), xsb_22[r_c] * wsb_22[n_c], acc_22[i_]);
+      }
+    } else {
+#pragma clang loop unroll(full)
+      TNX_FOR_HELD_IN(hm_22, CAP_22, cT_22, i_, r_c, n_c) {
+        acc_22[i_] = metal::fma(float(cT_22[i_]), xsb_22[r_c] * wsb_22[n_c], acc_22[i_]);
+      }
+    }
+  }
+}
+
+if (hover_22) {
+#pragma clang loop unroll(full)
+  for (short i_ = 0; i_ < CAP_22; ++i_) acc_22[i_] = TNX_NAN;
+}
+
+threadgroup float* ot_22 = (threadgroup float*)smem_22;
+constexpr int N_OT_CH_22 = BM / OT_ROWS_22;
+ulong ot_mask_22[N_OT_CH_22];
+#pragma clang loop unroll(full)
+for (int ch_i = 0; ch_i < N_OT_CH_22; ++ch_i) ot_mask_22[ch_i] = 0ul;
+if (all_held_22) {
+#pragma clang loop unroll(full)
+  TNX_FOR_ALL_IN(CAP_22, cT_22, i_, r_c, n_c) {
+    if (r_c < m_live_22) ot_mask_22[r_c / OT_ROWS_22] |= (1ul << i_);
+  }
+} else {
+#pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN(hm_22, CAP_22, cT_22, i_, r_c, n_c) {
+    if (r_c < m_live_22) ot_mask_22[r_c / OT_ROWS_22] |= (1ul << i_);
+  }
+}
+
+constexpr int VN4_22 = BN / 4;
+for (int ch_i = 0; ch_i < N_OT_CH_22; ++ch_i) {
+  const int row_base = ch_i * OT_ROWS_22;
+  if (row_base >= m_live_22) break;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN(ot_mask_22[ch_i], CAP_22, cT_22, i_, r_c, n_c) {
+    ot_22[(r_c - row_base) * OTP_22 + n_c] = acc_22[i_];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(tid_22); idx < OT_ROWS_22 * VN4_22; idx += NT_22) {
+    const int lr = idx / VN4_22;
+    const int c4 = idx % VN4_22;
+    const int row = row_base + lr;
+    if (row < m_live_22) {
+      *(device float4*)(down_part + (size_t(sk_idx_22) * size_t(M_22) + size_t(m0_22 + row)) * 256u + size_t(n0_22) + size_t(c4 * 4)) =
+          *(const threadgroup float4*)(ot_22 + lr * OTP_22 + c4 * 4);
+    }
+  }
+}
+
+#elif HC_MODE == 23
+
+// Small-M deterministic 1-SG/TG reduction of down_part [SPLIT_K, M, 256] f32
+// + SiLU + SplitMix64 + H=256 FWHT + INT8-RF quant -> (act_q [M, 256] int8, act_s [M] f32)
+// + optional deterministic reduction of inj_part [HC, M, HC] f32 -> inj [1, M, HC, 1] bf16.
+// Grid: (M * 32, 1, 1), TG: (32, 1, 1). Zero M-templated PSOs, zero barriers, zero SMEM.
+#ifndef HC_WITH_INJ_PART
+#define HC_WITH_INJ_PART 0
+#endif
+
+constexpr float FLOOR_S_23 = 1e-20f;
+const int sk_cnt_23 = int(down_part_shape[0]);
+const int M_23 = int(down_part_shape[1]);
+const int m_idx_23 = int(threadgroup_position_in_grid.x);
+if (m_idx_23 >= M_23) return;
+
+const uint lane_23 = thread_index_in_simdgroup;
+const size_t col_off_23 = size_t(lane_23) * 8u;
+const size_t m_stride_23 = size_t(M_23) * 256u;
+const size_t base_23 = size_t(m_idx_23) * 256u + col_off_23;
+
+float4 d0_23 = float4(0.0f);
+float4 d1_23 = float4(0.0f);
+if (sk_cnt_23 == 16) {
+  float4 a0 = float4(0.0f), a1 = float4(0.0f);
+  float4 b0 = float4(0.0f), b1 = float4(0.0f);
+  float4 c0 = float4(0.0f), c1 = float4(0.0f);
+  float4 e0 = float4(0.0f), e1 = float4(0.0f);
+#pragma clang loop unroll(full)
+  for (int k_i = 0; k_i < 4; ++k_i) {
+    const device float4* p0 = (const device float4*)(down_part + size_t(k_i * 4 + 0) * m_stride_23 + base_23);
+    const device float4* p1 = (const device float4*)(down_part + size_t(k_i * 4 + 1) * m_stride_23 + base_23);
+    const device float4* p2 = (const device float4*)(down_part + size_t(k_i * 4 + 2) * m_stride_23 + base_23);
+    const device float4* p3 = (const device float4*)(down_part + size_t(k_i * 4 + 3) * m_stride_23 + base_23);
+    a0 += p0[0]; a1 += p0[1];
+    b0 += p1[0]; b1 += p1[1];
+    c0 += p2[0]; c1 += p2[1];
+    e0 += p3[0]; e1 += p3[1];
+  }
+  d0_23 = (a0 + b0) + (c0 + e0);
+  d1_23 = (a1 + b1) + (c1 + e1);
+} else if (sk_cnt_23 == 8) {
+  const device float4* p0 = (const device float4*)(down_part + 0u * m_stride_23 + base_23);
+  const device float4* p1 = (const device float4*)(down_part + 1u * m_stride_23 + base_23);
+  const device float4* p2 = (const device float4*)(down_part + 2u * m_stride_23 + base_23);
+  const device float4* p3 = (const device float4*)(down_part + 3u * m_stride_23 + base_23);
+  const device float4* p4 = (const device float4*)(down_part + 4u * m_stride_23 + base_23);
+  const device float4* p5 = (const device float4*)(down_part + 5u * m_stride_23 + base_23);
+  const device float4* p6 = (const device float4*)(down_part + 6u * m_stride_23 + base_23);
+  const device float4* p7 = (const device float4*)(down_part + 7u * m_stride_23 + base_23);
+  d0_23 = ((p0[0] + p1[0]) + (p2[0] + p3[0])) + ((p4[0] + p5[0]) + (p6[0] + p7[0]));
+  d1_23 = ((p0[1] + p1[1]) + (p2[1] + p3[1])) + ((p4[1] + p5[1]) + (p6[1] + p7[1]));
+} else {
+  for (int sk_i = 0; sk_i < sk_cnt_23; ++sk_i) {
+    const device float4* dp = (const device float4*)(down_part + size_t(sk_i) * m_stride_23 + base_23);
+    d0_23 += dp[0];
+    d1_23 += dp[1];
+  }
+}
+
+const uint smask_23 = tnx_sign_mask8(col_off_23);
+float v_23[8];
+#pragma clang loop unroll(full)
+for (int r_i = 0; r_i < 4; ++r_i) {
+  const float a0 = d0_23[r_i];
+  const float a1 = d1_23[r_i];
+  const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));
+  const float sw1 = a1 / (1.0f + metal::fast::exp(-a1));
+  v_23[r_i] = (((smask_23 >> uint(r_i)) & 1u) != 0u) ? -sw0 : sw0;
+  v_23[4 + r_i] = (((smask_23 >> uint(4 + r_i)) & 1u) != 0u) ? -sw1 : sw1;
+}
+TNX_FWHT256(v_23, 0, lane_23);
+
+float t_23 = 0.0f;
+#pragma clang loop unroll(full)
+for (int r_i = 0; r_i < 8; ++r_i) t_23 = metal::max(t_23, metal::abs(v_23[r_i]));
+const float a_23 = simd_max(t_23);
+const float sv_23 = metal::max(precise::divide(a_23, 127.0f), FLOOR_S_23);
+const float inv_23 = precise::divide(1.0f, sv_23);
+char4 q0_23, q1_23;
+#pragma clang loop unroll(full)
+for (int r_i = 0; r_i < 4; ++r_i) {
+  q0_23[r_i] = char(clamp(rint(v_23[r_i] * inv_23), -127.0f, 127.0f));
+  q1_23[r_i] = char(clamp(rint(v_23[4 + r_i] * inv_23), -127.0f, 127.0f));
+}
+*(device uint2*)(act_q + base_23) = uint2(as_type<uint>(q0_23), as_type<uint>(q1_23));
+if (lane_23 == 0u) act_s[m_idx_23] = sv_23;
+
+#if HC_WITH_INJ_PART != 0
+const int hc_n_23 = int(inj_part_shape[0]);
+const size_t inj_m_stride_23 = size_t(M_23) * size_t(hc_n_23);
+if (int(lane_23) < hc_n_23) {
+  const int o_i = int(lane_23);
+  float tot_i = 0.0f;
+  for (int s_i = 0; s_i < hc_n_23; ++s_i) {
+    tot_i += inj_part[size_t(s_i) * inj_m_stride_23 + size_t(m_idx_23) * size_t(hc_n_23) + size_t(o_i)];
+  }
+  const float raw_bf_23 = float(bfloat(tot_i));
+  inj[size_t(m_idx_23) * size_t(hc_n_23) + size_t(o_i)] = bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf_23)));
+}
+#endif
 
 #endif
 

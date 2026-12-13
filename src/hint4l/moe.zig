@@ -705,16 +705,30 @@ var stage2_inline_shared_fast_kernel: [2][3]?mlx.mlx_fast_metal_kernel = .{
     .{ null, null, null },
 };
 
+var g_h4l_s1_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_grp_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_dummy_one_arr: mlx.mlx_array = .{ .ctx = null };
+
+fn getDummyOneArr() mlx.mlx_array {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (g_dummy_one_arr.ctx == null) {
+        const one: f32 = 1.0;
+        g_dummy_one_arr = mlx.mlx_array_new_data(&one, &[_]c_int{1}, 1, .float32);
+    }
+    return g_dummy_one_arr;
+}
+
 fn h4lS1FastMode() u8 {
+    const cached = g_h4l_s1_fast_atomic.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    var val: u8 = 0;
     if (std.c.getenv("TNX_H4L_S1_FAST")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "3")) return 3;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "5")) return 5;
+        if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "3")) val = 3 else if (std.mem.eql(u8, sp, "4")) val = 4 else if (std.mem.eql(u8, sp, "5")) val = 5;
     }
-    return 0;
+    g_h4l_s1_fast_atomic.store(@intCast(val), .monotonic);
+    return val;
 }
 
 fn h4lS2FastMode() u8 {
@@ -747,13 +761,15 @@ fn h4lGrpS2Iters() c_int {
 }
 
 fn h4lGrpFastMode() u8 {
+    const cached = g_h4l_grp_fast_atomic.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    var val: u8 = 0;
     if (std.c.getenv("TNX_H4L_GRP_FAST")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "3")) return 3;
+        if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "3")) val = 3;
     }
-    return 0;
+    g_h4l_grp_fast_atomic.store(@intCast(val), .monotonic);
+    return val;
 }
 
 fn h4lUnpackMode() u8 {
@@ -2519,19 +2535,15 @@ fn groupedWithReuse(
     const gm = try validateGroupAndMs(ms, group_size, k);
     const gs = gm.gs;
 
-    var dummy_sc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dummy_sc);
-    const scores_arr = if (scores_opt) |sc| blk_s: {
-        var flat = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, sc, &[_]c_int{total_pairs}, 1, s));
-        dummy_sc = flat;
-        break :blk_s flat;
-    } else blk_d: {
-        var one: f32 = 1.0;
-        dummy_sc = mlx.mlx_array_new_data(&one, &[_]c_int{1}, 1, .float32);
-        break :blk_d dummy_sc;
+    var flat_sc = mlx.mlx_array{ .ctx = null };
+    defer if (flat_sc.ctx != null) {
+        _ = mlx.mlx_array_free(flat_sc);
     };
+    const scores_arr = if (scores_opt) |sc| blk_s: {
+        flat_sc = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&flat_sc, sc, &[_]c_int{total_pairs}, 1, s));
+        break :blk_s flat_sc;
+    } else getDummyOneArr();
     const sc_dt = mlx.mlx_array_dtype(scores_arr);
     if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
 

@@ -25,6 +25,10 @@ const MixedRot256CfgKey = struct { m_rows: c_int, hidden: c_int, rot_dt: mlx.mlx
 const InjectCfgKey = struct { hc: c_int, k_w: c_int, m_rows: c_int };
 const NormRotDownCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, rows_sg: c_int, nsg: c_int, ksplit: c_int, eps_bits: u32, with_write: bool, with_inj: bool, dec_v2: bool, l1_v3: bool, l1_ntg: c_int };
 const NormRotDownFastCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, fast3: bool };
+const SmallMNormQuantCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
+const SmallMDownSplitKCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, split_k: c_int };
+const SmallMSiluQuantRfCfgKey = struct { m_rows: c_int, hc: c_int, with_inj: bool };
+const SiluQuantRfCfgKey = struct { m_rows: c_int, hc5_fast: bool };
 const UpMixRouterPartsCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, e_cnt: c_int, bm: c_int, nsg: c_int, l2_ntg: c_int };
 const RouterPartsReduceCfgKey = struct { m_rows: c_int, l2_ntg: c_int, e_cnt: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
 const SiluRotOnlyCfgKey = struct { m_rows: c_int, hc: c_int, sum_partials: bool, with_inj: bool };
@@ -49,6 +53,10 @@ var g_mixed_rot256_cfgs: std.AutoHashMapUnmanaged(MixedRot256CfgKey, mlx.mlx_fas
 var g_inject_cfgs: std.AutoHashMapUnmanaged(InjectCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_norm_rot_down_cfgs: std.AutoHashMapUnmanaged(NormRotDownCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_norm_rot_down_fast_cfgs: std.AutoHashMapUnmanaged(NormRotDownFastCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_smallm_norm_quant_cfgs: std.AutoHashMapUnmanaged(SmallMNormQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_smallm_down_splitk_cfgs: std.AutoHashMapUnmanaged(SmallMDownSplitKCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_smallm_silu_quant_rf_cfgs: std.AutoHashMapUnmanaged(SmallMSiluQuantRfCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_silu_quant_rf_cfgs: std.AutoHashMapUnmanaged(SiluQuantRfCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_up_mix_router_parts_cfgs: std.AutoHashMapUnmanaged(UpMixRouterPartsCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_router_parts_reduce_cfgs: std.AutoHashMapUnmanaged(RouterPartsReduceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_silu_rot_only_cfgs: std.AutoHashMapUnmanaged(SiluRotOnlyCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -86,6 +94,9 @@ var router_parts_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_down_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_down_fast_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var smallm_norm_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var smallm_down_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var smallm_silu_quant_rf_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 var bf16_norm_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var bf16_norm_down_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var bf16_up_mix_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -125,6 +136,10 @@ var g_up_mix_router_parts_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(n
 var g_router_parts_reduce_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
 var g_norm_rot_down_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_norm_rot_down_fast_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_norm_quant_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_down_splitk_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
+var g_smallm_silu_quant_rf_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_up_mix_prefill_from_h_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
 var g_silu_rot_only_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_up_mix_jhs_only_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
 var g_down_gemv_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
@@ -148,14 +163,20 @@ var g_hc_l2_u2v_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_wide_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
 
-// Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64).
+// Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64)
+// and small-M NAX HC (hc=4, hidden=2048, n_down=256, m=1..128).
 var g_hc_fast_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_hc_mode18_eps_bits: std.atomic.Value(u32) = .init(0);
+var g_hc_smallm_norm_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_l1_fast_cfgs: [65][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
 var g_l1_mode18_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_norm_fast_cfgs: [129][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
+var g_smallm_down_fast_cfgs: [129]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_silu_fast_cfgs: [129][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_up_fast_cfgs: [129]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
 pub fn reloadHcEnv() void {
@@ -180,6 +201,7 @@ pub fn reloadHcEnv() void {
     g_hc_l1_fast_env.store(-1, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
     g_hc_mode18_eps_bits.store(0, .release);
+    g_hc_smallm_norm_eps_bits.store(0, .release);
     for (&g_l1_fast_cfgs) |*m_row| {
         for (m_row) |*w_row| {
             for (w_row) |*slot| slot.store(null, .release);
@@ -209,6 +231,16 @@ pub fn reloadHcEnv() void {
     for (&g_mixed_rot256_fast_cfgs) |*m_row| {
         for (m_row) |*slot| slot.store(null, .release);
     }
+    for (&g_smallm_norm_fast_cfgs) |*m_row| {
+        for (m_row) |*w_row| {
+            for (w_row) |*slot| slot.store(null, .release);
+        }
+    }
+    for (&g_smallm_down_fast_cfgs) |*slot| slot.store(null, .release);
+    for (&g_smallm_silu_fast_cfgs) |*m_row| {
+        for (m_row) |*slot| slot.store(null, .release);
+    }
+    for (&g_smallm_up_fast_cfgs) |*slot| slot.store(null, .release);
 }
 
 fn buildKernel(
@@ -447,6 +479,94 @@ fn getNormRotDownFastKernel(with_write: bool) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getSmallMNormQuantKernel(with_write: bool, with_inj: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = (@as(usize, @intFromBool(with_write)) << 1) | @as(usize, @intFromBool(with_inj));
+    if (g_smallm_norm_quant_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    const slot = &smallm_norm_quant_kernels[a_idx];
+    if (slot.*) |k| {
+        g_smallm_norm_quant_kernels_atomic[a_idx].store(k.ctx, .release);
+        return k;
+    }
+    const names = [4][*:0]const u8{
+        "tnx_hc_smallm_norm_quant",
+        "tnx_hc_smallm_norm_quant_inj",
+        "tnx_hc_smallm_norm_quant_write",
+        "tnx_hc_smallm_norm_quant_write_inj",
+    };
+    const hdrs = [4][:0]const u8{
+        "#define HC_MODE 21\n#define HC_WITH_WRITE 0\n#define HC_WITH_INJ_OUT 0\n",
+        "#define HC_MODE 21\n#define HC_WITH_WRITE 0\n#define HC_WITH_INJ_OUT 1\n",
+        "#define HC_MODE 21\n#define HC_WITH_WRITE 1\n#define HC_WITH_INJ_OUT 0\n",
+        "#define HC_MODE 21\n#define HC_WITH_WRITE 1\n#define HC_WITH_INJ_OUT 1\n",
+    };
+    const ins_00 = [_][*:0]const u8{ "h_in", "norm_w" };
+    const ins_01 = [_][*:0]const u8{ "h_in", "norm_w", "inj_w" };
+    const ins_10 = [_][*:0]const u8{ "h_in", "norm_w", "prev_out", "prev_inj" };
+    const ins_11 = [_][*:0]const u8{ "h_in", "norm_w", "inj_w", "prev_out", "prev_inj" };
+    const outs_00 = [_][*:0]const u8{ "inv_rms", "xq", "xs" };
+    const outs_01 = [_][*:0]const u8{ "inv_rms", "xq", "xs", "inj_part" };
+    const outs_10 = [_][*:0]const u8{ "h_next", "inv_rms", "xq", "xs" };
+    const outs_11 = [_][*:0]const u8{ "h_next", "inv_rms", "xq", "xs", "inj_part" };
+    const ins: []const [*:0]const u8 = switch (a_idx) {
+        0 => &ins_00,
+        1 => &ins_01,
+        2 => &ins_10,
+        3 => &ins_11,
+        else => unreachable,
+    };
+    const outs: []const [*:0]const u8 = switch (a_idx) {
+        0 => &outs_00,
+        1 => &outs_01,
+        2 => &outs_10,
+        3 => &outs_11,
+        else => unreachable,
+    };
+    const k = try buildKernel(names[a_idx], ins, outs, hdrs[a_idx]);
+    slot.* = k;
+    g_smallm_norm_quant_kernels_atomic[a_idx].store(k.ctx, .release);
+    return k;
+}
+
+fn getSmallMDownSplitKKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_smallm_down_splitk_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    if (smallm_down_splitk_kernel) |k| {
+        g_smallm_down_splitk_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
+    const k = try buildKernel(
+        "tnx_hc_smallm_down_splitk",
+        &.{ "xq", "xs", "down_q", "down_s" },
+        &.{"down_part"},
+        MPP_HEADER ++ "\n#define HC_MODE 22\n",
+    );
+    smallm_down_splitk_kernel = k;
+    g_smallm_down_splitk_kernel_atomic.store(k.ctx, .release);
+    return k;
+}
+
+fn getSmallMSiluQuantRfKernel(with_inj: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = @intFromBool(with_inj);
+    if (g_smallm_silu_quant_rf_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    const slot = &smallm_silu_quant_rf_kernels[a_idx];
+    if (slot.*) |k| {
+        g_smallm_silu_quant_rf_kernels_atomic[a_idx].store(k.ctx, .release);
+        return k;
+    }
+    const k = if (with_inj)
+        try buildKernel("tnx_hc_smallm_silu_quant_rf_inj", &.{ "down_part", "inj_part" }, &.{ "act_q", "act_s", "inj" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 1\n")
+    else
+        try buildKernel("tnx_hc_smallm_silu_quant_rf", &.{"down_part"}, &.{ "act_q", "act_s" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 0\n");
+    slot.* = k;
+    g_smallm_silu_quant_rf_kernels_atomic[a_idx].store(k.ctx, .release);
+    return k;
+}
+
 fn getMixedRot256Kernel() !mlx.mlx_fast_metal_kernel {
     if (g_mixed_rot256_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
@@ -631,11 +751,16 @@ fn getUpMixPrefillKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn getUpMixPrefillFromHKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_up_mix_prefill_from_h_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    if (up_mix_prefill_from_h_kernel) |k| return k;
+    if (up_mix_prefill_from_h_kernel) |k| {
+        g_up_mix_prefill_from_h_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
     const k = try buildKernel("tnx_hc_up_mix_prefill_from_h", &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{"mixed"}, MPP_HEADER ++ "\n#define HC_MODE 6\n#define FROM_H 1\n");
     up_mix_prefill_from_h_kernel = k;
+    g_up_mix_prefill_from_h_kernel_atomic.store(k.ctx, .release);
     return k;
 }
 
@@ -2836,6 +2961,512 @@ pub fn hcNormRotDown(
     return hcNormRotDownWithNsg(h_in, norm_w, down_q, down_s, inj_w, prev_out, prev_inj, hc, hidden, n_down, m_rows, eps, null, st);
 }
 
+pub fn canUseHcSmallMNax(hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int) bool {
+    if (hc < 1 or hc > 8 or n_down != 256) return false;
+    if (m_rows < 1 or m_rows > 128) return false;
+    if (hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) return false;
+    return true;
+}
+
+pub const SmallMNormQuantOut = struct {
+    h_next: mlx.mlx_array, // [1, M, hc * hidden] bf16 or null-ctx
+    inv_rms: mlx.mlx_array, // [M, hc] f32
+    xq: mlx.mlx_array, // [M, hc * hidden] int8
+    xs: mlx.mlx_array, // [nb_tot, M] f32
+    inj_part: mlx.mlx_array, // [hc, M, hc] f32 or null-ctx
+
+    pub fn deinit(self: *SmallMNormQuantOut) void {
+        if (self.h_next.ctx != null) _ = mlx.mlx_array_free(self.h_next);
+        if (self.inv_rms.ctx != null) _ = mlx.mlx_array_free(self.inv_rms);
+        if (self.xq.ctx != null) _ = mlx.mlx_array_free(self.xq);
+        if (self.xs.ctx != null) _ = mlx.mlx_array_free(self.xs);
+        if (self.inj_part.ctx != null) _ = mlx.mlx_array_free(self.inj_part);
+        self.* = .{
+            .h_next = .{ .ctx = null },
+            .inv_rms = .{ .ctx = null },
+            .xq = .{ .ctx = null },
+            .xs = .{ .ctx = null },
+            .inj_part = .{ .ctx = null },
+        };
+    }
+};
+
+pub const SmallMSiluQuantRfOut = struct {
+    act_q: mlx.mlx_array, // [M, 256] int8
+    act_s: mlx.mlx_array, // [M] f32
+    inj: mlx.mlx_array, // [1, M, hc, 1] bf16 or null-ctx
+
+    pub fn deinit(self: *SmallMSiluQuantRfOut) void {
+        if (self.act_q.ctx != null) _ = mlx.mlx_array_free(self.act_q);
+        if (self.act_s.ctx != null) _ = mlx.mlx_array_free(self.act_s);
+        if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
+        self.* = .{
+            .act_q = .{ .ctx = null },
+            .act_s = .{ .ctx = null },
+            .inj = .{ .ctx = null },
+        };
+    }
+};
+
+pub const HcSmallMNaxOut = struct {
+    h_next: mlx.mlx_array, // [1, M, hc * hidden] bf16 or null-ctx
+    mixed: mlx.mlx_array, // [1, M, hidden] bf16
+    inj: mlx.mlx_array, // [1, M, hc, 1] bf16 or null-ctx
+
+    pub fn deinit(self: *HcSmallMNaxOut) void {
+        if (self.h_next.ctx != null) _ = mlx.mlx_array_free(self.h_next);
+        if (self.mixed.ctx != null) _ = mlx.mlx_array_free(self.mixed);
+        if (self.inj.ctx != null) _ = mlx.mlx_array_free(self.inj);
+        self.* = .{
+            .h_next = .{ .ctx = null },
+            .mixed = .{ .ctx = null },
+            .inj = .{ .ctx = null },
+        };
+    }
+};
+
+fn smallMNaxBm(m_rows: c_int) c_int {
+    if (m_rows <= 32) return 32;
+    if (m_rows <= 64) return 64;
+    return 128;
+}
+
+fn smallMNaxSplitK(k_tot: c_int) c_int {
+    const nb = @divExact(k_tot, 256);
+    if (nb >= 16) return 16;
+    if (nb >= 8) return 8;
+    if (nb >= 4) return 4;
+    return 1;
+}
+
+/// Small-M parallel `(HC, M)` 1-pass optional `hcWrite` + per-stream RMSNorm + FWHT256 + INT8-B256F quant (`HC_MODE == 21`).
+/// Zero `M`-templated PSOs; `M` is read dynamically from `h_in_shape[0]`.
+pub fn hcSmallMNormQuant(
+    h_in: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    inj_w: ?mlx.mlx_array,
+    prev_out: ?mlx.mlx_array,
+    prev_inj: ?mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    eps: f32,
+    st: mlx.mlx_stream,
+) !SmallMNormQuantOut {
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    const with_write = prev_out != null and prev_inj != null;
+    const with_inj = inj_w != null;
+    const kern = try getSmallMNormQuantKernel(with_write, with_inj);
+    const eps_bits: u32 = @bitCast(eps);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 128 and eps_bits != 0);
+    const fast_eps = g_hc_smallm_norm_eps_bits.load(.acquire);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
+        if (g_smallm_norm_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const k_w = hc * hidden;
+    const nb_tot = @divExact(k_w, 256);
+    const cfg = fast_cfg orelse blk_slow: {
+        const key = SmallMNormQuantCfgKey{
+            .hc = hc,
+            .hidden = hidden,
+            .m_rows = m_rows,
+            .eps_bits = eps_bits,
+            .with_write = with_write,
+            .with_inj = with_inj,
+        };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_smallm_norm_quant_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const h_sh = [_]c_int{ 1, m_rows, k_w };
+            const inv_rms_sh = [_]c_int{ m_rows, hc };
+            const xq_sh = [_]c_int{ m_rows, k_w };
+            const xs_sh = [_]c_int{ nb_tot, m_rows };
+            const injp_sh = [_]c_int{ hc, m_rows, hc };
+            if (with_write) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &h_sh, 3, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &inv_rms_sh, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &xq_sh, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &xs_sh, 2, .float32));
+            if (with_inj) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &injp_sh, 3, .float32));
+
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, hc * 256, m_rows, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
+            try g_smallm_norm_quant_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            const cur_eps = g_hc_smallm_norm_eps_bits.load(.monotonic);
+            if (cur_eps == 0) {
+                g_hc_smallm_norm_eps_bits.store(eps_bits, .release);
+                g_smallm_norm_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+            } else if (cur_eps == eps_bits) {
+                g_smallm_norm_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+            }
+        }
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
+    };
+
+    var h_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_c);
+    try mlx.check(mlx.mlx_contiguous(&h_c, h_in, false, st));
+    var h_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_2d);
+    try mlx.check(mlx.mlx_reshape(&h_2d, h_c, &.{ m_rows, k_w }, 2, st));
+
+    var po_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(po_c);
+    var pi_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pi_c);
+    if (with_write) {
+        try mlx.check(mlx.mlx_contiguous(&po_c, prev_out.?, false, st));
+        try mlx.check(mlx.mlx_contiguous(&pi_c, prev_inj.?, false, st));
+    }
+
+    var ins_buf: [5]mlx.mlx_array = undefined;
+    var n_in: usize = 0;
+    ins_buf[n_in] = h_2d;
+    n_in += 1;
+    ins_buf[n_in] = norm_w;
+    n_in += 1;
+    if (with_inj) {
+        ins_buf[n_in] = inj_w.?;
+        n_in += 1;
+    }
+    if (with_write) {
+        ins_buf[n_in] = po_c;
+        n_in += 1;
+        ins_buf[n_in] = pi_c;
+        n_in += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_in);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+
+    var out: SmallMNormQuantOut = .{
+        .h_next = .{ .ctx = null },
+        .inv_rms = mlx.mlx_array_new(),
+        .xq = mlx.mlx_array_new(),
+        .xs = mlx.mlx_array_new(),
+        .inj_part = .{ .ctx = null },
+    };
+    errdefer out.deinit();
+    var idx_off: usize = 0;
+    if (with_write) {
+        out.h_next = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.h_next, ov, idx_off));
+        idx_off += 1;
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&out.inv_rms, ov, idx_off));
+    try mlx.check(mlx.mlx_vector_array_get(&out.xq, ov, idx_off + 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.xs, ov, idx_off + 2));
+    if (with_inj) {
+        out.inj_part = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.inj_part, ov, idx_off + 3));
+    }
+    return out;
+}
+
+/// Small-M NAX down GEMM (`HC_MODE == 22`): `BN=64 x SPLIT_K=16` (64 TGs) with `BM in {32, 64, 128}`
+/// so `grid_y == 1` across `M = 1..128` (`W_down [256, K]` read ONCE, zero `M`-templated PSOs).
+pub fn hcSmallMDownSplitK(
+    xq: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    down_q: mlx.mlx_array,
+    down_s: mlx.mlx_array,
+    k_tot: c_int,
+    m_rows: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (m_rows < 1 or k_tot < 256 or @rem(k_tot, 256) != 0) return error.TurboNaxBadShape;
+    const kern = try getSmallMDownSplitKKernel();
+    const is_std_shape = (k_tot == 8192 and m_rows >= 1 and m_rows <= 128);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
+        if (g_smallm_down_fast_cfgs[@intCast(m_rows)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const cfg = fast_cfg orelse blk_slow: {
+        const bm: c_int = smallMNaxBm(m_rows);
+        const bn: c_int = 64;
+        const nsg: c_int = if (bm == 32) 4 else 8;
+        const split_k: c_int = smallMNaxSplitK(k_tot);
+        const key = SmallMDownSplitKCfgKey{
+            .k_tot = k_tot,
+            .m_rows = m_rows,
+            .bm = bm,
+            .bn = bn,
+            .nsg = nsg,
+            .split_k = split_k,
+        };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_smallm_down_splitk_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const p_sh = [_]c_int{ split_k, m_rows, 256 };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &p_sh, 3, .float32));
+            const nt: c_int = nsg * 32;
+            const n_tiles: c_int = @divExact(256, bn);
+            const gy: c_int = @divTrunc(m_rows + bm - 1, bm);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_tiles * nt, gy, split_k));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_tot));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN", bn));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SPLIT_K", split_k));
+            try g_smallm_down_splitk_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            g_smallm_down_fast_cfgs[@intCast(m_rows)].store(c_found.ctx, .release);
+        }
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
+    };
+
+    const ins = [_]mlx.mlx_array{ xq, xs, down_q, down_s };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+/// Small-M deterministic `M`-TG (1-SG/row) `down_part` reduction + SiLU + FWHT256 + INT8-RF quant (`HC_MODE == 23`),
+/// plus optional `inj_part [HC, M, HC]` reduction -> `inj [1, M, HC, 1]`. Zero `M`-templated PSOs.
+pub fn hcSmallMSiluQuantRf(
+    down_part: mlx.mlx_array,
+    inj_part_opt: ?mlx.mlx_array,
+    hc: c_int,
+    m_rows: c_int,
+    st: mlx.mlx_stream,
+) !SmallMSiluQuantRfOut {
+    if (m_rows < 1 or hc < 1 or hc > 8) return error.TurboNaxBadShape;
+    const with_inj = inj_part_opt != null;
+    const kern = try getSmallMSiluQuantRfKernel(with_inj);
+    const is_std_shape = (hc == 4 and m_rows >= 1 and m_rows <= 128);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
+        if (g_smallm_silu_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const cfg = fast_cfg orelse blk_slow: {
+        const key = SmallMSiluQuantRfCfgKey{ .m_rows = m_rows, .hc = hc, .with_inj = with_inj };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_smallm_silu_quant_rf_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const q_sh = [_]c_int{ m_rows, 256 };
+            const s_sh = [_]c_int{m_rows};
+            const inj_sh = [_]c_int{ 1, m_rows, hc, 1 };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 1, .float32));
+            if (with_inj) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &inj_sh, 4, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_rows * 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+            try g_smallm_silu_quant_rf_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            g_smallm_silu_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+        }
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
+    };
+
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    if (with_inj) {
+        const ins = [_]mlx.mlx_array{ down_part, inj_part_opt.? };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    } else {
+        const ins = [_]mlx.mlx_array{down_part};
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    }
+
+    var out: SmallMSiluQuantRfOut = .{
+        .act_q = mlx.mlx_array_new(),
+        .act_s = mlx.mlx_array_new(),
+        .inj = .{ .ctx = null },
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.act_q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.act_s, ov, 1));
+    if (with_inj) {
+        out.inj = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.inj, ov, 2));
+    }
+    return out;
+}
+
+/// Zero-`getenv` small-M NAX up-mix (`HC_MODE == 6`, `FROM_H=1`, `BN=64`, `BM in {32, 64, 128}`, `grid_y == 1` for `M <= 128`).
+/// Reads `W_up [HC*HIDDEN, 256]` ONCE across all `M` rows with zero `M`-templated PSOs.
+pub fn hcUpMixPrefillFromHSmallM(
+    act_q: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    up_q: mlx.mlx_array,
+    up_s: mlx.mlx_array,
+    h_cur: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    inv_rms: mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    m_rows: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 64 or @rem(hidden, 64) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    const kern = try getUpMixPrefillFromHKernel();
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 128);
+    const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
+        if (g_smallm_up_fast_cfgs[@intCast(m_rows)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+    else
+        null;
+    const cfg = fast_cfg orelse blk_slow: {
+        const bm: c_int = smallMNaxBm(m_rows);
+        const bn: c_int = 64;
+        const nsg: c_int = if (bm == 32) 4 else 8;
+        const key = UpMixPrefillCfgKey{
+            .from_h = true,
+            .hc = hc,
+            .hidden = hidden,
+            .m_rows = m_rows,
+            .bm = bm,
+            .bn = bn,
+            .nsg = nsg,
+            .v2 = true,
+            .use_htile = 0,
+            .ot_rows = 16,
+            .swz = 0,
+            .swz_w_ovr = 0,
+            .up_fast = false,
+            .mt_up = 1,
+            .up_exp2 = false,
+            .up_vec4 = false,
+        };
+        _ = std.c.pthread_mutex_lock(&g_hc_mu);
+        const c_found = g_up_mix_prefill_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+            }
+            const osh = [_]c_int{ 1, m_rows, hidden };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 3, .bfloat16));
+            const nt: c_int = nsg * 32;
+            const tn: c_int = @divExact(hidden, bn);
+            const tm: c_int = @divTrunc(m_rows + bm - 1, bm);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN", bn));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_V2", 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_USE_HTILE", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_OT_ROWS", 16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ_W_OVR", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_FAST", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MT_UP", 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_EXP2", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_VEC4", 0));
+            try g_up_mix_prefill_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+        if (is_std_shape) {
+            g_smallm_up_fast_cfgs[@intCast(m_rows)].store(c_found.ctx, .release);
+        }
+        _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        break :blk_slow c_found;
+    };
+
+    var h_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_c);
+    try mlx.check(mlx.mlx_contiguous(&h_c, h_cur, false, st));
+    const ins = [_]mlx.mlx_array{ act_q, act_s, up_q, up_s, h_c, norm_w, inv_rms };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, st));
+    var mixed = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(mixed);
+    try mlx.check(mlx.mlx_vector_array_get(&mixed, ov, 0));
+    return mixed;
+}
+
+/// Full deterministic small-M (`M = 16..128`) NAX HC site:
+///   1. `hcSmallMNormQuant` (`HC_MODE == 21`, `(HC, M)` TGs)
+///   2. `hcSmallMDownSplitK` (`HC_MODE == 22`, `BN=64 x SPLIT_K=16 = 64` TGs, `W_down` read 1x)
+///   3. `hcSmallMSiluQuantRf` (`HC_MODE == 23`, `M` TGs, 1 SG/row)
+///   4. `hcUpMixPrefillFromHSmallM` (`HC_MODE == 6`, `BN=64 = 32` TGs, `W_up` read 1x)
+/// Zero `M`-templated PSOs; 0-ULP repeatable.
+pub fn hcSmallMNax(
+    h_in: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    down_q: mlx.mlx_array,
+    down_s: mlx.mlx_array,
+    up_q: mlx.mlx_array,
+    up_s: mlx.mlx_array,
+    inj_w: ?mlx.mlx_array,
+    prev_out: ?mlx.mlx_array,
+    prev_inj: ?mlx.mlx_array,
+    hc: c_int,
+    hidden: c_int,
+    n_down: c_int,
+    m_rows: c_int,
+    eps: f32,
+    st: mlx.mlx_stream,
+) !HcSmallMNaxOut {
+    if (!canUseHcSmallMNax(hc, hidden, n_down, m_rows)) return error.TurboNaxBadShape;
+    var nq = try hcSmallMNormQuant(h_in, norm_w, inj_w, prev_out, prev_inj, hc, hidden, m_rows, eps, st);
+    defer nq.deinit();
+    const down_part = try hcSmallMDownSplitK(nq.xq, nq.xs, down_q, down_s, hc * hidden, m_rows, st);
+    defer _ = mlx.mlx_array_free(down_part);
+    const injp_opt: ?mlx.mlx_array = if (nq.inj_part.ctx != null) nq.inj_part else null;
+    var sq = try hcSmallMSiluQuantRf(down_part, injp_opt, hc, m_rows, st);
+    defer sq.deinit();
+    const h_for_up = if (nq.h_next.ctx != null) nq.h_next else h_in;
+    const mixed = try hcUpMixPrefillFromHSmallM(sq.act_q, sq.act_s, up_q, up_s, h_for_up, norm_w, nq.inv_rms, hc, hidden, m_rows, st);
+    errdefer _ = mlx.mlx_array_free(mixed);
+
+    var out: HcSmallMNaxOut = .{
+        .h_next = nq.h_next,
+        .mixed = mixed,
+        .inj = sq.inj,
+    };
+    nq.h_next = .{ .ctx = null };
+    sq.inj = .{ .ctx = null };
+    return out;
+}
+
 /// 2-Launch BF16 HC Launch 1 (`HC_MODE == 9`): optional deferred `hcWrite` + per-stream RMSNorm * `norm_w`
 /// + `down_w [hc*hidden, n_down]` BF16 matmul partials -> `down_part [M, hc, n_down]` + `inj_part [M, hc, hc]`.
 pub fn bf16HcNormDown(
@@ -4345,15 +4976,24 @@ pub fn hcSiluQuantRf(
     if (m_rows < 1) return error.TurboNaxBadShape;
     const hc5_fast = hc5FastEnabled();
     const kern = try getSiluQuantRfKernel(hc5_fast);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-
-    const q_sh = [_]c_int{ m_rows, 256 };
-    const s_sh = [_]c_int{m_rows};
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &q_sh, 2, .int8));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &s_sh, 1, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, hc5GridX(m_rows, hc5_fast), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const key = SiluQuantRfCfgKey{ .m_rows = m_rows, .hc5_fast = hc5_fast };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    const cfg = g_silu_quant_rf_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+        }
+        const q_sh = [_]c_int{ m_rows, 256 };
+        const s_sh = [_]c_int{m_rows};
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 1, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, hc5GridX(m_rows, hc5_fast), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try g_silu_quant_rf_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_hc_mu);
 
     const ins = [_]mlx.mlx_array{down_out};
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);

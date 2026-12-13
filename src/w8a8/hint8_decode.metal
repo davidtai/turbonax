@@ -2224,6 +2224,14 @@ for (int q = 0; q < 4; ++q) {
 #ifndef SUM64_TG
 #define SUM64_TG 0
 #endif
+#ifndef Q2_WIDE_M
+#define Q2_WIDE_M 0
+#endif
+#ifndef WIDE_REG_W
+#define WIDE_REG_W 0
+#endif
+
+#if Q2_WIDE_M == 0
 
 constexpr int NSG = 8;
 constexpr int LPR = 8;
@@ -2626,6 +2634,659 @@ for (int m = int(sgi), slot = 0; m < BM; m += NSG, ++slot) {
   }
 }
 #endif
+
+#else // Q2_WIDE_M != 0
+
+// Single-pass wide-M (M = 17..128) Q2-G64 Pass 1 scan (runtime M = x_rot_shape[0], 0-ULP exact vs M<=16):
+//   WIDE_REG_W != 0 (K <= 2048, SUM64_TG == 1, TOP_K_P1 <= 8): outer p=0..3 loads pw_reg[4], qs_reg[4], qb_reg[4]
+//     ONCE from DRAM into 20 registers and reuses them across all M rows tiled by TM=8 (100% register weight reuse).
+//   WIDE_REG_W == 0 (K > 2048 or SUM64_TG == 0 or TOP_K_P1 > 8): outer m_base += 8, inner p=0..3 with M_SLOTS=1.
+constexpr int NSG = 8;
+constexpr int LPR = 8;
+constexpr int ROWS_SG = 32 / LPR;
+constexpr int ROWS_PASS = NSG * ROWS_SG;
+constexpr int N_PASSES = 4;
+constexpr int BN = ROWS_PASS * N_PASSES;
+constexpr int TM = 8;
+
+const int M = x_rot_shape[0];
+const int K = wq_q2_shape[1] * 4;
+const int ng64 = K / 64;
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = thread_position_in_threadgroup.x;
+const int row_in_sg = int(lane) / LPR;
+const int lk = int(lane) & (LPR - 1);
+const int tgid = int(threadgroup_position_in_grid.x);
+const int n0 = tgid * BN;
+const float softcap = as_type<float>(uint(SOFTCAP_BITS));
+const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
+
+const ushort4 q2_mask_h = ushort4(0x6400u);
+const half4 q2_bias_h = half4(1024.0h);
+#define Q2_DECODE16(u_, h0_, h1_, h2_, h3_)                                               \
+  do {                                                                                    \
+    const uint uv_ = (u_);                                                                \
+    const ushort4 a0_ = ushort4(uv_, uv_ >> 2, uv_ >> 4, uv_ >> 6) & ushort4(3u);         \
+    const ushort4 a1_ = ushort4(uv_ >> 8, uv_ >> 10, uv_ >> 12, uv_ >> 14) & ushort4(3u); \
+    const ushort4 a2_ = ushort4(uv_ >> 16, uv_ >> 18, uv_ >> 20, uv_ >> 22) & ushort4(3u); \
+    const ushort4 a3_ = ushort4(uv_ >> 24, uv_ >> 26, uv_ >> 28, uv_ >> 30) & ushort4(3u); \
+    (h0_) = as_type<half4>(a0_ | q2_mask_h) - q2_bias_h;                                  \
+    (h1_) = as_type<half4>(a1_ | q2_mask_h) - q2_bias_h;                                  \
+    (h2_) = as_type<half4>(a2_ | q2_mask_h) - q2_bias_h;                                  \
+    (h3_) = as_type<half4>(a3_ | q2_mask_h) - q2_bias_h;                                  \
+  } while (0)
+
+#if WIDE_REG_W != 0
+static_assert(WIDE_CAP >= 17 && WIDE_CAP <= 128, "WIDE_CAP");
+static_assert(TOP_K_P1 >= 1 && TOP_K_P1 <= 8, "TOP_K_P1");
+static_assert(SUM64_TG != 0, "WIDE_REG_W requires SUM64_TG");
+
+threadgroup float x_sum64[WIDE_CAP * 32];
+threadgroup float tg_v[TM * ROWS_PASS];
+threadgroup int tg_i[TM * ROWS_PASS];
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+threadgroup float run_v[WIDE_CAP];
+threadgroup int run_i[WIDE_CAP];
+#else
+threadgroup float run_v[WIDE_CAP * TOP_K_P1];
+threadgroup int run_i[WIDE_CAP * TOP_K_P1];
+#if NEED_LSE != 0
+threadgroup float run_max[WIDE_CAP];
+threadgroup float run_sum[WIDE_CAP];
+#endif
+#endif
+
+{
+  const int k_base = int(tid) * 8;
+  const int g64 = int(tid >> 3);
+  const int sub = int(tid & 7u);
+  const bool valid_k = (k_base < K);
+  for (int m = 0; m < M; ++m) {
+    float s8 = 0.0f;
+    if (valid_k) {
+      const device vec<XT, 4>* xr = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + size_t(k_base));
+      const half4 x0 = half4(xr[0]);
+      const half4 x1 = half4(xr[1]);
+      s8 = (float(x0.x) + float(x0.y) + float(x0.z) + float(x0.w))
+         + (float(x1.x) + float(x1.y) + float(x1.z) + float(x1.w));
+    }
+    s8 += simd_shuffle_xor(s8, 1);
+    s8 += simd_shuffle_xor(s8, 2);
+    s8 += simd_shuffle_xor(s8, 4);
+    if (sub == 0 && g64 < ng64) {
+      x_sum64[m * 32 + g64] = s8;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+const int tg_row32 = int(sgi) * ROWS_SG + row_in_sg;
+for (int p = 0; p < N_PASSES; ++p) {
+  const int n = n0 + p * ROWS_PASS + tg_row32;
+  const bool live_n = n < VOCAB;
+  const int n_safe = min(n, VOCAB - 1);
+
+  const device uchar* w_row = wq_q2 + size_t(n_safe) * size_t(K / 4);
+  const device half* ws_row = ws_q2 + size_t(n_safe) * size_t(ng64);
+  const device half* wb_row = wb_q2 + size_t(n_safe) * size_t(ng64);
+
+  uint4 pw_reg[4];
+  half qs_reg[4];
+  half qb_reg[4];
+#pragma clang loop unroll(full)
+  for (int it = 0; it < 4; ++it) {
+    const int g = lk + it * LPR;
+    if (g < ng64) {
+      pw_reg[it] = *(const device uint4*)(w_row + size_t(g) * 16u);
+      qs_reg[it] = ws_row[g];
+      qb_reg[it] = wb_row[g];
+    } else {
+      pw_reg[it] = uint4(0);
+      qs_reg[it] = 0.0h;
+      qb_reg[it] = 0.0h;
+    }
+  }
+
+  bool masked = false;
+  if (lk == 0 && live_n) {
+    if constexpr (HAS_MASK != 0) masked = mask[n];
+  }
+  const bool active = (lk == 0) && live_n && !masked;
+
+  for (int m_base = 0; m_base < M; m_base += TM) {
+    int m_idx[TM];
+    float acc[TM];
+#pragma clang loop unroll(full)
+    for (int ml = 0; ml < TM; ++ml) {
+      m_idx[ml] = min(m_base + ml, M - 1);
+      acc[ml] = 0.0f;
+    }
+
+#pragma clang loop unroll(full)
+    for (int it = 0; it < 4; ++it) {
+      const int g = lk + it * LPR;
+      if (g < ng64) {
+        const float qs_f = float(qs_reg[it]);
+        const float qb_f = float(qb_reg[it]);
+        const uint4 pw = pw_reg[it];
+
+        half4 h0, h1, h2, h3, h4, h5, h6, h7;
+        Q2_DECODE16(pw.x, h0, h1, h2, h3);
+        Q2_DECODE16(pw.y, h4, h5, h6, h7);
+        float d_grp[TM];
+#pragma clang loop unroll(full)
+        for (int ml = 0; ml < TM; ++ml) {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m_idx[ml]) * size_t(K) + size_t(g) * 64u);
+          half4 ha = h0 * half4(xp[0]);
+          ha = fma(h1, half4(xp[1]), ha);
+          ha = fma(h2, half4(xp[2]), ha);
+          ha = fma(h3, half4(xp[3]), ha);
+          ha = fma(h4, half4(xp[4]), ha);
+          ha = fma(h5, half4(xp[5]), ha);
+          ha = fma(h6, half4(xp[6]), ha);
+          ha = fma(h7, half4(xp[7]), ha);
+          d_grp[ml] = (float(ha.x) + float(ha.y)) + (float(ha.z) + float(ha.w));
+        }
+
+        Q2_DECODE16(pw.z, h0, h1, h2, h3);
+        Q2_DECODE16(pw.w, h4, h5, h6, h7);
+#pragma clang loop unroll(full)
+        for (int ml = 0; ml < TM; ++ml) {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m_idx[ml]) * size_t(K) + size_t(g) * 64u + 32u);
+          half4 ha = h0 * half4(xp[0]);
+          ha = fma(h1, half4(xp[1]), ha);
+          ha = fma(h2, half4(xp[2]), ha);
+          ha = fma(h3, half4(xp[3]), ha);
+          ha = fma(h4, half4(xp[4]), ha);
+          ha = fma(h5, half4(xp[5]), ha);
+          ha = fma(h6, half4(xp[6]), ha);
+          ha = fma(h7, half4(xp[7]), ha);
+          const float d = d_grp[ml] + ((float(ha.x) + float(ha.y)) + (float(ha.z) + float(ha.w)));
+          const float sx = x_sum64[m_idx[ml] * 32 + g];
+          acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));
+        }
+      }
+    }
+
+#pragma clang loop unroll(full)
+    for (int ml = 0; ml < TM; ++ml) {
+      acc[ml] += simd_shuffle_xor(acc[ml], 1);
+      acc[ml] += simd_shuffle_xor(acc[ml], 2);
+      acc[ml] += simd_shuffle_xor(acc[ml], 4);
+    }
+
+    if (lk == 0) {
+#pragma clang loop unroll(full)
+      for (int ml = 0; ml < TM; ++ml) {
+        float val = -INFINITY;
+        int idx = VOCAB;
+        if (active) {
+          const float raw_v = float(TY(acc[ml]));
+          const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+          if (metal::isfinite(cval)) {
+            val = cval;
+            idx = n;
+          }
+        }
+        tg_v[ml * ROWS_PASS + tg_row32] = val;
+        tg_i[ml * ROWS_PASS + tg_row32] = idx;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int m_sg = m_base + int(sgi);
+    if (m_sg < M) {
+      float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
+      int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+      const float pmax = simd_max(v);
+      const uint pidu = simd_min((v == pmax) ? uint(id) : 0xFFFFFFFFu);
+      if (lane == 0u) {
+        const int pid = metal::isfinite(pmax) ? int(pidu) : VOCAB;
+        if (p == 0) {
+          run_v[m_sg] = pmax;
+          run_i[m_sg] = pid;
+        } else {
+          const float prev_v = run_v[m_sg];
+          const int prev_i = run_i[m_sg];
+          if (pmax > prev_v || (pmax == prev_v && pid < prev_i)) {
+            run_v[m_sg] = pmax;
+            run_i[m_sg] = pid;
+          }
+        }
+      }
+#else
+#if NEED_LSE != 0
+      const float pmax = simd_max(v);
+      const float psum = simd_sum((metal::isfinite(v) && metal::isfinite(pmax)) ? metal::exp(v - pmax) : 0.0f);
+      if (lane == 0u) {
+        if (p == 0) {
+          run_max[m_sg] = (metal::isfinite(pmax) && psum > 0.0f) ? pmax : -INFINITY;
+          run_sum[m_sg] = (metal::isfinite(pmax) && psum > 0.0f) ? psum : 0.0f;
+        } else if (metal::isfinite(pmax) && psum > 0.0f) {
+          const float prev_m = run_max[m_sg];
+          const float prev_s = run_sum[m_sg];
+          if (prev_m == -INFINITY) {
+            run_max[m_sg] = pmax;
+            run_sum[m_sg] = psum;
+          } else if (pmax > prev_m) {
+            run_sum[m_sg] = prev_s * metal::exp(prev_m - pmax) + psum;
+            run_max[m_sg] = pmax;
+          } else {
+            run_sum[m_sg] = prev_s + psum * metal::exp(pmax - prev_m);
+          }
+        }
+      }
+#endif
+      const int run_base = m_sg * TOP_K_P1;
+      if (p == 0) {
+#pragma clang loop unroll(full)
+        for (int r = 0; r < TOP_K_P1; ++r) {
+          const float best = simd_max(v);
+          const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
+          const uint win = simd_min((v == best && uint(id) == best_idu) ? lane : 64u);
+          if (lane == 0u) {
+            run_v[run_base + r] = best;
+            run_i[run_base + r] = metal::isfinite(best) ? int(best_idu) : VOCAB;
+          }
+          if (lane == win) {
+            v = -INFINITY;
+            id = VOCAB;
+          }
+        }
+      } else {
+        const float thresh_v = run_v[run_base + (TOP_K_P1 - 1)];
+        const int thresh_i = run_i[run_base + (TOP_K_P1 - 1)];
+        const float pass_max = simd_max(v);
+        const uint pass_idu = simd_min((v == pass_max) ? uint(id) : 0xFFFFFFFFu);
+        if (pass_max > thresh_v || (pass_max == thresh_v && pass_idu < uint(thresh_i))) {
+          float mv = -INFINITY;
+          int mi = VOCAB;
+          if (lane < uint(TOP_K_P1)) {
+            mv = run_v[run_base + int(lane)];
+            mi = run_i[run_base + int(lane)];
+          }
+#pragma clang loop unroll(full)
+          for (int r = 0; r < TOP_K_P1; ++r) {
+            const float best = simd_max(v);
+            const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
+            const uint win = simd_min((v == best && uint(id) == best_idu) ? lane : 64u);
+            if (lane == uint(TOP_K_P1 + r)) {
+              mv = best;
+              mi = metal::isfinite(best) ? int(best_idu) : VOCAB;
+            }
+            if (lane == win) {
+              v = -INFINITY;
+              id = VOCAB;
+            }
+          }
+#pragma clang loop unroll(full)
+          for (int r = 0; r < TOP_K_P1; ++r) {
+            const float best = simd_max(mv);
+            const uint best_idu = simd_min((mv == best) ? uint(mi) : 0xFFFFFFFFu);
+            const uint win = simd_min((mv == best && uint(mi) == best_idu) ? lane : 64u);
+            if (lane == 0u) {
+              run_v[run_base + r] = best;
+              run_i[run_base + r] = metal::isfinite(best) ? int(best_idu) : VOCAB;
+            }
+            if (lane == win) {
+              mv = -INFINITY;
+              mi = VOCAB;
+            }
+          }
+        }
+      }
+#endif
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+for (int m = int(sgi); m < M; m += NSG) {
+  const size_t ms_idx = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+  if (lane == 0u) {
+    out_v[ms_idx] = run_v[m];
+    out_i[ms_idx] = run_i[m];
+  }
+#else
+#if NEED_LSE != 0
+  if (lane == 0u) {
+    out_max[ms_idx] = run_max[m];
+    out_sum[ms_idx] = run_sum[m];
+  }
+#endif
+  if (lane < uint(TOP_K_P1)) {
+    const size_t base_k = ms_idx * size_t(TOP_K_P1);
+    out_v[base_k + size_t(lane)] = run_v[m * TOP_K_P1 + int(lane)];
+    out_i[base_k + size_t(lane)] = run_i[m * TOP_K_P1 + int(lane)];
+  }
+#endif
+}
+
+#else // WIDE_REG_W == 0
+static_assert(TOP_K_P1 >= 1 && TOP_K_P1 <= 32, "TOP_K_P1");
+
+#if SUM64_TG != 0
+threadgroup float x_sum64[TM * 32];
+#endif
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+threadgroup float tg_v[TM * NSG];
+threadgroup int tg_i[TM * NSG];
+#else
+threadgroup float tg_v[TM * ROWS_PASS];
+threadgroup int tg_i[TM * ROWS_PASS];
+#endif
+
+for (int m_base = 0; m_base < M; m_base += TM) {
+  int m_idx[TM];
+#pragma clang loop unroll(full)
+  for (int ml = 0; ml < TM; ++ml) {
+    m_idx[ml] = min(m_base + ml, M - 1);
+  }
+
+#if SUM64_TG != 0
+  {
+    const int k_base = int(tid) * 8;
+    const int g64 = int(tid >> 3);
+    const int sub = int(tid & 7u);
+    const bool valid_k = (k_base < K);
+#pragma clang loop unroll(full)
+    for (int ml = 0; ml < TM; ++ml) {
+      float s8 = 0.0f;
+      if (valid_k) {
+        const device vec<XT, 4>* xr = (const device vec<XT, 4>*)(x_rot + size_t(m_idx[ml]) * size_t(K) + size_t(k_base));
+        const half4 x0 = half4(xr[0]);
+        const half4 x1 = half4(xr[1]);
+        s8 = (float(x0.x) + float(x0.y) + float(x0.z) + float(x0.w))
+           + (float(x1.x) + float(x1.y) + float(x1.z) + float(x1.w));
+      }
+      s8 += simd_shuffle_xor(s8, 1);
+      s8 += simd_shuffle_xor(s8, 2);
+      s8 += simd_shuffle_xor(s8, 4);
+      if (sub == 0 && g64 < ng64) {
+        x_sum64[ml * 32 + g64] = s8;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#endif
+
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+  float best_v[TM];
+  int best_i[TM];
+#pragma clang loop unroll(full)
+  for (int ml = 0; ml < TM; ++ml) {
+    best_v[ml] = -INFINITY;
+    best_i[ml] = VOCAB;
+  }
+#else
+#if NEED_LSE != 0
+  float acc_max = -INFINITY;
+  float acc_sum = 0.0f;
+#endif
+  float top_v = -INFINITY;
+  int top_i = VOCAB;
+#endif
+
+  for (int p = 0; p < N_PASSES; ++p) {
+    const int n = n0 + p * ROWS_PASS + int(sgi) * ROWS_SG + row_in_sg;
+    const bool live_n = n < VOCAB;
+    const int n_safe = min(n, VOCAB - 1);
+
+    const device uchar* w_row = wq_q2 + size_t(n_safe) * size_t(K / 4);
+    const device half* ws_row = ws_q2 + size_t(n_safe) * size_t(ng64);
+    const device half* wb_row = wb_q2 + size_t(n_safe) * size_t(ng64);
+
+    float acc[TM];
+#pragma clang loop unroll(full)
+    for (int ml = 0; ml < TM; ++ml) acc[ml] = 0.0f;
+
+    if (lk < ng64) {
+      uint4 pw_cur = *(const device uint4*)(w_row + size_t(lk) * 16u);
+      half qs_cur = ws_row[lk];
+      half qb_cur = wb_row[lk];
+      for (int g = lk; g < ng64; g += LPR) {
+        uint4 pw_nxt = uint4(0);
+        half qs_nxt = 0.0h;
+        half qb_nxt = 0.0h;
+        const int g_nxt = g + LPR;
+        if (g_nxt < ng64) {
+          pw_nxt = *(const device uint4*)(w_row + size_t(g_nxt) * 16u);
+          qs_nxt = ws_row[g_nxt];
+          qb_nxt = wb_row[g_nxt];
+        }
+        const float qs_f = float(qs_cur);
+        const float qb_f = float(qb_cur);
+
+        half4 h0, h1, h2, h3, h4, h5, h6, h7;
+        Q2_DECODE16(pw_cur.x, h0, h1, h2, h3);
+        Q2_DECODE16(pw_cur.y, h4, h5, h6, h7);
+        float d_grp[TM];
+#if SUM64_TG == 0
+        float s_grp[TM];
+#endif
+#pragma clang loop unroll(full)
+        for (int ml = 0; ml < TM; ++ml) {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m_idx[ml]) * size_t(K) + size_t(g) * 64u);
+          const half4 x0 = half4(xp[0]); const half4 x1 = half4(xp[1]); const half4 x2 = half4(xp[2]); const half4 x3 = half4(xp[3]);
+          const half4 x4 = half4(xp[4]); const half4 x5 = half4(xp[5]); const half4 x6 = half4(xp[6]); const half4 x7 = half4(xp[7]);
+          half4 ha = h0 * x0;
+          ha = fma(h1, x1, ha);
+          ha = fma(h2, x2, ha);
+          ha = fma(h3, x3, ha);
+          ha = fma(h4, x4, ha);
+          ha = fma(h5, x5, ha);
+          ha = fma(h6, x6, ha);
+          ha = fma(h7, x7, ha);
+          d_grp[ml] = (float(ha.x) + float(ha.y)) + (float(ha.z) + float(ha.w));
+#if SUM64_TG == 0
+          const half4 xs = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+          s_grp[ml] = (float(xs.x) + float(xs.y)) + (float(xs.z) + float(xs.w));
+#endif
+        }
+
+        Q2_DECODE16(pw_cur.z, h0, h1, h2, h3);
+        Q2_DECODE16(pw_cur.w, h4, h5, h6, h7);
+#pragma clang loop unroll(full)
+        for (int ml = 0; ml < TM; ++ml) {
+          const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m_idx[ml]) * size_t(K) + size_t(g) * 64u + 32u);
+          const half4 x0 = half4(xp[0]); const half4 x1 = half4(xp[1]); const half4 x2 = half4(xp[2]); const half4 x3 = half4(xp[3]);
+          const half4 x4 = half4(xp[4]); const half4 x5 = half4(xp[5]); const half4 x6 = half4(xp[6]); const half4 x7 = half4(xp[7]);
+          half4 ha = h0 * x0;
+          ha = fma(h1, x1, ha);
+          ha = fma(h2, x2, ha);
+          ha = fma(h3, x3, ha);
+          ha = fma(h4, x4, ha);
+          ha = fma(h5, x5, ha);
+          ha = fma(h6, x6, ha);
+          ha = fma(h7, x7, ha);
+          const float d = d_grp[ml] + ((float(ha.x) + float(ha.y)) + (float(ha.z) + float(ha.w)));
+#if SUM64_TG != 0
+          const float sx = x_sum64[ml * 32 + g];
+#else
+          const half4 xs = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+          const float sx = s_grp[ml] + ((float(xs.x) + float(xs.y)) + (float(xs.z) + float(xs.w)));
+#endif
+          acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));
+        }
+
+        pw_cur = pw_nxt;
+        qs_cur = qs_nxt;
+        qb_cur = qb_nxt;
+      }
+    }
+
+#pragma clang loop unroll(full)
+    for (int ml = 0; ml < TM; ++ml) {
+      acc[ml] += simd_shuffle_xor(acc[ml], 1);
+      acc[ml] += simd_shuffle_xor(acc[ml], 2);
+      acc[ml] += simd_shuffle_xor(acc[ml], 4);
+    }
+
+    bool masked = false;
+    if (lk == 0 && live_n) {
+      if constexpr (HAS_MASK != 0) masked = mask[n];
+    }
+    const bool active = (lk == 0) && live_n && !masked;
+
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+    if (lk == 0) {
+#pragma clang loop unroll(full)
+      for (int ml = 0; ml < TM; ++ml) {
+        if (active) {
+          const float raw_v = float(TY(acc[ml]));
+          const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+          if (metal::isfinite(cval)) {
+            if (cval > best_v[ml] || (cval == best_v[ml] && n < best_i[ml])) {
+              best_v[ml] = cval;
+              best_i[ml] = n;
+            }
+          }
+        }
+      }
+    }
+#else
+    const int tg_row32 = int(sgi) * ROWS_SG + row_in_sg;
+    if (lk == 0) {
+#pragma clang loop unroll(full)
+      for (int ml = 0; ml < TM; ++ml) {
+        float val = -INFINITY;
+        int idx = VOCAB;
+        if (active) {
+          const float raw_v = float(TY(acc[ml]));
+          const float cval = (SOFTCAP_BITS != 0) ? (softcap * precise::tanh(raw_v * inv_softcap)) : raw_v;
+          if (metal::isfinite(cval)) {
+            val = cval;
+            idx = n;
+          }
+        }
+        tg_v[ml * ROWS_PASS + tg_row32] = val;
+        tg_i[ml * ROWS_PASS + tg_row32] = idx;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int m_sg = m_base + int(sgi);
+    if (m_sg < M) {
+      float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
+      int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
+#if NEED_LSE != 0
+      const float pmax = simd_max(v);
+      const float psum = simd_sum((metal::isfinite(v) && metal::isfinite(pmax)) ? metal::exp(v - pmax) : 0.0f);
+      if (metal::isfinite(pmax) && psum > 0.0f) {
+        if (acc_max == -INFINITY) {
+          acc_max = pmax;
+          acc_sum = psum;
+        } else if (pmax > acc_max) {
+          acc_sum = acc_sum * metal::exp(acc_max - pmax) + psum;
+          acc_max = pmax;
+        } else {
+          acc_sum += psum * metal::exp(pmax - acc_max);
+        }
+      }
+#endif
+      if (p == 0) {
+        for (uint kb = 2u; kb <= 32u; kb <<= 1) {
+          for (uint jb = kb >> 1; jb > 0u; jb >>= 1) {
+            const float ov = simd_shuffle_xor(v, ushort(jb));
+            const int oi = simd_shuffle_xor(id, ushort(jb));
+            const bool want_hi = ((lane & kb) == 0u) ^ ((lane & jb) != 0u);
+            const bool o_gt = (ov > v) || (ov == v && oi < id);
+            if (o_gt == want_hi) { v = ov; id = oi; }
+          }
+        }
+        top_v = v;
+        top_i = id;
+      } else {
+        for (uint kb = 2u; kb <= 32u; kb <<= 1) {
+          for (uint jb = kb >> 1; jb > 0u; jb >>= 1) {
+            const float ov = simd_shuffle_xor(v, ushort(jb));
+            const int oi = simd_shuffle_xor(id, ushort(jb));
+            const bool want_hi = ((lane & kb) != 0u) ^ ((lane & jb) != 0u);
+            const bool o_gt = (ov > v) || (ov == v && oi < id);
+            if (o_gt == want_hi) { v = ov; id = oi; }
+          }
+        }
+        float mv = top_v;
+        int mi = top_i;
+        if (v > mv || (v == mv && id < mi)) { mv = v; mi = id; }
+        for (uint jb = 16u; jb > 0u; jb >>= 1) {
+          const float ov = simd_shuffle_xor(mv, ushort(jb));
+          const int oi = simd_shuffle_xor(mi, ushort(jb));
+          const bool want_hi = ((lane & jb) == 0u);
+          const bool o_gt = (ov > mv) || (ov == mv && oi < mi);
+          if (o_gt == want_hi) { mv = ov; mi = oi; }
+        }
+        top_v = mv;
+        top_i = mi;
+      }
+    }
+    if (p + 1 < N_PASSES) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#endif
+  }
+
+#if NEED_LSE == 0 && TOP_K_P1_IS_1 != 0
+#pragma clang loop unroll(full)
+  for (int ml = 0; ml < TM; ++ml) {
+    float bv = best_v[ml];
+    int bi = best_i[ml];
+    const float ov8 = simd_shuffle_xor(bv, 8);
+    const int oi8 = simd_shuffle_xor(bi, 8);
+    if (ov8 > bv || (ov8 == bv && oi8 < bi)) { bv = ov8; bi = oi8; }
+    const float ov16 = simd_shuffle_xor(bv, 16);
+    const int oi16 = simd_shuffle_xor(bi, 16);
+    if (ov16 > bv || (ov16 == bv && oi16 < bi)) { bv = ov16; bi = oi16; }
+    if (lane == 0u) {
+      tg_v[ml * NSG + int(sgi)] = bv;
+      tg_i[ml * NSG + int(sgi)] = bi;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int m_sg = m_base + int(sgi);
+  if (m_sg < M) {
+    float bv = (lane < uint(NSG)) ? tg_v[int(sgi) * NSG + int(lane)] : -INFINITY;
+    int bi = (lane < uint(NSG)) ? tg_i[int(sgi) * NSG + int(lane)] : VOCAB;
+#pragma clang loop unroll(full)
+    for (ushort off = 1u; off < ushort(NSG); off <<= 1) {
+      const float ov = simd_shuffle_xor(bv, off);
+      const int oi = simd_shuffle_xor(bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) {
+      const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
+      out_v[ms_idx] = bv;
+      out_i[ms_idx] = metal::isfinite(bv) ? bi : VOCAB;
+    }
+  }
+#else
+  const int m_sg = m_base + int(sgi);
+  if (m_sg < M) {
+    const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
+#if NEED_LSE != 0
+    if (lane == 0u) {
+      out_max[ms_idx] = acc_max;
+      out_sum[ms_idx] = acc_sum;
+    }
+#endif
+    if (lane < uint(TOP_K_P1)) {
+      const size_t base_k = ms_idx * size_t(TOP_K_P1);
+      const float bv = top_v;
+      out_v[base_k + size_t(lane)] = bv;
+      out_i[base_k + size_t(lane)] = metal::isfinite(bv) ? top_i : VOCAB;
+    }
+  }
+#endif
+  if (m_base + TM < M) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#endif // WIDE_REG_W
+#undef Q2_DECODE16
+#endif // Q2_WIDE_M
 
 #elif HINT8_STEP == 16
 

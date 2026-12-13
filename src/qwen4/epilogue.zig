@@ -179,6 +179,15 @@ const RmsNormRotCfgKey = struct {
     nw_dt: mlx.mlx_dtype,
     rot_dt: mlx.mlx_dtype,
 };
+const GdnCommitBatchCfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+};
 var g_gdn_epi_cfgs: std.AutoHashMapUnmanaged(GdnEpiCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_epi_quant_cfgs: std.AutoHashMapUnmanaged(GdnEpiQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_attn_epi_cfgs: std.AutoHashMapUnmanaged(AttnEpiCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -193,6 +202,7 @@ var g_gdn_verify_tree_norm_gate_rot_cfgs: std.AutoHashMapUnmanaged(GdnVerifyTree
 var g_gdn_verify_1disp_cfgs: std.AutoHashMapUnmanaged(GdnVerify1DispCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_attn_prep_cfgs: std.AutoHashMapUnmanaged(AttnPrepCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_rms_norm_rot_cfgs: std.AutoHashMapUnmanaged(RmsNormRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gdn_commit_batch_cfgs: std.AutoHashMapUnmanaged(GdnCommitBatchCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var gdn_epi_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var attn_epi_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_epi_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -207,6 +217,32 @@ var gdn_verify_tree_norm_gate_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_1disp_kernels: [8]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null, null, null };
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub const GdnCommitBatchOut = struct {
+    next_conv: mlx.mlx_array, // [B, 3, C]
+    next_state: mlx.mlx_array, // [B, HV, DV, DK]
+
+    pub fn deinit(self: *GdnCommitBatchOut) void {
+        if (self.next_conv.ctx != null) _ = mlx.mlx_array_free(self.next_conv);
+        if (self.next_state.ctx != null) _ = mlx.mlx_array_free(self.next_state);
+        self.* = .{ .next_conv = .{ .ctx = null }, .next_state = .{ .ctx = null } };
+    }
+};
+
+fn getGdnCommitBatchKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (gdn_commit_batch_kernel) |k| return k;
+    const k = try buildKernel(
+        "tnx_gdn_commit_batch",
+        &.{ "state_root", "state_final", "pk", "pv", "pg", "conv_in", "path_lens" },
+        &.{ "next_conv", "next_state" },
+        "#define EPI_MODE 14\n",
+    );
+    gdn_commit_batch_kernel = k;
+    return k;
+}
 
 pub const QuantI8 = struct {
     q: mlx.mlx_array,
@@ -475,7 +511,7 @@ pub fn gdnNormGateRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 64 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    if (m_rows < 1 or m_rows > 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     const y_dt = mlx.mlx_array_dtype(y);
     const z_dt = mlx.mlx_array_dtype(z_buf);
@@ -539,7 +575,7 @@ pub fn attnGateMulRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 64 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
+    if (m_rows < 1 or m_rows > 128 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     const a_dt = mlx.mlx_array_dtype(attn_out);
@@ -567,7 +603,6 @@ pub fn attnGateMulRot(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "QT", q_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_COUNT", h_count));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_ROWS", m_rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_STRIDE", q_stride));
         try g_attn_epi_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
@@ -878,7 +913,7 @@ pub fn gdnRotAndAb(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !GdnRotAbOut {
-    if (m_rows < 1 or m_rows > 64 or k_dim < 256 or k_dim > 4096 or @rem(k_dim, 256) != 0 or hv < 8 or @rem(hv, 8) != 0) {
+    if (m_rows < 1 or m_rows > 128 or k_dim < 256 or k_dim > 4096 or @rem(k_dim, 256) != 0 or hv < 8 or @rem(hv, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     if (rot_dt != .bfloat16 and rot_dt != .float32) return error.TurboNaxBadShape;
@@ -2745,7 +2780,7 @@ fn attnPrepFromJoinedImpl(
 ) !AttnPrepOut {
     const with_idx_q = idx_q_norm_opt != null;
     if (!mlx.streamIsGpu(st)) return error.TurboNaxBadShape;
-    if (seq < 1 or seq > 64 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
+    if (seq < 1 or seq > 128 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
     if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return error.TurboNaxBadShape;
     if (with_kraw and (n_idx < 0 or idx_hd < 1)) return error.TurboNaxBadShape;
     if (with_idx_q and (n_idx < 1 or idx_hd != 128 or rd > idx_hd)) return error.TurboNaxBadShape;
@@ -2880,6 +2915,102 @@ fn attnPrepFromJoinedImpl(
     return out;
 }
 
+/// Single-dispatch batched GDN commit (`EPI_MODE == 14`, `batch = 1..16`, `t_len = 2..16`):
+/// produces updated `(next_conv [B, 3, C], next_state [B, HV, DV, DK])` for heterogeneous per-lane accepted lengths
+/// `path_lens [B] i32` (`1..TL`) in one launch (0-ULP bit-exact vs `EPI_MODE == 11`, zero PSO recompile across B/TL).
+pub fn gdnCommitBatch(
+    state_root: mlx.mlx_array, // [B, HV, 128, 128]
+    state_final: mlx.mlx_array, // [B, HV, 128, 128]
+    pk: mlx.mlx_array, // [B, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [B, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [B, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [B, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0 or hk < 1 or @rem(hv, hk) != 0) return error.TurboNaxBadShape;
+    const dt = mlx.mlx_array_dtype(conv_in);
+    const st_dt = mlx.mlx_array_dtype(state_root);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    if (st_dt != .float32 and st_dt != .bfloat16 and st_dt != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(state_final) != st_dt) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
+
+    const pk_sh = mlx.getShape(pk);
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 16 or pk_sh[1] < 2 or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const batch = pk_sh[0];
+    const t_len = pk_sh[1];
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const sr_sh = mlx.getShape(state_root);
+    const sf_sh = mlx.getShape(state_final);
+    const ci_sh = mlx.getShape(conv_in);
+    const pl_sh = mlx.getShape(path_lens);
+    if (sr_sh.len != 4 or sr_sh[0] != batch or sr_sh[1] != hv or sr_sh[2] != dv or sr_sh[3] != dk) return error.TurboNaxBadShape;
+    if (sf_sh.len != 4 or sf_sh[0] != batch or sf_sh[1] != hv or sf_sh[2] != dv or sf_sh[3] != dk) return error.TurboNaxBadShape;
+    if (ci_sh.len != 3 or ci_sh[0] != batch or ci_sh[1] != 3 + t_len or ci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (pl_sh.len != 1 or pl_sh[0] != batch) return error.TurboNaxBadShape;
+
+    const kern = try getGdnCommitBatchKernel();
+    const key = GdnCommitBatchCfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = batch,
+        .dt = dt,
+        .st = st_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_commit_batch_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    const ins = [_]mlx.mlx_array{ state_root, state_final, pk, pv, pg, conv_in, path_lens };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = GdnCommitBatchOut{
+        .next_conv = mlx.mlx_array_new(),
+        .next_state = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_conv, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_state, ov, 1));
+    return out;
+}
+
 /// Fused Q/K RMSNorm+RoPE + V transpose (+ optional k_raw extract) directly from `joined_qkvi` output `[1, S, J_STRIDE]` or `[S, J_STRIDE]`.
 pub fn attnPrepFromJoined(
     j_all: mlx.mlx_array,
@@ -2930,7 +3061,7 @@ pub fn rmsNormRotH256(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 64) return error.TurboNaxBadShape;
+    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 128) return error.TurboNaxBadShape;
     if (norm_dim < 256 or norm_dim > 8192 or @rem(norm_dim, 256) != 0) return error.TurboNaxBadShape;
     if (row_dim < 256 or @rem(row_dim, 256) != 0 or @rem(norm_dim, row_dim) != 0) return error.TurboNaxBadShape;
     const x_dt = mlx.mlx_array_dtype(x);
@@ -4448,7 +4579,8 @@ fn runGdnVerifyTreeParityTests(st: mlx.mlx_stream) !void {
     try checkGdnVerifyTreeFusedAbParity(&lin3, true, 100, 0x7E01, st);
     try checkGdnVerifyBatch1DispParity(16, 3, 0x7F01, st); // M=48
     try checkGdnVerifyBatch1DispParity(16, 4, 0x7F02, st); // M=64
-    std.debug.print("gpu-nax epilogue: gdnVerifyTreeStrided + gdnVerifyTreeFusedAb + Superfuse + 1-Dispatch (incl B=16 M=48,64 + 8x det) -> ok\n", .{});
+    try checkGdnVerifyBatch1DispParity(16, 5, 0x7F03, st); // M=80
+    std.debug.print("gpu-nax epilogue: gdnVerifyTreeStrided + gdnVerifyTreeFusedAb + Superfuse + 1-Dispatch + gdnCommitBatch (incl B=16 M=48,64,80 + 8x det) -> ok\n", .{});
 }
 
 fn checkGdnVerifyBatch1DispParity(batch: c_int, t_len: c_int, seed: u64, st: mlx.mlx_stream) !void {
@@ -4629,6 +4761,63 @@ fn checkGdnVerifyBatch1DispParity(batch: c_int, t_len: c_int, seed: u64, st: mlx
             try mlx.check(mlx.mlx_slice(&cin14, bat_rfin.conv_input, &[_]c_int{ bi_i, 1, 0 }, 3, &[_]c_int{ bi_i + 1, 4, c_dim }, 3, &st3_r, 3, st));
             try evalArrayF32(cin14, c_len_r, ci_sl, st);
             for (co_ref, ci_sl) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+        }
+
+        // Verify 1-dispatch gdnCommitBatch (EPI_MODE == 14) with heterogeneous path_lens in 1..t_len (0-ULP bit-exact).
+        var pl_host: [16]i32 = @splat(1);
+        for (0..b_u) |bi_p| pl_host[bi_p] = @intCast((bi_p % t_u) + 1);
+        const pl_arr = mlx.mlx_array_new_data(&pl_host, &[_]c_int{batch}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pl_arr);
+        var cb_out = try gdnCommitBatch(
+            bat_rfin.state_root,
+            bat_rfin.state_out,
+            bat_rfin.k,
+            bat_rfin.v,
+            bat_rfin.gb,
+            bat_rfin.conv_input,
+            pl_arr,
+            hk,
+            hv,
+            dk,
+            dv,
+            st,
+        );
+        defer cb_out.deinit();
+        const cb_st = try alloc.alloc(f32, b_u * st_len_r);
+        defer alloc.free(cb_st);
+        const cb_cv = try alloc.alloc(f32, b_u * c_len_r);
+        defer alloc.free(cb_cv);
+        try evalArrayF32(cb_out.next_state, b_u * st_len_r, cb_st, st);
+        try evalArrayF32(cb_out.next_conv, b_u * c_len_r, cb_cv, st);
+        for (0..@min(b_u, t_u + 2)) |bi_c| {
+            const bi_i: c_int = @intCast(bi_c);
+            const lk: c_int = pl_host[bi_c];
+            const beg_c: c_int = bi_i * t_len;
+            var jl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(jl);
+            try mlx.check(mlx.mlx_slice(&jl, j_arr, &[_]c_int{ 0, beg_c, 0 }, 3, &[_]c_int{ 1, beg_c + lk, qs_r }, 3, &st3_r, 3, st));
+            var xl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xl);
+            try mlx.check(mlx.mlx_slice(&xl, x_arr, &[_]c_int{ 0, beg_c, 0 }, 3, &[_]c_int{ 1, beg_c + lk, k_dim }, 3, &st3_r, 3, st));
+            var csl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(csl);
+            try mlx.check(mlx.mlx_slice(&csl, cs_arr, &[_]c_int{ bi_i, 0, 0 }, 3, &[_]c_int{ bi_i + 1, 3, c_dim }, 3, &st3_r, 3, st));
+            var ssml = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ssml);
+            try mlx.check(mlx.mlx_slice(&ssml, ssm_arr, &[_]c_int{ bi_i, 0, 0, 0 }, 4, &[_]c_int{ bi_i + 1, hv, dv, dk }, 4, &st4_r, 4, st));
+
+            var ref_sl = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                jl, xl, w_arr, csl, ssml, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, 1, lk, .bfloat16, st,
+            );
+            defer ref_sl.deinit();
+            try evalArrayF32(ref_sl.state_out, st_len_r, sr_ref, st);
+            try evalArrayF32(ref_sl.conv_out, c_len_r, co_ref, st);
+            for (sr_ref, cb_st[bi_c * st_len_r ..][0..st_len_r]) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+            for (co_ref, cb_cv[bi_c * c_len_r ..][0..c_len_r]) |rv, gv| {
                 if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
             }
         }
