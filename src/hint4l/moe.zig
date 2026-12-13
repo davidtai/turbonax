@@ -758,7 +758,7 @@ const RoutePairH4CfgKey = struct { max_tiles: c_int };
 const RouteQuadH4CfgKey = struct { max_quad: c_int, max_tiles: c_int };
 const Stage1PairMH4CfgKey = struct { total_pairs: c_int, max_ptiles: c_int, inter: c_int, k: c_int, is_mapped: bool, gs: c_int, n_lut: u32, s1_mode: u8 };
 const Stage2PairMH4CfgKey = struct { m_rows: c_int, max_ptiles: c_int, k_out: c_int, inter: c_int, topk: c_int, gs: c_int, n_lut: u32, det_mode: u8 };
-const Stage2H4DetI32FinCfgKey = struct { m_rows: c_int, k_out: c_int, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int, tg_x: c_int, tg_y: c_int, with_shared: bool };
+const Stage2H4DetI32FinCfgKey = struct { m_rows: c_int, k_out: c_int, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int, tg_x: c_int, tg_y: c_int, shared_mode: u8 };
 const GemvH4SharedCfgKey = struct { m_rows: c_int, n: c_int, k: c_int, topk: c_int, gs: c_int, n_lut: u32, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2H4InlineSharedCfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, gs: c_int, n_lut: u32, inline_act_rot: u8, act_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const GemvH4S1FastCfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, fast_mode: u8, sgs: c_int, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
@@ -813,6 +813,10 @@ const NaxV2S1CfgKey = struct { total_pairs: c_int, inter: c_int, k: c_int, topk:
 var g_nax_v2_s1_cfgs: std.AutoHashMapUnmanaged(NaxV2S1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const NaxV2S2CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, max_tiles: c_int, apply_score: bool, out_dt: mlx.mlx_dtype };
 var g_nax_v2_s2_cfgs: std.AutoHashMapUnmanaged(NaxV2S2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+const InlineI8NaxS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, is_mapped: bool, fast_silu: bool, tile_pair: c_int };
+var g_inline_i8_nax_s1_cfgs: std.AutoHashMapUnmanaged(InlineI8NaxS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+const InlineI8NaxS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, tile_pair: c_int, bn_tile: c_int, sc_dt: mlx.mlx_dtype, ord_dt: mlx.mlx_dtype };
+var g_inline_i8_nax_s2_cfgs: std.AutoHashMapUnmanaged(InlineI8NaxS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var unpack_kernel: [2][2][13]?mlx.mlx_fast_metal_kernel = .{
     .{ @splat(null), @splat(null) },
     .{ @splat(null), @splat(null) },
@@ -853,6 +857,7 @@ var stage2_det5_inline_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det5_inline_quad_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_fin_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_det_i32_fin_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var stage2_det_i32_fin_shared_add_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -866,6 +871,8 @@ var hot_s2_ws_bf16_pure_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_nax_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_v2_s1_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_v2_s2_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var inline_i8_nax_s1_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var inline_i8_nax_s2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var grouped_s1_swrot_reglut_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var grouped_s2_reglut_det5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reuse_logged = std.atomic.Value(bool).init(false);
@@ -1157,7 +1164,7 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compact = @import("../mode_source.zig").forKernel(MOE_SRC, hdr, "HINT4_MOE_MODE", "28");
+    const compact = @import("../mode_source.zig").forKernel(MOE_SRC, hdr, "HINT4_MOE_MODE", "30");
     defer if (compact) |buf| std.heap.c_allocator.free(buf);
     const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else MOE_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
@@ -1909,10 +1916,22 @@ fn finalizeHint4lDet5(
     );
 }
 
-fn getStage2DetI32FinKernel(with_shared: bool) !mlx.mlx_fast_metal_kernel {
+fn getStage2DetI32FinKernel(shared_mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (with_shared) {
+    if (shared_mode == 2) {
+        if (stage2_det_i32_fin_shared_add_kernel) |k| return k;
+        const k = try buildKernel(
+            "hint4l_moe_det_i32_fin_dual_shared_add",
+            &.{ "Y_ACC", "Y_HI", "Y_OVF", "SHARED" },
+            &.{"Y"},
+            "#define HINT4_MOE_MODE 14\n#define WITH_SHARED 2\n",
+            false,
+        );
+        stage2_det_i32_fin_shared_add_kernel = k;
+        return k;
+    }
+    if (shared_mode == 1) {
         if (stage2_det_i32_fin_shared_kernel) |k| return k;
         const k = try buildKernel(
             "hint4l_moe_det_i32_fin_dual_shared",
@@ -1959,13 +1978,13 @@ fn finalizeHint4lDetI32WithShared(
     out_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const with_shared = shared_down_opt != null and gate_opt != null;
-    const sh_dt: mlx.mlx_dtype = if (with_shared) mlx.mlx_array_dtype(shared_down_opt.?) else .bfloat16;
+    const shared_mode: u8 = if (shared_down_opt != null and gate_opt != null) 1 else if (shared_down_opt != null) 2 else 0;
+    const sh_dt: mlx.mlx_dtype = if (shared_mode != 0) mlx.mlx_array_dtype(shared_down_opt.?) else .bfloat16;
     const vec_w: c_int = if (@rem(k_out, 8) == 0 and @divExact(k_out, 8) >= 32) 8 else if (@rem(k_out, 4) == 0) 4 else 1;
     const c_tot = @divExact(k_out, vec_w);
     const tg_x: c_int = @min(@as(c_int, 256), c_tot);
     const tg_y: c_int = if (tg_x <= 32) 4 else if (tg_x == 64) 2 else 1;
-    const kern = try getStage2DetI32FinKernel(with_shared);
+    const kern = try getStage2DetI32FinKernel(shared_mode);
     const key = Stage2H4DetI32FinCfgKey{
         .m_rows = m_rows,
         .k_out = k_out,
@@ -1974,7 +1993,7 @@ fn finalizeHint4lDetI32WithShared(
         .vec_w = vec_w,
         .tg_x = tg_x,
         .tg_y = tg_y,
-        .with_shared = with_shared,
+        .shared_mode = shared_mode,
     };
     _ = std.c.pthread_mutex_lock(&g_mu);
     const kcfg = g_s2_h4_fin_cfgs.get(key) orelse blk_cfg: {
@@ -1990,7 +2009,7 @@ fn finalizeHint4lDetI32WithShared(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, grid_y, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, tg_y, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OUT_T", out_dt));
-        if (with_shared) {
+        if (shared_mode != 0) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SH_T", sh_dt));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_ROWS", m_rows));
@@ -2003,7 +2022,7 @@ fn finalizeHint4lDetI32WithShared(
 
     var gate_1d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_1d);
-    if (with_shared) {
+    if (shared_mode == 1) {
         const gsh = mlx.getShape(gate_opt.?);
         if (gsh.len == 1 and gsh[0] == m_rows) {
             try mlx.check(mlx.mlx_array_set(&gate_1d, gate_opt.?));
@@ -2017,10 +2036,13 @@ fn finalizeHint4lDetI32WithShared(
     ins_buf[1] = y_hi;
     ins_buf[2] = y_ovf;
     var n_ins: usize = 3;
-    if (with_shared) {
+    if (shared_mode == 1) {
         ins_buf[3] = shared_down_opt.?;
         ins_buf[4] = gate_1d;
         n_ins = 5;
+    } else if (shared_mode == 2) {
+        ins_buf[3] = shared_down_opt.?;
+        n_ins = 4;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -2237,6 +2259,36 @@ fn getNaxV2S2Kernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     nax_v2_s2_kernel = k;
+    return k;
+}
+
+fn getInlineI8NaxS1Kernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (inline_i8_nax_s1_kernel) |k| return k;
+    const k = try buildKernel(
+        "hint4l_moe_inline_i8_nax_s1_swiglu",
+        &.{ "XQ", "W_Q", "W_M", "XS", "WS", "TILES", "TCOUNT", "RMAP" },
+        &.{"ACT_SW"},
+        "#define HINT4_MOE_MODE 29\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ MPP_HEADER ++ "\n" ++ LUT_HEADER,
+        false,
+    );
+    inline_i8_nax_s1_kernel = k;
+    return k;
+}
+
+fn getInlineI8NaxS2Kernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (inline_i8_nax_s2_kernel) |k| return k;
+    const k = try buildKernel(
+        "hint4l_moe_inline_i8_nax_s2_det2",
+        &.{ "ACT_Q", "W_DN_Q", "W_DN_M", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" },
+        &.{ "Y", "Y_HI", "Y_OVF", "Y_ROW_OVF" },
+        "#define HINT4_MOE_MODE 30\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#include <metal_atomic>\n" ++ MPP_HEADER ++ "\n" ++ LUT_HEADER,
+        true,
+    );
+    inline_i8_nax_s2_kernel = k;
     return k;
 }
 
@@ -3108,7 +3160,7 @@ fn moeGroupSmallM2048Impl(
         else
             hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e_cnt, st);
     }
-    if (e_cnt < 1 or e_cnt > 256 or total_pairs > 4096) return error.TurboNaxBadShape;
+    if (e_cnt < 1 or e_cnt > 256 or total_pairs > 8192) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
@@ -3195,7 +3247,7 @@ fn moeGroupSmallM2048Impl(
     };
 }
 
-/// Deterministic expert grouping for up to 4096 pairs (`M <= 512, topk = 8, E <= 256`).
+/// Deterministic expert grouping for up to 8192 pairs (`M <= 1024, topk = 8, E <= 256`).
 pub fn moeGroupSmallM2048(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3205,7 +3257,7 @@ pub fn moeGroupSmallM2048(
     return moeGroupSmallM2048Impl(inds_u32, total_pairs, e_cnt, false, st);
 }
 
-/// Deterministic expert grouping with inverse pair mapping (`inv_pair[orig_pair] = p_sorted`) for up to 4096 pairs.
+/// Deterministic expert grouping with inverse pair mapping (`inv_pair[orig_pair] = p_sorted`) for up to 8192 pairs.
 pub fn moeGroupSmallM2048WithInv(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3215,7 +3267,7 @@ pub fn moeGroupSmallM2048WithInv(
     return moeGroupSmallM2048Impl(inds_u32, total_pairs, e_cnt, true, st);
 }
 
-/// Deterministic expert-grouped + Hot/Cold tile routing for `total_pairs <= 4096` (`M <= 512, topk = 8, E <= 256`).
+/// Deterministic expert-grouped + Hot/Cold tile routing for `total_pairs <= 8192` (`M <= 1024, topk = 8, E <= 256`).
 pub const GroupHybridOut = struct {
     grp: hint8_moe_fused.GroupSmallMOut,
     hot_tiles: mlx.mlx_array, // [max_hot_tiles, 4] uint32: (ex_id, p_base, cnt, 0)
@@ -3236,7 +3288,7 @@ pub const GroupHybridOut = struct {
     }
 };
 
-/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= 4096`.
+/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= 8192`.
 pub fn moeGroupSmallMHybrid(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -3244,7 +3296,7 @@ pub fn moeGroupSmallMHybrid(
     t_hot: c_int,
     st: mlx.mlx_stream,
 ) !GroupHybridOut {
-    if (total_pairs < 1 or total_pairs > 4096 or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
+    if (total_pairs < 1 or total_pairs > 8192 or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
         return error.TurboNaxBadShape;
     }
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
@@ -3899,6 +3951,498 @@ pub fn moeNaxV2Stage2(
     errdefer _ = mlx.mlx_array_free(y_out);
     try mlx.check(mlx.mlx_vector_array_get(&y_out, ov, 0));
     return y_out;
+}
+
+fn moeInlineI8NaxStage1SwigluImpl(
+    xq: mlx.mlx_array,
+    w_gu_q: mlx.mlx_array,
+    w_gu_m: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    tiles: mlx.mlx_array,
+    tcount: mlx.mlx_array,
+    rmap: mlx.mlx_array,
+    total_pairs: c_int,
+    max_tiles: c_int,
+    inter: c_int,
+    k_dim: c_int,
+    is_mapped: bool,
+    tile_pair: c_int,
+    prepaired: bool,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (total_pairs < 1 or max_tiles < 1 or inter < 64 or @rem(inter, 64) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    if (tile_pair != 1 and tile_pair != 2) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(w_gu_q) != .uint8 or mlx.mlx_array_dtype(w_gu_m) != .uint64 or
+        mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws_gu) != .float32)
+    {
+        return error.TurboNaxBadShape;
+    }
+    const wq_sh = mlx.getShape(w_gu_q);
+    const wm_sh = mlx.getShape(w_gu_m);
+    const ws_sh = mlx.getShape(ws_gu);
+    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != 2 * inter or wq_sh[2] != @divExact(k_dim, 2)) {
+        return error.TurboNaxBadShape;
+    }
+    const e_cnt = wq_sh[0];
+    const kg = @divExact(k_dim, 256);
+    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != 2 * inter or wm_sh[2] != kg) {
+        return error.TurboNaxBadShape;
+    }
+    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != 2 * inter or ws_sh[2] != kg) {
+        return error.TurboNaxBadShape;
+    }
+
+    const pt_max: c_int = if (tile_pair == 2 and !prepaired)
+        @min(max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs))
+    else
+        max_tiles;
+    var pt_out: ?hint8_moe_fused.PairTilesOut = if (tile_pair == 2 and !prepaired)
+        try hint8_moe_fused.buildPairTiles(tiles, tcount, pt_max, st)
+    else
+        null;
+    defer if (pt_out) |*pt| pt.deinit();
+    const tiles_use = if (pt_out) |pt| pt.tiles else tiles;
+    const tcount_use = if (pt_out) |pt| pt.count else tcount;
+
+    const fast_silu = false;
+    const kern = try getInlineI8NaxS1Kernel();
+    const key = InlineI8NaxS1CfgKey{
+        .total_pairs = total_pairs,
+        .max_tiles = pt_max,
+        .inter = inter,
+        .k_dim = k_dim,
+        .is_mapped = is_mapped,
+        .fast_silu = fast_silu,
+        .tile_pair = tile_pair,
+    };
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    const kcfg = g_inline_i8_nax_s1_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_mu);
+        }
+        const sw_sh = [_]c_int{ total_pairs, inter };
+        const n_tiles = @divExact(inter, 64);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sw_sh, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, pt_max * 256, n_tiles, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAP", @intFromBool(is_mapped)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FAST_SILU", @intFromBool(fast_silu)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_PAIR_T", tile_pair));
+        try g_inline_i8_nax_s1_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_mu);
+
+    const rmap_use = if (is_mapped) rmap else hint8_moe.dummyRmap();
+    const ins = [_]mlx.mlx_array{ xq, w_gu_q, w_gu_m, xs, ws_gu, tiles_use, tcount_use, rmap_use };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+
+    var act_sw = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(act_sw);
+    try mlx.check(mlx.mlx_vector_array_get(&act_sw, ov, 0));
+    return act_sw;
+}
+
+/// Wave 14A-1 Direct Weight-Stationary Inline HINT4L (`L4G16-H256-B256F`) INT8 NAX Stage-1 + SwiGLU (`MODE 29`).
+/// `BM=64, BN=64, BK=64, NSG=8`, `16,384 B` SMEM (2 TGs/core), constant-cache `HINT4_LUT_G16`, 1 scale-fold/FG=256.
+/// `tile_pair` = `1` or `2` (`2` pairs consecutive same-expert tiles for hot-expert 2x weight reuse).
+/// Emits `act_sw [total_pairs, inter]` (`bfloat16`).
+pub fn moeInlineI8NaxStage1Swiglu(
+    xq: mlx.mlx_array,
+    w_gu_q: mlx.mlx_array,
+    w_gu_m: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    tiles: mlx.mlx_array,
+    tcount: mlx.mlx_array,
+    rmap: mlx.mlx_array,
+    total_pairs: c_int,
+    max_tiles: c_int,
+    inter: c_int,
+    k_dim: c_int,
+    is_mapped: bool,
+    tile_pair: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return moeInlineI8NaxStage1SwigluImpl(
+        xq,
+        w_gu_q,
+        w_gu_m,
+        xs,
+        ws_gu,
+        tiles,
+        tcount,
+        rmap,
+        total_pairs,
+        max_tiles,
+        inter,
+        k_dim,
+        is_mapped,
+        tile_pair,
+        false,
+        st,
+    );
+}
+
+/// Wave 14A-1 `moeInlineI8NaxStage1Swiglu` (`MODE 29`) + `hint8_moe_fused.rotQuant256` -> `QuantI8 { q, s }`.
+pub fn moeInlineI8NaxStage1SwigluQuant(
+    xq: mlx.mlx_array,
+    w_gu_q: mlx.mlx_array,
+    w_gu_m: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    tiles: mlx.mlx_array,
+    tcount: mlx.mlx_array,
+    rmap: mlx.mlx_array,
+    total_pairs: c_int,
+    max_tiles: c_int,
+    inter: c_int,
+    k_dim: c_int,
+    is_mapped: bool,
+    tile_pair: c_int,
+    st: mlx.mlx_stream,
+) !hint8_moe_fused.QuantI8 {
+    if (inter < 256 or @rem(inter, 256) != 0) return error.TurboNaxBadShape;
+    const act_sw = try moeInlineI8NaxStage1SwigluImpl(
+        xq,
+        w_gu_q,
+        w_gu_m,
+        xs,
+        ws_gu,
+        tiles,
+        tcount,
+        rmap,
+        total_pairs,
+        max_tiles,
+        inter,
+        k_dim,
+        is_mapped,
+        tile_pair,
+        false,
+        st,
+    );
+    defer _ = mlx.mlx_array_free(act_sw);
+    return try hint8_moe_fused.rotQuant256(act_sw, total_pairs, inter, .bfloat16, st);
+}
+
+fn moeInlineI8NaxStage2Det2Impl(
+    act_q: mlx.mlx_array,
+    w_dn_q: mlx.mlx_array,
+    w_dn_m: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    ws_dn: mlx.mlx_array,
+    tiles: mlx.mlx_array,
+    tcount: mlx.mlx_array,
+    order: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    shared_down_opt: ?mlx.mlx_array,
+    gate_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    max_tiles: c_int,
+    k_dim: c_int,
+    inter: c_int,
+    m_rows: c_int,
+    topk: c_int,
+    tile_pair: c_int,
+    bn_tile: c_int,
+    prepaired: bool,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (total_pairs < 1 or max_tiles < 1 or m_rows < 1 or topk < 1 or m_rows * topk != total_pairs or
+        inter < 256 or @rem(inter, 256) != 0)
+    {
+        return error.TurboNaxBadShape;
+    }
+    if (tile_pair != 1 and tile_pair != 2) return error.TurboNaxBadShape;
+    if (bn_tile != 64 and bn_tile != 128) return error.TurboNaxBadShape;
+    if (k_dim < bn_tile or @rem(k_dim, bn_tile) != 0) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(act_q) != .int8 or mlx.mlx_array_dtype(w_dn_q) != .uint8 or mlx.mlx_array_dtype(w_dn_m) != .uint64 or
+        mlx.mlx_array_dtype(act_s) != .float32 or mlx.mlx_array_dtype(ws_dn) != .float32)
+    {
+        return error.TurboNaxBadShape;
+    }
+    const ord_dt = mlx.mlx_array_dtype(order);
+    if (ord_dt != .uint32 and ord_dt != .int32) return error.TurboNaxBadShape;
+    const sc_dt = mlx.mlx_array_dtype(scores);
+    if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
+    if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
+    if (shared_down_opt == null and gate_opt != null) return error.TurboNaxBadShape;
+    if (shared_down_opt) |sh_arr| {
+        const sh_dt = mlx.mlx_array_dtype(sh_arr);
+        if (sh_dt != .float32 and sh_dt != .bfloat16 and sh_dt != .float16) return error.TurboNaxBadShape;
+    }
+    if (gate_opt) |gt_arr| {
+        const gt_dt = mlx.mlx_array_dtype(gt_arr);
+        if (gt_dt != .float32 and gt_dt != .bfloat16 and gt_dt != .float16) return error.TurboNaxBadShape;
+    }
+    const wq_sh = mlx.getShape(w_dn_q);
+    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != k_dim or wq_sh[2] != @divExact(inter, 2)) {
+        return error.TurboNaxBadShape;
+    }
+    const e_cnt = wq_sh[0];
+
+    var scores_1d = mlx.mlx_array{ .ctx = null };
+    defer if (scores_1d.ctx != null) {
+        _ = mlx.mlx_array_free(scores_1d);
+    };
+    const scores_in = if (mlx.mlx_array_ndim(scores) != 1) blk_sc: {
+        scores_1d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&scores_1d, scores, &[_]c_int{total_pairs}, 1, st));
+        break :blk_sc scores_1d;
+    } else scores;
+
+    const pt_max: c_int = if (tile_pair == 2 and !prepaired)
+        @min(max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs))
+    else
+        max_tiles;
+    var pt_out: ?hint8_moe_fused.PairTilesOut = if (tile_pair == 2 and !prepaired)
+        try hint8_moe_fused.buildPairTiles(tiles, tcount, pt_max, st)
+    else
+        null;
+    defer if (pt_out) |*pt| pt.deinit();
+    const tiles_use = if (pt_out) |pt| pt.tiles else tiles;
+    const tcount_use = if (pt_out) |pt| pt.count else tcount;
+
+    const kern = try getInlineI8NaxS2Kernel();
+    const key = InlineI8NaxS2CfgKey{
+        .m_rows = m_rows,
+        .max_tiles = pt_max,
+        .k_dim = k_dim,
+        .inter = inter,
+        .topk = topk,
+        .tile_pair = tile_pair,
+        .bn_tile = bn_tile,
+        .sc_dt = sc_dt,
+        .ord_dt = ord_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    const kcfg = g_inline_i8_nax_s2_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_mu);
+        }
+        try hint8_moe_fused.addDetI32Outputs(c, m_rows, k_dim, 2);
+        const n_blocks = @divExact(k_dim, bn_tile);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, pt_max * 256, n_blocks, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN_T", bn_tile));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_PAIR_T", tile_pair));
+        try g_inline_i8_nax_s2_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_mu);
+
+    const ins = [_]mlx.mlx_array{ act_q, w_dn_q, w_dn_m, act_s, ws_dn, tiles_use, tcount_use, order, scores_in };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+
+    if (shared_down_opt != null and gate_opt == null) {
+        var y_acc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_acc);
+        var y_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_hi);
+        var y_ovf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_ovf);
+        try mlx.check(mlx.mlx_vector_array_get(&y_acc, ov, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&y_hi, ov, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&y_ovf, ov, 2));
+        return try finalizeHint4lDetI32WithShared(y_acc, y_hi, y_ovf, shared_down_opt, null, m_rows, k_dim, out_dt, st);
+    }
+    return try hint8_moe_fused.dispatchDetI32Finalize(ov, shared_down_opt, gate_opt, m_rows, k_dim, 2, out_dt, st);
+}
+
+/// Wave 14A-1 Direct Weight-Stationary Inline HINT4L (`L4G16-H256-B256F`) INT8 NAX Stage-2 + Unbounded `DET_I32=2` (`MODE 30`).
+/// `BM=64, BN=bn_tile (64 -> 8,192 B SMEM, 64 acc regs; 128 -> 16,384 B SMEM), BK=64, NSG=8`,
+/// constant-cache `HINT4_LUT_G16`, 1 scale-fold/FG=256, ZERO float atomics, ZERO `y2_sorted` roundtrip.
+/// Shared-expert fusion:
+///   - `shared_down_opt == null, gate_opt == null`: pure routed output `[m_rows, k_dim]`
+///   - `shared_down_opt != null, gate_opt != null`: fuses `routed + shared_down * sigmoid(gate)` in `DET_I32=2` finalizer
+///   - `shared_down_opt != null, gate_opt == null`: fuses pre-gated `routed + shared_down` in `MODE 14` finalizer
+pub fn moeInlineI8NaxStage2Det2(
+    act_q: mlx.mlx_array,
+    w_dn_q: mlx.mlx_array,
+    w_dn_m: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    ws_dn: mlx.mlx_array,
+    tiles: mlx.mlx_array,
+    tcount: mlx.mlx_array,
+    order: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    shared_down_opt: ?mlx.mlx_array,
+    gate_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    max_tiles: c_int,
+    k_dim: c_int,
+    inter: c_int,
+    m_rows: c_int,
+    topk: c_int,
+    tile_pair: c_int,
+    bn_tile: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return moeInlineI8NaxStage2Det2Impl(
+        act_q,
+        w_dn_q,
+        w_dn_m,
+        act_s,
+        ws_dn,
+        tiles,
+        tcount,
+        order,
+        scores,
+        shared_down_opt,
+        gate_opt,
+        total_pairs,
+        max_tiles,
+        k_dim,
+        inter,
+        m_rows,
+        topk,
+        tile_pair,
+        bn_tile,
+        false,
+        out_dt,
+        st,
+    );
+}
+
+/// End-to-end Wave 14A-1 Direct Weight-Stationary Inline INT8 NAX MoE (`M <= 1024`, `total_pairs <= 8192` or larger):
+///   1. `hint8_moe_fused.moeRouteTilesB256` (`BM=64` counting sort + tile scan)
+///   2. `hint8_moe_fused.buildPairTiles` (once, shared by S1 & S2 when `tile_pair == 2`)
+///   3. `MODE 29` (`BM=64 BN=64 BK=64 NSG=8`, `16,384 B` SMEM) + `rotQuant256`
+///   4. `MODE 30` (`BM=64 BN=s2_bn BK=64 NSG=8`, `8,192 B` at `64` / `16,384 B` at `128`) + unbounded `DET_I32=2` finalizer
+///      (with optional fused `shared_down * sigmoid(gate)` or pre-gated `shared_down` add when `gate_opt == null`).
+/// 100% 0-ULP bit-for-bit deterministic (ZERO float atomics, ZERO `y2_sorted` roundtrip).
+pub fn moeInlineI8NaxForward(
+    xq: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    inds_u32: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    w_gu_q: mlx.mlx_array,
+    w_gu_m: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    w_dn_q: mlx.mlx_array,
+    w_dn_m: mlx.mlx_array,
+    ws_dn: mlx.mlx_array,
+    shared_down_opt: ?mlx.mlx_array,
+    gate_opt: ?mlx.mlx_array,
+    m_rows: c_int,
+    k_dim: c_int,
+    inter: c_int,
+    e_cnt: c_int,
+    topk: c_int,
+    tile_pair: c_int,
+    s2_bn: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (m_rows < 1 or topk < 1 or e_cnt < 1 or e_cnt > 256) return error.TurboNaxBadShape;
+    if (tile_pair != 1 and tile_pair != 2) return error.TurboNaxBadShape;
+    if (s2_bn != 64 and s2_bn != 128) return error.TurboNaxBadShape;
+    const total_pairs = m_rows * topk;
+    const ind_dt = mlx.mlx_array_dtype(inds_u32);
+    if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+
+    var inds_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_u);
+    if (ind_dt == .uint32) {
+        try mlx.check(mlx.mlx_array_set(&inds_u, inds_u32));
+    } else {
+        try mlx.check(mlx.mlx_astype(&inds_u, inds_u32, .uint32, st));
+    }
+    var inds_1d = mlx.mlx_array{ .ctx = null };
+    defer if (inds_1d.ctx != null) {
+        _ = mlx.mlx_array_free(inds_1d);
+    };
+    const inds_in = if (mlx.mlx_array_ndim(inds_u) != 1) blk_flat: {
+        inds_1d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&inds_1d, inds_u, &[_]c_int{total_pairs}, 1, st));
+        break :blk_flat inds_1d;
+    } else inds_u;
+
+    var rt = try hint8_moe_fused.moeRouteTilesB256(inds_in, total_pairs, e_cnt, topk, st);
+    defer rt.deinit();
+
+    const pt_max: c_int = if (tile_pair == 2)
+        @min(rt.max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs))
+    else
+        rt.max_tiles;
+    var pt_out: ?hint8_moe_fused.PairTilesOut = if (tile_pair == 2)
+        try hint8_moe_fused.buildPairTiles(rt.tiles, rt.count, pt_max, st)
+    else
+        null;
+    defer if (pt_out) |*pt| pt.deinit();
+    const tiles_use = if (pt_out) |pt| pt.tiles else rt.tiles;
+    const tcount_use = if (pt_out) |pt| pt.count else rt.count;
+
+    const act_sw = try moeInlineI8NaxStage1SwigluImpl(
+        xq,
+        w_gu_q,
+        w_gu_m,
+        xs,
+        ws_gu,
+        tiles_use,
+        tcount_use,
+        rt.rmap,
+        total_pairs,
+        pt_max,
+        inter,
+        k_dim,
+        true,
+        tile_pair,
+        true,
+        st,
+    );
+    defer _ = mlx.mlx_array_free(act_sw);
+
+    var qa = try hint8_moe_fused.rotQuant256(act_sw, total_pairs, inter, .bfloat16, st);
+    defer qa.deinit();
+
+    return try moeInlineI8NaxStage2Det2Impl(
+        qa.q,
+        w_dn_q,
+        w_dn_m,
+        qa.s,
+        ws_dn,
+        tiles_use,
+        tcount_use,
+        rt.order,
+        scores,
+        shared_down_opt,
+        gate_opt,
+        total_pairs,
+        pt_max,
+        k_dim,
+        inter,
+        m_rows,
+        topk,
+        tile_pair,
+        s2_bn,
+        true,
+        out_dt,
+        st,
+    );
 }
 
 fn groupedWithReuse(
