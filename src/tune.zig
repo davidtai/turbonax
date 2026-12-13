@@ -380,6 +380,38 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
 };
 
+/// Opt-in small-M (`M = 16..128`) block-fold NAX tile presets for Qwen4-35B-A3B verify shapes on M5 Ultra:
+///   - `N=2048, K=4096` (30x GDN `out_proj` + 10x Attn `o_proj`): baseline `BM=128, BN=64, split=1` launches only
+///     32 TGs on 80 cores; `BM=32/64` + `split=2/4` lifts occupancy to 64..128 TGs with less M-padding waste.
+///   - `N=12288, K=2048` (GDN `in_proj_qkvz`) and `N=9856, K=2048` (Attn `joined_qkvi`): `BM=64` avoids 2x M-padding
+///     waste at `M <= 64` (modes 2/3) or across `M <= 128` (mode 4).
+/// Mode `0` returns `null` so default `block_rows` selection is untouched until A/B-verified.
+pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Format, m: c_int, n: c_int, k: c_int) ?Config {
+    if (mode < 1 or mode > 4) return null;
+    if (m < 16 or m > 128) return null;
+    if (f.scale != .block or f.b != 256 or f.wrow) return null;
+    const base: ?Config = if (n == 2048 and k == 4096) switch (mode) {
+        1, 2 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
+        3 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 64, .nsg = 4, .swz = 0, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
+        4 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 },
+        else => null,
+    } else if ((n == 12288 or n == 9856) and k == 2048) switch (mode) {
+        2 => if (m <= 64) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null,
+        3 => if (m <= 64) .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 } else null,
+        4 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        else => null,
+    } else null;
+    return withFormat(base orelse return null, f);
+}
+
 /// The fold tile of a NAX machine with no block rows: 32 accumulators a thread, room for the f32 sums beside them.
 pub const block_fallback: Config = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 };
 
@@ -629,4 +661,48 @@ test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malfo
     var w: usize = 0;
     for (0..17) |i| w += (std.fmt.bufPrint(many[w..], "{d},2048,64,128,8,3,1;", .{i + 1}) catch unreachable).len;
     try std.testing.expect(parseShapeOverrides(many[0..w], &o) != null);
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig returns valid mode-2 B256F tiles and stays off at mode 0" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    const shapes = [_][2]c_int{
+        .{ 2048, 4096 },
+        .{ 12288, 2048 },
+        .{ 9856, 2048 },
+    };
+    const ms = [_]c_int{ 15, 16, 32, 48, 64, 80, 128, 129 };
+    for (shapes) |sh| {
+        const n_dim = sh[0];
+        const k_dim = sh[1];
+        for (ms) |m_val| {
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(0, fmt, m_val, n_dim, k_dim));
+            for ([_]u8{ 1, 2, 3, 4 }) |mode_v| {
+                const got = qwen4SmallMBlockConfig(mode_v, fmt, m_val, n_dim, k_dim);
+                if (m_val < 16 or m_val > 128) {
+                    try std.testing.expectEqual(@as(?Config, null), got);
+                    continue;
+                }
+                if (got) |cfg| {
+                    try std.testing.expectEqual(@as(c_int, 2), cfg.mode);
+                    try std.testing.expectEqual(@as(c_int, 1), cfg.fold);
+                    try std.testing.expectEqual(@as(c_int, 256), cfg.fb);
+                    try std.testing.expect(!cfg.wrow);
+                    const cap = @divExact(cfg.bm * cfg.bn, 32 * cfg.nsg);
+                    try std.testing.expect(cap <= 32);
+                    try std.testing.expect(@rem(k_dim, cfg.split) == 0);
+                    try std.testing.expect(@rem(@divExact(k_dim, cfg.split), cfg.fb) == 0);
+                }
+            }
+        }
+    }
+    // Verify mode 1 and mode 3 concrete picks for (2048, 4096) at M=32, 64, 80
+    const m1_64 = qwen4SmallMBlockConfig(1, fmt, 64, 2048, 4096).?;
+    try std.testing.expect(m1_64.bm == 64 and m1_64.bn == 64 and m1_64.nsg == 4 and m1_64.split == 2);
+    const m3_32 = qwen4SmallMBlockConfig(3, fmt, 32, 2048, 4096).?;
+    try std.testing.expect(m3_32.bm == 32 and m3_32.bn == 64 and m3_32.nsg == 4 and m3_32.split == 4);
+    const m3_80 = qwen4SmallMBlockConfig(3, fmt, 80, 2048, 4096).?;
+    try std.testing.expect(m3_80.bm == 64 and m3_80.bn == 64 and m3_80.nsg == 4 and m3_80.split == 2);
+    const m4_80 = qwen4SmallMBlockConfig(4, fmt, 80, 2048, 4096).?;
+    try std.testing.expect(m4_80.bm == 128 and m4_80.bn == 64 and m4_80.nsg == 8 and m4_80.split == 2);
 }

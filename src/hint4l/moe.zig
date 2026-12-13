@@ -205,6 +205,29 @@ const H4L_FAST_HEADER =
     \\}
     \\
     \\template <typename XT_T>
+    \\inline void h4_load_x8_dev(const device XT_T* xp, thread float4& x0, thread float4& x1) {
+    \\  if constexpr (sizeof(XT_T) == 2) {
+    \\    const uint4 u0 = *(const device uint4*)xp;
+    \\    x0 = float4(as_type<metal::vec<XT_T, 4>>(u0.xy));
+    \\    x1 = float4(as_type<metal::vec<XT_T, 4>>(u0.zw));
+    \\  } else {
+    \\    const device metal::vec<XT_T, 4>* xf = (const device metal::vec<XT_T, 4>*)xp;
+    \\    x0 = float4(xf[0]);
+    \\    x1 = float4(xf[1]);
+    \\  }
+    \\}
+    \\
+    \\inline void h4_decode8_const_f32(uint w_u32, uint m4, thread float4& w0, thread float4& w1) {
+    \\  constant float* row = HINT4_LUT_G16_F32 + (m4 << 4);
+    \\  w0 = float4(row[w_u32 & 0xFu], row[(w_u32 >> 4) & 0xFu], row[(w_u32 >> 8) & 0xFu], row[(w_u32 >> 12) & 0xFu]);
+    \\  w1 = float4(row[(w_u32 >> 16) & 0xFu], row[(w_u32 >> 20) & 0xFu], row[(w_u32 >> 24) & 0xFu], row[w_u32 >> 28]);
+    \\}
+    \\
+    \\inline float h4_dot8_wregs_f32(float4 w0, float4 w1, float4 x0, float4 x1) {
+    \\  return metal::dot(w0, x0) + metal::dot(w1, x1);
+    \\}
+    \\
+    \\template <typename XT_T>
     \\inline float h4_dot16_i8_lowreg_dev(uint4 wq, const device XT_T* xp) {
     \\  float d = 0.0f;
     \\  if constexpr (sizeof(XT_T) == 2) {
@@ -604,7 +627,7 @@ const GemvH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_in
 const Stage2H4CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, rows_sg: c_int, gs: c_int, n_lut: u32, with_shared: bool, inline_act_rot: u8, act_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage1SwigluH4CfgKey = struct { total_pairs: c_int, inter: c_int, k: c_int, topk: c_int, gs: c_int, n_lut: u32, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const UnpackH4CfgKey = struct { e: c_int, n: c_int, k: c_int, row_off: c_int, gs: c_int, n_lut: u32, with_dep: bool, unpack_mode: u8, tg_stage: bool, v3_shuf: bool, unpack_v4: u8 };
-const GroupedH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, apply_score: bool, gs: c_int, n_lut: u32, max_u: c_int, s2_iters: c_int, reuse: bool = false, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const GroupedH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, apply_score: bool, gs: c_int, n_lut: u32, max_u: c_int, s2_iters: c_int, reuse_variant: u8 = 0, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const GemvH4I8CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, gs: c_int, n_lut: u32, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2H4I8CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, gs: c_int, n_lut: u32, with_shared: bool, out_dt: mlx.mlx_dtype };
 const CoopGemmH4CfgKey = struct { total_pairs: c_int, max_tiles: c_int, n: c_int, k: c_int, is_mapped: bool, gs: c_int, n_lut: u32, out_dt: mlx.mlx_dtype };
@@ -692,8 +715,9 @@ var stage2_det_i32_fin_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
-var grouped_gemv_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var grouped_gemv_fast_kernel: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var reuse_logged = std.atomic.Value(bool).init(false);
+var s1_reuse_logged = std.atomic.Value(bool).init(false);
 var gemv_s1_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var gemv_s1_shared_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var stage2_s2_fast_kernel: [2][2][3]?mlx.mlx_fast_metal_kernel = .{
@@ -707,6 +731,8 @@ var stage2_inline_shared_fast_kernel: [2][3]?mlx.mlx_fast_metal_kernel = .{
 
 var g_h4l_s1_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_grp_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_s1_reuse_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_s2_reuse_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_dummy_one_arr: mlx.mlx_array = .{ .ctx = null };
 
 fn getDummyOneArr() mlx.mlx_array {
@@ -770,6 +796,34 @@ fn h4lGrpFastMode() u8 {
     }
     g_h4l_grp_fast_atomic.store(@intCast(val), .monotonic);
     return val;
+}
+
+fn h4lS1ReuseEnabled() bool {
+    const cached = g_h4l_s1_reuse_atomic.load(.monotonic);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_H4L_S1_REUSE")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.mem.eql(u8, sp, "true")) val = 1;
+    }
+    g_h4l_s1_reuse_atomic.store(val, .monotonic);
+    return val != 0;
+}
+
+fn h4lS2ReuseMode() u8 {
+    const cached = g_h4l_s2_reuse_atomic.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    var val: i32 = 0;
+    if (std.c.getenv("TNX_H4L_S2_REUSE")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1")) {
+            val = 1;
+        } else if (std.mem.eql(u8, sp, "2")) {
+            val = 2;
+        }
+    }
+    g_h4l_s2_reuse_atomic.store(val, .monotonic);
+    return @intCast(val);
 }
 
 fn h4lUnpackMode() u8 {
@@ -1790,19 +1844,28 @@ fn getGroupedGemvKernel(n_lut: u32, m_rows: c_int) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGroupedGemvFastKernel(reuse: bool) !mlx.mlx_fast_metal_kernel {
+fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const slot = @intFromBool(reuse);
+    const slot: usize = @min(@as(usize, variant), 3);
     if (grouped_gemv_fast_kernel[slot]) |k| return k;
+    const kname: [*:0]const u8 = switch (slot) {
+        1 => "hint4l_moe_s2_reuse",
+        2 => "hint4l_moe_s2_reuse2",
+        3 => "hint4l_moe_s1_reuse",
+        else => "hint4l_moe_grouped_gemv_fast",
+    };
+    const hdr: [*:0]const u8 = switch (slot) {
+        1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER,
+        2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n" ++ H4L_FAST_HEADER,
+        3 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 1\n" ++ H4L_FAST_HEADER,
+        else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ H4L_FAST_HEADER,
+    };
     const k = try buildKernel(
-        if (reuse) "hint4l_moe_s2_reuse" else "hint4l_moe_grouped_gemv_fast",
+        kname,
         &.{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" },
         &.{"Y"},
-        if (reuse)
-            "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER
-        else
-            "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ H4L_FAST_HEADER,
+        hdr,
         false,
     );
     grouped_gemv_fast_kernel[slot] = k;
@@ -2501,11 +2564,14 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     req_s2_iters: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const enable = if (k == 512 and !is_stage1 and total_pairs >= 128) blk: {
-        const raw = std.c.getenv("TNX_H4L_S2_REUSE") orelse break :blk false;
-        break :blk raw[0] == '1';
-    } else false;
-    return groupedWithReuse(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, req_s2_iters, enable, s);
+    const s2_mode: u8 = if (k == 512 and !is_stage1) blk: {
+        const m = h4lS2ReuseMode();
+        if (m == 1 and total_pairs >= 128) break :blk 1;
+        if (m == 2) break :blk 2;
+        break :blk 0;
+    } else 0;
+    const s1_reuse: bool = is_stage1 and k >= 1024 and h4lS1ReuseEnabled();
+    return groupedWithReuse(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, req_s2_iters, s2_mode, s1_reuse, s);
 }
 
 fn groupedWithReuse(
@@ -2524,7 +2590,8 @@ fn groupedWithReuse(
     out_dt: mlx.mlx_dtype,
     fast: bool,
     req_s2_iters: c_int,
-    enable: bool,
+    s2_reuse_mode: u8,
+    s1_reuse: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (total_pairs < 1 or n < 1 or k < 256 or @rem(k, 256) != 0 or topk < 1) return error.TurboNaxBadShape;
@@ -2555,14 +2622,23 @@ fn groupedWithReuse(
             if (req_s2_iters >= 2 and @rem(n, sgs * 4) == 0) break :blk_s2i 2;
             break :blk_s2i 1;
         } else 1;
-        const reuse = enable and !is_stage1 and k == 512 and s2_iters == 2 and @rem(n, 32) == 0 and
-            topk == 8 and x_dt == .bfloat16 and out_dt == .bfloat16 and scores_opt != null and sdk.mlx_device.naxAvailable();
-        const kern = try getGroupedGemvFastKernel(reuse);
-        if (reuse and !reuse_logged.swap(true, .monotonic))
-            std.debug.print("[H4L_S2_REUSE] grouped K=512 N={d} pairs={d} threshold=4\n", .{ n, total_pairs });
+        const reuse_variant: u8 = if (s1_reuse and is_stage1 and k >= 1024 and sdk.mlx_device.naxAvailable())
+            3
+        else if (s2_reuse_mode == 2 and !is_stage1 and k == 512 and sdk.mlx_device.naxAvailable())
+            2
+        else if (s2_reuse_mode == 1 and !is_stage1 and k == 512 and s2_iters == 2 and @rem(n, 32) == 0 and
+            topk == 8 and x_dt == .bfloat16 and out_dt == .bfloat16 and scores_opt != null and sdk.mlx_device.naxAvailable())
+            1
+        else
+            0;
+        const kern = try getGroupedGemvFastKernel(reuse_variant);
+        if ((reuse_variant == 1 or reuse_variant == 2) and !reuse_logged.swap(true, .monotonic))
+            std.debug.print("[H4L_S2_REUSE] mode={d} grouped K=512 N={d} pairs={d} threshold={d}\n", .{ reuse_variant, n, total_pairs, if (reuse_variant == 2) @as(u32, 2) else @as(u32, 4) });
+        if (reuse_variant == 3 and !s1_reuse_logged.swap(true, .monotonic))
+            std.debug.print("[H4L_S1_REUSE] grouped K={d} N={d} pairs={d}\n", .{ k, n, total_pairs });
         const rows_per_sg: c_int = 2 * s2_iters;
         const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
-        const key = GroupedH4CfgKey{ .total_pairs = total_pairs, .n = n, .k = k, .topk = topk, .is_stage1 = is_stage1, .apply_score = scores_opt != null, .gs = gs, .n_lut = gm.n_lut, .max_u = grp.max_u, .s2_iters = s2_iters, .reuse = reuse, .x_dt = x_dt, .sc_dt = sc_dt, .out_dt = out_dt };
+        const key = GroupedH4CfgKey{ .total_pairs = total_pairs, .n = n, .k = k, .topk = topk, .is_stage1 = is_stage1, .apply_score = scores_opt != null, .gs = gs, .n_lut = gm.n_lut, .max_u = grp.max_u, .s2_iters = s2_iters, .reuse_variant = reuse_variant, .x_dt = x_dt, .sc_dt = sc_dt, .out_dt = out_dt };
         _ = std.c.pthread_mutex_lock(&g_mu);
         const kcfg = g_grouped_h4_fast_cfgs.get(key) orelse blk_fcfg: {
             const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -7814,10 +7890,10 @@ pub fn checkReuseS2(st: mlx.mlx_stream) !void {
             defer _ = mlx.mlx_array_free(x2_bf);
             try mlx.check(mlx.mlx_astype(&x2_bf, x2_f32, .bfloat16, st));
 
-            const y2_grp = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, false, st);
+            const y2_grp = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, 0, false, st);
             defer _ = mlx.mlx_array_free(y2_grp);
             for (0..2) |_| {
-                const candidate = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, true, st);
+                const candidate = try groupedWithReuse(x2_bf, w2_g.w, w2_g.ms, w2_g.ws, &grp, scores_bf, @intCast(g_pairs), @intCast(n_s2), @intCast(k_s2), @intCast(topk), false, 16, .bfloat16, true, 2, 1, false, st);
                 defer _ = mlx.mlx_array_free(candidate);
                 const exact = try verifyArraysBitExactBf16("S2 reuse", candidate, y2_grp, g_pairs * n_s2);
                 std.debug.print("REUSE_S2 M={d} exact={} pairs={d} distribution={d}\n", .{ m_g, exact, g_pairs, distribution });
@@ -7825,5 +7901,313 @@ pub fn checkReuseS2(st: mlx.mlx_stream) !void {
             }
         }
     }
+    if (!ok) return error.ParityTestFailed;
+}
+
+/// Wave 3 HINT4L grouped MoE reuse parity (0-ULP repeat determinism + parity vs baseline)
+/// and 40x warm GPU microbenchmark at Qwen4-35B-A3B shapes (E=256, top_k=8, K=2048, I=512, M=48,64,80).
+pub fn runWave3MoeReuseParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const n_exp: usize = 256;
+    const topk: usize = 8;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const n_s1: usize = 2 * inter;
+    const nb_s1: usize = k_dim / 256;
+    const nb_s2: usize = inter / 256;
+    var ok = true;
+
+    const nowMs = struct {
+        fn get() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
+        }
+    }.get;
+
+    // 1. Concentrated edge-case parity (E=16, M=24 -> exercises cnt=1..9+ AND odd N tails).
+    {
+        var prng_e = std.Random.DefaultPrng.init(0x3177_0001);
+        const rng_e = prng_e.random();
+        const e_small: usize = 16;
+        const m_small: usize = 24;
+        const pairs_small: usize = m_small * topk;
+        const odd_n1: usize = 259;
+        const odd_n2: usize = 515;
+
+        const w1_s = try makeHint4MoeBank(e_small, odd_n1, k_dim, 16, 16, &prng_e);
+        defer {
+            _ = mlx.mlx_array_free(w1_s.w);
+            _ = mlx.mlx_array_free(w1_s.ms);
+            _ = mlx.mlx_array_free(w1_s.ws);
+            _ = mlx.mlx_array_free(w1_s.q_ref);
+            alloc.free(w1_s.host_q);
+        }
+        const w2_s = try makeHint4MoeBank(e_small, odd_n2, inter, 16, 16, &prng_e);
+        defer {
+            _ = mlx.mlx_array_free(w2_s.w);
+            _ = mlx.mlx_array_free(w2_s.ms);
+            _ = mlx.mlx_array_free(w2_s.ws);
+            _ = mlx.mlx_array_free(w2_s.q_ref);
+            alloc.free(w2_s.host_q);
+        }
+
+        const inds_e = try alloc.alloc(u32, pairs_small);
+        defer alloc.free(inds_e);
+        const sc_e = try alloc.alloc(f32, pairs_small);
+        defer alloc.free(sc_e);
+        // Deliberately cover expert multiplicities 1, 2, 3, 4, 5, 6, 7, 8, 9+.
+        var idx_e: usize = 0;
+        const target_cnts = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 17, 25, 33, 38 };
+        for (target_cnts, 0..) |cnt_e, ex_i| {
+            for (0..cnt_e) |_| {
+                inds_e[idx_e] = @intCast(ex_i);
+                sc_e[idx_e] = 0.05 + 0.01 * @as(f32, @floatFromInt(idx_e % 11));
+                idx_e += 1;
+            }
+        }
+        const inds_e_arr = mlx.mlx_array_new_data(inds_e.ptr, &[_]c_int{@intCast(pairs_small)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_e_arr);
+        const sc_e_f32 = mlx.mlx_array_new_data(sc_e.ptr, &[_]c_int{@intCast(pairs_small)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(sc_e_f32);
+        var sc_e_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_e_bf);
+        try mlx.check(mlx.mlx_astype(&sc_e_bf, sc_e_f32, .bfloat16, st));
+
+        var grp_e = try hint8_moe_fused.moeGroupSmallM(inds_e_arr, @intCast(pairs_small), @intCast(e_small), st);
+        defer grp_e.deinit();
+
+        const x1_e_buf = try alloc.alloc(f32, m_small * k_dim);
+        defer alloc.free(x1_e_buf);
+        for (x1_e_buf) |*v| v.* = 0.03 * (rng_e.float(f32) * 2.0 - 1.0);
+        const x1_e_f32 = mlx.mlx_array_new_data(x1_e_buf.ptr, &[_]c_int{ @intCast(m_small), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x1_e_f32);
+        var x1_e_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x1_e_bf);
+        try mlx.check(mlx.mlx_astype(&x1_e_bf, x1_e_f32, .bfloat16, st));
+
+        const x2_e_buf = try alloc.alloc(f32, pairs_small * inter);
+        defer alloc.free(x2_e_buf);
+        for (x2_e_buf) |*v| v.* = 0.03 * (rng_e.float(f32) * 2.0 - 1.0);
+        const x2_e_f32 = mlx.mlx_array_new_data(x2_e_buf.ptr, &[_]c_int{ @intCast(pairs_small), @intCast(inter) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x2_e_f32);
+        var x2_e_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2_e_bf);
+        try mlx.check(mlx.mlx_astype(&x2_e_bf, x2_e_f32, .bfloat16, st));
+
+        const y1_e_base = try groupedWithReuse(x1_e_bf, w1_s.w, w1_s.ms, w1_s.ws, &grp_e, null, @intCast(pairs_small), @intCast(odd_n1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+        defer _ = mlx.mlx_array_free(y1_e_base);
+        const y1_e_r = try groupedWithReuse(x1_e_bf, w1_s.w, w1_s.ms, w1_s.ws, &grp_e, null, @intCast(pairs_small), @intCast(odd_n1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+        defer _ = mlx.mlx_array_free(y1_e_r);
+        const d1_e = try checkMaxDiff(y1_e_r, y1_e_base, pairs_small * odd_n1, .bfloat16, st);
+        if (d1_e.max_abs > 1e-2) {
+            std.debug.print("wave3 edge S1_REUSE parity fail max_abs={e:.3} rel_l2={e:.3}\n", .{ d1_e.max_abs, d1_e.rel_l2 });
+            ok = false;
+        }
+        for (0..4) |_| {
+            const y1_e_rep = try groupedWithReuse(x1_e_bf, w1_s.w, w1_s.ms, w1_s.ws, &grp_e, null, @intCast(pairs_small), @intCast(odd_n1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+            defer _ = mlx.mlx_array_free(y1_e_rep);
+            if (!(try verifyArraysBitExactBf16("wave3 edge S1_REUSE repeat", y1_e_rep, y1_e_r, pairs_small * odd_n1))) ok = false;
+        }
+
+        const y2_e_base = try groupedWithReuse(x2_e_bf, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(odd_n2), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 0, false, st);
+        defer _ = mlx.mlx_array_free(y2_e_base);
+        const y2_e_r2 = try groupedWithReuse(x2_e_bf, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(odd_n2), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+        defer _ = mlx.mlx_array_free(y2_e_r2);
+        if (!(try verifyArraysBitExactBf16("wave3 edge S2_REUSE=2 vs base", y2_e_r2, y2_e_base, pairs_small * odd_n2))) ok = false;
+        for (0..4) |_| {
+            const y2_e_rep = try groupedWithReuse(x2_e_bf, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(odd_n2), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            defer _ = mlx.mlx_array_free(y2_e_rep);
+            if (!(try verifyArraysBitExactBf16("wave3 edge S2_REUSE=2 repeat", y2_e_rep, y2_e_r2, pairs_small * odd_n2))) ok = false;
+        }
+        std.debug.print("[wave3-edge] E=16 cnt=1..38 oddN S1_max_abs={e:.3} S2_r2_exact=ok\n", .{d1_e.max_abs});
+    }
+
+    // 2. Realistic Qwen4-35B-A3B shapes: E=256, top_k=8, K=2048, I=512 (S1: N=1024 K=2048, S2: N=2048 K=512).
+    var prng = std.Random.DefaultPrng.init(0x517cc1b727220a95);
+    const rng = prng.random();
+
+    const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ws_gu_buf);
+    for (ws_gu_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+    defer alloc.free(ws_dn_buf);
+    for (ws_dn_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_gu);
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_gu);
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_gu);
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_dn);
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_dn);
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_dn);
+
+    const w_ev = [_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn };
+    const w_ev_v = mlx.mlx_vector_array_new_data(&w_ev, w_ev.len);
+    try mlx.check(mlx.mlx_eval(w_ev_v));
+    _ = mlx.mlx_vector_array_free(w_ev_v);
+
+    for ([_]usize{ 48, 64, 80 }) |m_cur| {
+        const g_pairs = m_cur * topk;
+        const inds_buf = try alloc.alloc(u32, g_pairs);
+        defer alloc.free(inds_buf);
+        const scores_buf = try alloc.alloc(f32, g_pairs);
+        defer alloc.free(scores_buf);
+        fillRouting(inds_buf, scores_buf, m_cur, topk, n_exp, 0x3300 + m_cur);
+
+        const inds_arr = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_arr);
+        const scores_f32 = mlx.mlx_array_new_data(scores_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(scores_f32);
+        var scores_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores_bf);
+        try mlx.check(mlx.mlx_astype(&scores_bf, scores_f32, .bfloat16, st));
+
+        var grp = try hint8_moe_fused.moeGroupSmallM(inds_arr, @intCast(g_pairs), @intCast(n_exp), st);
+        defer grp.deinit();
+
+        const x1_buf = try alloc.alloc(f32, m_cur * k_dim);
+        defer alloc.free(x1_buf);
+        for (x1_buf) |*v| v.* = 0.02 * (rng.float(f32) * 2.0 - 1.0);
+        const x1_f32 = mlx.mlx_array_new_data(x1_buf.ptr, &[_]c_int{ @intCast(m_cur), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x1_f32);
+        var x1_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x1_bf);
+        try mlx.check(mlx.mlx_astype(&x1_bf, x1_f32, .bfloat16, st));
+
+        const x2_buf = try alloc.alloc(f32, g_pairs * inter);
+        defer alloc.free(x2_buf);
+        for (x2_buf) |*v| v.* = 0.02 * (rng.float(f32) * 2.0 - 1.0);
+        const x2_f32 = mlx.mlx_array_new_data(x2_buf.ptr, &[_]c_int{ @intCast(g_pairs), @intCast(inter) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x2_f32);
+        var x2_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2_bf);
+        try mlx.check(mlx.mlx_astype(&x2_bf, x2_f32, .bfloat16, st));
+
+        const in_ev = [_]mlx.mlx_array{ x1_bf, x2_bf, scores_bf, grp.active_exp, grp.exp_off, grp.num_active, grp.sorted_pair };
+        const in_ev_v = mlx.mlx_vector_array_new_data(&in_ev, in_ev.len);
+        try mlx.check(mlx.mlx_eval(in_ev_v));
+        _ = mlx.mlx_vector_array_free(in_ev_v);
+
+        // Parity & 0-ULP repeat determinism for S1_REUSE=1.
+        const y1_base = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+        defer _ = mlx.mlx_array_free(y1_base);
+        const y1_reuse = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+        defer _ = mlx.mlx_array_free(y1_reuse);
+        const d1 = try checkMaxDiff(y1_reuse, y1_base, g_pairs * n_s1, .bfloat16, st);
+        if (d1.max_abs > 1e-2) {
+            std.debug.print("[wave3-parity] M={d} S1_REUSE=1 FAIL max_abs={e:.3} rel_l2={e:.3}\n", .{ m_cur, d1.max_abs, d1.rel_l2 });
+            ok = false;
+        }
+        for (0..4) |_| {
+            const y1_rep = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+            defer _ = mlx.mlx_array_free(y1_rep);
+            if (!(try verifyArraysBitExactBf16("wave3 S1_REUSE=1 repeat", y1_rep, y1_reuse, g_pairs * n_s1))) ok = false;
+        }
+
+        // Parity & 0-ULP repeat determinism for S2_REUSE=2 (vs S2_base=0 and S2_reuse1=1).
+        const y2_base0 = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 0, false, st);
+        defer _ = mlx.mlx_array_free(y2_base0);
+        const y2_r1 = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 1, false, st);
+        defer _ = mlx.mlx_array_free(y2_r1);
+        const y2_r2 = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+        defer _ = mlx.mlx_array_free(y2_r2);
+        if (!(try verifyArraysBitExactBf16("wave3 S2_REUSE=2 vs base0", y2_r2, y2_base0, g_pairs * k_dim))) ok = false;
+        if (!(try verifyArraysBitExactBf16("wave3 S2_REUSE=2 vs reuse1", y2_r2, y2_r1, g_pairs * k_dim))) ok = false;
+        for (0..4) |_| {
+            const y2_rep = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            defer _ = mlx.mlx_array_free(y2_rep);
+            if (!(try verifyArraysBitExactBf16("wave3 S2_REUSE=2 repeat", y2_rep, y2_r2, g_pairs * k_dim))) ok = false;
+        }
+
+        // 40x warm GPU microbench.
+        const warmup_iters: usize = 5;
+        const bench_iters: usize = 40;
+
+        for (0..warmup_iters) |_| {
+            const o = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const t_s1_b0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s1_base_ms = (nowMs() - t_s1_b0) / @as(f64, @floatFromInt(bench_iters));
+
+        for (0..warmup_iters) |_| {
+            const o = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const t_s1_r0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s1_reuse_ms = (nowMs() - t_s1_r0) / @as(f64, @floatFromInt(bench_iters));
+
+        for (0..warmup_iters) |_| {
+            const o = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 1, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const t_s2_r1 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 1, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s2_r1_ms = (nowMs() - t_s2_r1) / @as(f64, @floatFromInt(bench_iters));
+
+        for (0..warmup_iters) |_| {
+            const o = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const t_s2_r2 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(x2_bf, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s2_r2_ms = (nowMs() - t_s2_r2) / @as(f64, @floatFromInt(bench_iters));
+
+        const base_40l = (s1_base_ms + s2_r1_ms) * 40.0;
+        const opt_40l = (s1_reuse_ms + s2_r2_ms) * 40.0;
+        std.debug.print(
+            "[wave3-moe-reuse] M={d} pairs={d} | S1 base={d:.4}ms reuse={d:.4}ms (40L: {d:.2} -> {d:.2}ms, max_abs={e:.2}) | S2 r1={d:.4}ms r2={d:.4}ms (40L: {d:.2} -> {d:.2}ms, 0-ULP) | 40L total: {d:.2} -> {d:.2}ms (delta={d:.2}ms)\n",
+            .{
+                m_cur, g_pairs,
+                s1_base_ms, s1_reuse_ms, s1_base_ms * 40.0, s1_reuse_ms * 40.0, d1.max_abs,
+                s2_r1_ms, s2_r2_ms, s2_r1_ms * 40.0, s2_r2_ms * 40.0,
+                base_40l, opt_40l, opt_40l - base_40l,
+            },
+        );
+    }
+
     if (!ok) return error.ParityTestFailed;
 }
