@@ -604,6 +604,20 @@ pub const QuantI8 = struct {
     }
 };
 
+/// One operand quantized + rotated in a single launch (`quantizeI8WithRot`): codes `q` int8 [rows, K],
+/// f32 scales `s` ([K / b, rows] or [rows]), and rotated activations `x_rot` [rows, K] (bf16 or f32).
+pub const QuantI8WithRot = struct {
+    q: mlx.mlx_array,
+    s: mlx.mlx_array,
+    x_rot: mlx.mlx_array,
+
+    pub fn deinit(qa: *QuantI8WithRot) void {
+        _ = mlx.mlx_array_free(qa.q);
+        _ = mlx.mlx_array_free(qa.s);
+        _ = mlx.mlx_array_free(qa.x_rot);
+    }
+};
+
 /// Why `quantizeI8` refuses, or null.
 pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
     const sh = mlx.getShape(x);
@@ -633,7 +647,16 @@ const QuantCfgKey = struct {
     b: c_int,
     fast_mode: u8,
 };
+const QuantRotCfgKey = struct {
+    m: c_int,
+    k: c_int,
+    h: c_int,
+    b: c_int,
+    fast_mode: u8,
+    rot_dt: mlx.mlx_dtype,
+};
 var g_quant_cfgs: std.AutoHashMapUnmanaged(QuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_quant_rot_cfgs: std.AutoHashMapUnmanaged(QuantRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 /// One side of format `f` quantized on the GPU, by docs/int8-formats.md's steps (the H<h> rotation, then F), with the
 /// codes and scales of `w8a8_block_f64.quantize` bit for bit: `x` [M, K] bf16 or f32 (activations: side x; weights:
@@ -697,7 +720,116 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
     return out;
 }
 
+/// Fused single-launch rotation + quantization (`EMIT_ROT=1` on `turbonax_quant_*`):
+/// computes identical `(q, s)` to `quantizeI8` AND emits rotated `x_rot [M, K]` (`rot_dt`: `.bfloat16` or `.float32`)
+/// matching `rotateHint8` bit-for-bit using the exact same SplitMix64 sign table and FWHT butterflies.
+pub fn quantizeI8WithRot(
+    x: mlx.mlx_array,
+    f: w8a8_block_f64.Format,
+    side: w8a8_block_f64.Side,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !QuantI8WithRot {
+    if (refusalQuant(x, f)) |why| {
+        std.debug.print("turbonax: refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    if (rot_dt != .bfloat16 and rot_dt != .float32) {
+        std.debug.print("turbonax: refused: rot_dt must be bf16 or f32\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    const sh = mlx.getShape(x);
+    const m = sh[0];
+    const k = sh[1];
+    const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
+    const b: c_int = if (per_row) 0 else @intCast(f.b);
+    const h_val: c_int = @intCast(f.h);
+    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 512) quantFastMode() else 0;
+    const kern = try quantRotKernel(mlx.mlx_array_dtype(x) == .float32, fast_mode);
+    const cfg_key = QuantRotCfgKey{ .m = m, .k = k, .h = h_val, .b = b, .fast_mode = fast_mode, .rot_dt = rot_dt };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    const c = g_quant_rot_cfgs.get(cfg_key) orelse blk_qrcfg: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+        }
+        const qsh = [_]c_int{ m, k };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &qsh, qsh.len, .int8));
+        const nb: c_int = if (b == 0) 1 else @divExact(k, b);
+        const ssh_block = [_]c_int{ nb, m };
+        const ssh_row = [_]c_int{m};
+        if (b == 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_row, ssh_row.len, .float32)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_block, ssh_block.len, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &qsh, qsh.len, rot_dt));
+        const sg0: c_int = if (h_val > 32) h_val else 32;
+        const sg: c_int = if (b > sg0) b else sg0;
+        const nseg: c_int = @divExact(k, sg);
+        const grid_x: c_int = switch (fast_mode) {
+            2 => @divTrunc(m + 3, 4) * 256,
+            1 => @divTrunc(m + 7, 8) * 256,
+            else => m * 256,
+        };
+        const grid_y: c_int = if (b > 0) @divTrunc(nseg + 7, 8) else 1;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h_val));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", b));
+        const invb: u32 = if (f.h == 0) 0 else @bitCast(w8a8_block_f64.invSqrt(f.h));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INVB", @bitCast(invb)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "ROT_T", rot_dt));
+        try g_quant_rot_cfgs.put(std.heap.c_allocator, cfg_key, cfg);
+        break :blk_qrcfg cfg;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+    const ins = [2]mlx.mlx_array{ x, try signTable(k) };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
+    var out: QuantI8WithRot = .{
+        .q = mlx.mlx_array_new(),
+        .s = mlx.mlx_array_new(),
+        .x_rot = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.s, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.x_rot, ov, 2));
+    return out;
+}
+
 var quant_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
+var quant_rot_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
+
+fn quantRotKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+    const idx: usize = (@as(usize, fast_mode) << 1) | @as(usize, @intFromBool(f32_in));
+    const slot = &quant_rot_kernels[idx];
+    if (slot.*) |kern| return kern;
+    const names = [_][*:0]const u8{ "x", "sgn" };
+    const outs = [_][*:0]const u8{ "q", "s", "x_rot" };
+    const iv = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const kname: [*:0]const u8 = switch (fast_mode) {
+        2 => if (f32_in) "turbonax_quant_rot_fast2_f32" else "turbonax_quant_rot_fast2_bf16",
+        1 => if (f32_in) "turbonax_quant_rot_fast_f32" else "turbonax_quant_rot_fast_bf16",
+        else => if (f32_in) "turbonax_quant_rot_f32" else "turbonax_quant_rot_bf16",
+    };
+    const hdr: [*:0]const u8 = switch (fast_mode) {
+        2 => "#define EMIT_ROT 1\n#define QUANT_FAST 2\n" ++ w8a8.HEADER,
+        1 => "#define EMIT_ROT 1\n#define QUANT_FAST 1\n" ++ w8a8.HEADER,
+        else => "#define EMIT_ROT 1\n" ++ w8a8.HEADER,
+    };
+    const kern = mlx.mlx_fast_metal_kernel_new(kname, iv, ov, sources.quant, hdr, true, false);
+    if (kern.ctx == null) return error.TurboNaxKernelRefused;
+    slot.* = kern;
+    return kern;
+}
 
 fn quantKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);

@@ -163,6 +163,7 @@ var g_hc_l2_u2v_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_wide_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
 
 // Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64)
 // and small-M NAX HC (hc=4, hidden=2048, n_down=256, m=1..128).
@@ -201,6 +202,7 @@ pub fn reloadHcEnv() void {
     g_hc_l2_u2v_wide_env.store(-1, .monotonic);
     g_hc_l1_fast_env.store(-1, .monotonic);
     g_hc_smallm_up_bm_env.store(-1, .monotonic);
+    g_hc_smallm_down_bn_env.store(-1, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
     g_hc_mode18_eps_bits.store(0, .release);
     g_hc_smallm_norm_eps_bits.store(0, .release);
@@ -3038,6 +3040,11 @@ pub fn hcSmallMUpBm() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_up_bm_env, "TNX_HC_SMALLM_UP_BM", null, &.{ 16, 32 });
 }
 
+/// Opt-in `BN` for `hcSmallMDownSplitK` (`TNX_HC_SMALLM_DOWN_BN`: `0` / `64` = default 64 TGs, `32` -> BN=32/NSG=4 for `m <= 64`, 128 TGs).
+pub fn hcSmallMDownBn() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_down_bn_env, "TNX_HC_SMALLM_DOWN_BN", null, &.{ 32, 64 });
+}
+
 fn smallMNaxSplitK(k_tot: c_int) c_int {
     const nb = @divExact(k_tot, 256);
     if (nb >= 16) return 16;
@@ -3123,21 +3130,18 @@ pub fn hcSmallMNormQuant(
         break :blk_slow c_found;
     };
 
-    var h_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h_c);
-    try mlx.check(mlx.mlx_contiguous(&h_c, h_in, false, st));
-    var h_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h_2d);
-    try mlx.check(mlx.mlx_reshape(&h_2d, h_c, &.{ m_rows, k_w }, 2, st));
-
-    var po_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(po_c);
-    var pi_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pi_c);
-    if (with_write) {
-        try mlx.check(mlx.mlx_contiguous(&po_c, prev_out.?, false, st));
-        try mlx.check(mlx.mlx_contiguous(&pi_c, prev_inj.?, false, st));
-    }
+    const h_nd = mlx.mlx_array_ndim(h_in);
+    const h_sh_in = mlx.getShape(h_in);
+    const h_is_2d = (h_nd == 2 and h_sh_in[0] == m_rows and h_sh_in[1] == k_w);
+    var h_2d_owned: mlx.mlx_array = .{ .ctx = null };
+    defer if (h_2d_owned.ctx != null) {
+        _ = mlx.mlx_array_free(h_2d_owned);
+    };
+    const h_2d: mlx.mlx_array = if (h_is_2d) h_in else blk_r2: {
+        h_2d_owned = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&h_2d_owned, h_in, &.{ m_rows, k_w }, 2, st));
+        break :blk_r2 h_2d_owned;
+    };
 
     var ins_buf: [5]mlx.mlx_array = undefined;
     var n_in: usize = 0;
@@ -3150,9 +3154,9 @@ pub fn hcSmallMNormQuant(
         n_in += 1;
     }
     if (with_write) {
-        ins_buf[n_in] = po_c;
+        ins_buf[n_in] = prev_out.?;
         n_in += 1;
-        ins_buf[n_in] = pi_c;
+        ins_buf[n_in] = prev_inj.?;
         n_in += 1;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_in);
@@ -3205,8 +3209,8 @@ pub fn hcSmallMDownSplitK(
         null;
     const cfg = fast_cfg orelse blk_slow: {
         const bm: c_int = smallMNaxBm(m_rows);
-        const bn: c_int = 64;
-        const nsg: c_int = if (bm == 32) 4 else 8;
+        const bn: c_int = if (hcSmallMDownBn() == 32 and m_rows <= 64) 32 else 64;
+        const nsg: c_int = if (bm == 32 or bn == 32) 4 else 8;
         const split_k: c_int = smallMNaxSplitK(k_tot);
         const key = SmallMDownSplitKCfgKey{
             .k_tot = k_tot,
@@ -3415,10 +3419,7 @@ pub fn hcUpMixPrefillFromHSmallM(
         break :blk_slow c_found;
     };
 
-    var h_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h_c);
-    try mlx.check(mlx.mlx_contiguous(&h_c, h_cur, false, st));
-    const ins = [_]mlx.mlx_array{ act_q, act_s, up_q, up_s, h_c, norm_w, inv_rms };
+    const ins = [_]mlx.mlx_array{ act_q, act_s, up_q, up_s, h_cur, norm_w, inv_rms };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -11267,4 +11268,164 @@ pub fn runBugfixHcQsaParity(s: mlx.mlx_stream) !void {
 
 test "gpu-nax: qwen4/hc: bugfix HC and QSA parity" {
     try runBugfixHcQsaParity(mlx.gpuStream());
+}
+
+/// Wave 7D parity & microbenchmark for `hcSmallMDownSplitK` (`HC_MODE == 22`) with `TNX_HC_SMALLM_DOWN_BN=32`
+/// (128 TGs: `BN=32, NSG=4, SPLIT_K=16`) vs default `BN=64` (64 TGs: `BN=64, NSG=8, SPLIT_K=16`):
+///   a) Verifies 0-ULP bit-exact `down_part` and full `hcSmallMNax` (`h_next`, `mixed`, `inj`) at `M=32` and `M=64`,
+///      including a non-contiguous sliced `h_in` view to confirm safe elision of redundant `mlx_contiguous` nodes.
+///   b) Measures 20x warm timing at `M=64` for both Launch 2 (`hcSmallMDownSplitK`) and full `hcSmallMNax`,
+///      printing per-site ms and 81-site projected ms.
+pub fn runWave7DHcDownBn32Parity(st: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const saved_bn = try HcSavedEnv.save(alloc, "TNX_HC_SMALLM_DOWN_BN");
+    defer {
+        saved_bn.restore(alloc);
+        reloadHcEnv();
+    }
+
+    const hc: c_int = 4;
+    const hidden: c_int = 2048;
+    const low: c_int = 256;
+    const k_w: c_int = hc * hidden;
+    const eps: f32 = 1e-6;
+
+    const nw = try hcMakeTestBf(alloc, 0x7D01, &.{ hc, hidden }, 0.4, st);
+    defer _ = mlx.mlx_array_free(nw);
+    const dw_bf = try hcMakeTestBf(alloc, 0x7D02, &.{ low, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(dw_bf);
+    const uw_bf = try hcMakeTestBf(alloc, 0x7D03, &.{ k_w, low }, 0.1, st);
+    defer _ = mlx.mlx_array_free(uw_bf);
+    const iw_nk = try hcMakeTestBf(alloc, 0x7D04, &.{ hc, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(iw_nk);
+    var iw_kn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_kn);
+    try mlx.check(mlx.mlx_transpose(&iw_kn, iw_nk, st));
+    var iw_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_t);
+    try mlx.check(mlx.mlx_contiguous(&iw_t, iw_kn, true, st));
+
+    var q_dn = try @import("../root.zig").quantizeI8(dw_bf, @import("../root.zig").hint8Format(@intCast(k_w)).?, .w, st);
+    defer q_dn.deinit();
+    var q_up = try @import("../root.zig").quantizeI8(uw_bf, @import("../root.zig").hint8Format(@intCast(low)).?, .w, st);
+    defer q_up.deinit();
+
+    for ([_]c_int{ 32, 64 }) |m_val| {
+        const h_in = try hcMakeTestBf(alloc, 0x7D10 + @as(u64, @intCast(m_val)), &.{ 1, m_val, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h_in);
+        const pout = try hcMakeTestBf(alloc, 0x7D20 + @as(u64, @intCast(m_val)), &.{ 1, m_val, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(pout);
+        const pinj = try hcMakeTestBf(alloc, 0x7D30 + @as(u64, @intCast(m_val)), &.{ 1, m_val, hc, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pinj);
+
+        var nq = try hcSmallMNormQuant(h_in, nw, iw_t, pout, pinj, hc, hidden, m_val, eps, st);
+        defer nq.deinit();
+
+        _ = HcTestEnvC.setenv("TNX_HC_SMALLM_DOWN_BN", "64", 1);
+        reloadHcEnv();
+        const dp_ref = try hcSmallMDownSplitK(nq.xq, nq.xs, q_dn.q, q_dn.s, k_w, m_val, st);
+        defer _ = mlx.mlx_array_free(dp_ref);
+        var site_ref = try hcSmallMNax(h_in, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, pout, pinj, hc, hidden, low, m_val, eps, st);
+        defer site_ref.deinit();
+
+        _ = HcTestEnvC.setenv("TNX_HC_SMALLM_DOWN_BN", "32", 1);
+        reloadHcEnv();
+        const dp_32 = try hcSmallMDownSplitK(nq.xq, nq.xs, q_dn.q, q_dn.s, k_w, m_val, st);
+        defer _ = mlx.mlx_array_free(dp_32);
+        var site_32 = try hcSmallMNax(h_in, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, pout, pinj, hc, hidden, low, m_val, eps, st);
+        defer site_32.deinit();
+
+        try hcExpectEqualF32Bits(dp_32, dp_ref, @intCast(16 * m_val * low), "wave7d_hc22_bn32.down_part");
+        try hcExpectEqualBf16Bits(site_32.h_next, site_ref.h_next, @intCast(m_val * k_w), "wave7d_hc22_bn32.h_next");
+        try hcExpectEqualBf16Bits(site_32.mixed, site_ref.mixed, @intCast(m_val * hidden), "wave7d_hc22_bn32.mixed");
+        try hcExpectEqualBf16Bits(site_32.inj, site_ref.inj, @intCast(m_val * hc), "wave7d_hc22_bn32.inj");
+
+        // Also test non-contiguous transposed-and-sliced h_in view (strided layout) -> 0-ULP vs contiguous.
+        if (m_val == 64) {
+            const h_big = try hcMakeTestBf(alloc, 0x7D99, &.{ k_w, m_val }, 0.3, st);
+            defer _ = mlx.mlx_array_free(h_big);
+            var h_tr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_tr);
+            try mlx.check(mlx.mlx_transpose(&h_tr, h_big, st));
+            var h_ctg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_ctg);
+            try mlx.check(mlx.mlx_contiguous(&h_ctg, h_tr, false, st));
+            var s_nc = try hcSmallMNax(h_tr, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, pout, pinj, hc, hidden, low, m_val, eps, st);
+            defer s_nc.deinit();
+            var s_cg = try hcSmallMNax(h_ctg, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, pout, pinj, hc, hidden, low, m_val, eps, st);
+            defer s_cg.deinit();
+            try hcExpectEqualBf16Bits(s_nc.h_next, s_cg.h_next, @intCast(m_val * k_w), "wave7d_hc_noncontig.h_next");
+            try hcExpectEqualBf16Bits(s_nc.mixed, s_cg.mixed, @intCast(m_val * hidden), "wave7d_hc_noncontig.mixed");
+            try hcExpectEqualBf16Bits(s_nc.inj, s_cg.inj, @intCast(m_val * hc), "wave7d_hc_noncontig.inj");
+        }
+    }
+
+    // 20x warm GPU timing at M=64: BN=64 (64 TGs) vs BN=32 (128 TGs).
+    const nowMsW7d = struct {
+        fn get() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
+        }
+    }.get;
+    const m_b: c_int = 64;
+    const h_b = try hcMakeTestBf(alloc, 0x7DB0, &.{ 1, m_b, k_w }, 0.3, st);
+    defer _ = mlx.mlx_array_free(h_b);
+    const po_b = try hcMakeTestBf(alloc, 0x7DB1, &.{ 1, m_b, hidden }, 0.25, st);
+    defer _ = mlx.mlx_array_free(po_b);
+    const pi_b = try hcMakeTestBf(alloc, 0x7DB2, &.{ 1, m_b, hc, 1 }, 0.5, st);
+    defer _ = mlx.mlx_array_free(pi_b);
+    var nq_b = try hcSmallMNormQuant(h_b, nw, iw_t, po_b, pi_b, hc, hidden, m_b, eps, st);
+    defer nq_b.deinit();
+    const ev_pre = mlx.mlx_vector_array_new_data(&.{ h_b, po_b, pi_b, nw, iw_t, q_dn.q, q_dn.s, q_up.q, q_up.s, nq_b.xq, nq_b.xs }, 11);
+    defer _ = mlx.mlx_vector_array_free(ev_pre);
+    try mlx.check(mlx.mlx_eval(ev_pre));
+
+    var l2_ms: [2]f64 = .{ 0.0, 0.0 };
+    var site_ms: [2]f64 = .{ 0.0, 0.0 };
+    const bn_strs = [2][*:0]const u8{ "64", "32" };
+    for (0..2) |bi| {
+        _ = HcTestEnvC.setenv("TNX_HC_SMALLM_DOWN_BN", bn_strs[bi], 1);
+        reloadHcEnv();
+        for (0..3) |_| {
+            const w_dp = try hcSmallMDownSplitK(nq_b.xq, nq_b.xs, q_dn.q, q_dn.s, k_w, m_b, st);
+            defer _ = mlx.mlx_array_free(w_dp);
+            try mlx.check(mlx.mlx_array_eval(w_dp));
+            var w_st = try hcSmallMNax(h_b, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, po_b, pi_b, hc, hidden, low, m_b, eps, st);
+            defer w_st.deinit();
+            const ev_w = mlx.mlx_vector_array_new_data(&.{ w_st.h_next, w_st.mixed, w_st.inj }, 3);
+            defer _ = mlx.mlx_vector_array_free(ev_w);
+            try mlx.check(mlx.mlx_eval(ev_w));
+        }
+        const n_it: usize = 20;
+        const t0 = nowMsW7d();
+        for (0..n_it) |_| {
+            const dp_t = try hcSmallMDownSplitK(nq_b.xq, nq_b.xs, q_dn.q, q_dn.s, k_w, m_b, st);
+            defer _ = mlx.mlx_array_free(dp_t);
+            try mlx.check(mlx.mlx_array_eval(dp_t));
+        }
+        const t1 = nowMsW7d();
+        l2_ms[bi] = (t1 - t0) / @as(f64, @floatFromInt(n_it));
+
+        const t2 = nowMsW7d();
+        for (0..n_it) |_| {
+            var st_t = try hcSmallMNax(h_b, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, po_b, pi_b, hc, hidden, low, m_b, eps, st);
+            defer st_t.deinit();
+            const ev_t = mlx.mlx_vector_array_new_data(&.{ st_t.h_next, st_t.mixed, st_t.inj }, 3);
+            defer _ = mlx.mlx_vector_array_free(ev_t);
+            try mlx.check(mlx.mlx_eval(ev_t));
+        }
+        const t3 = nowMsW7d();
+        site_ms[bi] = (t3 - t2) / @as(f64, @floatFromInt(n_it));
+    }
+    std.debug.print(
+        "[wave7d-hc22-bn32] M=64 0-ULP parity -> ok | L2: BN=64 {d:.4}ms (81x={d:.2}ms) vs BN=32 {d:.4}ms (81x={d:.2}ms) | Full site: BN=64 {d:.4}ms (81x={d:.2}ms) vs BN=32 {d:.4}ms (81x={d:.2}ms)\n",
+        .{ l2_ms[0], l2_ms[0] * 81.0, l2_ms[1], l2_ms[1] * 81.0, site_ms[0], site_ms[0] * 81.0, site_ms[1], site_ms[1] * 81.0 },
+    );
+}
+
+test "gpu-nax: qwen4/hc: wave7d smallm down bn32 parity" {
+    try runWave7DHcDownBn32Parity(mlx.gpuStream());
 }

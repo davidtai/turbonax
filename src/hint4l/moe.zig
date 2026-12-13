@@ -323,6 +323,80 @@ const H4L_FAST_HEADER =
     \\  }
     \\}
     \\
+    \\inline half h4_lut_sym32_f16(uint nib, uint pos_lo, uint pos_hi) {
+    \\  const bool is_pos = (nib & 8u) != 0u;
+    \\  const uint idx = is_pos ? nib : ~nib;
+    \\  const uint w = ((idx & 4u) != 0u) ? pos_hi : pos_lo;
+    \\  const half mag = half((w >> ((idx & 3u) << 3)) & 0xFFu);
+    \\  return is_pos ? mag : -mag;
+    \\}
+    \\
+    \\inline half4 h4_decode4_sym32_h4(uint w16, uint pos_lo, uint pos_hi) {
+    \\  return half4(
+    \\      h4_lut_sym32_f16(w16 & 0xFu, pos_lo, pos_hi),
+    \\      h4_lut_sym32_f16((w16 >> 4) & 0xFu, pos_lo, pos_hi),
+    \\      h4_lut_sym32_f16((w16 >> 8) & 0xFu, pos_lo, pos_hi),
+    \\      h4_lut_sym32_f16((w16 >> 12) & 0xFu, pos_lo, pos_hi));
+    \\}
+    \\
+    \\inline void h4_decode16_sym32_h4(
+    \\    uint2 pw, uint pos_lo, uint pos_hi,
+    \\    thread half4& w0, thread half4& w1, thread half4& w2, thread half4& w3) {
+    \\  const uint a = pw.x;
+    \\  const uint b = pw.y;
+    \\  w0 = h4_decode4_sym32_h4(a, pos_lo, pos_hi);
+    \\  w1 = h4_decode4_sym32_h4(a >> 16, pos_lo, pos_hi);
+    \\  w2 = h4_decode4_sym32_h4(b, pos_lo, pos_hi);
+    \\  w3 = h4_decode4_sym32_h4(b >> 16, pos_lo, pos_hi);
+    \\}
+    \\
+    \\template <typename XT_T>
+    \\inline float h4_dot16_h4_dev(half4 w0, half4 w1, half4 w2, half4 w3, const device XT_T* xp) {
+    \\  if constexpr (sizeof(XT_T) == 2) {
+    \\    const device uint4* xu = (const device uint4*)xp;
+    \\    const uint4 u0 = xu[0];
+    \\    const uint4 u1 = xu[1];
+    \\    return (metal::dot(float4(w0), float4(as_type<metal::vec<XT_T, 4>>(u0.xy)))
+    \\          + metal::dot(float4(w1), float4(as_type<metal::vec<XT_T, 4>>(u0.zw))))
+    \\         + (metal::dot(float4(w2), float4(as_type<metal::vec<XT_T, 4>>(u1.xy)))
+    \\          + metal::dot(float4(w3), float4(as_type<metal::vec<XT_T, 4>>(u1.zw))));
+    \\  } else {
+    \\    const device metal::vec<XT_T, 4>* xf = (const device metal::vec<XT_T, 4>*)xp;
+    \\    return (metal::dot(float4(w0), float4(xf[0])) + metal::dot(float4(w1), float4(xf[1])))
+    \\         + (metal::dot(float4(w2), float4(xf[2])) + metal::dot(float4(w3), float4(xf[3])));
+    \\  }
+    \\}
+    \\
+    \\template <typename XT_T>
+    \\inline void h4_dot16_h4_2row_dev(
+    \\    half4 w00, half4 w01, half4 w02, half4 w03,
+    \\    half4 w10, half4 w11, half4 w12, half4 w13,
+    \\    const device XT_T* xp, thread float& d0, thread float& d1) {
+    \\  if constexpr (sizeof(XT_T) == 2) {
+    \\    const device uint4* xu = (const device uint4*)xp;
+    \\    const uint4 u0 = xu[0];
+    \\    const uint4 u1 = xu[1];
+    \\    const float4 x0 = float4(as_type<metal::vec<XT_T, 4>>(u0.xy));
+    \\    const float4 x1 = float4(as_type<metal::vec<XT_T, 4>>(u0.zw));
+    \\    d0 = metal::dot(float4(w00), x0) + metal::dot(float4(w01), x1);
+    \\    d1 = metal::dot(float4(w10), x0) + metal::dot(float4(w11), x1);
+    \\    const float4 x2 = float4(as_type<metal::vec<XT_T, 4>>(u1.xy));
+    \\    const float4 x3 = float4(as_type<metal::vec<XT_T, 4>>(u1.zw));
+    \\    d0 += metal::dot(float4(w02), x2) + metal::dot(float4(w03), x3);
+    \\    d1 += metal::dot(float4(w12), x2) + metal::dot(float4(w13), x3);
+    \\  } else {
+    \\    const device metal::vec<XT_T, 4>* xf = (const device metal::vec<XT_T, 4>*)xp;
+    \\    const float4 x0 = float4(xf[0]);
+    \\    const float4 x1 = float4(xf[1]);
+    \\    const float4 x2 = float4(xf[2]);
+    \\    const float4 x3 = float4(xf[3]);
+    \\    d0 = (metal::dot(float4(w00), x0) + metal::dot(float4(w01), x1))
+    \\       + (metal::dot(float4(w02), x2) + metal::dot(float4(w03), x3));
+    \\    d1 = (metal::dot(float4(w10), x0) + metal::dot(float4(w11), x1))
+    \\       + (metal::dot(float4(w12), x2) + metal::dot(float4(w13), x3));
+    \\  }
+    \\}
+    \\
 ;
 
 pub const HINT4_LUT_G16 = [16][16]i8{
@@ -855,7 +929,8 @@ fn h4lM17RegLutS2Iters() c_int {
     const cached = g_h4l_m17_reglut_s2_iters_atomic.load(.monotonic);
     if (cached >= 0) return cached;
     var val: i8 = 2;
-    if (std.c.getenv("TNX_H4L_GRP_S2_ITERS")) |raw| {
+    const raw_opt = std.c.getenv("TNX_H4L_M17_REGLUT_S2_ITERS") orelse std.c.getenv("TNX_H4L_GRP_S2_ITERS");
+    if (raw_opt) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "4")) val = 4;
     }
@@ -9168,7 +9243,7 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         const y1_rl_f32 = try moeGroupedGemvM17RegLutS1Sorted(x1_e_bf, w1_s.w, w1_s.ms, w1_s.ws, &grp_e, @intCast(pairs_small), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .float32, st);
         defer _ = mlx.mlx_array_free(y1_rl_f32);
         const s1_e_f32 = try cmpSortedRows(y1_rl_f32, y1_ref_f32, grp_e.sorted_pair, pairs_small, n_s1, .float32);
-        if (s1_e_f32.max_abs > 1e-4 or s1_e_f32.cos < 0.9999) {
+        if (s1_e_f32.max_abs > 1e-4 or s1_e_f32.cos < 0.99999) {
             std.debug.print("[wave6-edge] S1(f32) FAIL max_abs={e:.3} cos={d:.6}\n", .{ s1_e_f32.max_abs, s1_e_f32.cos });
             ok = false;
         }
@@ -9177,6 +9252,8 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         defer _ = mlx.mlx_array_free(y1_ref);
         const act_ref = try hint8_moe_fused.swigluRotHint8(y1_ref, .bfloat16, st);
         defer _ = mlx.mlx_array_free(act_ref);
+        const y2_ref_f32 = try groupedWithReuse(act_ref, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(even_n2), @intCast(inter), @intCast(topk), false, 16, .float32, true, 2, 2, false, st);
+        defer _ = mlx.mlx_array_free(y2_ref_f32);
         const y2_ref = try groupedWithReuse(act_ref, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(even_n2), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
         defer _ = mlx.mlx_array_free(y2_ref);
         const out_ref = try hint8_moe_fused.moeSumTopKWithShared(y2_ref, sh_e_bf, gt_e_bf, @intCast(m_small), @intCast(even_n2), @intCast(topk), .bfloat16, st);
@@ -9186,6 +9263,13 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         defer _ = mlx.mlx_array_free(y1_rl);
         const act_rl = try hint8_moe_fused.swigluRotHint8(y1_rl, .bfloat16, st);
         defer _ = mlx.mlx_array_free(act_rl);
+        const y2_rl_f32 = try moeGroupedGemvM17RegLutS2SortedX(act_rl, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(even_n2), @intCast(inter), @intCast(topk), .float32, st);
+        defer _ = mlx.mlx_array_free(y2_rl_f32);
+        const s2_e_f32 = try cmpFlat(y2_rl_f32, y2_ref_f32, pairs_small * even_n2, .float32);
+        if (s2_e_f32.max_abs > 1e-4 or s2_e_f32.cos < 0.99999) {
+            std.debug.print("[wave6-edge] S2(f32) FAIL max_abs={e:.3} cos={d:.6}\n", .{ s2_e_f32.max_abs, s2_e_f32.cos });
+            ok = false;
+        }
         const y2_rl = try moeGroupedGemvM17RegLutS2SortedX(act_rl, w2_s.w, w2_s.ms, w2_s.ws, &grp_e, sc_e_bf, @intCast(pairs_small), @intCast(even_n2), @intCast(inter), @intCast(topk), .bfloat16, st);
         defer _ = mlx.mlx_array_free(y2_rl);
         const out_rl = try hint8_moe_fused.moeSumTopKWithShared(y2_rl, sh_e_bf, gt_e_bf, @intCast(m_small), @intCast(even_n2), @intCast(topk), .bfloat16, st);
@@ -9215,8 +9299,8 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
             std.debug.print("[wave6-edge] S2(odd N=515) FAIL max_abs={e:.3} cos={d:.6}\n", .{ odd_edge.max_abs, odd_edge.cos });
             ok = false;
         }
-        std.debug.print("[wave6-edge] E=16 cnt=1..38 S1_f32(max={e:.2},cos={d:.6}) full516(max={e:.2},cos={d:.6}) odd515(max={e:.2},cos={d:.6}) 4x-0ULP=ok\n", .{
-            s1_e_f32.max_abs, s1_e_f32.cos, out_edge.max_abs, out_edge.cos, odd_edge.max_abs, odd_edge.cos,
+        std.debug.print("[wave6-edge] E=16 cnt=1..38 S1_f32(max={e:.2},cos={d:.6}) S2_f32(max={e:.2},cos={d:.6}) full516(max={e:.2},cos={d:.6}) odd515(max={e:.2},cos={d:.6}) 4x-0ULP=ok\n", .{
+            s1_e_f32.max_abs, s1_e_f32.cos, s2_e_f32.max_abs, s2_e_f32.cos, out_edge.max_abs, out_edge.cos, odd_edge.max_abs, odd_edge.cos,
         });
     }
 
@@ -9323,7 +9407,7 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         const y1_rl_f32 = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .float32, st);
         defer _ = mlx.mlx_array_free(y1_rl_f32);
         const st1_f32 = try cmpSortedRows(y1_rl_f32, y1_ref_f32, grp.sorted_pair, g_pairs, n_s1, .float32);
-        if (st1_f32.max_abs > 1e-4 or st1_f32.cos < 0.9999) {
+        if (st1_f32.max_abs > 1e-4 or st1_f32.cos < 0.99999) {
             std.debug.print("[wave6-parity] M={d} S1(f32) FAIL max_abs={e:.3} cos={d:.6}\n", .{ m_cur, st1_f32.max_abs, st1_f32.cos });
             ok = false;
         }
@@ -9332,18 +9416,37 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         defer _ = mlx.mlx_array_free(y1_ref);
         const act_ref = try hint8_moe_fused.swigluRotHint8(y1_ref, .bfloat16, st);
         defer _ = mlx.mlx_array_free(act_ref);
+        const y2_ref_f32 = try groupedWithReuse(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .float32, true, 2, 2, false, st);
+        defer _ = mlx.mlx_array_free(y2_ref_f32);
         const y2_ref = try groupedWithReuse(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
         defer _ = mlx.mlx_array_free(y2_ref);
         const out_ref = try hint8_moe_fused.moeSumTopKWithShared(y2_ref, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
         defer _ = mlx.mlx_array_free(out_ref);
 
-        // Candidate m17_reglut (sorted S1 -> swigluRotHint8 -> sorted-X S2 -> sumTopKWithShared)
+        // Candidate m17_reglut (sorted S1 -> swigluRotHint8 -> sorted-X S2[it=2 & it=4] -> sumTopKWithShared)
         const y1_rl = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
         defer _ = mlx.mlx_array_free(y1_rl);
         const act_rl = try hint8_moe_fused.swigluRotHint8(y1_rl, .bfloat16, st);
         defer _ = mlx.mlx_array_free(act_rl);
-        const y2_rl = try moeGroupedGemvM17RegLutS2SortedX(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+        const y2_rl_f32 = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .float32, true, 2, 5, st);
+        defer _ = mlx.mlx_array_free(y2_rl_f32);
+        const st2_f32 = try cmpFlat(y2_rl_f32, y2_ref_f32, g_pairs * k_dim, .float32);
+        if (st2_f32.max_abs > 1e-4 or st2_f32.cos < 0.99999) {
+            std.debug.print("[wave6-parity] M={d} S2(f32,it=2) FAIL max_abs={e:.3} cos={d:.6}\n", .{ m_cur, st2_f32.max_abs, st2_f32.cos });
+            ok = false;
+        }
+        const y2_rl4_f32 = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .float32, true, 4, 5, st);
+        defer _ = mlx.mlx_array_free(y2_rl4_f32);
+        const st2_4_f32 = try cmpFlat(y2_rl4_f32, y2_ref_f32, g_pairs * k_dim, .float32);
+        if (st2_4_f32.max_abs > 1e-4 or st2_4_f32.cos < 0.99999) {
+            std.debug.print("[wave6-parity] M={d} S2(f32,it=4) FAIL max_abs={e:.3} cos={d:.6}\n", .{ m_cur, st2_4_f32.max_abs, st2_4_f32.cos });
+            ok = false;
+        }
+        const y2_rl = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 5, st);
         defer _ = mlx.mlx_array_free(y2_rl);
+        const y2_rl4 = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 4, 5, st);
+        defer _ = mlx.mlx_array_free(y2_rl4);
+        if (!(try verifyArraysBitExactBf16("wave7 S2 it=4 vs it=2", y2_rl4, y2_rl, g_pairs * k_dim))) ok = false;
         const out_rl = try hint8_moe_fused.moeSumTopKWithShared(y2_rl, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
         defer _ = mlx.mlx_array_free(out_rl);
 
@@ -9361,7 +9464,7 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         const y1_u = try groupedWithVariant(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .float32, true, 1, 6, st);
         defer _ = mlx.mlx_array_free(y1_u);
         const st1_u = try cmpFlat(y1_u, y1_ref_f32, g_pairs * n_s1, .float32);
-        if (st1_u.max_abs > 1e-4 or st1_u.cos < 0.9999) {
+        if (st1_u.max_abs > 1e-4 or st1_u.cos < 0.99999) {
             std.debug.print("[wave6-parity] M={d} S1_unsorted FAIL max_abs={e:.3} cos={d:.6}\n", .{ m_cur, st1_u.max_abs, st1_u.cos });
             ok = false;
         }
@@ -9377,15 +9480,18 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
             const r1 = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             defer _ = mlx.mlx_array_free(r1);
             if (!(try verifyArraysBitExactBf16("wave6 S1 repeat", r1, y1_rl, g_pairs * n_s1))) ok = false;
-            const r2 = try moeGroupedGemvM17RegLutS2SortedX(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            const r2 = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 5, st);
             defer _ = mlx.mlx_array_free(r2);
-            if (!(try verifyArraysBitExactBf16("wave6 S2 repeat", r2, y2_rl, g_pairs * k_dim))) ok = false;
+            if (!(try verifyArraysBitExactBf16("wave6 S2(it=2) repeat", r2, y2_rl, g_pairs * k_dim))) ok = false;
+            const r2_4 = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 4, 5, st);
+            defer _ = mlx.mlx_array_free(r2_4);
+            if (!(try verifyArraysBitExactBf16("wave6 S2(it=4) repeat", r2_4, y2_rl4, g_pairs * k_dim))) ok = false;
             const ro = try hint8_moe_fused.moeSumTopKWithShared(r2, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             defer _ = mlx.mlx_array_free(ro);
             if (!(try verifyArraysBitExactBf16("wave6 full repeat", ro, out_rl, m_cur * k_dim))) ok = false;
         }
 
-        // 40L warm GPU microbenchmarks: full old vs full m17_reglut + individual S1_old vs S1_rl and S2_old vs S2_rl
+        // 40L warm GPU microbenchmarks: full old vs m17_reglut(it=2) vs m17_reglut(it=4) + individual S1 and S2(it=2,4)
         const warmup_iters: usize = 5;
         const bench_iters: usize = 40;
 
@@ -9417,7 +9523,7 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         for (0..warmup_iters) |_| {
             const y1_w = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             const ar_w = try hint8_moe_fused.swigluRotHint8(y1_w, .bfloat16, st);
-            const y2_w = try moeGroupedGemvM17RegLutS2SortedX(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            const y2_w = try groupedWithVariant(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 5, st);
             const o_w = try hint8_moe_fused.moeSumTopKWithShared(y2_w, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             try mlx.check(mlx.mlx_array_eval(o_w));
             _ = mlx.mlx_array_free(y1_w);
@@ -9429,7 +9535,7 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         for (0..bench_iters) |_| {
             const y1_b = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             const ar_b = try hint8_moe_fused.swigluRotHint8(y1_b, .bfloat16, st);
-            const y2_b = try moeGroupedGemvM17RegLutS2SortedX(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            const y2_b = try groupedWithVariant(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 5, st);
             const o_b = try hint8_moe_fused.moeSumTopKWithShared(y2_b, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
             try mlx.check(mlx.mlx_array_eval(o_b));
             _ = mlx.mlx_array_free(y1_b);
@@ -9439,7 +9545,32 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
         }
         const rl_1l_ms = (nowMs() - t_rl0) / @as(f64, @floatFromInt(bench_iters));
 
-        // Individual stage timings: S1_old vs S1_rl, S2_old vs S2_rl
+        for (0..warmup_iters) |_| {
+            const y1_w = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            const ar_w = try hint8_moe_fused.swigluRotHint8(y1_w, .bfloat16, st);
+            const y2_w = try groupedWithVariant(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 4, 5, st);
+            const o_w = try hint8_moe_fused.moeSumTopKWithShared(y2_w, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o_w));
+            _ = mlx.mlx_array_free(y1_w);
+            _ = mlx.mlx_array_free(ar_w);
+            _ = mlx.mlx_array_free(y2_w);
+            _ = mlx.mlx_array_free(o_w);
+        }
+        const t_rl4_0 = nowMs();
+        for (0..bench_iters) |_| {
+            const y1_b = try moeGroupedGemvM17RegLutS1Sorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            const ar_b = try hint8_moe_fused.swigluRotHint8(y1_b, .bfloat16, st);
+            const y2_b = try groupedWithVariant(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 4, 5, st);
+            const o_b = try hint8_moe_fused.moeSumTopKWithShared(y2_b, sh_bf, gt_bf, @intCast(m_cur), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o_b));
+            _ = mlx.mlx_array_free(y1_b);
+            _ = mlx.mlx_array_free(ar_b);
+            _ = mlx.mlx_array_free(y2_b);
+            _ = mlx.mlx_array_free(o_b);
+        }
+        const rl4_1l_ms = (nowMs() - t_rl4_0) / @as(f64, @floatFromInt(bench_iters));
+
+        // Individual stage timings: S1_old vs S1_rl, S2_old vs S2_rl(it=2) vs S2_rl(it=4)
         const t_s1_old0 = nowMs();
         for (0..bench_iters) |_| {
             const y1_b = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, true, st);
@@ -9466,32 +9597,43 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
 
         const t_s2_rl0 = nowMs();
         for (0..bench_iters) |_| {
-            const y2_b = try moeGroupedGemvM17RegLutS2SortedX(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            const y2_b = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 5, st);
             try mlx.check(mlx.mlx_array_eval(y2_b));
             _ = mlx.mlx_array_free(y2_b);
         }
         const s2_rl_1l = (nowMs() - t_s2_rl0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_s2_rl4_0 = nowMs();
+        for (0..bench_iters) |_| {
+            const y2_b = try groupedWithVariant(act_rl, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 4, 5, st);
+            try mlx.check(mlx.mlx_array_eval(y2_b));
+            _ = mlx.mlx_array_free(y2_b);
+        }
+        const s2_rl4_1l = (nowMs() - t_s2_rl4_0) / @as(f64, @floatFromInt(bench_iters));
 
         const s1_w_bytes: f64 = @as(f64, @floatFromInt(n_act)) * @as(f64, @floatFromInt(n_s1)) * @as(f64, @floatFromInt((k_dim / 2) + nb_s1 * 8 + nb_s1 * 4));
         const s2_w_bytes: f64 = @as(f64, @floatFromInt(n_act)) * @as(f64, @floatFromInt(k_dim)) * @as(f64, @floatFromInt((inter / 2) + nb_s2 * 8 + nb_s2 * 4));
         const tot_w_bytes: f64 = s1_w_bytes + s2_w_bytes;
         const old_40l = old_1l_ms * 40.0;
         const rl_40l = rl_1l_ms * 40.0;
+        const rl4_40l = rl4_1l_ms * 40.0;
         const old_gbps = (tot_w_bytes / 1e9) / (old_1l_ms / 1e3);
         const rl_gbps = (tot_w_bytes / 1e9) / (rl_1l_ms / 1e3);
+        const rl4_gbps = (tot_w_bytes / 1e9) / (rl4_1l_ms / 1e3);
         const s1_old_gbps = (s1_w_bytes / 1e9) / (s1_old_1l / 1e3);
         const s1_rl_gbps = (s1_w_bytes / 1e9) / (s1_rl_1l / 1e3);
         const s2_old_gbps = (s2_w_bytes / 1e9) / (s2_old_1l / 1e3);
         const s2_rl_gbps = (s2_w_bytes / 1e9) / (s2_rl_1l / 1e3);
+        const s2_rl4_gbps = (s2_w_bytes / 1e9) / (s2_rl4_1l / 1e3);
 
         std.debug.print(
-            "[wave6-m17-reglut] M={d} pairs={d} act={d} | S1_f32(max={e:.2},cos={d:.6}) S2(max={e:.2},cos={d:.6}) full(max={e:.2},cos={d:.6}) 4x-0ULP=ok | 40L: old={d:.2}ms ({d:.1} GB/s) -> m17_rl={d:.2}ms ({d:.1} GB/s, delta={d:.2}ms) | S1: {d:.2}ms ({d:.1} GB/s) -> {d:.2}ms ({d:.1} GB/s) | S2: {d:.2}ms ({d:.1} GB/s) -> {d:.2}ms ({d:.1} GB/s)\n",
+            "[wave6-m17-reglut] M={d} pairs={d} act={d} | S1_f32(max={e:.2},cos={d:.6}) S2_f32(max={e:.2},cos={d:.6}) full(max={e:.2},cos={d:.6}) 4x-0ULP=ok | 40L: old={d:.2}ms ({d:.1} GB/s) -> it2={d:.2}ms ({d:.1} GB/s, d={d:.2}ms) / it4={d:.2}ms ({d:.1} GB/s, d={d:.2}ms) | S1: {d:.2}ms ({d:.1} GB/s) -> {d:.2}ms ({d:.1} GB/s) | S2: {d:.2}ms ({d:.1} GB/s) -> it2={d:.2}ms ({d:.1} GB/s) / it4={d:.2}ms ({d:.1} GB/s)\n",
             .{
                 m_cur, g_pairs, n_act,
-                st1_f32.max_abs, st1_f32.cos, st2.max_abs, st2.cos, st_out.max_abs, st_out.cos,
-                old_40l, old_gbps, rl_40l, rl_gbps, rl_40l - old_40l,
+                st1_f32.max_abs, st1_f32.cos, st2_f32.max_abs, st2_f32.cos, st_out.max_abs, st_out.cos,
+                old_40l, old_gbps, rl_40l, rl_gbps, rl_40l - old_40l, rl4_40l, rl4_gbps, rl4_40l - old_40l,
                 s1_old_1l * 40.0, s1_old_gbps, s1_rl_1l * 40.0, s1_rl_gbps,
-                s2_old_1l * 40.0, s2_old_gbps, s2_rl_1l * 40.0, s2_rl_gbps,
+                s2_old_1l * 40.0, s2_old_gbps, s2_rl_1l * 40.0, s2_rl_gbps, s2_rl4_1l * 40.0, s2_rl4_gbps,
             },
         );
     }

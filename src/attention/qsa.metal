@@ -15633,9 +15633,17 @@ if (lane == 0u) OUT_S[b] = sc;
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
+#ifndef K37_FAST_MODE
+#define K37_FAST_MODE 0
+#endif
 static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
 constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 11 : 5;
+#if K37_FAST_MODE != 0
+static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 37 MAX_W out of range");
+constexpr int K37_MAX_W = MAX_W;
+#else
 constexpr int K37_MAX_W = 5;
+#endif
 constexpr int K37_MAX_KB = 512;
 constexpr int K37_SLICE_CAP = 640;
 
@@ -16029,6 +16037,45 @@ const bool hv_vec = (p0 > 0) && (reinterpret_cast<ulong>(hv_ptr + hv_base) & 15u
 const bool nk_vec = (reinterpret_cast<ulong>(nkb + nk_base) & 15ul) == 0 && nk_st3 == 1 && (nk_st2 & 7) == 0;
 const bool nv_vec = (reinterpret_cast<ulong>(nvb + nv_base) & 15ul) == 0 && nv_st3 == 1 && (nv_st2 & 7) == 0;
 
+#if K37_FAST_MODE == 1
+// Pre-load & pre-scale this thread's 8 Q elements per query once before the KV tile loop (0-ULP bit-exact, 0 extra SMEM).
+float q_reg[K37_MAX_W][8];
+#pragma clang loop unroll(full)
+for (int w = 0; w < K37_MAX_W; ++w) {
+  if (w < qL) {
+    const long q_base_w = q_base0 + (long)w * q_st2;
+    if (q_vec) {
+      tnx_unpack8_f32(*((const device uint4*)(qb + q_base_w) + lane), q_reg[w]);
+    } else {
+      for (int d = 0; d < 8; ++d) q_reg[w][d] = float(qb[q_base_w + (long)(lane * 8 + d) * q_st3]);
+    }
+    #pragma clang loop unroll(full)
+    for (int d = 0; d < 8; ++d) q_reg[w][d] *= scale_log2e;
+  } else {
+    #pragma clang loop unroll(full)
+    for (int d = 0; d < 8; ++d) q_reg[w][d] = 0.0f;
+  }
+}
+#elif K37_FAST_MODE == 2
+// Pre-load packed raw Q (16 regs at MAX_W=4) once before the KV tile loop (0-ULP bit-exact, 0 extra SMEM).
+uint4 q_raw[K37_MAX_W];
+#pragma clang loop unroll(full)
+for (int w = 0; w < K37_MAX_W; ++w) {
+  if (w < qL) {
+    const long q_base_w = q_base0 + (long)w * q_st2;
+    if (q_vec) {
+      q_raw[w] = *((const device uint4*)(qb + q_base_w) + lane);
+    } else {
+      T qe[8];
+      for (int d = 0; d < 8; ++d) qe[d] = T(qb[q_base_w + (long)(lane * 8 + d) * q_st3]);
+      q_raw[w] = tnx_pack8_elem(qe);
+    }
+  } else {
+    q_raw[w] = uint4(0);
+  }
+}
+#endif
+
 float m_acc[K37_MAX_W];
 float l_acc[K37_MAX_W];
 float acc[K37_MAX_W][8];
@@ -16142,13 +16189,30 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
     if (w >= qL) break;
     if (((tile_any_w >> w) & 1u) == 0u) continue;
 
+#if K37_FAST_MODE == 1
+    float part[8];
+    #pragma clang loop unroll(full)
+    for (int k_i = 0; k_i < 8; ++k_i) {
+      float kf[8];
+      tnx_unpack8_f32(sm.kv.k_tg[k_i][lane], kf);
+      float a0 = q_reg[w][0] * kf[0], a1 = q_reg[w][1] * kf[1];
+      a0 = fma(q_reg[w][2], kf[2], a0); a1 = fma(q_reg[w][3], kf[3], a1);
+      a0 = fma(q_reg[w][4], kf[4], a0); a1 = fma(q_reg[w][5], kf[5], a1);
+      a0 = fma(q_reg[w][6], kf[6], a0); a1 = fma(q_reg[w][7], kf[7], a1);
+      part[k_i] = a0 + a1;
+    }
+#else
     float qf[8];
+#if K37_FAST_MODE == 2
+    tnx_unpack8_f32(q_raw[w], qf);
+#else
     const long q_base_w = q_base0 + (long)w * q_st2;
     if (q_vec) {
       tnx_unpack8_f32(*((const device uint4*)(qb + q_base_w) + lane), qf);
     } else {
       for (int d = 0; d < 8; ++d) qf[d] = float(qb[q_base_w + (long)(lane * 8 + d) * q_st3]);
     }
+#endif
     #pragma clang loop unroll(full)
     for (int d = 0; d < 8; ++d) qf[d] *= scale_log2e;
 
@@ -16163,6 +16227,7 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
       a0 = fma(qf[6], kf[6], a0); a1 = fma(qf[7], kf[7], a1);
       part[k_i] = a0 + a1;
     }
+#endif
     const float total = tnx_reduce8(part, lane);
     const bool lane_valid = ((lane_wm >> w) & 1u) != 0u;
     const float y = lane_valid ? total : -INFINITY;
