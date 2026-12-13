@@ -2653,7 +2653,11 @@ if (lane == 0u) {
 
 #elif FUSED_MOE_MODE == 6
 
-// One TG of 32 threads (1 simdgroup) per (row m, 256-col block g) computes SwiGLU + splitmix64 + FWHT256.
+#ifndef ROT_ONLY
+#define ROT_ONLY 0
+#endif
+
+// One TG of 32 threads (1 simdgroup) per (row m, 256-col block g) computes [SwiGLU +] splitmix64 + FWHT256.
 static_assert(INTER >= 256 && (INTER % 256) == 0, "INTER must be a multiple of 256");
 
 const int g = int(threadgroup_position_in_grid.x);
@@ -2661,6 +2665,39 @@ const int m = int(threadgroup_position_in_grid.y);
 const uint lane = thread_index_in_simdgroup;
 const int k0 = g * 256 + int(lane) * 8;
 
+#if ROT_ONLY != 0
+const size_t in_off = size_t(m) * size_t(INTER) + size_t(k0);
+vec<IN_T, 4> a0, a1;
+if constexpr (sizeof(IN_T) == 2) {
+  const uint4 av = *(const device uint4*)(Y1 + in_off);
+  a0 = as_type<vec<IN_T, 4>>(av.xy);
+  a1 = as_type<vec<IN_T, 4>>(av.zw);
+} else {
+  a0 = *(const device vec<IN_T, 4>*)(Y1 + in_off);
+  a1 = *(const device vec<IN_T, 4>*)(Y1 + in_off + 4u);
+}
+
+float v[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  float s0, s1;
+  TNX_SPLITMIX_SIGN(k0 + r, s0);
+  TNX_SPLITMIX_SIGN(k0 + 4 + r, s1);
+  v[r] = float(a0[r]) * s0;
+  v[4 + r] = float(a1[r]) * s1;
+}
+TNX_FWHT256(v, 0, lane);
+
+const size_t out_off = size_t(m) * size_t(INTER) + size_t(k0);
+if constexpr (sizeof(OT) == 2) {
+  const vec<OT, 4> o0 = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
+  const vec<OT, 4> o1 = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+  *(device uint4*)(ACT_ROT + out_off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+} else {
+  *(device vec<OT, 4>*)(ACT_ROT + out_off) = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
+  *(device vec<OT, 4>*)(ACT_ROT + out_off + 4u) = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+}
+#else
 const size_t in_base = size_t(m) * size_t(2 * INTER);
 const vec<IN_T, 4> g0 = *(const device vec<IN_T, 4>*)(Y1 + in_base + size_t(k0));
 const vec<IN_T, 4> g1 = *(const device vec<IN_T, 4>*)(Y1 + in_base + size_t(k0) + 4u);
@@ -2684,6 +2721,7 @@ TNX_FWHT256(v, 0, lane);
 const size_t out_off = size_t(m) * size_t(INTER) + size_t(k0);
 *(device vec<OT, 4>*)(ACT_ROT + out_off) = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
 *(device vec<OT, 4>*)(ACT_ROT + out_off + 4u) = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+#endif
 
 #elif FUSED_MOE_MODE == 7
 

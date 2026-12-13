@@ -148,6 +148,7 @@ pub fn launched(l: *List) void {
         }
     }
     l.add(.{ .who = "hint4l moe hot ws", .bm = 16, .bn = 64, .bk = 64, .nsg = 4, .trans_r = true, .macc = false, .types = .bf16_f32, .cap = 8 });
+    l.add(.{ .who = "hint4l moe nax v2", .bm = 16, .bn = 32, .bk = 16, .nsg = 0, .trans_r = true, .relaxed = true, .macc = true, .types = .bf16_f32, .cap = 16 });
 }
 
 fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {

@@ -79,6 +79,7 @@ const RouterTopKGateSmallM1tgCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cn
 const RouterTopKGateSplitNGemmCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, bm_t: c_int, bn_t: c_int, nsg_t: c_int, sk_t: c_int };
 const RouterTopKGateSplitNSoftmaxCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, sk_t: c_int, out_dt: mlx.mlx_dtype };
 var g_swiglu_rot_cfgs: std.AutoHashMapUnmanaged(SwigluRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_rot_only_cfgs: std.AutoHashMapUnmanaged(SwigluRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_shared_cfgs: std.AutoHashMapUnmanaged(Stage1H8SharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_v24_cfgs: std.AutoHashMapUnmanaged(Stage1H8V24CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_dedup_h8_cfgs: std.AutoHashMapUnmanaged(Stage1DedupH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -193,6 +194,7 @@ var stage2_dedup_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_gemv_inline_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_rot_dep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rot_only_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_tiles_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var route_hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_scan_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -1441,6 +1443,21 @@ fn getSwigluRotDepKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     swiglu_rot_dep_kernel = kern;
+    return kern;
+}
+
+fn getRotHint8OnlyKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (rot_only_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_rot_only",
+        &.{"Y1"},
+        &.{"ACT_ROT"},
+        "#define FUSED_MOE_MODE 6\n#define ROT_ONLY 1\n" ++ SIGN_LUT_HEADER,
+        false,
+    );
+    rot_only_kernel = kern;
     return kern;
 }
 
@@ -3419,6 +3436,57 @@ pub fn swigluRotHint8WithDep(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     return swigluRotHint8Impl(y1, dep_opt, out_dt, st);
+}
+
+/// Lightweight H256 rotation-only kernel (`act [total_pairs, inter]` -> `act_rot [total_pairs, inter]`):
+/// applies exact `splitmix64` sign + `H=256` FWHT matching `swigluRotHint8` bit-for-bit, at half the DRAM read
+/// when Stage 1 has already fused SwiGLU.
+pub fn rotHint8Only(
+    act: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const sh = mlx.getShape(act);
+    if (sh.len != 2 or sh[0] < 1 or sh[1] < 256 or @rem(sh[1], 256) != 0) return error.TurboNaxBadShape;
+    const in_dt = mlx.mlx_array_dtype(act);
+    if (in_dt != .bfloat16 and in_dt != .float16 and in_dt != .float32) return error.TurboNaxBadShape;
+    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
+    const total_pairs = sh[0];
+    const inter = sh[1];
+    const nb_inter = @divExact(inter, 256);
+
+    const kern = try getRotHint8OnlyKernel();
+    const key = SwigluRotCfgKey{ .total_pairs = total_pairs, .inter = inter, .in_dt = in_dt, .out_dt = out_dt };
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    const kcfg = g_rot_only_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+        }
+        const osh = [_]c_int{ total_pairs, inter };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nb_inter * 32, total_pairs, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "IN_T", in_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OT", out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
+        try g_rot_only_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+
+    const ins1 = [_]mlx.mlx_array{act};
+    const in_vec = mlx.mlx_vector_array_new_data(&ins1, 1);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, kcfg, st));
+
+    var act_rot = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(act_rot);
+    try mlx.check(mlx.mlx_vector_array_get(&act_rot, out_vec, 0));
+    return act_rot;
 }
 
 fn getOrCreateRotQuant256Cfg(
