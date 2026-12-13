@@ -661,10 +661,11 @@ fn q2Top32WideNaxM128Kernel(need_lse: bool, top_k_p1_is_1: bool, m128_mode: u8) 
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     const slot = &q2_top32_wide_nax_m128_kernels[slot_idx];
     if (slot.*) |kern| return kern;
+    const kname_prefix: []const u8 = if (m128_mode == 2) "tnx_q2_g64_nax_wide_m128_bn64" else "tnx_q2_g64_nax_wide_m128";
     const kname = try std.fmt.allocPrintSentinel(
         std.heap.c_allocator,
-        if (m128_mode == 2) "tnx_q2_g64_nax_wide_m128_bn64_lse{d}_k1{d}" else "tnx_q2_g64_nax_wide_m128_lse{d}_k1{d}",
-        .{ @intFromBool(need_lse), @intFromBool(eff_k1) },
+        "{s}_lse{d}_k1{d}",
+        .{ kname_prefix, @intFromBool(need_lse), @intFromBool(eff_k1) },
         0,
     );
     defer std.heap.c_allocator.free(kname);
