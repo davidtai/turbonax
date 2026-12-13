@@ -201,6 +201,13 @@ for (int c = 0; c < MAX_C; ++c) {
 
 #elif PLE_MODE == 2
 
+#ifndef ROW_MAP
+#define ROW_MAP 0
+#endif
+#ifndef SKIP_NEW_STATE
+#define SKIP_NEW_STATE 0
+#endif
+
 static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");
 static_assert(K_SIZE >= 1 && K_SIZE <= 8, "K_SIZE must be 1..8");
 static_assert(STATE_LEN == (K_SIZE - 1) * DILATION, "STATE_LEN mismatch");
@@ -210,6 +217,11 @@ if (c0 >= C_TOT) return;
 
 const int t = int(threadgroup_position_in_grid.y);
 const int b = int(threadgroup_position_in_grid.z);
+#if ROW_MAP != 0
+const int s_row = int(row_map[b]);
+#else
+const int s_row = b;
+#endif
 const int s_len = gvn_shape[1];
 
 float cw[4][K_SIZE];
@@ -227,7 +239,7 @@ if (t < s_len) {
     vec<bfloat, 4> xv;
     if (idx < STATE_LEN) {
       if (HAS_PREV != 0) {
-        xv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(b) * size_t(STATE_LEN) + size_t(idx)) * size_t(C_TOT) + size_t(c0));
+        xv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(s_row) * size_t(STATE_LEN) + size_t(idx)) * size_t(C_TOT) + size_t(c0));
       } else {
         xv = vec<bfloat, 4>(bfloat(0.0f));
       }
@@ -255,12 +267,13 @@ if (t < s_len) {
   *(device vec<bfloat, 4>*)(out + row_off) = res4;
 }
 
+#if SKIP_NEW_STATE == 0
 if (t < STATE_LEN) {
   const int src_idx = s_len + t;
   vec<bfloat, 4> sv;
   if (src_idx < STATE_LEN) {
     if (HAS_PREV != 0) {
-      sv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(b) * size_t(STATE_LEN) + size_t(src_idx)) * size_t(C_TOT) + size_t(c0));
+      sv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(s_row) * size_t(STATE_LEN) + size_t(src_idx)) * size_t(C_TOT) + size_t(c0));
     } else {
       sv = vec<bfloat, 4>(bfloat(0.0f));
     }
@@ -270,6 +283,7 @@ if (t < STATE_LEN) {
   }
   *(device vec<bfloat, 4>*)(new_state + (size_t(b) * size_t(STATE_LEN) + size_t(t)) * size_t(C_TOT) + size_t(c0)) = sv;
 }
+#endif
 
 #elif PLE_MODE == 3
 
@@ -869,5 +883,47 @@ for (int u = 0; u < (K_SIZE - 1) + T_TILE; ++u) {
     }
   }
 }
+
+#elif PLE_MODE == 6
+
+// Single-dispatch batched PLE conv_state commit (`B = 1..64`, optional `ROW_MAP = 1` into `[cap, STATE_LEN, C_TOT]`):
+//   `next_conv[s_row, t, c] = (L + t < STATE_LEN) ? prev_conv[s_row, L + t, c] : gvn[b, L + t - STATE_LEN, c]`
+//   where `L = clamp(path_lens[b], 0, W)`. Pure subscript on `path_lens` and `row_map` (no device casts on small arrays).
+// Grid: (ceil(C_TOT / (4 * 256)) * 256, STATE_LEN, B), TG: (256, 1, 1).
+#ifndef ROW_MAP
+#define ROW_MAP 0
+#endif
+#ifndef HAS_PREV
+#define HAS_PREV 1
+#endif
+static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");
+static_assert(STATE_LEN >= 1 && STATE_LEN <= 64, "STATE_LEN must be 1..64");
+
+const int c0 = (int(threadgroup_position_in_grid.x) * 256 + int(thread_position_in_threadgroup.x)) * 4;
+if (c0 >= C_TOT) return;
+
+const int t = int(threadgroup_position_in_grid.y);
+if (t >= STATE_LEN) return;
+const int b = int(threadgroup_position_in_grid.z);
+#if ROW_MAP != 0
+const int s_row = int(row_map[b]);
+#else
+const int s_row = b;
+#endif
+const int w_len = int(gvn_shape[1]);
+const int L_safe = clamp(path_lens[b], 0, w_len);
+const int src_idx = L_safe + t;
+vec<bfloat, 4> sv;
+if (src_idx < STATE_LEN) {
+  if (HAS_PREV != 0) {
+    sv = *(const device vec<bfloat, 4>*)(prev_conv + (size_t(s_row) * size_t(STATE_LEN) + size_t(src_idx)) * size_t(C_TOT) + size_t(c0));
+  } else {
+    sv = vec<bfloat, 4>(bfloat(0.0f));
+  }
+} else {
+  const int g_t = src_idx - STATE_LEN;
+  sv = *(const device vec<bfloat, 4>*)(gvn + (size_t(b) * size_t(w_len) + size_t(g_t)) * size_t(C_TOT) + size_t(c0));
+}
+*(device vec<bfloat, 4>*)(next_conv + (size_t(s_row) * size_t(STATE_LEN) + size_t(t)) * size_t(C_TOT) + size_t(c0)) = sv;
 
 #endif

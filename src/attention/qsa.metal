@@ -31,7 +31,9 @@
 //   - QSA_KERNEL == 31 (tnx_attn_prefill_qkv_prep_quant_fast): 8-SG coalesced K26Q prefill QKV prep with shared RoPE trig + shuffle RoPE (bf16, hd=256, rd=64, hk=2)
 //   - QSA_KERNEL == 32 (tnx_qsa_score_select_fused_i8): fused NAX 16x32x128 int8 block score + exact MSD radix top-K block select (zero [S, nb] DRAM write/read)
 //   - QSA_KERNEL == 36 (tnx_qsa_pool_norm_rope_quant): fused 4-row key pool + rmsNorm + RoPE(rd=64, scale=4) + row-wise symmetric int8 quant (hd=128)
-//   - QSA_KERNEL == 37 (tnx_qsa_tree_dec_batch_multiq): Multi-Q KV-sharing batched tree/chain verify split-KV sparse SDPA partials (W=2..5, GQA=8, hd=256)
+//   - QSA_KERNEL == 37 (tnx_qsa_tree_dec_batch_multiq): Multi-Q KV-sharing batched tree/chain verify split-KV sparse/dense SDPA partials (W=2..5, GQA=8, hd=256)
+//   - QSA_KERNEL == 38 (tnx_qsa_tail_commit_batch): batched QSA tail + accepted raw-key block pack across up to 24 lanes (hd=128)
+//   - QSA_KERNEL == 39 (tnx_qsa_ring_append_slots): batched QSA raw-key ring shift-and-append across up to 24 slots (S=1..8, hd=128)
 
 #if !defined(QSA_KERNEL) && (defined(QSA_HEADER_NAX) || defined(QSA_HEADER_STD))
 
@@ -15004,15 +15006,16 @@ for (uint half_r = 0u; half_r < 2u; ++half_r) {
 
 #elif QSA_KERNEL == 34
 
-// Batched TG-shared S<=8 / Tree split-KV sparse verify attention partials across up to 11 lanes (`NO_STRIDES=1`, 30 Metal buffers)
+// Batched TG-shared S<=8 / Tree split-KV sparse+dense (`KB==0`) verify attention partials across up to 12 lanes (`NO_STRIDES=1`, 31 Metal buffers, anc packed in metab)
 // or up to 5 lanes (`NO_STRIDES=0` strided KV fallback, 28 Metal buffers; Metal limits compute encoders to 31 buffers).
-// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, ancb, metab, hk0..hk10, hv0..hv10 (28 inputs + 2 outputs = 30 buffers).
+// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, metab, tk0..tk11, tv0..tv11 (29 inputs + 2 outputs = 31 buffers).
 // Inputs (NO_STRIDES=0): qb, nkb, nvb, blkb, ancb, metab, hk0..hk4, hv0..hv4 (16 inputs + 2 outputs + 10 *_strides = 28 buffers).
 // Grid: (NS * GQA * 32, Hk, M_chunk), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 11 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 const int hk_id = int(threadgroup_position_in_grid.y);
 const int s_glob = int(threadgroup_position_in_grid.z);
 const int split = int(threadgroup_position_in_grid.x);
@@ -15042,7 +15045,7 @@ int b_id = -1;
 int s_loc = 0;
 for (int bi = 0; bi < B_CAP_TREE; ++bi) {
   if (bi >= n_act) break;
-  const int mb = 8 + bi * 12;
+  const int mb = 8 + bi * META_LANE_STRIDE;
   const int r0_loc = metab[mb + 0] - chunk_row0;
   const int wl = metab[mb + 1];
   if (s_glob >= r0_loc && s_glob < r0_loc + wl) {
@@ -15053,7 +15056,7 @@ for (int bi = 0; bi < B_CAP_TREE; ++bi) {
 }
 if (b_id < 0 || s_glob >= M_chunk) return;
 
-const int m_off = 8 + b_id * 12;
+const int m_off = 8 + b_id * META_LANE_STRIDE;
 const int row_off = metab[m_off + 0];
 const int qL = metab[m_off + 1];
 const int p0 = metab[m_off + 2];
@@ -15082,7 +15085,8 @@ switch (b_id) {
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
   case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  default: hk_ptr = tk10; hv_ptr = tv10; break;
+  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
+  default: hk_ptr = tk11; hv_ptr = tv11; break;
 }
 #else
 const device T* hk_ptr = hk0;
@@ -15139,7 +15143,11 @@ if (tix == 0) {
   }
   nsel_tg = lo_b;
   if (tree_mode != 0) {
+#if QSA_TREE_BATCH_NO_STRIDES != 0
+    const uint msk = uint(metab[m_off + 12 + s_loc]);
+#else
     const uint msk = ancb[row_off + s_loc];
+#endif
     int na = 0;
     const int lim = metal::min(nk_len, 16);
     for (int u = 0; u < lim; ++u) {
@@ -15165,23 +15173,35 @@ int L = 0;
 
 if (tree_mode != 0) {
   n_anc = n_anc_tg;
-  hist_complete = (p0 > 0) ? (p0 / RATIO) : 0;
-  tail_start = hist_complete * RATIO;
-  n_htail = (p0 > tail_start) ? (p0 - tail_start) : 0;
-  n_extra_node = (nb_blk_limit > 0) ? ((n_htail + n_anc) / RATIO) : 0;
-  if (n_extra_node > 0) {
-    n_anc_tail_off = n_extra_node * RATIO - n_htail;
-    n_htail_eff = 0;
-  } else {
+  if (KB == 0) {
+    // KB == 0 selects the dense causal prefix 0..p0-1 + tree ancestors without dereferencing blkb.
+    hist_complete = 0;
+    tail_start = 0;
+    n_htail = p0;
+    n_extra_node = 0;
     n_anc_tail_off = 0;
-    n_htail_eff = n_htail;
+    n_htail_eff = p0;
+    L = p0 + n_anc;
+  } else {
+    hist_complete = (p0 > 0) ? (p0 / RATIO) : 0;
+    tail_start = hist_complete * RATIO;
+    n_htail = (p0 > tail_start) ? (p0 - tail_start) : 0;
+    n_extra_node = (nb_blk_limit > 0) ? ((n_htail + n_anc) / RATIO) : 0;
+    if (n_extra_node > 0) {
+      n_anc_tail_off = n_extra_node * RATIO - n_htail;
+      n_htail_eff = 0;
+    } else {
+      n_anc_tail_off = 0;
+      n_htail_eff = n_htail;
+    }
+    const int n_anc_tail = (n_anc > n_anc_tail_off) ? (n_anc - n_anc_tail_off) : 0;
+    L = sel_len + n_htail_eff + n_anc_tail;
   }
-  const int n_anc_tail = (n_anc > n_anc_tail_off) ? (n_anc - n_anc_tail_off) : 0;
-  L = sel_len + n_htail_eff + n_anc_tail;
 } else {
   const int p = p0 + s_loc;
   const int complete = (p + 1 > 0) ? ((p + 1) / RATIO) : 0;
-  tail_start = complete * RATIO;
+  // KB == 0 selects the dense causal prefix 0..p without dereferencing blkb.
+  tail_start = (KB == 0) ? 0 : (complete * RATIO);
   tok_end = metal::min(p + 1, p0 + qL);
   const int ntail = (tok_end > tail_start) ? (tok_end - tail_start) : 0;
   L = (tok_end > 0) ? (sel_len + ntail) : 0;
@@ -15625,8 +15645,8 @@ if (lane == 0u) OUT_S[b] = sc;
 
 #elif QSA_KERNEL == 37
 
-// Multi-Q KV-sharing batched S=2..5 / Tree split-KV sparse verify attention partials across up to 11 lanes
-// (`NO_STRIDES=1`, 30 Metal buffers) or up to 5 lanes (`NO_STRIDES=0`, 28 Metal buffers).
+// Multi-Q KV-sharing batched S=2..5 / Tree split-KV sparse+dense (`KB==0`) verify attention partials across up to 12 lanes
+// (`NO_STRIDES=1`, 31 Metal buffers, anc packed in metab) or up to 5 lanes (`NO_STRIDES=0`, 28 Metal buffers).
 // 1 TG per (split, hk_id, lane_in_chunk): deduplicates/unions history blocks across all W queries of the lane
 // and streams each KV token ONCE from DRAM into shared k_tg/v_tg for all 8 Q-heads x W queries.
 // Grid: (NS * GQA * 32, Hk, n_act), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
@@ -15637,7 +15657,8 @@ if (lane == 0u) OUT_S[b] = sc;
 #define K37_FAST_MODE 0
 #endif
 static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 11 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 #if K37_FAST_MODE != 0
 static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 37 MAX_W out of range");
 constexpr int K37_MAX_W = MAX_W;
@@ -15664,7 +15685,7 @@ const int chunk_row0 = metab[5];
 const long M_tot_l = long(metab[6]);
 if (b_id < 0 || b_id >= n_act || b_id >= B_CAP_TREE) return;
 
-const int m_off = 8 + b_id * 12;
+const int m_off = 8 + b_id * META_LANE_STRIDE;
 const int row_off = metab[m_off + 0];
 const int qL = metab[m_off + 1];
 const int p0 = metab[m_off + 2];
@@ -15704,7 +15725,8 @@ switch (b_id) {
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
   case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  default: hk_ptr = tk10; hv_ptr = tv10; break;
+  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
+  default: hk_ptr = tk11; hv_ptr = tv11; break;
 }
 #else
 const device T* hk_ptr = hk0;
@@ -15770,32 +15792,41 @@ const int kL_tot = p0 + nk_len;
 // Step 1: per-query nsel_tot, nsel_h (< hist_complete), and tree ancestors.
 if (tix < qL) {
   const int w = tix;
-  const long bl_off_w = (long)(row_off + w) * bl_s2;
-  int lo_b = 0;
-  int hi_b = KB;
-  while (lo_b < hi_b) {
-    const int mid_b = (lo_b + hi_b) >> 1;
-    if (blkb[bl_off_w + (long)mid_b] != 0x7fffffff) {
-      lo_b = mid_b + 1;
-    } else {
-      hi_b = mid_b;
+  if (KB == 0) {
+    sm.nsel_tot[w] = 0;
+    sm.nsel_h[w] = hist_complete;
+  } else {
+    const long bl_off_w = (long)(row_off + w) * bl_s2;
+    int lo_b = 0;
+    int hi_b = KB;
+    while (lo_b < hi_b) {
+      const int mid_b = (lo_b + hi_b) >> 1;
+      if (blkb[bl_off_w + (long)mid_b] != 0x7fffffff) {
+        lo_b = mid_b + 1;
+      } else {
+        hi_b = mid_b;
+      }
     }
-  }
-  const int nt = lo_b;
-  sm.nsel_tot[w] = nt;
-  int lo_h = 0;
-  int hi_h = nt;
-  while (lo_h < hi_h) {
-    const int mid_h = (lo_h + hi_h) >> 1;
-    if (blkb[bl_off_w + (long)mid_h] < hist_complete) {
-      lo_h = mid_h + 1;
-    } else {
-      hi_h = mid_h;
+    const int nt = lo_b;
+    sm.nsel_tot[w] = nt;
+    int lo_h = 0;
+    int hi_h = nt;
+    while (lo_h < hi_h) {
+      const int mid_h = (lo_h + hi_h) >> 1;
+      if (blkb[bl_off_w + (long)mid_h] < hist_complete) {
+        lo_h = mid_h + 1;
+      } else {
+        hi_h = mid_h;
+      }
     }
+    sm.nsel_h[w] = lo_h;
   }
-  sm.nsel_h[w] = lo_h;
   if (tree_mode != 0) {
+#if QSA_TREE_BATCH_NO_STRIDES != 0
+    const uint msk = uint(metab[m_off + 12 + w]);
+#else
     const uint msk = ancb[row_off + w];
+#endif
     int na = 0;
     const int lim = metal::min(nk_len, 16);
     for (int u = 0; u < lim; ++u) {
@@ -15812,109 +15843,137 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 // Step 2: cooperatively cache sorted history block lists into SMEM + check identical fast path.
 // On split == NS - 1, thread 0 also computes Part-2 (tail + extra + new) attendance masks.
 const int n0 = sm.nsel_h[0];
-bool lens_eq = true;
-for (int w = 1; w < qL; ++w) {
-  if (sm.nsel_h[w] != n0) lens_eq = false;
-}
-uint any_diff = lens_eq ? 0u : 1u;
-const long bl_off0 = (long)row_off * bl_s2;
-int v0_0 = 0;
-int v0_1 = 0;
-if (tix < n0) {
-  v0_0 = blkb[bl_off0 + (long)tix];
-  sm.b_sm[0][tix] = v0_0;
-}
-if (tix + 256 < n0) {
-  v0_1 = blkb[bl_off0 + (long)(tix + 256)];
-  sm.b_sm[0][tix + 256] = v0_1;
-}
-for (int w = 1; w < qL; ++w) {
-  const int nw = sm.nsel_h[w];
-  const long bl_off_w = (long)(row_off + w) * bl_s2;
-  if (tix < nw) {
-    const int vw = blkb[bl_off_w + (long)tix];
-    sm.b_sm[w][tix] = vw;
-    if (lens_eq && vw != v0_0) any_diff = 1u;
-  }
-  if (tix + 256 < nw) {
-    const int vw = blkb[bl_off_w + (long)(tix + 256)];
-    sm.b_sm[w][tix + 256] = vw;
-    if (lens_eq && vw != v0_1) any_diff = 1u;
-  }
-}
-const uint sg_diff = simd_any(any_diff != 0u) ? 1u : 0u;
-if (lane == 0u) sm.diff_sg[sgid] = sg_diff;
-
-if (split == NS - 1 && tix == 0) {
-  for (int w = 0; w < qL; ++w) {
-    const long bl_off_w = (long)(row_off + w) * bl_s2;
-    const int nsel_w = sm.nsel_tot[w];
-    const int nsel_hw = sm.nsel_h[w];
-    const int sel_len_w = nsel_w * RATIO;
-    if (tree_mode != 0) {
-      const int n_anc_w = sm.n_anc[w];
-      const int n_extra_node_w = (nb_blk_limit > 0) ? ((n_htail + n_anc_w) / RATIO) : 0;
-      const int n_anc_tail_off_w = (n_extra_node_w > 0) ? (n_extra_node_w * RATIO - n_htail) : 0;
-      const int n_htail_eff_w = (n_extra_node_w > 0) ? 0 : n_htail;
-      const int n_anc_tail_w = (n_anc_w > n_anc_tail_off_w) ? (n_anc_w - n_anc_tail_off_w) : 0;
-      const int L_w = sel_len_w + n_htail_eff_w + n_anc_tail_w;
-      for (int vi = nsel_hw * RATIO; vi < L_w; ++vi) {
-        int pos_raw = 0;
-        bool ok_t = false;
-        if (vi < sel_len_w) {
-          const int b_i = vi / RATIO;
-          const int r_in_b = vi - b_i * RATIO;
-          const int b_id_val = blkb[bl_off_w + (long)b_i];
-          if (nb_blk_limit > 0 && b_id_val >= hist_complete) {
-            if (b_id_val < hist_complete + n_extra_node_w) {
-              const int slot = (b_id_val - hist_complete) * RATIO + r_in_b;
-              if (slot < n_htail) {
-                pos_raw = tail_start_h + slot;
-                ok_t = (pos_raw >= 0 && pos_raw < p0);
-              } else {
-                const int ai = slot - n_htail;
-                pos_raw = (ai < n_anc_w) ? sm.anc_pos[w][ai] : 0;
-                ok_t = (ai < n_anc_w && pos_raw >= p0 && pos_raw < kL_tot);
-              }
-            } else {
-              ok_t = false;
-            }
-          } else {
-            pos_raw = b_id_val * RATIO + r_in_b;
-            ok_t = (pos_raw >= 0 && pos_raw < p0);
+if (KB == 0) {
+  if (lane == 0u) sm.diff_sg[sgid] = 0u;
+  if (split == NS - 1 && tix == 0) {
+    for (int w = 0; w < qL; ++w) {
+      const uchar wbit = uchar(1u << w);
+      for (int rel = 0; rel < n_htail; ++rel) {
+        if (rel < 16) sm.part2_mask[rel] |= wbit;
+      }
+      if (tree_mode != 0) {
+        const int n_anc_w = sm.n_anc[w];
+        for (int ai = 0; ai < n_anc_w; ++ai) {
+          const int pos_raw = sm.anc_pos[w][ai];
+          if (pos_raw >= p0 && pos_raw < kL_tot) {
+            const int rel = pos_raw - tail_start_h;
+            if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= wbit;
           }
-        } else if (vi < sel_len_w + n_htail_eff_w) {
-          pos_raw = tail_start_h + (vi - sel_len_w);
-          ok_t = (pos_raw >= 0 && pos_raw < p0);
-        } else {
-          const int ai = n_anc_tail_off_w + (vi - sel_len_w - n_htail_eff_w);
-          pos_raw = (ai < n_anc_w) ? sm.anc_pos[w][ai] : 0;
-          ok_t = (ai < n_anc_w && pos_raw >= p0 && pos_raw < kL_tot);
         }
-        if (ok_t) {
+      } else {
+        const int tok_end_w = metal::min(p0 + w + 1, p0 + qL);
+        for (int pos_raw = p0; pos_raw < tok_end_w; ++pos_raw) {
           const int rel = pos_raw - tail_start_h;
-          if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= uchar(1u << w);
+          if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= wbit;
         }
       }
-    } else {
-      const int p_w = p0 + w;
-      const int complete_w = (p_w + 1 > 0) ? ((p_w + 1) / RATIO) : 0;
-      const int tail_start_w = complete_w * RATIO;
-      const int tok_end_w = metal::min(p_w + 1, p0 + qL);
-      const int ntail_w = (tok_end_w > tail_start_w) ? (tok_end_w - tail_start_w) : 0;
-      const int L_w = (tok_end_w > 0) ? (sel_len_w + ntail_w) : 0;
-      for (int vi = nsel_hw * RATIO; vi < L_w; ++vi) {
-        int pos_raw = 0;
-        if (vi < sel_len_w) {
-          const int b_i = vi / RATIO;
-          pos_raw = blkb[bl_off_w + (long)b_i] * RATIO + (vi - b_i * RATIO);
-        } else {
-          pos_raw = tail_start_w + (vi - sel_len_w);
+    }
+  }
+} else {
+  bool lens_eq = true;
+  for (int w = 1; w < qL; ++w) {
+    if (sm.nsel_h[w] != n0) lens_eq = false;
+  }
+  uint any_diff = lens_eq ? 0u : 1u;
+  const long bl_off0 = (long)row_off * bl_s2;
+  int v0_0 = 0;
+  int v0_1 = 0;
+  if (tix < n0) {
+    v0_0 = blkb[bl_off0 + (long)tix];
+    sm.b_sm[0][tix] = v0_0;
+  }
+  if (tix + 256 < n0) {
+    v0_1 = blkb[bl_off0 + (long)(tix + 256)];
+    sm.b_sm[0][tix + 256] = v0_1;
+  }
+  for (int w = 1; w < qL; ++w) {
+    const int nw = sm.nsel_h[w];
+    const long bl_off_w = (long)(row_off + w) * bl_s2;
+    if (tix < nw) {
+      const int vw = blkb[bl_off_w + (long)tix];
+      sm.b_sm[w][tix] = vw;
+      if (lens_eq && vw != v0_0) any_diff = 1u;
+    }
+    if (tix + 256 < nw) {
+      const int vw = blkb[bl_off_w + (long)(tix + 256)];
+      sm.b_sm[w][tix + 256] = vw;
+      if (lens_eq && vw != v0_1) any_diff = 1u;
+    }
+  }
+  const uint sg_diff = simd_any(any_diff != 0u) ? 1u : 0u;
+  if (lane == 0u) sm.diff_sg[sgid] = sg_diff;
+
+  if (split == NS - 1 && tix == 0) {
+    for (int w = 0; w < qL; ++w) {
+      const long bl_off_w = (long)(row_off + w) * bl_s2;
+      const int nsel_w = sm.nsel_tot[w];
+      const int nsel_hw = sm.nsel_h[w];
+      const int sel_len_w = nsel_w * RATIO;
+      if (tree_mode != 0) {
+        const int n_anc_w = sm.n_anc[w];
+        const int n_extra_node_w = (nb_blk_limit > 0) ? ((n_htail + n_anc_w) / RATIO) : 0;
+        const int n_anc_tail_off_w = (n_extra_node_w > 0) ? (n_extra_node_w * RATIO - n_htail) : 0;
+        const int n_htail_eff_w = (n_extra_node_w > 0) ? 0 : n_htail;
+        const int n_anc_tail_w = (n_anc_w > n_anc_tail_off_w) ? (n_anc_w - n_anc_tail_off_w) : 0;
+        const int L_w = sel_len_w + n_htail_eff_w + n_anc_tail_w;
+        for (int vi = nsel_hw * RATIO; vi < L_w; ++vi) {
+          int pos_raw = 0;
+          bool ok_t = false;
+          if (vi < sel_len_w) {
+            const int b_i = vi / RATIO;
+            const int r_in_b = vi - b_i * RATIO;
+            const int b_id_val = blkb[bl_off_w + (long)b_i];
+            if (nb_blk_limit > 0 && b_id_val >= hist_complete) {
+              if (b_id_val < hist_complete + n_extra_node_w) {
+                const int slot = (b_id_val - hist_complete) * RATIO + r_in_b;
+                if (slot < n_htail) {
+                  pos_raw = tail_start_h + slot;
+                  ok_t = (pos_raw >= 0 && pos_raw < p0);
+                } else {
+                  const int ai = slot - n_htail;
+                  pos_raw = (ai < n_anc_w) ? sm.anc_pos[w][ai] : 0;
+                  ok_t = (ai < n_anc_w && pos_raw >= p0 && pos_raw < kL_tot);
+                }
+              } else {
+                ok_t = false;
+              }
+            } else {
+              pos_raw = b_id_val * RATIO + r_in_b;
+              ok_t = (pos_raw >= 0 && pos_raw < p0);
+            }
+          } else if (vi < sel_len_w + n_htail_eff_w) {
+            pos_raw = tail_start_h + (vi - sel_len_w);
+            ok_t = (pos_raw >= 0 && pos_raw < p0);
+          } else {
+            const int ai = n_anc_tail_off_w + (vi - sel_len_w - n_htail_eff_w);
+            pos_raw = (ai < n_anc_w) ? sm.anc_pos[w][ai] : 0;
+            ok_t = (ai < n_anc_w && pos_raw >= p0 && pos_raw < kL_tot);
+          }
+          if (ok_t) {
+            const int rel = pos_raw - tail_start_h;
+            if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= uchar(1u << w);
+          }
         }
-        const bool ok_t = (pos_raw >= 0 && pos_raw < tok_end_w);
-        if (ok_t) {
-          const int rel = pos_raw - tail_start_h;
-          if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= uchar(1u << w);
+      } else {
+        const int p_w = p0 + w;
+        const int complete_w = (p_w + 1 > 0) ? ((p_w + 1) / RATIO) : 0;
+        const int tail_start_w = complete_w * RATIO;
+        const int tok_end_w = metal::min(p_w + 1, p0 + qL);
+        const int ntail_w = (tok_end_w > tail_start_w) ? (tok_end_w - tail_start_w) : 0;
+        const int L_w = (tok_end_w > 0) ? (sel_len_w + ntail_w) : 0;
+        for (int vi = nsel_hw * RATIO; vi < L_w; ++vi) {
+          int pos_raw = 0;
+          if (vi < sel_len_w) {
+            const int b_i = vi / RATIO;
+            pos_raw = blkb[bl_off_w + (long)b_i] * RATIO + (vi - b_i * RATIO);
+          } else {
+            pos_raw = tail_start_w + (vi - sel_len_w);
+          }
+          const bool ok_t = (pos_raw >= 0 && pos_raw < tok_end_w);
+          if (ok_t) {
+            const int rel = pos_raw - tail_start_h;
+            if (rel >= 0 && rel < 16) sm.part2_mask[rel] |= uchar(1u << w);
+          }
         }
       }
     }
@@ -15928,7 +15987,17 @@ for (int s_i = 0; s_i < 8; ++s_i) tot_diff |= sm.diff_sg[s_i];
 
 // Step 3: construct this split's union slice sm.slice_uni[0..n_u-1] (entry = (blk_id << 5) | w_mask).
 int n_u = 0;
-if (tot_diff == 0u) {
+if (KB == 0) {
+  const int U = hist_complete;
+  const int u_lo = (U * split) / NS;
+  const int u_hi = (U * (split + 1)) / NS;
+  n_u = u_hi - u_lo;
+  const uint full_mask = (1u << qL) - 1u;
+  for (int u = tix; u < n_u; u += 256) {
+    sm.slice_uni[u] = (uint(u_lo + u) << 5) | full_mask;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+} else if (tot_diff == 0u) {
   const int U = n0;
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
@@ -16270,6 +16339,122 @@ for (int w = 0; w < K37_MAX_W; ++w) {
     pml[pidx * 2] = empty ? -INFINITY : m_acc[w];
     pml[pidx * 2 + 1] = empty ? 0.0f : l_acc[w];
   }
+}
+
+#elif QSA_KERNEL == 38
+
+// Batched QSA tail + accepted raw-key block pack across up to 24 lanes (26 inputs + 2 outputs = 28 Metal buffers <= 31).
+// Inputs: raw_k_all [1, M_tot, D], meta [4 + 24*6] int32, tail0..tail23 (each [1, old_tail_len, D] bf16).
+// Outputs: full_k_out [1, max(1, total_blk_rows), D], new_tails_out [k_cnt, RATIO - 1, D].
+// Grid: (D, max(max_cat_len, RATIO - 1), k_cnt), TG: (D, 1, 1).
+const int d = int(thread_position_in_threadgroup.x);
+const int r = int(threadgroup_position_in_grid.y);
+const int bi = int(threadgroup_position_in_grid.z);
+if (d >= D) return;
+const int total_blk_rows = meta[0];
+const int k_cnt = meta[1];
+if (bi >= k_cnt) return;
+if (total_blk_rows == 0 && bi == 0 && r == 0) {
+  full_k_out[d] = T(0);
+}
+const int mb = 4 + bi * 6;
+const int qb = meta[mb + 0];
+const int l_c = meta[mb + 1];
+const int old_tail_len = meta[mb + 2];
+const int n_new_rows = meta[mb + 3];
+const int blk_row_off = meta[mb + 4];
+const int new_tail_len = meta[mb + 5];
+const int cat_len = old_tail_len + l_c;
+const int tail_cap = RATIO - 1;
+if (r < tail_cap && r >= new_tail_len) {
+  new_tails_out[((size_t)bi * (size_t)tail_cap + (size_t)r) * (size_t)D + (size_t)d] = T(0);
+}
+if (r >= cat_len) return;
+T val;
+if (r < old_tail_len) {
+  const device T* t_ptr = tail0;
+  switch (bi) {
+    case 0: t_ptr = tail0; break;
+    case 1: t_ptr = tail1; break;
+    case 2: t_ptr = tail2; break;
+    case 3: t_ptr = tail3; break;
+    case 4: t_ptr = tail4; break;
+    case 5: t_ptr = tail5; break;
+    case 6: t_ptr = tail6; break;
+    case 7: t_ptr = tail7; break;
+    case 8: t_ptr = tail8; break;
+    case 9: t_ptr = tail9; break;
+    case 10: t_ptr = tail10; break;
+    case 11: t_ptr = tail11; break;
+    case 12: t_ptr = tail12; break;
+    case 13: t_ptr = tail13; break;
+    case 14: t_ptr = tail14; break;
+    case 15: t_ptr = tail15; break;
+    case 16: t_ptr = tail16; break;
+    case 17: t_ptr = tail17; break;
+    case 18: t_ptr = tail18; break;
+    case 19: t_ptr = tail19; break;
+    case 20: t_ptr = tail20; break;
+    case 21: t_ptr = tail21; break;
+    case 22: t_ptr = tail22; break;
+    default: t_ptr = tail23; break;
+  }
+  val = t_ptr[(size_t)r * (size_t)D + (size_t)d];
+} else {
+  val = raw_k_all[(size_t)(qb + (r - old_tail_len)) * (size_t)D + (size_t)d];
+}
+if (r < n_new_rows) {
+  full_k_out[(size_t)(blk_row_off + r) * (size_t)D + (size_t)d] = val;
+} else {
+  const int tr = r - n_new_rows;
+  if (tr < new_tail_len) {
+    new_tails_out[((size_t)bi * (size_t)tail_cap + (size_t)tr) * (size_t)D + (size_t)d] = val;
+  }
+}
+
+#elif QSA_KERNEL == 39
+
+// Batched QSA raw-key ring shift-and-append for up to 24 slots (S=1..8, RING_ROWS, D=128, bf16).
+// 25 inputs (k_new, r0..r23) + 1 output (out) = 26 Metal buffers <= 31.
+// Grid: (256, 1, k_cnt), TG: (256, 1, 1).
+const int bb = int(threadgroup_position_in_grid.z);
+const int tid = int(thread_position_in_threadgroup.x);
+constexpr int D4 = D / 4;
+constexpr int TOTAL4 = RING_ROWS * D4;
+const device vec<T, 4>* K4 = (const device vec<T, 4>*)k_new + (size_t)bb * (size_t)(S * D4);
+const device T* r_src = r0;
+switch (bb) {
+  case 0: r_src = r0; break;
+  case 1: r_src = r1; break;
+  case 2: r_src = r2; break;
+  case 3: r_src = r3; break;
+  case 4: r_src = r4; break;
+  case 5: r_src = r5; break;
+  case 6: r_src = r6; break;
+  case 7: r_src = r7; break;
+  case 8: r_src = r8; break;
+  case 9: r_src = r9; break;
+  case 10: r_src = r10; break;
+  case 11: r_src = r11; break;
+  case 12: r_src = r12; break;
+  case 13: r_src = r13; break;
+  case 14: r_src = r14; break;
+  case 15: r_src = r15; break;
+  case 16: r_src = r16; break;
+  case 17: r_src = r17; break;
+  case 18: r_src = r18; break;
+  case 19: r_src = r19; break;
+  case 20: r_src = r20; break;
+  case 21: r_src = r21; break;
+  case 22: r_src = r22; break;
+  default: r_src = r23; break;
+}
+const device vec<T, 4>* R4 = (const device vec<T, 4>*)r_src;
+device vec<T, 4>* O4 = (device vec<T, 4>*)out + (size_t)bb * (size_t)TOTAL4;
+for (int i = tid; i < TOTAL4; i += 256) {
+  const int row = i / D4;
+  const int col = i - row * D4;
+  O4[i] = (row < RING_ROWS - S) ? R4[(row + S) * D4 + col] : K4[(row - (RING_ROWS - S)) * D4 + col];
 }
 
 #endif

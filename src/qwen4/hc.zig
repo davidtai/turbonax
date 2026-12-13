@@ -188,12 +188,12 @@ var g_l1_mode18_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@
 var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
-var g_smallm_norm_fast_cfgs: [257][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_down_fast_cfgs: [257][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
-var g_smallm_silu_fast_cfgs: [257][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
-var g_smallm_up_fast_cfgs: [257][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_silu_up_mix_fast_cfgs: [257][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
-var g_smallm_norm_down_fast_cfgs: [257][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_smallm_norm_fast_cfgs: [513][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
+var g_smallm_down_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_silu_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_up_fast_cfgs: [513][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
+var g_smallm_silu_up_mix_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_norm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
 pub fn reloadHcEnv() void {
@@ -3082,7 +3082,7 @@ pub fn hcNormRotDown(
     return hcNormRotDownWithNsg(h_in, norm_w, down_q, down_s, inj_w, prev_out, prev_inj, hc, hidden, n_down, m_rows, eps, null, st);
 }
 
-/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..256`).
+/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..512`).
 pub fn hcSmallMMaxM() c_int {
     const cached = g_hc_smallm_max_m_env.load(.monotonic);
     if (cached > 0) return cached;
@@ -3090,7 +3090,7 @@ pub fn hcSmallMMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 128;
     } else 128;
-    const val: c_int = @max(@as(c_int, 128), @min(@as(c_int, 256), raw_v));
+    const val: c_int = @max(@as(c_int, 128), @min(@as(c_int, 512), raw_v));
     g_hc_smallm_max_m_env.store(val, .monotonic);
     return val;
 }
@@ -3239,7 +3239,7 @@ pub fn hcSmallMNormQuant(
     const with_inj = inj_w != null;
     const kern = try getSmallMNormQuantKernel(with_write, with_inj);
     const eps_bits: u32 = @bitCast(eps);
-    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 256 and eps_bits != 0);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512 and eps_bits != 0);
     const fast_eps = g_hc_smallm_norm_eps_bits.load(.acquire);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
         if (g_smallm_norm_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
@@ -3369,7 +3369,7 @@ pub fn hcSmallMDownSplitK(
     const kern = try getSmallMDownSplitKKernel();
     const bn: c_int = if (hcSmallMDownBn() == 32 and m_rows <= 256) 32 else 64;
     const bn_idx: usize = @intFromBool(bn == 32);
-    const is_std_shape = (k_tot == 8192 and m_rows >= 1 and m_rows <= 256);
+    const is_std_shape = (k_tot == 8192 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
@@ -3439,7 +3439,7 @@ pub fn hcSmallMSiluQuantRf(
     if (m_rows < 1 or hc < 1 or hc > 8) return error.TurboNaxBadShape;
     const with_inj = inj_part_opt != null;
     const kern = try getSmallMSiluQuantRfKernel(with_inj);
-    const is_std_shape = (hc == 4 and m_rows >= 1 and m_rows <= 256);
+    const is_std_shape = (hc == 4 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_smallm_silu_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
@@ -3535,7 +3535,7 @@ pub fn hcUpMixPrefillFromHSmallM(
         128 => 3,
         else => 0,
     };
-    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 256);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
@@ -3630,7 +3630,7 @@ pub fn hcSmallMSiluUpMixFromDownPart(
     }
     const with_inj = inj_part_opt != null;
     const kern = try getSmallMSiluUpMixKernel(with_inj);
-    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 256);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
@@ -3735,7 +3735,7 @@ pub fn hcSmallMNormDownFused(
     const nsg: c_int = if (bm == 16) 2 else 4;
     const bm_idx: usize = if (bm == 32) 1 else 0;
     const eps_bits: u32 = @bitCast(eps);
-    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 256 and eps_bits != 0);
+    const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512 and eps_bits != 0);
     const fast_eps = g_hc_smallm_norm_down_eps_bits.load(.acquire);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
         if (g_smallm_norm_down_fast_cfgs[@intCast(m_rows)][bm_idx][@intFromBool(with_write)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
@@ -12336,6 +12336,16 @@ pub fn runWave10HcBn32Parity(st: mlx.mlx_stream) !void {
     try std.testing.expectEqual(@as(c_int, 256), hcSmallMMaxM());
     try std.testing.expect(canUseHcSmallMNax(hc, hidden, low, 256));
     try std.testing.expect(!canUseHcSmallMNax(hc, hidden, low, 257));
+
+    _ = HcTestEnvC.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "512", 1);
+    reloadHcEnv();
+    try std.testing.expectEqual(@as(c_int, 512), hcSmallMMaxM());
+    try std.testing.expect(canUseHcSmallMNax(hc, hidden, low, 512));
+    try std.testing.expect(!canUseHcSmallMNax(hc, hidden, low, 513));
+
+    _ = HcTestEnvC.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "999", 1);
+    reloadHcEnv();
+    try std.testing.expectEqual(@as(c_int, 512), hcSmallMMaxM());
 
     const nw = try hcMakeTestBf(alloc, 0xA001, &.{ hc, hidden }, 0.4, st);
     defer _ = mlx.mlx_array_free(nw);

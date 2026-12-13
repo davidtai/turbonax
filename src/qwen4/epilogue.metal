@@ -1235,8 +1235,14 @@ if (sgid < uint(TL)) {
 #ifndef LAZY_COMMIT
 #define LAZY_COMMIT 0
 #endif
+#ifndef ROW_MAP
+#define ROW_MAP 0
+#endif
 #if LAZY_COMMIT
 static_assert(LINEAR == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "LAZY_COMMIT requires LINEAR=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
+#endif
+#if ROW_MAP
+static_assert(LAZY_COMMIT == 1, "ROW_MAP requires LAZY_COMMIT=1");
 #endif
 static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
 static_assert((HV % HK) == 0, "HV must be divisible by HK");
@@ -1249,6 +1255,11 @@ const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const int blk = int(threadgroup_position_in_grid.y);
 const uint b_idx = threadgroup_position_in_grid.z;
+#if ROW_MAP
+const uint s_row = uint(row_map[b_idx]);
+#else
+const uint s_row = b_idx;
+#endif
 const uint hv0 = uint(blk) * 2u;
 const uint hv1 = hv0 + 1u;
 const uint h_local = sgid >> 4;
@@ -1264,16 +1275,16 @@ const device T* b_in_b = b_in + size_t(b_idx) * size_t(TL) * size_t(ABS);
 #endif
 #if LAZY_COMMIT
 const int prev_tl = int(prev_pk_shape[1]);
-const int prev_L = clamp(prev_path_lens[b_idx], 0, prev_tl);
-const device T* conv_state_b = prev_conv_in + (size_t(b_idx) * size_t(3 + prev_tl) + size_t(prev_L)) * size_t(C);
-const device float* prev_pk_b = prev_pk + size_t(b_idx) * size_t(prev_tl) * size_t(HK * 128);
-const device float* prev_pv_b = prev_pv + size_t(b_idx) * size_t(prev_tl) * size_t(HV * 128);
-const device float* prev_pg_b = prev_pg + size_t(b_idx) * size_t(prev_tl) * size_t(HV * 2);
-device StT* committed_state_b = committed_state + size_t(b_idx) * size_t(HV) * 128u * 128u;
+const int prev_L = clamp(prev_path_lens[s_row], 0, prev_tl);
+const device T* conv_state_b = prev_conv_in + (size_t(s_row) * size_t(3 + prev_tl) + size_t(prev_L)) * size_t(C);
+const device float* prev_pk_b = prev_pk + size_t(s_row) * size_t(prev_tl) * size_t(HK * 128);
+const device float* prev_pv_b = prev_pv + size_t(s_row) * size_t(prev_tl) * size_t(HV * 128);
+const device float* prev_pg_b = prev_pg + size_t(s_row) * size_t(prev_tl) * size_t(HV * 2);
+device StT* committed_state_b = committed_state + size_t(s_row) * size_t(HV) * 128u * 128u;
 #else
-const device T* conv_state_b = conv_state + size_t(b_idx) * size_t(3) * size_t(C);
+const device T* conv_state_b = conv_state + size_t(s_row) * size_t(3) * size_t(C);
 #endif
-const device StT* state_in_b = state_in + size_t(b_idx) * size_t(HV) * 128u * 128u;
+const device StT* state_in_b = state_in + size_t(s_row) * size_t(HV) * 128u * 128u;
 #if LAZY_COMMIT
 const device T* z_buf_b = qkv_b;
 #else
@@ -1283,10 +1294,10 @@ const device T* z_buf_b = z_buf + size_t(b_idx) * size_t(TL) * size_t(Z_STRIDE);
 device ROT_T* x_rot_b = x_rot + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
 #endif
 #if STATE_OUT != 1
-device float* pk_b = pk + size_t(b_idx) * size_t(TL) * size_t(HK * 128);
-device float* pv_b = pv + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
-device float* pg_b = pg + size_t(b_idx) * size_t(TL) * size_t(HV * 2);
-device T* conv_in_b = conv_in + size_t(b_idx) * size_t(3 + TL) * size_t(C);
+device float* pk_b = pk + size_t(s_row) * size_t(TL) * size_t(HK * 128);
+device float* pv_b = pv + size_t(s_row) * size_t(TL) * size_t(HV * 128);
+device float* pg_b = pg + size_t(s_row) * size_t(TL) * size_t(HV * 2);
+device T* conv_in_b = conv_in + size_t(s_row) * size_t(3 + TL) * size_t(C);
 #endif
 #if STATE_OUT != 0
 device T* conv_out_b = conv_out + size_t(b_idx) * size_t(3) * size_t(C);
@@ -2020,6 +2031,12 @@ if constexpr (BK_T > 0) {
 #ifndef FROM_IN
 #define FROM_IN 0
 #endif
+#ifndef ROW_MAP
+#define ROW_MAP 0
+#endif
+#if ROW_MAP
+static_assert(FROM_IN == 2, "ROW_MAP requires FROM_IN == 2");
+#endif
 static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
 static_assert((HV % HK) == 0, "HV must be divisible by HK");
 static_assert((C % 4) == 0, "C must be a multiple of 4");
@@ -2029,15 +2046,24 @@ const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const int blk = int(threadgroup_position_in_grid.y);
 const uint b_idx = threadgroup_position_in_grid.z;
+#if ROW_MAP
+const uint s_row = uint(row_map[b_idx]);
+#else
+const uint s_row = b_idx;
+#endif
 const int TL = int(pk_shape[1]);
+#if ROW_MAP
+const int L_safe = clamp(path_lens[s_row], 0, TL);
+#else
 const int L_safe = clamp(path_lens[b_idx], 1, TL);
+#endif
 
-// Part A: conv state copy conv_in[b, L_safe + 0..2, 0..C-1] -> next_conv[b, 0..2, 0..C-1]
+// Part A: conv state copy conv_in[s_row, L_safe + 0..2, 0..C-1] -> next_conv[b_idx, 0..2, 0..C-1]
 {
   const uint tid = sgid * 32u + lane;
   const uint c_v4 = uint(C) >> 2;
   const uint total_v4 = 3u * c_v4;
-  const device T* ci_b = conv_in + size_t(b_idx) * size_t(3 + TL) * size_t(C);
+  const device T* ci_b = conv_in + size_t(s_row) * size_t(3 + TL) * size_t(C);
   device T* co_b = next_conv + size_t(b_idx) * size_t(3) * size_t(C);
   for (uint idx = uint(blk) * 1024u + tid; idx < total_v4; idx += uint(HV / 2) * 1024u) {
     const uint r = idx / c_v4;
@@ -2047,18 +2073,19 @@ const int L_safe = clamp(path_lens[b_idx], 1, TL);
   }
 }
 
-// Part B: SSM state select/replay for lane b_idx
+// Part B: SSM state select/replay for lane b_idx (from persistent row s_row)
 {
   const uint h_local = sgid >> 4;
   const uint hv_idx = uint(blk) * 2u + h_local;
   const uint dv_base = (sgid & 15u) * 8u;
   const uint hk_idx = hv_idx / uint(GRP);
-  const size_t b_st_off = size_t(b_idx) * size_t(HV) * 128u * 128u;
-  const device StT* root_b = state_root + b_st_off;
+  const size_t src_st_off = size_t(s_row) * size_t(HV) * 128u * 128u;
+  const size_t dst_st_off = size_t(b_idx) * size_t(HV) * 128u * 128u;
+  const device StT* root_b = state_root + src_st_off;
 #if FROM_IN != 2
-  const device StT* final_b = state_final + b_st_off;
+  const device StT* final_b = state_final + src_st_off;
 #endif
-  device StT* dst_b = next_state + b_st_off;
+  device StT* dst_b = next_state + dst_st_off;
 
 #if FROM_IN == 0
   if (L_safe == 1) {
@@ -2089,9 +2116,9 @@ const int L_safe = clamp(path_lens[b_idx], 1, TL);
       st[r][2] = float(st_init[2]);
       st[r][3] = float(st_init[3]);
     }
-    const device float* pk_b = pk + size_t(b_idx) * size_t(TL) * size_t(HK * 128);
-    const device float* pv_b = pv + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
-    const device float* pg_b = pg + size_t(b_idx) * size_t(TL) * size_t(HV * 2);
+    const device float* pk_b = pk + size_t(s_row) * size_t(TL) * size_t(HK * 128);
+    const device float* pv_b = pv + size_t(s_row) * size_t(TL) * size_t(HV * 128);
+    const device float* pg_b = pg + size_t(s_row) * size_t(TL) * size_t(HV * 2);
 
     for (int t = (FROM_IN != 0 ? 0 : 1); t < L_safe; ++t) {
       const float4 kk = *(const device float4*)(pk_b + (size_t(t) * size_t(HK) + hk_idx) * 128u + lane * 4u);

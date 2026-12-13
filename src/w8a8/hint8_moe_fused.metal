@@ -7,7 +7,7 @@
 //   FUSED_MOE_MODE == 6: swigluRotHint8                (standalone fused SwiGLU + splitmix64 + H=256 FWHT -> pre-rotated f32/bf16)
 //   FUSED_MOE_MODE == 7: moeRouteTilesB256             (1-launch E<=256 counting sort + BM=64 tile scan -> tiles, tcount, rmap, order)
 
-#if FUSED_MOE_MODE == 1 || FUSED_MOE_MODE == 3 || FUSED_MOE_MODE == 4 || FUSED_MOE_MODE == 6 || FUSED_MOE_MODE == 17 || FUSED_MOE_MODE == 18 || FUSED_MOE_MODE == 20 || FUSED_MOE_MODE == 25 || FUSED_MOE_MODE == 26 || FUSED_MOE_MODE == 30 || FUSED_MOE_MODE == 31 || FUSED_MOE_MODE == 33 || FUSED_MOE_MODE == 36 || FUSED_MOE_MODE == 37 || FUSED_MOE_MODE == 40 || FUSED_MOE_MODE == 47
+#if FUSED_MOE_MODE == 1 || FUSED_MOE_MODE == 3 || FUSED_MOE_MODE == 4 || FUSED_MOE_MODE == 6 || FUSED_MOE_MODE == 17 || FUSED_MOE_MODE == 18 || FUSED_MOE_MODE == 20 || FUSED_MOE_MODE == 25 || FUSED_MOE_MODE == 26 || FUSED_MOE_MODE == 30 || FUSED_MOE_MODE == 31 || FUSED_MOE_MODE == 33 || FUSED_MOE_MODE == 36 || FUSED_MOE_MODE == 37 || FUSED_MOE_MODE == 40 || FUSED_MOE_MODE == 47 || FUSED_MOE_MODE == 53
 
 #ifndef TNX_SPLITMIX_SIGN
 #define TNX_SPLITMIX_SIGN(k_idx_, out_sgn_)              \
@@ -2653,7 +2653,11 @@ if (lane == 0u) {
 
 #elif FUSED_MOE_MODE == 6
 
-// One TG of 32 threads (1 simdgroup) per (row m, 256-col block g) computes SwiGLU + splitmix64 + FWHT256.
+#ifndef ROT_ONLY
+#define ROT_ONLY 0
+#endif
+
+// One TG of 32 threads (1 simdgroup) per (row m, 256-col block g) computes [SwiGLU +] splitmix64 + FWHT256.
 static_assert(INTER >= 256 && (INTER % 256) == 0, "INTER must be a multiple of 256");
 
 const int g = int(threadgroup_position_in_grid.x);
@@ -2661,6 +2665,39 @@ const int m = int(threadgroup_position_in_grid.y);
 const uint lane = thread_index_in_simdgroup;
 const int k0 = g * 256 + int(lane) * 8;
 
+#if ROT_ONLY != 0
+const size_t in_off = size_t(m) * size_t(INTER) + size_t(k0);
+vec<IN_T, 4> a0, a1;
+if constexpr (sizeof(IN_T) == 2) {
+  const uint4 av = *(const device uint4*)(Y1 + in_off);
+  a0 = as_type<vec<IN_T, 4>>(av.xy);
+  a1 = as_type<vec<IN_T, 4>>(av.zw);
+} else {
+  a0 = *(const device vec<IN_T, 4>*)(Y1 + in_off);
+  a1 = *(const device vec<IN_T, 4>*)(Y1 + in_off + 4u);
+}
+
+float v[8];
+#pragma clang loop unroll(full)
+for (int r = 0; r < 4; ++r) {
+  float s0, s1;
+  TNX_SPLITMIX_SIGN(k0 + r, s0);
+  TNX_SPLITMIX_SIGN(k0 + 4 + r, s1);
+  v[r] = float(a0[r]) * s0;
+  v[4 + r] = float(a1[r]) * s1;
+}
+TNX_FWHT256(v, 0, lane);
+
+const size_t out_off = size_t(m) * size_t(INTER) + size_t(k0);
+if constexpr (sizeof(OT) == 2) {
+  const vec<OT, 4> o0 = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
+  const vec<OT, 4> o1 = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+  *(device uint4*)(ACT_ROT + out_off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+} else {
+  *(device vec<OT, 4>*)(ACT_ROT + out_off) = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
+  *(device vec<OT, 4>*)(ACT_ROT + out_off + 4u) = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+}
+#else
 const size_t in_base = size_t(m) * size_t(2 * INTER);
 const vec<IN_T, 4> g0 = *(const device vec<IN_T, 4>*)(Y1 + in_base + size_t(k0));
 const vec<IN_T, 4> g1 = *(const device vec<IN_T, 4>*)(Y1 + in_base + size_t(k0) + 4u);
@@ -2684,6 +2721,7 @@ TNX_FWHT256(v, 0, lane);
 const size_t out_off = size_t(m) * size_t(INTER) + size_t(k0);
 *(device vec<OT, 4>*)(ACT_ROT + out_off) = vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
 *(device vec<OT, 4>*)(ACT_ROT + out_off + 4u) = vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
+#endif
 
 #elif FUSED_MOE_MODE == 7
 
@@ -11628,9 +11666,109 @@ if (int(lane) < NK) {
   SCORES[out_off] = TOUT(w);
 }
 
+#elif FUSED_MOE_MODE == 53
+
+// Fused Split-K Reduce + SwiGLU + splitmix64 sign + FWHT256 + B256F int8 quantizer:
+//   PARTIALS [SK * M, 2 * INTER] IN_T (f32 native Split-K output, or bf16/f16; reshaped from [SK, M, 2 * INTER])
+// -> ACT_Q    [M, INTER]         int8
+// -> ACT_S    [INTER / 256, M]   float
+// Template ints: INTER, SK, NSG. Template dtype: IN_T.
+// Grid: (M * NSG * 32, 1, 1), TG: (NSG * 32, 1, 1) where NSG = min(INTER / 256, 8).
+//   - For Qwen4 shared_gate_up (INTER=512): NSG=2 (64 threads/TG), 1 row/TG -> M=128 launches 128 TGs (100% 80-core fill).
+//   - Fixed sequential s=0..SK-1 FP32 sum matching turbonax/src/kernels/reduce.metal, zero atomics, zero SMEM/barriers
+//     -> 0-ULP bit-for-bit match vs reduce(partials -> f32) -> swigluQuantHint8.
+static_assert(INTER >= 256 && (INTER % 256) == 0, "MODE 53 requires INTER >= 256 and INTER % 256 == 0");
+static_assert(SK >= 1 && SK <= 16, "MODE 53 requires SK in 1..16");
+static_assert(NSG >= 1 && NSG <= 8, "MODE 53 requires NSG in 1..8");
+
+constexpr int NSEG = INTER / 256;
+constexpr int SPG = (NSEG + NSG - 1) / NSG;
+
+const size_t total_rows = size_t(PARTIALS_shape[0]) / size_t(SK);
+const int m = int(threadgroup_position_in_grid.x);
+if (size_t(m) >= total_rows) return;
+
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const size_t row_stride = size_t(2 * INTER);
+const size_t slice_stride = total_rows * row_stride;
+const size_t in_row = size_t(m) * row_stride;
+const size_t out_row = size_t(m) * size_t(INTER);
+
+#pragma clang loop unroll(full)
+for (int j = 0; j < SPG; ++j) {
+  const int seg = int(sgi) + j * NSG;
+  if (seg >= NSEG) break;
+  const int k0 = seg * 256 + int(lane) * 8;
+
+  float4 g0, g1, u0, u1;
+  if constexpr (sizeof(IN_T) == 2) {
+    const uint4 g_u4 = *(const device uint4*)(PARTIALS + in_row + size_t(k0));
+    const uint4 u_u4 = *(const device uint4*)(PARTIALS + in_row + size_t(INTER) + size_t(k0));
+    g0 = float4(as_type<vec<IN_T, 4>>(g_u4.xy));
+    g1 = float4(as_type<vec<IN_T, 4>>(g_u4.zw));
+    u0 = float4(as_type<vec<IN_T, 4>>(u_u4.xy));
+    u1 = float4(as_type<vec<IN_T, 4>>(u_u4.zw));
+#pragma clang loop unroll(full)
+    for (int s = 1; s < SK; ++s) {
+      const size_t s_row = size_t(s) * slice_stride + in_row;
+      const uint4 gs_u4 = *(const device uint4*)(PARTIALS + s_row + size_t(k0));
+      const uint4 us_u4 = *(const device uint4*)(PARTIALS + s_row + size_t(INTER) + size_t(k0));
+      g0 += float4(as_type<vec<IN_T, 4>>(gs_u4.xy));
+      g1 += float4(as_type<vec<IN_T, 4>>(gs_u4.zw));
+      u0 += float4(as_type<vec<IN_T, 4>>(us_u4.xy));
+      u1 += float4(as_type<vec<IN_T, 4>>(us_u4.zw));
+    }
+  } else {
+    g0 = float4(*(const device vec<IN_T, 4>*)(PARTIALS + in_row + size_t(k0)));
+    g1 = float4(*(const device vec<IN_T, 4>*)(PARTIALS + in_row + size_t(k0) + 4u));
+    u0 = float4(*(const device vec<IN_T, 4>*)(PARTIALS + in_row + size_t(INTER) + size_t(k0)));
+    u1 = float4(*(const device vec<IN_T, 4>*)(PARTIALS + in_row + size_t(INTER) + size_t(k0) + 4u));
+#pragma clang loop unroll(full)
+    for (int s = 1; s < SK; ++s) {
+      const size_t s_row = size_t(s) * slice_stride + in_row;
+      g0 += float4(*(const device vec<IN_T, 4>*)(PARTIALS + s_row + size_t(k0)));
+      g1 += float4(*(const device vec<IN_T, 4>*)(PARTIALS + s_row + size_t(k0) + 4u));
+      u0 += float4(*(const device vec<IN_T, 4>*)(PARTIALS + s_row + size_t(INTER) + size_t(k0)));
+      u1 += float4(*(const device vec<IN_T, 4>*)(PARTIALS + s_row + size_t(INTER) + size_t(k0) + 4u));
+    }
+  }
+
+  const uint smask = tnx_sign_mask8(size_t(k0));
+  float v[8];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    const float gv0 = g0[r];
+    const float sw0 = (gv0 / (1.0f + metal::exp(-gv0))) * u0[r];
+    v[r] = ((smask >> uint(r)) & 1u) != 0u ? -sw0 : sw0;
+    const float gv1 = g1[r];
+    const float sw1 = (gv1 / (1.0f + metal::exp(-gv1))) * u1[r];
+    v[4 + r] = ((smask >> uint(4 + r)) & 1u) != 0u ? -sw1 : sw1;
+  }
+
+  TNX_FWHT256(v, 0, lane);
+
+  float t = 0.0f;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 8; ++r) t = max(t, abs(v[r]));
+  const float a = simd_max(t);
+  const float sv = max(precise::divide(a, 127.0f), FLOOR_S);
+  const float inv = precise::divide(1.0f, sv);
+  char4 q0, q1;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < 4; ++r) {
+    q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+    q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));
+  }
+  *(device uint2*)(ACT_Q + out_row + size_t(k0)) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+  if (lane == 0u) {
+    ACT_S[size_t(seg) * total_rows + size_t(m)] = sv;
+  }
+}
+
 #endif
 
-#if FUSED_MOE_MODE == 1 || FUSED_MOE_MODE == 3 || FUSED_MOE_MODE == 4 || FUSED_MOE_MODE == 6 || FUSED_MOE_MODE == 17 || FUSED_MOE_MODE == 18 || FUSED_MOE_MODE == 20 || FUSED_MOE_MODE == 25 || FUSED_MOE_MODE == 26 || FUSED_MOE_MODE == 30 || FUSED_MOE_MODE == 31 || FUSED_MOE_MODE == 33 || FUSED_MOE_MODE == 36 || FUSED_MOE_MODE == 37 || FUSED_MOE_MODE == 40 || FUSED_MOE_MODE == 47
+#if FUSED_MOE_MODE == 1 || FUSED_MOE_MODE == 3 || FUSED_MOE_MODE == 4 || FUSED_MOE_MODE == 6 || FUSED_MOE_MODE == 17 || FUSED_MOE_MODE == 18 || FUSED_MOE_MODE == 20 || FUSED_MOE_MODE == 25 || FUSED_MOE_MODE == 26 || FUSED_MOE_MODE == 30 || FUSED_MOE_MODE == 31 || FUSED_MOE_MODE == 33 || FUSED_MOE_MODE == 36 || FUSED_MOE_MODE == 37 || FUSED_MOE_MODE == 40 || FUSED_MOE_MODE == 47 || FUSED_MOE_MODE == 53
 #undef TNX_SPLITMIX_SIGN
 #undef TNX_FWHT256
 #undef TNX_FWHT256_UNSCALED
