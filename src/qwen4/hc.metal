@@ -2265,7 +2265,7 @@ static_assert(Q_HT_ROWS == 8 || Q_HT_ROWS == 16, "Q_HT_ROWS must be 8 or 16");
 static_assert(Q_OT_ROWS == 8 || Q_OT_ROWS == 16, "Q_OT_ROWS must be 8 or 16");
 #else
 static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128, "BM must be 16, 32, 64, or 128");
-static_assert(BN == 64 || BN == 128 || BN == 256, "BN must be 64, 128, or 256");
+static_assert(BN == 32 || BN == 64 || BN == 128 || BN == 256, "BN must be 32, 64, 128, or 256");
 static_assert(NSG == 4 || NSG == 8 || NSG == 16, "NSG must be 4, 8, or 16");
 static_assert(HIDDEN >= BN && (HIDDEN % BN) == 0, "HIDDEN must be a multiple of BN");
 constexpr int Q_HT_ROWS = 16;
@@ -2274,7 +2274,7 @@ static_assert(MT_UP >= 1 && MT_UP <= 16, "MT_UP must be 1..16");
 constexpr int NT = 32 * NSG;
 constexpr int AK = 256;
 constexpr int CAP = (BM * BN) / NT;
-static_assert(CAP <= 64, "CAP must fit in ulong");
+static_assert(((BM * BN) % NT) == 0 && CAP >= 8 && CAP <= 64, "CAP must be 8..64 (NAX SG tile >= 8)");
 constexpr int CHUNKS_PER_ROW = BN / 16;
 constexpr int ROWS_PASS = NT / CHUNKS_PER_ROW;
 static_assert((NT % CHUNKS_PER_ROW) == 0, "tile load geometry");
@@ -2357,8 +2357,8 @@ const bool h_aligned16 = ((reinterpret_cast<ulong>(h_src_base) & 15ul) == 0ul) &
                        as_type<uint2>(vec<bfloat, 4>(p_[0], p_[1], p_[2], p_[3])),                         \
                        as_type<uint2>(vec<bfloat, 4>(p_[4], p_[5], p_[6], p_[7])));                        \
   } while (0)
-static_assert((HT_ROWS % H_ROWS_PASS) == 0, "h_tile pass geometry");
-constexpr int H_PREF_CNT = HT_ROWS / H_ROWS_PASS;
+static_assert(!(USE_H_TILE || (UP_FAST != 0 && QUANT_OUT == 0)) || ((HT_ROWS % H_ROWS_PASS) == 0), "h_tile pass geometry");
+constexpr int H_PREF_CNT = ((HT_ROWS >= H_ROWS_PASS) && ((HT_ROWS % H_ROWS_PASS) == 0)) ? (HT_ROWS / H_ROWS_PASS) : 1;
 const int hr0 = int(tid / uint(H_VEC_PER_ROW));
 const int hc0 = int(tid % uint(H_VEC_PER_ROW)) * 8;
 

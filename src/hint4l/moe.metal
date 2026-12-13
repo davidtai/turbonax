@@ -4681,6 +4681,9 @@ constexpr int NB = K / 256;
 #ifndef H4_S1_OUT_SORTED
 #define H4_S1_OUT_SORTED 0
 #endif
+#ifndef H4_S1_FIX57
+#define H4_S1_FIX57 0
+#endif
 static_assert(S2_ITERS >= 1, "S2_ITERS must be >= 1");
 static_assert(NB == 2 || S2_ITERS == 1, "S2_ITERS > 1 requires NB == 2");
 static_assert(H4_S1_SWIGLU == 0 || H4_S1_REUSE == 0, "H4_S1_SWIGLU requires H4_S1_REUSE == 0");
@@ -5771,6 +5774,152 @@ if constexpr (NB >= 4) {
     }
   } else {
     uint p0 = p_lo;
+#if H4_S1_FIX57 != 0
+#define H4_M17_8PAIR_N2_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                \
+    do {                                                                                    \
+      const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);       \
+      const uint4 pw1 = *(const device uint4*)(w_row1 + (W_BYTE_OFF_) + w_lane_off);       \
+      const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                                  \
+      const ulong m64_1 = ulong(MS[ms_base1 + (MS_OFF_)]);                                  \
+      const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
+      const float ws1 = WS[ms_base1 + (MS_OFF_)];                                           \
+      const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);                                      \
+      const uint m01 = uint((m64_1 >> m_sh0) & 0xFul);                                      \
+      const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);                                      \
+      const uint m11 = uint((m64_1 >> m_sh1) & 0xFul);                                      \
+      const size_t xk = (XK_OFF_) + size_t(x_lane_off);                                     \
+      float4 w0_0, w0_1, w0_2, w0_3;                                                        \
+      float4 w1_0, w1_1, w1_2, w1_3;                                                        \
+      h4_decode16_const_f32(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);                           \
+      h4_decode16_const_f32(pw1.xy, m01, w1_0, w1_1, w1_2, w1_3);                           \
+      float4 x0, x1, x2, x3;                                                                \
+      h4_load_x16_dev(x_ptr0 + xk, x0, x1, x2, x3);                                         \
+      const float d00_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      const float d01_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr1 + xk, x0, x1, x2, x3);                                         \
+      const float d10_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      const float d11_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr2 + xk, x0, x1, x2, x3);                                         \
+      const float d20_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      const float d21_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr3 + xk, x0, x1, x2, x3);                                         \
+      const float d30_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      const float d31_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr4 + xk, x0, x1, x2, x3);                                         \
+      const float d40_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      const float d41_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);       \
+      float d50_0 = 0.0f, d51_0 = 0.0f;                                                     \
+      if (p_cnt > 5u) {                                                                     \
+        h4_load_x16_dev(x_ptr5 + xk, x0, x1, x2, x3);                                       \
+        d50_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+        d51_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      float d60_0 = 0.0f, d61_0 = 0.0f;                                                     \
+      if (p_cnt > 6u) {                                                                     \
+        h4_load_x16_dev(x_ptr6 + xk, x0, x1, x2, x3);                                       \
+        d60_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+        d61_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      float d70_0 = 0.0f, d71_0 = 0.0f;                                                     \
+      if (p_cnt > 7u) {                                                                     \
+        h4_load_x16_dev(x_ptr7 + xk, x0, x1, x2, x3);                                       \
+        d70_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+        d71_0 = h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      h4_decode16_const_f32(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);                           \
+      h4_decode16_const_f32(pw1.zw, m11, w1_0, w1_1, w1_2, w1_3);                           \
+      h4_load_x16_dev(x_ptr0 + xk + 16u, x0, x1, x2, x3);                                   \
+      a00 = metal::fma(d00_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00); \
+      a01 = metal::fma(d01_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a01); \
+      h4_load_x16_dev(x_ptr1 + xk + 16u, x0, x1, x2, x3);                                   \
+      a10 = metal::fma(d10_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a10); \
+      a11 = metal::fma(d11_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a11); \
+      h4_load_x16_dev(x_ptr2 + xk + 16u, x0, x1, x2, x3);                                   \
+      a20 = metal::fma(d20_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a20); \
+      a21 = metal::fma(d21_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a21); \
+      h4_load_x16_dev(x_ptr3 + xk + 16u, x0, x1, x2, x3);                                   \
+      a30 = metal::fma(d30_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a30); \
+      a31 = metal::fma(d31_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a31); \
+      h4_load_x16_dev(x_ptr4 + xk + 16u, x0, x1, x2, x3);                                   \
+      a40 = metal::fma(d40_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a40); \
+      a41 = metal::fma(d41_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a41); \
+      if (p_cnt > 5u) {                                                                     \
+        h4_load_x16_dev(x_ptr5 + xk + 16u, x0, x1, x2, x3);                                 \
+        a50 = metal::fma(d50_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a50); \
+        a51 = metal::fma(d51_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a51); \
+      }                                                                                     \
+      if (p_cnt > 6u) {                                                                     \
+        h4_load_x16_dev(x_ptr6 + xk + 16u, x0, x1, x2, x3);                                 \
+        a60 = metal::fma(d60_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a60); \
+        a61 = metal::fma(d61_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a61); \
+      }                                                                                     \
+      if (p_cnt > 7u) {                                                                     \
+        h4_load_x16_dev(x_ptr7 + xk + 16u, x0, x1, x2, x3);                                 \
+        a70 = metal::fma(d70_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a70); \
+        a71 = metal::fma(d71_0 + h4_dot16_wregs_f32(w1_0, w1_1, w1_2, w1_3, x0, x1, x2, x3), ws1, a71); \
+      }                                                                                     \
+    } while (0)
+#define H4_M17_8PAIR_N1_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                \
+    do {                                                                                    \
+      const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);       \
+      const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                                  \
+      const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
+      const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);                                      \
+      const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);                                      \
+      const size_t xk = (XK_OFF_) + size_t(x_lane_off);                                     \
+      float4 w0_0, w0_1, w0_2, w0_3;                                                        \
+      h4_decode16_const_f32(pw0.xy, m00, w0_0, w0_1, w0_2, w0_3);                           \
+      float4 x0, x1, x2, x3;                                                                \
+      h4_load_x16_dev(x_ptr0 + xk, x0, x1, x2, x3);                                         \
+      const float d00_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr1 + xk, x0, x1, x2, x3);                                         \
+      const float d10_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr2 + xk, x0, x1, x2, x3);                                         \
+      const float d20_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr3 + xk, x0, x1, x2, x3);                                         \
+      const float d30_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      h4_load_x16_dev(x_ptr4 + xk, x0, x1, x2, x3);                                         \
+      const float d40_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);       \
+      float d50_0 = 0.0f;                                                                   \
+      if (p_cnt > 5u) {                                                                     \
+        h4_load_x16_dev(x_ptr5 + xk, x0, x1, x2, x3);                                       \
+        d50_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      float d60_0 = 0.0f;                                                                   \
+      if (p_cnt > 6u) {                                                                     \
+        h4_load_x16_dev(x_ptr6 + xk, x0, x1, x2, x3);                                       \
+        d60_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      float d70_0 = 0.0f;                                                                   \
+      if (p_cnt > 7u) {                                                                     \
+        h4_load_x16_dev(x_ptr7 + xk, x0, x1, x2, x3);                                       \
+        d70_0 = h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3);                 \
+      }                                                                                     \
+      h4_decode16_const_f32(pw0.zw, m10, w0_0, w0_1, w0_2, w0_3);                           \
+      h4_load_x16_dev(x_ptr0 + xk + 16u, x0, x1, x2, x3);                                   \
+      a00 = metal::fma(d00_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a00); \
+      h4_load_x16_dev(x_ptr1 + xk + 16u, x0, x1, x2, x3);                                   \
+      a10 = metal::fma(d10_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a10); \
+      h4_load_x16_dev(x_ptr2 + xk + 16u, x0, x1, x2, x3);                                   \
+      a20 = metal::fma(d20_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a20); \
+      h4_load_x16_dev(x_ptr3 + xk + 16u, x0, x1, x2, x3);                                   \
+      a30 = metal::fma(d30_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a30); \
+      h4_load_x16_dev(x_ptr4 + xk + 16u, x0, x1, x2, x3);                                   \
+      a40 = metal::fma(d40_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a40); \
+      if (p_cnt > 5u) {                                                                     \
+        h4_load_x16_dev(x_ptr5 + xk + 16u, x0, x1, x2, x3);                                 \
+        a50 = metal::fma(d50_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a50); \
+      }                                                                                     \
+      if (p_cnt > 6u) {                                                                     \
+        h4_load_x16_dev(x_ptr6 + xk + 16u, x0, x1, x2, x3);                                 \
+        a60 = metal::fma(d60_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a60); \
+      }                                                                                     \
+      if (p_cnt > 7u) {                                                                     \
+        h4_load_x16_dev(x_ptr7 + xk + 16u, x0, x1, x2, x3);                                 \
+        a70 = metal::fma(d70_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a70); \
+      }                                                                                     \
+    } while (0)
+#else
 #define H4_M17_8PAIR_N2_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                \
     do {                                                                                    \
       const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);       \
@@ -5885,7 +6034,20 @@ if constexpr (NB >= 4) {
       h4_load_x16_dev(x_ptr7 + xk + 16u, x0, x1, x2, x3);                                   \
       a70 = metal::fma(d70_0 + h4_dot16_wregs_f32(w0_0, w0_1, w0_2, w0_3, x0, x1, x2, x3), ws0, a70); \
     } while (0)
+#endif
 
+#if H4_S1_FIX57 != 0
+    for (; p0 + 5u <= p_hi; p0 += 8u) {
+      const uint p_cnt = min(8u, p_hi - p0);
+      const uint id0 = SORTED_PAIR[p0];
+      const uint id1 = SORTED_PAIR[p0 + 1u];
+      const uint id2 = SORTED_PAIR[p0 + 2u];
+      const uint id3 = SORTED_PAIR[p0 + 3u];
+      const uint id4 = SORTED_PAIR[p0 + 4u];
+      const uint id5 = (p_cnt > 5u) ? SORTED_PAIR[p0 + 5u] : id0;
+      const uint id6 = (p_cnt > 6u) ? SORTED_PAIR[p0 + 6u] : id0;
+      const uint id7 = (p_cnt > 7u) ? SORTED_PAIR[p0 + 7u] : id0;
+#else
     for (; p0 + 8u <= p_hi; p0 += 8u) {
       const uint id0 = SORTED_PAIR[p0];
       const uint id1 = SORTED_PAIR[p0 + 1u];
@@ -5895,6 +6057,7 @@ if constexpr (NB >= 4) {
       const uint id5 = SORTED_PAIR[p0 + 5u];
       const uint id6 = SORTED_PAIR[p0 + 6u];
       const uint id7 = SORTED_PAIR[p0 + 7u];
+#endif
       const uint r0 = (IS_STAGE1 != 0) ? (id0 / uint(K_TOP)) : id0;
       const uint r1 = (IS_STAGE1 != 0) ? (id1 / uint(K_TOP)) : id1;
       const uint r2 = (IS_STAGE1 != 0) ? (id2 / uint(K_TOP)) : id2;
@@ -5953,12 +6116,21 @@ if constexpr (NB >= 4) {
       float t31 = has_n1 ? simd_sum(a31) : 0.0f;
       float t40 = simd_sum(a40);
       float t41 = has_n1 ? simd_sum(a41) : 0.0f;
+#if H4_S1_FIX57 != 0
+      float t50 = (p_cnt > 5u) ? simd_sum(a50) : 0.0f;
+      float t51 = (p_cnt > 5u && has_n1) ? simd_sum(a51) : 0.0f;
+      float t60 = (p_cnt > 6u) ? simd_sum(a60) : 0.0f;
+      float t61 = (p_cnt > 6u && has_n1) ? simd_sum(a61) : 0.0f;
+      float t70 = (p_cnt > 7u) ? simd_sum(a70) : 0.0f;
+      float t71 = (p_cnt > 7u && has_n1) ? simd_sum(a71) : 0.0f;
+#else
       float t50 = simd_sum(a50);
       float t51 = has_n1 ? simd_sum(a51) : 0.0f;
       float t60 = simd_sum(a60);
       float t61 = has_n1 ? simd_sum(a61) : 0.0f;
       float t70 = simd_sum(a70);
       float t71 = has_n1 ? simd_sum(a71) : 0.0f;
+#endif
       if (lane == 0u) {
 #if H4_S1_SWIGLU != 0
         const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
@@ -5966,31 +6138,38 @@ if constexpr (NB >= 4) {
         const float u_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
         #pragma clang loop unroll(full)
         for (int oi = 0; oi < 8; ++oi) {
-          float sw_o = (g_o[oi] / (1.0f + metal::exp(-g_o[oi]))) * u_o[oi];
-          if (APPLY_SCORE != 0) sw_o *= float(SCORES[ids_o[oi]]);
-          const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
-          Y[dst_row * size_t(N) + size_t(n0)] = T(sw_o);
+#if H4_S1_FIX57 != 0
+          if (uint(oi) < p_cnt)
+#endif
+          {
+            float sw_o = (g_o[oi] / (1.0f + metal::exp(-g_o[oi]))) * u_o[oi];
+            if (APPLY_SCORE != 0) sw_o *= float(SCORES[ids_o[oi]]);
+            const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
+            Y[dst_row * size_t(N) + size_t(n0)] = T(sw_o);
+          }
         }
 #else
-        if (APPLY_SCORE != 0) {
-          const float s0 = float(SCORES[id0]); t00 *= s0; t01 *= s0;
-          const float s1 = float(SCORES[id1]); t10 *= s1; t11 *= s1;
-          const float s2 = float(SCORES[id2]); t20 *= s2; t21 *= s2;
-          const float s3 = float(SCORES[id3]); t30 *= s3; t31 *= s3;
-          const float s4 = float(SCORES[id4]); t40 *= s4; t41 *= s4;
-          const float s5 = float(SCORES[id5]); t50 *= s5; t51 *= s5;
-          const float s6 = float(SCORES[id6]); t60 *= s6; t61 *= s6;
-          const float s7 = float(SCORES[id7]); t70 *= s7; t71 *= s7;
-        }
         const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
         const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
         const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
         #pragma clang loop unroll(full)
         for (int oi = 0; oi < 8; ++oi) {
-          const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
-          const size_t y_out = dst_row * size_t(N) + size_t(n0);
-          Y[y_out] = T(v0_o[oi]);
-          if (has_n1) Y[y_out + 1u] = T(v1_o[oi]);
+#if H4_S1_FIX57 != 0
+          if (uint(oi) < p_cnt)
+#endif
+          {
+            float o0 = v0_o[oi];
+            float o1 = v1_o[oi];
+            if (APPLY_SCORE != 0) {
+              const float sc_o = float(SCORES[ids_o[oi]]);
+              o0 *= sc_o;
+              o1 *= sc_o;
+            }
+            const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
+            const size_t y_out = dst_row * size_t(N) + size_t(n0);
+            Y[y_out] = T(o0);
+            if (has_n1) Y[y_out + 1u] = T(o1);
+          }
         }
 #endif
       }
@@ -7418,6 +7597,116 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += P_CHUNK_MAX) {
   }
 }
 #undef H4_M22_DOT_J
+
+#elif HINT4_MOE_MODE == 23
+
+// Deterministic expert-grouped routing for small-M up to M=256 (total_pairs <= 2048, E <= 256).
+// Grid: (256, 1, 1), TG: (256, 1, 1).
+// Sorts active experts descending by token count (ties broken by ascending expert ID) and emits
+// deterministic ascending-pair SORTED_PAIR (and optional INV_PAIR) via SMEM broadcast (zero scatter atomics).
+#ifndef EMIT_INV
+#define EMIT_INV 0
+#endif
+static_assert(E >= 1 && E <= 256, "invalid small_m_2048 group args");
+
+const uint total_pairs = uint(INDS_shape[0]);
+const uint max_u = metal::min(uint(E), total_pairs);
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+
+threadgroup atomic_uint cnt[256];
+threadgroup uint w_act[8];
+threadgroup uint w_cnt[8];
+threadgroup uint sort_cnt[256];
+threadgroup uint sort_ex[256];
+threadgroup uint s_inds[2048];
+
+atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint p = tid; p < total_pairs; p += 256u) {
+  const uint ex = uint(INDS[p]);
+  if (p < 2048u) s_inds[p] = ex;
+  if (ex < uint(E)) {
+    atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);
+  }
+#if EMIT_INV != 0
+  else {
+    INV_PAIR[p] = 0u;
+  }
+#endif
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint c = (int(tid) < E) ? atomic_load_explicit(&cnt[tid], memory_order_relaxed) : 0u;
+uint ex_id = tid;
+sort_cnt[tid] = c;
+sort_ex[tid] = ex_id;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint k_step = 2u; k_step <= 256u; k_step <<= 1) {
+  for (uint j_step = k_step >> 1; j_step > 0u; j_step >>= 1) {
+    const uint ixj = tid ^ j_step;
+    if (ixj > tid) {
+      const uint ca = sort_cnt[tid];
+      const uint ea = sort_ex[tid];
+      const uint cb = sort_cnt[ixj];
+      const uint eb = sort_ex[ixj];
+      const bool asc = ((tid & k_step) == 0u);
+      const bool a_before_b = (ca > cb) || (ca == cb && ea < eb);
+      const bool swap_it = asc ? !a_before_b : a_before_b;
+      if (swap_it) {
+        sort_cnt[tid] = cb;
+        sort_ex[tid] = eb;
+        sort_cnt[ixj] = ca;
+        sort_ex[ixj] = ea;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+c = sort_cnt[tid];
+ex_id = sort_ex[tid];
+
+const uint is_a = (c > 0u) ? 1u : 0u;
+const uint pu = simd_prefix_exclusive_sum(is_a);
+const uint pp = simd_prefix_exclusive_sum(c);
+if (lane == 31u) {
+  w_act[sg] = pu + is_a;
+  w_cnt[sg] = pp + c;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint u_off = 0u;
+uint p_off = 0u;
+for (uint s_idx = 0u; s_idx < sg; ++s_idx) {
+  u_off += w_act[s_idx];
+  p_off += w_cnt[s_idx];
+}
+const uint u_idx = u_off + pu;
+const uint p_base = p_off + pp;
+if (is_a != 0u && u_idx < max_u) {
+  ACTIVE_EXP[u_idx] = ex_id;
+  EXP_OFF[u_idx] = p_base;
+}
+if (tid == 255u) {
+  const uint tot_u = u_idx + is_a;
+  const uint tot_p = p_base + c;
+  NUM_ACTIVE[0] = tot_u;
+  EXP_OFF[metal::min(tot_u, max_u)] = tot_p;
+}
+if (is_a != 0u && total_pairs <= 2048u) {
+  uint wp = p_base;
+  for (uint p = 0u; p < total_pairs; ++p) {
+    if (s_inds[p] == ex_id) {
+#if EMIT_INV != 0
+      INV_PAIR[p] = wp;
+#endif
+      SORTED_PAIR[wp++] = p;
+    }
+  }
+}
 
 #endif
 #if HINT4_MOE_MODE == 1 || HINT4_MOE_MODE == 17 || HINT4_MOE_MODE == 18 || HINT4_MOE_MODE == 19 || HINT4_MOE_MODE == 21 || HINT4_MOE_MODE == 22
