@@ -223,7 +223,9 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const kern = mlx.mlx_fast_metal_kernel_new(kname, iv, ov, SOURCE, full_hdr.ptr, true, false);
+    const compact = @import("../mode_source.zig").forKernel(SOURCE, full_hdr.ptr, "HC_MODE", "20");
+    defer if (compact) |buf| std.heap.c_allocator.free(buf);
+    const kern = mlx.mlx_fast_metal_kernel_new(kname, iv, ov, if (compact) |buf| buf.ptr else SOURCE, full_hdr.ptr, true, false);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
     return kern;
 }

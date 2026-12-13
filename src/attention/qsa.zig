@@ -421,6 +421,53 @@ var g_cfg_score_dec_batch = CfgCache(ScoreDecBatchCfgKey, 1){};
 var g_cfg_prep_idx_q = CfgCache(PrepIdxQCfgKey, 1){};
 var g_cfg_pool_norm_rope_quant = CfgCache(PoolNormRopeQuantCfgKey, 1){};
 
+const DecodeSource = struct {
+    body: [:0]u8,
+    header: [:0]u8,
+
+    fn deinit(self: DecodeSource) void {
+        std.heap.c_allocator.free(self.body);
+        std.heap.c_allocator.free(self.header);
+    }
+};
+
+// Only the independent decode arms. Keep the header prologue and final
+// #endif in both strings, with the original defines and body unchanged.
+fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
+    const enabled = std.c.getenv("TNX_QSA_DECODE_SOURCE") orelse return null;
+    if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return null;
+    const body = std.mem.span(src);
+    const header = std.mem.span(hdr);
+    if (!std.mem.endsWith(u8, body, QSA_METAL_SRC) or !std.mem.endsWith(u8, header, QSA_METAL_SRC)) return null;
+    const prefix = body[0 .. body.len - QSA_METAL_SRC.len];
+    const hp = header[0 .. header.len - QSA_METAL_SRC.len];
+    const define = "#define QSA_KERNEL ";
+    if (!std.mem.startsWith(u8, prefix, define) or std.mem.find(u8, hp, "#define QSA_HEADER_") == null) return null;
+    const val = prefix[define.len..];
+    const id = val[0 .. std.mem.findScalar(u8, val, '\n') orelse return null];
+    const chain = "\n#elif QSA_KERNEL == ";
+    const first = std.mem.find(u8, QSA_METAL_SRC, chain ++ "1\n") orelse return null;
+    const number = std.fmt.parseInt(u8, id, 10) catch return null;
+    switch (number) {
+        7, 8, 9, 10, 16, 18, 34, 35 => {},
+        else => return null,
+    }
+    var marker_buf: [48]u8 = undefined;
+    const marker = std.fmt.bufPrint(&marker_buf, chain ++ "{s}\n", .{id}) catch return null;
+    const begin = std.mem.find(u8, QSA_METAL_SRC, marker) orelse return null;
+    const end = std.mem.findPos(u8, QSA_METAL_SRC, begin + 1, chain) orelse return null;
+    const close = std.mem.findLast(u8, QSA_METAL_SRC, "\n#endif") orelse return null;
+    if (begin <= first or end >= close) return null;
+    const alloc = std.heap.c_allocator;
+    const h = std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}", .{ hp, QSA_METAL_SRC[0..first], QSA_METAL_SRC[close..] }, 0) catch return null;
+    const b = std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}{s}", .{ prefix, QSA_METAL_SRC[0..first], QSA_METAL_SRC[begin..end], QSA_METAL_SRC[close..] }, 0) catch {
+        alloc.free(h);
+        return null;
+    };
+    std.debug.print("[QSA_DECODE_SOURCE] k={s} body={d} header={d}\n", .{ id, b.len, h.len });
+    return .{ .body = b, .header = h };
+}
+
 fn compileMetalKernel(
     slot: *?mlx.mlx_fast_metal_kernel,
     kern_name: [*:0]const u8,
@@ -435,7 +482,9 @@ fn compileMetalKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compiled = mlx.mlx_fast_metal_kernel_new(kern_name, in_vec, out_vec, src_text, hdr_text, row_contig, false);
+    const compact = decodeSource(src_text, hdr_text);
+    defer if (compact) |selected| selected.deinit();
+    const compiled = mlx.mlx_fast_metal_kernel_new(kern_name, in_vec, out_vec, if (compact) |selected| selected.body.ptr else src_text, if (compact) |selected| selected.header.ptr else hdr_text, row_contig, false);
     if (compiled.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = compiled;
     return compiled;
