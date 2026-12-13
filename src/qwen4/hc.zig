@@ -24,7 +24,7 @@ const UpMixU2vCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, with_in
 const MixedRot256CfgKey = struct { m_rows: c_int, hidden: c_int, rot_dt: mlx.mlx_dtype };
 const InjectCfgKey = struct { hc: c_int, k_w: c_int, m_rows: c_int };
 const NormRotDownCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, rows_sg: c_int, nsg: c_int, ksplit: c_int, eps_bits: u32, with_write: bool, with_inj: bool, dec_v2: bool, l1_v3: bool, l1_ntg: c_int };
-const NormRotDownFastCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, fast3: bool };
+const NormRotDownFastCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, fast3: bool, row_par: bool };
 const SmallMNormQuantCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const SmallMDownSplitKCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, split_k: c_int };
 const SmallMSiluQuantRfCfgKey = struct { m_rows: c_int, hc: c_int, with_inj: bool };
@@ -170,6 +170,7 @@ var g_hc_l1_ntg_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_wide_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l1_row_par_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bn_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
@@ -184,7 +185,7 @@ var g_hc_mode18_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_hc_smallm_norm_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_hc_smallm_norm_down_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_l1_fast_cfgs: [65][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_l1_mode18_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_l1_mode18_fast_cfgs: [65][2][2][2][3]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(@splat(.init(null))))));
 var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
@@ -216,6 +217,7 @@ pub fn reloadHcEnv() void {
     g_hc_l2_u2v_env.store(-1, .monotonic);
     g_hc_l2_u2v_wide_env.store(-1, .monotonic);
     g_hc_l1_fast_env.store(-1, .monotonic);
+    g_hc_l1_row_par_env.store(-1, .monotonic);
     g_hc_smallm_up_bm_env.store(-1, .monotonic);
     g_hc_smallm_up_bn_env.store(-1, .monotonic);
     g_hc_smallm_down_bn_env.store(-1, .monotonic);
@@ -234,7 +236,9 @@ pub fn reloadHcEnv() void {
     for (&g_l1_mode18_fast_cfgs) |*m_row| {
         for (m_row) |*w_row| {
             for (w_row) |*i_row| {
-                for (i_row) |*slot| slot.store(null, .release);
+                for (i_row) |*f_row| {
+                    for (f_row) |*slot| slot.store(null, .release);
+                }
             }
         }
     }
@@ -2692,6 +2696,14 @@ pub fn hcL1FastMode() c_int {
     return readCachedChoiceEnv(&g_hc_l1_fast_env, "TNX_HC_L1_FAST", null, &.{ 1, 2, 3, 4, 5, 6, 7 });
 }
 
+/// Opt-in `#1751` dual-die row-parallel HC L1 (`HC_MODE=18`) for `2 <= m_rows <= 8` (`TNX_HC_L1_ROW_PAR`, default `0` OFF):
+///   - `1`: adjacent weight-hot `BM=1, ROW_PAR=1`, `grid = (m_rows * nt, total_tgs, 1)` (injection TGs first -> 660-792 TGs @ M=5..6)
+///   - `2`: token-hot `BM=1, ROW_PAR=0`, `grid = (total_tgs * nt, m_rows, 1)`
+///   - 0-ULP bit-exact to `TNX_HC_L1_FAST=5`.
+pub fn hcL1RowParMode() c_int {
+    return readCachedChoiceEnv(&g_hc_l1_row_par_env, "TNX_HC_L1_ROW_PAR", null, &.{ 1, 2 });
+}
+
 fn canUseNormRotDownFast(hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, nsg: c_int, fast3: bool) bool {
     if (m_rows < 1 or m_rows > 64 or hc < 1 or hc > 16) return false;
     if (hidden < 512 or hidden > 2048 or @rem(hidden, 512) != 0) return false;
@@ -2745,15 +2757,21 @@ fn launchNormRotDownFastCore(
     const with_inj = inj_w != null;
     const kern = try getNormRotDownFastKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
+    const row_par_mode = hcL1RowParMode();
+    const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 8);
+    const row_par_x = use_row_par and (row_par_mode == 1);
+    const row_par_idx: usize = if (!use_row_par) 0 else if (row_par_x) 1 else 2;
     const allow_flat = use_flat_cache and !cap_bm4;
     const is_std_shape = allow_flat and (hc == 4 and hidden == 2048 and n_down == 256 and m_rows >= 1 and m_rows <= 64 and eps_bits != 0);
     const fast_eps = g_hc_mode18_eps_bits.load(.acquire);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape and fast_eps == eps_bits)
-        if (g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)][row_par_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = if (m_rows <= 8)
+        const bm: c_int = if (use_row_par)
+            1
+        else if (m_rows <= 8)
             m_rows
         else if (cap_bm4 and @rem(m_rows, 4) == 0)
             4
@@ -2777,6 +2795,7 @@ fn launchNormRotDownFastCore(
             .with_write = with_write,
             .with_inj = with_inj,
             .fast3 = fast3,
+            .row_par = row_par_x,
         };
         _ = std.c.pthread_mutex_lock(&g_hc_mu);
         const c_found = g_norm_rot_down_fast_cfgs.get(key) orelse blk_cfg: {
@@ -2798,7 +2817,11 @@ fn launchNormRotDownFastCore(
 
             const nt: c_int = nsg * 32;
             const total_tgs: c_int = if (fast3) @divExact(n_down, nsg) * hc else (@divExact(n_down, nsg) + 1) * hc;
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, grid_y, 1));
+            if (row_par_x) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_rows * nt, total_tgs, 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, grid_y, 1));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
@@ -2808,6 +2831,7 @@ fn launchNormRotDownFastCore(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WITH_INJ", @intFromBool(with_inj)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FAST3", @intFromBool(fast3)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROW_PAR", @intFromBool(row_par_x)));
             try g_norm_rot_down_fast_cfgs.put(std.heap.c_allocator, key, c);
             break :blk_cfg c;
         };
@@ -2815,9 +2839,9 @@ fn launchNormRotDownFastCore(
             const cur_eps = g_hc_mode18_eps_bits.load(.monotonic);
             if (cur_eps == 0) {
                 g_hc_mode18_eps_bits.store(eps_bits, .release);
-                g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)].store(c_found.ctx, .release);
+                g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)][row_par_idx].store(c_found.ctx, .release);
             } else if (cur_eps == eps_bits) {
-                g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)].store(c_found.ctx, .release);
+                g_l1_mode18_fast_cfgs[@intCast(m_rows)][@intFromBool(with_write)][@intFromBool(with_inj)][@intFromBool(fast3)][row_par_idx].store(c_found.ctx, .release);
             }
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
@@ -2884,13 +2908,14 @@ pub fn hcNormRotDownWithCfg(
     }
     if (nsg_opt == null and rows_sg_opt == null and ksplit_opt == null) {
         const l1_fast = hcL1FastMode();
-        const l1_ok = switch (l1_fast) {
+        const l1_row_par = hcL1RowParMode();
+        const l1_ok = (switch (l1_fast) {
             4 => m_rows <= 4,
             5 => m_rows <= 8,
             6 => m_rows <= 8 or m_rows >= 33,
             7 => m_rows <= 16,
             else => l1_fast != 0,
-        };
+        }) or (l1_row_par != 0 and m_rows >= 2 and m_rows <= 8);
         if (l1_ok) {
             const fast_nsg: c_int = if (l1_fast == 2) 4 else 8;
             const fast3 = l1_fast == 3;
@@ -3082,7 +3107,7 @@ pub fn hcNormRotDown(
     return hcNormRotDownWithNsg(h_in, norm_w, down_q, down_s, inj_w, prev_out, prev_inj, hc, hidden, n_down, m_rows, eps, null, st);
 }
 
-/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..512`).
+/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..1024`).
 pub fn hcSmallMMaxM() c_int {
     const cached = g_hc_smallm_max_m_env.load(.monotonic);
     if (cached > 0) return cached;
@@ -3090,7 +3115,7 @@ pub fn hcSmallMMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 128;
     } else 128;
-    const val: c_int = @max(@as(c_int, 128), @min(@as(c_int, 512), raw_v));
+    const val: c_int = @max(@as(c_int, 128), @min(@as(c_int, 1024), raw_v));
     g_hc_smallm_max_m_env.store(val, .monotonic);
     return val;
 }
@@ -12345,7 +12370,17 @@ pub fn runWave10HcBn32Parity(st: mlx.mlx_stream) !void {
 
     _ = HcTestEnvC.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "999", 1);
     reloadHcEnv();
-    try std.testing.expectEqual(@as(c_int, 512), hcSmallMMaxM());
+    try std.testing.expectEqual(@as(c_int, 999), hcSmallMMaxM());
+
+    _ = HcTestEnvC.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "1024", 1);
+    reloadHcEnv();
+    try std.testing.expectEqual(@as(c_int, 1024), hcSmallMMaxM());
+    try std.testing.expect(canUseHcSmallMNax(hc, hidden, low, 1024));
+    try std.testing.expect(!canUseHcSmallMNax(hc, hidden, low, 1025));
+
+    _ = HcTestEnvC.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "2000", 1);
+    reloadHcEnv();
+    try std.testing.expectEqual(@as(c_int, 1024), hcSmallMMaxM());
 
     const nw = try hcMakeTestBf(alloc, 0xA001, &.{ hc, hidden }, 0.4, st);
     defer _ = mlx.mlx_array_free(nw);
