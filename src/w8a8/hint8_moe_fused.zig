@@ -4625,6 +4625,10 @@ pub fn swigluQuantHint8FromSplitK(
         return error.TurboNaxBadShape;
     }
 
+    var part_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part_c);
+    try mlx.check(mlx.mlx_contiguous(&part_c, part_2d, false, st));
+
     const nseg = @divExact(inter, 256);
     const nsg: c_int = @min(nseg, 8);
     const kern = try getSwigluQuantSkKernel();
@@ -4658,7 +4662,7 @@ pub fn swigluQuantHint8FromSplitK(
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins = [_]mlx.mlx_array{part_2d};
+    const ins = [_]mlx.mlx_array{part_c};
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();

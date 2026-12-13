@@ -6182,7 +6182,7 @@ pub fn qsaTailCommitBatch(
             total_blocks_all += n_new;
             max_cat_len = @max(max_cat_len, cat_len);
         }
-        if (use_custom_blk_off) {
+        if (use_custom_blk_off and lanes.len <= QSA_TAIL_COMMIT_MAX_SLOTS) {
             for (0..k_cnt) |bi| {
                 const ln = lanes[c_start + bi];
                 const n_new_rows = meta_vals[4 + bi * 6 + 3];

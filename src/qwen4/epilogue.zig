@@ -5080,11 +5080,9 @@ fn checkGdnVerifyTreeCase(
                 const bsig = if (bv < 0.0) by else roundBf16F32(1.0 - by);
                 const av = host.bf16Value(a_raw[ti * hv_u + h_i]);
                 const dtv = host.bf16Value(dtb_raw[h_i]);
-                const apd_raw = av + dtv;
-                const apd = if (ssm_dt == .bfloat16) roundBf16F32(apd_raw) else apd_raw;
+                const apd = av + dtv;
                 const sp = @log(1.0 + @exp(apd));
-                const g_raw = @exp(-(ea * sp));
-                const g_val = if (ssm_dt == .bfloat16) roundBf16F32(g_raw) else g_raw;
+                const g_val = @exp(-(ea * sp));
                 gb_ref[(ti * hv_u + h_i) * 2 + 0] = g_val;
                 gb_ref[(ti * hv_u + h_i) * 2 + 1] = bsig;
             }
