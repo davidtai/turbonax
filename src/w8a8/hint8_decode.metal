@@ -2251,7 +2251,7 @@ constexpr int BN = NSG * BN_SG;
 constexpr int BK = 64;
 constexpr int W_STRIDE = 72; // 144 B/row: 16B-aligned & avoids 32-bank conflicts
 static_assert(TOP_K_P1 >= 1 && TOP_K_P1 <= 16, "TOP_K_P1");
-static_assert(sizeof(XT) == 2, "Q2_WIDE_NAX requires half x_rot");
+static_assert(metal::is_same_v<XT, half>, "Q2_WIDE_NAX requires half x_rot");
 
 const int M = x_rot_shape[0];
 const int K = wq_q2_shape[1] * 4;

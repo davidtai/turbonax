@@ -496,15 +496,15 @@ fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
     const first = std.mem.find(u8, QSA_METAL_SRC, chain ++ "1\n") orelse return null;
     const number = std.fmt.parseInt(u8, id, 10) catch return null;
     switch (number) {
-        7, 8, 9, 10, 16, 18, 34, 35 => {},
+        7, 8, 9, 10, 16, 18, 34, 35, 37 => {},
         else => return null,
     }
     var marker_buf: [48]u8 = undefined;
     const marker = std.fmt.bufPrint(&marker_buf, chain ++ "{s}\n", .{id}) catch return null;
     const begin = std.mem.find(u8, QSA_METAL_SRC, marker) orelse return null;
-    const end = std.mem.findPos(u8, QSA_METAL_SRC, begin + 1, chain) orelse return null;
     const close = std.mem.findLast(u8, QSA_METAL_SRC, "\n#endif") orelse return null;
-    if (begin <= first or end >= close) return null;
+    const end = std.mem.findPos(u8, QSA_METAL_SRC, begin + 1, chain) orelse close;
+    if (begin <= first or begin >= close or end > close) return null;
     const alloc = std.heap.c_allocator;
     const h = std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}", .{ hp, QSA_METAL_SRC[0..first], QSA_METAL_SRC[close..] }, 0) catch return null;
     const b = std.fmt.allocPrintSentinel(alloc, "{s}{s}{s}{s}", .{ prefix, QSA_METAL_SRC[0..first], QSA_METAL_SRC[begin..end], QSA_METAL_SRC[close..] }, 0) catch {

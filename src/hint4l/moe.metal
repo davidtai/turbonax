@@ -5174,8 +5174,10 @@ if constexpr (NB >= 4) {
         const uint m0_hi = simd_shuffle(uint(m64_0_l >> 32), b_src);
         const uint m1_lo = simd_shuffle(uint(m64_1_l & 0xFFFFFFFFul), b_src);
         const uint m1_hi = simd_shuffle(uint(m64_1_l >> 32), b_src);
-        const float ws0 = live_g ? simd_shuffle(ws0_l, b_src) : 0.0f;
-        const float ws1 = live_g ? simd_shuffle(ws1_l, b_src) : 0.0f;
+        const float ws0_sh = simd_shuffle(ws0_l, b_src);
+        const float ws1_sh = simd_shuffle(ws1_l, b_src);
+        const float ws0 = live_g ? ws0_sh : 0.0f;
+        const float ws1 = live_g ? ws1_sh : 0.0f;
         const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
         const uint m1_w = (chunk32 < 4u) ? m1_lo : m1_hi;
         const uint m00 = (m0_w >> m_sh) & 0xFu;
@@ -5188,11 +5190,15 @@ if constexpr (NB >= 4) {
         half4 w10, w11, w12, w13;
         H4_DECODE_U2_REG_LUT_SYM_H4(pw0.xy, m00, lut_pos_lane, w00, w01, w02, w03);
         H4_DECODE_U2_REG_LUT_SYM_H4(pw1.xy, m01, lut_pos_lane, w10, w11, w12, w13);
-        H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail);
+        if (live_g) {
+          H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail);
+        }
 
         H4_DECODE_U2_REG_LUT_SYM_H4(pw0.zw, m10, lut_pos_lane, w00, w01, w02, w03);
         H4_DECODE_U2_REG_LUT_SYM_H4(pw1.zw, m11, lut_pos_lane, w10, w11, w12, w13);
-        H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail + 16u);
+        if (live_g) {
+          H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail + 16u);
+        }
       }
     } else {
       if constexpr ((N & 1) != 0) {
@@ -5244,7 +5250,8 @@ if constexpr (NB >= 4) {
           const ushort b_src = ushort(metal::min(int(blk4), NB_REM - 1));
           const uint m0_lo = simd_shuffle(uint(m64_0_l & 0xFFFFFFFFul), b_src);
           const uint m0_hi = simd_shuffle(uint(m64_0_l >> 32), b_src);
-          const float ws0 = live_g ? simd_shuffle(ws0_l, b_src) : 0.0f;
+          const float ws0_sh = simd_shuffle(ws0_l, b_src);
+          const float ws0 = live_g ? ws0_sh : 0.0f;
           const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
           const uint m00 = (m0_w >> m_sh) & 0xFu;
           const uint m10 = (m0_w >> (m_sh + 4u)) & 0xFu;
@@ -5252,10 +5259,14 @@ if constexpr (NB >= 4) {
 
           half4 w00, w01, w02, w03;
           H4_DECODE_U2_REG_LUT_SYM_H4(pw0.xy, m00, lut_pos_lane, w00, w01, w02, w03);
-          H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail);
+          if (live_g) {
+            H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail);
+          }
 
           H4_DECODE_U2_REG_LUT_SYM_H4(pw0.zw, m10, lut_pos_lane, w00, w01, w02, w03);
-          H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail + 16u);
+          if (live_g) {
+            H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail + 16u);
+          }
         }
       }
     }
@@ -6827,35 +6838,35 @@ const uint h_col0 = h * 256u;
 #define H4_M21_DOT16_PAIR(WQ_G_, WQ_U_, K_OFF_)                                                              \
   do {                                                                                                       \
     float dg_, du_;                                                                                          \
-    h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(0))) * size_t(K) + (K_OFF_), dg_, du_); \
+    h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[0]) * size_t(K) + (K_OFF_), dg_, du_); \
     g_acc0 = metal::fma(dg_, ws_g, g_acc0);                                                                  \
     u_acc0 = metal::fma(du_, ws_u, u_acc0);                                                                  \
     if (p_chunk > 1u) {                                                                                      \
-      h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(1))) * size_t(K) + (K_OFF_), dg_, du_); \
+      h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[1]) * size_t(K) + (K_OFF_), dg_, du_); \
       g_acc1 = metal::fma(dg_, ws_g, g_acc1);                                                                \
       u_acc1 = metal::fma(du_, ws_u, u_acc1);                                                                \
       if (p_chunk > 2u) {                                                                                    \
-        h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(2))) * size_t(K) + (K_OFF_), dg_, du_); \
+        h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[2]) * size_t(K) + (K_OFF_), dg_, du_); \
         g_acc2 = metal::fma(dg_, ws_g, g_acc2);                                                              \
         u_acc2 = metal::fma(du_, ws_u, u_acc2);                                                              \
         if (p_chunk > 3u) {                                                                                  \
-          h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(3))) * size_t(K) + (K_OFF_), dg_, du_); \
+          h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[3]) * size_t(K) + (K_OFF_), dg_, du_); \
           g_acc3 = metal::fma(dg_, ws_g, g_acc3);                                                            \
           u_acc3 = metal::fma(du_, ws_u, u_acc3);                                                            \
           if (p_chunk > 4u) {                                                                                \
-            h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(4))) * size_t(K) + (K_OFF_), dg_, du_); \
+            h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[4]) * size_t(K) + (K_OFF_), dg_, du_); \
             g_acc4 = metal::fma(dg_, ws_g, g_acc4);                                                          \
             u_acc4 = metal::fma(du_, ws_u, u_acc4);                                                          \
             if (p_chunk > 5u) {                                                                              \
-              h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(5))) * size_t(K) + (K_OFF_), dg_, du_); \
+              h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[5]) * size_t(K) + (K_OFF_), dg_, du_); \
               g_acc5 = metal::fma(dg_, ws_g, g_acc5);                                                        \
               u_acc5 = metal::fma(du_, ws_u, u_acc5);                                                        \
               if (p_chunk > 6u) {                                                                            \
-                h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(6))) * size_t(K) + (K_OFF_), dg_, du_); \
+                h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[6]) * size_t(K) + (K_OFF_), dg_, du_); \
                 g_acc6 = metal::fma(dg_, ws_g, g_acc6);                                                      \
                 u_acc6 = metal::fma(du_, ws_u, u_acc6);                                                      \
                 if (p_chunk > 7u) {                                                                          \
-                  h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(simd_shuffle(xrow_lane, ushort(7))) * size_t(K) + (K_OFF_), dg_, du_); \
+                  h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[7]) * size_t(K) + (K_OFF_), dg_, du_); \
                   g_acc7 = metal::fma(dg_, ws_g, g_acc7);                                                    \
                   u_acc7 = metal::fma(du_, ws_u, u_acc7);                                                    \
                 }                                                                                            \
@@ -6871,6 +6882,11 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
   if (p0 > p_lo) threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint p_chunk = metal::min(8u, p_hi - p0);
   const uint xrow_lane = (lane < p_chunk) ? (SORTED_PAIR[p0 + lane] / uint(K_TOP)) : 0u;
+  uint xrow[8];
+#pragma clang loop unroll(full)
+  for (uint j = 0u; j < 8u; ++j) {
+    xrow[j] = simd_shuffle(xrow_lane, ushort(j));
+  }
 
   for (int r = 0; r < 32; ++r) {
     const uint col_local = uint(r) * 8u + sgid;
@@ -6937,8 +6953,10 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
       const uint mg_hi = simd_shuffle(uint(mg64_l >> 32), b_src);
       const uint mu_lo = simd_shuffle(uint(mu64_l & 0xFFFFFFFFul), b_src);
       const uint mu_hi = simd_shuffle(uint(mu64_l >> 32), b_src);
-      const float ws_g = live_g ? simd_shuffle(ws_g_l, b_src) : 0.0f;
-      const float ws_u = live_g ? simd_shuffle(ws_u_l, b_src) : 0.0f;
+      const float ws_g_sh = simd_shuffle(ws_g_l, b_src);
+      const float ws_u_sh = simd_shuffle(ws_u_l, b_src);
+      const float ws_g = live_g ? ws_g_sh : 0.0f;
+      const float ws_u = live_g ? ws_u_sh : 0.0f;
       const uint mg_w = (chunk32 < 4u) ? mg_lo : mg_hi;
       const uint mu_w = (chunk32 < 4u) ? mu_lo : mu_hi;
       const uint mg0 = (mg_w >> m_sh) & 0xFu;
@@ -6950,11 +6968,15 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
       uint4 wqg, wqu;
       H4_DECODE_U2_REG_LUT(pw_g.xy, mg0, lut_neg_lane, lut_pos_lane, wqg);
       H4_DECODE_U2_REG_LUT(pw_u.xy, mu0, lut_neg_lane, lut_pos_lane, wqu);
-      H4_M21_DOT16_PAIR(wqg, wqu, xk);
+      if (live_g) {
+        H4_M21_DOT16_PAIR(wqg, wqu, xk);
+      }
 
       H4_DECODE_U2_REG_LUT(pw_g.zw, mg1, lut_neg_lane, lut_pos_lane, wqg);
       H4_DECODE_U2_REG_LUT(pw_u.zw, mu1, lut_neg_lane, lut_pos_lane, wqu);
-      H4_M21_DOT16_PAIR(wqg, wqu, xk + 16u);
+      if (live_g) {
+        H4_M21_DOT16_PAIR(wqg, wqu, xk + 16u);
+      }
     }
 
     float g_lane = 0.0f;

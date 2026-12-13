@@ -3398,11 +3398,16 @@ fn gdnCommitBatchImpl(
     if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
 
     const pk_sh = mlx.getShape(pk);
-    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 16 or pk_sh[1] < 2 or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+    const min_tl: c_int = if (mode == 0) 2 else 1;
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 16 or pk_sh[1] < min_tl or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
         return error.TurboNaxBadShape;
     }
     const batch = pk_sh[0];
     const t_len = pk_sh[1];
+    const pv_sh = mlx.getShape(pv);
+    const pg_sh = mlx.getShape(pg);
+    if (pv_sh.len != 4 or pv_sh[0] != batch or pv_sh[1] != t_len or pv_sh[2] != hv or pv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (pg_sh.len != 4 or pg_sh[0] != batch or pg_sh[1] != t_len or pg_sh[2] != hv or pg_sh[3] != 2) return error.TurboNaxBadShape;
     const c_dim: c_int = 2 * hk * dk + hv * dv;
     const sr_sh = mlx.getShape(state_init);
     const ci_sh = mlx.getShape(conv_in);

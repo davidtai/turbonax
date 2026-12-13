@@ -243,7 +243,7 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "49");
+    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "50");
     defer if (compact) |buf| std.heap.c_allocator.free(buf);
     const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else FUSED_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
@@ -1771,6 +1771,7 @@ pub fn moeGroupSmallM(
     if (e_cnt < 1 or e_cnt > 256 or total_pairs < 1 or total_pairs > 1024) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
     var inds_u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(inds_u);
     if (ind_dt == .uint32) {
@@ -1778,6 +1779,15 @@ pub fn moeGroupSmallM(
     } else {
         try mlx.check(mlx.mlx_astype(&inds_u, inds_u32, .uint32, st));
     }
+    var inds_1d = mlx.mlx_array{ .ctx = null };
+    defer if (inds_1d.ctx != null) {
+        _ = mlx.mlx_array_free(inds_1d);
+    };
+    const inds_in = if (mlx.mlx_array_ndim(inds_u) != 1) blk_flat: {
+        inds_1d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&inds_1d, inds_u, &[_]c_int{total_pairs}, 1, st));
+        break :blk_flat inds_1d;
+    } else inds_u;
 
     const max_u = @min(e_cnt, total_pairs);
     const kern = try getGroupSmallMKernel(moeGroupDescEnabled());
@@ -1805,7 +1815,7 @@ pub fn moeGroupSmallM(
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins = [_]mlx.mlx_array{inds_u};
+    const ins = [_]mlx.mlx_array{inds_in};
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -14594,7 +14604,7 @@ pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
             r_m50_b.inds_u32, r_m50_b.scores, r_m50_b.sg_logit,
         });
 
-        const i35 = (mlx.mlx_array_data_uint32(r_m35.inds_u32) orelse return error.NoHostData)[0..total_pairs];
+        const ind35 = (mlx.mlx_array_data_uint32(r_m35.inds_u32) orelse return error.NoHostData)[0..total_pairs];
         const i50a = (mlx.mlx_array_data_uint32(r_m50_a.inds_u32) orelse return error.NoHostData)[0..total_pairs];
         const i50b = (mlx.mlx_array_data_uint32(r_m50_b.inds_u32) orelse return error.NoHostData)[0..total_pairs];
         const sc35 = (mlx.mlx_array_data_float32(r_m35.scores) orelse return error.NoHostData)[0..total_pairs];
@@ -14609,7 +14619,7 @@ pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
         var sc_max_abs: f64 = 0.0;
         var sg_max_abs: f64 = 0.0;
         for (0..total_pairs) |p_idx| {
-            if (i35[p_idx] != i50a[p_idx]) idx_mm += 1;
+            if (ind35[p_idx] != i50a[p_idx]) idx_mm += 1;
             if (i50a[p_idx] != i50b[p_idx]) rep_mm += 1;
             if (@as(u32, @bitCast(sc50a[p_idx])) != @as(u32, @bitCast(sc50b[p_idx]))) rep_mm += 1;
             sc_max_abs = @max(sc_max_abs, @abs(@as(f64, sc35[p_idx]) - @as(f64, sc50a[p_idx])));

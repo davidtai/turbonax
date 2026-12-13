@@ -1066,7 +1066,7 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compact = @import("../mode_source.zig").forKernel(MOE_SRC, hdr, "HINT4_MOE_MODE", "20");
+    const compact = @import("../mode_source.zig").forKernel(MOE_SRC, hdr, "HINT4_MOE_MODE", "22");
     defer if (compact) |buf| std.heap.c_allocator.free(buf);
     const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else MOE_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
@@ -2851,6 +2851,7 @@ fn groupedWithVariant(
     } else getDummyOneArr();
     const sc_dt = mlx.mlx_array_dtype(scores_arr);
     if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
+    if ((reuse_variant == 5 or reuse_variant == 7) and (!fast or gm.n_lut != 16 or gm.gs != 16)) return error.TurboNaxBadShape;
 
     if (fast and gm.n_lut == 16 and gs == 16) {
         const sgs: c_int = 8;

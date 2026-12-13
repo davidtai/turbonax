@@ -11262,7 +11262,7 @@ if (sgid == 0u) {
       if (mine[i] > best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
+    const uint cand = (bslot != 0xFFFFFFFFu && best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
     const uint gidx = metal::min(simd_min(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (int(lane) == k_r) {
