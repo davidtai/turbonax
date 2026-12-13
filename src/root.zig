@@ -649,7 +649,7 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
     const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
     const b: c_int = if (per_row) 0 else @intCast(f.b);
     const h_val: c_int = @intCast(f.h);
-    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 64) quantFastMode() else 0;
+    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 512) quantFastMode() else 0;
     const kern = try quantKernel(mlx.mlx_array_dtype(x) == .float32, fast_mode);
     const cfg_key = QuantCfgKey{ .m = m, .k = k, .h = h_val, .b = b, .fast_mode = fast_mode };
     _ = std.c.pthread_mutex_lock(&g_kern_mu);

@@ -162,6 +162,7 @@ var g_hc_l1_ntg_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_wide_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
 
 // Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64)
 // and small-M NAX HC (hc=4, hidden=2048, n_down=256, m=1..128).
@@ -199,6 +200,7 @@ pub fn reloadHcEnv() void {
     g_hc_l2_u2v_env.store(-1, .monotonic);
     g_hc_l2_u2v_wide_env.store(-1, .monotonic);
     g_hc_l1_fast_env.store(-1, .monotonic);
+    g_hc_smallm_up_bm_env.store(-1, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
     g_hc_mode18_eps_bits.store(0, .release);
     g_hc_smallm_norm_eps_bits.store(0, .release);
@@ -3031,6 +3033,11 @@ fn smallMNaxBm(m_rows: c_int) c_int {
     return 128;
 }
 
+/// Opt-in `BM` cap for `hcUpMixPrefillFromHSmallM` (`TNX_HC_SMALLM_UP_BM`: `0` = default, `16` -> BM=16/NSG=4, `32` -> BM=32/NSG=4).
+pub fn hcSmallMUpBm() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_up_bm_env, "TNX_HC_SMALLM_UP_BM", null, &.{ 16, 32 });
+}
+
 fn smallMNaxSplitK(k_tot: c_int) c_int {
     const nb = @divExact(k_tot, 256);
     if (nb >= 16) return 16;
@@ -3348,9 +3355,10 @@ pub fn hcUpMixPrefillFromHSmallM(
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = smallMNaxBm(m_rows);
+        const up_bm_ovr = hcSmallMUpBm();
+        const bm: c_int = if (up_bm_ovr > 0) @min(up_bm_ovr, smallMNaxBm(m_rows)) else smallMNaxBm(m_rows);
         const bn: c_int = 64;
-        const nsg: c_int = if (bm == 32) 4 else 8;
+        const nsg: c_int = if (bm <= 32) 4 else 8;
         const key = UpMixPrefillCfgKey{
             .from_h = true,
             .hc = hc,
