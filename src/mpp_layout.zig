@@ -147,6 +147,7 @@ pub fn launched(l: *List) void {
             }
         }
     }
+    l.add(.{ .who = "hint4l moe hot ws", .bm = 16, .bn = 64, .bk = 64, .nsg = 4, .trans_r = true, .macc = false, .types = .bf16_f32, .cap = 8 });
 }
 
 fn errHandler(text: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {

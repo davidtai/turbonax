@@ -192,6 +192,7 @@ var stage2_dedup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_dedup_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_gemv_inline_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_rot_dep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_tiles_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var route_hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_scan_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
@@ -200,9 +201,11 @@ var group_small_m_kernel: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, n
 var grouped_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_topk_inv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sum_topk_inv_dep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var grouped_gemv_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_topk_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_topk_shared_inv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sum_topk_shared_inv_dep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var add_shared_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage2_gemv_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1426,6 +1429,21 @@ fn getSwigluRotKernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
+fn getSwigluRotDepKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (swiglu_rot_dep_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_swiglu_rot_dep",
+        &.{ "Y1", "DEP" },
+        &.{"ACT_ROT"},
+        "#define FUSED_MOE_MODE 6\n" ++ SIGN_LUT_HEADER,
+        false,
+    );
+    swiglu_rot_dep_kernel = kern;
+    return kern;
+}
+
 fn getRouteTilesKernel(emit_expert_off: bool) !mlx.mlx_fast_metal_kernel {
     const idx: usize = @intFromBool(emit_expert_off);
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
@@ -1574,6 +1592,21 @@ fn getSumTopKInvKernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
+fn getSumTopKInvDepKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (sum_topk_inv_dep_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_sum_topk_inv_dep",
+        &.{ "Y_PAIRS", "INV_PAIR", "DEP" },
+        &.{"OUT"},
+        "#define FUSED_MOE_MODE 13\n#define USE_INV_PAIR 1\n",
+        false,
+    );
+    sum_topk_inv_dep_kernel = kern;
+    return kern;
+}
+
 fn getGroupedGemvV2Kernel() !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
@@ -1616,6 +1649,21 @@ fn getSumTopKSharedInvKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     sum_topk_shared_inv_kernel = kern;
+    return kern;
+}
+
+fn getSumTopKSharedInvDepKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (sum_topk_shared_inv_dep_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_sum_topk_shared_inv_dep",
+        &.{ "Y_PAIRS", "INV_PAIR", "SHARED", "GATE", "DEP" },
+        &.{"OUT"},
+        "#define FUSED_MOE_MODE 43\n#define USE_INV_PAIR 1\n",
+        false,
+    );
+    sum_topk_shared_inv_dep_kernel = kern;
     return kern;
 }
 
@@ -2033,6 +2081,7 @@ pub fn moeGroupedGemvB256(
 fn moeSumTopKImpl(
     y_pairs: mlx.mlx_array,
     inv_pair_opt: ?mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
     m_rows: c_int,
     k_out: c_int,
     topk: c_int,
@@ -2043,6 +2092,9 @@ fn moeSumTopKImpl(
     const in_dt = mlx.mlx_array_dtype(y_pairs);
     if (in_dt != .float32 and in_dt != .bfloat16 and in_dt != .float16) return error.TurboNaxBadShape;
     if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
+    if (dep_opt) |d_arr| {
+        if (d_arr.ctx == null) return error.TurboNaxBadShape;
+    }
 
     const total_pairs = m_rows * topk;
     var inv_1d = mlx.mlx_array{ .ctx = null };
@@ -2060,8 +2112,12 @@ fn moeSumTopKImpl(
         }
         break :blk_inv inv_arr;
     } else null;
+    if (inv_in == null and dep_opt != null) return error.TurboNaxBadShape;
 
-    const kern = if (inv_in != null) try getSumTopKInvKernel() else try getSumTopKKernel();
+    const kern = if (inv_in != null)
+        (if (dep_opt != null) try getSumTopKInvDepKernel() else try getSumTopKInvKernel())
+    else
+        try getSumTopKKernel();
     const key = SumTopKCfgKey{ .m_rows = m_rows, .k_out = k_out, .topk = topk, .out_dt = out_dt };
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     const kcfg = g_sum_topk_cfgs.get(key) orelse blk_cfg: {
@@ -2083,8 +2139,9 @@ fn moeSumTopKImpl(
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins2 = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs };
-    const iv = mlx.mlx_vector_array_new_data(&ins2, if (inv_in != null) 2 else 1);
+    const ins3 = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs, dep_opt orelse y_pairs };
+    const n_ins: usize = if (inv_in != null) (if (dep_opt != null) 3 else 2) else 1;
+    const iv = mlx.mlx_vector_array_new_data(&ins3, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -2105,7 +2162,7 @@ pub fn moeSumTopK(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return moeSumTopKImpl(y_pairs, null, m_rows, k_out, topk, out_dt, st);
+    return moeSumTopKImpl(y_pairs, null, null, m_rows, k_out, topk, out_dt, st);
 }
 
 /// Deterministic float32-accumulated reduction of coalesced `Y_PAIRS_SORTED [M * TOPK, K_OUT]`
@@ -2120,7 +2177,22 @@ pub fn moeSumTopKInv(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return moeSumTopKImpl(y_pairs_sorted, inv_pair, m_rows, k_out, topk, out_dt, st);
+    return moeSumTopKImpl(y_pairs_sorted, inv_pair, null, m_rows, k_out, topk, out_dt, st);
+}
+
+/// Same as `moeSumTopKInv`, binding an optional Metal buffer dependency `dep_opt` (e.g., hybrid Hot-Stage-2 `SYNC`)
+/// as a true MLX kernel input so intra-encoder barriers and cross-encoder fences order reads after in-place writes.
+pub fn moeSumTopKInvWithDep(
+    y_pairs_sorted: mlx.mlx_array,
+    inv_pair: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
+    m_rows: c_int,
+    k_out: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return moeSumTopKImpl(y_pairs_sorted, inv_pair, dep_opt, m_rows, k_out, topk, out_dt, st);
 }
 
 /// Expert-grouped small-M V2 HINT8 B256F GEMV (single-pass up to 8 pairs, double-buffered uint4 weights).
@@ -2203,6 +2275,7 @@ pub fn moeGroupedGemvV2B256(
 fn moeSumTopKWithSharedImpl(
     y_pairs: mlx.mlx_array,
     inv_pair_opt: ?mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
     shared_down: mlx.mlx_array,
     gate_logit: mlx.mlx_array,
     m_rows: c_int,
@@ -2222,6 +2295,9 @@ fn moeSumTopKWithSharedImpl(
     {
         return error.TurboNaxBadShape;
     }
+    if (dep_opt) |d_arr| {
+        if (d_arr.ctx == null) return error.TurboNaxBadShape;
+    }
 
     const total_pairs = m_rows * topk;
     var inv_1d = mlx.mlx_array{ .ctx = null };
@@ -2239,6 +2315,7 @@ fn moeSumTopKWithSharedImpl(
         }
         break :blk_inv inv_arr;
     } else null;
+    if (inv_in == null and dep_opt != null) return error.TurboNaxBadShape;
 
     var gate_1d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_1d);
@@ -2249,7 +2326,10 @@ fn moeSumTopKWithSharedImpl(
         try mlx.check(mlx.mlx_reshape(&gate_1d, gate_logit, &[_]c_int{m_rows}, 1, st));
     }
 
-    const kern = if (inv_in != null) try getSumTopKSharedInvKernel() else try getSumTopKSharedKernel();
+    const kern = if (inv_in != null)
+        (if (dep_opt != null) try getSumTopKSharedInvDepKernel() else try getSumTopKSharedInvKernel())
+    else
+        try getSumTopKSharedKernel();
     const key = SumTopKSharedCfgKey{ .m_rows = m_rows, .k_out = k_out, .topk = topk, .in_dt = in_dt, .sh_dt = sh_dt, .gt_dt = gt_dt, .out_dt = out_dt };
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     const kcfg = g_sum_topk_shared_cfgs.get(key) orelse blk_cfg: {
@@ -2277,9 +2357,9 @@ fn moeSumTopKWithSharedImpl(
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
     const ins_plain = [_]mlx.mlx_array{ y_pairs, shared_down, gate_1d };
-    const ins_inv = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs, shared_down, gate_1d };
+    const ins_inv = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs, shared_down, gate_1d, dep_opt orelse y_pairs };
     const iv = if (inv_in != null)
-        mlx.mlx_vector_array_new_data(&ins_inv, ins_inv.len)
+        mlx.mlx_vector_array_new_data(&ins_inv, if (dep_opt != null) 5 else 4)
     else
         mlx.mlx_vector_array_new_data(&ins_plain, ins_plain.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -2304,7 +2384,7 @@ pub fn moeSumTopKWithShared(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return moeSumTopKWithSharedImpl(y_pairs, null, shared_down, gate_logit, m_rows, k_out, topk, out_dt, st);
+    return moeSumTopKWithSharedImpl(y_pairs, null, null, shared_down, gate_logit, m_rows, k_out, topk, out_dt, st);
 }
 
 /// Fused vectorized topk reduction + shared expert sigmoid-gated residual add over coalesced
@@ -2321,7 +2401,24 @@ pub fn moeSumTopKWithSharedInv(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    return moeSumTopKWithSharedImpl(y_pairs_sorted, inv_pair, shared_down, gate_logit, m_rows, k_out, topk, out_dt, st);
+    return moeSumTopKWithSharedImpl(y_pairs_sorted, inv_pair, null, shared_down, gate_logit, m_rows, k_out, topk, out_dt, st);
+}
+
+/// Same as `moeSumTopKWithSharedInv`, binding an optional Metal buffer dependency `dep_opt` (e.g., hybrid Hot-Stage-2 `SYNC`)
+/// as a true MLX kernel input so intra-encoder barriers and cross-encoder fences order reads after in-place writes.
+pub fn moeSumTopKWithSharedInvWithDep(
+    y_pairs_sorted: mlx.mlx_array,
+    inv_pair: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
+    shared_down: mlx.mlx_array,
+    gate_logit: mlx.mlx_array,
+    m_rows: c_int,
+    k_out: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return moeSumTopKWithSharedImpl(y_pairs_sorted, inv_pair, dep_opt, shared_down, gate_logit, m_rows, k_out, topk, out_dt, st);
 }
 
 /// Fused MoE Stage-2 residual add + shared sigmoid gate:
@@ -3252,9 +3349,9 @@ fn moeRouteTilesB256BmImpl(
     return .{ .tiles = tiles, .count = count, .rmap = rmap, .order = order, .expert_off = expert_off, .max_tiles = max_tiles };
 }
 
-/// Fused SwiGLU (`y1 [total_pairs, 2 * inter]`) + `splitmix64` sign + `H=256` FWHT -> pre-rotated `act_rot [total_pairs, inter]` (`out_dt`).
-pub fn swigluRotHint8(
+fn swigluRotHint8Impl(
     y1: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
@@ -3263,11 +3360,14 @@ pub fn swigluRotHint8(
     const in_dt = mlx.mlx_array_dtype(y1);
     if (in_dt != .bfloat16 and in_dt != .float16 and in_dt != .float32) return error.TurboNaxBadShape;
     if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
+    if (dep_opt) |d_arr| {
+        if (d_arr.ctx == null) return error.TurboNaxBadShape;
+    }
     const total_pairs = sh[0];
     const inter = @divExact(sh[1], 2);
     const nb_inter = @divExact(inter, 256);
 
-    const kern = try getSwigluRotKernel();
+    const kern = if (dep_opt != null) try getSwigluRotDepKernel() else try getSwigluRotKernel();
     const key = SwigluRotCfgKey{ .total_pairs = total_pairs, .inter = inter, .in_dt = in_dt, .out_dt = out_dt };
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     const kcfg = g_swiglu_rot_cfgs.get(key) orelse blk_cfg: {
@@ -3288,8 +3388,8 @@ pub fn swigluRotHint8(
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins = [_]mlx.mlx_array{y1};
-    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const ins2 = [_]mlx.mlx_array{ y1, dep_opt orelse y1 };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins2, if (dep_opt != null) 2 else 1);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out_vec);
@@ -3299,6 +3399,26 @@ pub fn swigluRotHint8(
     errdefer _ = mlx.mlx_array_free(act_rot);
     try mlx.check(mlx.mlx_vector_array_get(&act_rot, out_vec, 0));
     return act_rot;
+}
+
+/// Fused SwiGLU (`y1 [total_pairs, 2 * inter]`) + `splitmix64` sign + `H=256` FWHT -> pre-rotated `act_rot [total_pairs, inter]` (`out_dt`).
+pub fn swigluRotHint8(
+    y1: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return swigluRotHint8Impl(y1, null, out_dt, st);
+}
+
+/// Same as `swigluRotHint8`, binding an optional Metal buffer dependency `dep_opt` (e.g., hybrid Hot-Stage-1 `SYNC`)
+/// as a true MLX kernel input so intra-encoder barriers and cross-encoder fences order reads after in-place writes.
+pub fn swigluRotHint8WithDep(
+    y1: mlx.mlx_array,
+    dep_opt: ?mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return swigluRotHint8Impl(y1, dep_opt, out_dt, st);
 }
 
 fn getOrCreateRotQuant256Cfg(
