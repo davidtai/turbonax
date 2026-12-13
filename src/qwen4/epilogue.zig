@@ -582,9 +582,7 @@ pub fn gdnNormGateRot(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "YT", y_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ZT", z_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
-        if (!out_i8) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
-        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HV", hv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Z_OFF", z_off));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Z_STRIDE", z_stride));
@@ -3311,9 +3309,7 @@ pub fn rmsNormRotH256(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nsg * 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
-        if (!out_i8) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
-        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NORM_DIM", norm_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROW_DIM", row_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
