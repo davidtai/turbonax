@@ -2725,7 +2725,7 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     const s2_mode: u8 = if (k == 512 and !is_stage1) blk: {
         const m = h4lS2ReuseMode();
         if (m == 1 and total_pairs >= 128) break :blk 1;
-        if (m == 2) break :blk 2;
+        if (m == 2 and total_pairs >= 192) break :blk 2;
         break :blk 0;
     } else 0;
     const s1_reuse: bool = is_stage1 and k >= 1024 and h4lS1ReuseEnabled();
