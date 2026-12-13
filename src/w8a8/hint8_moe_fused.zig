@@ -243,7 +243,9 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, FUSED_SRC, hdr, true, atomic_out);
+    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "49");
+    defer if (compact) |buf| std.heap.c_allocator.free(buf);
+    const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else FUSED_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
     return kern;
 }
