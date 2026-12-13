@@ -601,7 +601,7 @@ pub fn gdnNormGateRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    if (m_rows < 1 or m_rows > 1024 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     const y_dt = mlx.mlx_array_dtype(y);
     const z_dt = mlx.mlx_array_dtype(z_buf);
@@ -665,7 +665,7 @@ pub fn attnGateMulRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 128 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
+    if (m_rows < 1 or m_rows > 1024 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     const a_dt = mlx.mlx_array_dtype(attn_out);
@@ -2069,7 +2069,7 @@ fn gdnVerifySingleDispatchImpl(
 } {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
     if (state_out_mode > 3 or (state_out_mode != 0 and !is_linear)) return error.TurboNaxBadShape;
-    if (batch < 1 or batch > 16 or (batch > 1 and !is_linear)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 64 or (batch > 1 and !is_linear)) return error.TurboNaxBadShape;
     if (t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
@@ -2825,7 +2825,7 @@ pub fn gdnVerifyTreeBatchLazyCommitI8(
     s: mlx.mlx_stream,
 ) !GdnVerifyTreeLazyI8Out {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
-    if (batch < 1 or batch > 16 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 64 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
     if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
@@ -3233,7 +3233,7 @@ fn attnPrepFromJoinedImpl(
 ) !AttnPrepOut {
     const with_idx_q = idx_q_norm_opt != null;
     if (!mlx.streamIsGpu(st)) return error.TurboNaxBadShape;
-    if (seq < 1 or seq > 128 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
+    if (seq < 1 or seq > 1024 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
     if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return error.TurboNaxBadShape;
     if (with_kraw and (n_idx < 0 or idx_hd < 1)) return error.TurboNaxBadShape;
     if (with_idx_q and (n_idx < 1 or idx_hd != 128 or rd > idx_hd)) return error.TurboNaxBadShape;
@@ -3399,7 +3399,7 @@ fn gdnCommitBatchImpl(
 
     const pk_sh = mlx.getShape(pk);
     const min_tl: c_int = if (mode == 0) 2 else 1;
-    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 16 or pk_sh[1] < min_tl or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 64 or pk_sh[1] < min_tl or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
         return error.TurboNaxBadShape;
     }
     const batch = pk_sh[0];
@@ -3584,7 +3584,7 @@ pub fn rmsNormRotH256(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 128) return error.TurboNaxBadShape;
+    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 1024) return error.TurboNaxBadShape;
     if (norm_dim < 256 or norm_dim > 8192 or @rem(norm_dim, 256) != 0) return error.TurboNaxBadShape;
     if (row_dim < 256 or @rem(row_dim, 256) != 0 or @rem(norm_dim, row_dim) != 0) return error.TurboNaxBadShape;
     const x_dt = mlx.mlx_array_dtype(x);

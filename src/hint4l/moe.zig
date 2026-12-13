@@ -793,7 +793,7 @@ var stage2_det_i32_fin_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
-var grouped_gemv_fast_kernel: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+var grouped_gemv_fast_kernel: [11]?mlx.mlx_fast_metal_kernel = @splat(null);
 var grouped_s1_swrot_reglut_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var grouped_s2_reglut_det5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reuse_logged = std.atomic.Value(bool).init(false);
@@ -1961,7 +1961,7 @@ fn getGroupedGemvKernel(n_lut: u32, m_rows: c_int) !mlx.mlx_fast_metal_kernel {
 fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const slot: usize = @min(@as(usize, variant), 7);
+    const slot: usize = @min(@as(usize, variant), 10);
     if (grouped_gemv_fast_kernel[slot]) |k| return k;
     const kname: [*:0]const u8 = switch (slot) {
         1 => "hint4l_moe_s2_reuse",
@@ -1971,6 +1971,9 @@ fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
         5 => "hint4l_moe_s2_reglut_sx",
         6 => "hint4l_moe_s1_reglut",
         7 => "hint4l_moe_s1_reglut_sy",
+        8 => "hint4l_moe_s2_reuse2_coalesced",
+        9 => "hint4l_moe_s2_reuse2_sorted_io",
+        10 => "hint4l_moe_s1_swiglu_sorted",
         else => "hint4l_moe_grouped_gemv_fast",
     };
     const hdr: [*:0]const u8 = switch (slot) {
@@ -1981,6 +1984,9 @@ fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
         5 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 3\n#define H4_SORTED_X 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
         6 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 2\n#define H4_OUT_SORTED 0\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
         7 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 2\n#define H4_OUT_SORTED 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        8 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_S2_OUT_SORTED 1\n#define H4_S2_SORTED_X 0\n" ++ H4L_FAST_HEADER,
+        9 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_S2_OUT_SORTED 1\n#define H4_S2_SORTED_X 1\n" ++ H4L_FAST_HEADER,
+        10 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_SWIGLU 1\n#define H4_S1_OUT_SORTED 1\n" ++ H4L_FAST_HEADER,
         else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n" ++ H4L_FAST_HEADER,
     };
     const k = try buildKernel(
@@ -2765,6 +2771,68 @@ pub fn moeGroupedGemvM17RegLutS2SortedX(
     return groupedWithVariant(act_rot_sorted, w, ms, ws, grp, scores, total_pairs, n, k, topk, false, 16, out_dt, true, h4lM17RegLutS2Iters(), 5, s);
 }
 
+/// Wave 8A Constant-LUT MODE 17 (`H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=0`, `S2_ITERS=2`)
+/// Stage-2 reading unsorted `act_rot [total_pairs, K]` and writing coalesced contiguous `y2_sorted [total_pairs, N]`.
+pub fn moeGroupedGemvM17S2Coalesced(
+    act_rot: mlx.mlx_array,
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    scores_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    n: c_int,
+    k: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (k != 512) return error.TurboNaxBadShape;
+    return groupedWithVariant(act_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, false, 16, out_dt, true, 2, 8, s);
+}
+
+/// Wave 8A Constant-LUT MODE 17 (`H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=1`, `S2_ITERS=2`)
+/// Stage-2 reading contiguous sorted `act_rot_sorted [total_pairs, K]` and writing coalesced contiguous `y2_sorted [total_pairs, N]`.
+pub fn moeGroupedGemvM17S2SortedInOut(
+    act_rot_sorted: mlx.mlx_array,
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    scores_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    n: c_int,
+    k: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (k != 512) return error.TurboNaxBadShape;
+    return groupedWithVariant(act_rot_sorted, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, false, 16, out_dt, true, 2, 9, s);
+}
+
+/// Wave 8A Constant-LUT MODE 17 (`H4_S1_REUSE=0`, `H4_S1_SWIGLU=1`, `H4_S1_OUT_SORTED=1`)
+/// Stage-1 Gate+Up paired GEMV with fused FP32 SwiGLU, emitting contiguous sorted `act_sw_sorted [total_pairs, inter]`
+/// (feeds `hint8_gemv.rotateHint8` -> `moeGroupedGemvM17S2SortedInOut`).
+pub fn moeGroupedGemvM17S1SwigluSorted(
+    x_rot: mlx.mlx_array,
+    w: mlx.mlx_array,
+    ms: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    total_pairs: c_int,
+    inter: c_int,
+    k: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (k < 1024 or @rem(k, 256) != 0 or inter < 1) return error.TurboNaxBadShape;
+    const w_sh = mlx.getShape(w);
+    if (w_sh.len != 3 or w_sh[1] != 2 * inter) return error.TurboNaxBadShape;
+    return groupedWithVariant(x_rot, w, ms, ws, grp, null, total_pairs, inter, k, topk, true, 16, out_dt, true, 1, 10, s);
+}
+
 fn groupedWithReuse(
     x_rot: mlx.mlx_array,
     w: mlx.mlx_array,
@@ -2842,7 +2910,7 @@ fn groupedWithVariant(
     } else getDummyOneArr();
     const sc_dt = mlx.mlx_array_dtype(scores_arr);
     if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
-    if ((reuse_variant == 5 or reuse_variant == 7) and (!fast or gm.n_lut != 16 or gm.gs != 16)) return error.TurboNaxBadShape;
+    if ((reuse_variant == 5 or reuse_variant == 7 or reuse_variant >= 8) and (!fast or gm.n_lut != 16 or gm.gs != 16)) return error.TurboNaxBadShape;
 
     if (fast and gm.n_lut == 16 and gs == 16) {
         const sgs: c_int = 8;
@@ -2856,9 +2924,9 @@ fn groupedWithVariant(
             std.debug.print("[H4L_S2_REUSE] mode={d} grouped K=512 N={d} pairs={d} threshold={d}\n", .{ reuse_variant, n, total_pairs, if (reuse_variant == 2) @as(u32, 2) else @as(u32, 4) });
         if (reuse_variant == 3 and !s1_reuse_logged.swap(true, .monotonic))
             std.debug.print("[H4L_S1_REUSE] grouped K={d} N={d} pairs={d}\n", .{ k, n, total_pairs });
-        if (reuse_variant >= 4 and !m17_reglut_logged.swap(true, .monotonic))
+        if (reuse_variant >= 4 and reuse_variant <= 7 and !m17_reglut_logged.swap(true, .monotonic))
             std.debug.print("[H4L_M17_REGLUT] variant={d} grouped K={d} N={d} pairs={d} s2_iters={d}\n", .{ reuse_variant, k, n, total_pairs, s2_iters });
-        const rows_per_sg: c_int = 2 * s2_iters;
+        const rows_per_sg: c_int = if (reuse_variant == 10) 1 else 2 * s2_iters;
         const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
         const key = GroupedH4CfgKey{ .total_pairs = total_pairs, .n = n, .k = k, .topk = topk, .is_stage1 = is_stage1, .apply_score = scores_opt != null, .gs = gs, .n_lut = gm.n_lut, .max_u = grp.max_u, .s2_iters = s2_iters, .reuse_variant = reuse_variant, .x_dt = x_dt, .sc_dt = sc_dt, .out_dt = out_dt };
         _ = std.c.pthread_mutex_lock(&g_mu);
@@ -9628,6 +9696,446 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
                 old_40l, old_gbps, rl_40l, rl_gbps, rl_40l - old_40l, rl4_40l, rl4_gbps, rl4_40l - old_40l,
                 s1_old_1l * 40.0, s1_old_gbps, s1_rl_1l * 40.0, s1_rl_gbps,
                 s2_old_1l * 40.0, s2_old_gbps, s2_rl_1l * 40.0, s2_rl_gbps, s2_rl4_1l * 40.0, s2_rl4_gbps,
+            },
+        );
+    }
+
+    if (!ok) return error.ParityTestFailed;
+}
+
+/// Wave 8A Constant-LUT MODE 17 salvage parity and 40L warm GPU benchmark on BOTH uniform and Zipf-skewed (`cnt=1..25`)
+/// routing at Qwen4-35B-A3B dims (`M=64, E=256, topk=8, K=2048, I=512`):
+///   1. 0-ULP bit-exact parity of `moeGroupedGemvM17S2Coalesced` & `moeGroupedGemvM17S2SortedInOut` vs baseline `H4_S2_REUSE=2`
+///   2. `cos >= 0.9999` + 4x 0-ULP repeat exactness of `moeGroupedGemvM17S1SwigluSorted` -> `rotateHint8` vs baseline `S1` -> `swigluRotHint8`
+///   3. 40L warm timing: `baseline (S1+swigluRot+S2)` vs `coalesced-S2-only` vs `S1-SwiGLU+rot+S2-coalesced` (uniform & Zipf)
+pub fn runWave8AConstLutSalvageParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const m_cur: usize = 64;
+    const n_exp: usize = 256;
+    const topk: usize = 8;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const n_s1: usize = 2 * inter;
+    const g_pairs: usize = m_cur * topk;
+    const nb_s1: usize = k_dim / 256;
+    const nb_s2: usize = inter / 256;
+    var ok = true;
+
+    const nowMs = struct {
+        fn get() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
+        }
+    }.get;
+
+    const Stats = struct { max_abs: f64, cos: f64 };
+    const cmpSortedRows = struct {
+        fn run(sorted_a: mlx.mlx_array, ref_b: mlx.mlx_array, sp_arr: mlx.mlx_array, total_p: usize, cols: usize, dt: mlx.mlx_dtype) !Stats {
+            const ev = [_]mlx.mlx_array{ sorted_a, ref_b, sp_arr };
+            const ev_v = mlx.mlx_vector_array_new_data(&ev, ev.len);
+            defer _ = mlx.mlx_vector_array_free(ev_v);
+            try mlx.check(mlx.mlx_eval(ev_v));
+            const sp_ptr = mlx.mlx_array_data_uint32(sp_arr) orelse return error.NoHostData;
+            var max_abs: f64 = 0.0;
+            var dot_ab: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb_v: f64 = 0.0;
+            for (0..total_p) |p_idx| {
+                const orig_p: usize = @intCast(sp_ptr[p_idx]);
+                const row_a = p_idx * cols;
+                const row_b = orig_p * cols;
+                for (0..cols) |c_idx| {
+                    const av = arrays.outAt(sorted_a, dt, row_a + c_idx);
+                    const bv = arrays.outAt(ref_b, dt, row_b + c_idx);
+                    const d = @abs(av - bv);
+                    if (d > max_abs) max_abs = d;
+                    dot_ab += av * bv;
+                    na += av * av;
+                    nb_v += bv * bv;
+                }
+            }
+            const denom = @sqrt(na) * @sqrt(nb_v);
+            return .{ .max_abs = max_abs, .cos = if (denom > 0.0) dot_ab / denom else 1.0 };
+        }
+    }.run;
+
+    const verifySortedBitExactBf16 = struct {
+        fn run(tag: []const u8, sorted_arr: mlx.mlx_array, ref_arr: mlx.mlx_array, sp_arr: mlx.mlx_array, total_p: usize, cols: usize) !bool {
+            const ev = [_]mlx.mlx_array{ sorted_arr, ref_arr, sp_arr };
+            const ev_v = mlx.mlx_vector_array_new_data(&ev, ev.len);
+            defer _ = mlx.mlx_vector_array_free(ev_v);
+            try mlx.check(mlx.mlx_eval(ev_v));
+            const pg = mlx.mlx_array_data_bfloat16(sorted_arr) orelse return error.NoHostData;
+            const pr = mlx.mlx_array_data_bfloat16(ref_arr) orelse return error.NoHostData;
+            const sp_ptr = mlx.mlx_array_data_uint32(sp_arr) orelse return error.NoHostData;
+            var mm: usize = 0;
+            for (0..total_p) |p_idx| {
+                const orig_p: usize = @intCast(sp_ptr[p_idx]);
+                const row_g = p_idx * cols;
+                const row_r = orig_p * cols;
+                for (0..cols) |c_idx| {
+                    if (pg[row_g + c_idx] != pr[row_r + c_idx]) {
+                        if (mm == 0) {
+                            std.debug.print("{s}: 0-ULP mismatch p={d} orig_p={d} c={d} got=0x{x:0>4} ref=0x{x:0>4}\n", .{
+                                tag, p_idx, orig_p, c_idx, pg[row_g + c_idx], pr[row_r + c_idx],
+                            });
+                        }
+                        mm += 1;
+                    }
+                }
+            }
+            if (mm != 0) {
+                std.debug.print("{s}: total mismatches={d}\n", .{ tag, mm });
+                return false;
+            }
+            return true;
+        }
+    }.run;
+
+    var prng = std.Random.DefaultPrng.init(0x8A01_C057_1070_5A17);
+    const rng = prng.random();
+
+    const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ws_gu_buf);
+    for (ws_gu_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+    defer alloc.free(ws_dn_buf);
+    for (ws_dn_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_gu);
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_gu);
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_gu);
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_dn);
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_dn);
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_dn);
+
+    const x1_buf = try alloc.alloc(f32, m_cur * k_dim);
+    defer alloc.free(x1_buf);
+    for (x1_buf) |*v| v.* = 0.02 * (rng.float(f32) * 2.0 - 1.0);
+    const x1_f32 = mlx.mlx_array_new_data(x1_buf.ptr, &[_]c_int{ @intCast(m_cur), @intCast(k_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x1_f32);
+    var x1_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x1_bf);
+    try mlx.check(mlx.mlx_astype(&x1_bf, x1_f32, .bfloat16, st));
+
+    const w_ev = [_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, x1_bf };
+    const w_ev_v = mlx.mlx_vector_array_new_data(&w_ev, w_ev.len);
+    defer _ = mlx.mlx_vector_array_free(w_ev_v);
+    try mlx.check(mlx.mlx_eval(w_ev_v));
+
+    const ModeSpec = struct { name: []const u8, zipf: bool };
+    const modes = [_]ModeSpec{
+        .{ .name = "uniform", .zipf = false },
+        .{ .name = "zipf", .zipf = true },
+    };
+
+    for (modes) |mode| {
+        const inds_buf = try alloc.alloc(u32, g_pairs);
+        defer alloc.free(inds_buf);
+        const scores_buf = try alloc.alloc(f32, g_pairs);
+        defer alloc.free(scores_buf);
+
+        if (!mode.zipf) {
+            fillRouting(inds_buf, scores_buf, m_cur, topk, n_exp, 0x8A01_0064);
+        } else {
+            // Zipf-skewed routing across 153 active experts (cnt = 1..25, exact sum = 512, distinct experts per token).
+            const hot_cnts = [_]usize{ 25, 21, 18, 16, 14, 13, 12, 11, 10, 10, 9, 9, 8, 8, 8, 7, 7, 7, 6, 6, 6, 6 };
+            var flat_ex: [g_pairs]u32 = undefined;
+            var pos: usize = 0;
+            var ex_ord: usize = 0;
+            for (hot_cnts) |cnt| {
+                const ex_id: u32 = @intCast((ex_ord * 73 + 17) % n_exp);
+                ex_ord += 1;
+                for (0..cnt) |_| {
+                    flat_ex[pos] = ex_id;
+                    pos += 1;
+                }
+            }
+            const tiers = [_][2]usize{ .{ 8, 5 }, .{ 12, 4 }, .{ 18, 3 }, .{ 40, 2 }, .{ 53, 1 } };
+            for (tiers) |tier| {
+                for (0..tier[0]) |_| {
+                    const ex_id: u32 = @intCast((ex_ord * 73 + 17) % n_exp);
+                    ex_ord += 1;
+                    for (0..tier[1]) |_| {
+                        flat_ex[pos] = ex_id;
+                        pos += 1;
+                    }
+                }
+            }
+            std.debug.assert(pos == g_pairs);
+            for (0..g_pairs) |idx| {
+                const tok = idx % m_cur;
+                const slot = idx / m_cur;
+                inds_buf[tok * topk + slot] = flat_ex[idx];
+            }
+            for (0..m_cur) |tok| {
+                var ssum: f32 = 0.0;
+                for (0..topk) |slot| {
+                    const sv: f32 = 0.2 + 0.8 * rng.float(f32);
+                    scores_buf[tok * topk + slot] = sv;
+                    ssum += sv;
+                }
+                for (0..topk) |slot| {
+                    scores_buf[tok * topk + slot] /= ssum;
+                }
+            }
+        }
+
+        const inds_arr = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_arr);
+        const scores_f32 = mlx.mlx_array_new_data(scores_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(scores_f32);
+        var scores_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores_bf);
+        try mlx.check(mlx.mlx_astype(&scores_bf, scores_f32, .bfloat16, st));
+
+        var grp = try hint8_moe_fused.moeGroupSmallM(inds_arr, @intCast(g_pairs), @intCast(n_exp), st);
+        defer grp.deinit();
+
+        const in_ev = [_]mlx.mlx_array{ scores_bf, grp.active_exp, grp.exp_off, grp.num_active, grp.sorted_pair };
+        const in_ev_v = mlx.mlx_vector_array_new_data(&in_ev, in_ev.len);
+        defer _ = mlx.mlx_vector_array_free(in_ev_v);
+        try mlx.check(mlx.mlx_eval(in_ev_v));
+
+        const n_act_ptr = mlx.mlx_array_data_uint32(grp.num_active) orelse return error.NoHostData;
+        const n_act: usize = @intCast(n_act_ptr[0]);
+
+        // Baseline: Constant-LUT MODE 17 S1 (H4_S1_REUSE=0) -> swigluRotHint8 -> S2 (H4_S2_REUSE=2, S2_ITERS=2)
+        const y1_ref = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+        defer _ = mlx.mlx_array_free(y1_ref);
+        const act_ref = try hint8_moe_fused.swigluRotHint8(y1_ref, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(act_ref);
+        const y2_ref = try groupedWithReuse(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+        defer _ = mlx.mlx_array_free(y2_ref);
+
+        // (1) Coalesced S2 (H4_S2_OUT_SORTED=1, H4_S2_SORTED_X=0): 0-ULP bit-exact vs baseline S2 reindexed by sorted_pair
+        const y2_coal = try moeGroupedGemvM17S2Coalesced(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+        defer _ = mlx.mlx_array_free(y2_coal);
+        if (!(try verifySortedBitExactBf16("wave8a S2Coalesced vs baseline", y2_coal, y2_ref, grp.sorted_pair, g_pairs, k_dim))) ok = false;
+
+        // Also verify S2SortedInOut (H4_S2_OUT_SORTED=1, H4_S2_SORTED_X=1) is 0-ULP bit-exact vs S2Coalesced on identical sorted input
+        var act_ref_sorted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(act_ref_sorted);
+        try mlx.check(mlx.mlx_take_axis(&act_ref_sorted, act_ref, grp.sorted_pair, 0, st));
+        const y2_sio_ref = try moeGroupedGemvM17S2SortedInOut(act_ref_sorted, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+        defer _ = mlx.mlx_array_free(y2_sio_ref);
+        if (!(try verifyArraysBitExactBf16("wave8a S2SortedInOut vs S2Coalesced", y2_sio_ref, y2_coal, g_pairs * k_dim))) ok = false;
+
+        // (2) S1 SwiGLU sorted -> rotateHint8 -> S2SortedInOut: cos >= 0.9999 + 4x 0-ULP repeat exactness
+        const act_sw = try moeGroupedGemvM17S1SwigluSorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(inter), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+        defer _ = mlx.mlx_array_free(act_sw);
+        const act_rot_s = try hint8_gemv.rotateHint8(act_sw, 256, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(act_rot_s);
+        const y2_full = try moeGroupedGemvM17S2SortedInOut(act_rot_s, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+        defer _ = mlx.mlx_array_free(y2_full);
+
+        const st_act = try cmpSortedRows(act_rot_s, act_ref, grp.sorted_pair, g_pairs, inter, .bfloat16);
+        if (st_act.cos < 0.9999 or st_act.max_abs > 1e-2) {
+            std.debug.print("[wave8a-parity] {s} S1-SwiGLU+rot FAIL max_abs={e:.3} cos={d:.6}\n", .{ mode.name, st_act.max_abs, st_act.cos });
+            ok = false;
+        }
+        const st_y2 = try cmpSortedRows(y2_full, y2_ref, grp.sorted_pair, g_pairs, k_dim, .bfloat16);
+        if (st_y2.cos < 0.9999 or st_y2.max_abs > 1e-2) {
+            std.debug.print("[wave8a-parity] {s} full-pipe FAIL max_abs={e:.3} cos={d:.6}\n", .{ mode.name, st_y2.max_abs, st_y2.cos });
+            ok = false;
+        }
+
+        // 4x 0-ULP repeat determinism checks
+        for (0..4) |_| {
+            const rep_sw = try moeGroupedGemvM17S1SwigluSorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(inter), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            defer _ = mlx.mlx_array_free(rep_sw);
+            if (!(try verifyArraysBitExactBf16("wave8a S1SwigluSorted repeat", rep_sw, act_sw, g_pairs * inter))) ok = false;
+
+            const rep_rot = try hint8_gemv.rotateHint8(rep_sw, 256, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(rep_rot);
+            if (!(try verifyArraysBitExactBf16("wave8a rotateHint8 repeat", rep_rot, act_rot_s, g_pairs * inter))) ok = false;
+
+            const rep_c2 = try moeGroupedGemvM17S2Coalesced(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            defer _ = mlx.mlx_array_free(rep_c2);
+            if (!(try verifyArraysBitExactBf16("wave8a S2Coalesced repeat", rep_c2, y2_coal, g_pairs * k_dim))) ok = false;
+
+            const rep_sio = try moeGroupedGemvM17S2SortedInOut(rep_rot, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            defer _ = mlx.mlx_array_free(rep_sio);
+            if (!(try verifyArraysBitExactBf16("wave8a S2SortedInOut repeat", rep_sio, y2_full, g_pairs * k_dim))) ok = false;
+        }
+
+        // (3) 40L warm timing comparison: baseline vs coalesced-S2-only vs S1-SwiGLU+rot+S2-coalesced (+ per-stage breakdown)
+        const warmup_iters: usize = 5;
+        const bench_iters: usize = 40;
+
+        // Arm 0: baseline (S1 + swigluRotHint8 + S2)
+        for (0..warmup_iters) |_| {
+            const y1_w = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            const ar_w = try hint8_moe_fused.swigluRotHint8(y1_w, .bfloat16, st);
+            const y2_w = try groupedWithReuse(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            try mlx.check(mlx.mlx_array_eval(y2_w));
+            _ = mlx.mlx_array_free(y1_w);
+            _ = mlx.mlx_array_free(ar_w);
+            _ = mlx.mlx_array_free(y2_w);
+        }
+        const t_base0 = nowMs();
+        for (0..bench_iters) |_| {
+            const y1_b = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            const ar_b = try hint8_moe_fused.swigluRotHint8(y1_b, .bfloat16, st);
+            const y2_b = try groupedWithReuse(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            try mlx.check(mlx.mlx_array_eval(y2_b));
+            _ = mlx.mlx_array_free(y1_b);
+            _ = mlx.mlx_array_free(ar_b);
+            _ = mlx.mlx_array_free(y2_b);
+        }
+        const base_1l_ms = (nowMs() - t_base0) / @as(f64, @floatFromInt(bench_iters));
+
+        // Arm 1: coalesced-S2-only (S1 + swigluRotHint8 + S2Coalesced)
+        for (0..warmup_iters) |_| {
+            const y1_w = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            const ar_w = try hint8_moe_fused.swigluRotHint8(y1_w, .bfloat16, st);
+            const y2_w = try moeGroupedGemvM17S2Coalesced(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(y2_w));
+            _ = mlx.mlx_array_free(y1_w);
+            _ = mlx.mlx_array_free(ar_w);
+            _ = mlx.mlx_array_free(y2_w);
+        }
+        const t_coal0 = nowMs();
+        for (0..bench_iters) |_| {
+            const y1_b = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            const ar_b = try hint8_moe_fused.swigluRotHint8(y1_b, .bfloat16, st);
+            const y2_b = try moeGroupedGemvM17S2Coalesced(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(y2_b));
+            _ = mlx.mlx_array_free(y1_b);
+            _ = mlx.mlx_array_free(ar_b);
+            _ = mlx.mlx_array_free(y2_b);
+        }
+        const coal_1l_ms = (nowMs() - t_coal0) / @as(f64, @floatFromInt(bench_iters));
+
+        // Arm 2: S1-SwiGLU+rot+S2-coalesced (S1SwigluSorted + rotateHint8 + S2SortedInOut)
+        for (0..warmup_iters) |_| {
+            const sw_w = try moeGroupedGemvM17S1SwigluSorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(inter), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            const ar_w = try hint8_gemv.rotateHint8(sw_w, 256, .bfloat16, st);
+            const y2_w = try moeGroupedGemvM17S2SortedInOut(ar_w, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(y2_w));
+            _ = mlx.mlx_array_free(sw_w);
+            _ = mlx.mlx_array_free(ar_w);
+            _ = mlx.mlx_array_free(y2_w);
+        }
+        const t_full0 = nowMs();
+        for (0..bench_iters) |_| {
+            const sw_b = try moeGroupedGemvM17S1SwigluSorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(inter), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            const ar_b = try hint8_gemv.rotateHint8(sw_b, 256, .bfloat16, st);
+            const y2_b = try moeGroupedGemvM17S2SortedInOut(ar_b, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(y2_b));
+            _ = mlx.mlx_array_free(sw_b);
+            _ = mlx.mlx_array_free(ar_b);
+            _ = mlx.mlx_array_free(y2_b);
+        }
+        const full_1l_ms = (nowMs() - t_full0) / @as(f64, @floatFromInt(bench_iters));
+
+        // Individual stage 40L warm timings
+        const t_s1b0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(x1_bf, w_gu, ms_gu, ws_gu, &grp, null, @intCast(g_pairs), @intCast(n_s1), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, 1, 0, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s1_base_1l = (nowMs() - t_s1b0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_s1sw0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try moeGroupedGemvM17S1SwigluSorted(x1_bf, w_gu, ms_gu, ws_gu, &grp, @intCast(g_pairs), @intCast(inter), @intCast(k_dim), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s1_sw_1l = (nowMs() - t_s1sw0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_swr0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try hint8_moe_fused.swigluRotHint8(y1_ref, .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const swrot_1l = (nowMs() - t_swr0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_rot0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try hint8_gemv.rotateHint8(act_sw, 256, .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const rot_1l = (nowMs() - t_rot0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_s2b0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try groupedWithReuse(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, 2, 2, false, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s2_base_1l = (nowMs() - t_s2b0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_s2c0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try moeGroupedGemvM17S2Coalesced(act_ref, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s2_coal_1l = (nowMs() - t_s2c0) / @as(f64, @floatFromInt(bench_iters));
+
+        const t_s2s0 = nowMs();
+        for (0..bench_iters) |_| {
+            const o = try moeGroupedGemvM17S2SortedInOut(act_rot_s, w_dn, ms_dn, ws_dn, &grp, scores_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), .bfloat16, st);
+            try mlx.check(mlx.mlx_array_eval(o));
+            _ = mlx.mlx_array_free(o);
+        }
+        const s2_sio_1l = (nowMs() - t_s2s0) / @as(f64, @floatFromInt(bench_iters));
+
+        const s1_w_bytes: f64 = @as(f64, @floatFromInt(n_act)) * @as(f64, @floatFromInt(n_s1)) * @as(f64, @floatFromInt((k_dim / 2) + nb_s1 * 8 + nb_s1 * 4));
+        const s2_w_bytes: f64 = @as(f64, @floatFromInt(n_act)) * @as(f64, @floatFromInt(k_dim)) * @as(f64, @floatFromInt((inter / 2) + nb_s2 * 8 + nb_s2 * 4));
+        const tot_w_bytes: f64 = s1_w_bytes + s2_w_bytes;
+        const base_40l = base_1l_ms * 40.0;
+        const coal_40l = coal_1l_ms * 40.0;
+        const full_40l = full_1l_ms * 40.0;
+
+        std.debug.print(
+            "[wave8a-constlut] {s} M={d} pairs={d} act={d} | S2_coal=0ULP S2_sio=0ULP S1_sw+rot(max={e:.2},cos={d:.6}) full(max={e:.2},cos={d:.6}) 4x-0ULP={s} | 40L: base={d:.2}ms ({d:.1} GB/s) -> coalS2={d:.2}ms ({d:.1} GB/s, d={d:.2}ms) -> swS1+rot+sioS2={d:.2}ms ({d:.1} GB/s, d={d:.2}ms)\n",
+            .{
+                mode.name, m_cur, g_pairs, n_act,
+                st_act.max_abs, st_act.cos, st_y2.max_abs, st_y2.cos,
+                @as([]const u8, if (ok) "ok" else "FAIL"),
+                base_40l, (tot_w_bytes / 1e9) / (base_1l_ms / 1e3),
+                coal_40l, (tot_w_bytes / 1e9) / (coal_1l_ms / 1e3), coal_40l - base_40l,
+                full_40l, (tot_w_bytes / 1e9) / (full_1l_ms / 1e3), full_40l - base_40l,
+            },
+        );
+        std.debug.print(
+            "[wave8a-stages] {s} 40L: S1 {d:.2}ms ({d:.1} GB/s) -> S1_sw {d:.2}ms ({d:.1} GB/s) | swRot {d:.2}ms -> rot {d:.2}ms | S2 {d:.2}ms ({d:.1} GB/s) -> S2_coal {d:.2}ms ({d:.1} GB/s) -> S2_sio {d:.2}ms ({d:.1} GB/s)\n",
+            .{
+                mode.name,
+                s1_base_1l * 40.0, (s1_w_bytes / 1e9) / (s1_base_1l / 1e3),
+                s1_sw_1l * 40.0, (s1_w_bytes / 1e9) / (s1_sw_1l / 1e3),
+                swrot_1l * 40.0, rot_1l * 40.0,
+                s2_base_1l * 40.0, (s2_w_bytes / 1e9) / (s2_base_1l / 1e3),
+                s2_coal_1l * 40.0, (s2_w_bytes / 1e9) / (s2_coal_1l / 1e3),
+                s2_sio_1l * 40.0, (s2_w_bytes / 1e9) / (s2_sio_1l / 1e3),
             },
         );
     }

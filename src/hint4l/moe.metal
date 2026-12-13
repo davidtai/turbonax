@@ -4669,8 +4669,21 @@ constexpr int NB = K / 256;
 #ifndef H4_OUT_SORTED
 #define H4_OUT_SORTED 0
 #endif
+#ifndef H4_S2_OUT_SORTED
+#define H4_S2_OUT_SORTED 0
+#endif
+#ifndef H4_S2_SORTED_X
+#define H4_S2_SORTED_X 0
+#endif
+#ifndef H4_S1_SWIGLU
+#define H4_S1_SWIGLU 0
+#endif
+#ifndef H4_S1_OUT_SORTED
+#define H4_S1_OUT_SORTED 0
+#endif
 static_assert(S2_ITERS >= 1, "S2_ITERS must be >= 1");
 static_assert(NB == 2 || S2_ITERS == 1, "S2_ITERS > 1 requires NB == 2");
+static_assert(H4_S1_SWIGLU == 0 || H4_S1_REUSE == 0, "H4_S1_SWIGLU requires H4_S1_REUSE == 0");
 
 #define H4_M17_STORE2(Y_PTR_, OFF_, O0_, O1_, HAS_N1_)                                  \
   do {                                                                                  \
@@ -4841,6 +4854,84 @@ if constexpr (NB == 2) {
       float4 a, b, c, d, e, f, g1, h;
       h4_decode16_const_f32(pw.xy, m0, a, b, c, d);
       h4_decode16_const_f32(pw.zw, m1, e, f, g1, h);
+#if H4_S2_OUT_SORTED != 0 && H4_S2_SORTED_X != 0
+#define H4_M17_S2R2_PAIR(P_IDX_)                                                              \
+      do {                                                                                    \
+        const uint p_cur_ = (P_IDX_);                                                         \
+        const device XT* xp_ = X_ROT + size_t(p_cur_) * size_t(K) + x_off;                    \
+        float4 x0_, x1_, x2_, x3_;                                                            \
+        h4_load_x16_dev(xp_, x0_, x1_, x2_, x3_);                                             \
+        const float lo_ = h4_dot16_wregs_f32(a, b, c, d, x0_, x1_, x2_, x3_);                 \
+        h4_load_x16_dev(xp_ + 16u, x0_, x1_, x2_, x3_);                                       \
+        const float hi_ = h4_dot16_wregs_f32(e, f, g1, h, x0_, x1_, x2_, x3_);                \
+        float v_ = (lo_ + hi_) * ws;                                                          \
+        v_ += simd_shuffle_xor(v_, ushort(8));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(4));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(2));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(1));                                                \
+        const float v1_ = simd_shuffle(v_, ushort(16));                                       \
+        if (lane == 0u) {                                                                     \
+          float o0_ = v_;                                                                     \
+          float o1_ = v1_;                                                                    \
+          if (APPLY_SCORE != 0) {                                                             \
+            const float sc_ = float(SCORES[SORTED_PAIR[p_cur_]]);                             \
+            o0_ *= sc_;                                                                       \
+            o1_ *= sc_;                                                                       \
+          }                                                                                   \
+          H4_M17_STORE2(Y, size_t(p_cur_) * size_t(N) + size_t(n0), o0_, o1_, has_n1);        \
+        }                                                                                     \
+      } while (0)
+#elif H4_S2_OUT_SORTED != 0
+#define H4_M17_S2R2_PAIR(P_IDX_)                                                              \
+      do {                                                                                    \
+        const uint p_cur_ = (P_IDX_);                                                         \
+        const uint id_ = SORTED_PAIR[p_cur_];                                                 \
+        const uint r_ = (IS_STAGE1 != 0) ? (id_ / uint(K_TOP)) : id_;                         \
+        const device XT* xp_ = X_ROT + size_t(r_) * size_t(K) + x_off;                        \
+        float4 x0_, x1_, x2_, x3_;                                                            \
+        h4_load_x16_dev(xp_, x0_, x1_, x2_, x3_);                                             \
+        const float lo_ = h4_dot16_wregs_f32(a, b, c, d, x0_, x1_, x2_, x3_);                 \
+        h4_load_x16_dev(xp_ + 16u, x0_, x1_, x2_, x3_);                                       \
+        const float hi_ = h4_dot16_wregs_f32(e, f, g1, h, x0_, x1_, x2_, x3_);                \
+        float v_ = (lo_ + hi_) * ws;                                                          \
+        v_ += simd_shuffle_xor(v_, ushort(8));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(4));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(2));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(1));                                                \
+        const float v1_ = simd_shuffle(v_, ushort(16));                                       \
+        if (lane == 0u) {                                                                     \
+          float o0_ = v_;                                                                     \
+          float o1_ = v1_;                                                                    \
+          if (APPLY_SCORE != 0) {                                                             \
+            const float sc_ = float(SCORES[id_]);                                             \
+            o0_ *= sc_;                                                                       \
+            o1_ *= sc_;                                                                       \
+          }                                                                                   \
+          H4_M17_STORE2(Y, size_t(p_cur_) * size_t(N) + size_t(n0), o0_, o1_, has_n1);        \
+        }                                                                                     \
+      } while (0)
+#elif H4_S2_SORTED_X != 0
+#define H4_M17_S2R2_PAIR(P_IDX_)                                                              \
+      do {                                                                                    \
+        const uint p_cur_ = (P_IDX_);                                                         \
+        const device XT* xp_ = X_ROT + size_t(p_cur_) * size_t(K) + x_off;                    \
+        float4 x0_, x1_, x2_, x3_;                                                            \
+        h4_load_x16_dev(xp_, x0_, x1_, x2_, x3_);                                             \
+        const float lo_ = h4_dot16_wregs_f32(a, b, c, d, x0_, x1_, x2_, x3_);                 \
+        h4_load_x16_dev(xp_ + 16u, x0_, x1_, x2_, x3_);                                       \
+        const float hi_ = h4_dot16_wregs_f32(e, f, g1, h, x0_, x1_, x2_, x3_);                \
+        float v_ = (lo_ + hi_) * ws;                                                          \
+        v_ += simd_shuffle_xor(v_, ushort(8));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(4));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(2));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(1));                                                \
+        if (sub16 == 0u && active_row) {                                                      \
+          const uint id_ = SORTED_PAIR[p_cur_];                                               \
+          if (APPLY_SCORE != 0) v_ *= float(SCORES[id_]);                                     \
+          Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(v_);                  \
+        }                                                                                     \
+      } while (0)
+#else
 #define H4_M17_S2R2_PAIR(P_IDX_)                                                              \
       do {                                                                                    \
         const uint id_ = SORTED_PAIR[(P_IDX_)];                                               \
@@ -4861,6 +4952,7 @@ if constexpr (NB == 2) {
           Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(v_);                  \
         }                                                                                     \
       } while (0)
+#endif
       for (; p + 4u <= p_hi; p += 4u) {
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 4u; ++j) {
@@ -4878,9 +4970,13 @@ if constexpr (NB == 2) {
       }
 #undef H4_M17_S2R2_PAIR
     } else if (p < p_hi) {
+#if H4_S2_SORTED_X != 0
+      const device XT* xp = X_ROT + size_t(p) * size_t(K) + x_off;
+#else
       const uint id = SORTED_PAIR[p];
       const uint r = (IS_STAGE1 != 0) ? (id / uint(K_TOP)) : id;
       const device XT* xp = X_ROT + size_t(r) * size_t(K) + x_off;
+#endif
       const float d0 = h4_dot16_const_f32_dev(pw.xy, m0, xp);
       const float d1 = h4_dot16_const_f32_dev(pw.zw, m1, xp + 16u);
       float tot = (d0 + d1) * ws;
@@ -4888,10 +4984,31 @@ if constexpr (NB == 2) {
       tot += simd_shuffle_xor(tot, ushort(4));
       tot += simd_shuffle_xor(tot, ushort(2));
       tot += simd_shuffle_xor(tot, ushort(1));
+#if H4_S2_OUT_SORTED != 0
+      const float tot1 = simd_shuffle(tot, ushort(16));
+      if (lane == 0u) {
+        float o0 = tot;
+        float o1 = tot1;
+        if (APPLY_SCORE != 0) {
+#if H4_S2_SORTED_X != 0
+          const float sc = float(SCORES[SORTED_PAIR[p]]);
+#else
+          const float sc = float(SCORES[id]);
+#endif
+          o0 *= sc;
+          o1 *= sc;
+        }
+        H4_M17_STORE2(Y, size_t(p) * size_t(N) + size_t(n0), o0, o1, has_n1);
+      }
+#else
       if (sub16 == 0u && active_row) {
+#if H4_S2_SORTED_X != 0
+        const uint id = SORTED_PAIR[p];
+#endif
         if (APPLY_SCORE != 0) tot *= float(SCORES[id]);
         Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(tot);
       }
+#endif
     }
 #else
 #ifdef H4_S2_REUSE
@@ -4970,6 +5087,16 @@ if constexpr (NB == 2) {
   }
 #endif
 } else {
+#if H4_S1_SWIGLU != 0
+const int n0 = int(thread_position_in_grid.y);
+if (n0 >= N) return;
+const bool has_n1 = true;
+const size_t row_idx0 = size_t(ex) * size_t(2 * N) + size_t(n0);
+const device uchar* w_row0 = W + row_idx0 * size_t(K / 2);
+const device uchar* w_row1 = w_row0 + size_t(N) * size_t(K / 2);
+const size_t ms_base0 = row_idx0 * size_t(NB);
+const size_t ms_base1 = ms_base0 + size_t(N) * size_t(NB);
+#else
 const int n0 = int(thread_position_in_grid.y) * 2;
 if (n0 >= N) return;
 const bool has_n1 = (n0 + 1 < N);
@@ -4978,6 +5105,7 @@ const device uchar* w_row0 = W + row_idx0 * size_t(K / 2);
 const device uchar* w_row1 = has_n1 ? (w_row0 + size_t(K / 2)) : w_row0;
 const size_t ms_base0 = row_idx0 * size_t(NB);
 const size_t ms_base1 = ms_base0 + size_t(NB);
+#endif
 
 if constexpr (NB >= 4) {
   constexpr int NB4 = NB & ~3;
@@ -5625,14 +5753,21 @@ if constexpr (NB >= 4) {
     float t00 = simd_sum(a00);
     float t01 = has_n1 ? simd_sum(a01) : 0.0f;
     if (lane == 0u) {
+#if H4_S1_SWIGLU != 0
+      float sw0 = (t00 / (1.0f + metal::exp(-t00))) * t01;
+      if (APPLY_SCORE != 0) sw0 *= float(SCORES[id0]);
+      const size_t dst_row0 = (H4_S1_OUT_SORTED != 0) ? size_t(p_lo) : size_t(id0);
+      Y[dst_row0 * size_t(N) + size_t(n0)] = T(sw0);
+#else
       if (APPLY_SCORE != 0) {
         const float s0 = float(SCORES[id0]);
         t00 *= s0;
         t01 *= s0;
       }
-      const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+      const size_t y0 = ((H4_S1_OUT_SORTED != 0) ? size_t(p_lo) : size_t(id0)) * size_t(N) + size_t(n0);
       Y[y0] = T(t00);
       if (has_n1) Y[y0 + 1u] = T(t01);
+#endif
     }
   } else {
     uint p0 = p_lo;
@@ -5825,6 +5960,18 @@ if constexpr (NB >= 4) {
       float t70 = simd_sum(a70);
       float t71 = has_n1 ? simd_sum(a71) : 0.0f;
       if (lane == 0u) {
+#if H4_S1_SWIGLU != 0
+        const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
+        const float g_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
+        const float u_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
+        #pragma clang loop unroll(full)
+        for (int oi = 0; oi < 8; ++oi) {
+          float sw_o = (g_o[oi] / (1.0f + metal::exp(-g_o[oi]))) * u_o[oi];
+          if (APPLY_SCORE != 0) sw_o *= float(SCORES[ids_o[oi]]);
+          const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
+          Y[dst_row * size_t(N) + size_t(n0)] = T(sw_o);
+        }
+#else
         if (APPLY_SCORE != 0) {
           const float s0 = float(SCORES[id0]); t00 *= s0; t01 *= s0;
           const float s1 = float(SCORES[id1]); t10 *= s1; t11 *= s1;
@@ -5840,10 +5987,12 @@ if constexpr (NB >= 4) {
         const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
         #pragma clang loop unroll(full)
         for (int oi = 0; oi < 8; ++oi) {
-          const size_t y_out = size_t(ids_o[oi]) * size_t(N) + size_t(n0);
+          const size_t dst_row = (H4_S1_OUT_SORTED != 0) ? size_t(p0 + uint(oi)) : size_t(ids_o[oi]);
+          const size_t y_out = dst_row * size_t(N) + size_t(n0);
           Y[y_out] = T(v0_o[oi]);
           if (has_n1) Y[y_out + 1u] = T(v1_o[oi]);
         }
+#endif
       }
     }
 #undef H4_M17_8PAIR_N2_STEP
@@ -6048,6 +6197,26 @@ if constexpr (NB >= 4) {
       float t30 = (p_cnt > 3u) ? simd_sum(a30) : 0.0f;
       float t31 = (p_cnt > 3u && has_n1) ? simd_sum(a31) : 0.0f;
       if (lane == 0u) {
+#if H4_S1_SWIGLU != 0
+        float sw0 = (t00 / (1.0f + metal::exp(-t00))) * t01;
+        if (APPLY_SCORE != 0) sw0 *= float(SCORES[id0]);
+        Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0) : size_t(id0)) * size_t(N) + size_t(n0)] = T(sw0);
+        if (p_cnt > 1u) {
+          float sw1 = (t10 / (1.0f + metal::exp(-t10))) * t11;
+          if (APPLY_SCORE != 0) sw1 *= float(SCORES[id1]);
+          Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 1u) : size_t(id1)) * size_t(N) + size_t(n0)] = T(sw1);
+        }
+        if (p_cnt > 2u) {
+          float sw2 = (t20 / (1.0f + metal::exp(-t20))) * t21;
+          if (APPLY_SCORE != 0) sw2 *= float(SCORES[id2]);
+          Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 2u) : size_t(id2)) * size_t(N) + size_t(n0)] = T(sw2);
+        }
+        if (p_cnt > 3u) {
+          float sw3 = (t30 / (1.0f + metal::exp(-t30))) * t31;
+          if (APPLY_SCORE != 0) sw3 *= float(SCORES[id3]);
+          Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 3u) : size_t(id3)) * size_t(N) + size_t(n0)] = T(sw3);
+        }
+#else
         if (APPLY_SCORE != 0) {
           const float s0 = float(SCORES[id0]);
           t00 *= s0;
@@ -6056,24 +6225,25 @@ if constexpr (NB >= 4) {
           if (p_cnt > 2u) { const float s2 = float(SCORES[id2]); t20 *= s2; t21 *= s2; }
           if (p_cnt > 3u) { const float s3 = float(SCORES[id3]); t30 *= s3; t31 *= s3; }
         }
-        const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+        const size_t y0 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0) : size_t(id0)) * size_t(N) + size_t(n0);
         Y[y0] = T(t00);
         if (has_n1) Y[y0 + 1u] = T(t01);
         if (p_cnt > 1u) {
-          const size_t y1 = size_t(id1) * size_t(N) + size_t(n0);
+          const size_t y1 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 1u) : size_t(id1)) * size_t(N) + size_t(n0);
           Y[y1] = T(t10);
           if (has_n1) Y[y1 + 1u] = T(t11);
         }
         if (p_cnt > 2u) {
-          const size_t y2 = size_t(id2) * size_t(N) + size_t(n0);
+          const size_t y2 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 2u) : size_t(id2)) * size_t(N) + size_t(n0);
           Y[y2] = T(t20);
           if (has_n1) Y[y2 + 1u] = T(t21);
         }
         if (p_cnt > 3u) {
-          const size_t y3 = size_t(id3) * size_t(N) + size_t(n0);
+          const size_t y3 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 3u) : size_t(id3)) * size_t(N) + size_t(n0);
           Y[y3] = T(t30);
           if (has_n1) Y[y3 + 1u] = T(t31);
         }
+#endif
       }
     }
   }
@@ -6121,6 +6291,16 @@ if constexpr (NB >= 4) {
     float t10 = has_p1 ? simd_sum(a10) : 0.0f;
     float t11 = (has_p1 && has_n1) ? simd_sum(a11) : 0.0f;
     if (lane == 0u) {
+#if H4_S1_SWIGLU != 0
+      float sw0 = (t00 / (1.0f + metal::exp(-t00))) * t01;
+      if (APPLY_SCORE != 0) sw0 *= float(SCORES[id0]);
+      Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0) : size_t(id0)) * size_t(N) + size_t(n0)] = T(sw0);
+      if (has_p1) {
+        float sw1 = (t10 / (1.0f + metal::exp(-t10))) * t11;
+        if (APPLY_SCORE != 0) sw1 *= float(SCORES[id1]);
+        Y[((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 1u) : size_t(id1)) * size_t(N) + size_t(n0)] = T(sw1);
+      }
+#else
       if (APPLY_SCORE != 0) {
         const float s0 = float(SCORES[id0]);
         t00 *= s0;
@@ -6131,14 +6311,15 @@ if constexpr (NB >= 4) {
           t11 *= s1;
         }
       }
-      const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+      const size_t y0 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0) : size_t(id0)) * size_t(N) + size_t(n0);
       Y[y0] = T(t00);
       if (has_n1) Y[y0 + 1u] = T(t01);
       if (has_p1) {
-        const size_t y1 = size_t(id1) * size_t(N) + size_t(n0);
+        const size_t y1 = ((H4_S1_OUT_SORTED != 0) ? size_t(p0 + 1u) : size_t(id1)) * size_t(N) + size_t(n0);
         Y[y1] = T(t10);
         if (has_n1) Y[y1 + 1u] = T(t11);
       }
+#endif
     }
   }
 }
