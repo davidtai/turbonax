@@ -116,6 +116,7 @@ const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
 // Grid: (H_COUNT * 32, M_ROWS, 1), TG: (32, 1, 1).
 // Reads untransposed SDPA output attn_out [1, H_COUNT, M_ROWS, 256] directly and gate half of q_proj [..., Q_STRIDE],
 // writes H=256 rotated activation x_rot [M_ROWS, H_COUNT * 256].
+const int M_ROWS = int(attn_out_shape[2]);
 const int h = int(threadgroup_position_in_grid.x);
 const int m = int(threadgroup_position_in_grid.y);
 const uint lane = thread_index_in_simdgroup;
@@ -1228,6 +1229,15 @@ if (sgid < uint(TL)) {
 #ifndef STATE_OUT
 #define STATE_OUT 0
 #endif
+#ifndef OUT_I8
+#define OUT_I8 0
+#endif
+#ifndef LAZY_COMMIT
+#define LAZY_COMMIT 0
+#endif
+#if LAZY_COMMIT
+static_assert(LINEAR == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "LAZY_COMMIT requires LINEAR=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
+#endif
 static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
 static_assert((HV % HK) == 0, "HV must be divisible by HK");
 static_assert((HV / HK) == 1 || ((HV / HK) % 2) == 0, "GRP must be 1 or even");
@@ -1252,10 +1262,26 @@ const device T* x_in_b = x_in + size_t(b_idx) * size_t(TL) * size_t(K);
 const device T* a_in_b = a_in + size_t(b_idx) * size_t(TL) * size_t(ABS);
 const device T* b_in_b = b_in + size_t(b_idx) * size_t(TL) * size_t(ABS);
 #endif
+#if LAZY_COMMIT
+const int prev_tl = int(prev_pk_shape[1]);
+const int prev_L = clamp(prev_path_lens[b_idx], 0, prev_tl);
+const device T* conv_state_b = prev_conv_in + (size_t(b_idx) * size_t(3 + prev_tl) + size_t(prev_L)) * size_t(C);
+const device float* prev_pk_b = prev_pk + size_t(b_idx) * size_t(prev_tl) * size_t(HK * 128);
+const device float* prev_pv_b = prev_pv + size_t(b_idx) * size_t(prev_tl) * size_t(HV * 128);
+const device float* prev_pg_b = prev_pg + size_t(b_idx) * size_t(prev_tl) * size_t(HV * 2);
+device StT* committed_state_b = committed_state + size_t(b_idx) * size_t(HV) * 128u * 128u;
+#else
 const device T* conv_state_b = conv_state + size_t(b_idx) * size_t(3) * size_t(C);
+#endif
 const device StT* state_in_b = state_in + size_t(b_idx) * size_t(HV) * 128u * 128u;
+#if LAZY_COMMIT
+const device T* z_buf_b = qkv_b;
+#else
 const device T* z_buf_b = z_buf + size_t(b_idx) * size_t(TL) * size_t(Z_STRIDE);
+#endif
+#if OUT_I8 == 0
 device ROT_T* x_rot_b = x_rot + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
+#endif
 #if STATE_OUT != 1
 device float* pk_b = pk + size_t(b_idx) * size_t(TL) * size_t(HK * 128);
 device float* pv_b = pv + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
@@ -1361,7 +1387,11 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += 32) {
   vec<T, 4> tap_v[4];
 #pragma clang loop unroll(full)
   for (int tap = 0; tap < 4; ++tap) {
+#if LAZY_COMMIT
+    const int w = t + tap;
+#else
     const int w = (LINEAR != 0) ? (t + tap) : parents[TL + t * 4 + tap];
+#endif
     tap_v[tap] = (w < 3)
         ? *(const device vec<T, 4>*)(conv_state_b + size_t(w) * size_t(C) + ch_base)
         : *(const device vec<T, 4>*)(qkv_b + size_t(w - 3) * size_t(QS) + ch_base);
@@ -1472,6 +1502,7 @@ if (sgid < uint(2 * TL) && lane == 0u) {
 #endif
 }
 
+#if !LAZY_COMMIT
 if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
   constexpr int RC = (TL <= 4) ? 2 : 1;
   const vec<StT, 4> st_r0 = *(const device vec<StT, 4>*)(state_in_b + (size_t(hv_idx) * 128u + size_t(dv_base)) * 128u + size_t(lane) * 4u);
@@ -1538,6 +1569,7 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
     }
   }
 } else {
+#endif
   float st[8][4];
   #pragma clang loop unroll(full)
   for (int r = 0; r < 8; ++r) {
@@ -1549,8 +1581,50 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
     st[r][3] = float(st_init[3]);
   }
 
+#if LAZY_COMMIT
+  {
+    const uint hk_idx = hv_idx / uint(GRP);
+    for (int pt = 0; pt < prev_L; ++pt) {
+      const float4 kk = *(const device float4*)(prev_pk_b + (size_t(pt) * size_t(HK) + hk_idx) * 128u + lane * 4u);
+      const float g = prev_pg_b[(size_t(pt) * size_t(HV) + hv_idx) * 2u];
+      const float beta = prev_pg_b[(size_t(pt) * size_t(HV) + hv_idx) * 2u + 1u];
+      const float4 vn0 = *(const device float4*)(prev_pv_b + (size_t(pt) * size_t(HV) + hv_idx) * 128u + size_t(dv_base));
+      const float4 vn1 = *(const device float4*)(prev_pv_b + (size_t(pt) * size_t(HV) + hv_idx) * 128u + size_t(dv_base) + 4u);
+      const float vt[8] = { vn0[0], vn0[1], vn0[2], vn0[3], vn1[0], vn1[1], vn1[2], vn1[3] };
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 8; ++r) {
+        float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st[r][i] = st[r][i] * g;
+          kv_mem += st[r][i] * kk[i];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (vt[r] - kv_mem) * beta;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st[r][i] = st[r][i] + kk[i] * delta;
+        }
+        const vec<StT, 4> st_r = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+      }
+    }
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+      const vec<StT, 4> st_c = vec<StT, 4>(
+          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+      *(device vec<StT, 4>*)(committed_state_b + base) = st_c;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) st[r][i] = float(st_c[i]);
+    }
+  }
+#else
   vec<StT, 4> kept[LINEAR != 0 ? 1 : TL][8];
   if constexpr (LINEAR != 0) (void)parents;
+#endif
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1564,6 +1638,7 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
     const float beta = b_smem[t][h_local];
     const vec<T, 4> vn0 = *(const threadgroup vec<T, 4>*)(v_smem[t] + h_local * 128u + dv_base);
     const vec<T, 4> vn1 = *(const threadgroup vec<T, 4>*)(v_smem[t] + h_local * 128u + dv_base + 4u);
+#if !LAZY_COMMIT
     if constexpr (LINEAR == 0) {
       const int p = parents[t];
       if (t > 0 && p != t - 1) {
@@ -1577,6 +1652,7 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
         }
       }
     }
+#endif
     const float vt[8] = {
         float(vn0[0]), float(vn0[1]), float(vn0[2]), float(vn0[3]),
         float(vn1[0]), float(vn1[1]), float(vn1[2]), float(vn1[3]),
@@ -1603,9 +1679,11 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
           static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
   #pragma clang loop unroll(full)
       for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+#if !LAZY_COMMIT
       if constexpr (LINEAR == 0) {
         if (parents[5 * TL + t] != 0) kept[t][r] = st_r;
       }
+#endif
     }
 #if STATE_OUT == 3
     if (t == 0) {
@@ -1627,7 +1705,9 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
         static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
   }
   #endif
+#if !LAZY_COMMIT
 }
+#endif
 
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sgid < uint(TL)) {
@@ -1682,9 +1762,27 @@ if (sgid < uint(TL)) {
 
   TNX_FWHT256(v, 0, lane);
 
+#if OUT_I8
+  const float m0_v = metal::max(metal::abs(v[0]), metal::abs(v[1]));
+  const float m1_v = metal::max(metal::abs(v[2]), metal::abs(v[3]));
+  const float m2_v = metal::max(metal::abs(v[4]), metal::abs(v[5]));
+  const float m3_v = metal::max(metal::abs(v[6]), metal::abs(v[7]));
+  const float amax = simd_max(metal::max(metal::max(m0_v, m1_v), metal::max(m2_v, m3_v)));
+  const float sv = metal::max(precise::divide(amax, 127.0f), 1e-20f);
+  const float inv = precise::divide(1.0f, sv);
+  const float4 v0 = float4(v[0], v[1], v[2], v[3]) * inv;
+  const float4 v1 = float4(v[4], v[5], v[6], v[7]) * inv;
+  const char4 q0 = char4(clamp(rint(v0), -127.0f, 127.0f));
+  const char4 q1 = char4(clamp(rint(v1), -127.0f, 127.0f));
+  const size_t row = size_t(b_idx) * size_t(TL) + size_t(m);
+  const size_t total_rows = size_t(threadgroups_per_grid.z) * size_t(TL);
+  *(device uint2*)(out_q + row * size_t(HV * 128) + k_blk) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+  if (lane == 0u) out_s[size_t(blk) * total_rows + row] = sv;
+#else
   const size_t out_off = size_t(m) * size_t(HV * 128) + k_blk;
   *(device vec<ROT_T, 4>*)(x_rot_b + out_off) = vec<ROT_T, 4>(ROT_T(v[0]), ROT_T(v[1]), ROT_T(v[2]), ROT_T(v[3]));
   *(device vec<ROT_T, 4>*)(x_rot_b + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
+#endif
 }
 
 #elif EPI_MODE == 12
@@ -1908,6 +2006,128 @@ if constexpr (BK_T > 0) {
   TNX_EPI13_STORE(op_ab, c_ab, decltype(tX), decltype(tW));
 }
 #undef TNX_EPI13_STORE
+
+#elif EPI_MODE == 14
+
+// Single-dispatch batched GDN commit for heterogeneous per-lane accepted lengths (`B = 1..16`, `TL = 2..16`):
+//   FROM_IN == 0: reads `state_root [B, HV, 128, 128]` (post t=0), `state_final [B, HV, 128, 128]` (post t=TL-1).
+//   FROM_IN == 1: `state_root` slot holds pre-round `state_in [B, HV, 128, 128]` and replays `t = 0..L_safe-1`.
+//   FROM_IN == 2: `state_root` slot holds pre-round `state_in`, drops `state_final` input, always replays `t = 0..L_safe-1`.
+//   `pk [B, TL, HK, 128]`, `pv [B, TL, HV, 128]`, `pg [B, TL, HV, 2]`, `conv_in [B, 3+TL, C]`, `path_lens [B] i32`.
+//   Writes `next_conv [B, 3, C]` and `next_state [B, HV, 128, 128]` in ONE launch per layer (0-ULP vs EPI_MODE==11).
+//   Runtime `TL` (from `pk_shape[1]`) and `B` (from `grid.z`): 1 single PSO covers all (B, TL) with zero recompile.
+// Grid: (32, 32 * (HV / 2), B), TG: (32, 32, 1).
+#ifndef FROM_IN
+#define FROM_IN 0
+#endif
+static_assert((HV % 2) == 0 && HV >= 2 && DK == 128 && DV == 128, "HV even, DK=DV=128");
+static_assert((HV % HK) == 0, "HV must be divisible by HK");
+static_assert((C % 4) == 0, "C must be a multiple of 4");
+constexpr int GRP = HV / HK;
+
+const uint lane = thread_index_in_simdgroup;
+const uint sgid = simdgroup_index_in_threadgroup;
+const int blk = int(threadgroup_position_in_grid.y);
+const uint b_idx = threadgroup_position_in_grid.z;
+const int TL = int(pk_shape[1]);
+const int L_safe = clamp(path_lens[b_idx], 1, TL);
+
+// Part A: conv state copy conv_in[b, L_safe + 0..2, 0..C-1] -> next_conv[b, 0..2, 0..C-1]
+{
+  const uint tid = sgid * 32u + lane;
+  const uint c_v4 = uint(C) >> 2;
+  const uint total_v4 = 3u * c_v4;
+  const device T* ci_b = conv_in + size_t(b_idx) * size_t(3 + TL) * size_t(C);
+  device T* co_b = next_conv + size_t(b_idx) * size_t(3) * size_t(C);
+  for (uint idx = uint(blk) * 1024u + tid; idx < total_v4; idx += uint(HV / 2) * 1024u) {
+    const uint r = idx / c_v4;
+    const uint col4 = (idx - r * c_v4) * 4u;
+    *(device vec<T, 4>*)(co_b + size_t(r) * size_t(C) + col4) =
+        *(const device vec<T, 4>*)(ci_b + size_t(uint(L_safe) + r) * size_t(C) + col4);
+  }
+}
+
+// Part B: SSM state select/replay for lane b_idx
+{
+  const uint h_local = sgid >> 4;
+  const uint hv_idx = uint(blk) * 2u + h_local;
+  const uint dv_base = (sgid & 15u) * 8u;
+  const uint hk_idx = hv_idx / uint(GRP);
+  const size_t b_st_off = size_t(b_idx) * size_t(HV) * 128u * 128u;
+  const device StT* root_b = state_root + b_st_off;
+#if FROM_IN != 2
+  const device StT* final_b = state_final + b_st_off;
+#endif
+  device StT* dst_b = next_state + b_st_off;
+
+#if FROM_IN == 0
+  if (L_safe == 1) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+      *(device vec<StT, 4>*)(dst_b + base) = *(const device vec<StT, 4>*)(root_b + base);
+    }
+  } else
+#endif
+#if FROM_IN != 2
+  if (L_safe == TL) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+      *(device vec<StT, 4>*)(dst_b + base) = *(const device vec<StT, 4>*)(final_b + base);
+    }
+  } else
+#endif
+  {
+    float st[8][4];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+      const vec<StT, 4> st_init = *(const device vec<StT, 4>*)(root_b + base);
+      st[r][0] = float(st_init[0]);
+      st[r][1] = float(st_init[1]);
+      st[r][2] = float(st_init[2]);
+      st[r][3] = float(st_init[3]);
+    }
+    const device float* pk_b = pk + size_t(b_idx) * size_t(TL) * size_t(HK * 128);
+    const device float* pv_b = pv + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
+    const device float* pg_b = pg + size_t(b_idx) * size_t(TL) * size_t(HV * 2);
+
+    for (int t = (FROM_IN != 0 ? 0 : 1); t < L_safe; ++t) {
+      const float4 kk = *(const device float4*)(pk_b + (size_t(t) * size_t(HK) + hk_idx) * 128u + lane * 4u);
+      const float g = pg_b[(size_t(t) * size_t(HV) + hv_idx) * 2u];
+      const float beta = pg_b[(size_t(t) * size_t(HV) + hv_idx) * 2u + 1u];
+      const float4 vn0 = *(const device float4*)(pv_b + (size_t(t) * size_t(HV) + hv_idx) * 128u + size_t(dv_base));
+      const float4 vn1 = *(const device float4*)(pv_b + (size_t(t) * size_t(HV) + hv_idx) * 128u + size_t(dv_base) + 4u);
+      const float vt[8] = { vn0[0], vn0[1], vn0[2], vn0[3], vn1[0], vn1[1], vn1[2], vn1[3] };
+#pragma clang loop unroll(full)
+      for (int r = 0; r < 8; ++r) {
+        float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st[r][i] = st[r][i] * g;
+          kv_mem += st[r][i] * kk[i];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (vt[r] - kv_mem) * beta;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st[r][i] = st[r][i] + kk[i] * delta;
+        }
+        const vec<StT, 4> st_r = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+      }
+    }
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+      *(device vec<StT, 4>*)(dst_b + base) = vec<StT, 4>(
+          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+    }
+  }
+}
 
 #endif
 

@@ -12,6 +12,9 @@
 #ifndef QUANT_FAST
 #define QUANT_FAST 0
 #endif
+#ifndef EMIT_ROT
+#define EMIT_ROT 0
+#endif
 
 constexpr int NSG = 8;
 constexpr int SG0 = H > 32 ? H : 32;
@@ -97,6 +100,35 @@ threadgroup float red[NSG];
       for (int r = 0; r < RR; ++r) (v_)[(voff_) + r] *= c; \
     } \
   } while (0)
+
+#if EMIT_ROT != 0
+#define TNX_ROT_STORE(v_, voff_, k0_) \
+  do { \
+    if constexpr (RR == 8) { \
+      if constexpr (sizeof(ROT_T) == 2) { \
+        using R4_ = metal::conditional_t<sizeof(ROT_T) == 2, vec<ROT_T, 4>, half4>; \
+        using RS_ = metal::conditional_t<sizeof(ROT_T) == 2, ROT_T, half>; \
+        R4_ r0_, r1_; \
+        _Pragma("clang loop unroll(full)") \
+        for (int j_ = 0; j_ < 4; ++j_) { \
+          r0_[j_] = RS_((v_)[(voff_) + j_]); \
+          r1_[j_] = RS_((v_)[(voff_) + 4 + j_]); \
+        } \
+        *(device uint4*)(x_rot + row + size_t(k0_)) = uint4(as_type<uint2>(r0_), as_type<uint2>(r1_)); \
+      } else { \
+        *(device float4*)(x_rot + row + size_t(k0_)) = float4((v_)[(voff_) + 0], (v_)[(voff_) + 1], (v_)[(voff_) + 2], (v_)[(voff_) + 3]); \
+        *(device float4*)(x_rot + row + size_t(k0_) + 4) = float4((v_)[(voff_) + 4], (v_)[(voff_) + 5], (v_)[(voff_) + 6], (v_)[(voff_) + 7]); \
+      } \
+    } else { \
+      _Pragma("clang loop unroll(full)") \
+      for (int j_ = 0; j_ < RR; ++j_) { \
+        x_rot[row + size_t((k0_) + j_)] = ROT_T((v_)[(voff_) + j_]); \
+      } \
+    } \
+  } while (0)
+#else
+#define TNX_ROT_STORE(v_, voff_, k0_) do {} while (0)
+#endif
 
 #define TNX_QUANT_STORE(inv_, v_, voff_, k0_) \
   do { \
@@ -187,6 +219,7 @@ if constexpr (B == 256 && H == 256 && RR == 8 && LG == 32 && (K % 256) == 0) {
     const float c = as_type<float>(uint(INVB));
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < 8; ++j) v[j] *= c;
+    TNX_ROT_STORE(v, 0, k0);
     float t = 0.0f;
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < 8; ++j) t = max(t, abs(v[j]));
@@ -217,6 +250,7 @@ if constexpr (B > 0) {
   float v[RR];
   TNX_LOAD_ROT_SEG(seg, true, v, 0);
   const int k0 = seg * SG + int(lane) * RR;
+  TNX_ROT_STORE(v, 0, k0);
   float t = 0.0f;
 #pragma clang loop unroll(full)
   for (int r = 0; r < RR; ++r) t = max(t, abs(v[r]));
@@ -259,6 +293,7 @@ if constexpr (B > 0) {
     const int seg = int(sgi) + j * NSG;
     if (seg >= NSEG) continue;
     const int k0 = seg * SG + int(lane) * RR;
+    TNX_ROT_STORE(v, j * RR, k0);
     TNX_QUANT_STORE(inv_row, v, j * RR, k0);
   }
   if (sgi == 0 && lane == 0) s[m] = s_row;
@@ -266,4 +301,5 @@ if constexpr (B > 0) {
 }
 
 #undef TNX_LOAD_ROT_SEG
+#undef TNX_ROT_STORE
 #undef TNX_QUANT_STORE

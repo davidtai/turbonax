@@ -75,6 +75,7 @@ const DenseStage1SwigluCfgKey = struct { m_rows: c_int, inter: c_int, k_dim: c_i
 const DenseStage1FastCfgKey = struct { m_rows: c_int, inter: c_int, k_dim: c_int, bm_t: c_int, bn_t: c_int, nsg_t: c_int, sgb_t: c_int, dual_t: c_int, swz_t: c_int, ot_rows_t: c_int };
 const RouterTopKGatePrefillCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, bm_t: c_int, nsg_t: c_int, dyn_t: c_int, in_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const RouterTopKGatePrefillI8CfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, bm_t: c_int, nsg_t: c_int, out_dt: mlx.mlx_dtype };
+const RouterTopKGateSmallM1tgCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
 var g_swiglu_rot_cfgs: std.AutoHashMapUnmanaged(SwigluRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_shared_cfgs: std.AutoHashMapUnmanaged(Stage1H8SharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_v24_cfgs: std.AutoHashMapUnmanaged(Stage1H8V24CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -121,6 +122,7 @@ var g_dense_stage1_cfgs: std.AutoHashMapUnmanaged(DenseStage1SwigluCfgKey, mlx.m
 var g_dense_stage1_fast_cfgs: std.AutoHashMapUnmanaged(DenseStage1FastCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_router_topk_gate_prefill_cfgs: std.AutoHashMapUnmanaged(RouterTopKGatePrefillCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_router_topk_gate_prefill_i8_cfgs: std.AutoHashMapUnmanaged(RouterTopKGatePrefillI8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_router_topk_gate_smallm_1tg_cfgs: std.AutoHashMapUnmanaged(RouterTopKGateSmallM1tgCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_alloc_stub_cfgs: std.AutoHashMapUnmanaged(AllocStubCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var stage1_coop_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var stage2_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -190,7 +192,7 @@ var route_tiles_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var route_hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var route_scan_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var route_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var group_small_m_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var group_small_m_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var grouped_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sum_topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var grouped_gemv_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -206,6 +208,26 @@ var stage1_shared_m_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var router_topk_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var router_topk_gate_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var router_topk_gate_prefill_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var router_topk_gate_smallm_1tg_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g_moe_group_desc_flag: std.atomic.Value(u8) = std.atomic.Value(u8).init(255); // 255=unset, 0=off(default), 1=on
+
+/// Whether `moeGroupSmallM` sorts active experts descending by token count (`TNX_MOE_GROUP_DESC=1`, default OFF).
+pub fn moeGroupDescEnabled() bool {
+    const cached = g_moe_group_desc_flag.load(.acquire);
+    if (cached != 255) return cached != 0;
+    var parsed: u8 = 0;
+    if (std.c.getenv("TNX_MOE_GROUP_DESC")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) parsed = 1;
+    }
+    g_moe_group_desc_flag.store(parsed, .release);
+    return parsed != 0;
+}
+
+/// Test helper: clear cached `TNX_MOE_GROUP_DESC` flag so parity tests can toggle it in one process.
+pub fn resetMoeGroupDescEnvForTest() void {
+    g_moe_group_desc_flag.store(255, .release);
+}
 var dense_stage1_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var dense_stage1_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var pair_tiles_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -221,7 +243,7 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "49");
+    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "50");
     defer if (compact) |buf| std.heap.c_allocator.free(buf);
     const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else FUSED_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
@@ -1474,18 +1496,23 @@ fn getRouteScatterKernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn getGroupSmallMKernel() !mlx.mlx_fast_metal_kernel {
+fn getGroupSmallMKernel(sort_desc: bool) !mlx.mlx_fast_metal_kernel {
+    const idx: usize = @intFromBool(sort_desc);
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
-    if (group_small_m_kernel) |kern| return kern;
+    if (group_small_m_kernel[idx]) |kern| return kern;
+    const hdr: [*:0]const u8 = if (sort_desc)
+        "#define FUSED_MOE_MODE 11\n#define SORT_DESC 1\n#include <metal_atomic>\n"
+    else
+        "#define FUSED_MOE_MODE 11\n#include <metal_atomic>\n";
     const kern = try buildKernel(
-        "hint8_moe_group_small_m",
+        if (sort_desc) "hint8_moe_group_small_m_desc" else "hint8_moe_group_small_m",
         &.{"INDS"},
         &.{ "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR" },
-        "#define FUSED_MOE_MODE 11\n#include <metal_atomic>\n",
+        hdr,
         false,
     );
-    group_small_m_kernel = kern;
+    group_small_m_kernel[idx] = kern;
     return kern;
 }
 
@@ -1703,6 +1730,22 @@ fn getRouterTopKGatePrefillI8Kernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
+fn getRouterTopKGateSmallM1tgKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (router_topk_gate_smallm_1tg_kernel) |kern| return kern;
+    const hdr: [*:0]const u8 = "#define FUSED_MOE_MODE 50\n";
+    const kern = try buildKernel(
+        "tnx_moe_router_topk_gate_smallm_1tg_i8",
+        &.{ "XQ", "XS", "WR_Q", "WR_S", "WSG_ROT" },
+        &.{ "INDS", "SCORES", "SG_LOGIT" },
+        hdr,
+        false,
+    );
+    router_topk_gate_smallm_1tg_kernel = kern;
+    return kern;
+}
+
 pub const GroupSmallMOut = struct {
     active_exp: mlx.mlx_array,
     exp_off: mlx.mlx_array,
@@ -1718,16 +1761,17 @@ pub const GroupSmallMOut = struct {
     }
 };
 
-/// Groups up to 512 `(token, topk)` pairs by unique expert index (`E <= 256`).
+/// Groups up to 1024 `(token, topk)` pairs by unique expert index (`E <= 256`).
 pub fn moeGroupSmallM(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
     e_cnt: c_int,
     st: mlx.mlx_stream,
 ) !GroupSmallMOut {
-    if (e_cnt < 1 or e_cnt > 256 or total_pairs < 1 or total_pairs > 512) return error.TurboNaxBadShape;
+    if (e_cnt < 1 or e_cnt > 256 or total_pairs < 1 or total_pairs > 1024) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
     var inds_u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(inds_u);
     if (ind_dt == .uint32) {
@@ -1735,9 +1779,18 @@ pub fn moeGroupSmallM(
     } else {
         try mlx.check(mlx.mlx_astype(&inds_u, inds_u32, .uint32, st));
     }
+    var inds_1d = mlx.mlx_array{ .ctx = null };
+    defer if (inds_1d.ctx != null) {
+        _ = mlx.mlx_array_free(inds_1d);
+    };
+    const inds_in = if (mlx.mlx_array_ndim(inds_u) != 1) blk_flat: {
+        inds_1d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&inds_1d, inds_u, &[_]c_int{total_pairs}, 1, st));
+        break :blk_flat inds_1d;
+    } else inds_u;
 
     const max_u = @min(e_cnt, total_pairs);
-    const kern = try getGroupSmallMKernel();
+    const kern = try getGroupSmallMKernel(moeGroupDescEnabled());
     const key = GroupSmallMCfgKey{ .total_pairs = total_pairs, .e_cnt = e_cnt, .max_u = max_u };
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     const kcfg = g_group_sm_cfgs.get(key) orelse blk_cfg: {
@@ -1756,15 +1809,13 @@ pub fn moeGroupSmallM(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOTAL_PAIRS", total_pairs));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", e_cnt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_U", max_u));
         try g_group_sm_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins = [_]mlx.mlx_array{inds_u};
+    const ins = [_]mlx.mlx_array{inds_in};
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -6881,6 +6932,60 @@ pub fn moeRouterTopKGatePrefillI8(
     var wsg_c = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wsg_c);
     try mlx.check(mlx.mlx_contiguous(&wsg_c, wsg_rot, false, st));
+
+    const use_smallm_1tg = (parseEnvInt("TNX_ROUTER_SMALLM_1TG", 0) != 0) and
+        m_rows >= 16 and m_rows <= 128 and e_cnt == 256 and k_dim == 2048;
+    if (use_smallm_1tg) {
+        const kern_1tg = try getRouterTopKGateSmallM1tgKernel();
+        const key_1tg = RouterTopKGateSmallM1tgCfgKey{
+            .m_rows = m_rows,
+            .k_dim = k_dim,
+            .e_cnt = e_cnt,
+            .topk = topk,
+            .out_dt = out_dt,
+        };
+        _ = std.c.pthread_mutex_lock(&g_fused_mu);
+        const kcfg_1tg = g_router_topk_gate_smallm_1tg_cfgs.get(key_1tg) orelse blk_cfg_1tg: {
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer {
+                _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+                _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+            }
+            const pair_sh = [_]c_int{m_rows * topk};
+            const sc_sh = [_]c_int{ m_rows, topk };
+            const sg_sh = [_]c_int{m_rows};
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &pair_sh, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sc_sh, 2, out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sg_sh, 1, out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, m_rows * 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TOUT", out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k_dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", e_cnt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NK", topk));
+            try g_router_topk_gate_smallm_1tg_cfgs.put(std.heap.c_allocator, key_1tg, cfg);
+            break :blk_cfg_1tg cfg;
+        };
+        _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+
+        const ins_1tg = [_]mlx.mlx_array{ xq_c, xs_c, wrq_c, wrs_c, wsg_c };
+        const in_vec_1tg = mlx.mlx_vector_array_new_data(&ins_1tg, ins_1tg.len);
+        defer _ = mlx.mlx_vector_array_free(in_vec_1tg);
+        var out_vec_1tg = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec_1tg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec_1tg, kern_1tg, in_vec_1tg, kcfg_1tg, st));
+
+        var out_1tg: RouterTopKGateOut = .{
+            .inds_u32 = mlx.mlx_array_new(),
+            .scores = mlx.mlx_array_new(),
+            .sg_logit = mlx.mlx_array_new(),
+        };
+        errdefer out_1tg.deinit();
+        try mlx.check(mlx.mlx_vector_array_get(&out_1tg.inds_u32, out_vec_1tg, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&out_1tg.scores, out_vec_1tg, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&out_1tg.sg_logit, out_vec_1tg, 2));
+        return out_1tg;
+    }
 
     const bm_raw = parseEnvInt("TNX_MOE_ROUTER_I8_BM", 32);
     const bm_t: c_int = if (bm_raw == 16) 16 else if (bm_raw == 64) 64 else 32;
@@ -14314,4 +14419,354 @@ pub fn runDirectScatterDet5Regression(s: mlx.mlx_stream) !void {
 
 test "gpu-nax: hint8_moe_fused DIRECT=1 DET5 regression" {
     try runDirectScatterDet5Regression(mlx.gpuStream());
+}
+
+/// Wave 7B MoE front-end & grouping GPU parity + 40L microbench helper at Qwen4 small-M (`M=64, K=2048, E=256, topk=8`):
+///   1. `quantizeI8WithRot` vs separate `quantizeI8` + `rotateHint8` (exact 0-ULP parity on q, s, x_rot + 40L timing),
+///   2. Small-M 1-TG router (`TNX_ROUTER_SMALLM_1TG=1`, MODE 50) vs `FUSED_MOE_MODE == 35` (exact top-8 index match,
+///      score & sg_logit `max_abs <= 1e-4`, 0-ULP repeat exact, + 40L timing),
+///   3. `moeGroupSmallM` with `TNX_MOE_GROUP_DESC=1` (`SORT_DESC=1`) (non-increasing counts, exact permutation of `0..pairs-1`,
+///      every pair maps to its expert, 0-ULP repeat exact).
+pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const root = @import("../root.zig");
+
+    const sv_r1tg = try SavedEnv.save("TNX_ROUTER_SMALLM_1TG");
+    defer sv_r1tg.restore();
+    const sv_gdesc = try SavedEnv.save("TNX_MOE_GROUP_DESC");
+    defer {
+        sv_gdesc.restore();
+        resetMoeGroupDescEnvForTest();
+    }
+
+    const m_rows: usize = 64;
+    const k_dim: usize = 2048;
+    const e_cnt: usize = 256;
+    const topk: usize = 8;
+    const total_pairs: usize = m_rows * topk;
+    const nb_k: usize = @divExact(k_dim, 256);
+    const fmt_k: bf64.Format = .{ .h = 256, .scale = .block, .b = 256 };
+
+    const x_buf = try alloc.alloc(f32, m_rows * k_dim);
+    defer alloc.free(x_buf);
+    fillNormalBuf(x_buf, 0x7B01_0064, true);
+    const x_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_rows), @intCast(k_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32);
+    var x_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf);
+    try mlx.check(mlx.mlx_astype(&x_bf, x_f32, .bfloat16, st));
+    try evalSlice(&[_]mlx.mlx_array{x_bf});
+
+    // ── 1. quantizeI8WithRot vs separate quantizeI8 + rotateHint8 ──
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |rot_dt| {
+        var q_sep = try root.quantizeI8(x_bf, fmt_k, .x, st);
+        defer q_sep.deinit();
+        const r_sep = try root.rotateHint8(x_bf, 256, rot_dt, st);
+        defer _ = mlx.mlx_array_free(r_sep);
+        var q_fus = try root.quantizeI8WithRot(x_bf, fmt_k, .x, rot_dt, st);
+        defer q_fus.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ q_sep.q, q_sep.s, r_sep, q_fus.q, q_fus.s, q_fus.x_rot });
+
+        const fq_sep = try readInt8AsI32(q_sep.q, m_rows * k_dim, st);
+        defer alloc.free(fq_sep);
+        const fq_fus = try readInt8AsI32(q_fus.q, m_rows * k_dim, st);
+        defer alloc.free(fq_fus);
+        var q_mm: usize = 0;
+        for (fq_sep, fq_fus) |a_q, b_q| {
+            if (a_q != b_q) q_mm += 1;
+        }
+        const fs_sep = (mlx.mlx_array_data_float32(q_sep.s) orelse return error.NoHostData)[0 .. nb_k * m_rows];
+        const fs_fus = (mlx.mlx_array_data_float32(q_fus.s) orelse return error.NoHostData)[0 .. nb_k * m_rows];
+        var s_mm: usize = 0;
+        for (fs_sep, fs_fus) |a_s, b_s| {
+            if (@as(u32, @bitCast(a_s)) != @as(u32, @bitCast(b_s))) s_mm += 1;
+        }
+        var rot_mm: usize = 0;
+        var rot_max_abs: f64 = 0.0;
+        if (rot_dt == .bfloat16) {
+            const rp_sep = (mlx.mlx_array_data_bfloat16(r_sep) orelse return error.NoHostData)[0 .. m_rows * k_dim];
+            const rp_fus = (mlx.mlx_array_data_bfloat16(q_fus.x_rot) orelse return error.NoHostData)[0 .. m_rows * k_dim];
+            for (rp_sep, rp_fus) |a_r, b_r| {
+                if (a_r != b_r) rot_mm += 1;
+            }
+        } else {
+            const rp_sep = (mlx.mlx_array_data_float32(r_sep) orelse return error.NoHostData)[0 .. m_rows * k_dim];
+            const rp_fus = (mlx.mlx_array_data_float32(q_fus.x_rot) orelse return error.NoHostData)[0 .. m_rows * k_dim];
+            for (rp_sep, rp_fus) |a_r, b_r| {
+                if (@as(u32, @bitCast(a_r)) != @as(u32, @bitCast(b_r))) rot_mm += 1;
+                rot_max_abs = @max(rot_max_abs, @abs(@as(f64, a_r) - @as(f64, b_r)));
+            }
+        }
+        if (q_mm != 0 or s_mm != 0 or rot_mm != 0) {
+            std.debug.print("Wave 7B quantizeI8WithRot ({s}): q_mm={d} s_mm={d} rot_mm={d} max_abs={e:.3} -> FAIL\n", .{ @tagName(rot_dt), q_mm, s_mm, rot_mm, rot_max_abs });
+            return error.ParityTestFailed;
+        }
+    }
+
+    // 40L timing at M=64: fused quantizeI8WithRot vs separate quantizeI8 + rotateHint8
+    const bench_iters: usize = 40;
+    {
+        for (0..4) |_| {
+            var q0 = try root.quantizeI8(x_bf, fmt_k, .x, st);
+            defer q0.deinit();
+            const r0 = try root.rotateHint8(x_bf, 256, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(r0);
+            var q1 = try root.quantizeI8WithRot(x_bf, fmt_k, .x, .bfloat16, st);
+            defer q1.deinit();
+            try evalSlice(&[_]mlx.mlx_array{ q0.q, q0.s, r0, q1.q, q1.s, q1.x_rot });
+        }
+        try mlx.check(mlx.mlx_synchronize(st));
+
+        const t_sep = nowNs();
+        var sep_qs: [bench_iters]root.QuantI8 = undefined;
+        var sep_rs: [bench_iters]mlx.mlx_array = undefined;
+        var sep_ev: [bench_iters * 3]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            sep_qs[bi] = try root.quantizeI8(x_bf, fmt_k, .x, st);
+            sep_rs[bi] = try root.rotateHint8(x_bf, 256, .bfloat16, st);
+            sep_ev[bi * 3 + 0] = sep_qs[bi].q;
+            sep_ev[bi * 3 + 1] = sep_qs[bi].s;
+            sep_ev[bi * 3 + 2] = sep_rs[bi];
+        }
+        try evalSlice(&sep_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_sep_40l = @as(f64, @floatFromInt(nowNs() - t_sep)) / 1_000_000.0;
+        for (0..bench_iters) |bi| {
+            sep_qs[bi].deinit();
+            _ = mlx.mlx_array_free(sep_rs[bi]);
+        }
+
+        const t_fus = nowNs();
+        var fus_qs: [bench_iters]root.QuantI8WithRot = undefined;
+        var fus_ev: [bench_iters * 3]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            fus_qs[bi] = try root.quantizeI8WithRot(x_bf, fmt_k, .x, .bfloat16, st);
+            fus_ev[bi * 3 + 0] = fus_qs[bi].q;
+            fus_ev[bi * 3 + 1] = fus_qs[bi].s;
+            fus_ev[bi * 3 + 2] = fus_qs[bi].x_rot;
+        }
+        try evalSlice(&fus_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_fus_40l = @as(f64, @floatFromInt(nowNs() - t_fus)) / 1_000_000.0;
+        for (0..bench_iters) |bi| fus_qs[bi].deinit();
+
+        std.debug.print(
+            "  [Wave7B] quantizeI8WithRot M=64 K=2048: 0-ULP exact (bf16+f32) | sep(quant+rot) 40L={d:.3}ms vs fused 40L={d:.3}ms (delta={d:.3}ms)\n",
+            .{ ms_sep_40l, ms_fus_40l, ms_fus_40l - ms_sep_40l },
+        );
+    }
+
+    // ── 2. Small-M 1-TG router (TNX_ROUTER_SMALLM_1TG=1, MODE 50) vs FUSED_MOE_MODE == 35 ──
+    {
+        const wr_buf = try alloc.alloc(f32, e_cnt * k_dim);
+        defer alloc.free(wr_buf);
+        const wsg_buf = try alloc.alloc(f32, k_dim);
+        defer alloc.free(wsg_buf);
+        fillNormalBuf(wr_buf, 0x7B02_0256, true);
+        fillNormalBuf(wsg_buf, 0x7B02_0999, true);
+
+        const wr_f32 = mlx.mlx_array_new_data(wr_buf.ptr, &[_]c_int{ @intCast(e_cnt), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wr_f32);
+        var wr_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wr_bf);
+        try mlx.check(mlx.mlx_astype(&wr_bf, wr_f32, .bfloat16, st));
+
+        const wsg_f32 = mlx.mlx_array_new_data(wsg_buf.ptr, &[_]c_int{ 1, @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wsg_f32);
+        var wsg_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsg_bf);
+        try mlx.check(mlx.mlx_astype(&wsg_bf, wsg_f32, .bfloat16, st));
+
+        var qx = try root.quantizeI8(x_bf, fmt_k, .x, st);
+        defer qx.deinit();
+        var qwr = try root.quantizeI8(wr_bf, fmt_k, .w, st);
+        defer qwr.deinit();
+        const wsg_rot_2d = try root.rotateHint8(wsg_bf, 256, .float32, st);
+        defer _ = mlx.mlx_array_free(wsg_rot_2d);
+        var wsg_rot = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsg_rot);
+        try mlx.check(mlx.mlx_reshape(&wsg_rot, wsg_rot_2d, &[_]c_int{@intCast(k_dim)}, 1, st));
+        try evalSlice(&[_]mlx.mlx_array{ qx.q, qx.s, qwr.q, qwr.s, wsg_rot });
+
+        if (setenv("TNX_ROUTER_SMALLM_1TG", "0", 1) != 0) return error.SetEnvFailed;
+        var r_m35 = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, st);
+        defer r_m35.deinit();
+
+        if (setenv("TNX_ROUTER_SMALLM_1TG", "1", 1) != 0) return error.SetEnvFailed;
+        var r_m50_a = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, st);
+        defer r_m50_a.deinit();
+        var r_m50_b = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, st);
+        defer r_m50_b.deinit();
+        try evalSlice(&[_]mlx.mlx_array{
+            r_m35.inds_u32, r_m35.scores, r_m35.sg_logit,
+            r_m50_a.inds_u32, r_m50_a.scores, r_m50_a.sg_logit,
+            r_m50_b.inds_u32, r_m50_b.scores, r_m50_b.sg_logit,
+        });
+
+        const ind35 = (mlx.mlx_array_data_uint32(r_m35.inds_u32) orelse return error.NoHostData)[0..total_pairs];
+        const i50a = (mlx.mlx_array_data_uint32(r_m50_a.inds_u32) orelse return error.NoHostData)[0..total_pairs];
+        const i50b = (mlx.mlx_array_data_uint32(r_m50_b.inds_u32) orelse return error.NoHostData)[0..total_pairs];
+        const sc35 = (mlx.mlx_array_data_float32(r_m35.scores) orelse return error.NoHostData)[0..total_pairs];
+        const sc50a = (mlx.mlx_array_data_float32(r_m50_a.scores) orelse return error.NoHostData)[0..total_pairs];
+        const sc50b = (mlx.mlx_array_data_float32(r_m50_b.scores) orelse return error.NoHostData)[0..total_pairs];
+        const sg35 = (mlx.mlx_array_data_float32(r_m35.sg_logit) orelse return error.NoHostData)[0..m_rows];
+        const sg50a = (mlx.mlx_array_data_float32(r_m50_a.sg_logit) orelse return error.NoHostData)[0..m_rows];
+        const sg50b = (mlx.mlx_array_data_float32(r_m50_b.sg_logit) orelse return error.NoHostData)[0..m_rows];
+
+        var idx_mm: usize = 0;
+        var rep_mm: usize = 0;
+        var sc_max_abs: f64 = 0.0;
+        var sg_max_abs: f64 = 0.0;
+        for (0..total_pairs) |p_idx| {
+            if (ind35[p_idx] != i50a[p_idx]) idx_mm += 1;
+            if (i50a[p_idx] != i50b[p_idx]) rep_mm += 1;
+            if (@as(u32, @bitCast(sc50a[p_idx])) != @as(u32, @bitCast(sc50b[p_idx]))) rep_mm += 1;
+            sc_max_abs = @max(sc_max_abs, @abs(@as(f64, sc35[p_idx]) - @as(f64, sc50a[p_idx])));
+        }
+        for (0..m_rows) |m_idx| {
+            if (@as(u32, @bitCast(sg50a[m_idx])) != @as(u32, @bitCast(sg50b[m_idx]))) rep_mm += 1;
+            sg_max_abs = @max(sg_max_abs, @abs(@as(f64, sg35[m_idx]) - @as(f64, sg50a[m_idx])));
+        }
+        if (idx_mm != 0 or rep_mm != 0 or sc_max_abs > 1e-4 or sg_max_abs > 1e-4) {
+            std.debug.print(
+                "Wave 7B Router SmallM 1TG: idx_mm={d} rep_mm={d} sc_max={e:.3} sg_max={e:.3} -> FAIL\n",
+                .{ idx_mm, rep_mm, sc_max_abs, sg_max_abs },
+            );
+            return error.ParityTestFailed;
+        }
+
+        // 40L timing at M=64 (bf16 output, matching live path)
+        if (setenv("TNX_ROUTER_SMALLM_1TG", "0", 1) != 0) return error.SetEnvFailed;
+        for (0..4) |_| {
+            var w0 = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+            defer w0.deinit();
+            try evalSlice(&[_]mlx.mlx_array{ w0.inds_u32, w0.scores, w0.sg_logit });
+        }
+        try mlx.check(mlx.mlx_synchronize(st));
+        const t_m35 = nowNs();
+        var m35_outs: [bench_iters]RouterTopKGateOut = undefined;
+        var m35_ev: [bench_iters * 3]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            m35_outs[bi] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+            m35_ev[bi * 3 + 0] = m35_outs[bi].inds_u32;
+            m35_ev[bi * 3 + 1] = m35_outs[bi].scores;
+            m35_ev[bi * 3 + 2] = m35_outs[bi].sg_logit;
+        }
+        try evalSlice(&m35_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_m35_40l = @as(f64, @floatFromInt(nowNs() - t_m35)) / 1_000_000.0;
+        for (0..bench_iters) |bi| m35_outs[bi].deinit();
+
+        if (setenv("TNX_ROUTER_SMALLM_1TG", "1", 1) != 0) return error.SetEnvFailed;
+        for (0..4) |_| {
+            var w1 = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+            defer w1.deinit();
+            try evalSlice(&[_]mlx.mlx_array{ w1.inds_u32, w1.scores, w1.sg_logit });
+        }
+        try mlx.check(mlx.mlx_synchronize(st));
+        const t_m50 = nowNs();
+        var m50_outs: [bench_iters]RouterTopKGateOut = undefined;
+        var m50_ev: [bench_iters * 3]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            m50_outs[bi] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+            m50_ev[bi * 3 + 0] = m50_outs[bi].inds_u32;
+            m50_ev[bi * 3 + 1] = m50_outs[bi].scores;
+            m50_ev[bi * 3 + 2] = m50_outs[bi].sg_logit;
+        }
+        try evalSlice(&m50_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_m50_40l = @as(f64, @floatFromInt(nowNs() - t_m50)) / 1_000_000.0;
+        for (0..bench_iters) |bi| m50_outs[bi].deinit();
+
+        std.debug.print(
+            "  [Wave7B] Router SmallM 1TG M=64 E=256 K=2048: idx_mm=0 rep_mm=0 sc_max={e:.2} sg_max={e:.2} | MODE35 40L={d:.3}ms vs MODE50(64-TG) 40L={d:.3}ms (delta={d:.3}ms)\n",
+            .{ sc_max_abs, sg_max_abs, ms_m35_40l, ms_m50_40l, ms_m50_40l - ms_m35_40l },
+        );
+    }
+
+    // ── 3. moeGroupSmallM with SORT_DESC=1 (TNX_MOE_GROUP_DESC=1) ──
+    {
+        var inds_buf: [total_pairs]u32 = undefined;
+        var prng = std.Random.DefaultPrng.init(0x7B03_1234);
+        const rng = prng.random();
+        // Skewed Zipf-like expert assignment to test heavy-tail descending ordering
+        for (0..total_pairs) |p_idx| {
+            const u_r = rng.float(f64);
+            const ex_pick: u32 = if (u_r < 0.25)
+                @intCast(rng.intRangeLessThan(usize, 0, 8))
+            else if (u_r < 0.60)
+                @intCast(rng.intRangeLessThan(usize, 8, 64))
+            else
+                @intCast(rng.intRangeLessThan(usize, 64, e_cnt));
+            inds_buf[p_idx] = ex_pick;
+        }
+        const inds_arr = mlx.mlx_array_new_data(&inds_buf, &[_]c_int{@intCast(total_pairs)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_arr);
+
+        if (setenv("TNX_MOE_GROUP_DESC", "1", 1) != 0) return error.SetEnvFailed;
+        resetMoeGroupDescEnvForTest();
+        try std.testing.expect(moeGroupDescEnabled());
+
+        var g_a = try moeGroupSmallM(inds_arr, @intCast(total_pairs), @intCast(e_cnt), st);
+        defer g_a.deinit();
+        var g_b = try moeGroupSmallM(inds_arr, @intCast(total_pairs), @intCast(e_cnt), st);
+        defer g_b.deinit();
+        try evalSlice(&[_]mlx.mlx_array{
+            g_a.active_exp, g_a.exp_off, g_a.num_active, g_a.sorted_pair,
+            g_b.active_exp, g_b.exp_off, g_b.num_active, g_b.sorted_pair,
+        });
+
+        const na_a = (mlx.mlx_array_data_uint32(g_a.num_active) orelse return error.NoHostData)[0];
+        const na_b = (mlx.mlx_array_data_uint32(g_b.num_active) orelse return error.NoHostData)[0];
+        if (na_a == 0 or na_a > e_cnt or na_a != na_b) {
+            std.debug.print("Wave 7B moeGroupSmallM SORT_DESC: bad num_active a={d} b={d} -> FAIL\n", .{ na_a, na_b });
+            return error.ParityTestFailed;
+        }
+        const ae_a = (mlx.mlx_array_data_uint32(g_a.active_exp) orelse return error.NoHostData)[0..na_a];
+        const ae_b = (mlx.mlx_array_data_uint32(g_b.active_exp) orelse return error.NoHostData)[0..na_b];
+        const eo_a = (mlx.mlx_array_data_uint32(g_a.exp_off) orelse return error.NoHostData)[0 .. na_a + 1];
+        const eo_b = (mlx.mlx_array_data_uint32(g_b.exp_off) orelse return error.NoHostData)[0 .. na_b + 1];
+        const sp_a = (mlx.mlx_array_data_uint32(g_a.sorted_pair) orelse return error.NoHostData)[0..total_pairs];
+        const sp_b = (mlx.mlx_array_data_uint32(g_b.sorted_pair) orelse return error.NoHostData)[0..total_pairs];
+
+        var prev_cnt: u32 = std.math.maxInt(u32);
+        var seen: [total_pairs]u8 = @splat(0);
+        if (eo_a[0] != 0 or eo_a[na_a] != total_pairs) return error.ParityTestFailed;
+        for (0..na_a) |u_idx| {
+            if (ae_a[u_idx] != ae_b[u_idx] or eo_a[u_idx] != eo_b[u_idx]) return error.ParityTestFailed;
+            const lo = eo_a[u_idx];
+            const hi = eo_a[u_idx + 1];
+            if (hi <= lo or hi > total_pairs) return error.ParityTestFailed;
+            const cnt_u = hi - lo;
+            if (cnt_u > prev_cnt) {
+                std.debug.print("Wave 7B moeGroupSmallM SORT_DESC: non-monotonic cnt[{d}]={d} > prev={d} -> FAIL\n", .{ u_idx, cnt_u, prev_cnt });
+                return error.ParityTestFailed;
+            }
+            prev_cnt = cnt_u;
+            const ex_u = ae_a[u_idx];
+            for (lo..hi) |pos| {
+                const pair_id = sp_a[pos];
+                if (pair_id >= total_pairs or inds_buf[pair_id] != ex_u) return error.ParityTestFailed;
+                if (sp_a[pos] != sp_b[pos]) return error.ParityTestFailed;
+                seen[pair_id] += 1;
+            }
+        }
+        if (eo_a[na_a] != eo_b[na_b]) return error.ParityTestFailed;
+        for (seen) |v_s| {
+            if (v_s != 1) return error.ParityTestFailed;
+        }
+        const max_c = eo_a[1] - eo_a[0];
+        const min_c = eo_a[na_a] - eo_a[na_a - 1];
+        std.debug.print(
+            "  [Wave7B] moeGroupSmallM SORT_DESC M=64 pairs=512: n_active={d} max_cnt={d} min_cnt={d} perm=exact repeat=0-ULP -> ok\n",
+            .{ na_a, max_c, min_c },
+        );
+    }
+
+    std.debug.print("gpu-nax hint8_moe_fused: Wave 7B MoE frontend & grouping parity -> ok\n", .{});
+}
+
+test "gpu-nax: hint8_moe_fused Wave 7B MoE frontend parity" {
+    try runWave7BMoeFrontendParity(mlx.gpuStream());
 }

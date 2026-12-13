@@ -19,6 +19,8 @@
 //   HINT4_MOE_MODE == 18: hint4l_moe_stage2_det5_inline_b256           (double-buffered inline N_LUT=16 GS=16 Stage-2 + DET_I32=5)
 //   HINT4_MOE_MODE == 19: hint4l_moe_stage2_det5_inline_quad_b256      (<=8KB SMEM inline N_LUT=16 GS=16 Stage-2 quad-M + DET_I32=5)
 //   HINT4_MOE_MODE == 20: hint4l_moe_route_quad_tiles                  (group up to QUAD_LIM consecutive same-expert M=64 tiles -> QUADS, QCOUNT)
+//   HINT4_MOE_MODE == 21: hint4l_moe_grouped_s1_swiglu_rot_reglut      (grouped N_LUT=16 GS=16 Stage-1 Reg-LUT + fused SwiGLU + SplitMix64 + FWHT256 -> sorted act_rot)
+//   HINT4_MOE_MODE == 22: hint4l_moe_grouped_s2_reglut_det5            (grouped N_LUT=16 GS=16 Stage-2 Reg-LUT + SMEM act staging + deterministic int32 scatter)
 
 // Preserve the input address space and packed element width (uint64, uint32, or uint8).
 #define HINT4_MS_BYTE(MS_, IDX_) uchar(((MS_)[size_t(IDX_) / sizeof((MS_)[0])] >> ((uint(IDX_) % uint(sizeof((MS_)[0]))) * 8u)) & 0xFFull)
@@ -69,7 +71,7 @@
   decode_hint4_g16_m8_tgu64_i8_16((pw_), (m_), lut_m8, (wc0_), (wc1_), (wc2_), (wc3_))
 #endif
 
-#if HINT4_MOE_MODE == 3 || HINT4_MOE_MODE == 6 || HINT4_MOE_MODE == 11 || HINT4_MOE_MODE == 16
+#if HINT4_MOE_MODE == 3 || HINT4_MOE_MODE == 6 || HINT4_MOE_MODE == 11 || HINT4_MOE_MODE == 16 || HINT4_MOE_MODE == 21
 #ifndef TNX_SPLITMIX_SIGN
 #define TNX_SPLITMIX_SIGN(k_idx_, out_sgn_)              \
   do {                                                   \
@@ -194,7 +196,7 @@
   } while (0)
 #endif
 
-#if HINT4_MOE_MODE == 1 || HINT4_MOE_MODE == 18 || HINT4_MOE_MODE == 19
+#if HINT4_MOE_MODE == 1 || HINT4_MOE_MODE == 17 || HINT4_MOE_MODE == 18 || HINT4_MOE_MODE == 19 || HINT4_MOE_MODE == 21 || HINT4_MOE_MODE == 22
 #define H4_LUT_BYTE_REG(nib_, r_neg_, r_pos_) \
   uint((((((nib_) & 8u) != 0u) ? (r_pos_) : (r_neg_)) >> (((nib_) & 7u) << 3)) & 0xFFul)
 #define H4_DECODE_U2_REG_LUT(pw_, m4_, lut_neg_, lut_pos_, out_u4_)                         \
@@ -224,6 +226,14 @@
                    | (H4_LUT_BYTE_REG((b_ >> 24) & 0xFu, r_neg_, r_pos_) << 16)             \
                    | (H4_LUT_BYTE_REG(b_ >> 28, r_neg_, r_pos_) << 24);                     \
     (out_u4_) = uint4(p0_, p1_, p2_, p3_);                                                  \
+  } while (0)
+#endif
+#if HINT4_MOE_MODE == 17
+#define H4_DECODE_U2_REG_LUT_SYM_H4(pw_, m4_, lut_pos_, h0_, h1_, h2_, h3_)                 \
+  do {                                                                                      \
+    const uint pos_lo_ = simd_shuffle((lut_pos_), ushort((m4_) * 2u));                      \
+    const uint pos_hi_ = simd_shuffle((lut_pos_), ushort((m4_) * 2u + 1u));                 \
+    h4_decode16_sym32_h4((pw_), pos_lo_, pos_hi_, (h0_), (h1_), (h2_), (h3_));              \
   } while (0)
 #endif
 
@@ -4650,8 +4660,31 @@ const uint p_lo = EXP_OFF[u];
 const uint p_hi = EXP_OFF[u + 1u];
 
 constexpr int NB = K / 256;
+#ifndef H4_S1_REUSE
+#define H4_S1_REUSE 0
+#endif
+#ifndef H4_SORTED_X
+#define H4_SORTED_X 0
+#endif
+#ifndef H4_OUT_SORTED
+#define H4_OUT_SORTED 0
+#endif
 static_assert(S2_ITERS >= 1, "S2_ITERS must be >= 1");
 static_assert(NB == 2 || S2_ITERS == 1, "S2_ITERS > 1 requires NB == 2");
+
+#define H4_M17_STORE2(Y_PTR_, OFF_, O0_, O1_, HAS_N1_)                                  \
+  do {                                                                                  \
+    if constexpr ((N & 1) == 0) {                                                       \
+      if constexpr (sizeof(T) == 2) {                                                   \
+        *(device uint*)((Y_PTR_) + (OFF_)) = as_type<uint>(vec<T, 2>(T(O0_), T(O1_)));  \
+      } else {                                                                          \
+        *(device vec<T, 2>*)((Y_PTR_) + (OFF_)) = vec<T, 2>(T(O0_), T(O1_));            \
+      }                                                                                 \
+    } else {                                                                            \
+      (Y_PTR_)[(OFF_)] = T(O0_);                                                        \
+      if (HAS_N1_) (Y_PTR_)[(OFF_) + 1u] = T(O1_);                                      \
+    }                                                                                   \
+  } while (0)
 
 if constexpr (NB == 2) {
   const int n0_base = int(thread_position_in_grid.y) * (2 * S2_ITERS);
@@ -4662,6 +4695,129 @@ if constexpr (NB == 2) {
   const uint chunk32 = sub16 & 7u;
   const uint w_off = sub16 * 16u;
   const uint x_off = sub16 * 32u;
+
+#if defined(H4_S2_REUSE) && (H4_S2_REUSE == 3)
+  if (p_lo >= p_hi) return;
+  const uint lut_pos_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + 2u + (lane & 1u)];
+  const ushort ms_src_lane = ushort((half_sg << 4) | g);
+  const uint m_sh = (chunk32 & 3u) * 8u;
+
+#if H4_SORTED_X != 0
+#define H4_M17_S2RL_PAIR(P_IDX_)                                                        \
+  do {                                                                                  \
+    const uint p_cur_ = (P_IDX_);                                                       \
+    const device XT* xp_ = X_ROT + size_t(p_cur_) * size_t(K) + x_off;                  \
+    const float d0_ = h4_dot16_h4_dev(w00, w01, w02, w03, xp_);                         \
+    const float d1_ = h4_dot16_h4_dev(w10, w11, w12, w13, xp_ + 16u);                   \
+    float v_ = (d0_ + d1_) * ws;                                                        \
+    v_ += simd_shuffle_xor(v_, ushort(8));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(4));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(2));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(1));                                              \
+    const float v1_ = simd_shuffle(v_, ushort(16));                                     \
+    if (lane == 0u) {                                                                   \
+      const uint id_ = SORTED_PAIR[p_cur_];                                             \
+      float o0_ = v_;                                                                   \
+      float o1_ = v1_;                                                                  \
+      if (APPLY_SCORE != 0) {                                                           \
+        const float sc_ = float(SCORES[id_]);                                           \
+        o0_ *= sc_;                                                                     \
+        o1_ *= sc_;                                                                     \
+      }                                                                                 \
+      H4_M17_STORE2(Y, size_t(id_) * size_t(N) + size_t(n0), o0_, o1_, has_n1);         \
+    }                                                                                   \
+  } while (0)
+#else
+#define H4_M17_S2RL_PAIR(P_IDX_)                                                        \
+  do {                                                                                  \
+    const uint id_ = SORTED_PAIR[(P_IDX_)];                                             \
+    const uint r_ = (IS_STAGE1 != 0) ? (id_ / uint(K_TOP)) : id_;                       \
+    const device XT* xp_ = X_ROT + size_t(r_) * size_t(K) + x_off;                      \
+    const float d0_ = h4_dot16_h4_dev(w00, w01, w02, w03, xp_);                         \
+    const float d1_ = h4_dot16_h4_dev(w10, w11, w12, w13, xp_ + 16u);                   \
+    float v_ = (d0_ + d1_) * ws;                                                        \
+    v_ += simd_shuffle_xor(v_, ushort(8));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(4));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(2));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(1));                                              \
+    const float v1_ = simd_shuffle(v_, ushort(16));                                     \
+    if (lane == 0u) {                                                                   \
+      float o0_ = v_;                                                                   \
+      float o1_ = v1_;                                                                  \
+      if (APPLY_SCORE != 0) {                                                           \
+        const float sc_ = float(SCORES[id_]);                                           \
+        o0_ *= sc_;                                                                     \
+        o1_ *= sc_;                                                                     \
+      }                                                                                 \
+      H4_M17_STORE2(Y, size_t(id_) * size_t(N) + size_t(n0), o0_, o1_, has_n1);         \
+    }                                                                                   \
+  } while (0)
+#endif
+
+  const size_t exp_row_base = size_t(ex) * size_t(N);
+  int n0_cur = n0_base;
+  bool has_n1_cur = (n0_cur + 1 < N);
+  const size_t row_my_0 = exp_row_base + size_t(n0_cur) + ((half_sg == 0u || has_n1_cur) ? size_t(half_sg) : 0u);
+  uint4 pw_cur = *(const device uint4*)(W + row_my_0 * 256u + w_off);
+  ulong m64_cur_l = (sub16 < 2u) ? ulong(MS[row_my_0 * 2u + size_t(sub16)]) : 0ul;
+  float ws_cur_l = (sub16 < 2u) ? WS[row_my_0 * 2u + size_t(sub16)] : 0.0f;
+
+  for (int it = 0; it < S2_ITERS; ++it) {
+    const int n0 = n0_cur;
+    const bool has_n1 = has_n1_cur;
+
+    const int n0_nxt = n0 + 2;
+    const bool has_nxt = (it + 1 < S2_ITERS) && (n0_nxt < N);
+    const bool has_n1_nxt = has_nxt && (n0_nxt + 1 < N);
+    uint4 pw_nxt = uint4(0u);
+    ulong m64_nxt_l = 0ul;
+    float ws_nxt_l = 0.0f;
+    if (has_nxt) {
+      const size_t row_my_nxt = exp_row_base + size_t(n0_nxt) + ((half_sg == 0u || has_n1_nxt) ? size_t(half_sg) : 0u);
+      pw_nxt = *(const device uint4*)(W + row_my_nxt * 256u + w_off);
+      if (sub16 < 2u) {
+        m64_nxt_l = ulong(MS[row_my_nxt * 2u + size_t(sub16)]);
+        ws_nxt_l = WS[row_my_nxt * 2u + size_t(sub16)];
+      }
+    }
+
+    const uint m_lo = simd_shuffle(uint(m64_cur_l & 0xFFFFFFFFul), ms_src_lane);
+    const uint m_hi = simd_shuffle(uint(m64_cur_l >> 32), ms_src_lane);
+    const float ws = simd_shuffle(ws_cur_l, ms_src_lane);
+    const uint m_w = (chunk32 < 4u) ? m_lo : m_hi;
+    const uint m0 = (m_w >> m_sh) & 0xFu;
+    const uint m1 = (m_w >> (m_sh + 4u)) & 0xFu;
+
+    half4 w00, w01, w02, w03;
+    half4 w10, w11, w12, w13;
+    H4_DECODE_U2_REG_LUT_SYM_H4(pw_cur.xy, m0, lut_pos_lane, w00, w01, w02, w03);
+    H4_DECODE_U2_REG_LUT_SYM_H4(pw_cur.zw, m1, lut_pos_lane, w10, w11, w12, w13);
+
+    uint p = p_lo;
+    for (; p + 4u <= p_hi; p += 4u) {
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        H4_M17_S2RL_PAIR(p + j);
+      }
+    }
+    if (p + 2u <= p_hi) {
+      H4_M17_S2RL_PAIR(p);
+      H4_M17_S2RL_PAIR(p + 1u);
+      p += 2u;
+    }
+    if (p < p_hi) {
+      H4_M17_S2RL_PAIR(p);
+    }
+
+    if (!has_nxt) break;
+    n0_cur = n0_nxt;
+    has_n1_cur = has_n1_nxt;
+    pw_cur = pw_nxt;
+    m64_cur_l = m64_nxt_l;
+    ws_cur_l = ws_nxt_l;
+  }
+#undef H4_M17_S2RL_PAIR
+#else
   const uint m_sh0 = chunk32 * 8u;
   const uint m_sh1 = m_sh0 + 4u;
 
@@ -4680,6 +4836,64 @@ if constexpr (NB == 2) {
     const uint m1 = uint((m64 >> m_sh1) & 0xFul);
 
     uint p = p_lo;
+#if defined(H4_S2_REUSE) && (H4_S2_REUSE == 2)
+    if (p_hi - p >= 2u) {
+      float4 a, b, c, d, e, f, g1, h;
+      h4_decode16_const_f32(pw.xy, m0, a, b, c, d);
+      h4_decode16_const_f32(pw.zw, m1, e, f, g1, h);
+#define H4_M17_S2R2_PAIR(P_IDX_)                                                              \
+      do {                                                                                    \
+        const uint id_ = SORTED_PAIR[(P_IDX_)];                                               \
+        const uint r_ = (IS_STAGE1 != 0) ? (id_ / uint(K_TOP)) : id_;                         \
+        const device XT* xp_ = X_ROT + size_t(r_) * size_t(K) + x_off;                        \
+        float4 x0_, x1_, x2_, x3_;                                                            \
+        h4_load_x16_dev(xp_, x0_, x1_, x2_, x3_);                                             \
+        const float lo_ = h4_dot16_wregs_f32(a, b, c, d, x0_, x1_, x2_, x3_);                 \
+        h4_load_x16_dev(xp_ + 16u, x0_, x1_, x2_, x3_);                                       \
+        const float hi_ = h4_dot16_wregs_f32(e, f, g1, h, x0_, x1_, x2_, x3_);                \
+        float v_ = (lo_ + hi_) * ws;                                                          \
+        v_ += simd_shuffle_xor(v_, ushort(8));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(4));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(2));                                                \
+        v_ += simd_shuffle_xor(v_, ushort(1));                                                \
+        if (sub16 == 0u && active_row) {                                                      \
+          if (APPLY_SCORE != 0) v_ *= float(SCORES[id_]);                                     \
+          Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(v_);                  \
+        }                                                                                     \
+      } while (0)
+      for (; p + 4u <= p_hi; p += 4u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          H4_M17_S2R2_PAIR(p + j);
+        }
+      }
+      if (p + 2u <= p_hi) {
+        H4_M17_S2R2_PAIR(p);
+        H4_M17_S2R2_PAIR(p + 1u);
+        p += 2u;
+      }
+      if (p < p_hi) {
+        H4_M17_S2R2_PAIR(p);
+        p += 1u;
+      }
+#undef H4_M17_S2R2_PAIR
+    } else if (p < p_hi) {
+      const uint id = SORTED_PAIR[p];
+      const uint r = (IS_STAGE1 != 0) ? (id / uint(K_TOP)) : id;
+      const device XT* xp = X_ROT + size_t(r) * size_t(K) + x_off;
+      const float d0 = h4_dot16_const_f32_dev(pw.xy, m0, xp);
+      const float d1 = h4_dot16_const_f32_dev(pw.zw, m1, xp + 16u);
+      float tot = (d0 + d1) * ws;
+      tot += simd_shuffle_xor(tot, ushort(8));
+      tot += simd_shuffle_xor(tot, ushort(4));
+      tot += simd_shuffle_xor(tot, ushort(2));
+      tot += simd_shuffle_xor(tot, ushort(1));
+      if (sub16 == 0u && active_row) {
+        if (APPLY_SCORE != 0) tot *= float(SCORES[id]);
+        Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(tot);
+      }
+    }
+#else
 #ifdef H4_S2_REUSE
     if (p_hi - p >= 4u) {
       float4 a,b,c,d,e,f,g1,h;
@@ -4752,7 +4966,9 @@ if constexpr (NB == 2) {
         Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = T(tot);
       }
     }
+#endif
   }
+#endif
 } else {
 const int n0 = int(thread_position_in_grid.y) * 2;
 if (n0 >= N) return;
@@ -4769,9 +4985,565 @@ if constexpr (NB >= 4) {
   const uint chunk32 = lane & 7u;
   const uint w_lane_off = blk4 * 128u + chunk32 * 16u;
   const uint x_lane_off = blk4 * 256u + chunk32 * 32u;
+
+#if H4_S1_REUSE == 2
+#ifndef H4_M17_S1_PCHUNK
+#define H4_M17_S1_PCHUNK 8
+#endif
+  static_assert(H4_M17_S1_PCHUNK == 4 || H4_M17_S1_PCHUNK == 8, "H4_M17_S1_PCHUNK must be 4 or 8");
+  if (p_lo >= p_hi) return;
+  const uint lut_pos_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + 2u + (lane & 1u)];
+  const uint m_sh = (chunk32 & 3u) * 8u;
+
+#if H4_M17_S1_PCHUNK == 8
+#define H4_M17_S1RL_N2_DOT16_TAIL(W00_, W01_, W02_, W03_, W10_, W11_, W12_, W13_, XK_OFF_) \
+  do {                                                                                      \
+    if (p_cnt > 4u) {                                                                       \
+      h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[4] + (XK_OFF_), d0_, d1_); \
+      a0[4] = metal::fma(d0_, ws0, a0[4]);                                                  \
+      a1[4] = metal::fma(d1_, ws1, a1[4]);                                                  \
+      if (p_cnt > 5u) {                                                                     \
+        h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[5] + (XK_OFF_), d0_, d1_); \
+        a0[5] = metal::fma(d0_, ws0, a0[5]);                                                \
+        a1[5] = metal::fma(d1_, ws1, a1[5]);                                                \
+        if (p_cnt > 6u) {                                                                   \
+          h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[6] + (XK_OFF_), d0_, d1_); \
+          a0[6] = metal::fma(d0_, ws0, a0[6]);                                              \
+          a1[6] = metal::fma(d1_, ws1, a1[6]);                                              \
+          if (p_cnt > 7u) {                                                                 \
+            h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[7] + (XK_OFF_), d0_, d1_); \
+            a0[7] = metal::fma(d0_, ws0, a0[7]);                                            \
+            a1[7] = metal::fma(d1_, ws1, a1[7]);                                            \
+          }                                                                                 \
+        }                                                                                   \
+      }                                                                                     \
+    }                                                                                       \
+  } while (0)
+#define H4_M17_S1RL_N1_DOT16_TAIL(W00_, W01_, W02_, W03_, XK_OFF_)                         \
+  do {                                                                                      \
+    if (p_cnt > 4u) {                                                                       \
+      a0[4] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[4] + (XK_OFF_)), ws0, a0[4]); \
+      if (p_cnt > 5u) {                                                                     \
+        a0[5] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[5] + (XK_OFF_)), ws0, a0[5]); \
+        if (p_cnt > 6u) {                                                                   \
+          a0[6] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[6] + (XK_OFF_)), ws0, a0[6]); \
+          if (p_cnt > 7u) {                                                                 \
+            a0[7] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[7] + (XK_OFF_)), ws0, a0[7]); \
+          }                                                                                 \
+        }                                                                                   \
+      }                                                                                     \
+    }                                                                                       \
+  } while (0)
+#else
+#define H4_M17_S1RL_N2_DOT16_TAIL(W00_, W01_, W02_, W03_, W10_, W11_, W12_, W13_, XK_OFF_) do { } while (0)
+#define H4_M17_S1RL_N1_DOT16_TAIL(W00_, W01_, W02_, W03_, XK_OFF_) do { } while (0)
+#endif
+
+#define H4_M17_S1RL_N2_DOT16(W00_, W01_, W02_, W03_, W10_, W11_, W12_, W13_, XK_OFF_)      \
+  do {                                                                                      \
+    const size_t xk_off_ = (XK_OFF_);                                                       \
+    float d0_, d1_;                                                                         \
+    h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[0] + xk_off_, d0_, d1_); \
+    a0[0] = metal::fma(d0_, ws0, a0[0]);                                                    \
+    a1[0] = metal::fma(d1_, ws1, a1[0]);                                                    \
+    if (p_cnt > 1u) {                                                                       \
+      h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[1] + xk_off_, d0_, d1_); \
+      a0[1] = metal::fma(d0_, ws0, a0[1]);                                                  \
+      a1[1] = metal::fma(d1_, ws1, a1[1]);                                                  \
+      if (p_cnt > 2u) {                                                                     \
+        h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[2] + xk_off_, d0_, d1_); \
+        a0[2] = metal::fma(d0_, ws0, a0[2]);                                                \
+        a1[2] = metal::fma(d1_, ws1, a1[2]);                                                \
+        if (p_cnt > 3u) {                                                                   \
+          h4_dot16_h4_2row_dev((W00_), (W01_), (W02_), (W03_), (W10_), (W11_), (W12_), (W13_), xp[3] + xk_off_, d0_, d1_); \
+          a0[3] = metal::fma(d0_, ws0, a0[3]);                                              \
+          a1[3] = metal::fma(d1_, ws1, a1[3]);                                              \
+          H4_M17_S1RL_N2_DOT16_TAIL(W00_, W01_, W02_, W03_, W10_, W11_, W12_, W13_, xk_off_); \
+        }                                                                                   \
+      }                                                                                     \
+    }                                                                                       \
+  } while (0)
+
+#define H4_M17_S1RL_N1_DOT16(W00_, W01_, W02_, W03_, XK_OFF_)                              \
+  do {                                                                                      \
+    const size_t xk_off_ = (XK_OFF_);                                                       \
+    a0[0] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[0] + xk_off_), ws0, a0[0]); \
+    if (p_cnt > 1u) {                                                                       \
+      a0[1] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[1] + xk_off_), ws0, a0[1]); \
+      if (p_cnt > 2u) {                                                                     \
+        a0[2] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[2] + xk_off_), ws0, a0[2]); \
+        if (p_cnt > 3u) {                                                                   \
+          a0[3] = metal::fma(h4_dot16_h4_dev((W00_), (W01_), (W02_), (W03_), xp[3] + xk_off_), ws0, a0[3]); \
+          H4_M17_S1RL_N1_DOT16_TAIL(W00_, W01_, W02_, W03_, xk_off_);                      \
+        }                                                                                   \
+      }                                                                                     \
+    }                                                                                       \
+  } while (0)
+
+  for (uint p0 = p_lo; p0 < p_hi; p0 += uint(H4_M17_S1_PCHUNK)) {
+    const uint p_cnt = metal::min(uint(H4_M17_S1_PCHUNK), p_hi - p0);
+    const uint id_lane = (lane < p_cnt) ? SORTED_PAIR[p0 + lane] : 0u;
+    const uint r_lane = (IS_STAGE1 != 0) ? (id_lane / uint(K_TOP)) : id_lane;
+
+    const device XT* xp[H4_M17_S1_PCHUNK];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < uint(H4_M17_S1_PCHUNK); ++j) {
+      xp[j] = X_ROT + size_t(simd_shuffle(r_lane, ushort(j))) * size_t(K) + size_t(x_lane_off);
+    }
+
+    float a0[H4_M17_S1_PCHUNK];
+    float a1[H4_M17_S1_PCHUNK];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < uint(H4_M17_S1_PCHUNK); ++j) {
+      a0[j] = 0.0f;
+      a1[j] = 0.0f;
+    }
+
+    if (has_n1) {
+      uint4 pw0_cur = *(const device uint4*)(w_row0 + w_lane_off);
+      uint4 pw1_cur = *(const device uint4*)(w_row1 + w_lane_off);
+      ulong m64_0_cur_l = (lane < 4u) ? ulong(MS[ms_base0 + size_t(lane)]) : 0ul;
+      ulong m64_1_cur_l = (lane < 4u) ? ulong(MS[ms_base1 + size_t(lane)]) : 0ul;
+      float ws0_cur_l = (lane < 4u) ? WS[ms_base0 + size_t(lane)] : 0.0f;
+      float ws1_cur_l = (lane < 4u) ? WS[ms_base1 + size_t(lane)] : 0.0f;
+
+      for (int g0 = 0; g0 < NB4; g0 += 4) {
+        const int g_nxt = g0 + 4;
+        const bool has_nxt = (g_nxt < NB4);
+        uint4 pw0_nxt = uint4(0u);
+        uint4 pw1_nxt = uint4(0u);
+        ulong m64_0_nxt_l = 0ul;
+        ulong m64_1_nxt_l = 0ul;
+        float ws0_nxt_l = 0.0f;
+        float ws1_nxt_l = 0.0f;
+        if (has_nxt) {
+          pw0_nxt = *(const device uint4*)(w_row0 + size_t(g_nxt) * 128u + w_lane_off);
+          pw1_nxt = *(const device uint4*)(w_row1 + size_t(g_nxt) * 128u + w_lane_off);
+          if (lane < 4u) {
+            m64_0_nxt_l = ulong(MS[ms_base0 + size_t(g_nxt) + size_t(lane)]);
+            m64_1_nxt_l = ulong(MS[ms_base1 + size_t(g_nxt) + size_t(lane)]);
+            ws0_nxt_l = WS[ms_base0 + size_t(g_nxt) + size_t(lane)];
+            ws1_nxt_l = WS[ms_base1 + size_t(g_nxt) + size_t(lane)];
+          }
+        }
+
+        const uint m0_lo = simd_shuffle(uint(m64_0_cur_l & 0xFFFFFFFFul), ushort(blk4));
+        const uint m0_hi = simd_shuffle(uint(m64_0_cur_l >> 32), ushort(blk4));
+        const uint m1_lo = simd_shuffle(uint(m64_1_cur_l & 0xFFFFFFFFul), ushort(blk4));
+        const uint m1_hi = simd_shuffle(uint(m64_1_cur_l >> 32), ushort(blk4));
+        const float ws0 = simd_shuffle(ws0_cur_l, ushort(blk4));
+        const float ws1 = simd_shuffle(ws1_cur_l, ushort(blk4));
+        const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
+        const uint m1_w = (chunk32 < 4u) ? m1_lo : m1_hi;
+        const uint m00 = (m0_w >> m_sh) & 0xFu;
+        const uint m10 = (m0_w >> (m_sh + 4u)) & 0xFu;
+        const uint m01 = (m1_w >> m_sh) & 0xFu;
+        const uint m11 = (m1_w >> (m_sh + 4u)) & 0xFu;
+        const size_t gk_off = size_t(g0) * 256u;
+
+        half4 w00, w01, w02, w03;
+        half4 w10, w11, w12, w13;
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw0_cur.xy, m00, lut_pos_lane, w00, w01, w02, w03);
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw1_cur.xy, m01, lut_pos_lane, w10, w11, w12, w13);
+        H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_off);
+
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw0_cur.zw, m10, lut_pos_lane, w00, w01, w02, w03);
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw1_cur.zw, m11, lut_pos_lane, w10, w11, w12, w13);
+        H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_off + 16u);
+
+        pw0_cur = pw0_nxt;
+        pw1_cur = pw1_nxt;
+        m64_0_cur_l = m64_0_nxt_l;
+        m64_1_cur_l = m64_1_nxt_l;
+        ws0_cur_l = ws0_nxt_l;
+        ws1_cur_l = ws1_nxt_l;
+      }
+      if constexpr ((NB & 3) != 0) {
+        constexpr int NB_REM = NB - NB4;
+        const int g_tail = NB4 + int(blk4);
+        const bool live_g = (g_tail < NB);
+        const int g_safe = metal::min(g_tail, NB - 1);
+        const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g_safe) * 128u + size_t(chunk32) * 16u);
+        const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(g_safe) * 128u + size_t(chunk32) * 16u);
+        const ulong m64_0_l = (int(lane) < NB_REM) ? ulong(MS[ms_base0 + size_t(NB4) + size_t(lane)]) : 0ul;
+        const ulong m64_1_l = (int(lane) < NB_REM) ? ulong(MS[ms_base1 + size_t(NB4) + size_t(lane)]) : 0ul;
+        const float ws0_l = (int(lane) < NB_REM) ? WS[ms_base0 + size_t(NB4) + size_t(lane)] : 0.0f;
+        const float ws1_l = (int(lane) < NB_REM) ? WS[ms_base1 + size_t(NB4) + size_t(lane)] : 0.0f;
+        const ushort b_src = ushort(metal::min(int(blk4), NB_REM - 1));
+        const uint m0_lo = simd_shuffle(uint(m64_0_l & 0xFFFFFFFFul), b_src);
+        const uint m0_hi = simd_shuffle(uint(m64_0_l >> 32), b_src);
+        const uint m1_lo = simd_shuffle(uint(m64_1_l & 0xFFFFFFFFul), b_src);
+        const uint m1_hi = simd_shuffle(uint(m64_1_l >> 32), b_src);
+        const float ws0_sh = simd_shuffle(ws0_l, b_src);
+        const float ws1_sh = simd_shuffle(ws1_l, b_src);
+        const float ws0 = live_g ? ws0_sh : 0.0f;
+        const float ws1 = live_g ? ws1_sh : 0.0f;
+        const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
+        const uint m1_w = (chunk32 < 4u) ? m1_lo : m1_hi;
+        const uint m00 = (m0_w >> m_sh) & 0xFu;
+        const uint m10 = (m0_w >> (m_sh + 4u)) & 0xFu;
+        const uint m01 = (m1_w >> m_sh) & 0xFu;
+        const uint m11 = (m1_w >> (m_sh + 4u)) & 0xFu;
+        const size_t gk_tail = size_t(g_safe - int(blk4)) * 256u;
+
+        half4 w00, w01, w02, w03;
+        half4 w10, w11, w12, w13;
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw0.xy, m00, lut_pos_lane, w00, w01, w02, w03);
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw1.xy, m01, lut_pos_lane, w10, w11, w12, w13);
+        if (live_g) {
+          H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail);
+        }
+
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw0.zw, m10, lut_pos_lane, w00, w01, w02, w03);
+        H4_DECODE_U2_REG_LUT_SYM_H4(pw1.zw, m11, lut_pos_lane, w10, w11, w12, w13);
+        if (live_g) {
+          H4_M17_S1RL_N2_DOT16(w00, w01, w02, w03, w10, w11, w12, w13, gk_tail + 16u);
+        }
+      }
+    } else {
+      if constexpr ((N & 1) != 0) {
+        uint4 pw0_cur = *(const device uint4*)(w_row0 + w_lane_off);
+        ulong m64_0_cur_l = (lane < 4u) ? ulong(MS[ms_base0 + size_t(lane)]) : 0ul;
+        float ws0_cur_l = (lane < 4u) ? WS[ms_base0 + size_t(lane)] : 0.0f;
+
+        for (int g0 = 0; g0 < NB4; g0 += 4) {
+          const int g_nxt = g0 + 4;
+          const bool has_nxt = (g_nxt < NB4);
+          uint4 pw0_nxt = uint4(0u);
+          ulong m64_0_nxt_l = 0ul;
+          float ws0_nxt_l = 0.0f;
+          if (has_nxt) {
+            pw0_nxt = *(const device uint4*)(w_row0 + size_t(g_nxt) * 128u + w_lane_off);
+            if (lane < 4u) {
+              m64_0_nxt_l = ulong(MS[ms_base0 + size_t(g_nxt) + size_t(lane)]);
+              ws0_nxt_l = WS[ms_base0 + size_t(g_nxt) + size_t(lane)];
+            }
+          }
+
+          const uint m0_lo = simd_shuffle(uint(m64_0_cur_l & 0xFFFFFFFFul), ushort(blk4));
+          const uint m0_hi = simd_shuffle(uint(m64_0_cur_l >> 32), ushort(blk4));
+          const float ws0 = simd_shuffle(ws0_cur_l, ushort(blk4));
+          const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
+          const uint m00 = (m0_w >> m_sh) & 0xFu;
+          const uint m10 = (m0_w >> (m_sh + 4u)) & 0xFu;
+          const size_t gk_off = size_t(g0) * 256u;
+
+          half4 w00, w01, w02, w03;
+          H4_DECODE_U2_REG_LUT_SYM_H4(pw0_cur.xy, m00, lut_pos_lane, w00, w01, w02, w03);
+          H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_off);
+
+          H4_DECODE_U2_REG_LUT_SYM_H4(pw0_cur.zw, m10, lut_pos_lane, w00, w01, w02, w03);
+          H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_off + 16u);
+
+          pw0_cur = pw0_nxt;
+          m64_0_cur_l = m64_0_nxt_l;
+          ws0_cur_l = ws0_nxt_l;
+        }
+        if constexpr ((NB & 3) != 0) {
+          constexpr int NB_REM = NB - NB4;
+          const int g_tail = NB4 + int(blk4);
+          const bool live_g = (g_tail < NB);
+          const int g_safe = metal::min(g_tail, NB - 1);
+          const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g_safe) * 128u + size_t(chunk32) * 16u);
+          const ulong m64_0_l = (int(lane) < NB_REM) ? ulong(MS[ms_base0 + size_t(NB4) + size_t(lane)]) : 0ul;
+          const float ws0_l = (int(lane) < NB_REM) ? WS[ms_base0 + size_t(NB4) + size_t(lane)] : 0.0f;
+          const ushort b_src = ushort(metal::min(int(blk4), NB_REM - 1));
+          const uint m0_lo = simd_shuffle(uint(m64_0_l & 0xFFFFFFFFul), b_src);
+          const uint m0_hi = simd_shuffle(uint(m64_0_l >> 32), b_src);
+          const float ws0_sh = simd_shuffle(ws0_l, b_src);
+          const float ws0 = live_g ? ws0_sh : 0.0f;
+          const uint m0_w = (chunk32 < 4u) ? m0_lo : m0_hi;
+          const uint m00 = (m0_w >> m_sh) & 0xFu;
+          const uint m10 = (m0_w >> (m_sh + 4u)) & 0xFu;
+          const size_t gk_tail = size_t(g_safe - int(blk4)) * 256u;
+
+          half4 w00, w01, w02, w03;
+          H4_DECODE_U2_REG_LUT_SYM_H4(pw0.xy, m00, lut_pos_lane, w00, w01, w02, w03);
+          if (live_g) {
+            H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail);
+          }
+
+          H4_DECODE_U2_REG_LUT_SYM_H4(pw0.zw, m10, lut_pos_lane, w00, w01, w02, w03);
+          if (live_g) {
+            H4_M17_S1RL_N1_DOT16(w00, w01, w02, w03, gk_tail + 16u);
+          }
+        }
+      }
+    }
+
+    float my_v0 = 0.0f;
+    float my_v1 = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < uint(H4_M17_S1_PCHUNK); ++j) {
+      if (j < p_cnt) {
+        const float tv0 = simd_sum(a0[j]);
+        const float tv1 = has_n1 ? simd_sum(a1[j]) : 0.0f;
+        if (lane == j) {
+          my_v0 = tv0;
+          my_v1 = tv1;
+        }
+      }
+    }
+    if (lane < p_cnt) {
+      if (APPLY_SCORE != 0) {
+        const float sc_ = float(SCORES[id_lane]);
+        my_v0 *= sc_;
+        my_v1 *= sc_;
+      }
+      const size_t out_row = (H4_OUT_SORTED != 0) ? size_t(p0 + lane) : size_t(id_lane);
+      H4_M17_STORE2(Y, out_row * size_t(N) + size_t(n0), my_v0, my_v1, has_n1);
+    }
+  }
+#undef H4_M17_S1RL_N2_DOT16_TAIL
+#undef H4_M17_S1RL_N1_DOT16_TAIL
+#undef H4_M17_S1RL_N2_DOT16
+#undef H4_M17_S1RL_N1_DOT16
+#elif H4_S1_REUSE == 1
   const uint m_sh0 = chunk32 * 8u;
   const uint m_sh1 = m_sh0 + 4u;
+  for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
+    const uint p_cnt = min(4u, p_hi - p0);
+    if (p_cnt == 1u) {
+      const uint id0 = SORTED_PAIR[p0];
+      const uint r0 = (IS_STAGE1 != 0) ? (id0 / uint(K_TOP)) : id0;
+      const device XT* x_ptr0 = X_ROT + size_t(r0) * size_t(K);
+      float a00 = 0.0f;
+      float a01 = 0.0f;
+      if (has_n1) {
+        for (int g0 = 0; g0 < NB4; g0 += 4) {
+          const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
+          const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
+          const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
+          const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(g0) * 128u + w_lane_off);
+          const ulong m64_0 = ulong(MS[g_idx0]);
+          const ulong m64_1 = ulong(MS[g_idx1]);
+          const float ws0 = WS[g_idx0];
+          const float ws1 = WS[g_idx1];
+          const device XT* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
+          float4 x0, x1, x2, x3;
+          h4_load_x16_dev(xp, x0, x1, x2, x3);
+          const float d0_0 = h4_dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+          const float d0_1 = h4_dot16_const_f32_regs(pw1.xy, uint((m64_1 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+          h4_load_x16_dev(xp + 16u, x0, x1, x2, x3);
+          const float d1_0 = h4_dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+          const float d1_1 = h4_dot16_const_f32_regs(pw1.zw, uint((m64_1 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+          a00 = metal::fma(d0_0 + d1_0, ws0, a00);
+          a01 = metal::fma(d0_1 + d1_1, ws1, a01);
+        }
+        if constexpr ((NB & 3) != 0) {
+          const int g_tail = NB4 + int(blk4);
+          if (g_tail < NB) {
+            const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
+            const uint4 pw1 = *(const device uint4*)(w_row1 + size_t(NB4) * 128u + w_lane_off);
+            const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
+            const ulong m64_1 = ulong(MS[ms_base1 + size_t(g_tail)]);
+            const float ws0 = WS[ms_base0 + size_t(g_tail)];
+            const float ws1 = WS[ms_base1 + size_t(g_tail)];
+            const device XT* xp = x_ptr0 + size_t(NB4) * 256u + x_lane_off;
+            float4 x0, x1, x2, x3;
+            h4_load_x16_dev(xp, x0, x1, x2, x3);
+            const float d0_0 = h4_dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+            const float d0_1 = h4_dot16_const_f32_regs(pw1.xy, uint((m64_1 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+            h4_load_x16_dev(xp + 16u, x0, x1, x2, x3);
+            const float d1_0 = h4_dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+            const float d1_1 = h4_dot16_const_f32_regs(pw1.zw, uint((m64_1 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+            a00 = metal::fma(d0_0 + d1_0, ws0, a00);
+            a01 = metal::fma(d0_1 + d1_1, ws1, a01);
+          }
+        }
+      } else {
+        for (int g0 = 0; g0 < NB4; g0 += 4) {
+          const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
+          const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(g0) * 128u + w_lane_off);
+          const ulong m64_0 = ulong(MS[g_idx0]);
+          const float ws0 = WS[g_idx0];
+          const device XT* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
+          float4 x0, x1, x2, x3;
+          h4_load_x16_dev(xp, x0, x1, x2, x3);
+          const float d0_0 = h4_dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+          h4_load_x16_dev(xp + 16u, x0, x1, x2, x3);
+          const float d1_0 = h4_dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+          a00 = metal::fma(d0_0 + d1_0, ws0, a00);
+        }
+        if constexpr ((NB & 3) != 0) {
+          const int g_tail = NB4 + int(blk4);
+          if (g_tail < NB) {
+            const uint4 pw0 = *(const device uint4*)(w_row0 + size_t(NB4) * 128u + w_lane_off);
+            const ulong m64_0 = ulong(MS[ms_base0 + size_t(g_tail)]);
+            const float ws0 = WS[ms_base0 + size_t(g_tail)];
+            const device XT* xp = x_ptr0 + size_t(NB4) * 256u + x_lane_off;
+            float4 x0, x1, x2, x3;
+            h4_load_x16_dev(xp, x0, x1, x2, x3);
+            const float d0_0 = h4_dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+            h4_load_x16_dev(xp + 16u, x0, x1, x2, x3);
+            const float d1_0 = h4_dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+            a00 = metal::fma(d0_0 + d1_0, ws0, a00);
+          }
+        }
+      }
+      float t00 = simd_sum(a00);
+      float t01 = has_n1 ? simd_sum(a01) : 0.0f;
+      if (lane == 0u) {
+        if (APPLY_SCORE != 0) {
+          const float s0 = float(SCORES[id0]);
+          t00 *= s0;
+          t01 *= s0;
+        }
+        const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+        Y[y0] = T(t00);
+        if (has_n1) Y[y0 + 1u] = T(t01);
+      }
+    } else {
+      const uint r0 = (IS_STAGE1 != 0) ? (SORTED_PAIR[p0] / uint(K_TOP)) : SORTED_PAIR[p0];
+      const uint r1 = (IS_STAGE1 != 0) ? (SORTED_PAIR[p0 + 1u] / uint(K_TOP)) : SORTED_PAIR[p0 + 1u];
+      const uint r2 = (p_cnt > 2u) ? ((IS_STAGE1 != 0) ? (SORTED_PAIR[p0 + 2u] / uint(K_TOP)) : SORTED_PAIR[p0 + 2u]) : 0u;
+      const uint r3 = (p_cnt > 3u) ? ((IS_STAGE1 != 0) ? (SORTED_PAIR[p0 + 3u] / uint(K_TOP)) : SORTED_PAIR[p0 + 3u]) : 0u;
 
+      float a00 = 0.0f, a01 = 0.0f;
+      float a10 = 0.0f, a11 = 0.0f;
+      float a20 = 0.0f, a21 = 0.0f;
+      float a30 = 0.0f, a31 = 0.0f;
+
+#define H4_M17_S1R_N2_WORD(W0_, W1_, M0_, M1_, XBASE_)                                        \
+      do {                                                                                    \
+        float4 w0_a_, w0_b_, w1_a_, w1_b_;                                                    \
+        h4_decode8_const_f32((W0_), (M0_), w0_a_, w0_b_);                                     \
+        h4_decode8_const_f32((W1_), (M1_), w1_a_, w1_b_);                                     \
+        float4 xa_, xb_;                                                                      \
+        h4_load_x8_dev((XBASE_) + size_t(r0) * size_t(K), xa_, xb_);                          \
+        a00 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a00);                \
+        a01 = metal::fma(h4_dot8_wregs_f32(w1_a_, w1_b_, xa_, xb_), ws1, a01);                \
+        h4_load_x8_dev((XBASE_) + size_t(r1) * size_t(K), xa_, xb_);                          \
+        a10 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a10);                \
+        a11 = metal::fma(h4_dot8_wregs_f32(w1_a_, w1_b_, xa_, xb_), ws1, a11);                \
+        if (p_cnt > 2u) {                                                                     \
+          h4_load_x8_dev((XBASE_) + size_t(r2) * size_t(K), xa_, xb_);                        \
+          a20 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a20);              \
+          a21 = metal::fma(h4_dot8_wregs_f32(w1_a_, w1_b_, xa_, xb_), ws1, a21);              \
+        }                                                                                     \
+        if (p_cnt > 3u) {                                                                     \
+          h4_load_x8_dev((XBASE_) + size_t(r3) * size_t(K), xa_, xb_);                        \
+          a30 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a30);              \
+          a31 = metal::fma(h4_dot8_wregs_f32(w1_a_, w1_b_, xa_, xb_), ws1, a31);              \
+        }                                                                                     \
+      } while (0)
+#define H4_M17_S1R_N2_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                     \
+      do {                                                                                    \
+        const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);        \
+        const uint4 pw1 = *(const device uint4*)(w_row1 + (W_BYTE_OFF_) + w_lane_off);        \
+        const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                                  \
+        const ulong m64_1 = ulong(MS[ms_base1 + (MS_OFF_)]);                                  \
+        const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
+        const float ws1 = WS[ms_base1 + (MS_OFF_)];                                           \
+        const uint m_pack = uint((m64_0 >> m_sh0) & 0xFul)                                    \
+                          | (uint((m64_1 >> m_sh0) & 0xFul) << 8)                             \
+                          | (uint((m64_0 >> m_sh1) & 0xFul) << 16)                            \
+                          | (uint((m64_1 >> m_sh1) & 0xFul) << 24);                           \
+        const device XT* x_base = X_ROT + (XK_OFF_) + size_t(x_lane_off);                     \
+        H4_M17_S1R_N2_WORD(pw0.x, pw1.x, m_pack & 0xFu, (m_pack >> 8) & 0xFu, x_base);        \
+        H4_M17_S1R_N2_WORD(pw0.y, pw1.y, m_pack & 0xFu, (m_pack >> 8) & 0xFu, x_base + 8u);   \
+        H4_M17_S1R_N2_WORD(pw0.z, pw1.z, (m_pack >> 16) & 0xFu, m_pack >> 24, x_base + 16u);  \
+        H4_M17_S1R_N2_WORD(pw0.w, pw1.w, (m_pack >> 16) & 0xFu, m_pack >> 24, x_base + 24u);  \
+      } while (0)
+#define H4_M17_S1R_N1_WORD(W0_, M0_, XBASE_)                                                  \
+      do {                                                                                    \
+        float4 w0_a_, w0_b_;                                                                  \
+        h4_decode8_const_f32((W0_), (M0_), w0_a_, w0_b_);                                     \
+        float4 xa_, xb_;                                                                      \
+        h4_load_x8_dev((XBASE_) + size_t(r0) * size_t(K), xa_, xb_);                          \
+        a00 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a00);                \
+        h4_load_x8_dev((XBASE_) + size_t(r1) * size_t(K), xa_, xb_);                          \
+        a10 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a10);                \
+        if (p_cnt > 2u) {                                                                     \
+          h4_load_x8_dev((XBASE_) + size_t(r2) * size_t(K), xa_, xb_);                        \
+          a20 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a20);              \
+        }                                                                                     \
+        if (p_cnt > 3u) {                                                                     \
+          h4_load_x8_dev((XBASE_) + size_t(r3) * size_t(K), xa_, xb_);                        \
+          a30 = metal::fma(h4_dot8_wregs_f32(w0_a_, w0_b_, xa_, xb_), ws0, a30);              \
+        }                                                                                     \
+      } while (0)
+#define H4_M17_S1R_N1_STEP(W_BYTE_OFF_, MS_OFF_, XK_OFF_)                                     \
+      do {                                                                                    \
+        const uint4 pw0 = *(const device uint4*)(w_row0 + (W_BYTE_OFF_) + w_lane_off);        \
+        const ulong m64_0 = ulong(MS[ms_base0 + (MS_OFF_)]);                                  \
+        const float ws0 = WS[ms_base0 + (MS_OFF_)];                                           \
+        const uint m00 = uint((m64_0 >> m_sh0) & 0xFul);                                      \
+        const uint m10 = uint((m64_0 >> m_sh1) & 0xFul);                                      \
+        const device XT* x_base = X_ROT + (XK_OFF_) + size_t(x_lane_off);                     \
+        H4_M17_S1R_N1_WORD(pw0.x, m00, x_base);                                               \
+        H4_M17_S1R_N1_WORD(pw0.y, m00, x_base + 8u);                                          \
+        H4_M17_S1R_N1_WORD(pw0.z, m10, x_base + 16u);                                         \
+        H4_M17_S1R_N1_WORD(pw0.w, m10, x_base + 24u);                                         \
+      } while (0)
+
+      if (has_n1) {
+        for (int g0 = 0; g0 < NB4; g0 += 4) {
+          H4_M17_S1R_N2_STEP(size_t(g0) * 128u, size_t(g0) + size_t(blk4), size_t(g0) * 256u);
+        }
+        if constexpr ((NB & 3) != 0) {
+          const int g_tail = NB4 + int(blk4);
+          if (g_tail < NB) {
+            H4_M17_S1R_N2_STEP(size_t(NB4) * 128u, size_t(g_tail), size_t(NB4) * 256u);
+          }
+        }
+      } else {
+        for (int g0 = 0; g0 < NB4; g0 += 4) {
+          H4_M17_S1R_N1_STEP(size_t(g0) * 128u, size_t(g0) + size_t(blk4), size_t(g0) * 256u);
+        }
+        if constexpr ((NB & 3) != 0) {
+          const int g_tail = NB4 + int(blk4);
+          if (g_tail < NB) {
+            H4_M17_S1R_N1_STEP(size_t(NB4) * 128u, size_t(g_tail), size_t(NB4) * 256u);
+          }
+        }
+      }
+#undef H4_M17_S1R_N2_WORD
+#undef H4_M17_S1R_N2_STEP
+#undef H4_M17_S1R_N1_WORD
+#undef H4_M17_S1R_N1_STEP
+
+      float t00 = simd_sum(a00);
+      float t01 = has_n1 ? simd_sum(a01) : 0.0f;
+      float t10 = simd_sum(a10);
+      float t11 = has_n1 ? simd_sum(a11) : 0.0f;
+      float t20 = (p_cnt > 2u) ? simd_sum(a20) : 0.0f;
+      float t21 = (p_cnt > 2u && has_n1) ? simd_sum(a21) : 0.0f;
+      float t30 = (p_cnt > 3u) ? simd_sum(a30) : 0.0f;
+      float t31 = (p_cnt > 3u && has_n1) ? simd_sum(a31) : 0.0f;
+      if (lane == 0u) {
+        const uint id0 = SORTED_PAIR[p0];
+        const uint id1 = SORTED_PAIR[p0 + 1u];
+        const uint id2 = (p_cnt > 2u) ? SORTED_PAIR[p0 + 2u] : id0;
+        const uint id3 = (p_cnt > 3u) ? SORTED_PAIR[p0 + 3u] : id0;
+        if (APPLY_SCORE != 0) {
+          const float s0 = float(SCORES[id0]); t00 *= s0; t01 *= s0;
+          const float s1 = float(SCORES[id1]); t10 *= s1; t11 *= s1;
+          if (p_cnt > 2u) { const float s2 = float(SCORES[id2]); t20 *= s2; t21 *= s2; }
+          if (p_cnt > 3u) { const float s3 = float(SCORES[id3]); t30 *= s3; t31 *= s3; }
+        }
+        const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+        Y[y0] = T(t00);
+        if (has_n1) Y[y0 + 1u] = T(t01);
+        const size_t y1 = size_t(id1) * size_t(N) + size_t(n0);
+        Y[y1] = T(t10);
+        if (has_n1) Y[y1 + 1u] = T(t11);
+        if (p_cnt > 2u) {
+          const size_t y2 = size_t(id2) * size_t(N) + size_t(n0);
+          Y[y2] = T(t20);
+          if (has_n1) Y[y2 + 1u] = T(t21);
+        }
+        if (p_cnt > 3u) {
+          const size_t y3 = size_t(id3) * size_t(N) + size_t(n0);
+          Y[y3] = T(t30);
+          if (has_n1) Y[y3 + 1u] = T(t31);
+        }
+      }
+    }
+  }
+#else
+  const uint m_sh0 = chunk32 * 8u;
+  const uint m_sh1 = m_sh0 + 4u;
   if (p_lo + 1u == p_hi) {
     const uint id0 = SORTED_PAIR[p_lo];
     const uint r0 = (IS_STAGE1 != 0) ? (id0 / uint(K_TOP)) : id0;
@@ -5305,6 +6077,7 @@ if constexpr (NB >= 4) {
       }
     }
   }
+#endif
 } else {
   const uint half_sg = lane >> 4;
   const uint sub = lane & 15u;
@@ -5370,6 +6143,7 @@ if constexpr (NB >= 4) {
   }
 }
 }
+#undef H4_M17_STORE2
 
 #elif HINT4_MOE_MODE == 18
 
@@ -6029,12 +6803,450 @@ for (uint base = 0u; base < n_tiles; base += 256u) {
 
 if (tid == 0u) QCOUNT[0] = out_base;
 
+#elif HINT4_MOE_MODE == 21
+
+static_assert(HINT4_N_LUT == 16 && GROUP_SIZE == 16, "HINT4_MOE_MODE 21 requires HINT4_N_LUT == 16 and GROUP_SIZE == 16");
+static_assert(K >= 256 && (K % 256) == 0, "HINT4_MOE_MODE 21 requires K % 256 == 0");
+static_assert(INTER >= 256 && (INTER % 256) == 0, "HINT4_MOE_MODE 21 requires INTER % 256 == 0");
+
+const uint u = threadgroup_position_in_grid.z;
+if (u >= NUM_ACTIVE[0]) return;
+
+const uint h = threadgroup_position_in_grid.y;
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+
+const uint ex = ACTIVE_EXP[u];
+const uint p_lo = EXP_OFF[u];
+const uint p_hi = EXP_OFF[u + 1u];
+
+const uint lut_neg_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + (lane & 1u)];
+const uint lut_pos_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + 2u + (lane & 1u)];
+
+threadgroup float sw_tg[8][256] __attribute__((aligned(16)));
+
+constexpr int NB = K / 256;
+constexpr int NB4 = NB & ~3;
+const uint blk4 = lane >> 3;
+const uint chunk32 = lane & 7u;
+const uint w_lane_off = blk4 * 128u + chunk32 * 16u;
+const uint x_lane_off = blk4 * 256u + chunk32 * 32u;
+const uint m_sh = (chunk32 & 3u) * 8u;
+const size_t ex_row_base = size_t(ex) * size_t(2 * INTER);
+const uint h_col0 = h * 256u;
+
+#define H4_M21_DOT16_PAIR(WQ_G_, WQ_U_, K_OFF_)                                                              \
+  do {                                                                                                       \
+    float dg_, du_;                                                                                          \
+    h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[0]) * size_t(K) + (K_OFF_), dg_, du_); \
+    g_acc0 = metal::fma(dg_, ws_g, g_acc0);                                                                  \
+    u_acc0 = metal::fma(du_, ws_u, u_acc0);                                                                  \
+    if (p_chunk > 1u) {                                                                                      \
+      h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[1]) * size_t(K) + (K_OFF_), dg_, du_); \
+      g_acc1 = metal::fma(dg_, ws_g, g_acc1);                                                                \
+      u_acc1 = metal::fma(du_, ws_u, u_acc1);                                                                \
+      if (p_chunk > 2u) {                                                                                    \
+        h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[2]) * size_t(K) + (K_OFF_), dg_, du_); \
+        g_acc2 = metal::fma(dg_, ws_g, g_acc2);                                                              \
+        u_acc2 = metal::fma(du_, ws_u, u_acc2);                                                              \
+        if (p_chunk > 3u) {                                                                                  \
+          h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[3]) * size_t(K) + (K_OFF_), dg_, du_); \
+          g_acc3 = metal::fma(dg_, ws_g, g_acc3);                                                            \
+          u_acc3 = metal::fma(du_, ws_u, u_acc3);                                                            \
+          if (p_chunk > 4u) {                                                                                \
+            h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[4]) * size_t(K) + (K_OFF_), dg_, du_); \
+            g_acc4 = metal::fma(dg_, ws_g, g_acc4);                                                          \
+            u_acc4 = metal::fma(du_, ws_u, u_acc4);                                                          \
+            if (p_chunk > 5u) {                                                                              \
+              h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[5]) * size_t(K) + (K_OFF_), dg_, du_); \
+              g_acc5 = metal::fma(dg_, ws_g, g_acc5);                                                        \
+              u_acc5 = metal::fma(du_, ws_u, u_acc5);                                                        \
+              if (p_chunk > 6u) {                                                                            \
+                h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[6]) * size_t(K) + (K_OFF_), dg_, du_); \
+                g_acc6 = metal::fma(dg_, ws_g, g_acc6);                                                      \
+                u_acc6 = metal::fma(du_, ws_u, u_acc6);                                                      \
+                if (p_chunk > 7u) {                                                                          \
+                  h4_dot16_i8_2row_lowreg_dev((WQ_G_), (WQ_U_), X_ROT + size_t(xrow[7]) * size_t(K) + (K_OFF_), dg_, du_); \
+                  g_acc7 = metal::fma(dg_, ws_g, g_acc7);                                                    \
+                  u_acc7 = metal::fma(du_, ws_u, u_acc7);                                                    \
+                }                                                                                            \
+              }                                                                                              \
+            }                                                                                                \
+          }                                                                                                  \
+        }                                                                                                    \
+      }                                                                                                      \
+    }                                                                                                        \
+  } while (0)
+
+for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
+  if (p0 > p_lo) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint p_chunk = metal::min(8u, p_hi - p0);
+  const uint xrow_lane = (lane < p_chunk) ? (SORTED_PAIR[p0 + lane] / uint(K_TOP)) : 0u;
+  uint xrow[8];
+#pragma clang loop unroll(full)
+  for (uint j = 0u; j < 8u; ++j) {
+    xrow[j] = simd_shuffle(xrow_lane, ushort(j));
+  }
+
+  for (int r = 0; r < 32; ++r) {
+    const uint col_local = uint(r) * 8u + sgid;
+    const size_t row_g = ex_row_base + size_t(h_col0 + col_local);
+    const size_t row_u = row_g + size_t(INTER);
+    const device uchar* wg_ptr = W + row_g * size_t(K / 2);
+    const device uchar* wu_ptr = W + row_u * size_t(K / 2);
+    const size_t ms_g_base = row_g * size_t(NB);
+    const size_t ms_u_base = row_u * size_t(NB);
+
+    float g_acc0 = 0.0f, u_acc0 = 0.0f;
+    float g_acc1 = 0.0f, u_acc1 = 0.0f;
+    float g_acc2 = 0.0f, u_acc2 = 0.0f;
+    float g_acc3 = 0.0f, u_acc3 = 0.0f;
+    float g_acc4 = 0.0f, u_acc4 = 0.0f;
+    float g_acc5 = 0.0f, u_acc5 = 0.0f;
+    float g_acc6 = 0.0f, u_acc6 = 0.0f;
+    float g_acc7 = 0.0f, u_acc7 = 0.0f;
+
+    for (int g0 = 0; g0 < NB4; g0 += 4) {
+      const uint4 pw_g = *(const device uint4*)(wg_ptr + size_t(g0) * 128u + w_lane_off);
+      const uint4 pw_u = *(const device uint4*)(wu_ptr + size_t(g0) * 128u + w_lane_off);
+      const ulong mg64_l = (lane < 4u) ? ulong(MS[ms_g_base + size_t(g0) + size_t(lane)]) : 0ul;
+      const ulong mu64_l = (lane < 4u) ? ulong(MS[ms_u_base + size_t(g0) + size_t(lane)]) : 0ul;
+      const float ws_g_l = (lane < 4u) ? WS[ms_g_base + size_t(g0) + size_t(lane)] : 0.0f;
+      const float ws_u_l = (lane < 4u) ? WS[ms_u_base + size_t(g0) + size_t(lane)] : 0.0f;
+      const uint mg_lo = simd_shuffle(uint(mg64_l & 0xFFFFFFFFul), ushort(blk4));
+      const uint mg_hi = simd_shuffle(uint(mg64_l >> 32), ushort(blk4));
+      const uint mu_lo = simd_shuffle(uint(mu64_l & 0xFFFFFFFFul), ushort(blk4));
+      const uint mu_hi = simd_shuffle(uint(mu64_l >> 32), ushort(blk4));
+      const float ws_g = simd_shuffle(ws_g_l, ushort(blk4));
+      const float ws_u = simd_shuffle(ws_u_l, ushort(blk4));
+      const uint mg_w = (chunk32 < 4u) ? mg_lo : mg_hi;
+      const uint mu_w = (chunk32 < 4u) ? mu_lo : mu_hi;
+      const uint mg0 = (mg_w >> m_sh) & 0xFu;
+      const uint mg1 = (mg_w >> (m_sh + 4u)) & 0xFu;
+      const uint mu0 = (mu_w >> m_sh) & 0xFu;
+      const uint mu1 = (mu_w >> (m_sh + 4u)) & 0xFu;
+      const size_t xk = size_t(g0) * 256u + size_t(x_lane_off);
+
+      uint4 wqg, wqu;
+      H4_DECODE_U2_REG_LUT(pw_g.xy, mg0, lut_neg_lane, lut_pos_lane, wqg);
+      H4_DECODE_U2_REG_LUT(pw_u.xy, mu0, lut_neg_lane, lut_pos_lane, wqu);
+      H4_M21_DOT16_PAIR(wqg, wqu, xk);
+
+      H4_DECODE_U2_REG_LUT(pw_g.zw, mg1, lut_neg_lane, lut_pos_lane, wqg);
+      H4_DECODE_U2_REG_LUT(pw_u.zw, mu1, lut_neg_lane, lut_pos_lane, wqu);
+      H4_M21_DOT16_PAIR(wqg, wqu, xk + 16u);
+    }
+
+    if constexpr ((NB & 3) != 0) {
+      constexpr int NB_REM = NB - NB4;
+      const int g_tail = NB4 + int(blk4);
+      const bool live_g = (g_tail < NB);
+      const int g_safe = metal::min(g_tail, NB - 1);
+      const uint4 pw_g = *(const device uint4*)(wg_ptr + size_t(g_safe) * 128u + size_t(chunk32) * 16u);
+      const uint4 pw_u = *(const device uint4*)(wu_ptr + size_t(g_safe) * 128u + size_t(chunk32) * 16u);
+      const ulong mg64_l = (int(lane) < NB_REM) ? ulong(MS[ms_g_base + size_t(NB4) + size_t(lane)]) : 0ul;
+      const ulong mu64_l = (int(lane) < NB_REM) ? ulong(MS[ms_u_base + size_t(NB4) + size_t(lane)]) : 0ul;
+      const float ws_g_l = (int(lane) < NB_REM) ? WS[ms_g_base + size_t(NB4) + size_t(lane)] : 0.0f;
+      const float ws_u_l = (int(lane) < NB_REM) ? WS[ms_u_base + size_t(NB4) + size_t(lane)] : 0.0f;
+      const ushort b_src = ushort(metal::min(int(blk4), NB_REM - 1));
+      const uint mg_lo = simd_shuffle(uint(mg64_l & 0xFFFFFFFFul), b_src);
+      const uint mg_hi = simd_shuffle(uint(mg64_l >> 32), b_src);
+      const uint mu_lo = simd_shuffle(uint(mu64_l & 0xFFFFFFFFul), b_src);
+      const uint mu_hi = simd_shuffle(uint(mu64_l >> 32), b_src);
+      const float ws_g_sh = simd_shuffle(ws_g_l, b_src);
+      const float ws_u_sh = simd_shuffle(ws_u_l, b_src);
+      const float ws_g = live_g ? ws_g_sh : 0.0f;
+      const float ws_u = live_g ? ws_u_sh : 0.0f;
+      const uint mg_w = (chunk32 < 4u) ? mg_lo : mg_hi;
+      const uint mu_w = (chunk32 < 4u) ? mu_lo : mu_hi;
+      const uint mg0 = (mg_w >> m_sh) & 0xFu;
+      const uint mg1 = (mg_w >> (m_sh + 4u)) & 0xFu;
+      const uint mu0 = (mu_w >> m_sh) & 0xFu;
+      const uint mu1 = (mu_w >> (m_sh + 4u)) & 0xFu;
+      const size_t xk = size_t(g_safe) * 256u + size_t(chunk32) * 32u;
+
+      uint4 wqg, wqu;
+      H4_DECODE_U2_REG_LUT(pw_g.xy, mg0, lut_neg_lane, lut_pos_lane, wqg);
+      H4_DECODE_U2_REG_LUT(pw_u.xy, mu0, lut_neg_lane, lut_pos_lane, wqu);
+      if (live_g) {
+        H4_M21_DOT16_PAIR(wqg, wqu, xk);
+      }
+
+      H4_DECODE_U2_REG_LUT(pw_g.zw, mg1, lut_neg_lane, lut_pos_lane, wqg);
+      H4_DECODE_U2_REG_LUT(pw_u.zw, mu1, lut_neg_lane, lut_pos_lane, wqu);
+      if (live_g) {
+        H4_M21_DOT16_PAIR(wqg, wqu, xk + 16u);
+      }
+    }
+
+    float g_lane = 0.0f;
+    float u_lane = 0.0f;
+    {
+      const float gt = simd_sum(g_acc0);
+      const float ut = simd_sum(u_acc0);
+      if (lane == 0u) { g_lane = gt; u_lane = ut; }
+    }
+    if (p_chunk > 1u) {
+      {
+        const float gt = simd_sum(g_acc1);
+        const float ut = simd_sum(u_acc1);
+        if (lane == 1u) { g_lane = gt; u_lane = ut; }
+      }
+      if (p_chunk > 2u) {
+        {
+          const float gt = simd_sum(g_acc2);
+          const float ut = simd_sum(u_acc2);
+          if (lane == 2u) { g_lane = gt; u_lane = ut; }
+        }
+        if (p_chunk > 3u) {
+          {
+            const float gt = simd_sum(g_acc3);
+            const float ut = simd_sum(u_acc3);
+            if (lane == 3u) { g_lane = gt; u_lane = ut; }
+          }
+          if (p_chunk > 4u) {
+            {
+              const float gt = simd_sum(g_acc4);
+              const float ut = simd_sum(u_acc4);
+              if (lane == 4u) { g_lane = gt; u_lane = ut; }
+            }
+            if (p_chunk > 5u) {
+              {
+                const float gt = simd_sum(g_acc5);
+                const float ut = simd_sum(u_acc5);
+                if (lane == 5u) { g_lane = gt; u_lane = ut; }
+              }
+              if (p_chunk > 6u) {
+                {
+                  const float gt = simd_sum(g_acc6);
+                  const float ut = simd_sum(u_acc6);
+                  if (lane == 6u) { g_lane = gt; u_lane = ut; }
+                }
+                if (p_chunk > 7u) {
+                  const float gt = simd_sum(g_acc7);
+                  const float ut = simd_sum(u_acc7);
+                  if (lane == 7u) { g_lane = gt; u_lane = ut; }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (lane < p_chunk) {
+      sw_tg[lane][col_local] = (g_lane / (1.0f + metal::exp(-g_lane))) * u_lane;
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sgid < p_chunk) {
+    const uint k0 = h_col0 + lane * 8u;
+    const uint smask = tnx_sign_mask8(k0);
+    float rv[8];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+      const float swv = sw_tg[sgid][lane * 8u + uint(i)];
+      rv[i] = (((smask >> i) & 1u) != 0u) ? -swv : swv;
+    }
+    TNX_FWHT256(rv, 0, lane);
+    const size_t out_off = size_t(p0 + sgid) * size_t(INTER) + size_t(k0);
+    if constexpr (sizeof(OT) == 2) {
+      const vec<OT, 4> o0 = vec<OT, 4>(OT(rv[0]), OT(rv[1]), OT(rv[2]), OT(rv[3]));
+      const vec<OT, 4> o1 = vec<OT, 4>(OT(rv[4]), OT(rv[5]), OT(rv[6]), OT(rv[7]));
+      *(device uint4*)(ACT_ROT_SORTED + out_off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    } else {
+      *(device vec<OT, 4>*)(ACT_ROT_SORTED + out_off) = vec<OT, 4>(OT(rv[0]), OT(rv[1]), OT(rv[2]), OT(rv[3]));
+      *(device vec<OT, 4>*)(ACT_ROT_SORTED + out_off + 4u) = vec<OT, 4>(OT(rv[4]), OT(rv[5]), OT(rv[6]), OT(rv[7]));
+    }
+  }
+}
+#undef H4_M21_DOT16_PAIR
+
+#elif HINT4_MOE_MODE == 22
+
+static_assert(HINT4_N_LUT == 16 && GROUP_SIZE == 16, "HINT4_MOE_MODE 22 requires HINT4_N_LUT == 16 and GROUP_SIZE == 16");
+static_assert(K == 512, "HINT4_MOE_MODE 22 requires K == 512");
+
+const uint u = threadgroup_position_in_grid.z;
+if (u >= NUM_ACTIVE[0]) return;
+const int n0 = int(threadgroup_position_in_grid.y) * 64;
+if (n0 >= N) return;
+
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = sgid * 32u + lane;
+
+const uint ex = ACTIVE_EXP[u];
+const uint p_lo = EXP_OFF[u];
+const uint p_hi = EXP_OFF[u + 1u];
+
+const uint lut_neg_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + (lane & 1u)];
+const uint lut_pos_lane = ((const constant uint*)HINT4_LUT_G16)[(lane >> 1) * 4u + 2u + (lane & 1u)];
+
+constexpr uint P_CHUNK_MAX = (sizeof(AT) == 2) ? 8u : 4u;
+threadgroup AT x_tg[P_CHUNK_MAX][512] __attribute__((aligned(16)));
+
+const uint half_sg = lane >> 4;
+const uint sub16 = lane & 15u;
+const uint g = sub16 >> 3;
+const uint chunk32 = sub16 & 7u;
+const uint w_off = sub16 * 16u;
+const uint x_off = sub16 * 32u;
+const ushort ms_src_lane = ushort((half_sg << 4) | g);
+const uint m_sh = (chunk32 & 3u) * 8u;
+
+#define H4_M22_DOT_J(J_)                                                                \
+  do {                                                                                  \
+    const threadgroup AT* xp_ = &x_tg[(J_)][x_off];                                     \
+    const float d0_ = h4_dot16_i8_lowreg_tg(wq0, xp_);                                  \
+    const float d1_ = h4_dot16_i8_lowreg_tg(wq1, xp_ + 16u);                            \
+    float v_ = (d0_ + d1_) * ws;                                                        \
+    v_ += simd_shuffle_xor(v_, ushort(8));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(4));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(2));                                              \
+    v_ += simd_shuffle_xor(v_, ushort(1));                                              \
+    if (sub16 == uint(J_)) my_val = v_;                                                 \
+  } while (0)
+
+for (uint p0 = p_lo; p0 < p_hi; p0 += P_CHUNK_MAX) {
+  if (p0 > p_lo) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint p_chunk = metal::min(P_CHUNK_MAX, p_hi - p0);
+
+  if constexpr (sizeof(AT) == 2) {
+    const uint r_load0 = tid >> 6;
+    const uint v_load = tid & 63u;
+    if (r_load0 < p_chunk) {
+      ((threadgroup uint4*)x_tg)[r_load0 * 64u + v_load] =
+          ((const device uint4*)(ACT_ROT_SORTED + size_t(p0 + r_load0) * 512u))[v_load];
+    }
+    if (p_chunk > 4u) {
+      const uint r_load1 = r_load0 + 4u;
+      if (r_load1 < p_chunk) {
+        ((threadgroup uint4*)x_tg)[r_load1 * 64u + v_load] =
+            ((const device uint4*)(ACT_ROT_SORTED + size_t(p0 + r_load1) * 512u))[v_load];
+      }
+    }
+  } else {
+    const uint r_load0 = tid >> 7;
+    const uint v_load = tid & 127u;
+    if (r_load0 < p_chunk) {
+      ((threadgroup float4*)x_tg)[r_load0 * 128u + v_load] =
+          ((const device float4*)(ACT_ROT_SORTED + size_t(p0 + r_load0) * 512u))[v_load];
+    }
+    if (p_chunk > 2u) {
+      const uint r_load1 = r_load0 + 2u;
+      if (r_load1 < p_chunk) {
+        ((threadgroup float4*)x_tg)[r_load1 * 128u + v_load] =
+            ((const device float4*)(ACT_ROT_SORTED + size_t(p0 + r_load1) * 512u))[v_load];
+      }
+    }
+  }
+
+  const uint id_sub = (sub16 < p_chunk) ? SORTED_PAIR[p0 + sub16] : 0u;
+  const uint tok_sub = id_sub / uint(K_TOP);
+  const float sc_sub = (sub16 < p_chunk) ? float(SCORES[id_sub]) : 0.0f;
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int row_n0 = n0 + int(sgid) * 8 + int(half_sg);
+  const size_t row_idx0 = size_t(ex) * size_t(N) + size_t(metal::min(row_n0, N - 1));
+  uint4 pw_cur = *(const device uint4*)(W + row_idx0 * 256u + w_off);
+  ulong m64_cur = (sub16 < 2u) ? ulong(MS[row_idx0 * 2u + size_t(sub16)]) : 0ul;
+  float ws_cur = (sub16 < 2u) ? WS[row_idx0 * 2u + size_t(sub16)] : 0.0f;
+
+  #pragma clang loop unroll(full)
+  for (int r_pair = 0; r_pair < 4; ++r_pair) {
+    const int row_n = row_n0 + r_pair * 2;
+    const bool active_row = (row_n < N);
+
+    uint4 pw_nxt = uint4(0u);
+    ulong m64_nxt = 0ul;
+    float ws_nxt = 0.0f;
+    if (r_pair < 3) {
+      const size_t row_idx_nxt = size_t(ex) * size_t(N) + size_t(metal::min(row_n + 2, N - 1));
+      pw_nxt = *(const device uint4*)(W + row_idx_nxt * 256u + w_off);
+      if (sub16 < 2u) {
+        m64_nxt = ulong(MS[row_idx_nxt * 2u + size_t(sub16)]);
+        ws_nxt = WS[row_idx_nxt * 2u + size_t(sub16)];
+      }
+    }
+
+    const uint m_lo = simd_shuffle(uint(m64_cur & 0xFFFFFFFFul), ms_src_lane);
+    const uint m_hi = simd_shuffle(uint(m64_cur >> 32), ms_src_lane);
+    const float ws = simd_shuffle(ws_cur, ms_src_lane);
+    const uint m_w = (chunk32 < 4u) ? m_lo : m_hi;
+    const uint m0 = (m_w >> m_sh) & 0xFu;
+    const uint m1 = (m_w >> (m_sh + 4u)) & 0xFu;
+
+    uint4 wq0, wq1;
+    H4_DECODE_U2_REG_LUT(pw_cur.xy, m0, lut_neg_lane, lut_pos_lane, wq0);
+    H4_DECODE_U2_REG_LUT(pw_cur.zw, m1, lut_neg_lane, lut_pos_lane, wq1);
+
+    float my_val = 0.0f;
+    H4_M22_DOT_J(0);
+    if (p_chunk > 1u) {
+      H4_M22_DOT_J(1);
+      if (p_chunk > 2u) {
+        H4_M22_DOT_J(2);
+        if (p_chunk > 3u) {
+          H4_M22_DOT_J(3);
+          if constexpr (P_CHUNK_MAX == 8u) {
+            if (p_chunk > 4u) {
+              H4_M22_DOT_J(4);
+              if (p_chunk > 5u) {
+                H4_M22_DOT_J(5);
+                if (p_chunk > 6u) {
+                  H4_M22_DOT_J(6);
+                  if (p_chunk > 7u) {
+                    H4_M22_DOT_J(7);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const bool live_out = (sub16 < p_chunk) && active_row && (tok_sub < uint(M_ROWS));
+    const float fv = live_out ? (my_val * sc_sub) : 0.0f;
+    const bool is_ovf = live_out && !(metal::abs(fv) < 32.0f);
+    if (!simd_any(is_ovf)) {
+      if (live_out) {
+        const size_t y_idx = size_t(tok_sub) * size_t(N) + size_t(row_n);
+        atomic_fetch_add_explicit(&Y_ACC[y_idx], int(metal::rint(fv * 4194304.0f)), memory_order_relaxed);
+      }
+    } else if (live_out) {
+      const size_t y_idx = size_t(tok_sub) * size_t(N) + size_t(row_n);
+      if (metal::abs(fv) < 32.0f) {
+        atomic_fetch_add_explicit(&Y_ACC[y_idx], int(metal::rint(fv * 4194304.0f)), memory_order_relaxed);
+      } else {
+        const float fc = metal::clamp(fv, -2147483648.0f, 2147483648.0f);
+        const int hi = int(metal::trunc(fc * 0.03125f));
+        const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
+        atomic_fetch_add_explicit(&Y_ACC[y_idx], lo, memory_order_relaxed);
+        atomic_fetch_add_explicit(&Y_HI[y_idx], hi, memory_order_relaxed);
+        atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);
+      }
+    }
+
+    pw_cur = pw_nxt;
+    m64_cur = m64_nxt;
+    ws_cur = ws_nxt;
+  }
+}
+#undef H4_M22_DOT_J
+
 #endif
-#if HINT4_MOE_MODE == 1 || HINT4_MOE_MODE == 18 || HINT4_MOE_MODE == 19
+#if HINT4_MOE_MODE == 1 || HINT4_MOE_MODE == 17 || HINT4_MOE_MODE == 18 || HINT4_MOE_MODE == 19 || HINT4_MOE_MODE == 21 || HINT4_MOE_MODE == 22
 #undef H4_LUT_BYTE_REG
 #undef H4_DECODE_U2_REG_LUT
 #endif
-#if HINT4_MOE_MODE == 3 || HINT4_MOE_MODE == 6 || HINT4_MOE_MODE == 11 || HINT4_MOE_MODE == 16
+#if HINT4_MOE_MODE == 17
+#undef H4_DECODE_U2_REG_LUT_SYM_H4
+#endif
+#if HINT4_MOE_MODE == 3 || HINT4_MOE_MODE == 6 || HINT4_MOE_MODE == 11 || HINT4_MOE_MODE == 16 || HINT4_MOE_MODE == 21
 #undef TNX_SPLITMIX_SIGN
 #undef TNX_FWHT256
 #endif
