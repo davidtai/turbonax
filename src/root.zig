@@ -473,12 +473,33 @@ pub fn blockConfigFor(f: w8a8_block_f64.Format, m: c_int, n: c_int, k: c_int) ?C
 /// Split-K (`cfg.split` > 1, mode 2): each slice folds its blocks in order from 0, then the slices add in order
 /// (`w8a8_block_f64.fold(.., slices)` gives it). Refuses by name (`refusalBlock`) with error.TurboNaxBadShape.
 pub fn gemmI8Block(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gemmI8BlockImpl(x, w, xs, ws, cfg, out, s, null);
+}
+
+pub const FinalDn = struct { det: hint8_moe_fused.Det5Deferred, gate: mlx.mlx_array };
+
+pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream, final: ?FinalDn) !mlx.mlx_array {
     if (refusalBlock(cfg, x, w, xs, ws, out)) |why| {
         std.debug.print("turbonax: refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
     const d = try dims(x, w);
-    const kern = try kernelFor(.int8, cfg);
+    var ins = [10]mlx.mlx_array{ x, w, xs, ws, undefined, undefined, undefined, undefined, undefined, undefined };
+    if (final) |f| {
+        if (cfg.mode != 2 or cfg.split != 1 or cfg.wrow or cfg.fb != 256 or out != .bfloat16 or
+            d.k != 512 or d.n != 2048 or d.m > 1048576) return error.TurboNaxBadShape;
+        ins[4..].* = .{ f.det.y_acc, f.det.ht_key, f.det.ht_val, f.det.ovf_bloom, f.det.ht_stat, f.gate };
+        const types = [_]mlx.mlx_dtype{ .int32, .uint32, .int32, .uint32, .uint32, .bfloat16 };
+        const counts = [_]c_int{ d.m, 524288, 524288, 4096, 1, d.m };
+        for (ins[4..], types, counts, 0..) |arr, dt, count, i| {
+            if (arr.ctx == null or mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
+            const sh = mlx.getShape(arr);
+            if (i == 0) {
+                if (sh.len != 2 or sh[0] != count or sh[1] != d.n) return error.TurboNaxBadShape;
+            } else if (sh.len != 1 or sh[0] != count) return error.TurboNaxBadShape;
+        }
+    }
+    const kern = try kernelForImpl(.int8, cfg, final != null);
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const split = cfg.split > 1;
@@ -495,8 +516,7 @@ pub fn gemmI8Block(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: ml
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
-    const ins = [4]mlx.mlx_array{ x, w, xs, ws };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const iv = mlx.mlx_vector_array_new_data(&ins, if (final != null) 10 else 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -1104,7 +1124,7 @@ pub fn gemmI8NarrowMulti3(
 }
 // ── the kernel of each (kind, config), made once a process ──
 
-const Made = struct { kind: Kind, cfg: Config, mode2_pipe: bool, no_dead_tg: bool, kernel: mlx.mlx_fast_metal_kernel };
+const Made = struct { kind: Kind, cfg: Config, mode2_pipe: bool, no_dead_tg: bool, final_dn: bool, kernel: mlx.mlx_fast_metal_kernel };
 var made: [1024]Made = undefined;
 var n_made: usize = 0;
 
@@ -1141,30 +1161,36 @@ fn kernelNameWithOpts(a: std.mem.Allocator, kind: Kind, cfg: Config, mode2_pipe:
 }
 
 fn kernelFor(kind: Kind, cfg: Config) !mlx.mlx_fast_metal_kernel {
+    return kernelForImpl(kind, cfg, false);
+}
+
+fn kernelForImpl(kind: Kind, cfg: Config, final_dn: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const pipe = (cfg.mode == 2) and mode2PipeEnabled();
     const no_dead_tg = (cfg.mode != 3) and noDeadTgEnabled();
-    for (made[0..n_made]) |e| if (e.kind == kind and std.meta.eql(e.cfg, cfg) and e.mode2_pipe == pipe and e.no_dead_tg == no_dead_tg) return e.kernel;
+    for (made[0..n_made]) |e| if (e.final_dn == final_dn and e.kind == kind and std.meta.eql(e.cfg, cfg) and e.mode2_pipe == pipe and e.no_dead_tg == no_dead_tg) return e.kernel;
     if (n_made == made.len) return error.TurboNaxTooManyKernels;
     const a = std.heap.c_allocator;
     const defs = try definesWithOpts(a, kind, cfg, pipe, no_dead_tg);
     defer a.free(defs);
-    const src = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ defs, if (cfg.mode == 3) sources.fold else sources.gemm }, 0);
+    const src = try std.fmt.allocPrintSentinel(a, "{s}{s}{s}", .{ if (final_dn) "#define TNX_FINAL_DN 1\n" else "", defs, if (cfg.mode == 3) sources.fold else sources.gemm }, 0);
     defer a.free(src);
     const name = try kernelNameWithOpts(a, kind, cfg, pipe, no_dead_tg);
     defer a.free(name);
-    const in4 = [_][*:0]const u8{ "x", "w", "xs", "ws" };
-    const ins: []const [*:0]const u8 = if (cfg.mode >= 2 or (kind == .int8 and cfg.split == 1)) in4[0..4] else in4[0..2];
+    const dn_name = if (final_dn) try std.fmt.allocPrintSentinel(a, "{s}_final_dn", .{name}, 0) else null;
+    defer if (dn_name) |dn| a.free(dn);
+    const in4 = [_][*:0]const u8{ "x", "w", "xs", "ws", "dn_acc", "dn_keys", "dn_vals", "dn_bloom", "dn_stat", "dn_gate" };
+    const ins: []const [*:0]const u8 = if (final_dn) &in4 else if (cfg.mode >= 2 or (kind == .int8 and cfg.split == 1)) in4[0..4] else in4[0..2];
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const hdr: [*:0]const u8 = if (cfg.mode == 3) w8a8.HEADER else sources.header;
-    const kern = mlx.mlx_fast_metal_kernel_new(name.ptr, iv, ov, src.ptr, hdr, true, false);
+    const kern = mlx.mlx_fast_metal_kernel_new((dn_name orelse name).ptr, iv, ov, src.ptr, hdr, true, false);
     if (kern.ctx == null) return error.TurboNaxKernelRefused;
-    made[n_made] = .{ .kind = kind, .cfg = cfg, .mode2_pipe = pipe, .no_dead_tg = no_dead_tg, .kernel = kern };
+    made[n_made] = .{ .kind = kind, .cfg = cfg, .mode2_pipe = pipe, .no_dead_tg = no_dead_tg, .final_dn = final_dn, .kernel = kern };
     n_made += 1;
     return kern;
 }

@@ -285,7 +285,42 @@ if (rows == BM && cols == BN) {
 }
 #else
 auto dT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), T>();
-#if !WROW
+#if defined(TNX_FINAL_DN)
+// Keep the original BF16 shared output rounding. DET5 is converted only
+// after routing is complete, in the same order as fused MoE mode 45.
+const uint st_dn = dn_stat[0];
+#pragma clang loop unroll(full)
+TNX_FOR_HELD_IN(hm, CAP, dT, i, r, c) {
+  const int rr = m0 + r;
+  const int cc = n0 + c;
+  if (rr < M && cc < N) {
+    const uint off_dn = uint(rr) * uint(N) + uint(cc);
+    float routed_dn = float(dn_acc[off_dn]) * 0x1p-22f;
+    if ((st_dn & 2u) != 0u) {
+      routed_dn = TNX_NAN;
+    } else if ((st_dn & 1u) != 0u) {
+      const uint bit_dn = (off_dn >> 2u) & 131071u;
+      if ((dn_bloom[bit_dn >> 5u] & (1u << (bit_dn & 31u))) != 0u) {
+        const uint key_dn = off_dn + 1u;
+        uint slot_dn = (key_dn * 2654435761u) & 524287u;
+        for (uint p_dn = 0u; p_dn < 128u; ++p_dn) {
+          const uint found_dn = dn_keys[slot_dn];
+          if (found_dn == key_dn) {
+            routed_dn = metal::fma(float(dn_vals[slot_dn]), 32.0f, routed_dn);
+            break;
+          }
+          if (found_dn == 0u) break;
+          slot_dn = (slot_dn + 1u) & 524287u;
+        }
+      }
+    }
+    const float gate_dn = 1.0f / (1.0f + metal::exp(-float(dn_gate[rr])));
+    dT[i] = T(metal::fma(float(T(acc[i])), gate_dn, routed_dn));
+  } else {
+    dT[i] = T(0);
+  }
+}
+#elif !WROW
 #pragma clang loop unroll(full)
 TNX_FOR_HELD_IN_V(hm, CAP, i) dT[i] = T(acc[i]);
 #else
