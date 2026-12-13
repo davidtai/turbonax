@@ -2674,7 +2674,7 @@ pub fn moeGroupedGemvHint4lB256(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     const gm_mode = h4lGrpFastMode();
-    const use_fast = (gm_mode == 1) or (gm_mode == 2 and !is_stage1) or (gm_mode == 3 and is_stage1) or h4lM17RegLutEnabled();
+    const use_fast = (gm_mode == 1) or (gm_mode == 2 and !is_stage1) or (gm_mode == 3 and is_stage1);
     return moeGroupedGemvHint4lB256Mode(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, use_fast, s);
 }
 
@@ -2695,8 +2695,7 @@ fn moeGroupedGemvHint4lB256Mode(
     fast: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const req_iters = if (h4lM17RegLutEnabled()) h4lM17RegLutS2Iters() else h4lGrpS2Iters();
-    return moeGroupedGemvHint4lB256ModeWithIters(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, req_iters, s);
+    return moeGroupedGemvHint4lB256ModeWithIters(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, h4lGrpS2Iters(), s);
 }
 
 fn moeGroupedGemvHint4lB256ModeWithIters(
@@ -2717,14 +2716,6 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     req_s2_iters: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (fast and h4lM17RegLutEnabled() and group_size == 16 and sdk.mlx_device.naxAvailable()) {
-        if (is_stage1 and k >= 1024) {
-            return groupedWithVariant(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, true, 1, 6, s);
-        }
-        if (!is_stage1 and k == 512) {
-            return groupedWithVariant(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, true, req_s2_iters, 4, s);
-        }
-    }
     const s2_mode: u8 = if (k == 512 and !is_stage1) blk: {
         const m = h4lS2ReuseMode();
         if (m == 1 and total_pairs >= 128) break :blk 1;
