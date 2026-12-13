@@ -43,6 +43,7 @@ const SumTopKCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, out_dt:
 const SumTopKSharedCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, in_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, gt_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const AddSharedCfgKey = struct { m_rows: c_int, k_dim: c_int, rt_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int };
 const SwigluQuantCfgKey = struct { total_pairs: c_int, inter: c_int, h: c_int, b_blk: c_int, invb_bits: u32, in_dt: mlx.mlx_dtype, swq_4row: bool, swq_fast: bool, swq_rps: c_int };
+const SwigluQuantSkCfgKey = struct { m_rows: c_int, inter: c_int, sk: c_int, nsg: c_int, in_dt: mlx.mlx_dtype };
 const GemvI8H8CfgKey = struct { total_pairs: c_int, n_out: c_int, k_dim: c_int, topk: c_int, is_stage1: bool, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2I8H8CfgKey = struct { m_rows: c_int, k_dim: c_int, inter: c_int, topk: c_int, with_shared: bool, ind_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const RotRouterGateCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, rot_dt: mlx.mlx_dtype };
@@ -93,6 +94,7 @@ var g_grouped_v2_h8_cfgs: std.AutoHashMapUnmanaged(GroupedH8CfgKey, mlx.mlx_fast
 var g_sum_topk_shared_cfgs: std.AutoHashMapUnmanaged(SumTopKSharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_add_shared_cfgs: std.AutoHashMapUnmanaged(AddSharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_swq_h8_cfgs: std.AutoHashMapUnmanaged(SwigluQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_swq_sk_h8_cfgs: std.AutoHashMapUnmanaged(SwigluQuantSkCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gemv_i8_h8_cfgs: std.AutoHashMapUnmanaged(GemvI8H8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage2_i8_h8_cfgs: std.AutoHashMapUnmanaged(Stage2I8H8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_rot_router_gate_cfgs: std.AutoHashMapUnmanaged(RotRouterGateCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -182,6 +184,7 @@ var inv_ord_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var scatter_red_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var scatter_red_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_quant_sk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_v24_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -256,7 +259,7 @@ fn buildKernel(
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "52");
+    const compact = @import("../mode_source.zig").forKernel(FUSED_SRC, hdr, "FUSED_MOE_MODE", "53");
     defer if (compact) |buf| std.heap.c_allocator.free(buf);
     const kern = mlx.mlx_fast_metal_kernel_new(kname, in_vec, out_vec, if (compact) |buf| buf.ptr else FUSED_SRC, hdr, true, atomic_out);
     if (kern.ctx == null) return error.MetalKernelCompileFailed;
@@ -1230,6 +1233,21 @@ fn getSwigluQuantKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     swiglu_quant_kernel = kern;
+    return kern;
+}
+
+fn getSwigluQuantSkKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (swiglu_quant_sk_kernel) |kern| return kern;
+    const kern = try buildKernel(
+        "hint8_moe_swiglu_quant_from_splitk",
+        &.{"PARTIALS"},
+        &.{ "ACT_Q", "ACT_S" },
+        "#define FUSED_MOE_MODE 53\n" ++ SIGN_LUT_HEADER,
+        false,
+    );
+    swiglu_quant_sk_kernel = kern;
     return kern;
 }
 
@@ -4549,6 +4567,98 @@ pub fn swigluQuantHint8(
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
     const ins = [_]mlx.mlx_array{y1};
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, kcfg, st));
+
+    var act_q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(act_q);
+    var act_s = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(act_s);
+    try mlx.check(mlx.mlx_vector_array_get(&act_q, out_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&act_s, out_vec, 1));
+    return .{ .q = act_q, .s = act_s };
+}
+
+/// Fused Split-K Reduce + SwiGLU + `splitmix64` sign + FWHT256 + symmetric B256F int8 quantization (`F`):
+/// sums `sk` (`2`, `4`, or `1..16`) Split-K partials (`[sk, M, 2 * inter]` or `[sk * M, 2 * inter]`)
+/// in registers in fixed `s = 0..sk-1` order (exact match to `kernels/reduce.metal` -> `swigluQuantHint8`),
+/// emitting `(xq [M, inter] int8, xs [inter / 256, M] f32)` in a single Metal dispatch.
+pub fn swigluQuantHint8FromSplitK(
+    partials: mlx.mlx_array,
+    sk: c_int,
+    fmt_i: bf64.Format,
+    st: mlx.mlx_stream,
+) !QuantI8 {
+    if (sk < 1 or sk > 16) return error.TurboNaxBadShape;
+    const in_dt = mlx.mlx_array_dtype(partials);
+    if (in_dt != .float32 and in_dt != .bfloat16 and in_dt != .float16) return error.TurboNaxBadShape;
+    const sh = mlx.getShape(partials);
+    var m_rows: c_int = 0;
+    var w2: c_int = 0;
+    var owned_2d = false;
+    var part_2d = partials;
+    defer if (owned_2d) {
+        _ = mlx.mlx_array_free(part_2d);
+    };
+    if (sh.len == 3) {
+        if (sh[0] != sk or sh[1] < 1) return error.TurboNaxBadShape;
+        m_rows = sh[1];
+        w2 = sh[2];
+        var reshaped = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(reshaped);
+        try mlx.check(mlx.mlx_reshape(&reshaped, partials, &[_]c_int{ sk * m_rows, w2 }, 2, st));
+        part_2d = reshaped;
+        owned_2d = true;
+    } else if (sh.len == 2) {
+        if (sh[0] < sk or @rem(sh[0], sk) != 0) return error.TurboNaxBadShape;
+        m_rows = @divExact(sh[0], sk);
+        w2 = sh[1];
+    } else {
+        return error.TurboNaxBadShape;
+    }
+    if (m_rows < 1 or w2 < 512 or @rem(w2, 2) != 0) return error.TurboNaxBadShape;
+    const inter = @divExact(w2, 2);
+    if (fmt_i.scale != .block or fmt_i.h != 256 or fmt_i.b != 256 or fmt_i.wrow or @rem(inter, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+
+    const nseg = @divExact(inter, 256);
+    const nsg: c_int = @min(nseg, 8);
+    const kern = try getSwigluQuantSkKernel();
+    const key = SwigluQuantSkCfgKey{
+        .m_rows = m_rows,
+        .inter = inter,
+        .sk = sk,
+        .nsg = nsg,
+        .in_dt = in_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_fused_mu);
+    const kcfg = g_swq_sk_h8_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+        }
+        const qsh = [_]c_int{ m_rows, inter };
+        const ssh = [_]c_int{ nseg, m_rows };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &qsh, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh, 2, .float32));
+        const tg_threads = nsg * 32;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_rows * tg_threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "IN_T", in_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SK", sk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+        try g_swq_sk_h8_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+
+    const ins = [_]mlx.mlx_array{part_2d};
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
@@ -15848,4 +15958,192 @@ pub fn runWave10RouterSplitKParity(st: mlx.mlx_stream) !void {
 
 test "gpu-nax: hint8_moe_fused Wave 10B Router Split-K parity" {
     try runWave10RouterSplitKParity(mlx.gpuStream());
+}
+
+/// Wave-13C parity, 0-ULP determinism, and 40-layer warm GPU microbench for fused Split-K Reduce + SwiGLU +
+/// FWHT256 + B256F quantizer (`swigluQuantHint8FromSplitK`, `FUSED_MOE_MODE == 53`) vs exact sequential
+/// Split-K `reduce(partials) -> swigluQuantHint8` across `SK in {2, 4}`, `INTER in {512, 1024}`, `M in {16, 32, 64, 128, 256}`.
+pub fn runWave13FusedSkSwigluQuantParity(st: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    const sv_4r = try SavedEnv.save("TNX_MOE_SWQ_4ROW");
+    defer sv_4r.restore();
+    const sv_fast = try SavedEnv.save("TNX_MOE_SWQ_FAST");
+    defer sv_fast.restore();
+    if (setenv("TNX_MOE_SWQ_4ROW", "0", 1) != 0) return error.SetEnvFailed;
+    if (setenv("TNX_MOE_SWQ_FAST", "0", 1) != 0) return error.SetEnvFailed;
+
+    const fmt_b256: bf64.Format = .{ .h = 256, .scale = .block, .b = 256 };
+
+    // 1. Exact bit-for-bit parity (0-ULP on both int8 codes and f32 scales) + 4x repeat determinism
+    for ([_]usize{ 512, 1024 }) |inter_u| {
+        const nb_i = inter_u / 256;
+        const w2_u = inter_u * 2;
+        for ([_]c_int{ 2, 4 }) |sk_val| {
+            const sk_u: usize = @intCast(sk_val);
+            for ([_]usize{ 16, 32, 64, 128, 256 }) |m_u| {
+                const part_buf = try alloc.alloc(f32, sk_u * m_u * w2_u);
+                defer alloc.free(part_buf);
+                fillNormalBuf(part_buf, 0x13C0_0000 +% @as(u64, @intCast(inter_u * 131 + sk_u * 31 + m_u)), true);
+
+                const part_3d = mlx.mlx_array_new_data(part_buf.ptr, &[_]c_int{ sk_val, @intCast(m_u), @intCast(w2_u) }, 3, .float32);
+                defer _ = mlx.mlx_array_free(part_3d);
+                const part_2d = mlx.mlx_array_new_data(part_buf.ptr, &[_]c_int{ sk_val * @as(c_int, @intCast(m_u)), @intCast(w2_u) }, 2, .float32);
+                defer _ = mlx.mlx_array_free(part_2d);
+
+                // Exact sequential s=0..sk-1 FP32 reduction matching turbonax/src/kernels/reduce.metal
+                var red_f32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(red_f32);
+                try mlx.check(mlx.mlx_slice(&red_f32, part_2d, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(m_u), @intCast(w2_u) }, 2, &[_]c_int{ 1, 1 }, 2, st));
+                for (1..sk_u) |si| {
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    const r0: c_int = @intCast(si * m_u);
+                    const r1: c_int = @intCast((si + 1) * m_u);
+                    try mlx.check(mlx.mlx_slice(&sl, part_2d, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r1, @intCast(w2_u) }, 2, &[_]c_int{ 1, 1 }, 2, st));
+                    var nxt = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_add(&nxt, red_f32, sl, st));
+                    _ = mlx.mlx_array_free(red_f32);
+                    red_f32 = nxt;
+                }
+
+                var q_ref = try swigluQuantHint8(red_f32, fmt_b256, st);
+                defer q_ref.deinit();
+
+                // Fused 3D [sk, M, 2*INTER] (4x repeat for 0-ULP determinism) + 2D [sk*M, 2*INTER]
+                var runs3d: [4]QuantI8 = undefined;
+                var ev_arr: [12]mlx.mlx_array = undefined;
+                for (0..4) |ri| {
+                    runs3d[ri] = try swigluQuantHint8FromSplitK(part_3d, sk_val, fmt_b256, st);
+                    ev_arr[ri * 2 + 0] = runs3d[ri].q;
+                    ev_arr[ri * 2 + 1] = runs3d[ri].s;
+                }
+                defer for (0..4) |ri| runs3d[ri].deinit();
+
+                var q_got2d = try swigluQuantHint8FromSplitK(part_2d, sk_val, fmt_b256, st);
+                defer q_got2d.deinit();
+
+                ev_arr[8] = q_ref.q;
+                ev_arr[9] = q_ref.s;
+                ev_arr[10] = q_got2d.q;
+                ev_arr[11] = q_got2d.s;
+                try evalSlice(&ev_arr);
+
+                const q_len = m_u * inter_u;
+                const s_len = nb_i * m_u;
+                const ref_q = try readInt8AsI32(q_ref.q, q_len, st);
+                defer alloc.free(ref_q);
+                const got0_q = try readInt8AsI32(runs3d[0].q, q_len, st);
+                defer alloc.free(got0_q);
+                const got2d_q = try readInt8AsI32(q_got2d.q, q_len, st);
+                defer alloc.free(got2d_q);
+
+                const ref_s = (mlx.mlx_array_data_float32(q_ref.s) orelse return error.NoHostData)[0..s_len];
+                const got0_s = (mlx.mlx_array_data_float32(runs3d[0].s) orelse return error.NoHostData)[0..s_len];
+                const got2d_s = (mlx.mlx_array_data_float32(q_got2d.s) orelse return error.NoHostData)[0..s_len];
+
+                var q_diffs: usize = 0;
+                var s_bit_diffs: usize = 0;
+                var d2_diffs: usize = 0;
+                for (0..q_len) |i| {
+                    if (got0_q[i] != ref_q[i]) q_diffs += 1;
+                    if (got2d_q[i] != got0_q[i]) d2_diffs += 1;
+                }
+                for (0..s_len) |i| {
+                    if (@as(u32, @bitCast(got0_s[i])) != @as(u32, @bitCast(ref_s[i]))) s_bit_diffs += 1;
+                    if (@as(u32, @bitCast(got2d_s[i])) != @as(u32, @bitCast(got0_s[i]))) d2_diffs += 1;
+                }
+
+                var rep_diffs: usize = 0;
+                for (1..4) |ri| {
+                    const rq = try readInt8AsI32(runs3d[ri].q, q_len, st);
+                    defer alloc.free(rq);
+                    const rs = (mlx.mlx_array_data_float32(runs3d[ri].s) orelse return error.NoHostData)[0..s_len];
+                    for (0..q_len) |i| {
+                        if (rq[i] != got0_q[i]) rep_diffs += 1;
+                    }
+                    for (0..s_len) |i| {
+                        if (@as(u32, @bitCast(rs[i])) != @as(u32, @bitCast(got0_s[i]))) rep_diffs += 1;
+                    }
+                }
+
+                if (q_diffs != 0 or s_bit_diffs != 0 or d2_diffs != 0 or rep_diffs != 0) {
+                    std.debug.print(
+                        "Wave 13C Fused SK SwiGLU+Quant I={d} SK={d} M={d}: q_diffs={d} s_bit_diffs={d} d2_diffs={d} rep4_diffs={d} -> FAIL\n",
+                        .{ inter_u, sk_val, m_u, q_diffs, s_bit_diffs, d2_diffs, rep_diffs },
+                    );
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }
+
+    // 2. 40-layer warm pipelined GPU benchmark at Qwen4 shared_gate_up shapes: (M=64, SK=4) and (M=128, SK=2), INTER=512
+    const bench_iters: usize = 40;
+    const BenchCase = struct { m: usize, sk: c_int };
+    for ([_]BenchCase{ .{ .m = 64, .sk = 4 }, .{ .m = 128, .sk = 2 }, .{ .m = 256, .sk = 2 } }) |bc| {
+        const inter_b: usize = 512;
+        const w2_b: usize = 1024;
+        const sk_u: usize = @intCast(bc.sk);
+        const pb = try alloc.alloc(f32, sk_u * bc.m * w2_b);
+        defer alloc.free(pb);
+        fillNormalBuf(pb, 0x13C9_0000 +% @as(u64, @intCast(bc.m)), true);
+        const p3 = mlx.mlx_array_new_data(pb.ptr, &[_]c_int{ bc.sk, @intCast(bc.m), @intCast(w2_b) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(p3);
+
+        // Warmup both arms
+        for (0..4) |_| {
+            var sum_w = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sum_w);
+            try mlx.check(mlx.mlx_sum_axis(&sum_w, p3, 0, false, st));
+            var qw0 = try swigluQuantHint8(sum_w, fmt_b256, st);
+            defer qw0.deinit();
+            var qw1 = try swigluQuantHint8FromSplitK(p3, bc.sk, fmt_b256, st);
+            defer qw1.deinit();
+            try evalSlice(&[_]mlx.mlx_array{ qw0.q, qw0.s, qw1.q, qw1.s });
+        }
+
+        // Unfused: reduce(partials) -> swigluQuantHint8
+        try mlx.check(mlx.mlx_synchronize(st));
+        const t_unf = nowNs();
+        var unf_outs: [bench_iters]QuantI8 = undefined;
+        var unf_ev: [bench_iters * 2]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            var red = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(red);
+            try mlx.check(mlx.mlx_sum_axis(&red, p3, 0, false, st));
+            unf_outs[bi] = try swigluQuantHint8(red, fmt_b256, st);
+            unf_ev[bi * 2 + 0] = unf_outs[bi].q;
+            unf_ev[bi * 2 + 1] = unf_outs[bi].s;
+        }
+        try evalSlice(&unf_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_unf = @as(f64, @floatFromInt(nowNs() - t_unf)) / 1_000_000.0;
+        for (0..bench_iters) |bi| unf_outs[bi].deinit();
+
+        // Fused: swigluQuantHint8FromSplitK (1 dispatch)
+        try mlx.check(mlx.mlx_synchronize(st));
+        const t_fus = nowNs();
+        var fus_outs: [bench_iters]QuantI8 = undefined;
+        var fus_ev: [bench_iters * 2]mlx.mlx_array = undefined;
+        for (0..bench_iters) |bi| {
+            fus_outs[bi] = try swigluQuantHint8FromSplitK(p3, bc.sk, fmt_b256, st);
+            fus_ev[bi * 2 + 0] = fus_outs[bi].q;
+            fus_ev[bi * 2 + 1] = fus_outs[bi].s;
+        }
+        try evalSlice(&fus_ev);
+        try mlx.check(mlx.mlx_synchronize(st));
+        const ms_fus = @as(f64, @floatFromInt(nowNs() - t_fus)) / 1_000_000.0;
+        for (0..bench_iters) |bi| fus_outs[bi].deinit();
+
+        std.debug.print(
+            "  [Wave13C] Fused SK SwiGLU+Quant 40L warm M={d:3} SK={d} I={d}: unfused={d:.3}ms fused={d:.3}ms ({d:.2}x, delta={d:.3}ms)\n",
+            .{ bc.m, bc.sk, inter_b, ms_unf, ms_fus, ms_unf / @max(ms_fus, 1e-6), ms_fus - ms_unf },
+        );
+    }
+
+    std.debug.print("gpu-nax hint8_moe_fused: Wave 13C Fused Split-K SwiGLU+Quant parity (0-ULP) -> ok\n", .{});
+}
+
+test "gpu-nax: hint8_moe_fused Wave 13C Fused Split-K SwiGLU+Quant parity" {
+    try runWave13FusedSkSwigluQuantParity(mlx.gpuStream());
 }

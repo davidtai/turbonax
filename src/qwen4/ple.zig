@@ -475,7 +475,7 @@ pub fn pleCommitBatch(
     c_tot: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (state_cap < 1 or state_cap > 64 or state_len < 1 or state_len > 64 or c_tot < 4 or @rem(c_tot, 4) != 0) {
+    if (state_cap < 1 or state_cap > 256 or state_len < 1 or state_len > 64 or c_tot < 4 or @rem(c_tot, 4) != 0) {
         return error.TurboNaxBadShape;
     }
     const gvn_sh = mlx.getShape(gvn_bat);

@@ -5482,14 +5482,14 @@ fn isRowContiguous(arr: mlx.mlx_array) bool {
     return true;
 }
 
-/// Batched sparse+dense (`kb == 0`) QSA gather+SDPA for multi-lane verify/decode (`B = 1..64`).
+/// Batched sparse+dense (`kb == 0`) QSA gather+SDPA for multi-lane verify/decode (`B = 1..256`).
 /// Metal limits `MTLComputeCommandEncoder` to 31 buffers per kernel:
 ///   - Zero-stride-buffer mode (`NO_STRIDES = 1`, when `kv_cap >= p0` or strides are available, and
 ///     `anc_mask_all` is null or CPU-readable so it packs into `metab`):
-///     `B_CAP = 12` (`5 + 24 + 2 = 31 <= 31` buffers -> 1 chunk for `B <= 12`, 6 chunks for `B = 64`).
+///     `B_CAP = 12` (`5 + 24 + 2 = 31 <= 31` buffers -> 1 chunk for `B <= 12`, 6 chunks for `B = 64`, 22 chunks for `B = 256`).
 ///   - Strided fallback mode (`NO_STRIDES = 0`, unevaluated `mlx_slice` KV views with `kv_cap == 0`
 ///     or lazy GPU `anc_mask_all`):
-///     `B_CAP = 5` (`6 + 10 + 10 + 2 = 28 <= 31` buffers).
+///     `B_CAP = 5` (`6 + 10 + 10 + 2 = 28 <= 31` buffers -> up to 52 chunks for `B = 256`).
 /// Returns `[1, hq, m_tot, 256]` bf16.
 pub fn qsaGatherSdpaTreeBatch(
     q_all: mlx.mlx_array,
@@ -5536,7 +5536,7 @@ fn qsaGatherSdpaTreeBatchWithOpts(
 ) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
     if (q_all.ctx == null or new_k_all.ctx == null or new_v_all.ctx == null or blocks_all.ctx == null) return error.InvalidArgument;
-    if (lanes.len == 0 or lanes.len > 64 or ratio <= 0) return error.InvalidShape;
+    if (lanes.len == 0 or lanes.len > 256 or ratio <= 0) return error.InvalidShape;
     if (mlx.mlx_array_ndim(q_all) != 4 or mlx.mlx_array_ndim(new_k_all) != 4 or
         mlx.mlx_array_ndim(new_v_all) != 4 or mlx.mlx_array_ndim(blocks_all) != 3)
     {
@@ -5641,10 +5641,10 @@ fn qsaGatherSdpaTreeBatchWithOpts(
         }
     }
 
-    var all_hk_use: [64]mlx.mlx_array = undefined;
-    var all_hv_use: [64]mlx.mlx_array = undefined;
-    var all_hk_st1: [64]u64 = @splat(0);
-    var all_hv_st1: [64]u64 = @splat(0);
+    var all_hk_use: [256]mlx.mlx_array = undefined;
+    var all_hv_use: [256]mlx.mlx_array = undefined;
+    var all_hk_st1: [256]u64 = @splat(0);
+    var all_hv_st1: [256]u64 = @splat(0);
     var can_no_strides = can_pack_anc;
     const new_kv_st1: u64 = @as(u64, @intCast(m_tot)) * @as(u64, QSA_HEAD_DIM);
 
@@ -5699,7 +5699,7 @@ fn qsaGatherSdpaTreeBatchWithOpts(
     const meta_lane_stride: usize = if (can_no_strides) 20 else 12;
     const n_chunks_plan: usize = (lanes.len + b_cap - 1) / b_cap;
     const chunk_step: usize = if (balanced_chunks) (lanes.len + n_chunks_plan - 1) / n_chunks_plan else b_cap;
-    var chunks: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+    var chunks: [64]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (&chunks) |*ch| {
         if (ch.ctx != null) _ = mlx.mlx_array_free(ch.*);
     };
@@ -6079,7 +6079,7 @@ pub const QsaTailCommitOut = struct {
     }
 };
 
-/// Batched QSA tail + accepted raw-key block pack (`QSA_KERNEL == 38`, 24 lanes/launch, up to 64 lanes).
+/// Batched QSA tail + accepted raw-key block pack (`QSA_KERNEL == 38`, 24 lanes/launch, up to 256 lanes).
 /// Replaces per-lane `mlx_slice + concatSeq + mlx_contiguous(true)` in `commitGroupQsaBatched` with
 /// `ceil(lanes.len / 24)` Metal launches (100% 0-ULP bit-exact pure copy).
 /// When `use_custom_blk_off` is false, completed blocks are packed sequentially by lane index;
@@ -6092,7 +6092,7 @@ pub fn qsaTailCommitBatch(
     s: mlx.mlx_stream,
 ) !QsaTailCommitOut {
     if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
-    if (raw_k_all.ctx == null or lanes.len == 0 or lanes.len > 64 or ratio < 2) return error.InvalidShape;
+    if (raw_k_all.ctx == null or lanes.len == 0 or lanes.len > 256 or ratio < 2) return error.InvalidShape;
     if (mlx.mlx_array_ndim(raw_k_all) != 3) return error.InvalidShape;
     const rsh = mlx.getShape(raw_k_all);
     const m_tot = rsh[1];
@@ -6111,8 +6111,8 @@ pub fn qsaTailCommitBatch(
     };
 
     const tail_cap: c_int = ratio - 1;
-    var fk_chunks: [4]mlx.mlx_array = @splat(.{ .ctx = null });
-    var nt_chunks: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+    var fk_chunks: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+    var nt_chunks: [16]mlx.mlx_array = @splat(.{ .ctx = null });
     var n_fk_chunks: usize = 0;
     var n_nt_chunks: usize = 0;
     defer {

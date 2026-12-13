@@ -2678,17 +2678,18 @@ for (int m_chunk = 0; m_chunk < M; m_chunk += CHUNK_M) {
 
 #elif Q2_WIDE_NAX_M128 != 0
 
-// NAX W2A16 weight-stationary wide-M (M = 65..256) Q2-G64 Pass 1 scan (opt-in via TNX_Q2_WIDE_NAX_M128=1):
-//   NSG = 8 simdgroups (256 threads), BN_SG = 16 rows/SG -> BN = 128 rows/TG (EXACT same NUM_TGS = ceil(VOCAB/128)).
-//   Each SG cooperates 2 lanes/row to decode 16 x 64 Q2 weights ONCE into TG SRAM `w_sg[16][72]` (18,432 B total,
-//   EXACT same 18 KB as NSG=4/BN_SG=32, half the decode work/lane) and multiplies up to 8 x 16 = 128 rows of
-//   `x_rot [M, K]` (half) on Apple NAX `matmul2d(16, 16, 64, transpose_right=true, multiply_accumulate)`
+// NAX W2A16 weight-stationary wide-M (M = 65..256) Q2-G64 Pass 1 scan:
+//   - Q2_WIDE_NAX_M128 == 1 (`TNX_Q2_WIDE_NAX_M128=1`): NSG = 8 (256 threads), BN_SG = 16 -> BN = 128 (18 KB SMEM, NUM_TGS = ceil(VOCAB/128)).
+//   - Q2_WIDE_NAX_M128 == 2 (`TNX_Q2_WIDE_NAX_M128=2`): NSG = 4 (128 threads), BN_SG = 16 -> BN = 64  (9 KB SMEM -> 3 TGs/core, NUM_TGS = ceil(VOCAB/64)).
+//   Each SG cooperates 2 lanes/row to decode 16 x 64 Q2 weights ONCE into TG SRAM `w_sg[16][72]` and multiplies up to
+//   8 x 16 = 128 rows of `x_rot [M, K]` (half) on Apple NAX `matmul2d(16, 16, 64, transpose_right=true, multiply_accumulate)`
 //   (`execution_simdgroup`, 8 tiles x 8 f32 regs = 64 acc regs/lane -> zero spill, 1.0x W_q2 DRAM at M=128,
 //   2.0x at M=256 vs 2.0x/4.0x in BM_CHUNK=64!).
-//   Fixed K=0..ng64-1 and c32=0..3 order, zero atomics -> 0-ULP bit-for-bit deterministic on repeat.
-constexpr int NSG = 8;
+//   Fixed K=0..ng64-1 and c32=0..(BN/32)-1 order, zero atomics -> 0-ULP bit-for-bit deterministic on repeat.
+constexpr int NSG = (Q2_WIDE_NAX_M128 == 2) ? 4 : 8;
 constexpr int BN_SG = 16;
 constexpr int BN = NSG * BN_SG;
+constexpr int C32_ITERS = BN / 32;
 constexpr int BK = 64;
 constexpr int W_STRIDE = 72; // 144 B/row: 16B-aligned & avoids 32-bank conflicts
 static_assert(TOP_K_P1 >= 1 && TOP_K_P1 <= 16, "TOP_K_P1");
@@ -2709,9 +2710,10 @@ const bool live_row = (n_row < VOCAB);
 const float softcap = as_type<float>(uint(SOFTCAP_BITS));
 const float inv_softcap = as_type<float>(uint(INV_SOFTCAP_BITS));
 
-// Shared 18 KB TG SRAM: holds 8 x (16 x 72 half) = 18,432 B during K loop,
-// aliased to 8 x (16 x 16 float) = 8,192 B during score epilogue.
+// Shared TG SRAM: 9,216 B (NSG=4, 3 TGs/core) or 18,432 B (NSG=8) during K loop,
+// aliased to NSG x (16 x 16 float) = 4,096 B or 8,192 B during score epilogue.
 threadgroup uint4 tg_sram[NSG * BN_SG * (W_STRIDE / 8)];
+static_assert(sizeof(tg_sram) >= size_t(NSG * 16 * BN_SG) * sizeof(float), "tg_sram");
 threadgroup half* w_sg = (threadgroup half*)tg_sram + int(sgi) * (BN_SG * W_STRIDE);
 threadgroup half* w_dst = w_sg + row_in_sg * W_STRIDE + half_k * 32;
 threadgroup float* scores_all = (threadgroup float*)tg_sram;
@@ -2917,7 +2919,7 @@ for (int m_chunk = 0; m_chunk < M; m_chunk += 128) {
       float best_v = -INFINITY;
       int best_i = VOCAB;
 #pragma clang loop unroll(full)
-      for (int c32 = 0; c32 < 4; ++c32) {
+      for (int c32 = 0; c32 < C32_ITERS; ++c32) {
         const int sg_c = c32 * 2 + int(lane >> 4);
         const int local_col = int(lane & 15u);
         const int col_n = n0 + c32 * 32 + int(lane);
@@ -2950,7 +2952,7 @@ for (int m_chunk = 0; m_chunk < M; m_chunk += 128) {
       float acc_sum = 0.0f;
 #endif
 #pragma clang loop unroll(full)
-      for (int c32 = 0; c32 < 4; ++c32) {
+      for (int c32 = 0; c32 < C32_ITERS; ++c32) {
         const int sg_c = c32 * 2 + int(lane >> 4);
         const int local_col = int(lane & 15u);
         const int col_n = n0 + c32 * 32 + int(lane);
