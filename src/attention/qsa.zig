@@ -6516,7 +6516,7 @@ pub fn qsaRingAppendSlots(
 pub const QsaPooledTreeLane = struct {
     row_off: c_int,
     q_len: c_int,
-    /// Host-side historical KV length (used for split sizing; GPU kernel reads authoritative `hist_lens[b]`).
+    /// Host-side historical KV length upper bound (`p0 >= hist_lens[b]` required for split sizing; GPU kernel reads `hist_lens[b]`).
     p0: c_int,
     /// Sparse block top-k (`0` selects dense causal history `0..hist_lens[b]-1` without dereferencing `blocks_all`).
     kb: c_int,
@@ -6663,6 +6663,7 @@ fn qsaGatherSdpaTreePooledWithOpts(
     for (lanes, 0..) |ln, bi| {
         if (ln.q_len < 1 or ln.q_len > 8 or ln.p0 < 0 or ln.p0 > kv_cap or ln.kb < 0) return error.InvalidShape;
         if (ln.kb > 0 and (blocks_all == null or ln.kb > kb_stride)) return error.InvalidShape;
+        if (ln.tree_mode and anc_mask_all == null) return error.InvalidShape;
         if (ln.row_off != cur_row) return error.InvalidShape;
         min_w = @min(min_w, ln.q_len);
         max_w = @max(max_w, ln.q_len);

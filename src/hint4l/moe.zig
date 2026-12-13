@@ -3994,6 +3994,10 @@ fn moeInlineI8NaxStage1SwigluImpl(
     if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != 2 * inter or ws_sh[2] != kg) {
         return error.TurboNaxBadShape;
     }
+    const xq_sh = mlx.getShape(xq);
+    const xs_sh = mlx.getShape(xs);
+    if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
+    if (xs_sh.len < 2 or xs_sh[0] != kg) return error.TurboNaxBadShape;
 
     const pt_max: c_int = if (tile_pair == 2 and !prepaired)
         @min(max_tiles, @divTrunc(total_pairs + 127, 128) + @min(e_cnt, total_pairs))
@@ -4192,6 +4196,26 @@ fn moeInlineI8NaxStage2Det2Impl(
         return error.TurboNaxBadShape;
     }
     const e_cnt = wq_sh[0];
+    const kg_dn = @divExact(inter, 256);
+    const wm_sh = mlx.getShape(w_dn_m);
+    const ws_sh = mlx.getShape(ws_dn);
+    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != k_dim or wm_sh[2] != kg_dn) {
+        return error.TurboNaxBadShape;
+    }
+    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != k_dim or ws_sh[2] != kg_dn) {
+        return error.TurboNaxBadShape;
+    }
+    const aq_sh = mlx.getShape(act_q);
+    const as_sh = mlx.getShape(act_s);
+    if (aq_sh.len < 2 or aq_sh[aq_sh.len - 1] != inter) return error.TurboNaxBadShape;
+    if (as_sh.len < 2 or as_sh[0] != kg_dn) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(order) < @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(scores) < @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    if (shared_down_opt) |sh_arr| {
+        if (mlx.mlx_array_size(sh_arr) < @as(usize, @intCast(m_rows)) * @as(usize, @intCast(k_dim))) {
+            return error.TurboNaxBadShape;
+        }
+    }
 
     var scores_1d = mlx.mlx_array{ .ctx = null };
     defer if (scores_1d.ctx != null) {

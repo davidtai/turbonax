@@ -5513,7 +5513,7 @@ auto ct_c = op.template get_destination_cooperative_tensor<decltype(tq0), declty
 threadgroup float partial[R_TG * SLAB];
 auto tile = metal::tensor(partial, metal::dextents<int, 2>((int)SLAB, (int)R_TG));
 #pragma unroll
-for (ushort e = 0; e < ct_c.get_capacity(); ++e) ct_c[e] = 0.0f;
+for (ushort e = 0; e < ct_c.get_capacity(); ++e) if (ct_c.is_valid_element(e)) ct_c[e] = 0.0f;
 #pragma unroll
 for (int ks = 0; ks < 8; ++ks) {
   auto sa = tq0.slice(ks * 16, 0);
@@ -5615,7 +5615,7 @@ if (tg_x < n_hist_tgs) {
 
   auto tile = metal::tensor(partial, metal::dextents<int, 2>((int)SLAB, (int)R_TG));
   #pragma unroll
-  for (ushort e = 0; e < ct_c.get_capacity(); ++e) ct_c[e] = 0.0f;
+  for (ushort e = 0; e < ct_c.get_capacity(); ++e) if (ct_c.is_valid_element(e)) ct_c[e] = 0.0f;
   #pragma unroll
   for (int ks = 0; ks < 8; ++ks) {
     auto sa = tq0.slice(ks * 16, 0);

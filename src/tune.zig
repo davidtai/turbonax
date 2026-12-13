@@ -982,8 +982,8 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension"
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setSmallMBlkMaxMOverride(null);
 
-    // Default (512): M=513..1024 returns null.
-    setSmallMBlkMaxMOverride(null);
+    // Default (512): M=513..1024 returns null (explicitly pin 512 so exported env vars cannot flake this check).
+    setSmallMBlkMaxMOverride(512);
     try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
     try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 513, 2048, 4096));
     try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 1024, 1024, 2048));
