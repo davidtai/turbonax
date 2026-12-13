@@ -316,8 +316,12 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
 #elif FUSED_MOE_MODE == 43
 
 // Vectorized topk reduction + fused shared sigmoid-gated add:
-// OUT[tok, col] = T(sum_{k=0..TOPK-1} Y_PAIRS[tok*TOPK+k, col] + SHARED[tok, col] * sigmoid(GATE[tok])).
+// OUT[tok, col] = T(sum_{k=0..TOPK-1} Y_PAIRS[row_idx, col] + SHARED[tok, col] * sigmoid(GATE[tok])).
+// When USE_INV_PAIR != 0, row_idx = INV_PAIR[tok * TOPK + k] (for coalesced y2_sorted).
 // Grid: (ceil((K_OUT / 4) / tg_x) * tg_x, M_ROWS, 1), TG: (min(256, K_OUT / 4), 1, 1).
+#ifndef USE_INV_PAIR
+#define USE_INV_PAIR 0
+#endif
 static_assert((K_OUT % 4) == 0, "K_OUT must be divisible by 4");
 const uint c4 = thread_position_in_grid.x;
 const uint tok = thread_position_in_grid.y;
@@ -329,10 +333,18 @@ if (c4 * 4u >= uint(K_OUT)) return;
 
 float4 acc = float4(0.0f);
 const size_t col4 = size_t(c4) * 4u;
+#if USE_INV_PAIR != 0
+const uint pair_base = tok * uint(TOPK);
+for (int k = 0; k < TOPK; ++k) {
+  const uint row_idx = INV_PAIR[pair_base + uint(k)];
+  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
+}
+#else
 const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
 for (int k = 0; k < TOPK; ++k) {
   acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
 }
+#endif
 const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
 *(device vec<T, 4>*)(OUT + size_t(tok) * size_t(K_OUT) + col4) = vec<T, 4>(metal::fma(sh, float4(sg), acc));
 
@@ -2958,12 +2970,16 @@ for (int i = s_lo + int(lane); i < s_hi; i += 32) {
 
 // Expert-grouped routing for small-M (M <= 128, total_pairs <= 1024, E <= 256).
 // Grid: (256, 1, 1), TG: (256, 1, 1).
-// Emits: ACTIVE_EXP [max_u], EXP_OFF [max_u + 1], NUM_ACTIVE [1], SORTED_PAIR [total_pairs].
+// Emits: ACTIVE_EXP [max_u], EXP_OFF [max_u + 1], NUM_ACTIVE [1], SORTED_PAIR [total_pairs]
+//        (, and INV_PAIR [total_pairs] where INV_PAIR[orig_pair] = p_sorted when EMIT_INV != 0).
 // Reads total_pairs from INDS_shape[0] so one PSO serves every M = 1..128 without drain recompiles.
 // When SORT_DESC != 0, sorts active experts descending by token count (ties broken by ascending expert ID)
 // and emits deterministic ascending-pair SORTED_PAIR per expert via SMEM broadcast (zero scatter atomics).
 #ifndef SORT_DESC
 #define SORT_DESC 0
+#endif
+#ifndef EMIT_INV
+#define EMIT_INV 0
 #endif
 static_assert(E >= 1 && E <= 256, "invalid small_m group args");
 
@@ -2993,6 +3009,11 @@ for (uint p = tid; p < total_pairs; p += 256u) {
   if (ex < uint(E)) {
     atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);
   }
+#if SORT_DESC != 0 && EMIT_INV != 0
+  else {
+    INV_PAIR[p] = 0u;
+  }
+#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3043,6 +3064,9 @@ if (is_a != 0u && total_pairs <= 1024u) {
   uint wp = p_base;
   for (uint p = 0u; p < total_pairs; ++p) {
     if (s_inds[p] == ex_id) {
+#if EMIT_INV != 0
+      INV_PAIR[p] = wp;
+#endif
       SORTED_PAIR[wp++] = p;
     }
   }
@@ -3055,7 +3079,15 @@ for (uint p = tid; p < total_pairs; p += 256u) {
   if (ex < uint(E)) {
     const uint pos = atomic_fetch_add_explicit(&cnt[ex], 1u, memory_order_relaxed);
     SORTED_PAIR[pos] = p;
+#if EMIT_INV != 0
+    INV_PAIR[p] = pos;
+#endif
   }
+#if EMIT_INV != 0
+  else {
+    INV_PAIR[p] = 0u;
+  }
+#endif
 }
 #endif
 
@@ -3222,17 +3254,29 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
 #elif FUSED_MOE_MODE == 13
 
 // Deterministic topk reduction: Y_PAIRS [M * TOPK, K_OUT] -> OUT [M, K_OUT].
+// When USE_INV_PAIR != 0, reads coalesced sorted Y_PAIRS at row INV_PAIR[tok * TOPK + k].
 // Grid: (((K_OUT + 255) / 256) * 256, M, 1), TG: (256, 1, 1).
+#ifndef USE_INV_PAIR
+#define USE_INV_PAIR 0
+#endif
 const int col = int(thread_position_in_grid.x);
 const int tok = int(thread_position_in_grid.y);
 const int m_rows = int(Y_PAIRS_shape[0]) / TOPK;
 if (col >= K_OUT || tok >= m_rows) return;
 
 float acc = 0.0f;
+#if USE_INV_PAIR != 0
+const uint pair_base = uint(tok) * uint(TOPK);
+for (int k = 0; k < TOPK; ++k) {
+  const uint row_idx = INV_PAIR[pair_base + uint(k)];
+  acc += float(Y_PAIRS[size_t(row_idx) * size_t(K_OUT) + size_t(col)]);
+}
+#else
 const size_t base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + size_t(col);
 for (int k = 0; k < TOPK; ++k) {
   acc += float(Y_PAIRS[base + size_t(k) * size_t(K_OUT)]);
 }
+#endif
 OUT[size_t(tok) * size_t(K_OUT) + size_t(col)] = T(acc);
 
 #elif FUSED_MOE_MODE == 14
@@ -11283,6 +11327,271 @@ if (sgid == 0u) {
     INDS[out_off] = my_sel_idx;
     SCORES[out_off] = TOUT(w);
   }
+}
+
+#elif FUSED_MOE_MODE == 51
+
+// NAX Split-N Small-M Router Launch 1: INT8 NAX GEMM split across N tiles (BN=64 -> 8 TGs or BN=32 -> 16 TGs at M=64, E=256).
+// Keeps BM=32 NAX weight sharing (1x WR_Q read per 32 tokens) and emits L2-resident FP32 LOGITS [M, E] bit-exact to MODE 35.
+//   XQ   [M, K]     int8  (H=256 FWHT-rotated + B256F quantized)
+//   XS   [K/256, M] float
+//   WR_Q [E, K]     int8  (H=256 FWHT-rotated + B256F quantized)
+//   WR_S [K/256, E] float
+// -> LOGITS [M, E]  float
+// Template ints: K, E, BM_T, BN_T, NSG_T.
+// Grid: ((E / BN) * NT, ceil(M / BM), 1), TG: (NT, 1, 1).
+using namespace mpp::tensor_ops;
+constexpr int BM = BM_T, BN = BN_T, FG = 256, NSG = NSG_T, NT = 32 * NSG, KG = K / FG, CAP = (BM * BN) / NT;
+constexpr int SG_B = KG < 8 ? KG : 8;
+constexpr int SMEM = SG_B * (BM + BN) * 4;
+static_assert(K >= FG && (K % FG) == 0 && E >= 1 && E <= 256, "invalid MODE 51 dims");
+static_assert(BM == 32, "MODE 51 BM_T must be 32");
+static_assert(BN == 32 || BN == 64, "MODE 51 BN_T must be 32 or 64");
+static_assert(NSG == 2 || NSG == 4, "MODE 51 NSG_T must be 2 or 4");
+static_assert(SMEM <= 16384, "MODE 51 SMEM exceeds 16384B");
+
+threadgroup uchar smem[SMEM] __attribute__((aligned(16)));
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = sgid * 32u + lane;
+
+const int M = XQ_shape[0];
+const int tn = int(threadgroup_position_in_grid.x);
+const int tm = int(threadgroup_position_in_grid.y);
+const int n0 = tn * BN;
+const int m0 = tm * BM;
+const int rows = metal::min(BM, M - m0);
+const int cols = metal::min(BN, E - n0);
+if (m0 >= M || n0 >= E || rows <= 0 || cols <= 0) return;
+
+using mat_i8_t = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+mat_i8_t tX(
+    (device int8_t*)XQ + size_t(m0) * size_t(K),
+    dextents<int32_t, 2>(K, rows),
+    array<int32_t, 2>({1, K}));
+mat_i8_t tW(
+    (device int8_t*)WR_Q + size_t(n0) * size_t(K),
+    dextents<int32_t, 2>(K, cols),
+    array<int32_t, 2>({1, K}));
+
+constexpr auto desc_m = matmul2d_descriptor(BM, BN, FG, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc_m, execution_simdgroups<NSG>> op_m;
+auto a0 = tX.template slice<FG, BM>(0, 0);
+auto b0 = tW.template slice<FG, BN>(0, 0);
+auto c0 = op_m.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int>();
+
+bool hover = false;
+const ulong hm = tnx_held_mask<CAP>(c0, hover);
+const bool all_held = (hm == TNX_FULL_MASK(CAP));
+
+#define TNX_M51_LOAD_XS(DST_, G0_, CNT_)                                                                 \
+  for (int idx_ = int(tid); idx_ < (CNT_) * BM; idx_ += NT) {                                            \
+    const int b_ = idx_ / BM;                                                                            \
+    const int r_ = idx_ % BM;                                                                            \
+    (DST_)[b_ * BM + r_] = float(XS[size_t((G0_) + b_) * size_t(M) + size_t(metal::min(m0 + r_, M - 1))]); \
+  }
+
+#define TNX_M51_LOAD_WS(DST_, G0_, CNT_)                                                                      \
+  if constexpr ((E % 4) == 0) {                                                                               \
+    constexpr int BN4_ = BN / 4;                                                                              \
+    for (int idx_ = int(tid); idx_ < (CNT_) * BN4_; idx_ += NT) {                                             \
+      const int b_ = idx_ / BN4_;                                                                             \
+      const int c4_ = (idx_ % BN4_) * 4;                                                                      \
+      if (n0 + c4_ + 4 <= E) {                                                                                \
+        *(threadgroup float4*)((DST_) + b_ * BN + c4_) =                                                      \
+            *(const device float4*)(WR_S + size_t((G0_) + b_) * size_t(E) + size_t(n0 + c4_));                \
+      } else {                                                                                                \
+        for (int u_ = 0; u_ < 4; ++u_) {                                                                      \
+          const int gc_ = n0 + c4_ + u_;                                                                      \
+          (DST_)[b_ * BN + c4_ + u_] = (gc_ < E) ? float(WR_S[size_t((G0_) + b_) * size_t(E) + size_t(gc_)]) : 0.0f; \
+        }                                                                                                     \
+      }                                                                                                       \
+    }                                                                                                         \
+  } else {                                                                                                    \
+    for (int idx_ = int(tid); idx_ < (CNT_) * BN; idx_ += NT) {                                               \
+      const int b_ = idx_ / BN;                                                                               \
+      const int c_ = idx_ % BN;                                                                               \
+      const int gc_ = n0 + c_;                                                                                \
+      (DST_)[b_ * BN + c_] = (gc_ < E) ? float(WR_S[size_t((G0_) + b_) * size_t(E) + size_t(gc_)]) : 0.0f;   \
+    }                                                                                                         \
+  }
+
+#define TNX_M51_ACC_SET(SXB_, SWB_, ACC_)                                                          \
+  do {                                                                                             \
+    if (all_held) {                                                                                \
+      _Pragma("clang loop unroll(full)")                                                           \
+      TNX_FOR_ALL_IN(CAP, c0, i_, r_c_, n_c_) {                                                    \
+        if (r_c_ < rows && n_c_ < cols) (ACC_)[i_] = float(c0[i_]) * ((SXB_)[r_c_] * (SWB_)[n_c_]); \
+      }                                                                                            \
+    } else {                                                                                       \
+      _Pragma("clang loop unroll(full)")                                                           \
+      TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_c_, n_c_) {                                               \
+        if (r_c_ < rows && n_c_ < cols) (ACC_)[i_] = float(c0[i_]) * ((SXB_)[r_c_] * (SWB_)[n_c_]); \
+      }                                                                                            \
+    }                                                                                              \
+  } while (0)
+
+#define TNX_M51_ACC_FMA(SXB_, SWB_, ACC_)                                                          \
+  do {                                                                                             \
+    if (all_held) {                                                                                \
+      _Pragma("clang loop unroll(full)")                                                           \
+      TNX_FOR_ALL_IN(CAP, c0, i_, r_c_, n_c_) {                                                    \
+        if (r_c_ < rows && n_c_ < cols) (ACC_)[i_] = metal::fma(float(c0[i_]), (SXB_)[r_c_] * (SWB_)[n_c_], (ACC_)[i_]); \
+      }                                                                                            \
+    } else {                                                                                       \
+      _Pragma("clang loop unroll(full)")                                                           \
+      TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_c_, n_c_) {                                               \
+        if (r_c_ < rows && n_c_ < cols) (ACC_)[i_] = metal::fma(float(c0[i_]), (SXB_)[r_c_] * (SWB_)[n_c_], (ACC_)[i_]); \
+      }                                                                                            \
+    }                                                                                              \
+  } while (0)
+
+threadgroup float* sx = (threadgroup float*)smem;
+threadgroup float* sw = sx + SG_B * BM;
+float acc[CAP];
+
+for (int g0 = 0; g0 < KG; g0 += SG_B) {
+  if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int cnt = metal::min(SG_B, KG - g0);
+  TNX_M51_LOAD_XS(sx, g0, cnt);
+  TNX_M51_LOAD_WS(sw, g0, cnt);
+  auto sa0 = tX.template slice<FG, BM>(g0 * FG, 0);
+  auto sb0 = tW.template slice<FG, BN>(g0 * FG, 0);
+  op_m.run(sa0, sb0, c0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (g0 == 0) {
+    TNX_M51_ACC_SET(sx, sw, acc);
+  } else {
+    TNX_M51_ACC_FMA(sx, sw, acc);
+  }
+  for (int b = 1; b < cnt; ++b) {
+    const int g = g0 + b;
+    auto sa = tX.template slice<FG, BM>(g * FG, 0);
+    auto sb = tW.template slice<FG, BN>(g * FG, 0);
+    op_m.run(sa, sb, c0);
+    TNX_M51_ACC_FMA(sx + b * BM, sw + b * BN, acc);
+  }
+}
+
+#undef TNX_M51_LOAD_XS
+#undef TNX_M51_LOAD_WS
+#undef TNX_M51_ACC_SET
+#undef TNX_M51_ACC_FMA
+
+if (hover) {
+  TNX_FOR_HELD(c0, i, r_c, n_c) {
+    if (r_c < rows && n_c < cols) {
+      LOGITS[size_t(m0 + r_c) * size_t(E) + size_t(n0 + n_c)] = TNX_NAN;
+    }
+  }
+} else if (all_held) {
+  _Pragma("clang loop unroll(full)")
+  TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
+    if (r_c < rows && n_c < cols) {
+      LOGITS[size_t(m0 + r_c) * size_t(E) + size_t(n0 + n_c)] = acc[i];
+    }
+  }
+} else {
+  _Pragma("clang loop unroll(full)")
+  TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
+    if (r_c < rows && n_c < cols) {
+      LOGITS[size_t(m0 + r_c) * size_t(E) + size_t(n0 + n_c)] = acc[i];
+    }
+  }
+}
+
+#elif FUSED_MOE_MODE == 52
+
+// NAX Split-N Small-M Router Launch 2: M-TG (1 SG/TG = 32 threads) exact FP32 softmax + top-K + renorm + SG_LOGIT.
+//   LOGITS  [M, E]     float (L2-resident output of MODE 51)
+//   XQ      [M, K]     int8  (H=256 FWHT-rotated + B256F quantized)
+//   XS      [K/256, M] float
+//   WSG_ROT [K]        float (H=256 FWHT-rotated shared_expert_gate weights)
+// -> INDS     [M * NK] uint
+// -> SCORES   [M, NK]  TOUT
+// -> SG_LOGIT [M]      TOUT
+// Template ints: K, E, NK. Template dtype: TOUT.
+// Grid: (M * 32, 1, 1), TG: (32, 1, 1).
+constexpr int FG = 256;
+constexpr int KG = K / FG;
+static_assert(K >= FG && (K % FG) == 0 && E >= NK && E <= 256 && NK >= 1 && NK <= 16, "invalid MODE 52 dims");
+
+const int M = LOGITS_shape[0];
+const int tok = int(threadgroup_position_in_grid.x);
+if (tok >= M) return;
+
+const uint lane = thread_index_in_simdgroup;
+
+// 1. Shared-expert gate logit: SG_LOGIT[tok] = sum_g XS[g, tok] * dot(XQ[tok, g*256..], WSG_ROT[g*256..])
+{
+  const device int8_t* xq_tok = XQ + size_t(tok) * size_t(K);
+  float sg_acc = 0.0f;
+  for (int g = 0; g < KG; ++g) {
+    const int k_off = g * FG + int(lane) * 8;
+    const uint2 xv = *(const device uint2*)(xq_tok + k_off);
+    const char4 q0 = as_type<char4>(xv.x);
+    const char4 q1 = as_type<char4>(xv.y);
+    const float4 w0 = *(const device float4*)(WSG_ROT + k_off);
+    const float4 w1 = *(const device float4*)(WSG_ROT + k_off + 4);
+    float d = metal::dot(float4(q0), w0) + metal::dot(float4(q1), w1);
+    d = simd_sum(d);
+    if (lane == 0u) {
+      sg_acc = metal::fma(d, float(XS[size_t(g) * size_t(M) + size_t(tok)]), sg_acc);
+    }
+  }
+  if (lane == 0u) {
+    SG_LOGIT[tok] = TOUT(sg_acc);
+  }
+}
+
+// 2. Exact FP32 softmax + top-K + renorm (identical math to MODE 35)
+constexpr uint EPL = (E + 31) / 32;
+const device float* rk = LOGITS + size_t(tok) * size_t(E);
+float mine[EPL];
+float mx = -INFINITY;
+for (uint i = 0; i < EPL; ++i) {
+  const uint e = lane + 32u * i;
+  const float v = (e < uint(E)) ? rk[e] : -INFINITY;
+  mine[i] = v;
+  mx = metal::max(mx, v);
+}
+const float smax = simd_max(mx);
+float acc_s = 0.0f;
+for (uint i = 0; i < EPL; ++i) {
+  const uint e = lane + 32u * i;
+  acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
+}
+const float snorm = 1.0f / simd_sum(acc_s);
+
+uint my_sel_idx = 0u;
+float my_sel_val = 0.0f;
+for (int k_r = 0; k_r < NK; ++k_r) {
+  float best = -INFINITY;
+  uint bslot = 0xFFFFFFFFu;
+  for (uint i = 0; i < EPL; ++i) {
+    if (mine[i] > best) { best = mine[i]; bslot = i; }
+  }
+  const float gmax = simd_max(best);
+  const uint cand = (bslot != 0xFFFFFFFFu && best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
+  const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+  if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
+  if (int(lane) == k_r) {
+    my_sel_idx = gidx;
+    my_sel_val = rk[gidx];
+  }
+}
+
+float w = 0.0f;
+if (int(lane) < NK) {
+  w = metal::exp(my_sel_val - smax) * snorm;
+}
+float tot = 0.0f;
+for (int j = 0; j < NK; ++j) tot += simd_shuffle(w, ushort(j));
+w = w / tot;
+if (int(lane) < NK) {
+  const size_t out_off = size_t(tok) * size_t(NK) + size_t(lane);
+  INDS[out_off] = my_sel_idx;
+  SCORES[out_off] = TOUT(w);
 }
 
 #endif
