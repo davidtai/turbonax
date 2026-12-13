@@ -2622,7 +2622,7 @@ fn groupedWithReuse(
             if (req_s2_iters >= 2 and @rem(n, sgs * 4) == 0) break :blk_s2i 2;
             break :blk_s2i 1;
         } else 1;
-        const reuse_variant: u8 = if (s1_reuse and is_stage1 and k >= 1024 and sdk.mlx_device.naxAvailable())
+        const reuse_variant: u8 = if (s1_reuse and is_stage1 and k >= 1024 and total_pairs >= 192 and sdk.mlx_device.naxAvailable())
             3
         else if (s2_reuse_mode == 2 and !is_stage1 and k == 512 and sdk.mlx_device.naxAvailable())
             2
