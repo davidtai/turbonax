@@ -76,8 +76,8 @@ const DenseStage1FastCfgKey = struct { m_rows: c_int, inter: c_int, k_dim: c_int
 const RouterTopKGatePrefillCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, bm_t: c_int, nsg_t: c_int, dyn_t: c_int, in_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const RouterTopKGatePrefillI8CfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, bm_t: c_int, nsg_t: c_int, out_dt: mlx.mlx_dtype };
 const RouterTopKGateSmallM1tgCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
-const RouterTopKGateSplitNGemmCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, bm_t: c_int, bn_t: c_int, nsg_t: c_int };
-const RouterTopKGateSplitNSoftmaxCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
+const RouterTopKGateSplitNGemmCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, bm_t: c_int, bn_t: c_int, nsg_t: c_int, sk_t: c_int };
+const RouterTopKGateSplitNSoftmaxCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, topk: c_int, sk_t: c_int, out_dt: mlx.mlx_dtype };
 var g_swiglu_rot_cfgs: std.AutoHashMapUnmanaged(SwigluRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_shared_cfgs: std.AutoHashMapUnmanaged(Stage1H8SharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage1_h8_v24_cfgs: std.AutoHashMapUnmanaged(Stage1H8V24CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -7109,7 +7109,7 @@ pub fn moeRouterTopKGatePrefillI8(
 }
 
 /// Same as `moeRouterTopKGatePrefillI8`, with `allow_splitn` scoping whether `TNX_ROUTER_NAX_SPLITN`
-/// may activate the 2-launch split-N router path.
+/// and `TNX_ROUTER_NAX_SPLITK` may activate the 2-launch split-N / split-K router path.
 pub fn moeRouterTopKGatePrefillI8Scoped(
     xq: mlx.mlx_array, // [M, K] int8
     xs: mlx.mlx_array, // [K/256, M] float32
@@ -7162,14 +7162,17 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
     try mlx.check(mlx.mlx_contiguous(&wsg_c, wsg_rot, false, st));
 
     const splitn_mode = if (allow_splitn) parseEnvInt("TNX_ROUTER_NAX_SPLITN", 0) else 0;
-    if ((splitn_mode == 1 or splitn_mode == 2) and
-        m_rows >= 16 and m_rows <= 256 and e_cnt == 256 and k_dim == 2048)
+    const splitk_mode = if (allow_splitn) parseEnvInt("TNX_ROUTER_NAX_SPLITK", 0) else 0;
+    const sk_sn: c_int = if (splitk_mode == 2 or splitk_mode == 4 or splitk_mode == 8) splitk_mode else 1;
+    if ((splitn_mode == 1 or splitn_mode == 2 or sk_sn > 1) and
+        m_rows >= 16 and m_rows <= 256 and e_cnt == 256 and k_dim == 2048 and
+        @rem(nb_k, sk_sn) == 0)
     {
         const bm_sn: c_int = 32;
-        const bn_sn: c_int = if (splitn_mode == 2) 32 else 64;
+        const bn_sn: c_int = if (splitn_mode == 1) 64 else 32;
         const nsg_sn: c_int = 4;
 
-        // Launch 1: FUSED_MOE_MODE == 51 (NAX INT8 GEMM split across N -> L2-resident LOGITS [M, E] f32)
+        // Launch 1: FUSED_MOE_MODE == 51 (NAX INT8 GEMM split across N and optionally K -> L2-resident LOGITS f32)
         const kern_sn1 = try getRouterTopKGateSplitNGemmKernel();
         const key_sn1 = RouterTopKGateSplitNGemmCfgKey{
             .m_rows = m_rows,
@@ -7178,6 +7181,7 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
             .bm_t = bm_sn,
             .bn_t = bn_sn,
             .nsg_t = nsg_sn,
+            .sk_t = sk_sn,
         };
         _ = std.c.pthread_mutex_lock(&g_fused_mu);
         const kcfg_sn1 = g_router_topk_gate_splitn_gemm_cfgs.get(key_sn1) orelse blk_cfg_sn1: {
@@ -7189,15 +7193,21 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
             const nt_sn: c_int = nsg_sn * 32;
             const n_tiles: c_int = @divTrunc(e_cnt + bn_sn - 1, bn_sn);
             const m_tiles: c_int = @divTrunc(m_rows + bm_sn - 1, bm_sn);
-            const logits_sh = [_]c_int{ m_rows, e_cnt };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &logits_sh, 2, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * nt_sn, m_tiles, 1));
+            if (sk_sn > 1) {
+                const logits_sh3 = [_]c_int{ sk_sn, m_rows, e_cnt };
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &logits_sh3, 3, .float32));
+            } else {
+                const logits_sh2 = [_]c_int{ m_rows, e_cnt };
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &logits_sh2, 2, .float32));
+            }
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * nt_sn, m_tiles, sk_sn));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt_sn, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k_dim));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", e_cnt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_T", bm_sn));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN_T", bn_sn));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG_T", nsg_sn));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLIT_K", sk_sn));
             try g_router_topk_gate_splitn_gemm_cfgs.put(std.heap.c_allocator, key_sn1, cfg);
             break :blk_cfg_sn1 cfg;
         };
@@ -7214,13 +7224,14 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
         defer _ = mlx.mlx_array_free(logits_sn);
         try mlx.check(mlx.mlx_vector_array_get(&logits_sn, out_vec_sn1, 0));
 
-        // Launch 2: FUSED_MOE_MODE == 52 (M-TG 1-SG/token softmax + top-K + renorm + SG_LOGIT)
+        // Launch 2: FUSED_MOE_MODE == 52 (M-TG 1-SG/token optional fixed-order SPLIT_K fold + softmax + top-K + renorm + SG_LOGIT)
         const kern_sn2 = try getRouterTopKGateSplitNSoftmaxKernel();
         const key_sn2 = RouterTopKGateSplitNSoftmaxCfgKey{
             .m_rows = m_rows,
             .k_dim = k_dim,
             .e_cnt = e_cnt,
             .topk = topk,
+            .sk_t = sk_sn,
             .out_dt = out_dt,
         };
         _ = std.c.pthread_mutex_lock(&g_fused_mu);
@@ -7242,6 +7253,7 @@ pub fn moeRouterTopKGatePrefillI8Scoped(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k_dim));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", e_cnt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NK", topk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLIT_K", sk_sn));
             try g_router_topk_gate_splitn_softmax_cfgs.put(std.heap.c_allocator, key_sn2, cfg);
             break :blk_cfg_sn2 cfg;
         };
@@ -15435,4 +15447,217 @@ pub fn runWave8BRouterSplitNParity(st: mlx.mlx_stream) !void {
 
 test "gpu-nax: hint8_moe_fused Wave 8B Router Split-N & InvPair parity" {
     try runWave8BRouterSplitNParity(mlx.gpuStream());
+}
+
+/// Wave 10B Split-K Router (`FUSED_MOE_MODE == 51` + `MODE 52` fixed-order fold) GPU parity & 40L async bench:
+///   - Verifies parity (0 idx mismatches, `scores`/`sg_logit` `max_abs < 1e-4`, 4x 0-ULP repeat) across
+///     `M in {16, 32, 64, 128, 256}` for `SK=4` and `SK=8` vs `SK=1` (`TNX_ROUTER_NAX_SPLITN=2`),
+///     plus `allow_splitn=false` isolation.
+///   - Runs 40-layer pipelined async GPU benchmark at `M in {64, 128, 256}` (`MODE35` vs `SK=1` vs `SK=4` vs `SK=8`).
+pub fn runWave10RouterSplitKParity(st: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const root = @import("../root.zig");
+
+    const sv_splitn = try SavedEnv.save("TNX_ROUTER_NAX_SPLITN");
+    defer sv_splitn.restore();
+    const sv_splitk = try SavedEnv.save("TNX_ROUTER_NAX_SPLITK");
+    defer sv_splitk.restore();
+    const sv_r1tg = try SavedEnv.save("TNX_ROUTER_SMALLM_1TG");
+    defer sv_r1tg.restore();
+
+    if (setenv("TNX_ROUTER_SMALLM_1TG", "0", 1) != 0) return error.SetEnvFailed;
+
+    const k_dim: usize = 2048;
+    const e_cnt: usize = 256;
+    const topk: usize = 8;
+    const fmt_k: bf64.Format = .{ .h = 256, .scale = .block, .b = 256 };
+
+    const wr_buf = try alloc.alloc(f32, e_cnt * k_dim);
+    defer alloc.free(wr_buf);
+    const wsg_buf = try alloc.alloc(f32, k_dim);
+    defer alloc.free(wsg_buf);
+    fillNormalBuf(wr_buf, 0x10B0_0256, true);
+    fillNormalBuf(wsg_buf, 0x10B0_0999, true);
+
+    const wr_f32 = mlx.mlx_array_new_data(wr_buf.ptr, &[_]c_int{ @intCast(e_cnt), @intCast(k_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(wr_f32);
+    var wr_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wr_bf);
+    try mlx.check(mlx.mlx_astype(&wr_bf, wr_f32, .bfloat16, st));
+
+    const wsg_f32 = mlx.mlx_array_new_data(wsg_buf.ptr, &[_]c_int{ 1, @intCast(k_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(wsg_f32);
+    var wsg_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wsg_bf);
+    try mlx.check(mlx.mlx_astype(&wsg_bf, wsg_f32, .bfloat16, st));
+
+    var qwr = try root.quantizeI8(wr_bf, fmt_k, .w, st);
+    defer qwr.deinit();
+    const wsg_rot_2d = try root.rotateHint8(wsg_bf, 256, .float32, st);
+    defer _ = mlx.mlx_array_free(wsg_rot_2d);
+    var wsg_rot = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wsg_rot);
+    try mlx.check(mlx.mlx_reshape(&wsg_rot, wsg_rot_2d, &[_]c_int{@intCast(k_dim)}, 1, st));
+    try evalSlice(&[_]mlx.mlx_array{ qwr.q, qwr.s, wsg_rot });
+
+    // 1. Parity + 4x 0-ULP repeat across M in {16, 32, 64, 128, 256} for SK=4 and SK=8 vs SK=1 (SPLITN=2)
+    for ([_]usize{ 16, 32, 64, 128, 256 }) |m_test| {
+        const pairs_t = m_test * topk;
+        const x_buf = try alloc.alloc(f32, m_test * k_dim);
+        defer alloc.free(x_buf);
+        fillNormalBuf(x_buf, 0x10B1_0000 +% @as(u64, @intCast(m_test)), true);
+        const x_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_test), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_f32);
+        var x_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf);
+        try mlx.check(mlx.mlx_astype(&x_bf, x_f32, .bfloat16, st));
+        var qx = try root.quantizeI8(x_bf, fmt_k, .x, st);
+        defer qx.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ qx.q, qx.s });
+
+        // Reference: SK=1 (TNX_ROUTER_NAX_SPLITN=2, TNX_ROUTER_NAX_SPLITK=0)
+        if (setenv("TNX_ROUTER_NAX_SPLITN", "2", 1) != 0) return error.SetEnvFailed;
+        if (setenv("TNX_ROUTER_NAX_SPLITK", "0", 1) != 0) return error.SetEnvFailed;
+        var r_ref = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, st);
+        defer r_ref.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ r_ref.inds_u32, r_ref.scores, r_ref.sg_logit });
+        const ind_ref = (mlx.mlx_array_data_uint32(r_ref.inds_u32) orelse return error.NoHostData)[0..pairs_t];
+        const sc_ref = (mlx.mlx_array_data_float32(r_ref.scores) orelse return error.NoHostData)[0..pairs_t];
+        const sg_ref = (mlx.mlx_array_data_float32(r_ref.sg_logit) orelse return error.NoHostData)[0..m_test];
+
+        for ([_][*:0]const u8{ "4", "8" }) |sk_str| {
+            if (setenv("TNX_ROUTER_NAX_SPLITN", "2", 1) != 0) return error.SetEnvFailed;
+            if (setenv("TNX_ROUTER_NAX_SPLITK", sk_str, 1) != 0) return error.SetEnvFailed;
+
+            var runs: [4]RouterTopKGateOut = undefined;
+            var ev_runs: [4 * 3]mlx.mlx_array = undefined;
+            for (0..4) |ri| {
+                runs[ri] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, st);
+                ev_runs[ri * 3 + 0] = runs[ri].inds_u32;
+                ev_runs[ri * 3 + 1] = runs[ri].scores;
+                ev_runs[ri * 3 + 2] = runs[ri].sg_logit;
+            }
+            defer for (0..4) |ri| runs[ri].deinit();
+            try evalSlice(&ev_runs);
+
+            const ind0 = (mlx.mlx_array_data_uint32(runs[0].inds_u32) orelse return error.NoHostData)[0..pairs_t];
+            const sc0 = (mlx.mlx_array_data_float32(runs[0].scores) orelse return error.NoHostData)[0..pairs_t];
+            const sg0 = (mlx.mlx_array_data_float32(runs[0].sg_logit) orelse return error.NoHostData)[0..m_test];
+
+            var idx_mm: usize = 0;
+            var rep_mm: usize = 0;
+            var sc_max_abs: f64 = 0.0;
+            var sg_max_abs: f64 = 0.0;
+            for (0..pairs_t) |p_idx| {
+                if (ind_ref[p_idx] != ind0[p_idx]) idx_mm += 1;
+                sc_max_abs = @max(sc_max_abs, @abs(@as(f64, sc_ref[p_idx]) - @as(f64, sc0[p_idx])));
+            }
+            for (0..m_test) |m_idx| {
+                sg_max_abs = @max(sg_max_abs, @abs(@as(f64, sg_ref[m_idx]) - @as(f64, sg0[m_idx])));
+            }
+            for (1..4) |ri| {
+                const ind_r = (mlx.mlx_array_data_uint32(runs[ri].inds_u32) orelse return error.NoHostData)[0..pairs_t];
+                const sc_r = (mlx.mlx_array_data_float32(runs[ri].scores) orelse return error.NoHostData)[0..pairs_t];
+                const sg_r = (mlx.mlx_array_data_float32(runs[ri].sg_logit) orelse return error.NoHostData)[0..m_test];
+                for (0..pairs_t) |p_idx| {
+                    if (ind0[p_idx] != ind_r[p_idx]) rep_mm += 1;
+                    if (@as(u32, @bitCast(sc0[p_idx])) != @as(u32, @bitCast(sc_r[p_idx]))) rep_mm += 1;
+                }
+                for (0..m_test) |m_idx| {
+                    if (@as(u32, @bitCast(sg0[m_idx])) != @as(u32, @bitCast(sg_r[m_idx]))) rep_mm += 1;
+                }
+            }
+            if (idx_mm != 0 or rep_mm != 0 or sc_max_abs >= 1e-4 or sg_max_abs >= 1e-4) {
+                std.debug.print(
+                    "Wave 10B Router Split-K SK={s} M={d}: idx_mm={d} rep4_mm={d} sc_max={e:.3} sg_max={e:.3} -> FAIL\n",
+                    .{ std.mem.span(sk_str), m_test, idx_mm, rep_mm, sc_max_abs, sg_max_abs },
+                );
+                return error.ParityTestFailed;
+            }
+            std.debug.print(
+                "  [Wave10B] Router Split-K SK={s} M={d}: idx_mm=0 rep4_mm=0 sc_max={e:.2} sg_max={e:.2} -> ok\n",
+                .{ std.mem.span(sk_str), m_test, sc_max_abs, sg_max_abs },
+            );
+        }
+
+        // Verify allow_splitn=false isolates B=1 from TNX_ROUTER_NAX_SPLITK
+        if (m_test == 64) {
+            if (setenv("TNX_ROUTER_NAX_SPLITN", "0", 1) != 0) return error.SetEnvFailed;
+            if (setenv("TNX_ROUTER_NAX_SPLITK", "8", 1) != 0) return error.SetEnvFailed;
+            var r_iso = try moeRouterTopKGatePrefillI8Scoped(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .float32, false, st);
+            defer r_iso.deinit();
+            try evalSlice(&[_]mlx.mlx_array{ r_iso.inds_u32, r_iso.scores, r_iso.sg_logit });
+            const ind_iso = (mlx.mlx_array_data_uint32(r_iso.inds_u32) orelse return error.NoHostData)[0..pairs_t];
+            var iso_mm: usize = 0;
+            for (0..pairs_t) |p_idx| {
+                if (ind_ref[p_idx] != ind_iso[p_idx]) iso_mm += 1;
+            }
+            if (iso_mm != 0) {
+                std.debug.print("Wave 10B Router Split-K allow_splitn=false M=64: iso_mm={d} -> FAIL\n", .{iso_mm});
+                return error.ParityTestFailed;
+            }
+        }
+    }
+
+    // 2. 40-layer pipelined async GPU benchmark at M in {64, 128, 256} (bf16 output, matching live serving path)
+    const bench_iters: usize = 40;
+    const arm_sn = [_][*:0]const u8{ "0", "2", "2", "2" };
+    const arm_sk = [_][*:0]const u8{ "0", "0", "4", "8" };
+    for ([_]usize{ 64, 128, 256 }) |m_bench| {
+        const xb_buf = try alloc.alloc(f32, m_bench * k_dim);
+        defer alloc.free(xb_buf);
+        fillNormalBuf(xb_buf, 0x10B2_0000 +% @as(u64, @intCast(m_bench)), true);
+        const xb_f32 = mlx.mlx_array_new_data(xb_buf.ptr, &[_]c_int{ @intCast(m_bench), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(xb_f32);
+        var xb_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xb_bf);
+        try mlx.check(mlx.mlx_astype(&xb_bf, xb_f32, .bfloat16, st));
+        var qxb = try root.quantizeI8(xb_bf, fmt_k, .x, st);
+        defer qxb.deinit();
+        try evalSlice(&[_]mlx.mlx_array{ qxb.q, qxb.s });
+
+        var ms_arms: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 };
+        for (0..4) |arm_i| {
+            if (setenv("TNX_ROUTER_NAX_SPLITN", arm_sn[arm_i], 1) != 0) return error.SetEnvFailed;
+            if (setenv("TNX_ROUTER_NAX_SPLITK", arm_sk[arm_i], 1) != 0) return error.SetEnvFailed;
+            for (0..4) |_| {
+                var w0 = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+                defer w0.deinit();
+                try evalSlice(&[_]mlx.mlx_array{ w0.inds_u32, w0.scores, w0.sg_logit });
+            }
+            try mlx.check(mlx.mlx_synchronize(st));
+            const t_arm = nowNs();
+            var outs_arm: [bench_iters]RouterTopKGateOut = undefined;
+            var ev_arm: [bench_iters * 3]mlx.mlx_array = undefined;
+            for (0..bench_iters) |bi| {
+                outs_arm[bi] = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
+                ev_arm[bi * 3 + 0] = outs_arm[bi].inds_u32;
+                ev_arm[bi * 3 + 1] = outs_arm[bi].scores;
+                ev_arm[bi * 3 + 2] = outs_arm[bi].sg_logit;
+            }
+            try evalSlice(&ev_arm);
+            try mlx.check(mlx.mlx_synchronize(st));
+            ms_arms[arm_i] = @as(f64, @floatFromInt(nowNs() - t_arm)) / 1_000_000.0;
+            for (0..bench_iters) |bi| outs_arm[bi].deinit();
+        }
+        std.debug.print(
+            "  [Wave10B] Router 40L warm M={d} E=256 K=2048: MODE35={d:.3}ms | SK=1(BN=32)={d:.3}ms | SK=4={d:.3}ms (d={d:.3}ms) | SK=8={d:.3}ms (d={d:.3}ms)\n",
+            .{
+                m_bench,
+                ms_arms[0],
+                ms_arms[1],
+                ms_arms[2],
+                ms_arms[2] - ms_arms[1],
+                ms_arms[3],
+                ms_arms[3] - ms_arms[1],
+            },
+        );
+    }
+
+    std.debug.print("gpu-nax hint8_moe_fused: Wave 10B Router Split-K parity -> ok\n", .{});
+}
+
+test "gpu-nax: hint8_moe_fused Wave 10B Router Split-K parity" {
+    try runWave10RouterSplitKParity(mlx.gpuStream());
 }
