@@ -123,6 +123,9 @@ test "gpu-nax: hint8_moe_fused: Stage1 SwiGLU+quant, Stage2 scatter, decode Stag
 test "gpu-nax: hint4l: unpack, decode GEMV, Stage2 wsum, prefill coop NAX & scatter parity (G16 & G32)" {
     try nax.hint4l.moe.suiteParity();
 }
+test "gpu-nax: hint4l: RegDirect Stage-1 fused rotQuant256 (MODE 40) 0-ULP parity and repeat determinism" {
+    try nax.hint4l.moe.suiteRegDirectS1FuseRqParity();
+}
 test "gpu-nax: qwen4/hc: fused HC norm+rot+write, inject, and SiLU+up+mix parity" {
     try nax.qwen4.hc.suiteParity();
 }
