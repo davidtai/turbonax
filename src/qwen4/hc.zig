@@ -3264,10 +3264,10 @@ pub fn hcSmallMM192T64() c_int {
 }
 
 /// Opt-in HC-1 small-M M>=192 up-mix optimization (`TNX_HC_SMALLM_M192_OPT`: `0` = default OFF,
-/// `1` = `BM=64, BN=64, NSG=4`, `2` = `BM=64, BN=32, NSG=4`, `3` = `BM=128, BN=32, NSG=4`, `4` = `BM=128, BN=32, NSG=8`;
+/// `1` = `BM=64, BN=64, NSG=4`, `2` = `BM=64, BN=32, NSG=4`, `3` = `BM=128, BN=32, NSG=4`;
 /// all with `HC6_SWZ=1` (`SWZ_W=8`) and `hT_0/hT_1` double-buffering `HC6_DB_MT1=1` at `m_rows >= 192`, 0-ULP bit-exact).
 pub fn hcSmallMM192Opt() c_int {
-    return readCachedChoiceEnv(&g_hc_smallm_m192_opt_env, "TNX_HC_SMALLM_M192_OPT", null, &.{ 1, 2, 3, 4 });
+    return readCachedChoiceEnv(&g_hc_smallm_m192_opt_env, "TNX_HC_SMALLM_M192_OPT", null, &.{ 1, 2, 3 });
 }
 
 /// Opt-in HC-2 small-M M>=192 down-splitK optimization (`TNX_HC_SMALLM_M192_SK4`: `0` = default OFF,
@@ -3672,7 +3672,7 @@ pub fn hcUpMixPrefillFromHSmallM(
     const m192_opt_raw = hcSmallMM192Opt();
     const m192_opt_mode: c_int = if (m_rows >= 192) switch (m192_opt_raw) {
         1 => if (@rem(hidden, 64) == 0) 1 else 0,
-        2, 3, 4 => if (@rem(hidden, 32) == 0) m192_opt_raw else 0,
+        2, 3 => if (@rem(hidden, 32) == 0) m192_opt_raw else 0,
         else => 0,
     } else 0;
     const m192_opt = (m192_opt_mode != 0);
@@ -3680,7 +3680,7 @@ pub fn hcUpMixPrefillFromHSmallM(
     const use_bn32 = (!m192_opt and !m192_t64 and hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
     const bn: c_int = switch (m192_opt_mode) {
         1 => 64,
-        2, 3, 4 => 32,
+        2, 3 => 32,
         else => if (use_bn32) 32 else 64,
     };
     if (m_rows < 1 or hc < 1 or hc > 8 or hidden < bn or @rem(hidden, bn) != 0) {
@@ -3690,7 +3690,7 @@ pub fn hcUpMixPrefillFromHSmallM(
     const up_bm_ovr = hcSmallMUpBm();
     const bm: c_int = switch (m192_opt_mode) {
         1, 2 => 64,
-        3, 4 => 128,
+        3 => 128,
         else => if (m192_t64)
             64
         else if (use_bn32)
@@ -3700,7 +3700,6 @@ pub fn hcUpMixPrefillFromHSmallM(
     };
     const nsg: c_int = switch (m192_opt_mode) {
         1, 2, 3 => 4,
-        4 => 8,
         else => if (use_bn32) 4 else if (bm <= 32) 4 else 8,
     };
     const swz: c_int = if (m192_opt) 1 else 0;
