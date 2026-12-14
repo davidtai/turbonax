@@ -8692,12 +8692,15 @@ constexpr int N_PAIRS = NB_STREAM / 2;
 constexpr int MAX_C = (NB_STREAM + NSG - 1) / NSG;
 constexpr int N_RG = N_DOWN / NSG;
 static_assert(FAST3 == 0 || N_RG >= 8, "HC_MODE 18 FAST3 requires N_DOWN / NSG >= 8");
-static_assert(ROW_PAR == 0 || BM == 1, "HC_MODE 18 ROW_PAR requires BM == 1");
+static_assert(ROW_PAR == 0 || BM == 1 || BM == 2, "HC_MODE 18 ROW_PAR requires BM == 1 or 2");
 
-// Dual-die row-parallel layout (#1751, ROW_PAR != 0): grid.x = M rows (fastest-varying to keep
+// Dual-die row-parallel layout (#1751, ROW_PAR != 0): grid.x = ceil(M/BM) row groups (fastest-varying to keep
 // each down_q weight tile hot across all M tokens), grid.y = total_tgs with injection TGs first.
 const int tg_x = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
-const int m_base = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.x) : (int(threadgroup_position_in_grid.y) * BM);
+const int m_base = (ROW_PAR != 0) ? (int(threadgroup_position_in_grid.x) * BM) : (int(threadgroup_position_in_grid.y) * BM);
+size_t h_elems_18 = 1u;
+for (int d_i = 0; d_i < int(h_in_ndim); ++d_i) h_elems_18 *= size_t(h_in_shape[d_i]);
+const int m_tot = int(h_elems_18 / size_t(HC * HIDDEN));
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sgid * 32u + lane;
@@ -8768,8 +8771,11 @@ if (is_down) {
   }
 
   float out_dp[BM];
+#pragma clang loop unroll(full)
+  for (int bm_i = 0; bm_i < BM; ++bm_i) out_dp[bm_i] = 0.0f;
   for (int bm_i = 0; bm_i < BM; ++bm_i) {
     const int m_idx = m_base + bm_i;
+    if (m_idx >= m_tot) break;
     const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
 #if HC_WITH_WRITE != 0
     const size_t out_off = size_t(m_idx) * size_t(HIDDEN);
@@ -8943,7 +8949,10 @@ if (is_down) {
   if (lane == 0u) {
 #pragma clang loop unroll(full)
     for (int bm_i = 0; bm_i < BM; ++bm_i) {
-      down_part[(size_t(m_base + bm_i) * size_t(HC) + size_t(s_idx)) * size_t(N_DOWN) + size_t(n)] = out_dp[bm_i];
+      const int m_idx = m_base + bm_i;
+      if (m_idx < m_tot) {
+        down_part[(size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(N_DOWN) + size_t(n)] = out_dp[bm_i];
+      }
     }
   }
 } else {
@@ -8970,6 +8979,7 @@ if (is_down) {
 
   for (int bm_i = 0; bm_i < BM; ++bm_i) {
     const int m_idx = m_base + bm_i;
+    if (m_idx >= m_tot) break;
     const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
 #if HC_WITH_WRITE != 0
     const size_t out_off = size_t(m_idx) * size_t(HIDDEN);

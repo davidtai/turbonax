@@ -172,6 +172,7 @@ var g_hc_l1_ksplit_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_ntg_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l2_u2v_wide_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_l2_nsg4_flag: std.atomic.Value(u8) = .init(0);
 var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_row_par_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
@@ -195,9 +196,9 @@ var g_hc_mode18_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_hc_smallm_norm_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_hc_smallm_norm_down_eps_bits: std.atomic.Value(u32) = .init(0);
 var g_l1_fast_cfgs: [65][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_l1_mode18_fast_cfgs: [65][2][2][2][3]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(@splat(.init(null))))));
+var g_l1_mode18_fast_cfgs: [65][2][2][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(@splat(.init(null))))));
 var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
-var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_l2_u2v_fast_cfgs: [65][2][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(@splat(.init(null))))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_norm_fast_cfgs: [513][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
 var g_smallm_down_fast_cfgs: [513][7][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
@@ -227,6 +228,7 @@ pub fn reloadHcEnv() void {
     g_hc_l1_ntg_env.store(-1, .monotonic);
     g_hc_l2_u2v_env.store(-1, .monotonic);
     g_hc_l2_u2v_wide_env.store(-1, .monotonic);
+    g_hc_l2_nsg4_flag.store(0, .monotonic);
     g_hc_l1_fast_env.store(-1, .monotonic);
     g_hc_l1_row_par_env.store(-1, .monotonic);
     g_hc_smallm_up_bm_env.store(-1, .monotonic);
@@ -270,7 +272,9 @@ pub fn reloadHcEnv() void {
     for (&g_l2_u2v_fast_cfgs) |*m_row| {
         for (m_row) |*sp_row| {
             for (sp_row) |*inj_row| {
-                for (inj_row) |*slot| slot.store(null, .release);
+                for (inj_row) |*jhs_row| {
+                    for (jhs_row) |*slot| slot.store(null, .release);
+                }
             }
         }
     }
@@ -1541,6 +1545,10 @@ fn hcL2U2vWideMode() c_int {
     return readCachedChoiceEnv(&g_hc_l2_u2v_wide_env, "TNX_HC_L2_U2V_WIDE", null, &.{ 1, 2, 3 });
 }
 
+fn hcL2Nsg4Enabled() bool {
+    return readCachedBoolEnv(&g_hc_l2_nsg4_flag, "TNX_HC_L2_NSG4", false);
+}
+
 fn canUseUpMixU2v(hc: c_int, hidden: c_int, m_rows: c_int, u2v_mode: c_int) bool {
     const wide = hcL2U2vWideMode();
     const m_ok = switch (wide) {
@@ -1576,15 +1584,16 @@ fn launchUpMixU2v(
     if (!canUseUpMixU2v(hc, hidden, m_rows, u2v_mode)) return error.TurboNaxBadShape;
     const with_inj = inj_part_opt != null;
     const kern = try getUpMixU2vKernel(sum_partials, with_inj);
+    const l2_nsg4 = (u2v_mode == 3) and hcL2Nsg4Enabled();
     const cap_bm4 = (hcL2U2vWideMode() == 3 and m_rows > 8);
     const allow_flat = use_flat_cache and !cap_bm4;
     const is_std_shape = allow_flat and (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 64);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_l2_u2v_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_l2_u2v_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)][@intFromBool(l2_nsg4)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const nsg: c_int = if (u2v_mode == 3) 8 else 4;
+        const nsg: c_int = if (u2v_mode == 3 and !l2_nsg4) 8 else 4;
         const bm: c_int = if (m_rows <= 8)
             m_rows
         else if (cap_bm4 and @rem(m_rows, 4) == 0)
@@ -1639,7 +1648,7 @@ fn launchUpMixU2v(
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_l2_u2v_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)].store(c_found.ctx, .release);
+            g_l2_u2v_fast_cfgs[@intCast(m_rows)][@intFromBool(sum_partials)][@intFromBool(with_inj)][@intFromBool(up_jhs)][@intFromBool(l2_nsg4)].store(c_found.ctx, .release);
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;
@@ -2817,7 +2826,9 @@ fn launchNormRotDownFastCore(
     const row_par_mode = hcL1RowParMode();
     const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 16);
     const row_par_x = use_row_par and (row_par_mode == 1);
-    const row_par_idx: usize = if (!use_row_par) 0 else if (row_par_x) 1 else 2;
+    const l1_bm2 = readCachedBoolEnv(&g_hc_l1_bm2_flag, "TNX_HC_L1_BM2", false);
+    const use_row_par_bm2 = row_par_x and l1_bm2;
+    const row_par_idx: usize = if (!use_row_par) 0 else if (use_row_par_bm2) 3 else if (row_par_x) 1 else 2;
     const allow_flat = use_flat_cache and !cap_bm4;
     const is_std_shape = allow_flat and (hc == 4 and hidden == 2048 and n_down == 256 and m_rows >= 1 and m_rows <= 64 and eps_bits != 0);
     const fast_eps = g_hc_mode18_eps_bits.load(.acquire);
@@ -2826,7 +2837,9 @@ fn launchNormRotDownFastCore(
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = if (use_row_par)
+        const bm: c_int = if (use_row_par_bm2)
+            2
+        else if (use_row_par)
             1
         else if (m_rows <= 8)
             m_rows
@@ -2840,7 +2853,7 @@ fn launchNormRotDownFastCore(
             2
         else
             1;
-        const grid_y: c_int = @divExact(m_rows, bm);
+        const grid_y: c_int = if (row_par_x) 1 else @divExact(m_rows, bm);
         const key = NormRotDownFastCfgKey{
             .hc = hc,
             .hidden = hidden,
@@ -2875,7 +2888,8 @@ fn launchNormRotDownFastCore(
             const nt: c_int = nsg * 32;
             const total_tgs: c_int = if (fast3) @divExact(n_down, nsg) * hc else (@divExact(n_down, nsg) + 1) * hc;
             if (row_par_x) {
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_rows * nt, total_tgs, 1));
+                const m_tgs: c_int = @divTrunc(m_rows + bm - 1, bm);
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_tgs * nt, total_tgs, 1));
             } else {
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, grid_y, 1));
             }
@@ -12779,4 +12793,213 @@ pub fn runWave10HcBn32Parity(st: mlx.mlx_stream) !void {
 
 test "gpu-nax: qwen4/hc: wave10a smallm up bn32 parity" {
     try runWave10HcBn32Parity(mlx.gpuStream());
+}
+
+/// Wave 31B B=1 HC 80-core wave-balance 0-ULP parity & repeat determinism suite (`HIDDEN=2048, K_HC=4`):
+/// tests `M in {1, 2, 6, 7, 8}` across `(with_write, with_inj)` combinations verifying 0-ULP bit-exact parity for:
+///   - `TNX_HC_L2_NSG4=1` vs `0` (`HC_MODE=17, U2V_MODE=3`, 256 TGs vs 128 TGs)
+///   - `TNX_HC_L1_BM2=1` vs `0` (`HC_MODE=18, ROW_PAR=1`, `ceil(M/2)` row-pairs/TG including odd `M=7`)
+///   - Stacked `TNX_HC_L2_NSG4=1 + TNX_HC_L1_BM2=1` + repeat determinism (and `FAST3=1` odd-M check).
+pub fn suiteWave31HcB1Parity() !void {
+    const st = mlx.gpuStream();
+    if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const saved = [_]HcSavedEnv{
+        try HcSavedEnv.save(alloc, "TNX_HC_L1_FAST"),
+        try HcSavedEnv.save(alloc, "TNX_HC_L1_ROW_PAR"),
+        try HcSavedEnv.save(alloc, "TNX_HC_L1_BM2"),
+        try HcSavedEnv.save(alloc, "TNX_HC_L2_U2V"),
+        try HcSavedEnv.save(alloc, "TNX_HC_L2_NSG4"),
+    };
+    defer {
+        for (saved) |sv| sv.restore(alloc);
+        reloadHcEnv();
+    }
+
+    const hc: c_int = 4;
+    const hidden: c_int = 2048;
+    const low: c_int = 256;
+    const k_w: c_int = hc * hidden;
+    const eps: f32 = 1e-6;
+
+    const nw = try hcMakeTestBf(alloc, 0x31B1, &.{ hc, hidden }, 0.4, st);
+    defer _ = mlx.mlx_array_free(nw);
+    const dw_bf = try hcMakeTestBf(alloc, 0x31B2, &.{ low, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(dw_bf);
+    const uw_bf = try hcMakeTestBf(alloc, 0x31B3, &.{ k_w, low }, 0.1, st);
+    defer _ = mlx.mlx_array_free(uw_bf);
+    const iw_nk = try hcMakeTestBf(alloc, 0x31B4, &.{ hc, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(iw_nk);
+    var iw_kn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_kn);
+    try mlx.check(mlx.mlx_transpose(&iw_kn, iw_nk, st));
+    var iw_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_t);
+    try mlx.check(mlx.mlx_contiguous(&iw_t, iw_kn, true, st));
+
+    var q_dn = try @import("../root.zig").quantizeI8(dw_bf, @import("../root.zig").hint8Format(@intCast(k_w)).?, .w, st);
+    defer q_dn.deinit();
+    var q_up = try @import("../root.zig").quantizeI8(uw_bf, @import("../root.zig").hint8Format(@intCast(low)).?, .w, st);
+    defer q_up.deinit();
+
+    // Repack q_up weights to [J, H, S] layout (up_jhs = true) as used by live U2V_MODE=3.
+    var uq3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uq3);
+    try mlx.check(mlx.mlx_reshape(&uq3, q_up.q, &.{ hc, hidden, low }, 3, st));
+    var uq3_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uq3_t);
+    try mlx.check(mlx.mlx_transpose_axes(&uq3_t, uq3, &.{ 1, 0, 2 }, 3, st));
+    var uq_jhs3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uq_jhs3);
+    try mlx.check(mlx.mlx_contiguous(&uq_jhs3, uq3_t, true, st));
+    var uq_jhs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uq_jhs);
+    try mlx.check(mlx.mlx_reshape(&uq_jhs, uq_jhs3, &.{ k_w, low }, 2, st));
+
+    var us2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(us2);
+    try mlx.check(mlx.mlx_reshape(&us2, q_up.s, &.{ hc, hidden }, 2, st));
+    var us2_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(us2_t);
+    try mlx.check(mlx.mlx_transpose(&us2_t, us2, st));
+    var us_jhs2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(us_jhs2);
+    try mlx.check(mlx.mlx_contiguous(&us_jhs2, us2_t, true, st));
+    var us_jhs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(us_jhs);
+    try mlx.check(mlx.mlx_reshape(&us_jhs, us_jhs2, &.{k_w}, 1, st));
+
+    const setW31Env = struct {
+        fn apply(l1_fast_s: [*:0]const u8, l1_bm2_s: [*:0]const u8, l2_nsg4_s: [*:0]const u8) void {
+            _ = HcTestEnvC.setenv("TNX_HC_L1_FAST", l1_fast_s, 1);
+            _ = HcTestEnvC.setenv("TNX_HC_L1_ROW_PAR", "1", 1);
+            _ = HcTestEnvC.setenv("TNX_HC_L1_BM2", l1_bm2_s, 1);
+            _ = HcTestEnvC.setenv("TNX_HC_L2_U2V", "3", 1);
+            _ = HcTestEnvC.setenv("TNX_HC_L2_NSG4", l2_nsg4_s, 1);
+            reloadHcEnv();
+        }
+    }.apply;
+
+    for ([_]c_int{ 1, 2, 6, 7, 8 }) |m_val| {
+        const h0 = try hcMakeTestBf(alloc, 0x31C0 + @as(u64, @intCast(m_val)), &.{ 1, m_val, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h0);
+        const pout = try hcMakeTestBf(alloc, 0x31D0 + @as(u64, @intCast(m_val)), &.{ 1, m_val, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(pout);
+        const pinj = try hcMakeTestBf(alloc, 0x31E0 + @as(u64, @intCast(m_val)), &.{ 1, m_val, hc, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pinj);
+
+        for ([_]bool{ false, true }) |with_write| {
+            for ([_]bool{ false, true }) |with_inj| {
+                const iw_opt: ?mlx.mlx_array = if (with_inj) iw_t else null;
+                const po_opt: ?mlx.mlx_array = if (with_write) pout else null;
+                const pi_opt: ?mlx.mlx_array = if (with_write) pinj else null;
+
+                // Baseline: L1_FAST=5, ROW_PAR=1, L1_BM2=0, L2_U2V=3, L2_NSG4=0
+                setW31Env("5", "0", "0");
+                var nd_ref = try hcNormRotDown(h0, nw, q_dn.q, q_dn.s, iw_opt, po_opt, pi_opt, hc, hidden, low, m_val, eps, st);
+                defer nd_ref.deinit();
+                var um_ref_inj: UpMixWithInjOut = .{ .mixed = .{ .ctx = null }, .inj = .{ .ctx = null } };
+                defer um_ref_inj.deinit();
+                var um_ref_mix: mlx.mlx_array = .{ .ctx = null };
+                defer if (um_ref_mix.ctx != null) {
+                    _ = mlx.mlx_array_free(um_ref_mix);
+                };
+                if (with_inj) {
+                    um_ref_inj = try hcSiluRotUpMix2JhsWithInj(nd_ref.down_part, uq_jhs, us_jhs, nd_ref.n4, nd_ref.inj_part, hc, hidden, m_val, st);
+                } else {
+                    um_ref_mix = try hcSiluRotUpMix2Jhs(nd_ref.down_part, uq_jhs, us_jhs, nd_ref.n4, hc, hidden, m_val, st);
+                }
+                const ref_mix = if (with_inj) um_ref_inj.mixed else um_ref_mix;
+
+                // Arm A: TNX_HC_L2_NSG4=1 (L1_BM2=0)
+                setW31Env("5", "0", "1");
+                if (with_inj) {
+                    var um_a = try hcSiluRotUpMix2JhsWithInj(nd_ref.down_part, uq_jhs, us_jhs, nd_ref.n4, nd_ref.inj_part, hc, hidden, m_val, st);
+                    defer um_a.deinit();
+                    try hcExpectEqualBf16Bits(um_a.mixed, ref_mix, @intCast(m_val * hidden), "wave31b_l2_nsg4.mixed");
+                    try hcExpectEqualBf16Bits(um_a.inj, um_ref_inj.inj, @intCast(m_val * hc), "wave31b_l2_nsg4.inj");
+                } else {
+                    const mix_a = try hcSiluRotUpMix2Jhs(nd_ref.down_part, uq_jhs, us_jhs, nd_ref.n4, hc, hidden, m_val, st);
+                    defer _ = mlx.mlx_array_free(mix_a);
+                    try hcExpectEqualBf16Bits(mix_a, ref_mix, @intCast(m_val * hidden), "wave31b_l2_nsg4_noinj.mixed");
+                }
+
+                // Arm B: TNX_HC_L1_BM2=1 (L2_NSG4=0)
+                setW31Env("5", "1", "0");
+                var nd_b = try hcNormRotDown(h0, nw, q_dn.q, q_dn.s, iw_opt, po_opt, pi_opt, hc, hidden, low, m_val, eps, st);
+                defer nd_b.deinit();
+                if (with_write) try hcExpectEqualBf16Bits(nd_b.h_next, nd_ref.h_next, @intCast(m_val * k_w), "wave31b_l1_bm2.h_next");
+                try hcExpectEqualBf16Bits(nd_b.n4, nd_ref.n4, @intCast(m_val * k_w), "wave31b_l1_bm2.n4");
+                try hcExpectEqualF32Bits(nd_b.down_part, nd_ref.down_part, @intCast(m_val * hc * low), "wave31b_l1_bm2.down_part");
+                if (with_inj) try hcExpectEqualF32Bits(nd_b.inj_part, nd_ref.inj_part, @intCast(m_val * hc * hc), "wave31b_l1_bm2.inj_part");
+
+                // Arm C: Stacked TNX_HC_L1_BM2=1 + TNX_HC_L2_NSG4=1 (run twice for repeat determinism)
+                setW31Env("5", "1", "1");
+                var nd_c1 = try hcNormRotDown(h0, nw, q_dn.q, q_dn.s, iw_opt, po_opt, pi_opt, hc, hidden, low, m_val, eps, st);
+                defer nd_c1.deinit();
+                var nd_c2 = try hcNormRotDown(h0, nw, q_dn.q, q_dn.s, iw_opt, po_opt, pi_opt, hc, hidden, low, m_val, eps, st);
+                defer nd_c2.deinit();
+                if (with_write) {
+                    try hcExpectEqualBf16Bits(nd_c1.h_next, nd_ref.h_next, @intCast(m_val * k_w), "wave31b_stacked.h_next");
+                    try hcExpectEqualBf16Bits(nd_c2.h_next, nd_c1.h_next, @intCast(m_val * k_w), "wave31b_repeat.h_next");
+                }
+                try hcExpectEqualBf16Bits(nd_c1.n4, nd_ref.n4, @intCast(m_val * k_w), "wave31b_stacked.n4");
+                try hcExpectEqualF32Bits(nd_c1.down_part, nd_ref.down_part, @intCast(m_val * hc * low), "wave31b_stacked.down_part");
+                try hcExpectEqualF32Bits(nd_c2.down_part, nd_c1.down_part, @intCast(m_val * hc * low), "wave31b_repeat.down_part");
+                if (with_inj) {
+                    var um_c1 = try hcSiluRotUpMix2JhsWithInj(nd_c1.down_part, uq_jhs, us_jhs, nd_c1.n4, nd_c1.inj_part, hc, hidden, m_val, st);
+                    defer um_c1.deinit();
+                    var um_c2 = try hcSiluRotUpMix2JhsWithInj(nd_c2.down_part, uq_jhs, us_jhs, nd_c2.n4, nd_c2.inj_part, hc, hidden, m_val, st);
+                    defer um_c2.deinit();
+                    try hcExpectEqualBf16Bits(um_c1.mixed, ref_mix, @intCast(m_val * hidden), "wave31b_stacked.mixed");
+                    try hcExpectEqualBf16Bits(um_c1.inj, um_ref_inj.inj, @intCast(m_val * hc), "wave31b_stacked.inj");
+                    try hcExpectEqualBf16Bits(um_c2.mixed, um_c1.mixed, @intCast(m_val * hidden), "wave31b_repeat.mixed");
+                    try hcExpectEqualBf16Bits(um_c2.inj, um_c1.inj, @intCast(m_val * hc), "wave31b_repeat.inj");
+                } else {
+                    const mix_c1 = try hcSiluRotUpMix2Jhs(nd_c1.down_part, uq_jhs, us_jhs, nd_c1.n4, hc, hidden, m_val, st);
+                    defer _ = mlx.mlx_array_free(mix_c1);
+                    const mix_c2 = try hcSiluRotUpMix2Jhs(nd_c2.down_part, uq_jhs, us_jhs, nd_c2.n4, hc, hidden, m_val, st);
+                    defer _ = mlx.mlx_array_free(mix_c2);
+                    try hcExpectEqualBf16Bits(mix_c1, ref_mix, @intCast(m_val * hidden), "wave31b_stacked_noinj.mixed");
+                    try hcExpectEqualBf16Bits(mix_c2, mix_c1, @intCast(m_val * hidden), "wave31b_repeat_noinj.mixed");
+                }
+            }
+        }
+    }
+
+    // Also verify FAST3=1 (`TNX_HC_L1_FAST=3`) + `ROW_PAR=1` + `L1_BM2=1` + `L2_NSG4=1` on odd M=7.
+    {
+        const m_odd: c_int = 7;
+        const h_odd = try hcMakeTestBf(alloc, 0x31F1, &.{ 1, m_odd, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h_odd);
+        const po_odd = try hcMakeTestBf(alloc, 0x31F2, &.{ 1, m_odd, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(po_odd);
+        const pi_odd = try hcMakeTestBf(alloc, 0x31F3, &.{ 1, m_odd, hc, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pi_odd);
+
+        setW31Env("3", "0", "0");
+        var nd_f3_ref = try hcNormRotDown(h_odd, nw, q_dn.q, q_dn.s, iw_t, po_odd, pi_odd, hc, hidden, low, m_odd, eps, st);
+        defer nd_f3_ref.deinit();
+        var um_f3_ref = try hcSiluRotUpMix2JhsWithInj(nd_f3_ref.down_part, uq_jhs, us_jhs, nd_f3_ref.n4, nd_f3_ref.inj_part, hc, hidden, m_odd, st);
+        defer um_f3_ref.deinit();
+
+        setW31Env("3", "1", "1");
+        var nd_f3_c = try hcNormRotDown(h_odd, nw, q_dn.q, q_dn.s, iw_t, po_odd, pi_odd, hc, hidden, low, m_odd, eps, st);
+        defer nd_f3_c.deinit();
+        var um_f3_c = try hcSiluRotUpMix2JhsWithInj(nd_f3_c.down_part, uq_jhs, us_jhs, nd_f3_c.n4, nd_f3_c.inj_part, hc, hidden, m_odd, st);
+        defer um_f3_c.deinit();
+
+        try hcExpectEqualBf16Bits(nd_f3_c.h_next, nd_f3_ref.h_next, @intCast(m_odd * k_w), "wave31b_fast3_m7.h_next");
+        try hcExpectEqualF32Bits(nd_f3_c.down_part, nd_f3_ref.down_part, @intCast(m_odd * hc * low), "wave31b_fast3_m7.down_part");
+        try hcExpectEqualF32Bits(nd_f3_c.inj_part, nd_f3_ref.inj_part, @intCast(m_odd * hc * (8 * hc)), "wave31b_fast3_m7.inj_part");
+        try hcExpectEqualBf16Bits(um_f3_c.mixed, um_f3_ref.mixed, @intCast(m_odd * hidden), "wave31b_fast3_m7.mixed");
+        try hcExpectEqualBf16Bits(um_f3_c.inj, um_f3_ref.inj, @intCast(m_odd * hc), "wave31b_fast3_m7.inj");
+    }
+
+    std.debug.print("gpu-nax qwen4/hc: Wave 31B B=1 L2_NSG4 + L1_BM2 0-ULP parity & determinism -> ok\n", .{});
+}
+
+test "gpu-nax: qwen4/hc: wave31b B=1 HC L2 NSG4 + L1 BM2 0-ULP parity" {
+    try suiteWave31HcB1Parity();
 }
