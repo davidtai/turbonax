@@ -20,6 +20,8 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    (recipe_inputs): the pack's hint4l_quant marker, its report's hessian_policy and every quantized
                    tensor's record equal R0's recipe fields (R0_MARKER, R0_HESSIAN_POLICY, R0_TENSOR_CLASSES; no path,
                    sha256 or count). Needs MLX Metal (the recipe's --gpu): on a box without it the case fails and says so
+  rtn-record       a --no-hessians build (CPU) on the oracle checkpoint records no rtn_without_hessian_rule in its
+                   hessian_policy (the rule applies to --hessians builds only; the build case checks it is "mtp" there)
   ngram            quantize_ple_ngram.py convert with only --src and --out resolves to the published table's
                    settings (--gram balanced, --format hint4xl: L4G16M8-B128F on the g16-m8-v1 table, checked by
                    fmt_of against hint_spec's sha256); the recipe's assemble command parses with the table beside it
@@ -383,6 +385,28 @@ def build():
          f"{bad or 'marker, report, hessian_policy and every tensor record are the recipe fields of R0'}")
 
 
+def rtn_record():
+    import json
+    import tempfile
+
+    import numpy as np
+
+    import quantize_hint4l as qh
+
+    with tempfile.TemporaryDirectory(prefix="standard_recipe_rtn_") as td:
+        root = Path(td)
+        src = root / "src"
+        src.mkdir()
+        qh.oracle_checkpoint(src, np.random.default_rng(2026))
+        dst = root / "pack"
+        rc = qh.main(["--src", str(src), "--dst", str(dst), "--no-hessians", "--no-gpu"])  # CPU: runs on any box
+        hp = json.loads((dst / "hint4l_report.json").read_text())["hessian_policy"]
+    ok = rc == 0 and "rtn_without_hessian_rule" not in hp and hp.get("rtn_without_hessian") == [] and hp.get("hessians") is None
+    case("rtn-record", ok,
+         f"a --no-hessians build's hessian_policy has no rtn_without_hessian_rule {'rtn_without_hessian_rule' not in hp} "
+         f"(the build case checks that a --hessians build records 'mtp'); policy {hp}")
+
+
 def ngram():
     import hint_spec
     import quantize_ple_ngram as qn
@@ -415,7 +439,7 @@ def workers():
 
 
 CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "workers": workers, "build": build,
-         "ngram": ngram}
+         "rtn-record": rtn_record, "ngram": ngram}
 
 
 def main(a):

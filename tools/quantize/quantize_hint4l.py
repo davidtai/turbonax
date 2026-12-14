@@ -1147,21 +1147,27 @@ def hessian_policy_summary(tensors: List[Dict[str, Any]], hessians: Optional[Pat
                            min_expert_tokens: Optional[int], expert_h_shrink: bool,
                            rtn_without_hessian: str = "none") -> Dict[str, Any]:
     """hint4l_report.json's Hessian section: the settings and, over the expert banks, which H each took and the
-    fallbacks (each bank's own record is in its tensor entry)."""
+    fallbacks (each bank's own record is in its tensor entry). rtn_without_hessian_rule is recorded on a --hessians
+    build only, where it decides which tensors may round without a Hessian; an RTN build (--no-hessians) or a sketch
+    build never applies it."""
     banks = [t for t in tensors if t.get("kind") == "expert_3d" and t.get("hessian")]
-    return {
+    out: Dict[str, Any] = {
         "hessians": str(hessians) if hessians is not None else None,
         "hessian_source": hessian_source(hessians),
         "default": "per-expert",
         "shared_bank_hessian": shared_bank_hessian,
         "min_expert_tokens": "K (the projection's input width)" if min_expert_tokens is None else int(min_expert_tokens),
         "expert_h_shrink": expert_h_shrink,
-        "rtn_without_hessian_rule": rtn_without_hessian,
+    }
+    if hessians is not None:
+        out["rtn_without_hessian_rule"] = rtn_without_hessian
+    out.update({
         "rtn_without_hessian": [t["name"] for t in tensors if (t.get("hessian") or {}).get("rtn")],
         "banks": {src: sum(1 for t in banks if t["hessian"]["source"] == src)
                   for src in sorted({t["hessian"]["source"] for t in banks})},
         "fallback_total": sum(int(t["hessian"].get("fallback", 0)) for t in banks),
-    }
+    })
+    return out
 
 
 def hessian_source(hessians: Optional[Path]) -> Optional[Dict[str, Any]]:
