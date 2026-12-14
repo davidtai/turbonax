@@ -353,29 +353,50 @@ const size_t col8 = size_t(c8) * 8u;
 if (col8 >= size_t(K_OUT)) return;
 
 // Issue all TOPK 16B gather loads up front to overlap memory latency.
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & 15ul) == 0ul;
 uint4 raw[8];
 #if USE_INV_PAIR != 0
 #pragma clang loop unroll(full)
 for (int k = 0; k < TOPK; ++k) {
-  raw[k] = *(const device uint4*)(Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8);
+  const device IN_T* yp_ptr = Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8;
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
 }
 #else
 const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col8;
 #pragma clang loop unroll(full)
 for (int k = 0; k < TOPK; ++k) {
-  raw[k] = *(const device uint4*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT));
+  const device IN_T* yp_ptr = Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT);
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
 }
 #endif
 
 const size_t tok_off = size_t(tok) * size_t(K_OUT) + col8;
+const device SH_T* sh_ptr = SHARED + tok_off;
 float4 sh0, sh1;
-if constexpr (sizeof(SH_T) == 2) {
-  const uint4 sh_raw = *(const device uint4*)(SHARED + tok_off);
-  sh0 = float4(as_type<vec<SH_T, 4>>(sh_raw.xy));
-  sh1 = float4(as_type<vec<SH_T, 4>>(sh_raw.zw));
+if ((reinterpret_cast<ulong>(sh_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(SH_T) == 2) {
+    const uint4 sh_raw = *(const device uint4*)(sh_ptr);
+    sh0 = float4(as_type<vec<SH_T, 4>>(sh_raw.xy));
+    sh1 = float4(as_type<vec<SH_T, 4>>(sh_raw.zw));
+  } else {
+    sh0 = float4(*(const device vec<SH_T, 4>*)(sh_ptr));
+    sh1 = float4(*(const device vec<SH_T, 4>*)(sh_ptr + 4u));
+  }
 } else {
-  sh0 = float4(*(const device vec<SH_T, 4>*)(SHARED + tok_off));
-  sh1 = float4(*(const device vec<SH_T, 4>*)(SHARED + tok_off + 4u));
+  sh0 = float4(float(sh_ptr[0]), float(sh_ptr[1]), float(sh_ptr[2]), float(sh_ptr[3]));
+  sh1 = float4(float(sh_ptr[4]), float(sh_ptr[5]), float(sh_ptr[6]), float(sh_ptr[7]));
 }
 
 // Accumulate in exact k = 0..TOPK-1 order -> guaranteed 0-ULP bit-exact with scalar/vec4 MODE 43.
@@ -392,11 +413,17 @@ float4 acc1 = float4(0.0f);
 
 const vec<T, 4> o0 = vec<T, 4>(metal::fma(sh0, float4(sg), acc0));
 const vec<T, 4> o1 = vec<T, 4>(metal::fma(sh1, float4(sg), acc1));
-if constexpr (sizeof(T) == 2) {
-  *(device uint4*)(OUT + tok_off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+device T* out_ptr = OUT + tok_off;
+if ((reinterpret_cast<ulong>(out_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(T) == 2) {
+    *(device uint4*)(out_ptr) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+  } else {
+    *(device vec<T, 4>*)(out_ptr) = o0;
+    *(device vec<T, 4>*)(out_ptr + 4u) = o1;
+  }
 } else {
-  *(device vec<T, 4>*)(OUT + tok_off) = o0;
-  *(device vec<T, 4>*)(OUT + tok_off + 4u) = o1;
+  out_ptr[0] = o0[0]; out_ptr[1] = o0[1]; out_ptr[2] = o0[2]; out_ptr[3] = o0[3];
+  out_ptr[4] = o1[0]; out_ptr[5] = o1[1]; out_ptr[6] = o1[2]; out_ptr[7] = o1[3];
 }
 #else
 static_assert((K_OUT % 4) == 0, "K_OUT must be divisible by 4");
@@ -3408,17 +3435,32 @@ for (int k = 0; k < TOPK; ++k) {
 const size_t col8 = size_t(c8) * 8u;
 if (col8 >= size_t(K_OUT)) return;
 
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & 15ul) == 0ul;
 uint4 raw[8];
 #if USE_INV_PAIR != 0
 #pragma clang loop unroll(full)
 for (int k = 0; k < TOPK; ++k) {
-  raw[k] = *(const device uint4*)(Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8);
+  const device IN_T* yp_ptr = Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8;
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
 }
 #else
 const size_t base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col8;
 #pragma clang loop unroll(full)
 for (int k = 0; k < TOPK; ++k) {
-  raw[k] = *(const device uint4*)(Y_PAIRS + base + size_t(k) * size_t(K_OUT));
+  const device IN_T* yp_ptr = Y_PAIRS + base + size_t(k) * size_t(K_OUT);
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
 }
 #endif
 
@@ -3433,12 +3475,19 @@ float4 acc1 = float4(0.0f);
   }
 }
 
-const size_t out_off = size_t(tok) * size_t(K_OUT) + col8;
-if constexpr (sizeof(T) == 2) {
-  *(device uint4*)(OUT + out_off) = uint4(as_type<uint2>(vec<T, 4>(acc0)), as_type<uint2>(vec<T, 4>(acc1)));
+const vec<T, 4> o0 = vec<T, 4>(acc0);
+const vec<T, 4> o1 = vec<T, 4>(acc1);
+device T* out_ptr = OUT + size_t(tok) * size_t(K_OUT) + col8;
+if ((reinterpret_cast<ulong>(out_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(T) == 2) {
+    *(device uint4*)(out_ptr) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+  } else {
+    *(device vec<T, 4>*)(out_ptr) = o0;
+    *(device vec<T, 4>*)(out_ptr + 4u) = o1;
+  }
 } else {
-  *(device vec<T, 4>*)(OUT + out_off) = vec<T, 4>(acc0);
-  *(device vec<T, 4>*)(OUT + out_off + 4u) = vec<T, 4>(acc1);
+  out_ptr[0] = o0[0]; out_ptr[1] = o0[1]; out_ptr[2] = o0[2]; out_ptr[3] = o0[3];
+  out_ptr[4] = o1[0]; out_ptr[5] = o1[1]; out_ptr[6] = o1[2]; out_ptr[7] = o1[3];
 }
 #else
 const int col = int(thread_position_in_grid.x);

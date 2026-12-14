@@ -40,8 +40,6 @@ const Stage2DedupH8CfgKey = struct { m_rows: c_int, k_dim: c_int, inter: c_int, 
 const Stage2H8InlineSharedCfgKey = struct { m_rows: c_int, k_dim: c_int, inter: c_int, topk: c_int, act_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const GroupSmallMCfgKey = struct { total_pairs: c_int, e_cnt: c_int, max_u: c_int, emit_inv: bool = false };
 const GroupedH8CfgKey = struct { total_pairs: c_int, n_out: c_int, k_dim: c_int, topk: c_int, is_stage1: bool, apply_score: bool, max_u: c_int, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
-const SumTopKCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, in_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec8: bool };
-const SumTopKSharedCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, in_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, gt_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec8: bool };
 const AddSharedCfgKey = struct { m_rows: c_int, k_dim: c_int, rt_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int };
 const SwigluQuantCfgKey = struct { total_pairs: c_int, inter: c_int, h: c_int, b_blk: c_int, invb_bits: u32, in_dt: mlx.mlx_dtype, swq_4row: bool, swq_fast: bool, swq_rps: c_int };
 const SwigluQuantSkCfgKey = struct { m_rows: c_int, inter: c_int, sk: c_int, nsg: c_int, in_dt: mlx.mlx_dtype, round_bf16: bool = false };
@@ -90,9 +88,7 @@ var g_stage2_dedup_h8_cfgs: std.AutoHashMapUnmanaged(Stage2DedupH8CfgKey, mlx.ml
 var g_stage2_h8_inline_shared_cfgs: std.AutoHashMapUnmanaged(Stage2H8InlineSharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_group_sm_cfgs: std.AutoHashMapUnmanaged(GroupSmallMCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_grouped_h8_cfgs: std.AutoHashMapUnmanaged(GroupedH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-var g_sum_topk_cfgs: std.AutoHashMapUnmanaged(SumTopKCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_grouped_v2_h8_cfgs: std.AutoHashMapUnmanaged(GroupedH8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-var g_sum_topk_shared_cfgs: std.AutoHashMapUnmanaged(SumTopKSharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_add_shared_cfgs: std.AutoHashMapUnmanaged(AddSharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_swq_h8_cfgs: std.AutoHashMapUnmanaged(SwigluQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_swq_sk_h8_cfgs: std.AutoHashMapUnmanaged(SwigluQuantSkCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -2249,6 +2245,7 @@ fn moeSumTopKImpl(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (m_rows < 1 or k_out < 1 or topk < 1) return error.TurboNaxBadShape;
+    if (y_pairs.ctx == null) return error.TurboNaxBadShape;
     const in_dt = mlx.mlx_array_dtype(y_pairs);
     if (in_dt != .float32 and in_dt != .bfloat16 and in_dt != .float16) return error.TurboNaxBadShape;
     if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
@@ -2257,6 +2254,21 @@ fn moeSumTopKImpl(
     }
 
     const total_pairs = m_rows * topk;
+    var y_2d = mlx.mlx_array{ .ctx = null };
+    defer if (y_2d.ctx != null) {
+        _ = mlx.mlx_array_free(y_2d);
+    };
+    const ysh = mlx.getShape(y_pairs);
+    const y_in: mlx.mlx_array = if (ysh.len == 2 and ysh[0] == total_pairs and ysh[1] == k_out)
+        y_pairs
+    else if (ysh.len == 3 and ysh[0] == m_rows and ysh[1] == topk and ysh[2] == k_out) blk_y2d: {
+        y_2d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&y_2d, y_pairs, &[_]c_int{ total_pairs, k_out }, 2, st));
+        break :blk_y2d y_2d;
+    } else {
+        return error.TurboNaxBadShape;
+    };
+
     var inv_1d = mlx.mlx_array{ .ctx = null };
     defer if (inv_1d.ctx != null) {
         _ = mlx.mlx_array_free(inv_1d);
@@ -2284,37 +2296,27 @@ fn moeSumTopKImpl(
         (if (dep_opt != null) try getSumTopKInvDepKernel() else try getSumTopKInvKernel())
     else
         try getSumTopKKernel();
-    const key = SumTopKCfgKey{ .m_rows = m_rows, .k_out = k_out, .topk = topk, .in_dt = in_dt, .out_dt = out_dt, .vec8 = use_v4 };
-    _ = std.c.pthread_mutex_lock(&g_fused_mu);
-    const kcfg = g_sum_topk_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_fused_mu);
-        }
-        const osh = [_]c_int{ m_rows, k_out };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
-        if (use_v4) {
-            const c8_tot = @divExact(k_out, 8);
-            const tg_x = @min(@as(c_int, 256), @divTrunc(c8_tot + 31, 32) * 32);
-            const grid_x = @divTrunc(c8_tot + tg_x - 1, tg_x) * tg_x;
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, m_rows, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "IN_T", in_dt));
-        } else {
-            const grid_x = @divTrunc(k_out + 255, 256) * 256;
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, m_rows, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_OUT", k_out));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
-        try g_sum_topk_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    const kcfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
+    const osh = [_]c_int{ m_rows, k_out };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &osh, 2, out_dt));
+    if (use_v4) {
+        const c8_tot = @divExact(k_out, 8);
+        const tg_x = @min(@as(c_int, 256), @divTrunc(c8_tot + 31, 32) * 32);
+        const grid_x = @divTrunc(c8_tot + tg_x - 1, tg_x) * tg_x;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(kcfg, grid_x, m_rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(kcfg, tg_x, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "IN_T", in_dt));
+    } else {
+        const grid_x = @divTrunc(k_out + 255, 256) * 256;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(kcfg, grid_x, m_rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(kcfg, 256, 1, 1));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "T", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "K_OUT", k_out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "TOPK", topk));
 
-    const ins3 = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs, dep_opt orelse y_pairs };
+    const ins3 = [_]mlx.mlx_array{ y_in, inv_in orelse y_in, dep_opt orelse y_in };
     const n_ins: usize = if (inv_in != null) (if (dep_opt != null) 3 else 2) else 1;
     const iv = mlx.mlx_vector_array_new_data(&ins3, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -2460,6 +2462,7 @@ fn moeSumTopKWithSharedImpl(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (m_rows < 1 or k_out < 4 or @rem(k_out, 4) != 0 or topk < 1) return error.TurboNaxBadShape;
+    if (y_pairs.ctx == null or shared_down.ctx == null or gate_logit.ctx == null) return error.TurboNaxBadShape;
     const in_dt = mlx.mlx_array_dtype(y_pairs);
     const sh_dt = mlx.mlx_array_dtype(shared_down);
     const gt_dt = mlx.mlx_array_dtype(gate_logit);
@@ -2475,6 +2478,24 @@ fn moeSumTopKWithSharedImpl(
     }
 
     const total_pairs = m_rows * topk;
+    var y_2d = mlx.mlx_array{ .ctx = null };
+    defer if (y_2d.ctx != null) {
+        _ = mlx.mlx_array_free(y_2d);
+    };
+    const ysh = mlx.getShape(y_pairs);
+    const y_in: mlx.mlx_array = if (ysh.len == 2 and ysh[0] == total_pairs and ysh[1] == k_out)
+        y_pairs
+    else if (ysh.len == 3 and ysh[0] == m_rows and ysh[1] == topk and ysh[2] == k_out) blk_y2d: {
+        y_2d = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&y_2d, y_pairs, &[_]c_int{ total_pairs, k_out }, 2, st));
+        break :blk_y2d y_2d;
+    } else {
+        return error.TurboNaxBadShape;
+    };
+    const sh_sh = mlx.getShape(shared_down);
+    if (sh_sh.len != 2 or sh_sh[0] != m_rows or sh_sh[1] != k_out) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(gate_logit) != @as(usize, @intCast(m_rows))) return error.TurboNaxBadShape;
+
     var inv_1d = mlx.mlx_array{ .ctx = null };
     defer if (inv_1d.ctx != null) {
         _ = mlx.mlx_array_free(inv_1d);
@@ -2511,37 +2532,27 @@ fn moeSumTopKWithSharedImpl(
         (if (dep_opt != null) try getSumTopKSharedInvDepKernel() else try getSumTopKSharedInvKernel())
     else
         try getSumTopKSharedKernel();
-    const key = SumTopKSharedCfgKey{ .m_rows = m_rows, .k_out = k_out, .topk = topk, .in_dt = in_dt, .sh_dt = sh_dt, .gt_dt = gt_dt, .out_dt = out_dt, .vec8 = use_v4 };
-    _ = std.c.pthread_mutex_lock(&g_fused_mu);
-    const kcfg = g_sum_topk_shared_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_fused_mu);
-        }
-        const osh = [_]c_int{ m_rows, k_out };
-        const tg_x: c_int = if (use_v4) blk_tg8: {
-            const c8_tot = @divExact(k_out, 8);
-            break :blk_tg8 @min(@as(c_int, 256), @divTrunc(c8_tot + 31, 32) * 32);
-        } else @min(@as(c_int, 256), @divExact(k_out, 4));
-        const vec_tot: c_int = if (use_v4) @divExact(k_out, 8) else @divExact(k_out, 4);
-        const grid_x = @divTrunc(vec_tot + tg_x - 1, tg_x) * tg_x;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, m_rows, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "IN_T", in_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "SH_T", sh_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT_T", gt_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_OUT", k_out));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
-        try g_sum_topk_shared_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    const kcfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
+    const osh = [_]c_int{ m_rows, k_out };
+    const tg_x: c_int = if (use_v4) blk_tg8: {
+        const c8_tot = @divExact(k_out, 8);
+        break :blk_tg8 @min(@as(c_int, 256), @divTrunc(c8_tot + 31, 32) * 32);
+    } else @min(@as(c_int, 256), @divExact(k_out, 4));
+    const vec_tot: c_int = if (use_v4) @divExact(k_out, 8) else @divExact(k_out, 4);
+    const grid_x = @divTrunc(vec_tot + tg_x - 1, tg_x) * tg_x;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &osh, 2, out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(kcfg, grid_x, m_rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(kcfg, tg_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "T", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "IN_T", in_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "SH_T", sh_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "GT_T", gt_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "K_OUT", k_out));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "TOPK", topk));
 
-    const ins_plain = [_]mlx.mlx_array{ y_pairs, shared_down, gate_1d };
-    const ins_inv = [_]mlx.mlx_array{ y_pairs, inv_in orelse y_pairs, shared_down, gate_1d, dep_opt orelse y_pairs };
+    const ins_plain = [_]mlx.mlx_array{ y_in, shared_down, gate_1d };
+    const ins_inv = [_]mlx.mlx_array{ y_in, inv_in orelse y_in, shared_down, gate_1d, dep_opt orelse y_in };
     const iv = if (inv_in != null)
         mlx.mlx_vector_array_new_data(&ins_inv, if (dep_opt != null) 5 else 4)
     else

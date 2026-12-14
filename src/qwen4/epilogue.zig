@@ -260,16 +260,14 @@ const GdnVerifySoloLazyCfgKey = struct {
     t_len: c_int,
     qs: c_int,
     k_dim: c_int,
-    eps_bits: u32,
     is_linear: bool,
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
-    nw_dt: mlx.mlx_dtype,
-    rot_dt: mlx.mlx_dtype,
     prev_pt: mlx.mlx_dtype,
     out_pt: mlx.mlx_dtype,
     tg_sg: c_int,
     dv_slice: c_int,
+    n_dv_blk: c_int,
 };
 const GdnCommitBatchCfgKey = struct {
     hk: c_int,
@@ -655,10 +653,10 @@ fn getGdnVerifySoloLazyInplaceKernel() !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{
         "qkv", "x_in", "w_ab", "state_in",
         "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path",
-        "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "norm_w", "state_dep",
+        "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "state_dep",
     };
     const outs = [_][*:0]const u8{
-        "x_rot", "pk", "pv", "pg", "conv_in", "state_sync",
+        "y_out", "pk", "pv", "pg", "conv_in", "state_sync",
     };
     const k = try buildKernel(
         "tnx_gdn_verify_1disp_solo_lazy_inplace",
@@ -1063,7 +1061,7 @@ pub fn gdnNormGateRot(
     const z_dt = mlx.mlx_array_dtype(z_buf);
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (!isValidFloatDt(y_dt) or !isValidFloatDt(z_dt) or !isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
-    if (rot_dt != .bfloat16 and rot_dt != .float32) return error.TurboNaxBadShape;
+    if (rot_dt != .bfloat16 and rot_dt != .float16 and rot_dt != .float32) return error.TurboNaxBadShape;
 
     const ysh = mlx.getShape(y);
     const nsh = mlx.getShape(norm_w);
@@ -3463,13 +3461,15 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
     const use_inplace = inplace_req and (st_dt == .bfloat16 or st_dt == .float16);
     if (use_inplace) {
-        if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
-            const exp2: usize = @intCast(dk);
-            const exp1: usize = @as(usize, @intCast(dv)) * exp2;
-            const exp0: usize = @as(usize, @intCast(hv)) * exp1;
-            if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or st_str[0] != exp0) {
-                return error.TurboNaxBadShape;
-            }
+        if (mlx.arrayStridesIfAvailable(prev_ssm_state) == null) {
+            try mlx.check(mlx.mlx_array_eval(prev_ssm_state));
+        }
+        const st_str = mlx.arrayStridesIfAvailable(prev_ssm_state) orelse return error.TurboNaxBadShape;
+        const exp2: usize = @intCast(dk);
+        const exp1: usize = @as(usize, @intCast(dv)) * exp2;
+        const exp0: usize = @as(usize, @intCast(hv)) * exp1;
+        if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or (state_cap > 1 and st_str[0] != exp0)) {
+            return error.TurboNaxBadShape;
         }
     }
     const epi11_v2 = (gdnEpi11V2Enabled() or use_inplace) and (st_dt == .bfloat16 or st_dt == .float16);
@@ -4080,12 +4080,14 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     }
     const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
     if (st_dt != .bfloat16 and st_dt != .float16) return error.TurboNaxBadShape;
-    if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
-        const exp2: usize = @intCast(dk);
-        const exp1: usize = @as(usize, @intCast(dv)) * exp2;
-        if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1) {
-            return error.TurboNaxBadShape;
-        }
+    if (mlx.arrayStridesIfAvailable(prev_ssm_state) == null) {
+        try mlx.check(mlx.mlx_array_eval(prev_ssm_state));
+    }
+    const st_str = mlx.arrayStridesIfAvailable(prev_ssm_state) orelse return error.TurboNaxBadShape;
+    const exp2: usize = @intCast(dk);
+    const exp1: usize = @as(usize, @intCast(dv)) * exp2;
+    if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1) {
+        return error.TurboNaxBadShape;
     }
     const prev_pt = mlx.mlx_array_dtype(prev_pk);
     if ((prev_pt != .float32 and prev_pt != dt) or mlx.mlx_array_dtype(prev_pv) != prev_pt or mlx.mlx_array_dtype(prev_pg) != .float32) {
@@ -4098,6 +4100,7 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
 
     const tg_sg: c_int = 16;
+    const n_dv_blk: c_int = 4;
     const dv_slice: c_int = if (is_linear) 4 else 2;
 
     var qs_sq = mlx.mlx_array{ .ctx = null };
@@ -4124,7 +4127,6 @@ pub fn gdnVerifyTreeSoloLazyInplace(
 
     const gt = gateDtype(dt, st_dt);
     const kern = try getGdnVerifySoloLazyInplaceKernel();
-    const eps_bits: u32 = @bitCast(eps);
     const key = GdnVerifySoloLazyCfgKey{
         .hk = hk,
         .hv = hv,
@@ -4133,16 +4135,14 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         .t_len = t_len,
         .qs = qs,
         .k_dim = k_dim,
-        .eps_bits = eps_bits,
         .is_linear = is_linear,
         .dt = dt,
         .st = st_dt,
-        .nw_dt = nw_dt,
-        .rot_dt = rot_dt,
         .prev_pt = prev_pt,
         .out_pt = out_pt,
         .tg_sg = tg_sg,
         .dv_slice = dv_slice,
+        .n_dv_blk = n_dv_blk,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_verify_solo_lazy_cfgs.get(key) orelse blk_scfg: {
@@ -4151,19 +4151,17 @@ pub fn gdnVerifyTreeSoloLazyInplace(
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             _ = std.c.pthread_mutex_unlock(&g_epi_mu);
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv * dv }, 2, rot_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, t_len, hv, dv }, 4, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hk, dk }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hv, dv }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hv, 2 }, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3 + SOLO_LAZY_MAX_TL, c_dim }, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{1}, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, tg_sg * @divExact(hv, 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, tg_sg * @divExact(hv, 2), n_dv_blk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_sg, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PrevPT", prev_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutPT", out_pt));
         inline for (.{
@@ -4175,12 +4173,10 @@ pub fn gdnVerifyTreeSoloLazyInplace(
             .{ "TL", t_len },
             .{ "QS", qs },
             .{ "LINEAR", @as(c_int, @intFromBool(is_linear)) },
-            .{ "Z_OFF", c_dim },
-            .{ "Z_STRIDE", qs },
-            .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
             .{ "K", k_dim },
             .{ "TG_SG", tg_sg },
             .{ "DV_SLICE", dv_slice },
+            .{ "N_DV_BLK", n_dv_blk },
         }) |kv| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
         }
@@ -4192,7 +4188,7 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     const ins = [_]mlx.mlx_array{
         j_all, x_in, w_ab, prev_ssm_state,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path,
-        conv_w, a_log, dt_bias, qs_0d, ks_0d, parents_arr, norm_w, dep_arr,
+        conv_w, a_log, dt_bias, qs_0d, ks_0d, parents_arr, dep_arr,
     };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -4200,8 +4196,12 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
 
+    var y_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_out);
+    try mlx.check(mlx.mlx_vector_array_get(&y_out, ov, 0));
+
     var out = GdnVerifyTreeSoloLazyOut{
-        .x_rot = mlx.mlx_array_new(),
+        .x_rot = .{ .ctx = null },
         .committed_state = .{ .ctx = null },
         .k = mlx.mlx_array_new(),
         .v = mlx.mlx_array_new(),
@@ -4210,7 +4210,7 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         .state_sync = .{ .ctx = null },
     };
     errdefer out.deinit();
-    try mlx.check(mlx.mlx_vector_array_get(&out.x_rot, ov, 0));
+    out.x_rot = try gdnNormGateRot(y_out, j_all, c_dim, qs, norm_w, eps, hv, dv, t_len, rot_dt, s);
     try mlx.check(mlx.mlx_vector_array_get(&out.k, ov, 1));
     try mlx.check(mlx.mlx_vector_array_get(&out.v, ov, 2));
     try mlx.check(mlx.mlx_vector_array_get(&out.gb, ov, 3));
@@ -5533,7 +5533,7 @@ pub fn rmsNormRotH256(
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (x_dt != .bfloat16 and x_dt != .float16) return error.TurboNaxBadShape;
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
-    if (rot_dt != .bfloat16 and rot_dt != .float32) return error.TurboNaxBadShape;
+    if (rot_dt != .bfloat16 and rot_dt != .float16 and rot_dt != .float32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(x) != @as(usize, @intCast(m_rows * norm_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(norm_w) != @as(usize, @intCast(norm_dim))) return error.TurboNaxBadShape;
 

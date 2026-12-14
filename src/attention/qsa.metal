@@ -513,8 +513,35 @@ const auto sc = scores + (ulong)row * (ulong)nb;
 device int* outp = ids + (ulong)row * (ulong)KTOP;
 #endif
 if (vb <= KTOP) {
+#if QSA_SELECT_BATCH != 0
+  uint run_cnt = 0u;
+  uint iter_vb = 0u;
+  for (uint base = 0u; base < vb; base += TGN, ++iter_vb) {
+    const uint buf = iter_vb & 1u;
+    const uint i = base + tid;
+    const uint ok_i = (i < vb && (float(sc[i]) > -INFINITY)) ? 1u : 0u;
+    const uint pg = metal::simd_prefix_exclusive_sum(ok_i);
+    const uint sg_g = metal::simd_sum(ok_i);
+    if (lane == 0u) sgs[buf][sg] = sg_g;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    uint off_g = 0u;
+    uint tot_g = 0u;
+    {
+      const uint a = (lane < NSIMD) ? sgs[buf][lane] : 0u;
+      const uint pa = metal::simd_prefix_exclusive_sum(a);
+      off_g = metal::simd_shuffle(pa, sg);
+      tot_g = metal::simd_sum(a);
+    }
+    const uint pos = run_cnt + off_g + pg;
+    if (ok_i != 0u && pos < KTOP) outp[pos] = int(i);
+    run_cnt += tot_g;
+  }
+  for (uint i = run_cnt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+  return;
+#else
   for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < vb) ? int(i) : SENTINEL;
   return;
+#endif
 }
 #define SEL_LO 0u
 #define SEL_HI vb
@@ -16670,6 +16697,7 @@ const int kv_cap = metab[7];
 const int q_is_3d = metab[8];
 const int nkv_is_3d = metab[9];
 const int hq_p = metab[10];
+const int NS = metal::max(metab[11], 1);
 const int dep_tok = dep_in[0];
 
 const long M_tot_l = long(M_tot);

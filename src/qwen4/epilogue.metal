@@ -1273,6 +1273,9 @@ if (sgid < uint(TL)) {
 #if SOLO_LAZY
 static_assert(LAZY_COMMIT == 1 && EPI11_V2 == 1 && INPLACE_STATE == 1 && FUSE_AB == 1 && OUT_I8 == 0 && STATE_OUT == 0, "SOLO_LAZY requires LAZY_COMMIT=1, EPI11_V2=1, INPLACE_STATE=1, FUSE_AB=1, OUT_I8=0, STATE_OUT=0");
 static_assert(!ROW_MAP && !FORK_TREE && !PATH_PACK && !IN_Q8 && !OUT_Q8, "SOLO_LAZY is mutually exclusive with ROW_MAP/FORK_TREE/PATH_PACK/Q8");
+static_assert(N_DV_BLK == 1 || N_DV_BLK == 2 || N_DV_BLK == 4 || N_DV_BLK == 8, "SOLO_LAZY N_DV_BLK must be 1, 2, 4, or 8");
+static_assert((128 % (N_DV_BLK * (TG_SG / 2))) == 0, "SOLO_LAZY 128 must be divisible by N_DV_BLK * (TG_SG / 2)");
+static_assert(((128 / (N_DV_BLK * (TG_SG / 2))) % DV_SLICE) == 0, "SOLO_LAZY rows/SG must be divisible by DV_SLICE");
 #endif
 #if LAZY_COMMIT
 #if SOLO_LAZY
@@ -1324,11 +1327,22 @@ constexpr int JOBS_PER_T = (GRP == 1) ? 6 : 4;
 const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const int blk = int(threadgroup_position_in_grid.y);
+#if SOLO_LAZY
+const uint dv_blk = threadgroup_position_in_grid.z;
+const uint b_idx = 0u;
+#else
 const uint b_idx = threadgroup_position_in_grid.z;
+#endif
 #if INPLACE_STATE
+#if SOLO_LAZY
+if (dv_blk == 0u && blk == 0 && sgid == 0u && lane == 0u) {
+  state_sync[0] = state_dep[0] + 1u;
+}
+#else
 if (b_idx == 0u && blk == 0 && sgid == 0u && lane == 0u) {
   state_sync[0] = state_dep[0] + 1u;
 }
+#endif
 #endif
 #if ROW_MAP
 const uint s_row = uint(row_map[b_idx]);
@@ -1342,7 +1356,13 @@ const uint hv0 = uint(blk) * 2u;
 const uint hv1 = hv0 + 1u;
 const uint h_local = (TG_SG == 8) ? (sgid >> 2) : ((TG_SG == 16) ? (sgid >> 3) : (sgid >> 4));
 const uint hv_idx = hv0 + h_local;
+#if SOLO_LAZY
+constexpr uint DV_PER_TG = 128u / uint(N_DV_BLK);
+constexpr uint DV_PER_SG = DV_PER_TG / uint(TG_SG / 2);
+const uint dv_base = dv_blk * DV_PER_TG + (sgid & uint(TG_SG / 2 - 1)) * DV_PER_SG;
+#else
 const uint dv_base = (TG_SG == 8) ? ((sgid & 3u) * 32u) : ((TG_SG == 16) ? ((sgid & 7u) * 16u) : ((sgid & 15u) * 8u));
+#endif
 
 const device T* qkv_b = qkv + size_t(b_idx) * size_t(TL) * size_t(QS);
 #if FUSE_AB
@@ -1388,6 +1408,7 @@ const device half* state_in_s_b = state_in_s + size_t(s_row) * size_t(HV) * 128u
 #else
 const device StT* state_in_b = state_in + size_t(s_row) * size_t(HV) * 128u * 128u;
 #endif
+#if !SOLO_LAZY
 #if LAZY_COMMIT
 const device T* z_buf_b = qkv_b;
 #else
@@ -1395,6 +1416,7 @@ const device T* z_buf_b = z_buf + size_t(b_idx) * size_t(TL) * size_t(Z_STRIDE);
 #endif
 #if OUT_I8 == 0
 device ROT_T* x_rot_b = x_rot + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
+#endif
 #endif
 #if STATE_OUT != 1
 #if SOLO_LAZY
@@ -1715,7 +1737,11 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
   }
 #endif
 #if STATE_OUT != 1
+#if SOLO_LAZY
+  if (dv_blk == 0u && (comp == 2 || write_hk)) {
+#else
   if (comp == 2 || write_hk) {
+#endif
     *(device vec<T, 4>*)(conv_in_b + size_t(3 + t) * size_t(C) + ch_base) = cur_qkv;
     for (int r = t; r < 3; r += TL) {
 #if SOLO_LAZY
@@ -1762,7 +1788,11 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
     threadgroup T* sm = ((comp == 0) ? q_smem[t] : k_smem[t]) + size_t(slot) * 128u;
     *(threadgroup vec<T, 4>*)(sm + lane * 4u) = qkv_v;
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u && comp == 1 && write_hk) {
+#else
     if (comp == 1 && write_hk) {
+#endif
       *(device vec<GDN_OUT_PT, 4>*)(pk_b + (size_t(t) * size_t(HK) + h_head) * 128u + lane * 4u) =
           vec<GDN_OUT_PT, 4>(GDN_OUT_PT(qkv_v[0]), GDN_OUT_PT(qkv_v[1]), GDN_OUT_PT(qkv_v[2]), GDN_OUT_PT(qkv_v[3]));
     }
@@ -1771,8 +1801,15 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
     threadgroup T* vm = v_smem[t] + size_t(slot) * 128u;
     *(threadgroup vec<T, 4>*)(vm + lane * 4u) = vec<T, 4>(act[0], act[1], act[2], act[3]);
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u) {
+      *(device vec<GDN_OUT_PT, 4>*)(pv_b + (size_t(t) * size_t(HV) + h_head) * 128u + lane * 4u) =
+          vec<GDN_OUT_PT, 4>(GDN_OUT_PT(act[0]), GDN_OUT_PT(act[1]), GDN_OUT_PT(act[2]), GDN_OUT_PT(act[3]));
+    }
+#else
     *(device vec<GDN_OUT_PT, 4>*)(pv_b + (size_t(t) * size_t(HV) + h_head) * 128u + lane * 4u) =
         vec<GDN_OUT_PT, 4>(GDN_OUT_PT(act[0]), GDN_OUT_PT(act[1]), GDN_OUT_PT(act[2]), GDN_OUT_PT(act[3]));
+#endif
 #endif
   }
 }
@@ -1815,8 +1852,15 @@ if (lane == 0u) {
     g_smem[t_ab][h_loc] = gf;
     b_smem[t_ab][h_loc] = bf;
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u) {
+      pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u] = gf;
+      pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
+    }
+#else
     pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u] = gf;
     pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
+#endif
 #endif
   }
 }
@@ -1901,7 +1945,11 @@ if constexpr (TG_SG == 8 || TG_SG == 16) {
   const uint sub_half = lane >> 4;
   const uint sub_lane = lane & 15u;
   constexpr int DV_H = DV_SLICE / 2;
+#if SOLO_LAZY
+  constexpr int N_DV_SLICES = int(DV_PER_SG) / DV_SLICE;
+#else
   constexpr int N_DV_SLICES = (TG_SG == 16 ? 16 : 32) / DV_SLICE;
+#endif
 
   const int prev_stage_n = min(prev_L, PREV_STAGE_MAX);
   if (prev_stage_n > 0) {
@@ -2229,7 +2277,11 @@ if constexpr (TG_SG == 8 || TG_SG == 16) {
         if (sub_lane == 0u) {
 #pragma clang loop unroll(full)
           for (int r = 0; r < DV_H; ++r) {
+#if SOLO_LAZY
+            y_out[(size_t(t) * size_t(HV) + size_t(hv_idx)) * 128u + size_t(sl_dv_base + uint(r * 2) + sub_half)] = static_cast<T>(out_v[r]);
+#else
             v_smem[t][h_local * 128u + sl_dv_base + uint(r * 2) + sub_half] = static_cast<T>(out_v[r]);
+#endif
           }
         }
 #pragma clang loop unroll(full)
@@ -2718,6 +2770,7 @@ if constexpr (TG_SG == 8 || TG_SG == 16) {
   #endif
 }
 
+#if !SOLO_LAZY
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int m = int(sgid); m < TL; m += TG_SG) {
   const uint half_sg = lane >> 4;
@@ -2792,6 +2845,7 @@ for (int m = int(sgid); m < TL; m += TG_SG) {
   *(device vec<ROT_T, 4>*)(x_rot_b + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
 #endif
 }
+#endif
 
 #elif EPI_MODE == 12
 
