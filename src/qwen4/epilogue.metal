@@ -1259,9 +1259,12 @@ if (sgid < uint(TL)) {
 #ifndef EPI11_V2
 #define EPI11_V2 0
 #endif
+#ifndef INPLACE_STATE
+#define INPLACE_STATE 0
+#endif
 #if LAZY_COMMIT
 static_assert(LINEAR == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "LAZY_COMMIT requires LINEAR=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
-static_assert(TG_SG == 32 || TG_SG == 8, "TG_SG must be 32 or 8");
+static_assert(TG_SG == 32 || TG_SG == 16 || TG_SG == 8, "TG_SG must be 32, 16, or 8");
 static_assert(TG_SG == 32 ? (DV_SLICE == 8) : (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "invalid DV_SLICE for TG_SG");
 using GDN_PREV_PT = PrevPT;
 using GDN_OUT_PT = OutPT;
@@ -1272,8 +1275,11 @@ using GDN_OUT_PT = float;
 #if EPI11_V2
 static_assert(LAZY_COMMIT == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "EPI11_V2 requires LAZY_COMMIT=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
 static_assert(!IN_Q8 && !OUT_Q8, "EPI11_V2 requires non-Q8 state");
-static_assert(TG_SG == 8 && (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "EPI11_V2 requires TG_SG=8 and DV_SLICE in {2,4,8}");
+static_assert((TG_SG == 8 || TG_SG == 16) && (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "EPI11_V2 requires TG_SG in {8,16} and DV_SLICE in {2,4,8}");
 static_assert(sizeof(StT) == 2 && sizeof(T) == 2, "EPI11_V2 requires 16-bit StT and T");
+#endif
+#if INPLACE_STATE
+static_assert(EPI11_V2 == 1 && LAZY_COMMIT == 1 && !IN_Q8 && !OUT_Q8, "INPLACE_STATE requires EPI11_V2=1, LAZY_COMMIT=1, non-Q8");
 #endif
 #if ROW_MAP
 static_assert(LAZY_COMMIT == 1, "ROW_MAP requires LAZY_COMMIT=1");
@@ -1303,9 +1309,14 @@ const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const int blk = int(threadgroup_position_in_grid.y);
 const uint b_idx = threadgroup_position_in_grid.z;
+#if INPLACE_STATE
+if (b_idx == 0u && blk == 0 && sgid == 0u && lane == 0u) {
+  state_sync[0] = state_dep[0] + 1u;
+}
+#endif
 #if ROW_MAP
 const uint s_row = uint(row_map[b_idx]);
-#if IN_Q8 || OUT_Q8
+#if IN_Q8 || OUT_Q8 || INPLACE_STATE
 if (s_row >= uint(prev_pk_shape[0])) return;
 #endif
 #else
@@ -1313,9 +1324,9 @@ const uint s_row = b_idx;
 #endif
 const uint hv0 = uint(blk) * 2u;
 const uint hv1 = hv0 + 1u;
-const uint h_local = (TG_SG == 8) ? (sgid >> 2) : (sgid >> 4);
+const uint h_local = (TG_SG == 8) ? (sgid >> 2) : ((TG_SG == 16) ? (sgid >> 3) : (sgid >> 4));
 const uint hv_idx = hv0 + h_local;
-const uint dv_base = (TG_SG == 8) ? ((sgid & 3u) * 32u) : ((sgid & 15u) * 8u);
+const uint dv_base = (TG_SG == 8) ? ((sgid & 3u) * 32u) : ((TG_SG == 16) ? ((sgid & 7u) * 16u) : ((sgid & 15u) * 8u));
 
 const device T* qkv_b = qkv + size_t(b_idx) * size_t(TL) * size_t(QS);
 #if FUSE_AB
@@ -1344,6 +1355,8 @@ const device float* prev_pg_b = prev_pg + size_t(s_row) * size_t(prev_tl) * size
 #if OUT_Q8
 device int8_t* committed_q_b = committed_q + size_t(s_row) * size_t(HV) * 128u * 128u;
 device half* committed_s_b = committed_s + size_t(s_row) * size_t(HV) * 128u * 4u;
+#elif INPLACE_STATE
+device StT* committed_state_b = (device StT*)(state_in + size_t(s_row) * size_t(HV) * 128u * 128u);
 #else
 device StT* committed_state_b = committed_state + size_t(s_row) * size_t(HV) * 128u * 128u;
 #endif
@@ -1394,7 +1407,8 @@ threadgroup float prev_b_smem[PREV_STAGE_MAX][2];
 constexpr int N_K_SG = (TL <= 6) ? 8 : ((TL <= 8) ? 4 : 2);
 constexpr int RED_AB_N = (TL <= 6) ? (TL * 8) : 32;
 threadgroup float red_ab[RED_AB_N][4];
-if constexpr (TG_SG == 8 && TL <= 6) {
+if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 6) {
+  if (sgid < 8u) {
   // Pair-lane contiguous-k w_ab scan (Wave 21B EPI11_V2):
   //   j = lane >> 1 (0..15) scans 16 strictly contiguous k rows per load instruction;
   //   is_b = lane & 1 (0=a, 1=b) pairs wa and wb on the SAME 128B cache line!
@@ -1477,11 +1491,13 @@ if constexpr (TG_SG == 8 && TL <= 6) {
       red_ab[vsg][3] = s1;
     }
   }
+  }
 } else
 #else
 threadgroup float red_ab[32][4];
 constexpr int N_K_SG = (TL <= 4) ? 8 : ((TL <= 8) ? 4 : 2);
-if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
+if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 4 && (K % 8) == 0) {
+  if (sgid < 8u) {
   // All 8 SGs active (k_sg == sgid): reuse w_ab across t = 0..TL-1 while preserving exact per-t FMA order (0-ULP).
   float acc_a0[TL], acc_b0[TL], acc_a1[TL], acc_b1[TL];
 #pragma clang loop unroll(full)
@@ -1536,6 +1552,7 @@ if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
       red_ab[vsg][2] = sa1;
       red_ab[vsg][3] = sb1;
     }
+  }
   }
 } else
 #endif
@@ -1827,7 +1844,7 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
 } else {
 #endif
 #if LAZY_COMMIT
-if constexpr (TG_SG == 8) {
+if constexpr (TG_SG == 8 || TG_SG == 16) {
 #if EPI11_V2
   // Wave 21B EPI11_V2 high-bandwidth BF16/F16 SSM path:
   //   1) Stage prev_pk & prev_pg ONCE into SMEM before the pre-recurrence barrier (0 extra barriers,
@@ -1838,7 +1855,7 @@ if constexpr (TG_SG == 8) {
   const uint sub_half = lane >> 4;
   const uint sub_lane = lane & 15u;
   constexpr int DV_H = DV_SLICE / 2;
-  constexpr int N_DV_SLICES = 32 / DV_SLICE;
+  constexpr int N_DV_SLICES = (TG_SG == 16 ? 16 : 32) / DV_SLICE;
 
   const int prev_stage_n = min(prev_L, PREV_STAGE_MAX);
   if (prev_stage_n > 0) {
@@ -1984,16 +2001,22 @@ if constexpr (TG_SG == 8) {
       }
     }
 
-    // Store committed_state via 128-bit uint4 (512B contiguous across all 32 lanes)
+    // Store committed_state via 128-bit uint4 (512B contiguous across all 32 lanes).
+    // When INPLACE_STATE=1 and prev_L==0, state_in is unchanged -> skip DRAM write completely (0-ULP).
+#if INPLACE_STATE
+    if (prev_L > 0)
+#endif
+    {
 #pragma clang loop unroll(full)
-    for (int r = 0; r < DV_H; ++r) {
-      const uint dv_r = sl_dv_base + uint(r * 2) + sub_half;
-      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
-      const vec<StT, 4> sc0 = vec<StT, 4>(
-          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
-      const vec<StT, 4> sc1 = vec<StT, 4>(
-          static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
-      *(device uint4*)(committed_state_b + base) = uint4(as_type<uint2>(sc0), as_type<uint2>(sc1));
+      for (int r = 0; r < DV_H; ++r) {
+        const uint dv_r = sl_dv_base + uint(r * 2) + sub_half;
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
+        const vec<StT, 4> sc0 = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+        const vec<StT, 4> sc1 = vec<StT, 4>(
+            static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
+        *(device uint4*)(committed_state_b + base) = uint4(as_type<uint2>(sc0), as_type<uint2>(sc1));
+      }
     }
 
     // Prefetch slice sl+1 state_in via 128-bit uint4 BEFORE running the TL recurrence of slice sl
@@ -2163,7 +2186,7 @@ if constexpr (TG_SG == 8) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint kh_slot = (GRP == 1) ? h_local : 0u;
   const uint hk_idx = hv_idx / uint(GRP);
-  constexpr int N_DV_SLICES = 32 / DV_SLICE;
+  constexpr int N_DV_SLICES = (TG_SG == 16 ? 16 : 32) / DV_SLICE;
   for (int sl = 0; sl < N_DV_SLICES; ++sl) {
     const uint sl_dv_base = dv_base + uint(sl * DV_SLICE);
     float st[DV_SLICE][4];
