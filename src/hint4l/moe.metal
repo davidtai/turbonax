@@ -6786,13 +6786,13 @@ for (int p = 0; p < n_sub; ++p) {
       #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
         const int r = r_c - OT_ROWS * h;
-        if (r >= 0 && r < OT_ROWS) smem.epi.ot[r][n_c] = (TILE_PAIR_T == 2 && p != 0) ? acc1[i] : acc0[i];
+        if (r >= 0 && r < OT_ROWS) smem.epi.ot[r][n_c] = (p == 0) ? acc0[i] : acc1[i];
       }
     } else {
       #pragma clang loop unroll(full)
       TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
         const int r = r_c - OT_ROWS * h;
-        if (r >= 0 && r < OT_ROWS) smem.epi.ot[r][n_c] = (TILE_PAIR_T == 2 && p != 0) ? acc1[i] : acc0[i];
+        if (r >= 0 && r < OT_ROWS) smem.epi.ot[r][n_c] = (p == 0) ? acc0[i] : acc1[i];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
