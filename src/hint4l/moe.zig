@@ -1158,9 +1158,18 @@ var det2_zero_init_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
-var grouped_gemv_fast_kernel: [17]?mlx.mlx_fast_metal_kernel = @splat(null);
-var grouped_s1_shared_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var grouped_s2_shared_kernel: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
+var grouped_gemv_fast_kernel: [2][17]?mlx.mlx_fast_metal_kernel = .{
+    @splat(null),
+    @splat(null),
+};
+var grouped_s1_shared_kernel: [2][2]?mlx.mlx_fast_metal_kernel = .{
+    .{ null, null },
+    .{ null, null },
+};
+var grouped_s2_shared_kernel: [2][3]?mlx.mlx_fast_metal_kernel = .{
+    .{ null, null, null },
+    .{ null, null, null },
+};
 var group_small_m_2048_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var group_hybrid_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hot_s1_ws_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1191,6 +1200,7 @@ var grouped_s2_reglut_det5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reuse_logged = std.atomic.Value(bool).init(false);
 var s1_reuse_logged = std.atomic.Value(bool).init(false);
 var m17_reglut_logged = std.atomic.Value(bool).init(false);
+var m17_cnt1_fast_logged = std.atomic.Value(bool).init(false);
 var gemv_s1_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var gemv_s1_shared_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var stage2_s2_fast_kernel: [2][2][3]?mlx.mlx_fast_metal_kernel = .{
@@ -1209,6 +1219,7 @@ var g_h4l_s2_reuse_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1
 var g_h4l_s2_reuse_min_p_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_h4l_m17_reglut_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_m17_reglut_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_m17_cnt1_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_s1_fix57_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_2pass_tile_bm_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_h4l_2pass_simt_max_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
@@ -1305,12 +1316,28 @@ pub fn setH4lS2ReuseMinPOverride(val: ?c_int) void {
     g_h4l_s2_reuse_min_p_atomic.store(if (val) |v| @max(@as(i32, 0), v) else -1, .monotonic);
 }
 
-/// Reloads grouped S2 reuse / fast / iters env caches (for parity/microbench harnesses).
+/// Reloads grouped S2 reuse / fast / iters / cnt1-fast env caches (for parity/microbench harnesses).
 pub fn reloadH4lS2ReuseEnv() void {
     g_h4l_s2_reuse_atomic.store(-1, .monotonic);
     g_h4l_s2_reuse_min_p_atomic.store(-1, .monotonic);
     g_h4l_grp_fast_atomic.store(-1, .monotonic);
     g_h4l_grp_s2_iters_atomic.store(-1, .monotonic);
+    g_h4l_m17_cnt1_fast_atomic.store(-1, .release);
+}
+
+/// Opt-in Wave 23B MODE 17 `cnt == 1` `half4` Reg-LUT + double-buffered `uint4` weight prefetch
+/// (`TNX_H4L_M17_CNT1_FAST`: `0`=off [default], `1`=S1+S2, `2`=S2 only).
+pub fn h4lM17Cnt1FastMode() u8 {
+    const cached = g_h4l_m17_cnt1_fast_atomic.load(.acquire);
+    if (cached >= 0) return @intCast(cached);
+    const val: u8 = dispatch_env.mode("TNX_H4L_M17_CNT1_FAST", "012", 0);
+    g_h4l_m17_cnt1_fast_atomic.store(@intCast(val), .release);
+    return val;
+}
+
+/// Explicit override for `TNX_H4L_M17_CNT1_FAST` parity/benchmark harnesses (`null` restores env-driven cache).
+pub fn setH4lM17Cnt1FastOverride(val: ?u8) void {
+    g_h4l_m17_cnt1_fast_atomic.store(if (val) |v| @as(i8, @intCast(@min(v, @as(u8, 2)))) else -1, .release);
 }
 
 fn resolveH4lS2ReuseMode(total_pairs: c_int) u8 {
@@ -2645,12 +2672,28 @@ fn getGroupedGemvKernel(n_lut: u32, m_rows: c_int) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
+fn getGroupedGemvFastKernel(variant: u8, cnt1_fast: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const slot: usize = @min(@as(usize, variant), 16);
-    if (grouped_gemv_fast_kernel[slot]) |k| return k;
-    const kname: [*:0]const u8 = switch (slot) {
+    const slot_ok_cnt1 = (slot <= 2) or (slot >= 8 and slot <= 16);
+    const use_c1 = cnt1_fast and slot_ok_cnt1;
+    const c_idx: usize = @intFromBool(use_c1);
+    if (grouped_gemv_fast_kernel[c_idx][slot]) |k| return k;
+    const kname: [*:0]const u8 = if (use_c1) switch (slot) {
+        1 => "hint4l_moe_s2_reuse_cnt1f",
+        2 => "hint4l_moe_s2_reuse2_cnt1f",
+        8 => "hint4l_moe_s2_reuse2_coalesced_cnt1f",
+        9 => "hint4l_moe_s2_reuse2_sorted_io_cnt1f",
+        10 => "hint4l_moe_s1_swiglu_sorted_cnt1f",
+        11 => "hint4l_moe_s1_fix57_cnt1f",
+        12 => "hint4l_moe_s1_sorted_out_cnt1f",
+        13 => "hint4l_moe_s1_sorted_out_fix57_cnt1f",
+        14 => "hint4l_moe_s1_swiglu_sorted_fix57_cnt1f",
+        15 => "hint4l_moe_s1_sorted_out_cold_cnt1f",
+        16 => "hint4l_moe_s2_reuse2_sorted_io_cold_cnt1f",
+        else => "hint4l_moe_grouped_gemv_fast_cnt1f",
+    } else switch (slot) {
         1 => "hint4l_moe_s2_reuse",
         2 => "hint4l_moe_s2_reuse2",
         3 => "hint4l_moe_s1_reuse",
@@ -2669,7 +2712,20 @@ fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
         16 => "hint4l_moe_s2_reuse2_sorted_io_cold",
         else => "hint4l_moe_grouped_gemv_fast",
     };
-    const hdr: [*:0]const u8 = switch (slot) {
+    const hdr: [*:0]const u8 = if (use_c1) switch (slot) {
+        1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        8 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_S2_OUT_SORTED 1\n#define H4_S2_SORTED_X 0\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        9 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_S2_OUT_SORTED 1\n#define H4_S2_SORTED_X 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        10 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_SWIGLU 1\n#define H4_S1_OUT_SORTED 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        11 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        12 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_OUT_SORTED 1\n#define H4_S1_FIX57 0\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        13 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_OUT_SORTED 1\n#define H4_S1_FIX57 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        14 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_SWIGLU 1\n#define H4_S1_OUT_SORTED 1\n#define H4_S1_FIX57 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        15 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_OUT_SORTED 1\n#define H4_S1_FIX57 0\n#define H4_COLD_OFFSET 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        16 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n#define H4_S2_OUT_SORTED 1\n#define H4_S2_SORTED_X 1\n#define H4_COLD_OFFSET 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+    } else switch (slot) {
         1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER,
         2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n" ++ H4L_FAST_HEADER,
         3 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 1\n" ++ H4L_FAST_HEADER,
@@ -2693,37 +2749,53 @@ fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
     else
         &.{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" };
     const k = try buildKernel(kname, ins, &.{"Y"}, hdr, false);
-    grouped_gemv_fast_kernel[slot] = k;
+    grouped_gemv_fast_kernel[c_idx][slot] = k;
     return k;
 }
 
-fn getGroupedS1SharedKernel(fix57: bool) !mlx.mlx_fast_metal_kernel {
+fn getGroupedS1SharedKernel(fix57: bool, cnt1_fast: bool) !mlx.mlx_fast_metal_kernel {
     const slot: usize = @intFromBool(fix57);
+    const c_idx: usize = @intFromBool(cnt1_fast);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (grouped_s1_shared_kernel[slot]) |k| return k;
-    const kname: [*:0]const u8 = if (fix57) "hint4l_moe_grp_s1_shared_fix57" else "hint4l_moe_grp_s1_shared";
-    const hdr: [*:0]const u8 = if (fix57)
+    if (grouped_s1_shared_kernel[c_idx][slot]) |k| return k;
+    const kname: [*:0]const u8 = if (cnt1_fast)
+        (if (fix57) "hint4l_moe_grp_s1_shared_fix57_cnt1f" else "hint4l_moe_grp_s1_shared_cnt1f")
+    else
+        (if (fix57) "hint4l_moe_grp_s1_shared_fix57" else "hint4l_moe_grp_s1_shared");
+    const hdr: [*:0]const u8 = if (cnt1_fast) (if (fix57)
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER
+    else
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 0\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER) else (if (fix57)
         "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 1\n" ++ H4L_FAST_HEADER
     else
-        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 0\n" ++ H4L_FAST_HEADER;
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 0\n" ++ H4L_FAST_HEADER);
     const ins = [_][*:0]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "W_SH", "WS_SH" };
     const k = try buildKernel(kname, &ins, &.{"Y"}, hdr, false);
-    grouped_s1_shared_kernel[slot] = k;
+    grouped_s1_shared_kernel[c_idx][slot] = k;
     return k;
 }
 
-fn getGroupedS2SharedKernel(s2_reuse: u8) !mlx.mlx_fast_metal_kernel {
+fn getGroupedS2SharedKernel(s2_reuse: u8, cnt1_fast: bool) !mlx.mlx_fast_metal_kernel {
     const slot: usize = @min(@as(usize, s2_reuse), 2);
+    const c_idx: usize = @intFromBool(cnt1_fast);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (grouped_s2_shared_kernel[slot]) |k| return k;
-    const kname: [*:0]const u8 = switch (slot) {
+    if (grouped_s2_shared_kernel[c_idx][slot]) |k| return k;
+    const kname: [*:0]const u8 = if (cnt1_fast) switch (slot) {
+        1 => "hint4l_moe_grp_s2_shared_r1_cnt1f",
+        2 => "hint4l_moe_grp_s2_shared_r2_cnt1f",
+        else => "hint4l_moe_grp_s2_shared_cnt1f",
+    } else switch (slot) {
         1 => "hint4l_moe_grp_s2_shared_r1",
         2 => "hint4l_moe_grp_s2_shared_r2",
         else => "hint4l_moe_grp_s2_shared",
     };
-    const hdr: [*:0]const u8 = switch (slot) {
+    const hdr: [*:0]const u8 = if (cnt1_fast) switch (slot) {
+        1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 1\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 2\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+        else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_CNT1_FAST 1\n" ++ LUT_HEADER ++ "\n" ++ H4L_FAST_HEADER,
+    } else switch (slot) {
         1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER,
         2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 2\n" ++ H4L_FAST_HEADER,
         else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n" ++ H4L_FAST_HEADER,
@@ -2731,7 +2803,7 @@ fn getGroupedS2SharedKernel(s2_reuse: u8) !mlx.mlx_fast_metal_kernel {
     const ins = [_][*:0]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "W_SH", "WS_SH" };
     const outs = [_][*:0]const u8{ "Y", "Y_SH" };
     const k = try buildKernel(kname, &ins, &outs, hdr, false);
-    grouped_s2_shared_kernel[slot] = k;
+    grouped_s2_shared_kernel[c_idx][slot] = k;
     return k;
 }
 
@@ -3988,7 +4060,8 @@ pub fn moeGroupedGemvHint4lS1WithShared(
     const scores_arr = getDummyOneArr();
     const sc_dt = mlx.mlx_array_dtype(scores_arr);
     const fix57 = (k >= 1024) and h4lS1Fix57Enabled();
-    const kern = try getGroupedS1SharedKernel(fix57);
+    const cnt1_fast_s1 = (k >= 1024) and (h4lM17Cnt1FastMode() == 1);
+    const kern = try getGroupedS1SharedKernel(fix57, cnt1_fast_s1);
     const sgs: c_int = 8;
     const rows_per_sg: c_int = 2;
     const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
@@ -4121,7 +4194,9 @@ pub fn moeGroupedGemvHint4lS2WithShared(
     else
         0;
 
-    const kern = try getGroupedS2SharedKernel(s2_reuse);
+    const cnt1_mode_s2 = h4lM17Cnt1FastMode();
+    const cnt1_fast_s2 = (k == 512) and (cnt1_mode_s2 == 1 or cnt1_mode_s2 == 2);
+    const kern = try getGroupedS2SharedKernel(s2_reuse, cnt1_fast_s2);
     const rows_per_sg: c_int = 2 * s2_iters;
     const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
     const sh_z_slices: c_int = @divTrunc(m_rows + 7, 8);
@@ -7411,7 +7486,15 @@ fn groupedWithVariantCold(
             if (req_s2_iters >= 2 and @rem(n, sgs * 4) == 0) break :blk_s2i 2;
             break :blk_s2i 1;
         } else 1;
-        const kern = try getGroupedGemvFastKernel(reuse_variant);
+        const cnt1_mode = h4lM17Cnt1FastMode();
+        const slot_supports_cnt1 = (reuse_variant <= 2) or (reuse_variant >= 8 and reuse_variant <= 16);
+        const use_cnt1_fast: bool = slot_supports_cnt1 and (if (is_stage1)
+            (cnt1_mode == 1 and k >= 1024)
+        else
+            ((cnt1_mode == 1 or cnt1_mode == 2) and k == 512));
+        const kern = try getGroupedGemvFastKernel(reuse_variant, use_cnt1_fast);
+        if (use_cnt1_fast and !m17_cnt1_fast_logged.swap(true, .monotonic))
+            std.debug.print("[H4L_M17_CNT1_FAST] mode={d} variant={d} is_s1={any} K={d} N={d} pairs={d} s2_iters={d}\n", .{ cnt1_mode, reuse_variant, is_stage1, k, n, total_pairs, s2_iters });
         if ((reuse_variant == 1 or reuse_variant == 2) and !reuse_logged.swap(true, .monotonic))
             std.debug.print("[H4L_S2_REUSE] mode={d} grouped K=512 N={d} pairs={d} threshold={d}\n", .{ reuse_variant, n, total_pairs, if (reuse_variant == 2) @as(u32, 2) else @as(u32, 4) });
         if (reuse_variant == 3 and !s1_reuse_logged.swap(true, .monotonic))
