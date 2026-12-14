@@ -1,6 +1,6 @@
 # Attention kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [QSA modes](modes.md#query-sparse-attention) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

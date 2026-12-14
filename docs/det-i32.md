@@ -1,5 +1,7 @@
 # DET_I32: deterministic MoE Stage-2 sums in fixed point
 
+[Documentation](README.md) · [Integer math](integer-math.md) · [HINT4 experts](kernels/hint4-moe.md) · [HINT8 experts](kernels/hint8-moe.md)
+
 The arithmetic and dispatch tables follow [TurboNAX 6f4bd68](https://github.com/davidtai/turbonax/commit/6f4bd6857d694e8d254c5226c093a8c663e118f4).
 Historical measurements refer to the revisions named alongside them. See the [mode reference](kernels/modes.md).
 

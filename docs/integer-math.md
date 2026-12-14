@@ -1,5 +1,7 @@
 # The integer math in TurboNAX
 
+[Documentation](README.md) · [Formats](README.md#the-formats) · [Deterministic scatter](det-i32.md) · [Kernel catalog](kernels/README.md)
+
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. This page explains the
 numeric techniques that the kernels use, with the kernels that use each one. It describes only what the code does.
 

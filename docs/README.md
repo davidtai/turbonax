@@ -1,20 +1,30 @@
 # TurboNAX documentation
 
-[Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
+[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
 
-TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class GPUs, whose matrix units MLX calls
-NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a
-page says that a kernel is bit-identical, it names the oracle or the other kernel that it matches, and the test that
-checks it. The repository [README](../README.md) covers building, the `sdk` contract, the tuning table and the
-measured format rates. The [Terms](#terms) table at the end explains the names that these pages use. The [research report](paper/README.md) gives the motivation and the measured results on Inkling 2 Mini
-and Qwen4-35B-A3B.
+## Start here
+
+Imagine a layer that turns 512 input features into 128 output features for each token.
+The input has M rows, each with K = 512 values. The weight has N = 128 rows of K values.
+Each output is a dot product of one input row and one weight row. The result has shape [M, 128].
+
+- **Prefill** processes the prompt. For 2,048 tokens, M = 2,048. With int8 inputs and one scale per row, follow [the dense matrix multiply](kernels/dense-gemm.md#worked-example).
+- **Decode** generates the next token. At M = 1, the same weights can multiply a floating-point input using [a matrix-vector kernel](kernels/hint8-decode.md#operands-and-shapes). That changes the arithmetic.
+- **Verification** checks proposed tokens together. At M = 8, several kernels accept the shape. [Compare their input requirements](#which-kernel-at-which-width) before choosing one.
+
+A **scale** converts an integer back to the magnitude it represents. Start with [scale layouts](#scale-layouts)
+if the shapes look right but the values are wrong. For a mixture-of-experts (MoE) layer, a router selects
+several weight banks per token. Follow [one routed call](kernels/modes.md#following-one-direct-int8-call)
+to see how the GPU combines their results.
+
+Use the [glossary](#terms) for notation, [source map](#source-map) for project files and
+[contributor guide](../CONTRIBUTING.md) for verification.
 
 ## The problem
 
-A large language model spends most of its time in matrix products, and on an M5 GPU the matrix units run them. These
-units multiply int8 operands at twice the bf16 rate, and the fp8 and fp4 operand formats run at the bf16 rate or below
-([repository README, "Measured format rates"](../README.md#measured-format-rates)). So int8 is the fastest format. The
-difficulty is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
+In the [M5 Ultra measurements](../README.md#measured-format-rates), an 8192³ matrix multiply ran at
+236.0 TOP/s with int8 inputs and 128.9 TFLOP/s with bf16 inputs. The [serving results](paper/README.md#summary)
+also include time spent moving data, routing tokens and running other kernels. The challenge is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
 gives the same bits as a reference that anyone can run.
 
 ## The idea
@@ -82,7 +92,7 @@ oracle `w8a8_block_f64` defines every format's bits. The GPU tests in `src/tests
 against float64, or against the kernel they replace.
 
 The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer
-[`tools/quantize/quantize_hint4l.py`](../tools/quantize/README.md) writes the Qwen4 packs. In those packs this weight is
+[`tools/quantize/quantize_hint4l.py`](../tools/quantize/quantize_hint4l.py) writes the Qwen4 packs. In those packs this weight is
 `I8-H256-B256F`, with block-major scales [K/256, N] (`quantize_hint8_2d_from_rot`,
 `tools/quantize/quantize_hint4l.py:237-247`).
 
@@ -103,7 +113,7 @@ them with its own expert kernels.
 
 ## The kernels
 
-Use the [catalog](kernels/README.md) to trace an operation from its Zig wrapper to Metal. For a numbered mode in a trace, look up the [mode within its family](kernels/modes.md). The table below helps when you know only the row count.
+Use the [catalog](kernels/README.md) to trace an operation from its Zig wrapper to Metal. For a numbered mode in a trace, look up the [mode within its family](kernels/modes.md). If you know the row count, start below.
 
 ### Which kernel at which width
 
@@ -179,6 +189,10 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 
 | Term | Meaning |
 |---|---|
+| GEMM, GEMV | Matrix-matrix and matrix-vector multiplication. |
+| bf16, f16, f32 | Brain floating point (16 bits), IEEE half precision and IEEE single precision. |
+| Dispatch | The host selects a kernel, sets up its arguments and schedules work on the GPU. |
+| Oracle | A reference implementation that defines the expected result. |
 | NAX | MLX's name for the matrix units of M5-class GPUs, which Metal's `matmul2d` tensor op drives. |
 | K, N, M | The reduction width, the weight's output rows, and the activation rows of y = x · wᵀ. |
 | H | The hidden size of a model; the MoE pages use it for the width of a token's row. |

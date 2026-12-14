@@ -1,6 +1,6 @@
 # HINT8 decode GEMVs (1 to 16 rows)
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Decode modes](modes.md#decode-and-token-selection) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

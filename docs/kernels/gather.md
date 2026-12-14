@@ -1,6 +1,6 @@
 # Gathered MoE GEMMs over MLX and GGUF formats
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Routed experts](hint8-moe.md) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

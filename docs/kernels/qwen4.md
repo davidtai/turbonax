@@ -1,6 +1,6 @@
 # Qwen4 model kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Layer modes](modes.md#qwen4-layer-operations) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 These kernels serve
 Qwen4-35B-A3B with HINT8 weights; their shapes are that model's (for example 4 hyper-connection streams, head dims of

@@ -1,6 +1,6 @@
 # Narrow int8 GEMMs and the small-M quantizer (1 to 64 rows)
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Row ranges](../README.md#which-kernel-at-which-width) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

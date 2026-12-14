@@ -1,6 +1,6 @@
 # Batched, MLX-order and 32-column bf16 GEMMs
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Dense projections](dense-gemm.md) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

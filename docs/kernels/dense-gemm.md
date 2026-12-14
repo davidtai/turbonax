@@ -1,6 +1,6 @@
 # Dense GEMMs and the int8 quantizer
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Scale layouts](../README.md#scale-layouts) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 

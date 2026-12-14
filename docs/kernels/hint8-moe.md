@@ -1,6 +1,6 @@
 # HINT8 mixture-of-experts kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [HINT8 modes](modes.md#hint8-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 These kernels were written
 for Qwen4-35B-A3B (`src/qwen4/`), but their shapes are template arguments.

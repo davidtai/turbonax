@@ -71,11 +71,33 @@ For M tokens and k expert choices per token there are P = M × k routed pairs. T
 
 ### Following one direct int8 call
 
-In `moeInlineI8NaxForward`, the route produces 64-row tiles. When tile pairing is enabled, HINT8 mode 28 combines adjacent tiles of one expert once for both stages. A 65-row expert yields the descriptor `(first_row, expert, 64, 1)`. The second tile begins at first_row + 64. A raw 128-row descriptor has a different interpretation.
+Start at [the HINT4 entry points](hint4-moe.md#entry-points). The caller chooses
+[`moeInlineI8NaxForward`](../../src/hint4l/moe.zig) for the direct int8 path. This wrapper rejects
+invalid arguments with `error.TurboNaxBadShape`. The caller decides whether to try another path.
+Check for 1–256 experts, positive row and top-k counts, and one int32 or uint32 expert index per
+token-expert pair. The Stage 2 column tile (`s2_bn`) must be 64 or 128.
+
+The route starts with 64-row tiles. `tile_pair = 1` keeps the original route. With `tile_pair = 2`, HINT8 mode 28 combines adjacent tiles of one expert once for both stages. A 65-row expert yields the descriptor `(first_row, expert, 64, 1)`. The second tile begins at first_row + 64. A raw 128-row descriptor has a different interpretation.
 
 Mode 29 decodes packed G16 weights while computing gate and up. It writes bf16 SwiGLU activations [P, I], where I is the intermediate width. HINT8 mode 26 applies the sign pattern and 256-element Hadamard transform and produces int8 [P, I] plus f32 scales [I/256, P]. Mode 30 reads the original pair order and scores and accumulates weighted contributions. The [DET2 finalizer](../det-i32.md) reconstructs output rows and handles the shared contribution when requested.
 
 Mode 18 decides whether a second tile exists from the descriptor at runtime. Modes 29 and 30 also specialize on TILE_PAIR_T. Referencing that template argument in mode 18 would fail Metal compilation. Keep an independent compile and parity case for each path.
+
+### Checking the direct path
+
+For a dispatch mismatch, check `tile_pair` in both `InlineI8NaxS1CfgKey` and `InlineI8NaxS2CfgKey`.
+Both configurations pass it to [Metal](../../src/hint4l/moe.metal) as `TILE_PAIR_T`.
+Stage 2 also keys on the column tile. A stale configuration can make a correct branch look wrong.
+
+For a numerical mismatch, use this diagnostic comparison. It is a proposed isolation procedure.
+The [family coverage notes](hint4-moe.md#how-we-know-it-is-right) describe existing tests.
+
+1. Hold weights, routes, scores and column tile fixed. Use the unpaired call as a control for the paired call. Include an expert with 65 rows so its second tile has one valid row.
+2. Compare `moeInlineI8NaxStage1Swiglu` outputs in original pair order, then compare the codes and scales from `moeInlineI8NaxStage1SwigluQuant` separately.
+3. Feed the same codes and scales to both variants of `moeInlineI8NaxStage2Det2`. Compare final rows with identical shared inputs. Repeat each arm to distinguish a stable difference from run-to-run variation.
+
+Both arms share arithmetic. Agreement only checks the effect of pairing. For independent checks,
+see [integer math](../integer-math.md) and [deterministic scatter](../det-i32.md).
 
 ## Query-sparse attention
 

@@ -1,6 +1,6 @@
 # HINT4 mixture-of-experts kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [HINT4 modes](modes.md#hint4-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -65,7 +65,8 @@ the unpacked int8 weights. The unpack kernel must give the host's int8 values ex
 expert path at M 1, 3, 4 and 8, and the paired-M forms. The suite also calls the G16 fast decode, single-expert and rotating activation
 checks, plus the Wave 5B and 5D parity helpers. These checks cover selected shapes. For the newer direct int8
 pipeline, trace [both projection stages](modes.md#following-one-direct-int8-call) and compare codes, scales and final
-outputs separately.
+outputs separately. Use the [stage comparison procedure](modes.md#checking-the-direct-path)
+to isolate the first difference.
 
 ## Entry points
 
