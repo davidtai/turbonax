@@ -1256,6 +1256,9 @@ if (sgid < uint(TL)) {
 #ifndef PATH_PACK
 #define PATH_PACK 0
 #endif
+#ifndef EPI11_V2
+#define EPI11_V2 0
+#endif
 #if LAZY_COMMIT
 static_assert(LINEAR == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "LAZY_COMMIT requires LINEAR=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
 static_assert(TG_SG == 32 || TG_SG == 8, "TG_SG must be 32 or 8");
@@ -1265,6 +1268,12 @@ using GDN_OUT_PT = OutPT;
 #else
 constexpr int TG_SG = 32;
 using GDN_OUT_PT = float;
+#endif
+#if EPI11_V2
+static_assert(LAZY_COMMIT == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "EPI11_V2 requires LAZY_COMMIT=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
+static_assert(!IN_Q8 && !OUT_Q8, "EPI11_V2 requires non-Q8 state");
+static_assert(TG_SG == 8 && (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "EPI11_V2 requires TG_SG=8 and DV_SLICE in {2,4,8}");
+static_assert(sizeof(StT) == 2 && sizeof(T) == 2, "EPI11_V2 requires 16-bit StT and T");
 #endif
 #if ROW_MAP
 static_assert(LAZY_COMMIT == 1, "ROW_MAP requires LAZY_COMMIT=1");
@@ -1374,7 +1383,102 @@ threadgroup T k_smem[TL][KH_BLK * 128] __attribute__((aligned(16)));
 threadgroup T v_smem[TL][256] __attribute__((aligned(16)));
 threadgroup float g_smem[TL][2];
 threadgroup float b_smem[TL][2];
+#if EPI11_V2
+constexpr int PREV_STAGE_MAX = (PATH_PACK != 0) ? 4 : ((KH_BLK == 1) ? 6 : 4);
+threadgroup GDN_PREV_PT prev_k_smem[PREV_STAGE_MAX][KH_BLK * 128] __attribute__((aligned(16)));
+threadgroup float prev_g_smem[PREV_STAGE_MAX][2];
+threadgroup float prev_b_smem[PREV_STAGE_MAX][2];
+#endif
 #if FUSE_AB
+#if EPI11_V2
+constexpr int N_K_SG = (TL <= 6) ? 8 : ((TL <= 8) ? 4 : 2);
+constexpr int RED_AB_N = (TL <= 6) ? (TL * 8) : 32;
+threadgroup float red_ab[RED_AB_N][4];
+if constexpr (TG_SG == 8 && TL <= 6) {
+  // Pair-lane contiguous-k w_ab scan (Wave 21B EPI11_V2):
+  //   j = lane >> 1 (0..15) scans 16 strictly contiguous k rows per load instruction;
+  //   is_b = lane & 1 (0=a, 1=b) pairs wa and wb on the SAME 128B cache line!
+  //   Halves L1 cache-line requests/insn (16 contiguous lines vs 32 scattered @ 1024B stride),
+  //   halves accumulator regs (2*TL vs 4*TL -> keeps W=5/6 fused!), and halves reduction shuffles.
+  float acc0[TL], acc1[TL];
+#pragma clang loop unroll(full)
+  for (int t = 0; t < TL; ++t) {
+    acc0[t] = 0.0f;
+    acc1[t] = 0.0f;
+  }
+  const uint j = lane >> 1;
+  const uint is_b = lane & 1u;
+  const size_t w_str = size_t(2 * HV);
+  const size_t w_col_off = size_t(is_b * uint(HV) + hv0);
+  if constexpr ((K % 256) == 0) {
+    for (uint kb = sgid * 256u; kb < uint(K); kb += 8u * 256u) {
+      for (uint r4 = 0u; r4 < 256u; r4 += 64u) {
+        vec<T, 2> w2[4];
+#pragma clang loop unroll(full)
+        for (uint ri = 0u; ri < 4u; ++ri) {
+          const size_t wr = size_t(kb + r4 + ri * 16u + j) * w_str + w_col_off;
+          w2[ri] = *(const device vec<T, 2>*)(w_ab + wr);
+        }
+#pragma clang loop unroll(full)
+        for (int t = 0; t < TL; ++t) {
+          const device T* xr = x_in_b + size_t(t) * size_t(K) + size_t(kb + r4 + j);
+#pragma clang loop unroll(full)
+          for (uint ri = 0u; ri < 4u; ++ri) {
+            const float xv = float(xr[ri * 16u]);
+            acc0[t] = metal::fma(xv, float(w2[ri][0]), acc0[t]);
+            acc1[t] = metal::fma(xv, float(w2[ri][1]), acc1[t]);
+          }
+        }
+      }
+    }
+  } else {
+    for (uint kb = sgid * 256u; kb < uint(K); kb += 8u * 256u) {
+      for (uint r4 = 0u; r4 < 256u; r4 += 64u) {
+        vec<T, 2> w2[4];
+#pragma clang loop unroll(full)
+        for (uint ri = 0u; ri < 4u; ++ri) {
+          const uint kr = kb + r4 + ri * 16u + j;
+          w2[ri] = (kr < uint(K))
+              ? *(const device vec<T, 2>*)(w_ab + size_t(kr) * w_str + w_col_off)
+              : vec<T, 2>(T(0), T(0));
+        }
+#pragma clang loop unroll(full)
+        for (int t = 0; t < TL; ++t) {
+          const device T* xr = x_in_b + size_t(t) * size_t(K);
+#pragma clang loop unroll(full)
+          for (uint ri = 0u; ri < 4u; ++ri) {
+            const uint kr = kb + r4 + ri * 16u + j;
+            const float xv = (kr < uint(K)) ? float(xr[kr]) : 0.0f;
+            acc0[t] = metal::fma(xv, float(w2[ri][0]), acc0[t]);
+            acc1[t] = metal::fma(xv, float(w2[ri][1]), acc1[t]);
+          }
+        }
+      }
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int t = 0; t < TL; ++t) {
+    float s0 = acc0[t];
+    float s1 = acc1[t];
+    s0 += simd_shuffle_xor(s0, ushort(2));
+    s1 += simd_shuffle_xor(s1, ushort(2));
+    s0 += simd_shuffle_xor(s0, ushort(4));
+    s1 += simd_shuffle_xor(s1, ushort(4));
+    s0 += simd_shuffle_xor(s0, ushort(8));
+    s1 += simd_shuffle_xor(s1, ushort(8));
+    s0 += simd_shuffle_xor(s0, ushort(16));
+    s1 += simd_shuffle_xor(s1, ushort(16));
+    const uint vsg = uint(t) * 8u + sgid;
+    if (lane == 0u) {
+      red_ab[vsg][0] = s0;
+      red_ab[vsg][2] = s1;
+    } else if (lane == 1u) {
+      red_ab[vsg][1] = s0;
+      red_ab[vsg][3] = s1;
+    }
+  }
+} else
+#else
 threadgroup float red_ab[32][4];
 constexpr int N_K_SG = (TL <= 4) ? 8 : ((TL <= 8) ? 4 : 2);
 if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
@@ -1433,7 +1537,9 @@ if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
       red_ab[vsg][3] = sb1;
     }
   }
-} else {
+} else
+#endif
+{
   for (uint vsg = sgid; vsg < uint(TL * N_K_SG); vsg += uint(TG_SG)) {
     const uint sg_t = vsg / uint(N_K_SG);
     const uint k_sg = vsg % uint(N_K_SG);
@@ -1722,6 +1828,316 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
 #endif
 #if LAZY_COMMIT
 if constexpr (TG_SG == 8) {
+#if EPI11_V2
+  // Wave 21B EPI11_V2 high-bandwidth BF16/F16 SSM path:
+  //   1) Stage prev_pk & prev_pg ONCE into SMEM before the pre-recurrence barrier (0 extra barriers,
+  //      eliminates 7/8 redundant device re-reads across sl = 0..N_DV_SLICES-1).
+  //   2) Half-SIMD 16-lane uint4 (16B = 8 StT) coalesced state loads/stores (512B contiguous across
+  //      all 32 lanes per load/store; 2x fewer LD/ST insns) + 4-stage deterministic half-SIMD xor-sum
+  //      (2.5x fewer shuffle ops) + split Pass 1 (kk) / Pass 2 (qq) saving 8 live FP32 regs/thread.
+  const uint sub_half = lane >> 4;
+  const uint sub_lane = lane & 15u;
+  constexpr int DV_H = DV_SLICE / 2;
+  constexpr int N_DV_SLICES = 32 / DV_SLICE;
+
+  const int prev_stage_n = min(prev_L, PREV_STAGE_MAX);
+  if (prev_stage_n > 0) {
+    for (int job = int(sgid); job < prev_stage_n * KH_BLK; job += TG_SG) {
+      const int pt = job / KH_BLK;
+      const uint kh_s = uint(job % KH_BLK);
+      const uint hk_s = (GRP == 1) ? (hv0 + kh_s) : (hv0 / uint(GRP));
+#if PATH_PACK
+      const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
+#else
+      const int pnode = pt;
+#endif
+      const vec<GDN_PREV_PT, 4> pk4 = *(const device vec<GDN_PREV_PT, 4>*)(
+          prev_pk_b + (size_t(pnode) * size_t(HK) + size_t(hk_s)) * 128u + size_t(lane) * 4u);
+      *(threadgroup vec<GDN_PREV_PT, 4>*)(prev_k_smem[pt] + size_t(kh_s) * 128u + size_t(lane) * 4u) = pk4;
+    }
+    if (lane == 0u) {
+      for (int idx = int(sgid); idx < prev_stage_n * 2; idx += TG_SG) {
+        const int pt = idx >> 1;
+        const uint h_loc = uint(idx & 1);
+        const uint h_g = hv0 + h_loc;
+#if PATH_PACK
+        const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
+#else
+        const int pnode = pt;
+#endif
+        prev_g_smem[pt][h_loc] = prev_pg_b[(size_t(pnode) * size_t(HV) + size_t(h_g)) * 2u];
+        prev_b_smem[pt][h_loc] = prev_pg_b[(size_t(pnode) * size_t(HV) + size_t(h_g)) * 2u + 1u];
+      }
+    }
+  }
+
+  uint4 pf_st[DV_H];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < DV_H; ++r) {
+    const uint dv_r = dv_base + uint(r * 2) + sub_half;
+    const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
+    pf_st[r] = *(const device uint4*)(state_in_b + base);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint kh_slot = (GRP == 1) ? h_local : 0u;
+  const uint hk_idx = hv_idx / uint(GRP);
+
+  for (int sl = 0; sl < N_DV_SLICES; ++sl) {
+    const uint sl_dv_base = dv_base + uint(sl * DV_SLICE);
+    float st[DV_H][8];
+#if FORK_TREE
+    uint4 st_root[DV_H];
+#endif
+#pragma clang loop unroll(full)
+    for (int r = 0; r < DV_H; ++r) {
+      const vec<StT, 4> s0 = as_type<vec<StT, 4>>(pf_st[r].xy);
+      const vec<StT, 4> s1 = as_type<vec<StT, 4>>(pf_st[r].zw);
+      st[r][0] = float(s0[0]);
+      st[r][1] = float(s0[1]);
+      st[r][2] = float(s0[2]);
+      st[r][3] = float(s0[3]);
+      st[r][4] = float(s1[0]);
+      st[r][5] = float(s1[1]);
+      st[r][6] = float(s1[2]);
+      st[r][7] = float(s1[3]);
+    }
+
+    for (int pt = 0; pt < prev_L; ++pt) {
+#if PATH_PACK
+      const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
+#else
+      const int pnode = pt;
+#endif
+      vec<GDN_PREV_PT, 4> k0, k1;
+      float g, beta;
+      if (pt < PREV_STAGE_MAX) {
+        const threadgroup GDN_PREV_PT* pk_sm = prev_k_smem[pt] + size_t(kh_slot) * 128u + size_t(sub_lane) * 8u;
+        k0 = *(const threadgroup vec<GDN_PREV_PT, 4>*)(pk_sm);
+        k1 = *(const threadgroup vec<GDN_PREV_PT, 4>*)(pk_sm + 4u);
+        g = prev_g_smem[pt][h_local];
+        beta = prev_b_smem[pt][h_local];
+      } else {
+        const device GDN_PREV_PT* pk_dev = prev_pk_b + (size_t(pnode) * size_t(HK) + hk_idx) * 128u + size_t(sub_lane) * 8u;
+        k0 = *(const device vec<GDN_PREV_PT, 4>*)(pk_dev);
+        k1 = *(const device vec<GDN_PREV_PT, 4>*)(pk_dev + 4u);
+        g = prev_pg_b[(size_t(pnode) * size_t(HV) + hv_idx) * 2u];
+        beta = prev_pg_b[(size_t(pnode) * size_t(HV) + hv_idx) * 2u + 1u];
+      }
+      const float kk[8] = {
+          float(k0[0]), float(k0[1]), float(k0[2]), float(k0[3]),
+          float(k1[0]), float(k1[1]), float(k1[2]), float(k1[3]),
+      };
+      float vt[DV_H];
+      const device GDN_PREV_PT* pv_ptr = prev_pv_b + (size_t(pnode) * size_t(HV) + hv_idx) * 128u + size_t(sl_dv_base);
+      if constexpr (DV_SLICE >= 4) {
+#pragma clang loop unroll(full)
+        for (int g2 = 0; g2 < DV_H; g2 += 2) {
+          const vec<GDN_PREV_PT, 4> vn = *(const device vec<GDN_PREV_PT, 4>*)(pv_ptr + uint(g2 * 2));
+          vt[g2 + 0] = float((sub_half == 0u) ? vn[0] : vn[1]);
+          vt[g2 + 1] = float((sub_half == 0u) ? vn[2] : vn[3]);
+        }
+      } else {
+        vt[0] = float(pv_ptr[sub_half]);
+      }
+      float kv_mem[DV_H];
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_H; ++r) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+          st[r][i] = st[r][i] * g;
+          acc0 += st[r][i] * kk[i];
+          st[r][4 + i] = st[r][4 + i] * g;
+          acc1 += st[r][4 + i] * kk[4 + i];
+        }
+        kv_mem[r] = acc0 + acc1;
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_H; ++r) {
+        kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(1));
+        kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(2));
+        kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(4));
+        kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(8));
+      }
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_H; ++r) {
+        const float delta = (vt[r] - kv_mem[r]) * beta;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+          st[r][i] = st[r][i] + kk[i] * delta;
+        }
+        const vec<StT, 4> sr0 = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+        const vec<StT, 4> sr1 = vec<StT, 4>(
+            static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
+        st[r][0] = float(sr0[0]);
+        st[r][1] = float(sr0[1]);
+        st[r][2] = float(sr0[2]);
+        st[r][3] = float(sr0[3]);
+        st[r][4] = float(sr1[0]);
+        st[r][5] = float(sr1[1]);
+        st[r][6] = float(sr1[2]);
+        st[r][7] = float(sr1[3]);
+      }
+    }
+
+    // Store committed_state via 128-bit uint4 (512B contiguous across all 32 lanes)
+#pragma clang loop unroll(full)
+    for (int r = 0; r < DV_H; ++r) {
+      const uint dv_r = sl_dv_base + uint(r * 2) + sub_half;
+      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
+      const vec<StT, 4> sc0 = vec<StT, 4>(
+          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+      const vec<StT, 4> sc1 = vec<StT, 4>(
+          static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
+      *(device uint4*)(committed_state_b + base) = uint4(as_type<uint2>(sc0), as_type<uint2>(sc1));
+    }
+
+    // Prefetch slice sl+1 state_in via 128-bit uint4 BEFORE running the TL recurrence of slice sl
+    if (sl + 1 < N_DV_SLICES) {
+      const uint nxt_dv_base = sl_dv_base + uint(DV_SLICE);
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_H; ++r) {
+        const uint dv_r = nxt_dv_base + uint(r * 2) + sub_half;
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
+        pf_st[r] = *(const device uint4*)(state_in_b + base);
+      }
+    }
+
+    for (int t = 0; t < TL; ++t) {
+#if FORK_TREE
+      if ((lane_mode == 1 && t == 3) || (lane_mode == 2 && t >= 2)) {
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          const vec<StT, 4> sr0 = as_type<vec<StT, 4>>(st_root[r].xy);
+          const vec<StT, 4> sr1 = as_type<vec<StT, 4>>(st_root[r].zw);
+          st[r][0] = float(sr0[0]);
+          st[r][1] = float(sr0[1]);
+          st[r][2] = float(sr0[2]);
+          st[r][3] = float(sr0[3]);
+          st[r][4] = float(sr1[0]);
+          st[r][5] = float(sr1[1]);
+          st[r][6] = float(sr1[2]);
+          st[r][7] = float(sr1[3]);
+        }
+      }
+#endif
+      const float g = g_smem[t][h_local];
+      const float beta = b_smem[t][h_local];
+      float vt[DV_H];
+      const threadgroup T* vp = v_smem[t] + h_local * 128u + sl_dv_base;
+      if constexpr (DV_SLICE >= 4) {
+#pragma clang loop unroll(full)
+        for (int g2 = 0; g2 < DV_H; g2 += 2) {
+          const vec<T, 4> vn = *(const threadgroup vec<T, 4>*)(vp + uint(g2 * 2));
+          vt[g2 + 0] = float((sub_half == 0u) ? vn[0] : vn[1]);
+          vt[g2 + 1] = float((sub_half == 0u) ? vn[2] : vn[3]);
+        }
+      } else {
+        vt[0] = float(vp[sub_half]);
+      }
+
+      // Pass 1: decay + kv_mem + state update (kk live, qq not yet loaded -> saves 8 FP32 regs!)
+      {
+        const uint4 ku = *(const threadgroup uint4*)(k_smem[t] + kh_slot * 128u + sub_lane * 8u);
+        const vec<T, 4> k0 = as_type<vec<T, 4>>(ku.xy);
+        const vec<T, 4> k1 = as_type<vec<T, 4>>(ku.zw);
+        const float kk[8] = {
+            float(k0[0]), float(k0[1]), float(k0[2]), float(k0[3]),
+            float(k1[0]), float(k1[1]), float(k1[2]), float(k1[3]),
+        };
+        float kv_mem[DV_H];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          float acc0 = 0.0f;
+          float acc1 = 0.0f;
+#pragma clang loop unroll(full)
+          for (int i = 0; i < 4; ++i) {
+            st[r][i] = st[r][i] * g;
+            acc0 += st[r][i] * kk[i];
+            st[r][4 + i] = st[r][4 + i] * g;
+            acc1 += st[r][4 + i] * kk[4 + i];
+          }
+          kv_mem[r] = acc0 + acc1;
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(1));
+          kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(2));
+          kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(4));
+          kv_mem[r] += simd_shuffle_xor(kv_mem[r], ushort(8));
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          const float delta = (vt[r] - kv_mem[r]) * beta;
+#pragma clang loop unroll(full)
+          for (int i = 0; i < 8; ++i) {
+            st[r][i] = st[r][i] + kk[i] * delta;
+          }
+        }
+      }
+
+      // Pass 2: output projection with qq (reusing kk regs) + v_smem store + StT round
+      {
+        const uint4 qu = *(const threadgroup uint4*)(q_smem[t] + kh_slot * 128u + sub_lane * 8u);
+        const vec<T, 4> q0 = as_type<vec<T, 4>>(qu.xy);
+        const vec<T, 4> q1 = as_type<vec<T, 4>>(qu.zw);
+        const float qq[8] = {
+            float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3]),
+            float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3]),
+        };
+        float out_v[DV_H];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          float acc0 = 0.0f;
+          float acc1 = 0.0f;
+#pragma clang loop unroll(full)
+          for (int i = 0; i < 4; ++i) {
+            acc0 += st[r][i] * qq[i];
+            acc1 += st[r][4 + i] * qq[4 + i];
+          }
+          out_v[r] = acc0 + acc1;
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          out_v[r] += simd_shuffle_xor(out_v[r], ushort(1));
+          out_v[r] += simd_shuffle_xor(out_v[r], ushort(2));
+          out_v[r] += simd_shuffle_xor(out_v[r], ushort(4));
+          out_v[r] += simd_shuffle_xor(out_v[r], ushort(8));
+        }
+        if (sub_lane == 0u) {
+#pragma clang loop unroll(full)
+          for (int r = 0; r < DV_H; ++r) {
+            v_smem[t][h_local * 128u + sl_dv_base + uint(r * 2) + sub_half] = static_cast<T>(out_v[r]);
+          }
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < DV_H; ++r) {
+          const vec<StT, 4> sr0 = vec<StT, 4>(
+              static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+          const vec<StT, 4> sr1 = vec<StT, 4>(
+              static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
+          st[r][0] = float(sr0[0]);
+          st[r][1] = float(sr0[1]);
+          st[r][2] = float(sr0[2]);
+          st[r][3] = float(sr0[3]);
+          st[r][4] = float(sr1[0]);
+          st[r][5] = float(sr1[1]);
+          st[r][6] = float(sr1[2]);
+          st[r][7] = float(sr1[3]);
+#if FORK_TREE
+          if (t == 0 && lane_mode != 0) {
+            st_root[r] = uint4(as_type<uint2>(sr0), as_type<uint2>(sr1));
+          }
+#endif
+        }
+      }
+    }
+  }
+#else
   // 256-thread (8-SG) fused Phase A + Phase D slice loop with sl+1 software prefetch:
   // Issue slice-0 state_in loads before the TG barrier to hide cold DRAM latency behind
   // conv1d/ab synchronization, then prefetch slice sl+1 before the TL recurrence of slice sl
@@ -1956,6 +2372,7 @@ if constexpr (TG_SG == 8) {
 #endif
     }
   }
+#endif
 } else {
 #endif
   float st[8][4];

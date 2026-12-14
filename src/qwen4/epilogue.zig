@@ -200,6 +200,7 @@ const GdnVerifyLazyI8CfgKey = struct {
     out_pt: mlx.mlx_dtype,
     tg_sg: c_int,
     dv_slice: c_int,
+    epi11_v2: bool,
 };
 const GdnVerifyLazyI8Q8CfgKey = struct {
     hk: c_int,
@@ -267,6 +268,7 @@ var gdn_verify_lazy_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_fork_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_fork_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_v2_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_verify_lazy_i8_q8_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -481,6 +483,62 @@ fn getGdnVerifyLazyI8Kernel(use_row_map: bool, use_fork_tree: bool) !mlx.mlx_fas
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n",
     );
     gdn_verify_lazy_i8_kernel = k;
+    return k;
+}
+
+fn getGdnVerifyLazyI8V2Kernel(use_row_map: bool, use_fork_tree: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    const slot: usize = (@as(usize, @intFromBool(use_fork_tree)) << 1) | @as(usize, @intFromBool(use_row_map));
+    if (gdn_verify_lazy_i8_v2_kernels[slot]) |k| {
+        return k;
+    }
+    const outs = [_][*:0]const u8{
+        "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_state",
+    };
+    const k = switch (slot) {
+        0 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_v2",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define EPI11_V2 1\n",
+        ),
+        1 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_row_map_v2",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define EPI11_V2 1\n",
+        ),
+        2 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_fork_v2",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n#define EPI11_V2 1\n",
+        ),
+        else => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_fork_row_map_v2",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n#define EPI11_V2 1\n",
+        ),
+    };
+    gdn_verify_lazy_i8_v2_kernels[slot] = k;
     return k;
 }
 
@@ -3064,6 +3122,31 @@ pub const GdnVerifyTreeLazyI8Out = struct {
     }
 };
 
+var g_gdn_epi11_v2_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+
+/// Returns whether `EPI_MODE == 11` (`LAZY_COMMIT == 1`, non-Q8 16-bit state) uses the Wave 21B v2
+/// high-bandwidth kernel (`TNX_GDN_EPI11_V2=1`, default OFF = `0`), cached atomically once.
+pub fn gdnEpi11V2Enabled() bool {
+    const cached = g_gdn_epi11_v2_atomic.load(.acquire);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_GDN_EPI11_V2")) |raw| {
+        const val_s = std.mem.span(raw);
+        if (std.mem.eql(u8, val_s, "1") or std.mem.eql(u8, val_s, "true")) {
+            val = 1;
+        } else if (std.mem.eql(u8, val_s, "0") or std.mem.eql(u8, val_s, "false")) {
+            val = 0;
+        }
+    }
+    g_gdn_epi11_v2_atomic.store(val, .release);
+    return val != 0;
+}
+
+/// Resets the atomically cached `TNX_GDN_EPI11_V2` env flag so tests or runtime toggles can reload it.
+pub fn reloadGdnEpi11Env() void {
+    g_gdn_epi11_v2_atomic.store(-1, .release);
+}
+
 /// Returns the opt-in `EPI_MODE == 11` (`LAZY_COMMIT == 1`) 256-thread (8-SG) `DV_SLICE` size from `TNX_GDN_LAZY_TG256`:
 /// `0` = OFF (default 1024-thread / 32-SG), `4` (`=1`/`=true`/`=4`), `2` (`=2`), or `8` (`=8`).
 pub fn gdnLazyTg256Slice() c_int {
@@ -3197,9 +3280,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
+    const epi11_v2 = gdnEpi11V2Enabled() and (st_dt == .bfloat16 or st_dt == .float16);
     const tg256_slice = gdnLazyTg256Slice();
-    const tg_sg: c_int = if (tg256_slice != 0) 8 else 32;
-    const dv_slice: c_int = if (tg256_slice != 0) tg256_slice else 8;
+    const tg_sg: c_int = if (epi11_v2 or tg256_slice != 0) 8 else 32;
+    const dv_slice: c_int = if (epi11_v2) (if (tg256_slice != 0) tg256_slice else 4) else (if (tg256_slice != 0) tg256_slice else 8);
 
     var qs_sq = mlx.mlx_array{ .ctx = null };
     defer if (qs_sq.ctx != null) {
@@ -3221,7 +3305,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     };
 
     const gt = gateDtype(dt, st_dt);
-    const kern = try getGdnVerifyLazyI8Kernel(use_row_map, use_fork_tree);
+    const kern = if (epi11_v2)
+        try getGdnVerifyLazyI8V2Kernel(use_row_map, use_fork_tree)
+    else
+        try getGdnVerifyLazyI8Kernel(use_row_map, use_fork_tree);
     const eps_bits: u32 = @bitCast(eps);
     const key = GdnVerifyLazyI8CfgKey{
         .hk = hk,
@@ -3243,6 +3330,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
         .out_pt = out_pt,
         .tg_sg = tg_sg,
         .dv_slice = dv_slice,
+        .epi11_v2 = epi11_v2,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_verify_lazy_i8_cfgs.get(key) orelse blk_cfg: {

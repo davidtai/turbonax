@@ -9799,7 +9799,7 @@ if (int(lane_23) < hc_n_23) {
 
 using namespace mpp::tensor_ops;
 static_assert(HC >= 1 && HC <= 8, "HC_MODE 24 requires HC in 1..8");
-static_assert(BM == 16 || BM == 32, "HC_MODE 24 requires BM in {16, 32}");
+static_assert(BM == 16 || BM == 32 || BM == 64, "HC_MODE 24 requires BM in {16, 32, 64}");
 static_assert(BN == 64, "HC_MODE 24 requires BN == 64");
 static_assert(NSG == 4, "HC_MODE 24 requires NSG == 4");
 static_assert(HIDDEN >= BN && (HIDDEN % BN) == 0, "HC_MODE 24 requires HIDDEN multiple of BN");
@@ -9816,13 +9816,27 @@ constexpr int WS_BYTES_24 = HC * BN * 4;
 constexpr int IR_BYTES_24 = HC * BM * 4;
 constexpr int NW_BYTES_24 = HC * BN * 2;
 constexpr int SMEM_24 = ACT_Q_BYTES_24 + ACT_S_BYTES_24 + WS_BYTES_24 + IR_BYTES_24 + NW_BYTES_24;
-static_assert(SMEM_24 <= 16384, "HC_MODE 24 SMEM exceeds 16 KB");
+static_assert(SMEM_24 <= ((BM == 64) ? ((HC <= 4) ? 20480 : 24576) : 16384), "HC_MODE 24 SMEM exceeds limit");
 
 const int sk_cnt_24 = int(down_part_shape[0]);
 const int M_24 = int(down_part_shape[1]);
-const int tg_x_24 = int(threadgroup_position_in_grid.x);
-const int d0_24 = tg_x_24 * BN;
-const int m0_24 = int(threadgroup_position_in_grid.y) * BM;
+constexpr int HC24_TN = HIDDEN / BN;
+const int HC24_TM = (M_24 + BM - 1) / BM;
+constexpr int HC24_SWZ_W = (HC24_TN >= 8) ? 8 : HC24_TN;
+int n_tile_24, m_tile_24;
+if (HC6_SWZ != 0) {
+  const int swz_tg_24 = int(threadgroup_position_in_grid.x);
+  const int blk_n_24 = swz_tg_24 / (HC24_TM * HC24_SWZ_W);
+  const int rem_24 = swz_tg_24 % (HC24_TM * HC24_SWZ_W);
+  n_tile_24 = blk_n_24 * HC24_SWZ_W + (rem_24 % HC24_SWZ_W);
+  m_tile_24 = rem_24 / HC24_SWZ_W;
+  if (n_tile_24 >= HC24_TN || m_tile_24 >= HC24_TM) return;
+} else {
+  n_tile_24 = int(threadgroup_position_in_grid.x);
+  m_tile_24 = int(threadgroup_position_in_grid.y);
+}
+const int d0_24 = n_tile_24 * BN;
+const int m0_24 = m_tile_24 * BM;
 const int m_live_24 = min(BM, M_24 - m0_24);
 if (m_live_24 <= 0 || d0_24 >= HIDDEN) return;
 
@@ -9997,7 +10011,7 @@ threadgroup bfloat* nw_t_24 = (threadgroup bfloat*)(ir_t_24 + HC * BM);
       if (lane_24 == 0u) act_s_t_24[r_loc] = sv_24;
 
 #if HC_WITH_INJ_PART != 0
-      if (tg_x_24 == 0 && int(lane_24) < HC) {
+      if (n_tile_24 == 0 && int(lane_24) < HC) {
         const int o_i = int(lane_24);
         float tot_i = 0.0f;
 #pragma clang loop unroll(full)
@@ -10055,6 +10069,96 @@ float mix_acc_24[CAP_24];
 #pragma clang loop unroll(full)
 for (short i_ = 0; i_ < CAP_24; ++i_) mix_acc_24[i_] = 0.0f;
 
+if constexpr (BM == 64 && CAP_24 <= 32) {
+  if (m_live_24 == BM) {
+    auto hT_0_24 = op_m_24.template get_destination_cooperative_tensor<a_tensor_24, decltype(sW0_24), bfloat>();
+    auto hT_1_24 = op_m_24.template get_destination_cooperative_tensor<a_tensor_24, decltype(sW0_24), bfloat>();
+    {
+      const device bfloat* h_s0_base = h_cur + size_t(m0_24) * size_t(HC) * size_t(HIDDEN) + size_t(d0_24);
+      tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tH0_24(
+          (device bfloat*)h_s0_base,
+          dextents<int32_t, 2>(BN, BM),
+          array<int32_t, 2>({1, HC * HIDDEN}));
+      hT_0_24.load(tH0_24);
+    }
+#define TNX_HC24_DB_STEP(h_cur_t_, h_nxt_t_)                                                                    \
+  do {                                                                                                          \
+    if (s_i + 1 < HC) {                                                                                         \
+      const device bfloat* h_nxt_base =                                                                         \
+          h_cur + (size_t(m0_24) * size_t(HC) + size_t(s_i + 1)) * size_t(HIDDEN) + size_t(d0_24);              \
+      tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tH_nxt_24(                                     \
+          (device bfloat*)h_nxt_base,                                                                           \
+          dextents<int32_t, 2>(BN, BM),                                                                         \
+          array<int32_t, 2>({1, HC * HIDDEN}));                                                                 \
+      (h_nxt_t_).load(tH_nxt_24);                                                                               \
+    }                                                                                                           \
+    w_tensor_24 tW_24(                                                                                          \
+        (device int8_t*)up_q + (size_t(s_i) * size_t(HIDDEN) + size_t(d0_24)) * 256u,                           \
+        dextents<int32_t, 2>(256, BN),                                                                          \
+        array<int32_t, 2>({1, 256}));                                                                           \
+    auto sW_24 = tW_24.template slice<AK_24, BN>(0, 0);                                                         \
+    op_m_24.run(sAct_24, sW_24, cT_24);                                                                         \
+    const threadgroup float* ws_s_ptr = ws_t_24 + s_i * BN;                                                     \
+    const threadgroup float* ir_s_ptr = ir_t_24 + s_i * BM;                                                     \
+    const threadgroup bfloat* nw_s_ptr = nw_t_24 + s_i * BN;                                                    \
+    if (all_held_24) {                                                                                          \
+      _Pragma("clang loop unroll(full)")                                                                        \
+      TNX_FOR_ALL_IN(CAP_24, cT_24, i_, r_c, col_c) {                                                           \
+        const float u_val = float(cT_24[i_]) * act_s_t_24[r_c] * ws_s_ptr[col_c];                               \
+        const float sig = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-u_val));                           \
+        const float n_norm = float(bfloat(float((h_cur_t_)[i_]) * ir_s_ptr[r_c]));                              \
+        const float n_v = float(bfloat(n_norm * float(nw_s_ptr[col_c])));                                       \
+        mix_acc_24[i_] = metal::fma(sig, n_v, mix_acc_24[i_]);                                                  \
+      }                                                                                                         \
+    } else {                                                                                                    \
+      _Pragma("clang loop unroll(full)")                                                                        \
+      TNX_FOR_HELD_IN(hm_24, CAP_24, cT_24, i_, r_c, col_c) {                                                   \
+        const float u_val = float(cT_24[i_]) * act_s_t_24[r_c] * ws_s_ptr[col_c];                               \
+        const float sig = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-u_val));                           \
+        const float n_norm = float(bfloat(float((h_cur_t_)[i_]) * ir_s_ptr[r_c]));                              \
+        const float n_v = float(bfloat(n_norm * float(nw_s_ptr[col_c])));                                       \
+        mix_acc_24[i_] = metal::fma(sig, n_v, mix_acc_24[i_]);                                                  \
+      }                                                                                                         \
+    }                                                                                                           \
+  } while (0)
+    for (int s_i = 0; s_i < HC; ++s_i) {
+      if ((s_i & 1) == 0) {
+        TNX_HC24_DB_STEP(hT_0_24, hT_1_24);
+      } else {
+        TNX_HC24_DB_STEP(hT_1_24, hT_0_24);
+      }
+    }
+#undef TNX_HC24_DB_STEP
+  } else {
+    for (int s_i = 0; s_i < HC; ++s_i) {
+      const device bfloat* h_s_base = h_cur + (size_t(m0_24) * size_t(HC) + size_t(s_i)) * size_t(HIDDEN) + size_t(d0_24);
+      bfloat h_reg_24[CAP_24];
+#pragma clang loop unroll(full)
+      TNX_FOR_HELD_IN(live_mask_24, CAP_24, cT_24, i_, r_c, col_c) {
+        h_reg_24[i_] = h_s_base[size_t(r_c) * size_t(HC * HIDDEN) + size_t(col_c)];
+      }
+
+      w_tensor_24 tW_24(
+          (device int8_t*)up_q + (size_t(s_i) * size_t(HIDDEN) + size_t(d0_24)) * 256u,
+          dextents<int32_t, 2>(256, BN),
+          array<int32_t, 2>({1, 256}));
+      auto sW_24 = tW_24.template slice<AK_24, BN>(0, 0);
+      op_m_24.run(sAct_24, sW_24, cT_24);
+
+      const threadgroup float* ws_s_ptr = ws_t_24 + s_i * BN;
+      const threadgroup float* ir_s_ptr = ir_t_24 + s_i * BM;
+      const threadgroup bfloat* nw_s_ptr = nw_t_24 + s_i * BN;
+#pragma clang loop unroll(full)
+      TNX_FOR_HELD_IN(live_mask_24, CAP_24, cT_24, i_, r_c, col_c) {
+        const float u_val = float(cT_24[i_]) * act_s_t_24[r_c] * ws_s_ptr[col_c];
+        const float sig = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-u_val));
+        const float n_norm = float(bfloat(float(h_reg_24[i_]) * ir_s_ptr[r_c]));
+        const float n_v = float(bfloat(n_norm * float(nw_s_ptr[col_c])));
+        mix_acc_24[i_] = metal::fma(sig, n_v, mix_acc_24[i_]);
+      }
+    }
+  }
+} else {
 for (int s_i = 0; s_i < HC; ++s_i) {
   const device bfloat* h_s_base = h_cur + (size_t(m0_24) * size_t(HC) + size_t(s_i)) * size_t(HIDDEN) + size_t(d0_24);
   if (m_live_24 == BM) {
@@ -10120,6 +10224,7 @@ for (int s_i = 0; s_i < HC; ++s_i) {
       mix_acc_24[i_] = metal::fma(sig, n_v, mix_acc_24[i_]);
     }
   }
+}
 }
 
 const float inv_hc_24 = 1.0f / float(HC);

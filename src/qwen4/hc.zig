@@ -29,7 +29,7 @@ const NormRotDownFastCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, 
 const SmallMNormQuantCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const SmallMDownSplitKCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, split_k: c_int, part_f16: bool };
 const SmallMSiluQuantRfCfgKey = struct { m_rows: c_int, hc: c_int, with_inj: bool };
-const SmallMSiluUpMixCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, with_inj: bool, part_f16: bool };
+const SmallMSiluUpMixCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, swz: c_int, with_inj: bool, part_f16: bool };
 const SmallMNormDownFusedCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const SiluQuantRfCfgKey = struct { m_rows: c_int, hc5_fast: bool };
 const UpMixRouterPartsCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, e_cnt: c_int, bm: c_int, nsg: c_int, l2_ntg: c_int };
@@ -183,6 +183,8 @@ var g_hc_smallm_part_f16_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l34_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l12_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_fuse_l34_bm64_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_solo_fuse_flag: std.atomic.Value(u8) = .init(0);
 var g_hc_smallm_max_m_env: std.atomic.Value(c_int) = .init(0);
 
 // Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64)
@@ -201,7 +203,7 @@ var g_smallm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @spla
 var g_smallm_silu_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_up_fast_cfgs: [513][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
 var g_smallm_up_m192_opt_fast_cfgs: [513]std.atomic.Value(?*anyopaque) = @splat(.init(null));
-var g_smallm_silu_up_mix_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_smallm_silu_up_mix_fast_cfgs: [513][3][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_smallm_norm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
@@ -235,6 +237,8 @@ pub fn reloadHcEnv() void {
     g_hc_smallm_down_bn_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l34_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l12_env.store(-1, .monotonic);
+    g_hc_fuse_l34_bm64_flag.store(0, .monotonic);
+    g_hc_solo_fuse_flag.store(0, .monotonic);
     g_hc_smallm_max_m_env.store(0, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
     g_hc_mode18_eps_bits.store(0, .release);
@@ -3289,6 +3293,17 @@ pub fn hcSmallMFuseL12() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_fuse_l12_env, "TNX_HC_SMALLM_FUSE_L12", null, &.{ 1, 2 });
 }
 
+/// Opt-in Wave 21B `BM=64, BN=64, NSG=4, HC6_SWZ=1` upgrade for `HC_MODE == 24` (`hcSmallMSiluUpMixFromDownPart`)
+/// at `m_rows >= 192` (`TNX_HC_FUSE_L34_BM64=1`, default OFF; halves redundant `up_w` DRAM reads vs `BM=32`, 0-ULP bit-exact).
+pub fn hcFuseL34Bm64Enabled() bool {
+    return readCachedBoolEnv(&g_hc_fuse_l34_bm64_flag, "TNX_HC_FUSE_L34_BM64", false);
+}
+
+/// Opt-in Wave 21B 2-launch NAX HC (`HC_MODE == 25 -> 24`, 162 launches/rd) for solo `M = 1..16` (`TNX_HC_SOLO_FUSE=1`, default OFF).
+pub fn hcSoloFuseEnabled() bool {
+    return readCachedBoolEnv(&g_hc_solo_fuse_flag, "TNX_HC_SOLO_FUSE", false);
+}
+
 pub const SmallMNormDownFusedOut = struct {
     h_next: mlx.mlx_array, // [1, M, hc * hidden] bf16 or null-ctx
     inv_rms: mlx.mlx_array, // [M, hc] f32
@@ -3761,9 +3776,23 @@ pub fn hcSmallMSiluUpMixFromDownPart(
     const part_f16 = (dp_dt == .float16);
     const with_inj = inj_part_opt != null;
     const kern = try getSmallMSiluUpMixKernel(with_inj, part_f16);
+    const fuse_l34_bm64 = (hcFuseL34Bm64Enabled() and m_rows >= 192);
     const up_bm_ovr = hcSmallMUpBm();
-    const bm: c_int = if (up_bm_ovr >= 32 or (up_bm_ovr == 0 and hcSmallMM192Opt() != 0 and m_rows >= 192)) 32 else 16;
-    const bm_idx: usize = @intFromBool(bm == 32);
+    const bm: c_int = if (fuse_l34_bm64)
+        64
+    else if (m_rows <= 16)
+        16
+    else if (up_bm_ovr >= 32 or (up_bm_ovr == 0 and hcSmallMM192Opt() != 0 and m_rows >= 192))
+        32
+    else
+        16;
+    const swz: c_int = if (fuse_l34_bm64) 1 else 0;
+    const bm_idx: usize = switch (bm) {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        else => 0,
+    };
     const inj_idx: usize = @intFromBool(with_inj);
     const f16_idx: usize = @intFromBool(part_f16);
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
@@ -3781,6 +3810,7 @@ pub fn hcSmallMSiluUpMixFromDownPart(
             .bm = bm,
             .bn = bn,
             .nsg = nsg,
+            .swz = swz,
             .with_inj = with_inj,
             .part_f16 = part_f16,
         };
@@ -3798,13 +3828,21 @@ pub fn hcSmallMSiluUpMixFromDownPart(
             const nt: c_int = nsg * 32;
             const tn: c_int = @divExact(hidden, bn);
             const tm: c_int = @divTrunc(m_rows + bm - 1, bm);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            if (swz != 0) {
+                const swz_w: c_int = if (tn >= 8) 8 else tn;
+                const n_blks: c_int = @divTrunc(tn + swz_w - 1, swz_w);
+                const total_tgs: c_int = n_blks * tm * swz_w;
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, 1, 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN", bn));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ", swz));
             try g_smallm_silu_up_mix_cfgs.put(std.heap.c_allocator, key, c);
             break :blk_cfg c;
         };
@@ -4017,8 +4055,10 @@ pub fn hcSmallMNax(
     st: mlx.mlx_stream,
 ) !HcSmallMNaxOut {
     if (!canUseHcSmallMNax(hc, hidden, n_down, m_rows)) return error.TurboNaxBadShape;
-    const fuse_l12 = hcSmallMFuseL12();
-    const fuse_l34 = hcSmallMFuseL34();
+    const solo_fuse = (m_rows <= 16 and hcSoloFuseEnabled());
+    const fuse_l12_raw = hcSmallMFuseL12();
+    const fuse_l12: c_int = if (solo_fuse) (if (fuse_l12_raw != 0) fuse_l12_raw else 1) else fuse_l12_raw;
+    const fuse_l34: c_int = if (solo_fuse) 1 else hcSmallMFuseL34();
 
     var h_next_owned: mlx.mlx_array = .{ .ctx = null };
     errdefer if (h_next_owned.ctx != null) {

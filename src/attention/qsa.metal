@@ -15793,6 +15793,9 @@ if (lane == 0u) OUT_S[b] = sc;
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
+#ifndef QSA_TREE_BATCH_SOLO
+#define QSA_TREE_BATCH_SOLO 0
+#endif
 #ifndef K37_FAST_MODE
 #define K37_FAST_MODE 0
 #endif
@@ -15800,8 +15803,13 @@ if (lane == 0u) OUT_S[b] = sc;
 #define K37_ALLOW_W8 0
 #endif
 static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
+#if QSA_TREE_BATCH_SOLO != 0
+constexpr int B_CAP_TREE = 1;
+constexpr int META_LANE_STRIDE = 12;
+#else
 constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
+#endif
 #if (K37_FAST_MODE != 0) || (K37_ALLOW_W8 != 0)
 static_assert(MAX_W >= 2 && MAX_W <= 8, "QSA_KERNEL 37 MAX_W out of range");
 constexpr int K37_MAX_W = MAX_W;
@@ -15840,6 +15848,18 @@ const int tree_mode = metab[m_off + 9];
 const int KB = metab[m_off + 10];
 if (qL < 1 || qL > K37_MAX_W) return;
 
+#if QSA_TREE_BATCH_SOLO != 0
+(void)M_tot_l;
+const long q_st1 = qb_strides[1];
+const long q_st2 = qb_strides[2];
+const long q_st3 = qb_strides[3];
+const long nk_st1 = nkb_strides[1];
+const long nk_st2 = nkb_strides[2];
+const long nk_st3 = nkb_strides[3];
+const long nv_st1 = nvb_strides[1];
+const long nv_st2 = nvb_strides[2];
+const long nv_st3 = nvb_strides[3];
+#else
 const long q_st1 = M_tot_l * 256l;
 const long q_st2 = 256l;
 const long q_st3 = 1l;
@@ -15849,8 +15869,14 @@ const long nk_st3 = 1l;
 const long nv_st1 = M_tot_l * 256l;
 const long nv_st2 = 256l;
 const long nv_st3 = 1l;
+#endif
 
-#if QSA_TREE_BATCH_NO_STRIDES != 0
+#if QSA_TREE_BATCH_SOLO != 0
+const device T* hk_ptr = hk0;
+const device T* hv_ptr = hv0;
+const long hk_st1 = hk0_strides[1], hk_st2 = hk0_strides[2], hk_st3 = hk0_strides[3];
+const long hv_st1 = hv0_strides[1], hv_st2 = hv0_strides[2], hv_st3 = hv0_strides[3];
+#elif QSA_TREE_BATCH_NO_STRIDES != 0
 const device T* hk_ptr = tk0;
 const device T* hv_ptr = tv0;
 const long hk_st1 = (long)(((ulong)(uint)metab[m_off + 5] << 32) | (ulong)(uint)metab[m_off + 4]);
@@ -16243,8 +16269,13 @@ if (KB == 0) {
 const long q_base0 = (long)head * q_st1 + (long)row_off * q_st2;
 const long hk_base = (long)hk_id * hk_st1;
 const long hv_base = (long)hk_id * hv_st1;
+#if QSA_TREE_BATCH_SOLO != 0
+const long nk_base = (long)hk_id * nk_st1;
+const long nv_base = (long)hk_id * nv_st1;
+#else
 const long nk_base = (long)hk_id * nk_st1 + (long)row_off * nk_st2;
 const long nv_base = (long)hk_id * nv_st1 + (long)row_off * nv_st2;
+#endif
 const bool q_vec = (reinterpret_cast<ulong>(qb + q_base0) & 15ul) == 0 && q_st3 == 1 && (q_st2 & 7) == 0;
 const bool hk_vec = (p0 > 0) && (reinterpret_cast<ulong>(hk_ptr + hk_base) & 15ul) == 0 && hk_st3 == 1 && (hk_st2 & 7) == 0;
 const bool hv_vec = (p0 > 0) && (reinterpret_cast<ulong>(hv_ptr + hv_base) & 15ul) == 0 && hv_st3 == 1 && (hv_st2 & 7) == 0;
