@@ -57,6 +57,8 @@ const QSA_SRC_TREE_DEC_BATCH: [*:0]const u8 = "#define QSA_KERNEL 34\n#define QS
 const QSA_SRC_TREE_DEC_BATCH_NO_STRIDES: [*:0]const u8 = "#define QSA_KERNEL 34\n#define QSA_TREE_BATCH_NO_STRIDES 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_BATCH_MULTIQ: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 0\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_BATCH_MULTIQ_NO_STRIDES: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 1\n" ++ QSA_METAL_SRC;
+const QSA_SRC_TREE_DEC_BATCH_MULTIQ_W8: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 0\n#define K37_ALLOW_W8 1\n" ++ QSA_METAL_SRC;
+const QSA_SRC_TREE_DEC_BATCH_MULTIQ_NS_W8: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 1\n#define K37_ALLOW_W8 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_BATCH_MULTIQ_F1: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 0\n#define K37_FAST_MODE 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_BATCH_MULTIQ_NS_F1: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 1\n#define K37_FAST_MODE 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_BATCH_MULTIQ_F2: [*:0]const u8 = "#define QSA_KERNEL 37\n#define QSA_TREE_BATCH_NO_STRIDES 0\n#define K37_FAST_MODE 2\n" ++ QSA_METAL_SRC;
@@ -67,6 +69,7 @@ const QSA_SRC_TAIL_COMMIT_BATCH: [*:0]const u8 = "#define QSA_KERNEL 38\n" ++ QS
 const QSA_SRC_RING_APPEND_SLOTS: [*:0]const u8 = "#define QSA_KERNEL 39\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_POOLED: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 0\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_POOLED_MULTIQ: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n" ++ QSA_METAL_SRC;
+const QSA_SRC_TREE_DEC_POOLED_MULTIQ_W8: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n#define K40_ALLOW_W8 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_POOLED_MULTIQ_F1: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n#define K40_FAST_MODE 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_POOLED_MULTIQ_F2: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n#define K40_FAST_MODE 2\n" ++ QSA_METAL_SRC;
 const QSA_SRC_KV_POOL_APPEND_BATCH: [*:0]const u8 = "#define QSA_KERNEL 41\n" ++ QSA_METAL_SRC;
@@ -133,6 +136,8 @@ var g_kern_tree_dec_batch: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_no_strides: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_multiq: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_multiq_no_strides: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_tree_dec_batch_multiq_w8: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_tree_dec_batch_multiq_ns_w8: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_multiq_f1: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_multiq_ns_f1: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_batch_multiq_f2: ?mlx.mlx_fast_metal_kernel = null;
@@ -144,6 +149,7 @@ var g_kern_tail_commit_batch: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_ring_append_slots: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled_multiq: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_tree_dec_pooled_multiq_w8: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled_multiq_f1: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled_multiq_f2: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_kv_pool_append_batch: ?mlx.mlx_fast_metal_kernel = null;
@@ -157,6 +163,7 @@ var g_dummy_dep: mlx.mlx_array = .{ .ctx = null };
 var g_qsa_tree_dec_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_qsa_tree_multiq_mode: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=off(default), 1=ch256(K34), 2=multiq(K37+ch256)
 var g_qsa_k37_fast_mode: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=off(default), 1=q_reg_f32+MAX_W, 2=q_raw+MAX_W
+var g_qsa_k37_w8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 
 fn qsaTreeDecodeEnabled() bool {
     const cached = g_qsa_tree_dec_flag.load(.monotonic);
@@ -195,6 +202,17 @@ pub fn qsaK37FastMode() i32 {
     }
     g_qsa_k37_fast_mode.store(mode_val, .monotonic);
     return mode_val;
+}
+
+/// Opt-in K37/K40 Multi-Q `MAX_W = 6..8` specialization (`TNX_QSA_K37_W8=1`, default OFF).
+/// Keeps steady-state `W <= 5` on the original `K37_MAX_W = 5` (<= 16 KB SMEM) kernels with zero register/SMEM impact,
+/// while allowing straggler-tail `W in 6..8` lanes (`GROUP_W16=6, GROUP_W8/W4/W2=8`) to stay in fast KV-sharing K37/K40.
+pub fn qsaK37W8Enabled() bool {
+    const cached = g_qsa_k37_w8_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("TNX_QSA_K37_W8")) |v| v[0] == '1' else false;
+    g_qsa_k37_w8_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
 }
 
 fn qsaK12Mode() c_int {
@@ -5790,11 +5808,12 @@ fn qsaGatherSdpaTreeBatchWithOpts(
             }
             m_chunk += l.q_len;
         }
+        const max_w_limit: c_int = if (qsaK37W8Enabled()) 8 else 5;
         const use_multiq = (multiq_mode == 2) and
             dense_k37_ok and
             (gqa == 8) and
             (ratio >= 4 and ratio <= 8) and
-            (min_w_chunk >= 2 and max_w_chunk <= 5) and
+            (min_w_chunk >= 2 and max_w_chunk <= max_w_limit) and
             (max_kb_chunk <= 512);
         const ch: c_int = if (max_w_chunk == 1)
             32
@@ -5849,6 +5868,7 @@ fn qsaGatherSdpaTreeBatchWithOpts(
             return err_k;
         };
         const k37_fm: i32 = if (use_multiq and (k37_fast_mode == 1 or k37_fast_mode == 2)) k37_fast_mode else 0;
+        const use_w8_kern = use_multiq and (k37_fm == 0) and (max_w_chunk > 5);
         const ns_in_names = [_][*:0]const u8{
             "qb", "nkb", "nvb", "blkb", "metab",
             "tk0", "tk1", "tk2", "tk3", "tk4", "tk5", "tk6", "tk7", "tk8", "tk9", "tk10", "tk11",
@@ -5879,7 +5899,18 @@ fn qsaGatherSdpaTreeBatchWithOpts(
                 _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
                 return err_k;
             },
-            else => compileMetalKernel(
+            else => if (use_w8_kern) compileMetalKernel(
+                &g_kern_tree_dec_batch_multiq_ns_w8,
+                "tnx_qsa_tree_dec_batch_multiq_ns_w8",
+                &ns_in_names,
+                &.{ "pacc", "pml" },
+                QSA_SRC_TREE_DEC_BATCH_MULTIQ_NS_W8,
+                QSA_HDR_STD,
+                false,
+            ) catch |err_k| {
+                _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+                return err_k;
+            } else compileMetalKernel(
                 &g_kern_tree_dec_batch_multiq_no_strides,
                 "tnx_qsa_tree_dec_batch_multiq_ns",
                 &ns_in_names,
@@ -5916,7 +5947,18 @@ fn qsaGatherSdpaTreeBatchWithOpts(
                 _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
                 return err_k;
             },
-            else => compileMetalKernel(
+            else => if (use_w8_kern) compileMetalKernel(
+                &g_kern_tree_dec_batch_multiq_w8,
+                "tnx_qsa_tree_dec_batch_multiq_w8",
+                &.{ "qb", "nkb", "nvb", "blkb", "ancb", "metab", "hk0", "hk1", "hk2", "hk3", "hk4", "hv0", "hv1", "hv2", "hv3", "hv4" },
+                &.{ "pacc", "pml" },
+                QSA_SRC_TREE_DEC_BATCH_MULTIQ_W8,
+                QSA_HDR_STD,
+                false,
+            ) catch |err_k| {
+                _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+                return err_k;
+            } else compileMetalKernel(
                 &g_kern_tree_dec_batch_multiq,
                 "tnx_qsa_tree_dec_batch_multiq",
                 &.{ "qb", "nkb", "nvb", "blkb", "ancb", "metab", "hk0", "hk1", "hk2", "hk3", "hk4", "hv0", "hv1", "hv2", "hv3", "hv4" },
@@ -5952,7 +5994,12 @@ fn qsaGatherSdpaTreeBatchWithOpts(
             return err_k;
         });
         const cfgs: [2]mlx.mlx_fast_metal_kernel_config = if (use_multiq) blk_mq_outer: {
-            const max_w_tpl: c_int = if (k37_fm != 0) (if (max_w_chunk <= 4) @as(c_int, 4) else @as(c_int, 5)) else 0;
+            const max_w_tpl: c_int = if (k37_fm != 0)
+                (if (max_w_chunk <= 4) @as(c_int, 4) else if (max_w_chunk <= 5) @as(c_int, 5) else if (max_w_chunk == 6) @as(c_int, 6) else @as(c_int, 8))
+            else if (use_w8_kern)
+                (if (max_w_chunk == 6) @as(c_int, 6) else @as(c_int, 8))
+            else
+                0;
             const mq_key = TreeDecBatchMultiQCfgKey{
                 .hq = hq,
                 .hkv = hkv,
@@ -6611,11 +6658,12 @@ fn qsaGatherSdpaTreePooledWithOpts(
     }
     if (cur_row != m_tot) return error.InvalidShape;
 
+    const max_w_limit: c_int = if (qsaK37W8Enabled()) 8 else 5;
     const use_multiq = (multiq_mode == 2) and
         dense_k40_ok and
         (gqa == 8) and
         (ratio >= 4 and ratio <= 8) and
-        (min_w >= 2 and max_w <= 5) and
+        (min_w >= 2 and max_w <= max_w_limit) and
         (max_kb <= 512);
     const ch: c_int = if (max_w == 1)
         32
@@ -6744,6 +6792,7 @@ fn qsaGatherSdpaTreePooledWithOpts(
     };
 
     const k40_fm: i32 = if (use_multiq and (k40_fast_mode == 1 or k40_fast_mode == 2)) k40_fast_mode else 0;
+    const use_w8_kern = use_multiq and (k40_fm == 0) and (max_w > 5);
     const parts_kern = (if (use_multiq) switch (k40_fm) {
         1 => compileMetalKernel(
             &g_kern_tree_dec_pooled_multiq_f1,
@@ -6763,7 +6812,15 @@ fn qsaGatherSdpaTreePooledWithOpts(
             QSA_HDR_STD,
             false,
         ),
-        else => compileMetalKernel(
+        else => if (use_w8_kern) compileMetalKernel(
+            &g_kern_tree_dec_pooled_multiq_w8,
+            "tnx_qsa_tree_dec_pooled_multiq_w8",
+            &p_in_names,
+            &.{ "pacc", "pml" },
+            QSA_SRC_TREE_DEC_POOLED_MULTIQ_W8,
+            QSA_HDR_STD,
+            false,
+        ) else compileMetalKernel(
             &g_kern_tree_dec_pooled_multiq,
             "tnx_qsa_tree_dec_pooled_multiq",
             &p_in_names,
@@ -6786,7 +6843,12 @@ fn qsaGatherSdpaTreePooledWithOpts(
     };
 
     const cfgs: [2]mlx.mlx_fast_metal_kernel_config = if (use_multiq) blk_mq_o: {
-        const max_w_tpl: c_int = if (k40_fm != 0) (if (max_w <= 4) @as(c_int, 4) else @as(c_int, 5)) else 0;
+        const max_w_tpl: c_int = if (k40_fm != 0)
+            (if (max_w <= 4) @as(c_int, 4) else if (max_w <= 5) @as(c_int, 5) else if (max_w == 6) @as(c_int, 6) else @as(c_int, 8))
+        else if (use_w8_kern)
+            (if (max_w == 6) @as(c_int, 6) else @as(c_int, 8))
+        else
+            0;
         const mq_key = TreeDecPooledMultiQCfgKey{
             .hq = hq,
             .hkv = hkv,

@@ -15796,15 +15796,20 @@ if (lane == 0u) OUT_S[b] = sc;
 #ifndef K37_FAST_MODE
 #define K37_FAST_MODE 0
 #endif
+#ifndef K37_ALLOW_W8
+#define K37_ALLOW_W8 0
+#endif
 static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
 constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
-#if K37_FAST_MODE != 0
-static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 37 MAX_W out of range");
+#if (K37_FAST_MODE != 0) || (K37_ALLOW_W8 != 0)
+static_assert(MAX_W >= 2 && MAX_W <= 8, "QSA_KERNEL 37 MAX_W out of range");
 constexpr int K37_MAX_W = MAX_W;
 #else
 constexpr int K37_MAX_W = 5;
 #endif
+constexpr uint K37_WMASK_BITS = (K37_MAX_W <= 5) ? 5u : 8u;
+constexpr uint K37_WMASK_MASK = (1u << K37_WMASK_BITS) - 1u;
 constexpr int K37_MAX_KB = 512;
 constexpr int K37_SLICE_CAP = 640;
 
@@ -15920,7 +15925,7 @@ struct K37Smem {
   uchar part2_mask[16];
   uchar tok_wmask[8];
 };
-static_assert(sizeof(K37Smem) <= 16384u, "K37Smem must fit in 16 KB");
+static_assert(sizeof(K37Smem) <= ((K37_MAX_W <= 6) ? 16384u : 24576u), "K37Smem budget exceeded");
 threadgroup uint4 k37_sm_raw[(sizeof(K37Smem) + 15u) / 16u];
 threadgroup auto& sm = *(threadgroup K37Smem*)k37_sm_raw;
 
@@ -16018,23 +16023,23 @@ if (KB == 0) {
   const long bl_off0 = (long)row_off * bl_s2;
   int v0_0 = 0;
   int v0_1 = 0;
-  if (tix < n0) {
+  if (tix < n0 && tix < K37_MAX_KB) {
     v0_0 = blkb[bl_off0 + (long)tix];
     sm.b_sm[0][tix] = v0_0;
   }
-  if (tix + 256 < n0) {
+  if (tix + 256 < n0 && tix + 256 < K37_MAX_KB) {
     v0_1 = blkb[bl_off0 + (long)(tix + 256)];
     sm.b_sm[0][tix + 256] = v0_1;
   }
   for (int w = 1; w < qL; ++w) {
     const int nw = sm.nsel_h[w];
     const long bl_off_w = (long)(row_off + w) * bl_s2;
-    if (tix < nw) {
+    if (tix < nw && tix < K37_MAX_KB) {
       const int vw = blkb[bl_off_w + (long)tix];
       sm.b_sm[w][tix] = vw;
       if (lens_eq && vw != v0_0) any_diff = 1u;
     }
-    if (tix + 256 < nw) {
+    if (tix + 256 < nw && tix + 256 < K37_MAX_KB) {
       const int vw = blkb[bl_off_w + (long)(tix + 256)];
       sm.b_sm[w][tix + 256] = vw;
       if (lens_eq && vw != v0_1) any_diff = 1u;
@@ -16125,40 +16130,40 @@ uint tot_diff = 0u;
 #pragma clang loop unroll(full)
 for (int s_i = 0; s_i < 8; ++s_i) tot_diff |= sm.diff_sg[s_i];
 
-// Step 3: construct this split's union slice sm.slice_uni[0..n_u-1] (entry = (blk_id << 5) | w_mask).
+// Step 3: construct this split's union slice sm.slice_uni[0..n_u-1] (entry = (blk_id << K37_WMASK_BITS) | w_mask).
 int n_u = 0;
 if (KB == 0) {
   const int U = hist_complete;
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
-    sm.slice_uni[u] = (uint(u_lo + u) << 5) | full_mask;
+    sm.slice_uni[u] = (uint(u_lo + u) << K37_WMASK_BITS) | full_mask;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else if (tot_diff == 0u) {
-  const int U = n0;
+  const int U = metal::min(n0, K37_MAX_KB);
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
     const int bx = sm.b_sm[0][u_lo + u];
-    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << 5) | full_mask) : 0u;
+    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << K37_WMASK_BITS) | full_mask) : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else {
   auto has_blk = [&](int w_tgt, int x) -> bool {
     int lo = 0;
-    int hi = sm.nsel_h[w_tgt];
+    int hi = metal::min(sm.nsel_h[w_tgt], K37_MAX_KB);
     while (lo < hi) {
       const int mid = (lo + hi) >> 1;
       const int mv = sm.b_sm[w_tgt][mid];
       if (mv < x) lo = mid + 1;
       else hi = mid;
     }
-    return (lo < sm.nsel_h[w_tgt]) && (sm.b_sm[w_tgt][lo] == x);
+    return (lo < metal::min(sm.nsel_h[w_tgt], K37_MAX_KB)) && (sm.b_sm[w_tgt][lo] == x);
   };
 
   uint my_pack[K37_MAX_W][2];
@@ -16169,7 +16174,7 @@ if (KB == 0) {
     my_pack[w][1] = 0u;
     int cnt = 0;
     if (w < qL) {
-      const int nw = sm.nsel_h[w];
+      const int nw = metal::min(sm.nsel_h[w], K37_MAX_KB);
       #pragma clang loop unroll(full)
       for (int k = 0; k < 2; ++k) {
         const int idx = 2 * tix + k;
@@ -16188,7 +16193,7 @@ if (KB == 0) {
               for (int v = w + 1; v < qL; ++v) {
                 if (has_blk(v, x)) msk |= (1u << v);
               }
-              my_pack[w][k] = (uint(x) << 5) | msk;
+              my_pack[w][k] = (uint(x) << K37_WMASK_BITS) | msk;
               cnt += 1;
             }
           }
@@ -16217,14 +16222,14 @@ if (KB == 0) {
   const int U = run_u;
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   #pragma clang loop unroll(full)
   for (int w = 0; w < K37_MAX_W; ++w) {
     int pos = sg_base[w] + my_sg_off[w];
     #pragma clang loop unroll(full)
     for (int k = 0; k < 2; ++k) {
       if (my_pack[w][k] != 0u) {
-        if (pos >= u_lo && pos < u_hi) {
+        if (pos >= u_lo && pos < u_lo + n_u) {
           sm.slice_uni[pos - u_lo] = my_pack[w][k];
         }
         pos += 1;
@@ -16326,9 +16331,9 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
       const int u_i = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
       const int r_in_b = (RATIO == 4) ? (vi & 3) : (vi - u_i * RATIO);
       const uint entry = sm.slice_uni[u_i];
-      wm = uchar(entry & 31u);
+      wm = uchar(entry & K37_WMASK_MASK);
       if (wm != 0u) {
-        pos_load = int(entry >> 5) * RATIO + r_in_b;
+        pos_load = int(entry >> K37_WMASK_BITS) * RATIO + r_in_b;
         do_load = (pos_load >= 0 && pos_load < p0);
         if (!do_load) wm = 0u;
       }
@@ -16610,6 +16615,9 @@ for (int i = tid; i < TOTAL4; i += 256) {
 #endif
 #ifndef K40_FAST_MODE
 #define K40_FAST_MODE 0
+#endif
+#ifndef K40_ALLOW_W8
+#define K40_ALLOW_W8 0
 #endif
 
 const int hk_id = int(threadgroup_position_in_grid.y);
@@ -16941,12 +16949,14 @@ if (tix == 0x7fffffff && dep_tok != 0) pml[0] = float(dep_tok);
 #else // K40_MULTIQ != 0
 
 static_assert(GQA == 8, "QSA_KERNEL 40 Multi-Q requires GQA == 8");
-#if K40_FAST_MODE != 0
-static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 40 MAX_W out of range");
+#if (K40_FAST_MODE != 0) || (K40_ALLOW_W8 != 0)
+static_assert(MAX_W >= 2 && MAX_W <= 8, "QSA_KERNEL 40 MAX_W out of range");
 constexpr int K40_MAX_W = MAX_W;
 #else
 constexpr int K40_MAX_W = 5;
 #endif
+constexpr uint K40_WMASK_BITS = (K40_MAX_W <= 5) ? 5u : 8u;
+constexpr uint K40_WMASK_MASK = (1u << K40_WMASK_BITS) - 1u;
 constexpr int K40_MAX_KB = 512;
 constexpr int K40_SLICE_CAP = 640;
 
@@ -16984,7 +16994,7 @@ struct K40Smem {
   uchar part2_mask[16];
   uchar tok_wmask[8];
 };
-static_assert(sizeof(K40Smem) <= 16384u, "K40Smem must fit in 16 KB");
+static_assert(sizeof(K40Smem) <= ((K40_MAX_W <= 6) ? 16384u : 24576u), "K40Smem budget exceeded");
 threadgroup uint4 k40_sm_raw[(sizeof(K40Smem) + 15u) / 16u];
 threadgroup auto& sm = *(threadgroup K40Smem*)k40_sm_raw;
 
@@ -17190,7 +17200,7 @@ if (KB == 0) {
   n_u = metal::min(u_hi - u_lo, K40_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
-    sm.slice_uni[u] = (uint(u_lo + u) << 5) | full_mask;
+    sm.slice_uni[u] = (uint(u_lo + u) << K40_WMASK_BITS) | full_mask;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else if (tot_diff == 0u) {
@@ -17201,7 +17211,7 @@ if (KB == 0) {
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
     const int bx = sm.b_sm[0][u_lo + u];
-    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << 5) | full_mask) : 0u;
+    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << K40_WMASK_BITS) | full_mask) : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else {
@@ -17244,7 +17254,7 @@ if (KB == 0) {
               for (int v = w + 1; v < qL; ++v) {
                 if (has_blk(v, x)) msk |= (1u << v);
               }
-              my_pack[w][k] = (uint(x) << 5) | msk;
+              my_pack[w][k] = (uint(x) << K40_WMASK_BITS) | msk;
               cnt += 1;
             }
           }
@@ -17376,9 +17386,9 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
       const int u_i = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
       const int r_in_b = (RATIO == 4) ? (vi & 3) : (vi - u_i * RATIO);
       const uint entry = sm.slice_uni[u_i];
-      wm = uchar(entry & 31u);
+      wm = uchar(entry & K40_WMASK_MASK);
       if (wm != 0u) {
-        pos_load = int(entry >> 5) * RATIO + r_in_b;
+        pos_load = int(entry >> K40_WMASK_BITS) * RATIO + r_in_b;
         do_load = (pos_load >= 0 && pos_load < p0);
         if (!do_load) wm = 0u;
       }
