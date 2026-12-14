@@ -1,4 +1,4 @@
-"""MLX Metal GPU kernels for HINT4 / HINT8 quantization (fwht H256, scale search, GPTQ LDLQ, CD, bitpack)."""
+"""MLX Metal GPU kernels for HINT4L / HINT8 quantization (fwht H256, scale search, GPTQ LDLQ, CD, bitpack)."""
 from __future__ import annotations
 
 import math
@@ -15,6 +15,7 @@ from .block_lut import (
     HINT4_G16B_BIASES,
     HINT4_LUT_G16B,
     _get_g16b_tables,
+    _ldlq_factor,
     default_lut_for_group,
 )
 
@@ -788,7 +789,6 @@ def _prepare_chol_factors(
     sb_order = np.empty((h_cnt, n_sub), dtype=np.uint32)
 
     diag_idx = np.arange(outer_blk)
-    eye_ob = np.eye(outer_blk, dtype=np.float64)
 
     def one_block(hi: int) -> None:
         Hg = 0.5 * (H_arr[hi] + H_arr[hi].T)
@@ -809,16 +809,7 @@ def _prepare_chol_factors(
         sb_order[hi] = sbo.astype(np.uint32)
         col_perm[hi] = cp.astype(np.uint32)
 
-        cur_damp = 0.0
-        for _att in range(5):
-            try:
-                H_try = Hp if cur_damp == 0.0 else (Hp + eye_ob * (cur_damp * dm))
-                L = np.linalg.cholesky(np.linalg.inv(H_try)).T
-                break
-            except np.linalg.LinAlgError:
-                cur_damp = max(damp, 1e-6) * (10.0 ** _att)
-        else:
-            L = eye_ob
+        L = _ldlq_factor(Hp, dm, damp, where=f"Hessian block {hi} of {h_cnt}")
         L_chol[hi] = L
         obs_w[hi] = (1.0 / np.maximum(np.diag(L) ** 2, 1e-12)).astype(np.float32)
 
@@ -993,7 +984,10 @@ def gpu_gptq_refine(
     outer_blk: int, bf16_outer: bool, cd_iters: int,
 ):
     """GPTQ's refinement on the GPU towards the targets w_mx: cd_iters rounds of coordinate descent (each followed by
-    the H-optimal block-scale refit), or the refit alone when cd_iters is 0. Returns (scales, idx, m, q)."""
+    the H-optimal block-scale refit), or the refit alone when cd_iters is 0, or nothing when cd_iters is None (the
+    sweep-only switch: the sweep's own codes and scales). Returns (scales, idx, m, q)."""
+    if cd_iters is None:
+        return scales_mx, idx_mx, m_mx, q_mx
     rows, K = w_mx.shape
     n_blk = K // outer_blk
     n_sub = outer_blk // group_size
@@ -1178,6 +1172,8 @@ def pack_lut_gptq_g16b_b256f_gpu(
     alphas: Tuple[float, ...] = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12),
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if cd_iters is None:
+        raise ValueError("the sweep-only switch is not defined for G16B (not a HINT4M/L/XL format): refused")
     lut_i8 = HINT4_LUT_G16B if lut is None else np.asarray(lut, dtype=np.int8)
     biases_i8 = HINT4_G16B_BIASES if biases is None else np.asarray(biases, dtype=np.int8)
     lut64_i8, _, _, _ = _get_g16b_tables(lut_i8, biases_i8)
@@ -1271,7 +1267,9 @@ def pack_lut_moe_g16b_gpu(
     actorder: bool = True,
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """GPU 3D MoE quantizer for L4G16B (codes, mscales, mbiases, scales, q_i8)."""
+    """GPU 3D MoE quantizer for HINT4L-G16B (codes, mscales, mbiases, scales, q_i8)."""
+    if cd_iters is None:
+        raise ValueError("the sweep-only switch is not defined for G16B (not a HINT4M/L/XL format): refused")
     E, N, K = W_rot_3d.shape
     total_rows = E * N
     n_blk = K // 256

@@ -1,0 +1,952 @@
+#!/usr/bin/env python3
+"""The Qwen4 PLE n-gram table ("engrams") as HINT4L or HINT4XL rows, rounded by GPTQ on the PLE projection's Gram.
+
+Two row formats (--format), each one table row of 128 values in one block, no rotation:
+
+  hint4l   L4G16-B128F, 72 bytes (4.5 bits per value), the 16-row HINT4_LUT_G16:
+    bytes  0..63  codes: value k in byte k // 2, even k in the low nibble (HINT4L's code order)
+    bytes 64..67  selectors, u32 little-endian: nibble g (bits 4g..4g+3) is the table row of values 16g..16g+15
+    bytes 68..71  scale s, f32 little-endian
+  hint4xl  L4G16M8-B128F, 76 bytes (4.75 bits per value), the 256-row HINT4_LUT_G16_M8 (g16-m8-v1, the HINT4XL
+           experts' table, src/hint4l/lut_g16_m8_v1.npy):
+    bytes  0..63  codes, as above
+    bytes 64..71  selectors, one u8 per group: byte 64 + g is the table row of values 16g..16g+15
+    bytes 72..75  scale s, f32 little-endian
+  value k = bf16_rne(f32(s) * f32(TABLE[selector of k // 16][code k]))
+
+Objective. The PLE reads the gathered embedding e (16 heads x 128 values) only through key = Wk e and value = Wv e
+(oMLX mlx_vlm/models/qwen4_exp/language.py:1493-1496; the plugin's joined_kv matmul, CommunityServe
+plugins/qwen4_hint8/src/ple.zig forwardWithEmb). The rounding error d of a row of head h moves [key; value] by W_h d,
+W_h = [Wk; Wv][:, 128h : 128h + 128]. Each row owns its scale, selectors and codes, so the objective separates by row:
+
+    minimise  d^T G_h d,   G_h = W_h^T W_h  (+ 0.01 x mean diagonal, GPTQ's damping)
+
+over the row's 8 selectors, 128 codes and scale. Per-row usage counts weight whole rows, so they cannot change any
+row's argmin; the held-out proxy below weights rows by real use instead.
+
+Two Grams (--gram): `raw` is W_h^T W_h of the joined [key; value] projection, so the 8,192 key outputs dominate;
+`balanced` is Wk_h^T Wk_h / |Wk|_F^2 + Wv_h^T Wv_h / |Wv|_F^2, the key's and the value's relative output errors counted
+alike (for isotropic rows E|W e|^2 is proportional to |W|_F^2). The key is RMS-normed before the gate and the value
+is used as it is, so neither output's raw scale is the right weight; the proxy picks between the two.
+
+Subcommands (box only; CPU):
+    selftest                                       round trip of each row format; GPTQ beats RTN on its objective
+    proxy    --src BF16 --calib X.npy --seqs a:b   held-out output error of RTN vs GPTQ on calibration n-grams, per
+             [--gram G] [--formats hint4l,hint4xl] format (and HINT4XL against HINT4L when both run)
+    convert  --src BF16 --out ARTIFACT --gram G --format F   the whole table -> ARTIFACT (8 files + marker + report)
+    assemble --pack PACK --artifact A --dst NEW    NEW = PACK with the table replaced (hard links, no copies)
+    table    --artifact A --dst TABLEDIR --repo ID the table as its own directory (its own HF repo): the artifact's files
+                                                   (hard links), their index, and ple_ngram_table.json (format, rows,
+                                                   files); prints the manifest's sha256
+    assemble --pack PACK --table TABLEDIR --dst NEW  NEW = PACK without the table: config.json names TABLEDIR's repo, its
+                                                   directory name and the manifest's sha256 (ple_ngram_table), and its
+                                                   format (ple_ngram_quant); the plugin finds the table next to NEW
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from formats.block_lm16 import LM16_SIGMA_SCALE  # noqa: E402
+from formats.block_lut import (  # noqa: E402
+    HINT4_LUT_G16,
+    _get_sym_pos_tables,
+    _gptq_prepare_full,
+    _ldlq_lut_sweep,
+    nearest_level_tables,
+)
+from formats.common import bf16_round  # noqa: E402
+
+ROW = 128
+GROUP = 16
+NGRP = ROW // GROUP
+DAMP = 0.01
+ALPHAS = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)  # pack_lut_gptq_b256f's start-scale search
+M8_ALPHAS = (0.94, 1.00, 1.06)  # the 256-row table: each assign tries 16x the rows; the sweep and the refit still run
+RTN_ALPHAS = (0.90, 1.00, 1.10)  # quantize_hint4l.py's RTN default (round_settings), two passes
+SHARD_MARK = ".ple.ple_embedding.ngram_embedding.shard_"
+ART_FILES = 8
+CHUNK = 16384
+
+
+class Fmt:
+    """One n-gram row format: the one owner of its table, its row layout, its pack and its decode."""
+
+    def __init__(self, key: str, name: str, lut_name: str, lut: np.ndarray, sel_bytes: int, alphas):
+        self.key, self.name, self.lut_name, self.alphas = key, name, lut_name, alphas
+        self.lut = np.ascontiguousarray(lut, dtype=np.int8)
+        self.lut_f = self.lut.astype(np.float64)
+        self.lut_sha256 = hashlib.sha256(self.lut.tobytes()).hexdigest()
+        self.sel_bytes = sel_bytes  # 4: a u32 of 8 nibble selectors (16-row table); 8: one u8 per group (256 rows)
+        self.row_bytes = ROW // 2 + sel_bytes + 4
+        l8 = self.lut.astype(np.int16)
+        # The G16 table: sorted and odd-symmetric, so _assign keeps its positive-half fast path (what HINT4L shipped with).
+        self.sym = bool(np.all(l8[:, 8:] > 0) and np.all(l8[:, :8] == -l8[:, 15:7:-1]) and np.all(np.diff(l8[:, 8:], axis=1) > 0))
+        if self.sym:
+            self.pos_idx, self.pos_q = _get_sym_pos_tables(self.lut)
+        _ni, nq = nearest_level_tables(self.lut)
+        self.near_q = nq  # f64 [n, 512]
+        self.near_q32 = nq.astype(np.float32)
+
+    def pack(self, idx: np.ndarray, sel: np.ndarray, scale: np.ndarray) -> np.ndarray:
+        """idx [R, 128] code indices 0..15, sel [R, 8] table rows, scale [R] f32 -> [R, row_bytes] u8."""
+        r = idx.shape[0]
+        idx = idx.astype(np.uint8)
+        out = np.empty((r, self.row_bytes), dtype=np.uint8)
+        out[:, :64] = idx[:, 0::2] | (idx[:, 1::2] << 4)
+        if self.sel_bytes == 4:
+            word = np.zeros(r, dtype=np.uint32)
+            for g in range(NGRP):
+                word |= sel[:, g].astype(np.uint32) << np.uint32(4 * g)
+            out[:, 64:68] = word.astype("<u4").view(np.uint8).reshape(r, 4)
+        else:
+            out[:, 64:72] = sel.astype(np.uint8)
+        o = 64 + self.sel_bytes
+        out[:, o:o + 4] = np.asarray(scale, dtype="<f4").view(np.uint8).reshape(r, 4)
+        return out
+
+    def decode_bf16(self, packed: np.ndarray) -> np.ndarray:
+        """[R, row_bytes] u8 -> [R, 128] u16 bf16 bits: bf16_rne(f32(s) * f32(TABLE[sel][code]))."""
+        r = packed.shape[0]
+        codes = packed[:, :64]
+        idx = np.empty((r, ROW), dtype=np.uint8)
+        idx[:, 0::2] = codes & 15
+        idx[:, 1::2] = codes >> 4
+        if self.sel_bytes == 4:
+            word = np.ascontiguousarray(packed[:, 64:68]).view("<u4").reshape(r)
+            sel = ((word[:, None] >> (np.arange(NGRP, dtype=np.uint32) * 4)) & 15).astype(np.intp)
+        else:
+            sel = packed[:, 64:72].astype(np.intp)
+        o = 64 + self.sel_bytes
+        s = np.ascontiguousarray(packed[:, o:o + 4]).view("<f4").reshape(r).astype(np.float32)
+        lev = self.lut[np.repeat(sel, GROUP, axis=1), idx].astype(np.float32)
+        v = (s[:, None] * lev).astype(np.float32)
+        return (bf16_round(v).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+    def marker(self) -> Dict:
+        return {"format": self.name, "row_width": ROW, "row_bytes": self.row_bytes, "lut": self.lut_name,
+                "lut_sha256": self.lut_sha256, "rotation": "none"}
+
+
+_FMTS: Dict[str, Fmt] = {}
+FORMAT_KEYS = ("hint4l", "hint4xl")
+
+
+def fmt_of(key: str) -> Fmt:
+    if key not in _FMTS:
+        if key == "hint4l":
+            _FMTS[key] = Fmt("hint4l", "L4G16-B128F", "HINT4_LUT_G16", HINT4_LUT_G16, 4, ALPHAS)
+        elif key == "hint4xl":
+            import hint_spec  # the g16-m8-v1 table's id and sha256 (docs/formats/hint4.md)
+
+            path = Path(__file__).resolve().parent.parent.parent / "src" / "hint4l" / "lut_g16_m8_v1.npy"
+            lut = np.load(path)
+            if lut.dtype != np.int8 or lut.shape != (256, 16):
+                raise SystemExit(f"STOP {path}: the M8 table must be int8 [256, 16], got {lut.dtype} {lut.shape}")
+            if hashlib.sha256(np.ascontiguousarray(lut).tobytes()).hexdigest() != hint_spec.LUT_TABLE_SHA256:
+                raise SystemExit(f"STOP {path} is not {hint_spec.LUT_ID}")
+            _FMTS[key] = Fmt("hint4xl", "L4G16M8-B128F", "HINT4_LUT_G16_M8", lut, 8, M8_ALPHAS)
+        else:
+            raise SystemExit(f"STOP format {key}: want one of {FORMAT_KEYS}")
+    return _FMTS[key]
+
+
+def read_header(path: Path) -> Tuple[Dict, int]:
+    with path.open("rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return json.loads(f.read(n)), 8 + n
+
+
+def write_safetensors(path: Path, entries: List[Tuple[str, str, List[int], bytes]]) -> None:
+    hdr: Dict = {}
+    off = 0
+    for name, dtype, shape, buf in entries:
+        hdr[name] = {"dtype": dtype, "shape": shape, "data_offsets": [off, off + len(buf)]}
+        off += len(buf)
+    hb = json.dumps(hdr, separators=(",", ":")).encode()
+    hb += b" " * ((8 - len(hb) % 8) % 8)
+    tmp = path.with_name(path.name + ".partial")
+    with tmp.open("wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for _, _, _, buf in entries:
+            f.write(buf)
+    tmp.rename(path)
+
+
+def tool_commit() -> str:
+    import subprocess
+
+    here = str(Path(__file__).resolve().parent)
+    try:
+        sha = subprocess.run(["git", "-C", here, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", here, "status", "--porcelain", "--untracked-files=no", "--", "."],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return sha + ("-dirty" if dirty else "")
+    except Exception:
+        p = Path(here) / "TOOL_COMMIT"
+        return p.read_text().strip() if p.exists() else "unknown"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The row format
+
+
+def bf16_bits_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (np.asarray(u16, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Rounding
+
+
+def _assign(b: np.ndarray, h: np.ndarray, scale: np.ndarray, fmt: Fmt):
+    """Nearest level per value and the h-weighted best table row per group, then the h-weighted least-squares scale.
+    b [R, 8, 16] f32, h [1, 8, 16] f32, scale [R, 1, 1] f32 -> (q levels f32 [R, 8, 16], sel u8 [R, 8], s [R, 1, 1])."""
+    bn = b / scale
+    best_e = np.full(b.shape[:2], np.inf, dtype=np.float32)
+    best_m = np.zeros(b.shape[:2], dtype=np.uint8)
+    if fmt.sym:
+        a = np.abs(bn)
+        key = np.clip(np.ceil(a * np.float32(2.0)) - np.float32(1.0), 0, 255).astype(np.uint8)
+        for m in range(fmt.lut.shape[0]):
+            d = a - fmt.pos_q[m][key]
+            e = np.einsum("rgk,rgk->rg", d * h, d)
+            better = e < best_e
+            best_e = np.where(better, e, best_e)
+            best_m = np.where(better, np.uint8(m), best_m)
+        qpos = fmt.pos_q[best_m[:, :, None], key]
+        q = np.where(bn <= 0, -qpos, qpos).astype(np.float32)
+    else:
+        kbin = np.clip(np.floor((bn + np.float32(128.0)) * np.float32(2.0)), 0, 511).astype(np.intp)
+        for m in range(fmt.lut.shape[0]):
+            d = bn - fmt.near_q32[m][kbin]
+            e = np.einsum("rgk,rgk->rg", d * h, d)
+            better = e < best_e
+            best_e = np.where(better, e, best_e)
+            best_m = np.where(better, np.uint8(m), best_m)
+        q = fmt.near_q32[best_m[:, :, None].astype(np.intp), kbin]
+    num = np.sum(h * b * q, axis=(1, 2), dtype=np.float64)
+    den = np.maximum(np.sum(h * q * q, axis=(1, 2), dtype=np.float64), 1e-20)
+    s = np.maximum(num / den, 1e-20).astype(np.float32).reshape(-1, 1, 1)
+    return q, best_m, s
+
+
+def _start_scale(b: np.ndarray) -> np.ndarray:
+    rms = np.sqrt(np.mean(b * b, axis=2))
+    return (np.maximum(np.max(rms, axis=1), np.float32(1e-20)) * np.float32(LM16_SIGMA_SCALE)).reshape(-1, 1, 1)
+
+
+def _scale_search(b: np.ndarray, h: np.ndarray, alphas, fmt: Fmt) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Two assign passes per start multiple; keep each row's least h-weighted error. Returns (q, sel, s)."""
+    s0 = _start_scale(b)
+    best = None
+    for alpha in alphas:
+        q, m, s = _assign(b, h, s0 * np.float32(alpha), fmt)
+        q, m, s = _assign(b, h, s, fmt)
+        err = np.sum(h * (b - q * s) ** 2, axis=(1, 2), dtype=np.float64)
+        if best is None:
+            best = [q, m, s, err]
+        else:
+            w = err < best[3]
+            best[0] = np.where(w[:, None, None], q, best[0])
+            best[1] = np.where(w[:, None], m, best[1])
+            best[2] = np.where(w[:, None, None], s, best[2])
+            best[3] = np.where(w, err, best[3])
+    return best[0], best[1], best[2]
+
+
+def rtn_rows(w: np.ndarray, fmt: Fmt) -> np.ndarray:
+    """Round to nearest (quantize_hint4l.py's RTN settings on one 128-value block): decoded bf16 bits [R, 128]."""
+    r = w.shape[0]
+    b = np.asarray(w, dtype=np.float32).reshape(r, NGRP, GROUP)
+    q, _m, s = _scale_search(b, np.ones((1, NGRP, GROUP), np.float32), RTN_ALPHAS, fmt)
+    v = (s.reshape(r, 1).astype(np.float32) * q.reshape(r, ROW)).astype(np.float32)
+    return (bf16_round(v).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+
+class HeadFactor:
+    """GPTQ's step on G_h: symmetrise, damp, order 16-value groups by mean diagonal (act-order), factor."""
+
+    def __init__(self, gram: np.ndarray):
+        self.G = np.asarray(gram, dtype=np.float64)
+        self.H, self.sb_order, self.col_perm, self.L, self.obs_w, self.h_diag = _gptq_prepare_full(
+            self.G, DAMP, True, GROUP)
+
+
+def gptq_rows(w: np.ndarray, f: HeadFactor, fmt: Fmt) -> np.ndarray:
+    """GPTQ/LDLQ on one head's rows w [R, 128] -> packed rows [R, 72] u8.
+
+    Start scale: the diag(H)-weighted search of pack_lut_gptq_b256f. Sweep: the shared _ldlq_lut_sweep with one
+    128-value block per row. Then the closed-form scale s = q^T H w / q^T H q, kept where it lowers d^T H d."""
+    r = w.shape[0]
+    w64 = np.asarray(w, dtype=np.float64)
+    b = w64.astype(np.float32).reshape(r, NGRP, GROUP)
+    _q, _m, s0 = _scale_search(b, f.h_diag.astype(np.float32).reshape(1, NGRP, GROUP), fmt.alphas, fmt)
+    scales = s0.reshape(r, 1).astype(np.float64)
+    all_idx = np.empty((r, 1, NGRP, GROUP), dtype=np.uint8)
+    all_m = np.empty((r, 1, NGRP), dtype=np.uint8)
+    all_q = np.empty((r, 1, NGRP, GROUP), dtype=np.int8)
+    wg = np.array(w64[:, f.col_perm], dtype=np.float64, copy=True)
+    _ldlq_lut_sweep(wg, f.L, f.obs_w, f.sb_order, scales, fmt.lut, fmt.lut_f, GROUP, all_idx, all_m, all_q, block_size=ROW,
+                    near_q=None if fmt.sym else fmt.near_q)
+    q = all_q.reshape(r, ROW).astype(np.float64)
+    qh = q @ f.H
+    qhw = np.einsum("rk,rk->r", qh, w64)
+    qhq = np.maximum(np.einsum("rk,rk->r", qh, q), 1e-20)
+    s_old = scales[:, 0]
+    s_fit = qhw / qhq
+
+    def obj(s):
+        return s * s * qhq - 2.0 * s * qhw  # d^T H d minus the constant w^T H w
+
+    use = (s_fit > 1e-20) & np.isfinite(s_fit) & (obj(s_fit) < obj(s_old))
+    s_new = np.where(use, s_fit, s_old).astype(np.float32)
+    return fmt.pack(all_idx.reshape(r, ROW), all_m.reshape(r, NGRP), s_new)
+
+
+def row_objective(w: np.ndarray, v: np.ndarray, gram: np.ndarray) -> np.ndarray:
+    d = np.asarray(v, dtype=np.float64) - np.asarray(w, dtype=np.float64)
+    return np.einsum("rk,rk->r", d @ gram, d)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The source table and the PLE tensors
+
+
+class Source:
+    def __init__(self, src: Path):
+        self.src = src
+        self.wm = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
+        shards = {}
+        for k, fname in self.wm.items():
+            if SHARD_MARK in k and k.endswith(".weight"):
+                shards[int(k.split(SHARD_MARK)[1][: -len(".weight")])] = (k, fname)
+        if not shards or sorted(shards) != list(range(len(shards))):
+            raise SystemExit(f"STOP {src}: n-gram shards are not 0..n-1")
+        self.prefix = shards[0][0].split(SHARD_MARK)[0]
+        self.names, self.files, self.offs, rows = [], [], [], []
+        hdrs: Dict[str, Tuple[Dict, int]] = {}
+        for i in range(len(shards)):
+            k, fname = shards[i]
+            if fname not in hdrs:
+                hdrs[fname] = read_header(src / fname)
+            hdr, base = hdrs[fname]
+            t = hdr[k]
+            if t["dtype"] != "BF16" or len(t["shape"]) != 2 or t["shape"][1] != ROW:
+                raise SystemExit(f"STOP {k}: {t['dtype']} {t['shape']}, want BF16 [rows, {ROW}]")
+            self.names.append(k)
+            self.files.append(fname)
+            self.offs.append(base + t["data_offsets"][0])
+            rows.append(t["shape"][0])
+        self.shard_rows = np.array(rows, dtype=np.int64)
+        self.first = np.concatenate([[0], np.cumsum(self.shard_rows)]).astype(np.int64)
+        self.rows = int(self.first[-1])
+        self._mm: Dict[int, np.ndarray] = {}
+
+    def shard(self, i: int) -> np.ndarray:
+        if i not in self._mm:
+            self._mm[i] = np.memmap(self.src / self.files[i], dtype=np.uint16, mode="r", offset=self.offs[i],
+                                    shape=(int(self.shard_rows[i]), ROW))
+        return self._mm[i]
+
+    def gather(self, row_ids: np.ndarray) -> np.ndarray:
+        """BF16 bits [N, 128] of the given global row ids."""
+        sid = np.searchsorted(self.first, row_ids, side="right") - 1
+        out = np.empty((len(row_ids), ROW), dtype=np.uint16)
+        for s in np.unique(sid):
+            m = sid == s
+            out[m] = self.shard(int(s))[row_ids[m] - self.first[s]]
+        return out
+
+    def tensor(self, name: str) -> np.ndarray:
+        fname = self.wm[name]
+        hdr, base = read_header(self.src / fname)
+        t = hdr[name]
+        o0, o1 = t["data_offsets"]
+        with (self.src / fname).open("rb") as f:
+            f.seek(base + o0)
+            raw = f.read(o1 - o0)
+        dt = {"BF16": np.uint16, "F32": np.float32, "I64": np.int64, "I32": np.int32}[t["dtype"]]
+        a = np.frombuffer(raw, dtype=dt).reshape(t["shape"])
+        return bf16_bits_to_f32(a) if t["dtype"] == "BF16" else a.copy()
+
+    def ple(self):
+        p = self.prefix + ".ple."
+        wk = self.tensor(p + "key_proj.weight").astype(np.float64)
+        wv = self.tensor(p + "value_proj.weight").astype(np.float64)
+        hash_ = dict(
+            mult=self.tensor(p + "ple_embedding.layer_multipliers").astype(np.int64).reshape(-1),
+            offsets=self.tensor(p + "ple_embedding.ngram_heads_offsets").astype(np.int64).reshape(-1),
+            vocab=self.tensor(p + "ple_embedding.ngram_heads_vocab_sizes").astype(np.int64).reshape(-1),
+        )
+        norm_key = self.tensor(p + "norm_key.weight").astype(np.float64).reshape(-1)
+        return wk, wv, hash_, norm_key
+
+
+GRAMS = ("raw", "balanced")
+
+
+def head_grams(wk: np.ndarray, wv: np.ndarray, n_heads: int, mode: str) -> List[np.ndarray]:
+    if wk.shape[1] != n_heads * ROW or wv.shape[1] != n_heads * ROW:
+        raise SystemExit(f"STOP projection K {wk.shape[1]} != {n_heads} heads x {ROW}")
+    if mode == "raw":
+        ak = av = 1.0
+    elif mode == "balanced":
+        ak, av = 1.0 / float(np.sum(wk * wk)), 1.0 / float(np.sum(wv * wv))
+    else:
+        raise SystemExit(f"STOP --gram {mode}")
+    out = []
+    for h in range(n_heads):
+        k, v = wk[:, h * ROW:(h + 1) * ROW], wv[:, h * ROW:(h + 1) * ROW]
+        out.append(ak * (k.T @ k) + av * (v.T @ v))
+    return out
+
+
+def ngram_rows(tokens: np.ndarray, mult: np.ndarray, vocab: np.ndarray, offs: np.ndarray, eos: int,
+               ngram: int, per: int) -> np.ndarray:
+    """The plugin's NgramHash.rowIds (ple_table.zig) for one sequence from a fresh context: [T, heads] row ids."""
+    ctx = ngram - 1
+    full = np.concatenate([np.full(ctx, eos, np.int64), np.asarray(tokens, np.int64)])
+    t = np.arange(full.size, dtype=np.int64)
+    incl = np.maximum.accumulate(np.where(full == eos, t, -1))
+    excl = np.concatenate([[-1], incl[:-1]])
+    seg = (t - (excl + 1))[ctx:]
+    tt = t[ctx:]
+    out = np.empty((tt.size, ctx * per), dtype=np.int64)
+    with np.errstate(over="ignore"):
+        mixed = full[ctx:] * mult[0]
+        pos = 1
+        for n in range(2, ngram + 1):
+            while pos < n:
+                valid = (seg >= pos) & (tt >= pos)
+                mixed = mixed ^ (np.where(valid, full[tt - pos], eos) * mult[pos])
+                pos += 1
+            for hh in range((n - 2) * per, (n - 1) * per):
+                out[:, hh] = np.mod(mixed, vocab[hh]) + offs[hh]
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# selftest
+
+
+def cmd_selftest(_args) -> int:
+    ok = True
+    for key in FORMAT_KEYS:
+        fmt = fmt_of(key)
+        rng = np.random.default_rng(1207)
+        r = 4096
+        idx = rng.integers(0, 16, (r, ROW)).astype(np.uint8)
+        sel = rng.integers(0, fmt.lut.shape[0], (r, NGRP)).astype(np.uint8)
+        s = (rng.random(r).astype(np.float32) * np.float32(0.01)) + np.float32(1e-4)
+        packed = fmt.pack(idx, sel, s)
+        rows_checked = np.arange(0, r, 97)
+        ref = np.empty((len(rows_checked), ROW), dtype=np.uint16)
+        for j, i in enumerate(rows_checked):  # a reference decode by hand, value by value
+            for k in range(ROW):
+                v = np.float32(s[i]) * np.float32(fmt.lut[sel[i, k // GROUP], idx[i, k]])
+                ref[j, k] = int(bf16_round(np.array([v], np.float32))[0].astype(np.float32).view(np.uint32)) >> 16
+        ok_rt = np.array_equal(fmt.decode_bf16(packed)[rows_checked], ref)
+        o = 64 + fmt.sel_bytes
+        sel0 = (struct.unpack("<I", packed[0, 64:68].tobytes())[0] & 15) if fmt.sel_bytes == 4 else int(packed[0, 64 + 3])
+        want0 = sel[0, 0] if fmt.sel_bytes == 4 else sel[0, 3]
+        ok_layout = bool(packed[0, 0] & 15 == idx[0, 0] and packed[0, 0] >> 4 == idx[0, 1] and sel0 == want0
+                         and struct.unpack("<f", packed[0, o:o + 4].tobytes())[0] == s[0] and packed.shape[1] == fmt.row_bytes)
+        print(f"[selftest] {key} ({fmt.name}, {fmt.row_bytes} B): round trip {'PASS' if ok_rt else 'FAIL'}; "
+              f"byte layout {'PASS' if ok_layout else 'FAIL'}")
+        # GPTQ vs RTN on the GPTQ objective, a correlated projection and heavy-tailed rows
+        wproj = rng.standard_normal((640, ROW)) @ (np.eye(ROW) + 0.6 * rng.standard_normal((ROW, ROW)) / np.sqrt(ROW))
+        gram = wproj.T @ wproj
+        rows = rng.laplace(size=(2048, ROW)) * 0.02
+        v_g = bf16_bits_to_f32(fmt.decode_bf16(gptq_rows(rows, HeadFactor(gram), fmt)))
+        v_r = bf16_bits_to_f32(rtn_rows(rows, fmt))
+        o_g = row_objective(rows, v_g, gram).mean()
+        o_r = row_objective(rows, v_r, gram).mean()
+        ok_gain = o_g < 0.9 * o_r
+        print(f"[selftest] {key} GPTQ objective {o_g:.6e} vs RTN {o_r:.6e} (ratio {o_g / o_r:.3f}, want < 0.9): "
+              f"{'PASS' if ok_gain else 'FAIL'}")
+        ok = ok and ok_rt and ok_layout and ok_gain
+    print("SELFTEST " + ("PASSED" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# proxy
+
+
+def _proxy_head(args):
+    """One head's rows: RTN and GPTQ for each format on one Gram. Returns ({arm: bf16 bits}, {fmt: (obj gptq, obj rtn,
+    w^T G w)}, {fmt: GPTQ seconds})."""
+    w_bits, gram, keys = args
+    w = bf16_bits_to_f32(w_bits)
+    f = HeadFactor(gram)
+    bits, obj, secs = {}, {}, {}
+    wgw = np.einsum("rk,rk->r", w.astype(np.float64) @ gram, w.astype(np.float64)).sum()
+    for key in keys:
+        fmt = fmt_of(key)
+        bits["rtn-" + key] = rtn_rows(w, fmt)
+        t0 = time.time()
+        bits["gptq-" + key] = fmt.decode_bf16(gptq_rows(w, f, fmt))
+        secs[key] = time.time() - t0
+        obj[key] = (row_objective(w, bf16_bits_to_f32(bits["gptq-" + key]), gram).sum(),
+                    row_objective(w, bf16_bits_to_f32(bits["rtn-" + key]), gram).sum(), wgw)
+    return bits, obj, secs
+
+
+def cmd_proxy(args) -> int:
+    from concurrent.futures import ProcessPoolExecutor
+
+    keys = tuple(args.formats.split(","))
+    for k in keys:
+        fmt_of(k)
+    src = Source(args.src)
+    cfg = json.loads((args.src / "config.json").read_text())
+    tc = cfg.get("text_config", cfg)
+    eos = int(tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"])
+    ngram, per = int(tc["ngram_size"]), int(tc["heads_per_ngram"])
+    wk, wv, hp, norm_key = src.ple()
+    n_heads = (ngram - 1) * per
+    grams = head_grams(wk, wv, n_heads, args.gram)
+    a, b = (int(x) for x in args.seqs.split(":"))
+    toks = np.load(args.calib)[a:b]
+    rows = np.stack([ngram_rows(s, hp["mult"], hp["vocab"], hp["offsets"], eos, ngram, per) for s in toks])
+    rows = rows.reshape(-1, n_heads)
+    for hh in range(n_heads):
+        lo, hi = hp["offsets"][hh], hp["offsets"][hh] + hp["vocab"][hh]
+        if rows[:, hh].min() < lo or rows[:, hh].max() >= hi:
+            raise SystemExit(f"STOP head {hh} row ids outside its range")
+    print(f"[proxy] {toks.shape[0]} held-out sequences x {toks.shape[1]} tokens = {rows.shape[0]} tokens, "
+          f"{rows.size} lookups; gram {args.gram}; formats {', '.join(keys)}", flush=True)
+    inv_per_head, jobs = [], []
+    for hh in range(n_heads):
+        u, inv = np.unique(rows[:, hh], return_inverse=True)
+        inv_per_head.append(inv)
+        jobs.append((src.gather(u), grams[hh], keys))
+    n_u = sum(j[0].shape[0] for j in jobs)
+    print(f"[proxy] unique rows {n_u}", flush=True)
+    with ProcessPoolExecutor(max_workers=min(n_heads, args.workers)) as ex:
+        res = list(ex.map(_proxy_head, jobs))
+    arms = [p + k for k in keys for p in ("rtn-", "gptq-")]
+    n_tok = rows.shape[0]
+    emb = {k: np.empty((n_tok, n_heads * ROW), dtype=np.float32) for k in ["bf16"] + arms}
+    objs = {k: [0.0, 0.0, 0.0] for k in keys}
+    secs = dict.fromkeys(keys, 0.0)
+    for hh in range(n_heads):
+        bits, obj, sc = res[hh]
+        inv = inv_per_head[hh]
+        sl = slice(hh * ROW, (hh + 1) * ROW)
+        emb["bf16"][:, sl] = bf16_bits_to_f32(jobs[hh][0])[inv]
+        for k in arms:
+            emb[k][:, sl] = bf16_bits_to_f32(bits[k])[inv]
+        for k in keys:
+            for i in range(3):
+                objs[k][i] += float(obj[k][i])
+            secs[k] += sc[k]
+    wk32, wv32 = wk.astype(np.float32), wv.astype(np.float32)
+    hidden = wv.shape[0]
+    hc = wk.shape[0] // hidden
+    gamma = (1.0 + norm_key.reshape(hc, hidden)).astype(np.float32)
+    metrics = ("emb", "key", "value", "keynorm")
+    acc = {k: dict.fromkeys(metrics, 0.0) for k in arms}
+    ref = dict.fromkeys(metrics, 0.0)
+
+    def knorm(k):
+        k4 = k.reshape(k.shape[0], hc, hidden)
+        return k4 / np.sqrt(np.mean(k4 * k4, axis=-1, keepdims=True) + 1e-6) * gamma
+
+    for c0 in range(0, n_tok, 8192):
+        c1 = min(n_tok, c0 + 8192)
+        e0 = emb["bf16"][c0:c1]
+        k0, v0 = e0 @ wk32.T, e0 @ wv32.T
+        n0 = knorm(k0)
+        ref["emb"] += float(np.sum(e0.astype(np.float64) ** 2))
+        ref["key"] += float(np.sum(k0.astype(np.float64) ** 2))
+        ref["value"] += float(np.sum(v0.astype(np.float64) ** 2))
+        ref["keynorm"] += float(np.sum(n0.astype(np.float64) ** 2))
+        for arm in arms:
+            e1 = emb[arm][c0:c1]
+            k1, v1 = e1 @ wk32.T, e1 @ wv32.T
+            acc[arm]["emb"] += float(np.sum((e1 - e0).astype(np.float64) ** 2))
+            acc[arm]["key"] += float(np.sum((k1 - k0).astype(np.float64) ** 2))
+            acc[arm]["value"] += float(np.sum((v1 - v0).astype(np.float64) ** 2))
+            acc[arm]["keynorm"] += float(np.sum((knorm(k1) - n0).astype(np.float64) ** 2))
+    rel = {arm: {m: acc[arm][m] / ref[m] for m in metrics} for arm in arms}
+    out = {"calib": str(args.calib), "seqs": args.seqs, "tokens": int(n_tok), "unique_rows": int(n_u), "gram": args.gram,
+           "formats": {k: fmt_of(k).marker() for k in keys}, "held_out_rel_sq_error": rel,
+           "row_objective_rel": {k: {"gptq": objs[k][0] / objs[k][2], "rtn": objs[k][1] / objs[k][2]} for k in keys},
+           "gptq_rows_per_s_one_process": {k: n_u / max(secs[k], 1e-9) for k in keys}, "tool_commit": tool_commit()}
+    print("[proxy] relative squared error on held-out lookups (sum |err|^2 / sum |ref|^2):")
+    print(f"  {'metric':<20}" + "".join(f"{arm:>16}" for arm in arms))
+    for m in metrics:
+        print(f"  {m + ' (held-out)':<20}" + "".join(f"{rel[arm][m]:>16.4e}" for arm in arms))
+    for k in keys:
+        o = out["row_objective_rel"][k]
+        print(f"  {k}: GPTQ/RTN key {rel['gptq-' + k]['key'] / rel['rtn-' + k]['key']:.3f} value "
+              f"{rel['gptq-' + k]['value'] / rel['rtn-' + k]['value']:.3f} keynorm "
+              f"{rel['gptq-' + k]['keynorm'] / rel['rtn-' + k]['keynorm']:.3f} emb {rel['gptq-' + k]['emb'] / rel['rtn-' + k]['emb']:.3f}; "
+              f"row dGd GPTQ {o['gptq']:.4e} RTN {o['rtn']:.4e}; GPTQ {out['gptq_rows_per_s_one_process'][k]:.0f} rows/s "
+              f"per process, full table {src.rows} rows ~ {src.rows / out['gptq_rows_per_s_one_process'][k] / 3600:.1f} process-hours")
+    if set(keys) >= {"hint4l", "hint4xl"}:
+        # HINT4XL against HINT4L (both GPTQ on this Gram). "Clearly lower" (the coordinator for David 2026-12-12: "if
+        # HINT4XL's error isn't clearly lower than HINT4L's, stop"): key, value and normed key each at most 0.95 of HINT4L's.
+        xl = {m: rel["gptq-hint4xl"][m] / rel["gptq-hint4l"][m] for m in metrics}
+        clear = all(xl[m] <= 0.95 for m in ("key", "value", "keynorm"))
+        out["hint4xl_over_hint4l"] = xl
+        out["hint4xl_clearly_lower"] = clear
+        print("  HINT4XL / HINT4L (GPTQ): " + " ".join(f"{m} {xl[m]:.3f}" for m in metrics))
+        print("PROXY_XL " + ("CLEARLY_LOWER" if clear else "NOT_CLEARLY_LOWER"))
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "proxy.json").write_text(json.dumps(out, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# convert
+
+
+_W: Dict = {}
+
+
+def _worker_init(src_path: str, grams: List[np.ndarray], offsets: np.ndarray, fmt_key: str):
+    _W["fmt"] = fmt_of(fmt_key)
+    _W["src"] = Source(Path(src_path))
+    _W["f"] = [HeadFactor(g) for g in grams]
+    _W["grams"] = grams
+    _W["offsets"] = offsets
+
+
+def _convert_shard(args):
+    """Round shard i and write its rows in place into its (preallocated) artifact file; a .done file marks it."""
+    i, dst_file, data_off, work = args
+    src, facs, grams, offsets, fmt = _W["src"], _W["f"], _W["grams"], _W["offsets"], _W["fmt"]
+    done = Path(work) / f"shard_{i:04d}.done"
+    if done.exists():
+        return i, None
+    n = int(src.shard_rows[i])
+    first = int(src.first[i])
+    t0 = time.time()
+    out = np.memmap(dst_file, dtype=np.uint8, mode="r+", offset=data_off, shape=(n, fmt.row_bytes))
+    obj_q = obj_w = 0.0
+    sh = src.shard(i)
+    for c0 in range(0, n, CHUNK):
+        c1 = min(n, c0 + CHUNK)
+        ids = np.arange(first + c0, first + c1, dtype=np.int64)
+        head = np.clip(np.searchsorted(offsets, ids, side="right") - 1, 0, len(facs) - 1)
+        for hh in np.unique(head):
+            m = np.nonzero(head == hh)[0]
+            r0, r1 = c0 + int(m[0]), c0 + int(m[-1]) + 1
+            w = bf16_bits_to_f32(np.asarray(sh[r0:r1]))
+            packed = gptq_rows(w, facs[hh], fmt)
+            out[r0:r1] = packed
+            v = bf16_bits_to_f32(fmt.decode_bf16(packed))
+            obj_q += float(row_objective(w, v, grams[hh]).sum())
+            obj_w += float(np.einsum("rk,rk->r", w.astype(np.float64) @ grams[hh], w.astype(np.float64)).sum())
+    out.flush()
+    del out
+    st = dict(seconds=time.time() - t0, obj_q=obj_q, obj_w=obj_w)
+    done.write_text(json.dumps(st))
+    return i, st
+
+
+def _layout(src: Source, fmt: Fmt) -> Tuple[Dict[str, str], Dict[str, List[Tuple[int, str, int]]]]:
+    """The artifact's files: ART_FILES safetensors files of consecutive shards. Returns (tensor -> file,
+    file -> [(shard, tensor, data offset in the file)])."""
+    n_sh = len(src.names)
+    per_file = (n_sh + ART_FILES - 1) // ART_FILES
+    idx: Dict[str, str] = {}
+    files: Dict[str, List[Tuple[int, str, int]]] = {}
+    for fi in range(ART_FILES):
+        fname = f"model-ple-ngram-{fmt.key}-{fi + 1:05d}-of-{ART_FILES:05d}.safetensors"
+        hdr: Dict = {}
+        off = 0
+        shards = list(range(fi * per_file, min(n_sh, (fi + 1) * per_file)))
+        for i in shards:
+            nb = int(src.shard_rows[i]) * fmt.row_bytes
+            hdr[src.names[i]] = {"dtype": "U8", "shape": [int(src.shard_rows[i]), fmt.row_bytes], "data_offsets": [off, off + nb]}
+            off += nb
+        hb = json.dumps(hdr, separators=(",", ":")).encode()
+        hb += b" " * ((8 - len(hb) % 8) % 8)
+        files[fname] = [(i, src.names[i], 8 + len(hb) + hdr[src.names[i]]["data_offsets"][0]) for i in shards]
+        files[fname].append((-1, hb.decode(), 8 + len(hb) + off))  # (-1, header json, file size)
+        for i in shards:
+            idx[src.names[i]] = fname
+    return idx, files
+
+
+def cmd_convert(args) -> int:
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    from concurrent.futures import ProcessPoolExecutor
+
+    src = Source(args.src)
+    cfg = json.loads((args.src / "config.json").read_text())
+    tc = cfg.get("text_config", cfg)
+    n_heads = (int(tc["ngram_size"]) - 1) * int(tc["heads_per_ngram"])
+    wk, wv, hp, _nk = src.ple()
+    grams = head_grams(wk, wv, n_heads, args.gram)
+    fmt = fmt_of(args.format)
+    out = args.out
+    work = out / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    art_index, files = _layout(src, fmt)
+    tasks = []
+    for fname, items in files.items():
+        hb, size = items[-1][1].encode(), items[-1][2]
+        path = out / fname
+        if not path.exists():
+            with path.open("wb") as f:
+                f.write(struct.pack("<Q", len(hb)))
+                f.write(hb)
+                f.truncate(size)
+        if path.stat().st_size != size:
+            raise SystemExit(f"STOP {path} size {path.stat().st_size} != {size}")
+        tasks += [(i, str(path), off, str(work)) for i, _name, off in items[:-1]]
+    tasks.sort()
+    n_sh = len(src.names)
+    print(f"[convert] {src.rows} rows in {n_sh} shards, {n_heads} heads, format {fmt.key} ({fmt.name}, {fmt.row_bytes} B), "
+          f"gram {args.gram}, {args.workers} workers -> {out}", flush=True)
+    stats: Dict[int, Dict] = {}
+    t0 = time.time()
+    with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init,
+                             initargs=(str(args.src), grams, hp["offsets"], fmt.key)) as ex:
+        for i, st in ex.map(_convert_shard, tasks):
+            if st is not None:
+                stats[i] = st
+                print(f"[convert] shard {i} {st['seconds']:.0f} s, objective rel {st['obj_q'] / max(st['obj_w'], 1e-30):.4e}"
+                      f" ({len(stats)} done, {time.time() - t0:.0f} s)", flush=True)
+    all_stats = {i: json.loads((work / f"shard_{i:04d}.done").read_text()) for i in range(n_sh)}
+    file_sha: Dict[str, str] = {}
+    for fname in files:
+        h = hashlib.sha256()
+        with (out / fname).open("rb") as f:
+            for blk in iter(lambda: f.read(1 << 24), b""):
+                h.update(blk)
+        file_sha[fname] = h.hexdigest()
+        print(f"[convert] {fname} sha256 {file_sha[fname][:16]}", flush=True)
+    obj_q = sum(s["obj_q"] for s in all_stats.values())
+    obj_w = sum(s["obj_w"] for s in all_stats.values())
+    marker = dict(fmt.marker())
+    marker.update({
+        "rounding": "gptq",
+        "objective": "per row d^T G_h d (+ 0.01 mean diag damping) over head h's 128 columns of the BF16 source's "
+                     "key_proj Wk and value_proj Wv: " + ("G_h = Wk_h^T Wk_h + Wv_h^T Wv_h" if args.gram == "raw" else
+                     "G_h = Wk_h^T Wk_h / |Wk|_F^2 + Wv_h^T Wv_h / |Wv|_F^2"),
+        "gram": args.gram, "damp": DAMP, "actorder": True, "start_scale_alphas": list(fmt.alphas),
+        "source": str(args.src), "rows": src.rows, "shards": n_sh, "tool_commit": tool_commit(),
+    })
+    (out / "ple_ngram_quant.json").write_text(json.dumps(marker, indent=1))
+    (out / "ple_ngram.index.json").write_text(json.dumps(art_index, indent=1, sort_keys=True))
+    report = {"marker": marker, "objective_rel_all_rows": obj_q / max(obj_w, 1e-30), "files_sha256": file_sha,
+              "shards_converted_this_run": len(stats), "seconds_this_run": time.time() - t0,
+              "per_shard": {str(i): s for i, s in sorted(all_stats.items())}}
+    (out / "ple_ngram_report.json").write_text(json.dumps(report, indent=1))
+    verify_artifact(out, src, fmt)
+    print(f"CONVERT DONE objective rel {report['objective_rel_all_rows']:.4e}")
+    return 0
+
+
+def verify_artifact(out: Path, src: Source, fmt: Fmt, sample: int = 2048) -> None:
+    """Every shard tensor present as U8 [rows, row_bytes]; a sample of rows per shard decodes close to the source row."""
+    idx = json.loads((out / "ple_ngram.index.json").read_text())
+    rng = np.random.default_rng(7)
+    worst = 0.0
+    for i, name in enumerate(src.names):
+        hdr, base = read_header(out / idx[name])
+        t = hdr[name]
+        if t["dtype"] != "U8" or t["shape"] != [int(src.shard_rows[i]), fmt.row_bytes]:
+            raise SystemExit(f"STOP artifact {name}: {t['dtype']} {t['shape']}")
+        mm = np.memmap(out / idx[name], dtype=np.uint8, mode="r", offset=base + t["data_offsets"][0],
+                       shape=(int(src.shard_rows[i]), fmt.row_bytes))
+        r = np.sort(rng.choice(int(src.shard_rows[i]), size=min(sample, int(src.shard_rows[i])), replace=False))
+        v = bf16_bits_to_f32(fmt.decode_bf16(np.asarray(mm[r])))
+        w = bf16_bits_to_f32(np.asarray(src.shard(i)[r]))
+        rel = float(np.sum((v - w).astype(np.float64) ** 2) / max(np.sum(w.astype(np.float64) ** 2), 1e-30))
+        worst = max(worst, rel)
+    print(f"[verify] {len(src.names)} shard tensors U8 [rows, {fmt.row_bytes}]; worst sampled plain rel sq error {worst:.4e}")
+    if not worst < 0.05:
+        raise SystemExit("STOP sampled decode error above 0.05")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# assemble
+
+
+TABLE_MANIFEST = "ple_ngram_table.json"
+
+
+def cmd_table(args) -> int:
+    art, dst = args.artifact, args.dst
+    if dst.exists():
+        raise SystemExit(f"STOP {dst} exists")
+    marker = json.loads((art / "ple_ngram_quant.json").read_text())
+    art_idx = json.loads((art / "ple_ngram.index.json").read_text())
+    report = json.loads((art / "ple_ngram_report.json").read_text())
+    files = sorted(set(art_idx.values()))
+    if sorted(report["files_sha256"]) != files:
+        raise SystemExit("STOP the artifact's report and index name different files")
+    dst.mkdir(parents=False)
+    total = 0
+    for fname in files:
+        os.link(art / fname, dst / fname)
+        hdr, _base = read_header(dst / fname)
+        total += sum(t["data_offsets"][1] - t["data_offsets"][0] for k, t in hdr.items() if k != "__metadata__")
+    os.link(art / "ple_ngram_report.json", dst / "ple_ngram_report.json")
+    (dst / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": total},
+                                                                  "weight_map": dict(sorted(art_idx.items()))}, indent=2))
+    manifest = {"repo": args.repo, "format": marker, "rows": marker["rows"], "shards": marker["shards"],
+                "files_sha256": report["files_sha256"], "total_size": total}
+    raw = json.dumps(manifest, indent=1).encode()
+    (dst / TABLE_MANIFEST).write_bytes(raw)
+    print(f"TABLE {dst}: {len(files)} files, {total / 1e9:.2f} GB, {marker['format']}; {TABLE_MANIFEST} sha256 "
+          f"{hashlib.sha256(raw).hexdigest()}")
+    return 0
+
+
+def cmd_assemble(args) -> int:
+    pack, dst = args.pack, args.dst
+    if dst.exists():
+        raise SystemExit(f"STOP {dst} exists")
+    if (args.artifact is None) == (args.table is None):
+        raise SystemExit("STOP assemble takes one of --artifact (the table in the pack) and --table (the table beside it)")
+    if args.table is not None:
+        raw = (args.table / TABLE_MANIFEST).read_bytes()
+        manifest = json.loads(raw)
+        marker = manifest["format"]
+        art_idx = json.loads((args.table / "model.safetensors.index.json").read_text())["weight_map"]
+        ext = {"repo": manifest["repo"], "dir": args.table.name, "sha256": hashlib.sha256(raw).hexdigest()}
+        art = None
+    else:
+        art = args.artifact
+        marker = json.loads((art / "ple_ngram_quant.json").read_text())
+        art_idx = json.loads((art / "ple_ngram.index.json").read_text())
+        ext = None
+    src_index = json.loads((pack / "model.safetensors.index.json").read_text())
+    wm = src_index["weight_map"]
+    ng = {k for k in wm if SHARD_MARK in k}
+    if ng != set(art_idx):
+        raise SystemExit("STOP the pack's n-gram tensor names differ from the artifact's")
+    ng_files = {wm[k] for k in ng}
+    other_files = {wm[k] for k in wm if k not in ng}
+    dst.mkdir(parents=False)
+    rewritten = []
+    for entry in sorted(os.listdir(pack)):
+        p = pack / entry
+        if entry in ("model.safetensors.index.json", "config.json"):
+            continue
+        if entry in ng_files and entry not in other_files:
+            continue
+        if entry in ng_files:
+            hdr, base = read_header(p)
+            keep = sorted((k for k in hdr if k != "__metadata__" and k not in ng), key=lambda k: hdr[k]["data_offsets"][0])
+            entries = []
+            with p.open("rb") as f:
+                for k in keep:
+                    o0, o1 = hdr[k]["data_offsets"]
+                    f.seek(base + o0)
+                    entries.append((k, hdr[k]["dtype"], hdr[k]["shape"], f.read(o1 - o0)))
+            write_safetensors(dst / entry, entries)
+            rewritten.append(entry)
+            continue
+        if p.is_dir():
+            for root, _dirs, files in os.walk(p):
+                rel = Path(root).relative_to(pack)
+                (dst / rel).mkdir(parents=True, exist_ok=True)
+                for fn in files:
+                    os.link(Path(root) / fn, dst / rel / fn)
+        else:
+            os.link(p, dst / entry)
+    new_wm = {k: v for k, v in wm.items() if k not in ng}
+    if art is not None:
+        for fname in sorted(set(art_idx.values())):
+            os.link(art / fname, dst / fname)
+        new_wm.update(art_idx)
+    total = 0
+    hdrs: Dict[str, Tuple[Dict, int]] = {}
+    for k, fname in new_wm.items():
+        if fname not in hdrs:
+            hdrs[fname] = read_header(dst / fname)
+        t = hdrs[fname][0].get(k)
+        if t is None:
+            raise SystemExit(f"STOP {k} missing from {fname}")
+        if k in ng and (t["dtype"] != "U8" or t["shape"][1] != int(marker["row_bytes"])):
+            raise SystemExit(f"STOP {k} is {t['dtype']} {t['shape']}")
+        if k not in ng:
+            s_hdr = read_header(pack / wm[k])[0][k] if wm[k] in rewritten or wm[k] != fname else t
+            if s_hdr["dtype"] != t["dtype"] or s_hdr["shape"] != t["shape"]:
+                raise SystemExit(f"STOP {k} changed")
+        total += t["data_offsets"][1] - t["data_offsets"][0]
+    for entry in rewritten:  # every kept tensor byte-identical to the pack's
+        a_hdr, a_base = read_header(pack / entry)
+        b_hdr, b_base = read_header(dst / entry)
+        with (pack / entry).open("rb") as fa, (dst / entry).open("rb") as fb:
+            for k, t in b_hdr.items():
+                if k == "__metadata__":
+                    continue
+                ta = a_hdr[k]
+                fa.seek(a_base + ta["data_offsets"][0])
+                fb.seek(b_base + t["data_offsets"][0])
+                n = t["data_offsets"][1] - t["data_offsets"][0]
+                if hashlib.sha256(fa.read(n)).digest() != hashlib.sha256(fb.read(n)).digest():
+                    raise SystemExit(f"STOP {k} bytes differ in {entry}")
+    out_index = dict(src_index)
+    out_index["metadata"] = dict(src_index.get("metadata", {}), total_size=total)
+    out_index["weight_map"] = dict(sorted(new_wm.items()))
+    (dst / "model.safetensors.index.json").write_text(json.dumps(out_index, indent=2))
+    cfg = json.loads((pack / "config.json").read_text())
+    cfg["ple_ngram_quant"] = marker
+    if ext is not None:
+        cfg["ple_ngram_table"] = ext
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    where = (f"table beside it: {ext['dir']} ({ext['repo']}, {TABLE_MANIFEST} sha256 {ext['sha256'][:16]})" if ext
+             else f"table files {sorted(set(art_idx.values()))[0]}..")
+    print(f"ASSEMBLED {dst}: {len(new_wm)} tensors, {total / 1e9:.2f} GB, rewritten {rewritten}, {where}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("selftest")
+    p = sub.add_parser("proxy")
+    p.add_argument("--src", type=Path, required=True)
+    p.add_argument("--calib", type=Path, required=True)
+    p.add_argument("--seqs", default="2016:2048")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--gram", choices=GRAMS, default="balanced")
+    p.add_argument("--formats", default="hint4l,hint4xl")
+    p = sub.add_parser("convert")
+    p.add_argument("--src", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=24)
+    p.add_argument("--gram", choices=GRAMS, required=True)
+    p.add_argument("--format", choices=FORMAT_KEYS, required=True)
+    p = sub.add_parser("assemble")
+    p.add_argument("--pack", type=Path, required=True)
+    p.add_argument("--artifact", type=Path)
+    p.add_argument("--table", type=Path)
+    p.add_argument("--dst", type=Path, required=True)
+    p = sub.add_parser("table")
+    p.add_argument("--artifact", type=Path, required=True)
+    p.add_argument("--dst", type=Path, required=True)
+    p.add_argument("--repo", required=True)
+    a = ap.parse_args()
+    return {"selftest": cmd_selftest, "proxy": cmd_proxy, "convert": cmd_convert, "assemble": cmd_assemble,
+            "table": cmd_table}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

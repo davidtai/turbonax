@@ -1,12 +1,11 @@
-"""HINT4 (16x16 lookup table) block 4-bit-to-int8 formats on HINT8 (H256 + B256F):
-  - HINT4L      (L4G16-H256-B256F):  group_size=16, 256-byte HINT4_LUT_G16  (4.375 bpw)
-  - HINT4M      (L4G32-H256-B256F):  group_size=32, 256-byte HINT4_LUT_G32  (4.250 bpw)
-  - L4G8        (L4G8-H256-B256F):   group_size=8,  256-byte HINT4_LUT_G8   (4.625 bpw; no kernels)
-  - L4G16B      (L4G16B-H256-B256F): group_size=16 + 2b bias, HINT4_LUT_G16B (4.500 bpw; no kernels)
-HINT4XL (L4G16M8-H256-B256F, 4.625 bpw) takes its 256-row table from a file (quantize_hint4l.load_m8_lut).
+"""HINT4L (HINT4-LUT16x16) block champion 4-bit-to-int8 formats on HINT8 (H256 + B256F):
+  - HINT4L-G16  (L4G16-H256-B256F):  group_size=16, 256-byte HINT4_LUT_G16  (4.375 bpw)
+  - HINT4L-G32  (L4G32-H256-B256F):  group_size=32, 256-byte HINT4_LUT_G32  (4.250 bpw)
+  - HINT4L-G8   (L4G8-H256-B256F):   group_size=8,  256-byte HINT4_LUT_G8   (4.625 bpw)
+  - HINT4L-G16B (L4G16B-H256-B256F): group_size=16 + 2b bias, HINT4_LUT_G16B (4.500 bpw)
 
 Each 256-weight block uses a single f32 outer scale (identical [K//256, N] layout
-to HINT8-B256F), while per-subblock micro-scales (and optional 2-bit bias for L4G16B)
+to HINT8-B256F), while per-subblock micro-scales (and optional 2-bit bias for G16B)
 are folded directly into the decoded int8 values in [-127, 127].
 """
 
@@ -150,7 +149,7 @@ def _pack_tensors_from_assignments(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pack [B, n_sub, group_size] assignments into row-major codes and block-major scales.
 
-    A 16-row table packs 4-bit selectors into u64/u32 units; a 256-row table (HINT4XL, `g16-m8-v1`) stores one u8
+    A 16-row table packs 4-bit selectors into u64/u32 units; a 256-row table (M8, `g16-m8-v1`) stores one u8
     selector per 16-weight group, block-major [K // 16, N].
     """
     n_blk = K // 256
@@ -166,7 +165,7 @@ def _pack_tensors_from_assignments(
 
     if n_lut > 16:
         if group_size != 16 or n_lut != 256:
-            raise ValueError(f"a {n_lut}-row table needs group_size 16 and 256 rows (HINT4XL), got group_size={group_size}")
+            raise ValueError(f"a {n_lut}-row table needs group_size 16 and 256 rows (M8), got group_size={group_size}")
         mscales_bm = np.ascontiguousarray(m_idx.reshape(rows, K // 16).T, dtype=np.uint8)
     elif group_size == 8:
         # 32 micro-scales of 4 bits per 256-block -> 2 x uint64 per 256-block -> [K//128, N] u64
@@ -215,11 +214,11 @@ def pack_lut_b256f(
     bf16_outer: bool = False,
     alphas: Tuple[float, ...] = (1.0,),
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize and pack H256-rotated weights into HINT4L or HINT4M (L4G{16,32}-H256-B256F).
+    """Quantize and pack H256-rotated weights into HINT4L (L4G{16,32}-H256-B256F).
 
     Args:
         W_rot: [N, K] rotated weights (K % 256 == 0).
-        group_size: 16 (HINT4L, 4.375 bpw) or 32 (HINT4M, 4.250 bpw).
+        group_size: 16 (HINT4L-G16, 4.375 bpw) or 32 (HINT4L-G32, 4.250 bpw).
         lut: optional [16, 16] int8 table; defaults to HINT4_LUT_G16/G32.
         passes: 1 (fast) or 2 (re-assign with refined scale).
         bf16_outer: if True, round outer [K//256, N] scales to RNE BF16 (stored as f32).
@@ -603,22 +602,37 @@ def _cd_refine_lut(
     return scales_f
 
 
-def _ldlq_factor(H_p: np.ndarray, d_mean: float, damp: float) -> np.ndarray:
-    """GPTQ's factor of an ordered, damped Hessian: the upper Cholesky factor R of H_p^-1 (H_p^-1 = R^T R).
+class GptqFactorError(ValueError):
+    """GPTQ's factor of a Hessian block could not be formed at any damping: the block is refused, never rounded
+    without GPTQ."""
+
+
+GPTQ_FACTOR_ATTEMPTS = 5
+
+
+def _ldlq_factor(H_p: np.ndarray, d_mean: float, damp: float, where: str = "a Hessian block") -> np.ndarray:
+    """GPTQ's factor of an ordered, damped Hessian: the upper Cholesky factor R of H_p^-1 (H_p^-1 = R^T R). The one
+    owner of the factor for the CPU and the GPU rounding paths.
 
     R relates to the LDL form H_p = U D U^T (U unit upper) by U^-1[j, b] = R[j, b] / R[j, j], so feeding back
     err_j = (w_j - q_j) / R[j, j] times R[j, b] is LDLQ's linear feedback. On failure it retries with more damping
-    (damp x 10^attempt x d_mean), then falls back to the identity.
+    (max(damp, 1e-6) x 10^attempt x d_mean); if every attempt fails it raises GptqFactorError naming `where` (an
+    identity factor would round the block without GPTQ, unrecorded).
     """
     n = H_p.shape[0]
     cur_damp = 0.0
-    for _attempt in range(5):
+    for _attempt in range(GPTQ_FACTOR_ATTEMPTS):
         try:
             H_try = H_p if cur_damp == 0.0 else (H_p + np.eye(n) * (cur_damp * d_mean))
-            return np.linalg.cholesky(np.linalg.inv(H_try)).T
+            R = np.linalg.cholesky(np.linalg.inv(H_try)).T
+            if np.all(np.isfinite(R)):
+                return R
         except np.linalg.LinAlgError:
-            cur_damp = damp * (10.0 ** _attempt)
-    return np.eye(n, dtype=np.float64)
+            pass
+        cur_damp = max(damp, 1e-6) * (10.0 ** _attempt)
+    raise GptqFactorError(
+        f"{where}: no Cholesky factor of H^-1 after {GPTQ_FACTOR_ATTEMPTS} dampings (mean diagonal {d_mean:.3e}); "
+        "the Hessian is not positive definite. Refused: the block would round without GPTQ")
 
 
 def _ldlq_order_and_factor(
@@ -658,9 +672,8 @@ def _ldlq_lut_sweep(
     all_m: np.ndarray,
     all_q: np.ndarray,
     err_out: Optional[np.ndarray] = None,
-    int8_inv: Optional[np.ndarray] = None,
 ) -> None:
-    """The one GPTQ/LDLQ sweep of HINT4 and HINT8 (GPTQ and YAQA both run it).
+    """The one GPTQ/LDLQ sweep of HINT4L (GPTQ and YAQA both run it; HINT8 has its own, _ldlq_int8_sweep).
 
     Wg [rows, ncols] holds the targets in processing order (columns permuted by the caller) and is updated in place
     with the input-side feedback. Group p of Wg is the global selector group sb_ids[p] (block sb_ids[p] // n_sub,
@@ -668,11 +681,6 @@ def _ldlq_lut_sweep(
     table row with the least obs_w-weighted error, then rounds its columns one by one, feeding each column's error
     err = (w - q) / R[j, j] forward through R (L_chol). Writes all_idx / all_q [rows, n_blk, n_sub, group_size] and
     all_m [rows, n_blk, n_sub]; err_out [rows, ncols], when given, receives err in processing order.
-
-    HINT8 (`int8_inv` [rows, n_blk] f32, the F quantizer's 1 / s; lut_i8, lut_f, all_idx and all_m are then None): the
-    grid is plain symmetric int8 -127..127 under the block scale, so there is no table row to pick, and each column
-    rounds as the F quantizer does, q = clip(rint(f32(w) x inv), -127, 127) (one f32 multiply, round half to even),
-    with q x s fed back. With no feedback (H = I) w stays the source value and q is exactly the RTN code.
     """
     rows, ncols = Wg.shape
     n_sub = 256 // group_size
@@ -687,37 +695,29 @@ def _ldlq_lut_sweep(
         h_sub = obs_w[c0:c1]
         sg = scales[:, orig_g : orig_g + 1]
 
-        if int8_inv is None:
-            best_m = np.zeros(rows, dtype=np.uint8)
-            best_e = np.full(rows, np.inf, dtype=np.float64)
-            wsub_n = Wsub / sg
-            for mi in range(lut_f.shape[0]):
-                cb = lut_f[mi]
-                qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
-                e = np.sum(((Wsub - qt) ** 2) * h_sub[None, :], axis=1)
-                mask = e < best_e
-                best_e = np.where(mask, e, best_e)
-                best_m = np.where(mask, np.uint8(mi), best_m)
+        best_m = np.zeros(rows, dtype=np.uint8)
+        best_e = np.full(rows, np.inf, dtype=np.float64)
+        wsub_n = Wsub / sg
+        for mi in range(lut_f.shape[0]):
+            cb = lut_f[mi]
+            qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
+            e = np.sum(((Wsub - qt) ** 2) * h_sub[None, :], axis=1)
+            mask = e < best_e
+            best_e = np.where(mask, e, best_e)
+            best_m = np.where(mask, np.uint8(mi), best_m)
 
-            all_m[:, orig_g, orig_sb] = best_m
-            cb_rows_f = lut_f[best_m]
-            cb_rows_i8 = lut_i8[best_m]
-        else:
-            inv_g = np.asarray(int8_inv[:, orig_g], dtype=np.float32)
+        all_m[:, orig_g, orig_sb] = best_m
+        cb_rows_f = lut_f[best_m]
+        cb_rows_i8 = lut_i8[best_m]
         err_sb = np.empty((rows, group_size), dtype=np.float64)
 
         for j_loc in range(group_size):
             j = c0 + j_loc
             w_col = Wsub[:, j_loc]
-            if int8_inv is None:
-                col_idx = np.argmin(np.abs((w_col[:, None] / sg) - cb_rows_f), axis=1)
-                q_i8_col = cb_rows_i8[row_arange, col_idx]
-                q_col = cb_rows_f[row_arange, col_idx] * sg[:, 0]
-                all_idx[:, orig_g, orig_sb, j_loc] = col_idx.astype(np.uint8)
-            else:
-                q_f32 = np.clip(np.rint(w_col.astype(np.float32) * inv_g), np.float32(-127.0), np.float32(127.0))
-                q_i8_col = q_f32.astype(np.int8)
-                q_col = q_f32.astype(np.float64) * sg[:, 0]
+            col_idx = np.argmin(np.abs((w_col[:, None] / sg) - cb_rows_f), axis=1)
+            q_i8_col = cb_rows_i8[row_arange, col_idx]
+            q_col = cb_rows_f[row_arange, col_idx] * sg[:, 0]
+            all_idx[:, orig_g, orig_sb, j_loc] = col_idx.astype(np.uint8)
             all_q[:, orig_g, orig_sb, j_loc] = q_i8_col
 
             err = (w_col - q_col) / L_chol[j, j]
@@ -772,16 +772,13 @@ def _gptq_prepare_blocks(
 def _ldlq_sweep_blocks(
     T: np.ndarray, factors: list, scales: np.ndarray, lut_i8: Optional[np.ndarray], lut_f: Optional[np.ndarray],
     group_size: int, all_idx: Optional[np.ndarray], all_m: Optional[np.ndarray], all_q: np.ndarray,
-    int8_inv: Optional[np.ndarray] = None,
 ) -> None:
-    """The LDLQ sweep of block-diagonal GPTQ on the targets T [rows, K]: each 256-column block on its own factor
-    (`int8_inv`: the HINT8 grid, see _ldlq_lut_sweep)."""
+    """The LDLQ sweep of block-diagonal GPTQ on the targets T [rows, K]: each 256-column block on its own factor."""
     n_sub = 256 // group_size
     for g, (sb_order, col_perm, L_chol, obs_w) in enumerate(factors):
         Wg = np.array(T[:, g * 256 : (g + 1) * 256][:, col_perm], dtype=np.float64, copy=True)
         _ldlq_lut_sweep(
             Wg, L_chol, obs_w, g * n_sub + sb_order, scales, lut_i8, lut_f, group_size, all_idx, all_m, all_q,
-            int8_inv=int8_inv,
         )
 
 
@@ -797,7 +794,31 @@ def hint8_scales(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return s, inv
 
 
-HINT8_GPTQ_GROUP = 16  # the act-order unit: 16-column groups, as the HINT4L-G16 GPTQ orders them
+HINT8_GPTQ_CHUNK = 16  # GPTQ's lazy batch: columns rounded one by one, the error passed on to later columns per chunk
+
+
+def _ldlq_int8_sweep(Wg: np.ndarray, L_chol: np.ndarray, cols: np.ndarray, s: np.ndarray, inv: np.ndarray,
+                     q_out: np.ndarray, chunk: int = HINT8_GPTQ_CHUNK) -> None:
+    """HINT8's GPTQ sweep (Frantar et al. 2023, Algorithm 1, with its lazy batch updates). Wg [rows, n] holds the
+    targets in processing order: column p is the original column cols[p] (act-order: descending Hessian diagonal, one
+    column at a time). Each column rounds as the F quantizer does, q = clip(rint(f32(w) x inv[block]), -127, 127),
+    under its own 256-block's scale (block = cols[p] // 256), and err = (w - q x s) / R[p, p] is fed forward: to the
+    rest of its chunk column by column, to the later chunks in one product. q_out [rows, K] is written at cols."""
+    rows, n = Wg.shape
+    blk = np.asarray(cols) // 256
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        err = np.empty((rows, c1 - c0), dtype=np.float64)
+        for p in range(c0, c1):
+            b = int(blk[p])
+            qf = np.clip(np.rint(Wg[:, p].astype(np.float32) * inv[:, b]), np.float32(-127.0), np.float32(127.0))
+            q_out[:, int(cols[p])] = qf.astype(np.int8)
+            e = (Wg[:, p] - qf.astype(np.float64) * s[:, b].astype(np.float64)) / L_chol[p, p]
+            err[:, p - c0] = e
+            if p + 1 < c1:
+                Wg[:, p + 1:c1] -= e[:, None] * L_chol[p, p + 1:c1][None, :]
+        if c1 < n:
+            Wg[:, c1:] -= err @ L_chol[c0:c1, c1:]
 
 
 def gptq_hint8_rows(
@@ -806,36 +827,34 @@ def gptq_hint8_rows(
     damp: float = 0.01,
     actorder: bool = True,
     chunk_rows: int = 16384,
-    group_size: int = HINT8_GPTQ_GROUP,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """GPTQ onto HINT8: plain symmetric int8 (-127..127) under the F quantizer's block scales, which stay as RTN sets
     them (hint8_scales). W_rot [rows, K] f32 (H256-rotated), H the rotated Hessian, full [K, K] or 256-block-diagonal
-    [K // 256, 256, 256]. The same sweep, damping, damping retry and group act-order as the HINT4L GPTQ
-    (_gptq_prepare_full / _gptq_prepare_blocks, _ldlq_lut_sweep). Returns (q int8 [rows, K], s f32 [rows, K // 256]).
-    With H = I there is no feedback and q is exactly the RTN code (quantize_hint4l.py --oracle checks it)."""
+    [K // 256, 256, 256]. GPTQ as published (Frantar et al. 2023; the reference gptq.py with --act-order): damping
+    (damp x mean diagonal, the shared factor's retries), act-order one column at a time (HINT8 has no selector groups
+    and static scales, so nothing ties columns together; the paper-faithfulness audit, 2026-12-13, class A3), lazy
+    batch updates of HINT8_GPTQ_CHUNK columns. In block form each 256-block is factored and ordered on its own.
+    Returns (q int8 [rows, K], s f32 [rows, K // 256]). With H = I there is no feedback and q is exactly the RTN code
+    (quantize_hint4l.py --oracle checks it)."""
     rows, K = W_rot.shape
     n_blk = K // 256
-    n_sub = 256 // group_size
     s, inv = hint8_scales(W_rot)
-    s64 = s.astype(np.float64)
-    q = np.empty((rows, n_blk, n_sub, group_size), dtype=np.int8)
+    q = np.empty((rows, K), dtype=np.int8)
     step = max(int(chunk_rows), 256)
     if H.shape == (K, K):
-        _H, sb_order, col_perm, L_chol, obs_w, _hd = _gptq_prepare_full(H, damp, actorder, group_size)
-        for r0 in range(0, rows, step):
-            r1 = min(rows, r0 + step)
-            Wg = np.array(np.asarray(W_rot[r0:r1], dtype=np.float64)[:, col_perm], dtype=np.float64, copy=True)
-            _ldlq_lut_sweep(Wg, L_chol, obs_w, sb_order, s64[r0:r1], None, None, group_size, None, None, q[r0:r1],
-                            int8_inv=inv[r0:r1])
+        _H, _sbo, col_perm, L_chol, _obs, _hd = _gptq_prepare_full(H, damp, actorder, 1)
+        plan = [(np.asarray(col_perm), L_chol)]
     elif H.shape == (n_blk, 256, 256):
-        _H, _hd, factors = _gptq_prepare_blocks(H, damp, actorder, group_size)
-        for r0 in range(0, rows, step):
-            r1 = min(rows, r0 + step)
-            _ldlq_sweep_blocks(np.asarray(W_rot[r0:r1]), factors, s64[r0:r1], None, None, group_size, None, None,
-                               q[r0:r1], int8_inv=inv[r0:r1])
+        _H, _hd, factors = _gptq_prepare_blocks(H, damp, actorder, 1)
+        plan = [(b * 256 + np.asarray(f[1]), f[2]) for b, f in enumerate(factors)]
     else:
         raise ValueError(f"HINT8 GPTQ: H shape {H.shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
-    return q.reshape(rows, K), s
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        for cols, L in plan:
+            Wg = np.array(np.asarray(W_rot[r0:r1], dtype=np.float64)[:, cols], dtype=np.float64, copy=True)
+            _ldlq_int8_sweep(Wg, L, cols, s[r0:r1], inv[r0:r1], q[r0:r1])
+    return q, s
 
 
 def gptq_hint8_moe(
@@ -869,7 +888,7 @@ def pack_lut_gptq_b256f(
     alphas: Tuple[float, ...] = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12),
     cd_iters: int = 2,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Option 1: Block-wise GPTQ/LDLQ + CD refinement for HINT4 (0 format change, 0 kernel change)."""
+    """Option 1: Block-wise GPTQ/LDLQ + CD refinement for HINT4L (0 format change, 0 kernel change)."""
     rows, K = W_rot.shape
     n_blk = K // 256
     n_sub = 256 // group_size
@@ -888,7 +907,9 @@ def pack_lut_gptq_b256f(
     all_q = np.empty((rows, n_blk, n_sub, group_size), dtype=np.int8)
     _ldlq_sweep_blocks(W_rot, factors, scales_f, lut_i8, lut_f, group_size, all_idx, all_m, all_q)
 
-    if cd_iters > 0:
+    if cd_iters is None:
+        pass  # SWEEP_ONLY: the sweep's own codes and scales, no CD, no refit (GPTAQ's switch)
+    elif cd_iters > 0:
         scales_f = _cd_refine_lut(
             np.asarray(W_rot, dtype=np.float64),
             all_idx,
@@ -959,7 +980,9 @@ def pack_lut_gptq_full_k(
         q_c = np.empty((rn, n_blk, n_sub, group_size), dtype=np.int8)
         _ldlq_lut_sweep(Wg, L_chol, obs_w, sb_order, scales_c, lut_i8, lut_f, group_size, idx_c, m_c, q_c)
 
-        if cd_iters > 0:
+        if cd_iters is None:
+            pass  # SWEEP_ONLY
+        elif cd_iters > 0:
             scales_c = _cd_refine_lut(
                 W_sub_orig,
                 idx_c,
@@ -1004,7 +1027,7 @@ def pack_lut_moe(
     actorder: bool = True,
     cd_iters: int = 2,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize stacked 3D MoE weights [E, N, K] into HINT4 MoE layout.
+    """Quantize stacked 3D MoE weights [E, N, K] into HINT4L MoE layout.
 
     Supports shared `[K, K]` / `[K//256, 256, 256]` and per-expert `[E, K, K]` / `[E, K//256, 256, 256]` Hessians.
     Returns (codes [E, N, K//2] u8, mscales [E, N, K//256] u64/u32, scales [E, N, K//256] f32, q_i8 [E, N, K] i8).
@@ -1013,7 +1036,7 @@ def pack_lut_moe(
     total_rows = E * N
     flat = W_rot_3d.reshape(total_rows, K)
     n_blk = K // 256
-    if lut is not None and np.asarray(lut).shape[0] > 16:  # HINT4XL: one u8 selector per 16-weight group
+    if lut is not None and np.asarray(lut).shape[0] > 16:  # M8: one u8 selector per 16-weight group
         n_ms, m_dtype = K // 16, np.uint8
     else:
         n_ms = K // 128 if group_size == 8 else n_blk
@@ -1125,7 +1148,7 @@ def unpack_lut_moe(
     group_size: int = 16,
     lut: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode stacked 3D MoE HINT4 weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
+    """Decode stacked 3D MoE HINT4L weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
     E, N, half_K = codes.shape
     K = half_K * 2
     n_blk = K // 256
@@ -1178,7 +1201,7 @@ def unpack_lut_to_int8(
     return q_i8, deq
 
 
-# --- Option 2: L4G16B (g=16 LUT +-115 + 2-bit signed subblock bias {-12, -4, +4, +12}) ---
+# --- Option 2: HINT4L-G16B (g=16 LUT +-115 + 2-bit signed subblock bias {-12, -4, +4, +12}) ---
 
 _G16B_TABLE_CACHE: dict[bytes, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
@@ -1194,7 +1217,7 @@ def _get_g16b_tables(
     lut64_i16 = lut_i8[:, None, :].astype(np.int16) + biases_i8[None, :, None].astype(np.int16)
     max_abs = int(np.max(np.abs(lut64_i16)))
     if max_abs > 127:
-        raise ValueError(f"L4G16B lut+bias overflows int8 range: max_abs={max_abs} > 127")
+        raise ValueError(f"G16B lut+bias overflows int8 range: max_abs={max_abs} > 127")
     lut64_i8 = lut64_i16.astype(np.int8).reshape(64, 16)
     lut64_f64 = lut64_i8.astype(np.float64)
     # Every midpoint between two integers lies on 0.5*k, so evaluating (0.5*k + 0.25) across k in [-256, 255]
@@ -1306,7 +1329,7 @@ def pack_lut_g16b_b256f(
     bf16_outer: bool = False,
     alphas: Tuple[float, ...] = (1.0,),
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize H256-rotated weights [N, K] into L4G16B (4.500 bpw)."""
+    """Quantize H256-rotated weights [N, K] into HINT4L-G16B (4.500 bpw)."""
     rows, K = W_rot.shape
     if K % 256 != 0:
         raise ValueError(f"K={K} must be a multiple of 256")
@@ -1378,7 +1401,9 @@ def pack_lut_gptq_g16b_b256f(
     alphas: Tuple[float, ...] = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12),
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Block-wise GPTQ/LDLQ for L4G16B."""
+    """Block-wise GPTQ/LDLQ for HINT4L-G16B."""
+    if cd_iters is None:
+        raise ValueError("the sweep-only switch is not defined for G16B (not a HINT4M/L/XL format): refused")
     rows, K = W_rot.shape
     n_blk = K // 256
     if H_blocks.shape != (n_blk, 256, 256):
@@ -1511,7 +1536,9 @@ def pack_lut_moe_g16b(
     actorder: bool = True,
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Quantize 3D MoE weights [E, N, K] into L4G16B (codes, mscales, mbiases, scales, q_i8)."""
+    """Quantize 3D MoE weights [E, N, K] into HINT4L-G16B (codes, mscales, mbiases, scales, q_i8)."""
+    if cd_iters is None:
+        raise ValueError("the sweep-only switch is not defined for G16B (not a HINT4M/L/XL format): refused")
     E, N, K = W_rot_3d.shape
     total_rows = E * N
     flat = W_rot_3d.reshape(total_rows, K)
@@ -1629,7 +1656,7 @@ def unpack_lut_moe_g16b(
     lut: Optional[np.ndarray] = None,
     biases: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Decode stacked 3D MoE L4G16B weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
+    """Decode stacked 3D MoE HINT4L-G16B weights -> (q_i8 [E, N, K], deq_f64 [E, N, K])."""
     E, N, half_K = codes.shape
     K = half_K * 2
     n_blk = K // 256
