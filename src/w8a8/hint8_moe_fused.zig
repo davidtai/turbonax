@@ -16389,6 +16389,9 @@ pub fn runWave28SumTopKV4Parity(st: mlx.mlx_stream) !void {
         defer _ = mlx.mlx_array_free(gt_f32);
         const inv_arr = mlx.mlx_array_new_data(inv_buf.ptr, &[_]c_int{@intCast(total_pairs)}, 1, .uint32);
         defer _ = mlx.mlx_array_free(inv_arr);
+        const dep_val = [_]i32{1};
+        const dep_arr = mlx.mlx_array_new_data(&dep_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(dep_arr);
 
         for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |in_dt| {
             var y_in = mlx.mlx_array_new();
@@ -16400,17 +16403,21 @@ pub fn runWave28SumTopKV4Parity(st: mlx.mlx_stream) !void {
             var gt_in = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gt_in);
             try mlx.check(mlx.mlx_astype(&gt_in, gt_f32, in_dt, st));
-            try evalSlice(&[_]mlx.mlx_array{ y_in, sh_in, gt_in, inv_arr });
+            try evalSlice(&[_]mlx.mlx_array{ y_in, sh_in, sh_f32, gt_in, inv_arr, dep_arr });
 
             for ([_]mlx.mlx_dtype{ in_dt, .float32 }) |out_dt| {
                 if (setenv("TNX_SUM_TOPK_V4", "0", 1) != 0) return error.SetEnvFailed;
                 resetSumTopKV4EnvForTest();
                 const ref_sh_inv = try moeSumTopKWithSharedInv(y_in, inv_arr, sh_in, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(ref_sh_inv);
+                const ref_sh_inv_dep = try moeSumTopKWithSharedInvWithDep(y_in, inv_arr, dep_arr, sh_f32, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
+                defer _ = mlx.mlx_array_free(ref_sh_inv_dep);
                 const ref_sh_pl = try moeSumTopKWithShared(y_in, sh_in, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(ref_sh_pl);
                 const ref_pl_inv = try moeSumTopKInv(y_in, inv_arr, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(ref_pl_inv);
+                const ref_pl_inv_dep = try moeSumTopKInvWithDep(y_in, inv_arr, dep_arr, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
+                defer _ = mlx.mlx_array_free(ref_pl_inv_dep);
                 const ref_pl = try moeSumTopK(y_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(ref_pl);
 
@@ -16418,17 +16425,23 @@ pub fn runWave28SumTopKV4Parity(st: mlx.mlx_stream) !void {
                 resetSumTopKV4EnvForTest();
                 const got_sh_inv = try moeSumTopKWithSharedInv(y_in, inv_arr, sh_in, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(got_sh_inv);
+                const got_sh_inv_dep = try moeSumTopKWithSharedInvWithDep(y_in, inv_arr, dep_arr, sh_f32, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
+                defer _ = mlx.mlx_array_free(got_sh_inv_dep);
                 const got_sh_pl = try moeSumTopKWithShared(y_in, sh_in, gt_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(got_sh_pl);
                 const got_pl_inv = try moeSumTopKInv(y_in, inv_arr, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(got_pl_inv);
+                const got_pl_inv_dep = try moeSumTopKInvWithDep(y_in, inv_arr, dep_arr, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
+                defer _ = mlx.mlx_array_free(got_pl_inv_dep);
                 const got_pl = try moeSumTopK(y_in, @intCast(cs.m), @intCast(cs.k), @intCast(cs.topk), out_dt, st);
                 defer _ = mlx.mlx_array_free(got_pl);
 
                 const pairs = [_][2]mlx.mlx_array{
                     .{ ref_sh_inv, got_sh_inv },
+                    .{ ref_sh_inv_dep, got_sh_inv_dep },
                     .{ ref_sh_pl, got_sh_pl },
                     .{ ref_pl_inv, got_pl_inv },
+                    .{ ref_pl_inv_dep, got_pl_inv_dep },
                     .{ ref_pl, got_pl },
                 };
                 const n_el = cs.m * cs.k;

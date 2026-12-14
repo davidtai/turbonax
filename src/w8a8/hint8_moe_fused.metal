@@ -381,10 +381,13 @@ if constexpr (sizeof(SH_T) == 2) {
 // Accumulate in exact k = 0..TOPK-1 order -> guaranteed 0-ULP bit-exact with scalar/vec4 MODE 43.
 float4 acc0 = float4(0.0f);
 float4 acc1 = float4(0.0f);
-#pragma clang loop unroll(full)
-for (int k = 0; k < TOPK; ++k) {
-  acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
-  acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang loop unroll(full)
+  for (int k = 0; k < TOPK; ++k) {
+    acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
+    acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+  }
 }
 
 const vec<T, 4> o0 = vec<T, 4>(metal::fma(sh0, float4(sg), acc0));
@@ -409,14 +412,20 @@ float4 acc = float4(0.0f);
 const size_t col4 = size_t(c4) * 4u;
 #if USE_INV_PAIR != 0
 const uint pair_base = tok * uint(TOPK);
-for (int k = 0; k < TOPK; ++k) {
-  const uint row_idx = INV_PAIR[pair_base + uint(k)];
-  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    const uint row_idx = INV_PAIR[pair_base + uint(k)];
+    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
+  }
 }
 #else
 const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
-for (int k = 0; k < TOPK; ++k) {
-  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
+  }
 }
 #endif
 const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
@@ -3415,10 +3424,13 @@ for (int k = 0; k < TOPK; ++k) {
 
 float4 acc0 = float4(0.0f);
 float4 acc1 = float4(0.0f);
-#pragma clang loop unroll(full)
-for (int k = 0; k < TOPK; ++k) {
-  acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
-  acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang loop unroll(full)
+  for (int k = 0; k < TOPK; ++k) {
+    acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
+    acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+  }
 }
 
 const size_t out_off = size_t(tok) * size_t(K_OUT) + col8;
@@ -3437,14 +3449,20 @@ if (col >= K_OUT || tok >= m_rows) return;
 float acc = 0.0f;
 #if USE_INV_PAIR != 0
 const uint pair_base = uint(tok) * uint(TOPK);
-for (int k = 0; k < TOPK; ++k) {
-  const uint row_idx = INV_PAIR[pair_base + uint(k)];
-  acc += float(Y_PAIRS[size_t(row_idx) * size_t(K_OUT) + size_t(col)]);
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    const uint row_idx = INV_PAIR[pair_base + uint(k)];
+    acc += float(Y_PAIRS[size_t(row_idx) * size_t(K_OUT) + size_t(col)]);
+  }
 }
 #else
 const size_t base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + size_t(col);
-for (int k = 0; k < TOPK; ++k) {
-  acc += float(Y_PAIRS[base + size_t(k) * size_t(K_OUT)]);
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    acc += float(Y_PAIRS[base + size_t(k) * size_t(K_OUT)]);
+  }
 }
 #endif
 OUT[size_t(tok) * size_t(K_OUT) + size_t(col)] = T(acc);
