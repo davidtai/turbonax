@@ -1207,7 +1207,8 @@ def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Pat
         "gptq": len(g),
         "rtn": len(r),
         "rtn_tensors": r,
-        "grid": "symmetric int8 -127..127 under the F scales (s = max(a / 127, 1e-20)); 16-column act-order groups",
+        "grid": "symmetric int8 -127..127 under the F scales (s = max(a / 127, 1e-20)); GPTQ act-order one column at a time "
+                "(descending H diagonal) with lazy batches of 16 columns",
     }
 
 
