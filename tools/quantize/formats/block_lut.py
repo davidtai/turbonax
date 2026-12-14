@@ -206,6 +206,17 @@ def _get_sym_pos_tables(lut_i8: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return lut_pos_idx, lut_pos_q
 
 
+def nearest_level_tables(lut_i8: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """For any integer table [n, 16] (sorted or not, symmetric or not): (idx u8 [n, 512], q f64 [n, 512]), each row's
+    nearest level (and its index) for the half-unit bins k of [-128, 128), bin k = [-128 + k / 2, -128 + (k + 1) / 2).
+    Levels are integers, so every midpoint between two levels is a multiple of 0.5 and each bin has one nearest level.
+    (From quantize/ple-ngram-hint4xl 6136bcf: the n-gram table's HINT4XL row format.)"""
+    centers = -128.0 + 0.5 * np.arange(512) + 0.25
+    lut_f = np.asarray(lut_i8, dtype=np.float64)
+    idx = np.argmin(np.abs(centers[None, :, None] - lut_f[:, None, :]), axis=-1).astype(np.uint8)
+    return idx, np.take_along_axis(lut_f, idx.astype(np.intp), axis=1)
+
+
 def pack_lut_b256f(
     W_rot: np.ndarray,
     group_size: int = 16,
@@ -672,18 +683,26 @@ def _ldlq_lut_sweep(
     all_m: np.ndarray,
     all_q: np.ndarray,
     err_out: Optional[np.ndarray] = None,
+    block_size: int = 256,
+    near_q: Optional[np.ndarray] = None,
 ) -> None:
     """The one GPTQ/LDLQ sweep of HINT4L (GPTQ and YAQA both run it; HINT8 has its own, _ldlq_int8_sweep).
 
     Wg [rows, ncols] holds the targets in processing order (columns permuted by the caller) and is updated in place
     with the input-side feedback. Group p of Wg is the global selector group sb_ids[p] (block sb_ids[p] // n_sub,
-    group sb_ids[p] % n_sub, n_sub = 256 / group_size), whose block scale is scales[:, block]. Each group picks the
-    table row with the least obs_w-weighted error, then rounds its columns one by one, feeding each column's error
+    group sb_ids[p] % n_sub, n_sub = block_size / group_size), whose block scale is scales[:, block]. Each group picks
+    the table row with the least obs_w-weighted error, then rounds its columns one by one, feeding each column's error
     err = (w - q) / R[j, j] forward through R (L_chol). Writes all_idx / all_q [rows, n_blk, n_sub, group_size] and
     all_m [rows, n_blk, n_sub]; err_out [rows, ncols], when given, receives err in processing order.
+
+    block_size (default 256: every HINT4L linear) and near_q (default None) are the n-gram table's opt-ins
+    (quantize_ple_ngram.py, from quantize/ple-ngram-hint4l a629c50 and quantize/ple-ngram-hint4xl 6136bcf): 128 gives
+    one scale per table row; near_q [n_lut, 512] f64 is each table row's nearest level for the half-unit bins of
+    [-128, 128), bin k = floor(2 (x + 128)) (nearest_level_tables), read in place of the argmin over the levels (same
+    levels except at an exact midpoint). With both defaults the sweep is unchanged.
     """
     rows, ncols = Wg.shape
-    n_sub = 256 // group_size
+    n_sub = block_size // group_size
     row_arange = np.arange(rows)
     for sb_p in range(ncols // group_size):
         orig = int(sb_ids[sb_p])
@@ -698,9 +717,13 @@ def _ldlq_lut_sweep(
         best_m = np.zeros(rows, dtype=np.uint8)
         best_e = np.full(rows, np.inf, dtype=np.float64)
         wsub_n = Wsub / sg
+        kbin = None if near_q is None else np.clip(np.floor((wsub_n + 128.0) * 2.0), 0, 511).astype(np.intp)
         for mi in range(lut_f.shape[0]):
             cb = lut_f[mi]
-            qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
+            if kbin is None:
+                qt = cb[np.argmin(np.abs(wsub_n[..., None] - cb), axis=-1)] * sg
+            else:
+                qt = near_q[mi][kbin] * sg
             e = np.sum(((Wsub - qt) ** 2) * h_sub[None, :], axis=1)
             mask = e < best_e
             best_e = np.where(mask, e, best_e)
