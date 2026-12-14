@@ -1,6 +1,6 @@
 # HINT8 mixture-of-experts kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [HINT8 modes](modes.md#hint8-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 These kernels were written
 for Qwen4-35B-A3B (`src/qwen4/`), but their shapes are template arguments.
@@ -40,6 +40,10 @@ share it. `src/w8a8/bf16_moe.zig` has the same two decode stages for bf16 expert
 
 The host reads about 90 `TNX_MOE_*` environment variables that pick tiles and kernel variants. The tests set them
 explicitly. `prewarmPrefillPsos` compiles the prefill pipelines ahead of the first call.
+
+### Worked example
+
+With M = 8 and H = 2,048, the prefill scale array is square, so a mistaken transpose preserves its shape. Repeat the layout check with M = 9 and distinct scales per block and token. The activation scales should be `[8,9]` while the weight block index remains last.
 
 ## Operands and shapes
 

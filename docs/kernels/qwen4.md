@@ -1,6 +1,6 @@
 # Qwen4 model kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Layer modes](modes.md#qwen4-layer-operations) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 These kernels serve
 Qwen4-35B-A3B with HINT8 weights; their shapes are that model's (for example 4 hyper-connection streams, head dims of
@@ -38,6 +38,10 @@ the bf16 matrix units, with a segment-parallel scan when the chunk count is at l
 Many of these kernels have opt-in fast variants behind `TNX_*` environment variables. Two of them, `TNX_GDN_NGQ_FAST`
 and `TNX_ATTN_EPIQ_FAST`, compute the quantizer scale with a multiply and a fast divide, so their int8 codes can differ
 from the HINT8 rule ([integer-math.md](../integer-math.md) section 3).
+
+### Worked example
+
+A four-row verification call falls in the HC decode range. The four HC streams are a separate axis from the four rows. Use a three-row case with distinct stream values to catch swapped axes and check whether the downstream projection requires the prefill quantized outputs.
 
 ## Operands and shapes
 

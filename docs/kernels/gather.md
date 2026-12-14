@@ -1,6 +1,6 @@
 # Gathered MoE GEMMs over MLX and GGUF formats
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Routed experts](hint8-moe.md) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -23,6 +23,10 @@ fails turns that class off.
 banks. The consumer composes the kernel from this module's body and its own block decoders. Each K step, every
 thread decodes two units of its weight row into a padded threadgroup tile, and each SIMD group multiplies 32 outputs
 through `matmul2d`. The pairs are sorted by expert, and each threadgroup takes one 64-row tile.
+
+### Worked example
+
+Eight tokens routed to four experts each give 32 pairs, even when many tokens choose the same expert. That is below the 64-pair minimum for `decoded_gather`. When comparing a sorted gather with a reference, undo the row permutation before comparing each pair.
 
 ## Operands and shapes
 

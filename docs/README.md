@@ -1,25 +1,30 @@
 # TurboNAX documentation
 
-[Kernel table of contents](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
+[Repository](../README.md) · [Kernel catalog](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
 
-Start with the [kernel catalog](kernels/README.md) to find an operation, its Zig entry point and its Metal source.
-If you already have a mode number from a trace, use the [mode reference](kernels/modes.md).
-For a model pack, start with the weight format and scale layout below. Historical measurements refer to the
-revisions and workloads identified in the individual reports.
+## Start here
 
-TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class GPUs, whose matrix units MLX calls
-NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a
-page says that a kernel is bit-identical, it names the oracle or the other kernel that it matches, and the test that
-checks it. The repository [README](../README.md) covers building, the `sdk` contract, the tuning table and the
-measured format rates. The [Terms](#terms) table at the end explains the names that these pages use. The [research report](paper/README.md) gives the motivation and the measured results on Inkling 2 Mini
-and Qwen4-35B-A3B.
+Imagine a layer that turns 512 input features into 128 output features for each token.
+The input has M rows, each with K = 512 values. The weight has N = 128 rows of K values.
+Each output is a dot product of one input row and one weight row. The result has shape [M, 128].
+
+- **Prefill** processes the prompt. For 2,048 tokens, M = 2,048. With int8 inputs and one scale per row, follow [the dense matrix multiply](kernels/dense-gemm.md#worked-example).
+- **Decode** generates the next token. At M = 1, the same weights can multiply a floating-point input using [a matrix-vector kernel](kernels/hint8-decode.md#operands-and-shapes). That changes the arithmetic.
+- **Verification** checks proposed tokens together. At M = 8, several kernels accept the shape. [Compare their input requirements](#which-kernel-at-which-width) before choosing one.
+
+A **scale** converts an integer back to the magnitude it represents. Start with [scale layouts](#scale-layouts)
+if the shapes look right but the values are wrong. For a mixture-of-experts (MoE) layer, a router selects
+several weight banks per token. Follow [one routed call](kernels/modes.md#following-one-direct-int8-call)
+to see how the GPU combines their results.
+
+Use the [glossary](#terms) for notation, [source map](#source-map) for project files and
+[contributor guide](../CONTRIBUTING.md) for verification.
 
 ## The problem
 
-A large language model spends most of its time in matrix products, and on an M5 GPU the matrix units run them. These
-units multiply int8 operands at twice the bf16 rate, and the fp8 and fp4 operand formats run at the bf16 rate or below
-([repository README, "Measured format rates"](../README.md#measured-format-rates)). So int8 is the fastest format. The
-difficulty is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
+In the [M5 Ultra measurements](../README.md#measured-format-rates), an 8192³ matrix multiply ran at
+236.0 TOP/s with int8 inputs and 128.9 TFLOP/s with bf16 inputs. The [serving results](paper/README.md#summary)
+also include time spent moving data, routing tokens and running other kernels. The challenge is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
 gives the same bits as a reference that anyone can run.
 
 ## The idea
@@ -87,7 +92,7 @@ oracle `w8a8_block_f64` defines every format's bits. The GPU tests in `src/tests
 against float64, or against the kernel they replace.
 
 The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer
-[`tools/quantize/quantize_hint4l.py`](../tools/quantize/README.md) writes the Qwen4 packs. In those packs this weight is
+[`tools/quantize/quantize_hint4l.py`](../tools/quantize/quantize_hint4l.py) writes the Qwen4 packs. In those packs this weight is
 `I8-H256-B256F`, with block-major scales [K/256, N] (`quantize_hint8_2d_from_rot`,
 `tools/quantize/quantize_hint4l.py:237-247`).
 
@@ -108,25 +113,7 @@ them with its own expert kernels.
 
 ## The kernels
 
-Input format and row count narrow the choice of kernel. Dense int8 tiles amortize weight reads over many rows.
-For a few rows, a GEMV can keep the activation in floating point and avoid quantization. Narrow kernels instead
-quantize a small batch and run short int8 tiles. Expert kernels combine selected parts of routing, projection,
-activation and reduction. The [mode reference](kernels/modes.md) shows which boundaries remain between launches.
-Other modules support formats such as MLX affine and fp4 banks.
-
-| Family | What it does | Page |
-|---|---|---|
-| Dense GEMMs | `gemmI8`, `gemmI8Block` and `gemmBf16` at any row count, split-K, the W8A8 tile, and the `quantizeI8` quantizer | [kernels/dense-gemm.md](kernels/dense-gemm.md) |
-| HINT8 decode GEMVs | W8A16 GEMVs at 1 to 16 rows, the rotation, LM-head argmax and top-k, and the bf16 × int8 matrix-unit GEMVs | [kernels/hint8-decode.md](kernels/hint8-decode.md) |
-| Narrow int8 GEMMs | The small-M quantizer and int8 GEMMs at 1 to 64 rows, including the fused rotate, quantize and GEMM | [kernels/narrow.md](kernels/narrow.md) |
-| HINT8 MoE | Router, expert sort, fused Stage 1 with SwiGLU and quantizer, Stage 2 with the weighted sum, and the decode forms | [kernels/hint8-moe.md](kernels/hint8-moe.md) |
-| HINT4 MoE | The same MoE stages over 4-bit lookup-table experts, at prefill and decode | [kernels/hint4-moe.md](kernels/hint4-moe.md) |
-| Qwen4 kernels | Hyper-connections, GDN and attention epilogues, per-layer embedding and the chunked GDN prefill | [kernels/qwen4.md](kernels/qwen4.md) |
-| Attention | Query-sparse attention, NAX prefill attention, row-exact decode attention, packed-KV attention and the DiTs' int8 attention | [kernels/attention.md](kernels/attention.md) |
-| Gathered MoE GEMMs | Expert-indexed GEMMs over MLX affine, MXFP4, NVFP4 and GGUF banks | [kernels/gather.md](kernels/gather.md) |
-| Affine quantized matmuls | Row-exact affine matmul, the 2-bit int8 prefill and verify routes, and the verify tile | [kernels/qmm.md](kernels/qmm.md) |
-| bf16 GEMMs | The strided batched GEMM, MLX's fused GEMM at a given tile, and the 32-column GEMM | [kernels/bf16-gemms.md](kernels/bf16-gemms.md) |
-| Pack and converters | The `hint8-rf` pack reader and writer, and the GPU converters from NVFP4, MXFP8 and 8-bit affine | [kernels/pack.md](kernels/pack.md) |
+Use the [catalog](kernels/README.md) to trace an operation from its Zig wrapper to Metal. For a numbered mode in a trace, look up the [mode within its family](kernels/modes.md). If you know the row count, start below.
 
 ### Which kernel at which width
 
@@ -202,6 +189,10 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 
 | Term | Meaning |
 |---|---|
+| GEMM, GEMV | Matrix-matrix and matrix-vector multiplication. |
+| bf16, f16, f32 | Brain floating point (16 bits), IEEE half precision and IEEE single precision. |
+| Dispatch | The host selects a kernel, sets up its arguments and schedules work on the GPU. |
+| Oracle | A reference implementation that defines the expected result. |
 | NAX | MLX's name for the matrix units of M5-class GPUs, which Metal's `matmul2d` tensor op drives. |
 | K, N, M | The reduction width, the weight's output rows, and the activation rows of y = x · wᵀ. |
 | H | The hidden size of a model; the MoE pages use it for the width of a token's row. |
@@ -228,18 +219,6 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 |---|---|---|
 | `src/root.zig` | The entry points, the shape limits, the kernel cache, the machine key, and the module exports | [kernels/dense-gemm.md](kernels/dense-gemm.md) |
 | `src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
-| `src/kernels/` | The library GEMM kernel and the split-K reduce | [kernels/dense-gemm.md](kernels/dense-gemm.md) |
-| `src/w8a8/w8a8*.zig`, `w8a8_*.metal`, `rq.metal`, `sign_lut.zig` | The W8A8 tile, layout S of `gemmI8Block`, `quantizeI8`, the reference row quantizer, the sign table, and the formats' host oracle | [kernels/dense-gemm.md](kernels/dense-gemm.md) |
-| `src/w8a8/hint8_gemv*`, `hint8_decode*`, `hint8_w8a16_*`, `hint8_nax_narrow.metal` | The rotation, the decode GEMVs and the narrow GEMMs | [kernels/hint8-decode.md](kernels/hint8-decode.md), [kernels/narrow.md](kernels/narrow.md) |
-| `src/w8a8/hint8_moe*`, `bf16_moe*` | The HINT8 and bf16 MoE kernels | [kernels/hint8-moe.md](kernels/hint8-moe.md) |
-| `src/w8a8/hint8_convert*`, `src/pack/` | The retrofit converters and the `hint8-rf` pack | [kernels/pack.md](kernels/pack.md) |
-| `src/hint4l/` | The HINT4 tables and MoE kernels | [kernels/hint4-moe.md](kernels/hint4-moe.md) |
-| `src/qwen4/` | The hyper-connection, epilogue, per-layer embedding and GDN chunk kernels | [kernels/qwen4.md](kernels/qwen4.md) |
-| `src/attention/`, `src/dit/` | QSA, the NAX prefill attention, the lane decode attention, the packed-KV attention and the DiTs' int8 attention | [kernels/attention.md](kernels/attention.md) |
-| `src/gather/`, `src/decoded_gather/` | The gathered MoE GEMMs | [kernels/gather.md](kernels/gather.md) |
-| `src/qmm/`, `src/linear/` | The affine quantized matmuls and the verify tile | [kernels/qmm.md](kernels/qmm.md) |
-| `src/batched/`, `src/mlx_gemm/`, `src/narrow/` | The bf16 GEMMs | [kernels/bf16-gemms.md](kernels/bf16-gemms.md) |
-| `src/mpp.metal`, `src/mpp_layout.*`, `src/sources.zig` | The shared header of every tensor-op kernel, its layout test, and the embedded Metal texts | repository [README](../README.md#tests) |
 | `src/digests.txt`, `src/digests.zig` | The sha256 of every .metal file and its test | repository [README](../README.md#tests) |
 | `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
 | `src/suite.zig`, `src/tests.zig`, `src/pack_test.zig`, `src/host.zig`, `src/arrays.zig` | The tests as functions, the GPU test root, the MLX-free pack test root, and the CPU references and operands | repository [README](../README.md#tests) |

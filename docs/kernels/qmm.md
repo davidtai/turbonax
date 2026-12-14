@@ -1,6 +1,6 @@
 # Quantized matmuls over MLX affine banks
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Scale layouts](../README.md#scale-layouts) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -36,6 +36,10 @@ operand of one 16 × 32 × 16 multiply-accumulate, with the scale and bias folde
 is the kernel of MTPLX, an open-source MLX project, unchanged ([NOTICE](../../NOTICE)). Eight SIMD groups each take a
 K/8 chunk, dequantize a 16 × 32 tile into threadgroup memory, run a 16 × 32 × 16 `matmul2d` into fp32, and the
 threadgroup adds the 8 partial tiles.
+
+### Worked example
+
+A four-bit affine weight with group size 64 and M = 8 fits the bit, group and row limits of `lane_qmm`. A two-bit weight fails the first check even at the same width. Inspect the two-bit path and its activation grouping before reusing a buffer.
 
 ## Operands and shapes
 

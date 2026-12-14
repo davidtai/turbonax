@@ -1,6 +1,6 @@
 # HINT8 decode GEMVs (1 to 16 rows)
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Decode modes](modes.md#decode-and-token-selection) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -42,6 +42,10 @@ Two kernels put the product on the matrix units with a bf16 × int8 `matmul2d`. 
 row-scaled weights. `gemvW8a16B256PreRotated` (module `hint8_w8a16_b256`) takes `I8-H256-B256F` weights. It runs one
 16 × 32 × 256 op per 256-block, scales each block's result by `ws[g, n]`, and adds the blocks and the K splits in
 threadgroup memory.
+
+### Worked example
+
+For a single token with K = 2,048 and B_BLK = 256, the block scale tensor has eight rows and N columns. If the caller already rotated the input to f32, pass that result to `gemvHint8PreRotated`. Compare against `gemvHint8` on the original input to catch a second rotation.
 
 ## Operands and shapes
 

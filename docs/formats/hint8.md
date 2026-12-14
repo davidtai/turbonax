@@ -1,9 +1,10 @@
 # HINT8 and HINT8-RF: the int8 GEMM formats
 
+[Documentation](../README.md) · [HINT4](hint4.md) · [Scale layouts](../README.md#scale-layouts) · [Dense kernels](../kernels/dense-gemm.md)
+
 This document specifies TurboNAX's int8 GEMM formats and their exact numerics on Apple's M5 matrix units (NAX).
 It is the normative specification. It was `docs/int8-formats.md` until 2026-12-08, and that path now points here.
-"We" are the TurboNAX maintainers. Source: TurboNAX `main` at 563004a. The index of all formats and kernels is
-[docs/README.md](../README.md), and [integer-math.md](../integer-math.md) explains why each rule exists.
+"We" are the TurboNAX maintainers. Source: TurboNAX `main` at 563004a. The [kernel catalog](../kernels/README.md) maps operations to source, and [integer-math.md](../integer-math.md) explains why each rule exists.
 
 ## Summary
 

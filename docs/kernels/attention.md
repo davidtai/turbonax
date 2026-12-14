@@ -1,6 +1,6 @@
 # Attention kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [QSA modes](modes.md#query-sparse-attention) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -37,6 +37,10 @@ The int8 attention of the media DiTs, the diffusion transformers that mlx-serve 
 follows SageAttention. Q is int8 per token, K is smoothed by its per-channel mean and quantized per 32-key block, P is
 quantized against each block's row maximum, and V is int8 per channel. Both products run on the int8 matrix units. It is
 lossy.
+
+### Worked example
+
+For S = 8, the QSA query has 16 heads of width 256. Its index query has four heads of width 128. Check the index scores separately from the value output. A correct ranking alone cannot verify the KV strides or the causal mask.
 
 ## Operands and shapes
 

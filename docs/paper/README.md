@@ -4,7 +4,7 @@
 
 David Tai and collaborators at OpensourceWTF · Updated December 13, 2026
 
-[Summary](#summary) · [Formats](#4-the-formats) · [Inkling 2 Mini](#5-results-on-inkling-2-mini) · [Qwen4](#6-results-on-qwen4-35b-a3b) · [Limitations](#7-what-is-still-open) · [Terms](#terms) · [References](#references)
+[Documentation](../README.md) · [Kernel catalog](../kernels/README.md) · [Summary](#summary) · [Formats](#4-the-formats) · [Inkling 2 Mini](#5-results-on-inkling-2-mini) · [Qwen4](#6-results-on-qwen4-35b-a3b) · [Limitations](#7-what-is-still-open) · [Terms](#terms) · [References](#references)
 
 ## Summary
 

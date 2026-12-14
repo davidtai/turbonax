@@ -1,6 +1,6 @@
 # HINT4 mixture-of-experts kernels
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [HINT4 modes](modes.md#hint4-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -33,6 +33,10 @@ same launch as the HINT4 routed experts.
 The table can sit in constant memory or be copied once into threadgroup memory. `TNX_HINT4_M8_LUT_MODE` picks one of
 four ways to hold the HINT4XL table (`src/hint4l/moe.metal`).
 
+### Worked example
+
+For one 256-weight block, all three formats read 128 code bytes. HINT4M adds four selector bytes, HINT4L eight and HINT4XL sixteen. Check columns 15/16 and 31/32 with distinct selectors. Those boundaries distinguish the two group widths even when every code byte is identical.
+
 ## Operands and shapes
 
 The table gives the shape and type of each operand of the HINT4 MoE kernels.
@@ -61,7 +65,8 @@ the unpacked int8 weights. The unpack kernel must give the host's int8 values ex
 expert path at M 1, 3, 4 and 8, and the paired-M forms. The suite also calls the G16 fast decode, single-expert and rotating activation
 checks, plus the Wave 5B and 5D parity helpers. These checks cover selected shapes. For the newer direct int8
 pipeline, trace [both projection stages](modes.md#following-one-direct-int8-call) and compare codes, scales and final
-outputs separately.
+outputs separately. Use the [stage comparison procedure](modes.md#checking-the-direct-path)
+to isolate the first difference.
 
 ## Entry points
 

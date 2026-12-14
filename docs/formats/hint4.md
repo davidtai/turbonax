@@ -1,5 +1,7 @@
 # HINT4: the 4-bit lookup-table weight formats
 
+[Documentation](../README.md) · [HINT8](hint8.md) · [Expert kernels](../kernels/hint4-moe.md) · [Quantizer](../../tools/quantize/README.md)
+
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a for the format and the kernels, and this repository's
 [`tools/quantize/`](../../tools/quantize/README.md) for the quantizer. "We" are the TurboNAX maintainers.
 

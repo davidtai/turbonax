@@ -1,6 +1,6 @@
 # Dense GEMMs and the int8 quantizer
 
-[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+[Kernel catalog](README.md) · [Scale layouts](../README.md#scale-layouts) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -37,6 +37,10 @@ row count: BM 128 × BN 64 below 8,192 rows, and 64 × 128 from 8,192 rows.
 `quantizeI8` makes the int8 operands. It applies the `H<h>` rotation and the `F` quantizer to a bf16 or f32 operand,
 one row per threadgroup (`src/w8a8/w8a8_quant.metal`). `src/w8a8/rq.metal` holds the same quantizer for `I8-H256-RF`
 as Metal functions (`RQ_HEADER`) that a consumer's own kernels can include.
+
+### Worked example
+
+With M = 32, N = 128 and K = 512, `gemmI8` consumes 32 activation scales and 128 weight scales. If the two 256-wide halves have different scales, use the block path. Test with unequal scales so a single final multiply cannot accidentally pass.
 
 ## Operands and shapes
 
