@@ -135,6 +135,9 @@ test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) matches unfused MLX re
 test "gpu-nax: qwen4/epilogue: Wave 28C solo lazy-commit in-place GDN parity" {
     try nax.qwen4.epilogue.suiteWave28SoloLazyParity();
 }
+test "gpu-nax: qwen4/q4_gemv: row-invariant Q4-G64 GEMV 0-ULP parity across M=1..16" {
+    try nax.qwen4.q4_gemv.suiteParity();
+}
 test "gpu-nax: qsa: QSA score, select, prefill NAX SDPA, decode split-KV parity" {
     try nax.qsa.suiteParity();
 }

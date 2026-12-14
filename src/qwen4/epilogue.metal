@@ -1270,12 +1270,18 @@ if (sgid < uint(TL)) {
 #ifndef SOLO_LAZY
 #define SOLO_LAZY 0
 #endif
+#ifndef SOLO_LAZY_FUSED
+#define SOLO_LAZY_FUSED 0
+#endif
 #if SOLO_LAZY
 static_assert(LAZY_COMMIT == 1 && EPI11_V2 == 1 && INPLACE_STATE == 1 && FUSE_AB == 1 && OUT_I8 == 0 && STATE_OUT == 0, "SOLO_LAZY requires LAZY_COMMIT=1, EPI11_V2=1, INPLACE_STATE=1, FUSE_AB=1, OUT_I8=0, STATE_OUT=0");
 static_assert(!ROW_MAP && !FORK_TREE && !PATH_PACK && !IN_Q8 && !OUT_Q8, "SOLO_LAZY is mutually exclusive with ROW_MAP/FORK_TREE/PATH_PACK/Q8");
 static_assert(N_DV_BLK == 1 || N_DV_BLK == 2 || N_DV_BLK == 4 || N_DV_BLK == 8, "SOLO_LAZY N_DV_BLK must be 1, 2, 4, or 8");
 static_assert((128 % (N_DV_BLK * (TG_SG / 2))) == 0, "SOLO_LAZY 128 must be divisible by N_DV_BLK * (TG_SG / 2)");
 static_assert(((128 / (N_DV_BLK * (TG_SG / 2))) % DV_SLICE) == 0, "SOLO_LAZY rows/SG must be divisible by DV_SLICE");
+#endif
+#if SOLO_LAZY_FUSED
+static_assert(SOLO_LAZY == 1 && N_DV_BLK == 1, "SOLO_LAZY_FUSED requires SOLO_LAZY=1 and N_DV_BLK=1");
 #endif
 #if LAZY_COMMIT
 #if SOLO_LAZY
@@ -1408,7 +1414,7 @@ const device half* state_in_s_b = state_in_s + size_t(s_row) * size_t(HV) * 128u
 #else
 const device StT* state_in_b = state_in + size_t(s_row) * size_t(HV) * 128u * 128u;
 #endif
-#if !SOLO_LAZY
+#if !SOLO_LAZY || SOLO_LAZY_FUSED
 #if LAZY_COMMIT
 const device T* z_buf_b = qkv_b;
 #else
@@ -1455,7 +1461,7 @@ threadgroup float prev_g_smem[PREV_STAGE_MAX][2];
 threadgroup float prev_b_smem[PREV_STAGE_MAX][2];
 #endif
 #if FUSE_AB
-#if EPI11_V2 && !SOLO_LAZY
+#if EPI11_V2 && (!SOLO_LAZY || SOLO_LAZY_FUSED)
 constexpr int N_K_SG = (TL <= 6) ? 8 : ((TL <= 8) ? 4 : 2);
 constexpr int RED_AB_N = (TL <= 6) ? (TL * 8) : 32;
 threadgroup float red_ab[RED_AB_N][4];
@@ -2277,7 +2283,7 @@ if constexpr (TG_SG == 8 || TG_SG == 16) {
         if (sub_lane == 0u) {
 #pragma clang loop unroll(full)
           for (int r = 0; r < DV_H; ++r) {
-#if SOLO_LAZY
+#if SOLO_LAZY && !SOLO_LAZY_FUSED
             y_out[(size_t(t) * size_t(HV) + size_t(hv_idx)) * 128u + size_t(sl_dv_base + uint(r * 2) + sub_half)] = static_cast<T>(out_v[r]);
 #else
             v_smem[t][h_local * 128u + sl_dv_base + uint(r * 2) + sub_half] = static_cast<T>(out_v[r]);
@@ -2770,7 +2776,7 @@ if constexpr (TG_SG == 8 || TG_SG == 16) {
   #endif
 }
 
-#if !SOLO_LAZY
+#if !SOLO_LAZY || SOLO_LAZY_FUSED
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int m = int(sgid); m < TL; m += TG_SG) {
   const uint half_sg = lane >> 4;

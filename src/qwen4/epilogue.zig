@@ -261,8 +261,12 @@ const GdnVerifySoloLazyCfgKey = struct {
     qs: c_int,
     k_dim: c_int,
     is_linear: bool,
+    is_fused: bool,
+    eps_bits: u32,
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
+    nw_dt: mlx.mlx_dtype,
+    rot_dt: mlx.mlx_dtype,
     prev_pt: mlx.mlx_dtype,
     out_pt: mlx.mlx_dtype,
     tg_sg: c_int,
@@ -317,6 +321,7 @@ var gdn_verify_lazy_i8_fork_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_v2_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_verify_lazy_i8_v2_inplace_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_verify_solo_lazy_inplace_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_solo_lazy_fused_inplace_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_q8_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -662,9 +667,31 @@ fn getGdnVerifySoloLazyInplaceKernel() !mlx.mlx_fast_metal_kernel {
         "tnx_gdn_verify_1disp_solo_lazy_inplace",
         &ins,
         &outs,
-        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 0\n#define LAZY_COMMIT 1\n#define EPI11_V2 1\n#define INPLACE_STATE 1\n#define SOLO_LAZY 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 0\n#define LAZY_COMMIT 1\n#define EPI11_V2 1\n#define INPLACE_STATE 1\n#define SOLO_LAZY 1\n#define SOLO_LAZY_FUSED 0\n",
     );
     gdn_verify_solo_lazy_inplace_kernel = k;
+    return k;
+}
+
+fn getGdnVerifySoloLazyFusedInplaceKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (gdn_verify_solo_lazy_fused_inplace_kernel) |k| return k;
+    const ins = [_][*:0]const u8{
+        "qkv", "x_in", "w_ab", "state_in",
+        "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path",
+        "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "parents", "state_dep",
+    };
+    const outs = [_][*:0]const u8{
+        "x_rot", "pk", "pv", "pg", "conv_in", "state_sync",
+    };
+    const k = try buildKernel(
+        "tnx_gdn_verify_1disp_solo_lazy_fused_inplace",
+        &ins,
+        &outs,
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 0\n#define LAZY_COMMIT 1\n#define EPI11_V2 1\n#define INPLACE_STATE 1\n#define SOLO_LAZY 1\n#define SOLO_LAZY_FUSED 1\n",
+    );
+    gdn_verify_solo_lazy_fused_inplace_kernel = k;
     return k;
 }
 
@@ -3974,6 +4001,14 @@ pub const GdnVerifyTreeSoloLazyOut = struct {
     }
 };
 
+pub fn soloLazyFusedEnabled() bool {
+    if (std.c.getenv("TNX_GDN_SOLO_LAZY_FUSED")) |raw| {
+        const val = std.mem.span(raw);
+        return std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+    }
+    return false;
+}
+
 /// Solo `B=1` fused lazy-commit in-place GDN verify (`EPI_MODE == 11`, `SOLO_LAZY == 1`, `EPI11_V2 == 1`,
 /// `INPLACE_STATE == 1`, `FUSE_AB == 1`, `OUT_I8 == 0`):
 /// reads `prev_ssm_state [1, hv, dv, dk]` (BF16/F16) ONCE, replays `prev_path[1..prev_path[0]]` in registers,
@@ -3982,6 +4017,8 @@ pub const GdnVerifyTreeSoloLazyOut = struct {
 /// verify (`t_len in 1..16`, `is_linear = true/false`), emits 2D `x_rot [t_len, hv * dv]` matching
 /// `gdnVerifyTreeSingleDispatch` 1:1, fixed-capacity (`MAX_TL = 16`) prework `(k, v, gb, conv_input)`,
 /// and `[1] u32` `state_sync` fence token.
+/// When `TNX_GDN_SOLO_LAZY_FUSED=1` (opt-in, default 0), launches `N_DV_BLK=1, TG_SG=16` with in-TG
+/// RMSNorm+Gate+FWHT256 + `EPI11_V2` pair-lane `w_ab` scan in ONE single Metal dispatch (zero `gdnNormGateRot`).
 pub fn gdnVerifyTreeSoloLazyInplace(
     j_all: mlx.mlx_array, // [1, T, qs] or [T, qs] bf16/f16 (qkv at 0..C, z at C..C+hv*dv)
     x_in: mlx.mlx_array, // [1, T, K] or [T, K] bf16/f16
@@ -4007,6 +4044,66 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     dv: c_int,
     t_len: c_int,
     is_linear: bool,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeSoloLazyOut {
+    return gdnVerifyTreeSoloLazyInplaceMode(
+        j_all,
+        x_in,
+        w_ab,
+        prev_ssm_state,
+        prev_pk,
+        prev_pv,
+        prev_pg,
+        prev_conv_in,
+        prev_path,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        tree_table_opt,
+        norm_w,
+        prev_state_dep_opt,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        t_len,
+        is_linear,
+        soloLazyFusedEnabled(),
+        rot_dt,
+        s,
+    );
+}
+
+fn gdnVerifyTreeSoloLazyInplaceMode(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    tree_table_opt: ?mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    prev_state_dep_opt: ?mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    t_len: c_int,
+    is_linear: bool,
+    is_fused: bool,
     rot_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !GdnVerifyTreeSoloLazyOut {
@@ -4096,8 +4193,9 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
 
     const tg_sg: c_int = 16;
-    const n_dv_blk: c_int = 4;
+    const n_dv_blk: c_int = if (is_fused) 1 else 4;
     const dv_slice: c_int = if (is_linear) 4 else 2;
+    const eps_bits: u32 = @bitCast(eps);
 
     var qs_sq = mlx.mlx_array{ .ctx = null };
     defer if (qs_sq.ctx != null) {
@@ -4122,7 +4220,7 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     const dep_arr = prev_state_dep_opt orelse getDummySyncU32Arr();
 
     const gt = gateDtype(dt, st_dt);
-    const kern = try getGdnVerifySoloLazyInplaceKernel();
+    const kern = if (is_fused) try getGdnVerifySoloLazyFusedInplaceKernel() else try getGdnVerifySoloLazyInplaceKernel();
     const key = GdnVerifySoloLazyCfgKey{
         .hk = hk,
         .hv = hv,
@@ -4132,8 +4230,12 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         .qs = qs,
         .k_dim = k_dim,
         .is_linear = is_linear,
+        .is_fused = is_fused,
+        .eps_bits = if (is_fused) eps_bits else 0,
         .dt = dt,
         .st = st_dt,
+        .nw_dt = if (is_fused) nw_dt else dt,
+        .rot_dt = if (is_fused) rot_dt else dt,
         .prev_pt = prev_pt,
         .out_pt = out_pt,
         .tg_sg = tg_sg,
@@ -4147,7 +4249,11 @@ pub fn gdnVerifyTreeSoloLazyInplace(
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             _ = std.c.pthread_mutex_unlock(&g_epi_mu);
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, t_len, hv, dv }, 4, dt));
+        if (is_fused) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv * dv }, 2, rot_dt));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, t_len, hv, dv }, 4, dt));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hk, dk }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hv, dv }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, SOLO_LAZY_MAX_TL, hv, 2 }, 4, .float32));
@@ -4160,6 +4266,13 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PrevPT", prev_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutPT", out_pt));
+        if (is_fused) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Z_OFF", c_dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Z_STRIDE", qs));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
+        }
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },
@@ -4181,20 +4294,22 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     };
     _ = std.c.pthread_mutex_unlock(&g_epi_mu);
 
-    const ins = [_]mlx.mlx_array{
+    const ins_fused = [_]mlx.mlx_array{
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path,
+        conv_w, a_log, dt_bias, qs_0d, ks_0d, norm_w, parents_arr, dep_arr,
+    };
+    const ins_split = [_]mlx.mlx_array{
         j_all, x_in, w_ab, prev_ssm_state,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path,
         conv_w, a_log, dt_bias, qs_0d, ks_0d, parents_arr, dep_arr,
     };
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const ins_slice: []const mlx.mlx_array = if (is_fused) &ins_fused else &ins_split;
+    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-
-    var y_out = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y_out);
-    try mlx.check(mlx.mlx_vector_array_get(&y_out, ov, 0));
 
     var out = GdnVerifyTreeSoloLazyOut{
         .x_rot = .{ .ctx = null },
@@ -4206,7 +4321,15 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         .state_sync = .{ .ctx = null },
     };
     errdefer out.deinit();
-    out.x_rot = try gdnNormGateRot(y_out, j_all, c_dim, qs, norm_w, eps, hv, dv, t_len, rot_dt, s);
+    if (is_fused) {
+        out.x_rot = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.x_rot, ov, 0));
+    } else {
+        var y_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_out);
+        try mlx.check(mlx.mlx_vector_array_get(&y_out, ov, 0));
+        out.x_rot = try gdnNormGateRot(y_out, j_all, c_dim, qs, norm_w, eps, hv, dv, t_len, rot_dt, s);
+    }
     try mlx.check(mlx.mlx_vector_array_get(&out.k, ov, 1));
     try mlx.check(mlx.mlx_vector_array_get(&out.v, ov, 2));
     try mlx.check(mlx.mlx_vector_array_get(&out.gb, ov, 3));
@@ -9401,6 +9524,7 @@ fn runSoloLazySequence(
     dv: c_int,
     k_dim: c_int,
     rounds: []const SoloLazyRoundSpec,
+    is_fused: bool,
     seed: u64,
     s: mlx.mlx_stream,
 ) !struct { worst_xr_max: f32, worst_xr_cos: f64, worst_st_max: f32, worst_st_cos: f64 } {
@@ -9557,18 +9681,18 @@ fn runSoloLazySequence(
         defer ref_out.deinit();
 
         // Candidate Track A & Track B (repeat gate)
-        var out_a = try gdnVerifyTreeSoloLazyInplace(
+        var out_a = try gdnVerifyTreeSoloLazyInplaceMode(
             j_arr, x_arr, wab_arr, ssm_a, pk_a, pv_a, pg_a, ci_a, prev_path_arr,
             cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr,
             if (rd.is_linear) null else tab_arr, nw_arr, dep_a,
-            1e-6, hk, hv, dk, dv, w_i, rd.is_linear, .bfloat16, s,
+            1e-6, hk, hv, dk, dv, w_i, rd.is_linear, is_fused, .bfloat16, s,
         );
         defer out_a.deinit();
-        var out_b = try gdnVerifyTreeSoloLazyInplace(
+        var out_b = try gdnVerifyTreeSoloLazyInplaceMode(
             j_arr, x_arr, wab_arr, ssm_b, pk_b, pv_b, pg_b, ci_b, prev_path_arr,
             cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr,
             if (rd.is_linear) null else tab_arr, nw_arr, dep_b,
-            1e-6, hk, hv, dk, dv, w_i, rd.is_linear, .bfloat16, s,
+            1e-6, hk, hv, dk, dv, w_i, rd.is_linear, is_fused, .bfloat16, s,
         );
         defer out_b.deinit();
 
@@ -9645,18 +9769,27 @@ fn runSoloLazySequence(
         defer alloc.free(chk_b);
 
         inline for (.{
-            .{ ref_out.k, out_a.k, out_b.k, k_valid },
-            .{ ref_out.v, out_a.v, out_b.v, v_valid },
-            .{ ref_out.gb, out_a.gb, out_b.gb, g_valid },
-            .{ ref_out.conv_input, out_a.conv_input, out_b.conv_input, ci_valid },
+            .{ ref_out.k, out_a.k, out_b.k, k_valid, false },
+            .{ ref_out.v, out_a.v, out_b.v, v_valid, false },
+            .{ ref_out.gb, out_a.gb, out_b.gb, g_valid, true },
+            .{ ref_out.conv_input, out_a.conv_input, out_b.conv_input, ci_valid, false },
         }) |tup| {
             const n_el = tup[3];
+            const is_gb = tup[4];
             try evalArrayF32(tup[0], n_el, chk_ref[0..n_el], s);
             try evalArrayF32(tup[1], n_el, chk_a[0..n_el], s);
             try evalArrayF32(tup[2], n_el, chk_b[0..n_el], s);
-            for (chk_ref[0..n_el], chk_a[0..n_el], chk_b[0..n_el]) |vr, va, vb| {
-                if (@as(u32, @bitCast(vr)) != @as(u32, @bitCast(va)) or @as(u32, @bitCast(va)) != @as(u32, @bitCast(vb))) {
-                    return error.ParityTestFailed;
+            for (chk_a[0..n_el], chk_b[0..n_el]) |va, vb| {
+                if (@as(u32, @bitCast(va)) != @as(u32, @bitCast(vb))) return error.ParityTestFailed;
+            }
+            if (is_gb and is_fused and w_i <= 6) {
+                // EPI11_V2 pair-lane w_ab scan uses contiguous-k reduction order for TL <= 6:
+                // strictly 0-ULP on repeat (checked above) and within BF16 rounding vs non-V2 1-disp.
+                const gb_m = checkSoloLazyDiffMetrics(chk_ref[0..n_el], chk_a[0..n_el]);
+                if (!(gb_m.max_abs <= 1e-3 and gb_m.cos >= 0.99999)) return error.ParityTestFailed;
+            } else {
+                for (chk_ref[0..n_el], chk_a[0..n_el]) |vr, va| {
+                    if (@as(u32, @bitCast(vr)) != @as(u32, @bitCast(va))) return error.ParityTestFailed;
                 }
             }
         }
@@ -9759,7 +9892,8 @@ pub fn runWave28SoloLazyGdnParity(s: mlx.mlx_stream) !void {
         .{ .parents = &lin15, .is_linear = true, .accept_path = &[_]i32{ 0, 1 } },
         .{ .parents = &lin4, .is_linear = true, .accept_path = &[_]i32{} },
     };
-    const m1 = try runSoloLazySequence(16, 32, 128, 128, 2048, &q4_rounds, 0x28C_5010, s);
+    const m1 = try runSoloLazySequence(16, 32, 128, 128, 2048, &q4_rounds, false, 0x28C_5010, s);
+    const m1_f = try runSoloLazySequence(16, 32, 128, 128, 2048, &q4_rounds, true, 0x28C_5010, s);
 
     const lin16 = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
     const tree16 = [_]i32{ -1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 5, 11, 12, 11, 14 };
@@ -9767,11 +9901,12 @@ pub fn runWave28SoloLazyGdnParity(s: mlx.mlx_stream) !void {
         .{ .parents = &lin16, .is_linear = true, .accept_path = &[_]i32{ 0, 1, 2, 3, 4, 5 } },
         .{ .parents = &tree16, .is_linear = false, .accept_path = &[_]i32{} },
     };
-    const m2 = try runSoloLazySequence(4, 4, 128, 128, 512, &grp1_rounds, 0x28C_6101, s);
+    const m2 = try runSoloLazySequence(4, 4, 128, 128, 512, &grp1_rounds, false, 0x28C_6101, s);
+    const m2_f = try runSoloLazySequence(4, 4, 128, 128, 512, &grp1_rounds, true, 0x28C_6101, s);
 
     std.debug.print(
-        "gpu-nax epilogue: wave28c solo lazy-commit in-place GDN parity (Q4 6-rd W=5,8,12t,15t,15,4 prev_L=0,3,5,5,10,2: xr_max={e:.2} xr_cos={d:.7} st_max={e:.2} st_cos={d:.7} | GRP1 TL=16 prev_L=6: xr_max={e:.2} st_max={e:.2} | prework+conv+repeat 0-ULP) -> ok\n",
-        .{ m1.worst_xr_max, m1.worst_xr_cos, m1.worst_st_max, m1.worst_st_cos, m2.worst_xr_max, m2.worst_st_max },
+        "gpu-nax epilogue: wave28c/29c solo lazy-commit in-place GDN parity (split N_DV_BLK=4 Q4 xr_max={e:.2} st_max={e:.2} GRP1 xr_max={e:.2} | fused N_DV_BLK=1 Q4 xr_max={e:.2} xr_cos={d:.7} st_max={e:.2} GRP1 xr_max={e:.2} | prework+conv+repeat 0-ULP) -> ok\n",
+        .{ m1.worst_xr_max, m1.worst_st_max, m2.worst_xr_max, m1_f.worst_xr_max, m1_f.worst_xr_cos, m1_f.worst_st_max, m2_f.worst_xr_max },
     );
 }
 
