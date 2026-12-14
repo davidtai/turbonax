@@ -319,117 +319,34 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
 // OUT[tok, col] = T(sum_{k=0..TOPK-1} Y_PAIRS[row_idx, col] + SHARED[tok, col] * sigmoid(GATE[tok])).
 // When USE_INV_PAIR != 0, row_idx = INV_PAIR[tok * TOPK + k] (for coalesced y2_sorted).
 // Grid: (ceil((K_OUT / 4) / tg_x) * tg_x, M_ROWS, 1), TG: (min(256, K_OUT / 4), 1, 1).
-// Wave 19B: 128-bit uint4 (8 bf16/f16 elems/lane) gathers/stores when K_OUT % 8 == 0, with
-// INV_PAIR[tok * TOPK + 0..TOPK-1] hoisted before the vector loop (0-ULP identical FP32 k=0..TOPK-1 order).
 #ifndef USE_INV_PAIR
 #define USE_INV_PAIR 0
 #endif
 static_assert((K_OUT % 4) == 0, "K_OUT must be divisible by 4");
+const uint c4 = thread_position_in_grid.x;
 const uint tok = thread_position_in_grid.y;
 if (tok >= uint(SHARED_shape[0])) return;
 
-if constexpr ((K_OUT % 8) == 0) {
-  const uint c8 = thread_position_in_grid.x;
-  const uint lane = thread_index_in_simdgroup;
-  if ((c8 - lane) * 8u >= uint(K_OUT)) return;
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[tok])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+if (c4 * 4u >= uint(K_OUT)) return;
 
-  const float sg_lane0 = (lane == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[tok])))) : 0.0f;
-  const float sg = simd_broadcast(sg_lane0, 0);
-  if (c8 * 8u >= uint(K_OUT)) return;
-
-  float4 acc0 = float4(0.0f);
-  float4 acc1 = float4(0.0f);
-  const size_t col8 = size_t(c8) * 8u;
+float4 acc = float4(0.0f);
+const size_t col4 = size_t(c4) * 4u;
 #if USE_INV_PAIR != 0
-  const uint pair_base = tok * uint(TOPK);
-  if constexpr (TOPK <= 8) {
-    uint row_idx[8];
-    #pragma clang loop unroll(full)
-    for (int k = 0; k < TOPK; ++k) {
-      row_idx[k] = INV_PAIR[pair_base + uint(k)];
-    }
-    #pragma clang loop unroll(full)
-    for (int k = 0; k < TOPK; ++k) {
-      const device IN_T* yp = Y_PAIRS + size_t(row_idx[k]) * size_t(K_OUT) + col8;
-      if constexpr (sizeof(IN_T) == 2) {
-        const uint4 v = *(const device uint4*)yp;
-        acc0 += float4(as_type<vec<IN_T, 4>>(v.xy));
-        acc1 += float4(as_type<vec<IN_T, 4>>(v.zw));
-      } else {
-        acc0 += float4(*(const device vec<IN_T, 4>*)(yp));
-        acc1 += float4(*(const device vec<IN_T, 4>*)(yp + 4));
-      }
-    }
-  } else {
-    for (int k = 0; k < TOPK; ++k) {
-      const uint row_idx = INV_PAIR[pair_base + uint(k)];
-      const device IN_T* yp = Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col8;
-      if constexpr (sizeof(IN_T) == 2) {
-        const uint4 v = *(const device uint4*)yp;
-        acc0 += float4(as_type<vec<IN_T, 4>>(v.xy));
-        acc1 += float4(as_type<vec<IN_T, 4>>(v.zw));
-      } else {
-        acc0 += float4(*(const device vec<IN_T, 4>*)(yp));
-        acc1 += float4(*(const device vec<IN_T, 4>*)(yp + 4));
-      }
-    }
-  }
-#else
-  const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col8;
-  for (int k = 0; k < TOPK; ++k) {
-    const device IN_T* yp = Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT);
-    if constexpr (sizeof(IN_T) == 2) {
-      const uint4 v = *(const device uint4*)yp;
-      acc0 += float4(as_type<vec<IN_T, 4>>(v.xy));
-      acc1 += float4(as_type<vec<IN_T, 4>>(v.zw));
-    } else {
-      acc0 += float4(*(const device vec<IN_T, 4>*)(yp));
-      acc1 += float4(*(const device vec<IN_T, 4>*)(yp + 4));
-    }
-  }
-#endif
-  const device SH_T* shp = SHARED + size_t(tok) * size_t(K_OUT) + col8;
-  float4 sh0, sh1;
-  if constexpr (sizeof(SH_T) == 2) {
-    const uint4 sv = *(const device uint4*)shp;
-    sh0 = float4(as_type<vec<SH_T, 4>>(sv.xy));
-    sh1 = float4(as_type<vec<SH_T, 4>>(sv.zw));
-  } else {
-    sh0 = float4(*(const device vec<SH_T, 4>*)(shp));
-    sh1 = float4(*(const device vec<SH_T, 4>*)(shp + 4));
-  }
-  const vec<T, 4> o0 = vec<T, 4>(metal::fma(sh0, float4(sg), acc0));
-  const vec<T, 4> o1 = vec<T, 4>(metal::fma(sh1, float4(sg), acc1));
-  device T* outp = OUT + size_t(tok) * size_t(K_OUT) + col8;
-  if constexpr (sizeof(T) == 2) {
-    *(device uint4*)outp = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
-  } else {
-    *(device vec<T, 4>*)(outp) = o0;
-    *(device vec<T, 4>*)(outp + 4) = o1;
-  }
-} else {
-  const uint c4 = thread_position_in_grid.x;
-  const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[tok])))) : 0.0f;
-  const float sg = simd_broadcast(sg_lane0, 0);
-  if (c4 * 4u >= uint(K_OUT)) return;
-
-  float4 acc = float4(0.0f);
-  const size_t col4 = size_t(c4) * 4u;
-#if USE_INV_PAIR != 0
-  const uint pair_base = tok * uint(TOPK);
-  for (int k = 0; k < TOPK; ++k) {
-    const uint row_idx = INV_PAIR[pair_base + uint(k)];
-    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
-  }
-#else
-  const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
-  for (int k = 0; k < TOPK; ++k) {
-    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
-  }
-#endif
-  const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
-  *(device vec<T, 4>*)(OUT + size_t(tok) * size_t(K_OUT) + col4) = vec<T, 4>(metal::fma(sh, float4(sg), acc));
+const uint pair_base = tok * uint(TOPK);
+for (int k = 0; k < TOPK; ++k) {
+  const uint row_idx = INV_PAIR[pair_base + uint(k)];
+  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
 }
+#else
+const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
+for (int k = 0; k < TOPK; ++k) {
+  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
+}
+#endif
+const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
+*(device vec<T, 4>*)(OUT + size_t(tok) * size_t(K_OUT) + col4) = vec<T, 4>(metal::fma(sh, float4(sg), acc));
 
 #endif
 
