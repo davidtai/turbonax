@@ -472,16 +472,14 @@ const DecodeSource = struct {
     }
 };
 
-// Only the independent decode arms (default ON; opt out with `TNX_QSA_DECODE_SOURCE=0`,
-// verbose logging with `TNX_QSA_DECODE_SOURCE=2`). Keep the header prologue and final
-// #endif in both strings, with the original defines and body unchanged.
+// Only the independent decode arms (opt-in via `TNX_QSA_DECODE_SOURCE=1`,
+// verbose logging with `TNX_QSA_DECODE_SOURCE=2`; default OFF). Keep the header prologue
+// and final #endif in both strings, with the original defines and body unchanged.
 fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
-    var verbose = false;
-    if (std.c.getenv("TNX_QSA_DECODE_SOURCE")) |enabled| {
-        const val = std.mem.span(enabled);
-        if (std.mem.eql(u8, val, "0")) return null;
-        verbose = std.mem.eql(u8, val, "2");
-    }
+    const enabled = std.c.getenv("TNX_QSA_DECODE_SOURCE") orelse return null;
+    const val_flag = std.mem.span(enabled);
+    if (!std.mem.eql(u8, val_flag, "1") and !std.mem.eql(u8, val_flag, "2")) return null;
+    const verbose = std.mem.eql(u8, val_flag, "2");
     const body = std.mem.span(src);
     const header = std.mem.span(hdr);
     if (!std.mem.endsWith(u8, body, QSA_METAL_SRC) or !std.mem.endsWith(u8, header, QSA_METAL_SRC)) return null;
@@ -5059,7 +5057,7 @@ pub fn qsaGatherSdpaDecode(
         mlx.mlx_array_dtype(k) == .bfloat16 and mlx.mlx_array_dtype(v) == .bfloat16 and
         mlx.mlx_array_dtype(blocks) == .int32;
 
-    if (!gpu_ok or seq_len > 16) {
+    if (!gpu_ok or seq_len > 8) {
         const k_sl = try sliceKvTo(k, kv, s);
         defer _ = mlx.mlx_array_free(k_sl);
         const v_sl = try sliceKvTo(v, kv, s);
@@ -5333,7 +5331,7 @@ pub fn qsaGatherSdpaTreeExact(
     const tree_mode_u8: u8 = @intFromBool(anc_mask != null);
     const use_tree_dec = qsaTreeDecodeEnabled() and
         mlx.streamIsGpu(s) and
-        seq_len <= 16 and
+        seq_len <= 8 and
         gqa <= 32 and
         q_dt == .bfloat16 and
         mlx.mlx_array_dtype(new_k) == .bfloat16 and

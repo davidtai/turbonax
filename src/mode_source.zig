@@ -1,15 +1,13 @@
 //! MLX copies a custom kernel's source at each apply. At kernel creation,
-//! trim inactive members of these three known mode chains (default ON; opt out
-//! with `TNX_MODE_SOURCE=0`, verbose logging with `TNX_MODE_SOURCE=2`). Retain
-//! the common prologue and the final arm through EOF (including all enclosing directives).
+//! opt-in trim inactive members of these three known mode chains (`TNX_MODE_SOURCE=1`
+//! to enable, `=2` for verbose logging; default OFF to preserve shared Metal libs).
+//! Retain the common prologue and the final arm through EOF (including all enclosing directives).
 const std = @import("std");
 
 pub fn forKernel(src: [:0]const u8, header: [*:0]const u8, comptime key: []const u8, comptime last: []const u8) ?[:0]u8 {
-    var verbose = false;
-    if (std.c.getenv("TNX_MODE_SOURCE")) |flag| {
-        if (flag[0] == '0') return null;
-        verbose = (flag[0] == '2');
-    }
+    const flag = std.c.getenv("TNX_MODE_SOURCE") orelse return null;
+    if (flag[0] != '1' and flag[0] != '2') return null;
+    const verbose = (flag[0] == '2');
     const body = select(src, std.mem.span(header), key, last) orelse return null;
     if (verbose) std.debug.print("[MODE_SOURCE] {s} {d} -> {d}\n", .{ key, src.len, body.len });
     return body;
