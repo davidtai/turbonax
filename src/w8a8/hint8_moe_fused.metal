@@ -437,13 +437,19 @@ if (c4 * 4u >= uint(K_OUT)) return;
 
 float4 acc = float4(0.0f);
 const size_t col4 = size_t(c4) * 4u;
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & (sizeof(vec<IN_T, 4>) - 1ul)) == 0ul;
 #if USE_INV_PAIR != 0
 const uint pair_base = tok * uint(TOPK);
 {
   #pragma clang fp reassociate(off)
   for (int k = 0; k < TOPK; ++k) {
     const uint row_idx = INV_PAIR[pair_base + uint(k)];
-    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
+    const device IN_T* yp_ptr = Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4;
+    if (yp_aligned) {
+      acc += float4(*(const device vec<IN_T, 4>*)(yp_ptr));
+    } else {
+      acc += float4(float(yp_ptr[0]), float(yp_ptr[1]), float(yp_ptr[2]), float(yp_ptr[3]));
+    }
   }
 }
 #else
@@ -451,12 +457,30 @@ const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
 {
   #pragma clang fp reassociate(off)
   for (int k = 0; k < TOPK; ++k) {
-    acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
+    const device IN_T* yp_ptr = Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT);
+    if (yp_aligned) {
+      acc += float4(*(const device vec<IN_T, 4>*)(yp_ptr));
+    } else {
+      acc += float4(float(yp_ptr[0]), float(yp_ptr[1]), float(yp_ptr[2]), float(yp_ptr[3]));
+    }
   }
 }
 #endif
-const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
-*(device vec<T, 4>*)(OUT + size_t(tok) * size_t(K_OUT) + col4) = vec<T, 4>(metal::fma(sh, float4(sg), acc));
+const size_t tok_off = size_t(tok) * size_t(K_OUT) + col4;
+const device SH_T* sh_ptr = SHARED + tok_off;
+const float4 sh = ((reinterpret_cast<ulong>(sh_ptr) & (sizeof(vec<SH_T, 4>) - 1ul)) == 0ul)
+    ? float4(*(const device vec<SH_T, 4>*)(sh_ptr))
+    : float4(float(sh_ptr[0]), float(sh_ptr[1]), float(sh_ptr[2]), float(sh_ptr[3]));
+const vec<T, 4> out_v = vec<T, 4>(metal::fma(sh, float4(sg), acc));
+device T* out_ptr = OUT + tok_off;
+if ((reinterpret_cast<ulong>(out_ptr) & (sizeof(vec<T, 4>) - 1ul)) == 0ul) {
+  *(device vec<T, 4>*)(out_ptr) = out_v;
+} else {
+  out_ptr[0] = out_v[0];
+  out_ptr[1] = out_v[1];
+  out_ptr[2] = out_v[2];
+  out_ptr[3] = out_v[3];
+}
 #endif
 
 #endif

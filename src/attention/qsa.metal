@@ -814,7 +814,14 @@ if (vb <= TGN * ITEMS_PER_THR) {
       }
     }
 
-    const OrdT thresh_ord = OrdT(T_thresh);
+    OrdT thresh_ord = OrdT(T_thresh);
+#if QSA_SELECT_BATCH != 0
+    const OrdT neg_inf_ord = to_ord(static_cast<T>(-INFINITY));
+    if (thresh_ord <= neg_inf_ord) {
+      thresh_ord = neg_inf_ord;
+      need_eq = 0u;
+    }
+#endif
     uint gt_mask = 0u;
     uint eq_mask = 0u;
     if (thr_active) {
@@ -833,6 +840,7 @@ if (vb <= TGN * ITEMS_PER_THR) {
     const uint2 scan = tnx_qsa_scan_packed(tg, te, lane, sg, NSIMD, sgs[0]);
     uint gb = scan.x & 0xffffu;
     uint eb = scan.x >> 16;
+    const uint tot_gt = scan.y & 0xffffu;
 #else
     const uint pg = metal::simd_prefix_exclusive_sum(tg);
     const uint pe = metal::simd_prefix_exclusive_sum(te);
@@ -846,6 +854,7 @@ if (vb <= TGN * ITEMS_PER_THR) {
     const uint pb = metal::simd_prefix_exclusive_sum(b);
     uint gb = metal::simd_shuffle(pa, sg) + pg;
     uint eb = metal::simd_shuffle(pb, sg) + pe;
+    const uint tot_gt = metal::simd_sum(a);
 #endif
     uint sel_mask = gt_mask | ((eb < need_eq) ? eq_mask : 0u);
     while (sel_mask != 0u) {
@@ -864,6 +873,13 @@ if (vb <= TGN * ITEMS_PER_THR) {
         eb += 1u;
       }
     }
+#if QSA_SELECT_BATCH != 0
+    if (need_eq == 0u) {
+      for (uint i = tot_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+    }
+#else
+    (void)tot_gt;
+#endif
   } else {
   uint u_cache[ITEMS_PER_THR];
   #pragma clang loop unroll(full)
@@ -985,6 +1001,13 @@ if (vb <= TGN * ITEMS_PER_THR) {
       break;
     }
   }
+#if QSA_SELECT_BATCH != 0
+  const uint neg_inf_ord = tnx_qsa_ord_val<T>(static_cast<T>(-INFINITY));
+  if (T_thresh <= neg_inf_ord) {
+    T_thresh = neg_inf_ord;
+    need_eq = 0u;
+  }
+#endif
 
   uint gtf[V4_PASSES];
   uint eq_f[V4_PASSES];
@@ -1076,6 +1099,11 @@ if (vb <= TGN * ITEMS_PER_THR) {
     run_eq += tot_e;
     if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
   }
+#if QSA_SELECT_BATCH != 0
+  if (need_eq == 0u) {
+    for (uint i = run_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+  }
+#endif
   }
 } else {
 #endif
@@ -1216,6 +1244,13 @@ for (uint lv = 0u; lv < NLEV; ++lv) {
     break;
   }
 }
+#if (QSA_KERNEL == 2) && (QSA_SELECT_BATCH != 0)
+const uint neg_inf_ord = tnx_qsa_ord_val<T>(static_cast<T>(-INFINITY));
+if (T_thresh <= neg_inf_ord) {
+  T_thresh = neg_inf_ord;
+  need_eq = 0u;
+}
+#endif
 
 uint run_gt = 0u;
 uint run_eq = 0u;
@@ -1342,6 +1377,11 @@ for (uint base = SEL_LO; base < SEL_HI; base += TGN * 4u, ++iter_s) {
   run_eq += tot_e;
   if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
 }
+#if (QSA_KERNEL == 2) && (QSA_SELECT_BATCH != 0)
+if (need_eq == 0u) {
+  for (uint i = run_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+}
+#endif
 
 #if QSA_KERNEL == 2
 }

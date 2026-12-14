@@ -3461,15 +3461,13 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
     const use_inplace = inplace_req and (st_dt == .bfloat16 or st_dt == .float16);
     if (use_inplace) {
-        if (mlx.arrayStridesIfAvailable(prev_ssm_state) == null) {
-            try mlx.check(mlx.mlx_array_eval(prev_ssm_state));
-        }
-        const st_str = mlx.arrayStridesIfAvailable(prev_ssm_state) orelse return error.TurboNaxBadShape;
-        const exp2: usize = @intCast(dk);
-        const exp1: usize = @as(usize, @intCast(dv)) * exp2;
-        const exp0: usize = @as(usize, @intCast(hv)) * exp1;
-        if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or (state_cap > 1 and st_str[0] != exp0)) {
-            return error.TurboNaxBadShape;
+        if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
+            const exp2: usize = @intCast(dk);
+            const exp1: usize = @as(usize, @intCast(dv)) * exp2;
+            const exp0: usize = @as(usize, @intCast(hv)) * exp1;
+            if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or (state_cap > 1 and st_str[0] != exp0)) {
+                return error.TurboNaxBadShape;
+            }
         }
     }
     const epi11_v2 = (gdnEpi11V2Enabled() or use_inplace) and (st_dt == .bfloat16 or st_dt == .float16);
@@ -4080,14 +4078,12 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     }
     const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
     if (st_dt != .bfloat16 and st_dt != .float16) return error.TurboNaxBadShape;
-    if (mlx.arrayStridesIfAvailable(prev_ssm_state) == null) {
-        try mlx.check(mlx.mlx_array_eval(prev_ssm_state));
-    }
-    const st_str = mlx.arrayStridesIfAvailable(prev_ssm_state) orelse return error.TurboNaxBadShape;
-    const exp2: usize = @intCast(dk);
-    const exp1: usize = @as(usize, @intCast(dv)) * exp2;
-    if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1) {
-        return error.TurboNaxBadShape;
+    if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
+        const exp2: usize = @intCast(dk);
+        const exp1: usize = @as(usize, @intCast(dv)) * exp2;
+        if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1) {
+            return error.TurboNaxBadShape;
+        }
     }
     const prev_pt = mlx.mlx_array_dtype(prev_pk);
     if ((prev_pt != .float32 and prev_pt != dt) or mlx.mlx_array_dtype(prev_pv) != prev_pt or mlx.mlx_array_dtype(prev_pg) != .float32) {
