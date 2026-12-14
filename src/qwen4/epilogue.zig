@@ -195,6 +195,10 @@ const GdnVerifyLazyI8CfgKey = struct {
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
+    prev_pt: mlx.mlx_dtype,
+    out_pt: mlx.mlx_dtype,
+    tg_sg: c_int,
+    dv_slice: c_int,
 };
 const GdnVerifyLazyI8Q8CfgKey = struct {
     hk: c_int,
@@ -212,6 +216,10 @@ const GdnVerifyLazyI8Q8CfgKey = struct {
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
+    prev_pt: mlx.mlx_dtype,
+    out_pt: mlx.mlx_dtype,
+    tg_sg: c_int,
+    dv_slice: c_int,
 };
 const GdnCommitBatchCfgKey = struct {
     hk: c_int,
@@ -222,6 +230,7 @@ const GdnCommitBatchCfgKey = struct {
     mode: u8,
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
+    pt: mlx.mlx_dtype,
 };
 var g_gdn_epi_cfgs: std.AutoHashMapUnmanaged(GdnEpiCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_epi_quant_cfgs: std.AutoHashMapUnmanaged(GdnEpiQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -2925,6 +2934,30 @@ pub const GdnVerifyTreeLazyI8Out = struct {
     }
 };
 
+/// Returns the opt-in `EPI_MODE == 11` (`LAZY_COMMIT == 1`) 256-thread (8-SG) `DV_SLICE` size from `TNX_GDN_LAZY_TG256`:
+/// `0` = OFF (default 1024-thread / 32-SG), `4` (`=1`/`=true`/`=4`), `2` (`=2`), or `8` (`=8`).
+pub fn gdnLazyTg256Slice() c_int {
+    if (std.c.getenv("TNX_GDN_LAZY_TG256")) |raw| {
+        const val_s = std.mem.span(raw);
+        if (std.mem.eql(u8, val_s, "1") or std.mem.eql(u8, val_s, "true") or std.mem.eql(u8, val_s, "4")) return 4;
+        if (std.mem.eql(u8, val_s, "2")) return 2;
+        if (std.mem.eql(u8, val_s, "8")) return 8;
+        if (std.mem.eql(u8, val_s, "0") or std.mem.eql(u8, val_s, "false")) return 0;
+    }
+    return 0;
+}
+
+/// Returns whether `EPI_MODE == 11` (`LAZY_COMMIT == 1`) emits `pk`/`pv` prework buffers in `dt` (`bfloat16`/`float16`)
+/// instead of `float32` (`TNX_GDN_PREWORK_BF16=1`, default OFF; 0-ULP bit-exact since both `pk` and `pv` are already `T`).
+pub fn gdnPreworkBf16Enabled() bool {
+    if (std.c.getenv("TNX_GDN_PREWORK_BF16")) |raw| {
+        const val_s = std.mem.span(raw);
+        if (std.mem.eql(u8, val_s, "1") or std.mem.eql(u8, val_s, "true")) return true;
+        if (std.mem.eql(u8, val_s, "0") or std.mem.eql(u8, val_s, "false")) return false;
+    }
+    return false;
+}
+
 /// Fused GDN Lazy-Commit + Linear Verify (`EPI_MODE == 11`, `LAZY_COMMIT == 1`, `FUSE_AB == 1`, `OUT_I8 == 1`, `STATE_OUT == 0`):
 /// reads `prev_ssm_state` ONCE, replays `0..prev_path_lens[b]-1` in registers (0-ULP vs `EPI_MODE == 14`),
 /// stores `committed_state` ONCE, slices conv history directly from `prev_conv_in`, runs `t = 0..T-1`,
@@ -3019,12 +3052,17 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     }
     const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
     if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(prev_pk) != .float32 or mlx.mlx_array_dtype(prev_pv) != .float32 or mlx.mlx_array_dtype(prev_pg) != .float32) {
+    const prev_pt = mlx.mlx_array_dtype(prev_pk);
+    if ((prev_pt != .float32 and prev_pt != dt) or mlx.mlx_array_dtype(prev_pv) != prev_pt or mlx.mlx_array_dtype(prev_pg) != .float32) {
         return error.TurboNaxBadShape;
     }
     if (mlx.mlx_array_dtype(prev_path_lens) != .int32) return error.TurboNaxBadShape;
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
+    const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
+    const tg256_slice = gdnLazyTg256Slice();
+    const tg_sg: c_int = if (tg256_slice != 0) 8 else 32;
+    const dv_slice: c_int = if (tg256_slice != 0) tg256_slice else 8;
 
     var qs_sq = mlx.mlx_array{ .ctx = null };
     defer if (qs_sq.ctx != null) {
@@ -3063,6 +3101,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
         .dt = dt,
         .st = st_dt,
         .nw_dt = nw_dt,
+        .prev_pt = prev_pt,
+        .out_pt = out_pt,
+        .tg_sg = tg_sg,
+        .dv_slice = dv_slice,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_verify_lazy_i8_cfgs.get(key) orelse blk_cfg: {
@@ -3073,17 +3115,19 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, out_pt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, 2 }, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, 3 + t_len, c_dim }, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, dk }, 4, st_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, tg_sg * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_sg, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PrevPT", prev_pt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutPT", out_pt));
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },
@@ -3097,6 +3141,8 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
             .{ "Z_STRIDE", qs },
             .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
             .{ "K", k_dim },
+            .{ "TG_SG", tg_sg },
+            .{ "DV_SLICE", dv_slice },
         }) |kv| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
         }
@@ -3347,12 +3393,17 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     } else {
         if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
     }
-    if (mlx.mlx_array_dtype(prev_pk) != .float32 or mlx.mlx_array_dtype(prev_pv) != .float32 or mlx.mlx_array_dtype(prev_pg) != .float32) {
+    const prev_pt = mlx.mlx_array_dtype(prev_pk);
+    if ((prev_pt != .float32 and prev_pt != dt) or mlx.mlx_array_dtype(prev_pv) != prev_pt or mlx.mlx_array_dtype(prev_pg) != .float32) {
         return error.TurboNaxBadShape;
     }
     if (mlx.mlx_array_dtype(prev_path_lens) != .int32) return error.TurboNaxBadShape;
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
+    const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
+    const tg256_slice = gdnLazyTg256Slice();
+    const tg_sg: c_int = if (tg256_slice != 0) 8 else 32;
+    const dv_slice: c_int = if (tg256_slice != 0) tg256_slice else 8;
 
     var qs_sq = mlx.mlx_array{ .ctx = null };
     defer if (qs_sq.ctx != null) {
@@ -3392,6 +3443,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
         .dt = dt,
         .st = st_dt,
         .nw_dt = nw_dt,
+        .prev_pt = prev_pt,
+        .out_pt = out_pt,
+        .tg_sg = tg_sg,
+        .dv_slice = dv_slice,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_verify_lazy_i8_q8_cfgs.get(key) orelse blk_cfg: {
@@ -3402,20 +3457,22 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, out_pt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, out_pt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, 2 }, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, 3 + t_len, c_dim }, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, dk }, 4, .int8));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, 4 }, 4, .float16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, tg_sg * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_sg, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         if (!in_is_q8) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PrevPT", prev_pt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutPT", out_pt));
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },
@@ -3429,6 +3486,8 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
             .{ "Z_STRIDE", qs },
             .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
             .{ "K", k_dim },
+            .{ "TG_SG", tg_sg },
+            .{ "DV_SLICE", dv_slice },
         }) |kv| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
         }
@@ -3965,7 +4024,8 @@ fn gdnCommitBatchImpl(
         const sf = state_final_opt orelse return error.TurboNaxBadShape;
         if (mlx.mlx_array_dtype(sf) != st_dt) return error.TurboNaxBadShape;
     }
-    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    const pt = mlx.mlx_array_dtype(pk);
+    if ((pt != .float32 and pt != dt) or mlx.mlx_array_dtype(pv) != pt or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
 
     const pk_sh = mlx.getShape(pk);
@@ -4008,6 +4068,7 @@ fn gdnCommitBatchImpl(
         .mode = mode,
         .dt = dt,
         .st = st_dt,
+        .pt = pt,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
@@ -4022,6 +4083,7 @@ fn gdnCommitBatchImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PT", pt));
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },
@@ -4155,7 +4217,8 @@ fn gdnCommitBatchQ8Impl(
     if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
     if (out_state_dt != .float32 and out_state_dt != .bfloat16 and out_state_dt != .float16) return error.TurboNaxBadShape;
     if (mlx.mlx_array_dtype(state_in_q) != .int8 or mlx.mlx_array_dtype(state_in_s) != .float16) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    const pt = mlx.mlx_array_dtype(pk);
+    if ((pt != .float32 and pt != dt) or mlx.mlx_array_dtype(pv) != pt or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
 
     const pk_sh = mlx.getShape(pk);
@@ -4196,6 +4259,7 @@ fn gdnCommitBatchQ8Impl(
         .mode = mode,
         .dt = dt,
         .st = out_state_dt,
+        .pt = pt,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
@@ -4210,6 +4274,7 @@ fn gdnCommitBatchQ8Impl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", out_state_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "PT", pt));
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },

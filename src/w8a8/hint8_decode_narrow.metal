@@ -6,7 +6,7 @@
 //   `matmul2d(16, BN, 32)` (`execution_simdgroup`, direct int8 x int8 -> int32, ZERO BF16 dequant,
 //   ZERO TG weight staging). Weight `B` is read directly from `device` `b_tensor`; activation rows
 //   M = 1..32 are bounds-checked in registers (`live0`, `live1`, zero extra MLX pad kernel).
-//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256], ws[N, K/256]), NSG (1, 2, or 4), BN (32 or 64).
+//   Defines: NARROW_OP 1, IS_BLOCK (0: RF xs[M], ws[N]; 1: B256F xs[M, K/256] or [K/256, M] with XS_BLK_MAJOR=1, ws[N, K/256] or [K/256, N] with WS_BLK_MAJOR=1), NSG (1, 2, or 4), BN (32 or 64).
 //   Template dtype: T (bfloat, half, float).
 //   Grid: (ceil(M / 16) * (N / BN) * NSG * 32, 1, 1), threadgroup: (NSG * 32, 1, 1).
 //   TG SRAM: (NSG - 1) * 16 * BN * 4 bytes = 12,288 bytes at BN=64/NSG=4 (6,144 bytes at BN=32/NSG=4).
@@ -169,7 +169,11 @@ for (int g = g0; g < g1; ++g) {
   if (all_held) {
 #pragma clang loop unroll(full)
     TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
+#if defined(XS_BLK_MAJOR) && XS_BLK_MAJOR != 0
+      const float xsv = (m0 + row_ < M) ? float(xs[size_t(g) * size_t(M) + size_t(m0 + row_)]) : 0.0f;
+#else
       const float xsv = (m0 + row_ < M) ? float(xs[size_t(m0 + row_) * size_t(nb) + size_t(g)]) : 0.0f;
+#endif
 #if defined(WS_BLK_MAJOR) && WS_BLK_MAJOR != 0
       const float wsv = float(ws[size_t(g) * size_t(N) + size_t(n0 + col_)]);
 #else
@@ -181,7 +185,11 @@ for (int g = g0; g < g1; ++g) {
   } else {
 #pragma clang loop unroll(full)
     TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
+#if defined(XS_BLK_MAJOR) && XS_BLK_MAJOR != 0
+      const float xsv = (m0 + row_ < M) ? float(xs[size_t(g) * size_t(M) + size_t(m0 + row_)]) : 0.0f;
+#else
       const float xsv = (m0 + row_ < M) ? float(xs[size_t(m0 + row_) * size_t(nb) + size_t(g)]) : 0.0f;
+#endif
 #if defined(WS_BLK_MAJOR) && WS_BLK_MAJOR != 0
       const float wsv = float(ws[size_t(g) * size_t(N) + size_t(n0 + col_)]);
 #else

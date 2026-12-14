@@ -820,9 +820,9 @@ const InlineI8NaxS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_i
 var g_inline_i8_nax_s2_cfgs: std.AutoHashMapUnmanaged(InlineI8NaxS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const RouteBm1632CfgKey = struct { total_pairs: c_int, e_cnt: c_int, topk: c_int, tile_bm: c_int, max_tiles: c_int };
 var g_route_bm1632_cfgs: std.AutoHashMapUnmanaged(RouteBm1632CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const TwoPassS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int };
+const TwoPassS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, max_msteps: c_int, simt_max_cnt: c_int };
 var g_2pass_s1_cfgs: std.AutoHashMapUnmanaged(TwoPassS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const TwoPassS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, sc_dt: mlx.mlx_dtype };
+const TwoPassS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, max_msteps: c_int, simt_max_cnt: c_int, sc_dt: mlx.mlx_dtype };
 var g_2pass_s2_cfgs: std.AutoHashMapUnmanaged(TwoPassS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const SelfGrpS1CfgKey = struct { m_rows: c_int, n: c_int, k: c_int, topk: c_int, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 var g_selfgrp_s1_cfgs: std.AutoHashMapUnmanaged(SelfGrpS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -912,6 +912,8 @@ var g_h4l_s2_reuse_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1
 var g_h4l_m17_reglut_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_m17_reglut_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_s1_fix57_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_2pass_tile_bm_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+var g_h4l_2pass_simt_max_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_dummy_one_arr: mlx.mlx_array = .{ .ctx = null };
 
 fn getDummyOneArr() mlx.mlx_array {
@@ -1017,14 +1019,57 @@ pub fn setH4lS1Fix57Override(enable: ?bool) void {
     g_h4l_s1_fix57_atomic.store(if (enable) |v| @as(i8, @intFromBool(v)) else -1, .release);
 }
 
-/// Reads `TNX_H4L_2PASS_TILE_BM` (`16` or `32`, default `32`) for Big Swing #1A 2-Pass Fused Direct HINT4L -> INT8 NAX MoE.
+/// Reads `TNX_H4L_2PASS_TILE_BM` (`16`, `24` [D4 dual-bucket BM32+SIMT<=3], or `32`, default `32`), atomically cached.
 pub fn h4l2PassTileBm() c_int {
+    const cached = g_h4l_2pass_tile_bm_atomic.load(.acquire);
+    if (cached >= 0) return cached;
+    var val: i32 = 32;
     if (std.c.getenv("TNX_H4L_2PASS_TILE_BM")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "16")) return 16;
-        if (std.mem.eql(u8, sp, "32")) return 32;
+        if (std.mem.eql(u8, sp, "16")) {
+            val = 16;
+        } else if (std.mem.eql(u8, sp, "24")) {
+            val = 24;
+        } else if (std.mem.eql(u8, sp, "32")) {
+            val = 32;
+        }
     }
-    return 32;
+    g_h4l_2pass_tile_bm_atomic.store(val, .release);
+    return val;
+}
+
+/// Explicit override for `TNX_H4L_2PASS_TILE_BM` parity/benchmark harnesses (`null` restores env-driven cache).
+pub fn setH4l2PassTileBmOverride(tile_bm: ?c_int) void {
+    g_h4l_2pass_tile_bm_atomic.store(tile_bm orelse -1, .release);
+}
+
+/// Reads `TNX_H4L_2PASS_SIMT_MAX` (`0`, `3`, `4`) or `TNX_H4L_2PASS_DUAL_BM=1` (-> `3`), default `0` (OFF), atomically cached.
+pub fn h4l2PassSimtMaxCnt() c_int {
+    const cached = g_h4l_2pass_simt_max_atomic.load(.acquire);
+    if (cached >= 0) return cached;
+    var val: i32 = 0;
+    if (std.c.getenv("TNX_H4L_2PASS_SIMT_MAX")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "0")) {
+            val = 0;
+        } else if (std.mem.eql(u8, sp, "3")) {
+            val = 3;
+        } else if (std.mem.eql(u8, sp, "4")) {
+            val = 4;
+        }
+    } else if (std.c.getenv("TNX_H4L_2PASS_DUAL_BM")) |raw_db| {
+        const sp_db = std.mem.trim(u8, std.mem.span(raw_db), " \t\r\n");
+        if (std.mem.eql(u8, sp_db, "1") or std.ascii.eqlIgnoreCase(sp_db, "true")) {
+            val = 3;
+        }
+    }
+    g_h4l_2pass_simt_max_atomic.store(val, .release);
+    return val;
+}
+
+/// Explicit override for `TNX_H4L_2PASS_SIMT_MAX` / `TNX_H4L_2PASS_DUAL_BM` parity/benchmark harnesses (`null` restores env cache).
+pub fn setH4l2PassSimtMaxOverride(simt_max: ?c_int) void {
+    g_h4l_2pass_simt_max_atomic.store(simt_max orelse -1, .release);
 }
 
 fn h4lUnpackMode() u8 {
@@ -2265,9 +2310,7 @@ fn getInlineI8NaxS2Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getRouteBm1632Kernel() !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+fn getRouteBm1632KernelLocked() !mlx.mlx_fast_metal_kernel {
     if (route_bm1632_kernel) |k| return k;
     const k = try buildKernel(
         "hint4l_moe_route_bm16_32",
@@ -2280,9 +2323,7 @@ fn getRouteBm1632Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn get2PassS1SwigluRotQKernel() !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+fn get2PassS1SwigluRotQKernelLocked() !mlx.mlx_fast_metal_kernel {
     if (two_pass_s1_kernel) |k| return k;
     const k = try buildKernel(
         "hint4l_moe_2pass_s1_swiglu_rotq",
@@ -2295,9 +2336,7 @@ fn get2PassS1SwigluRotQKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn get2PassS2Det2Kernel() !mlx.mlx_fast_metal_kernel {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+fn get2PassS2Det2KernelLocked() !mlx.mlx_fast_metal_kernel {
     if (two_pass_s2_kernel) |k| return k;
     const k = try buildKernel(
         "hint4l_moe_2pass_s2_det2",
@@ -4517,12 +4556,12 @@ pub fn moeInlineI8NaxForward(
     );
 }
 
-/// Output of Big Swing #1A deterministic 1-TG bitmask route + 2-bucket (`big > 16` first, then `small 1..16`) tile emitter (`MODE 31`).
+/// Output of Big Swing #1A deterministic 1-TG bitmask route + exact 2-bucket (`big 17..32` first, then `small 1..16`) tile emitter (`MODE 31`).
 pub const RouteBm1632Out = struct {
     sorted_pair: mlx.mlx_array, // [total_pairs] uint32
     rmap: mlx.mlx_array, // [total_pairs] uint32 (sorted_pair[p] / topk)
     tiles: mlx.mlx_array, // [max_tiles, 4] uint32: (ex, p0, cnt <= tile_bm, 0)
-    tile_meta: mlx.mlx_array, // [2] uint32: (num_active, num_tiles)
+    tile_meta: mlx.mlx_array, // [4] uint32: (num_active, num_tiles, num_big_tiles, num_sml_tiles)
     max_tiles: c_int,
     tile_bm: c_int,
 
@@ -4547,8 +4586,8 @@ pub const RouteBm1632Out = struct {
 };
 
 /// Big Swing #1A `HINT4_MOE_MODE == 31` (`hint4l_moe_route_bm16_32`):
-/// 1-TG (`16,384 B` SMEM union `hist`/`masks[16][256]`) deterministic bitmask scatter + 2-bucket (`big > 16` first,
-/// then `small 1..16`) tile emitter (`tile_bm` = `32` or `16`) for `total_pairs <= 8192`, `e_cnt <= 256`.
+/// 1-TG (`16,384 B` SMEM union `hist`/`masks[16][256]`) deterministic bitmask scatter (`<= 512` single-pass fast path) +
+/// exact 2-bucket (`big 17..32` first, then `small 1..16`) tile emitter (`tile_bm` = `32` or `16`) for `total_pairs <= 8192`, `e_cnt <= 256`.
 pub fn moeRouteBm1632(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -4565,25 +4604,27 @@ pub fn moeRouteBm1632(
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
 
-    var inds_u = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(inds_u);
-    if (ind_dt == .uint32) {
-        try mlx.check(mlx.mlx_array_set(&inds_u, inds_u32));
-    } else {
+    // Zero-overhead fast path when caller already provides 1D uint32 (avoids per-layer mlx_array_new/set/free).
+    var inds_u = mlx.mlx_array{ .ctx = null };
+    defer if (inds_u.ctx != null) {
+        _ = mlx.mlx_array_free(inds_u);
+    };
+    const inds_typed = if (ind_dt == .uint32) inds_u32 else blk_cast: {
+        inds_u = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&inds_u, inds_u32, .uint32, st));
-    }
+        break :blk_cast inds_u;
+    };
     var inds_1d = mlx.mlx_array{ .ctx = null };
     defer if (inds_1d.ctx != null) {
         _ = mlx.mlx_array_free(inds_1d);
     };
-    const inds_in = if (mlx.mlx_array_ndim(inds_u) != 1) blk_flat: {
+    const inds_in = if (mlx.mlx_array_ndim(inds_typed) != 1) blk_flat: {
         inds_1d = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&inds_1d, inds_u, &[_]c_int{total_pairs}, 1, st));
+        try mlx.check(mlx.mlx_reshape(&inds_1d, inds_typed, &[_]c_int{total_pairs}, 1, st));
         break :blk_flat inds_1d;
-    } else inds_u;
+    } else inds_typed;
 
     const max_tiles: c_int = @max(@as(c_int, 1), @min(e_cnt, total_pairs) + @divTrunc(total_pairs, tile_bm));
-    const kern = try getRouteBm1632Kernel();
     const key = RouteBm1632CfgKey{
         .total_pairs = total_pairs,
         .e_cnt = e_cnt,
@@ -4591,29 +4632,31 @@ pub fn moeRouteBm1632(
         .tile_bm = tile_bm,
         .max_tiles = max_tiles,
     };
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    const kcfg = g_route_bm1632_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_mu);
-        }
-        const pair_sh = [_]c_int{total_pairs};
-        const tile_sh = [_]c_int{ max_tiles, 4 };
-        const meta_sh = [_]c_int{2};
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &tile_sh, 2, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &meta_sh, 1, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", e_cnt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM", tile_bm));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
-        try g_route_bm1632_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_mu);
+    var kern: mlx.mlx_fast_metal_kernel = undefined;
+    var kcfg: mlx.mlx_fast_metal_kernel_config = undefined;
+    {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        kern = try getRouteBm1632KernelLocked();
+        kcfg = g_route_bm1632_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            const pair_sh = [_]c_int{total_pairs};
+            const tile_sh = [_]c_int{ max_tiles, 4 };
+            const meta_sh = [_]c_int{4};
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &pair_sh, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &tile_sh, 2, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &meta_sh, 1, .uint32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E", e_cnt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM", tile_bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+            try g_route_bm1632_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+    }
 
     const ins = [_]mlx.mlx_array{inds_in};
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -4645,10 +4688,7 @@ pub fn moeRouteBm1632(
     };
 }
 
-/// Big Swing #1A `HINT4_MOE_MODE == 32` (`hint4l_moe_2pass_s1_swiglu_rotq`):
-/// Fused Direct HINT4L -> INT8 NAX Stage-1 (`BM<=32, BN=128 [64g+64u], BK=32, NSG=8`, `10,240 B` SMEM) +
-/// register-resident SwiGLU + SplitMix64 + FWHT256 + dynamic per-256-block INT8 quant -> `QuantI8 { q [P, inter] i8, s [inter/256, P] f32 }`.
-pub fn moe2PassH4lStage1SwigluRotQ(
+fn moe2PassH4lStage1SwigluRotQImpl(
     xq: mlx.mlx_array,
     w_gu_q: mlx.mlx_array,
     w_gu_m: mlx.mlx_array,
@@ -4658,10 +4698,12 @@ pub fn moe2PassH4lStage1SwigluRotQ(
     total_pairs: c_int,
     inter: c_int,
     k_dim: c_int,
+    simt_max_cnt: c_int,
     st: mlx.mlx_stream,
 ) !hint8_moe_fused.QuantI8 {
     if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
-        inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
+        inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0 or
+        simt_max_cnt < 0 or simt_max_cnt > 4)
     {
         return error.TurboNaxBadShape;
     }
@@ -4690,33 +4732,39 @@ pub fn moe2PassH4lStage1SwigluRotQ(
     if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(route.rmap) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
 
-    const kern = try get2PassS1SwigluRotQKernel();
+    const max_msteps: c_int = if (route.tile_bm == 16) 1 else 2;
     const key = TwoPassS1CfgKey{
         .total_pairs = total_pairs,
         .max_tiles = route.max_tiles,
         .inter = inter,
         .k_dim = k_dim,
+        .max_msteps = max_msteps,
+        .simt_max_cnt = simt_max_cnt,
     };
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    const kcfg = g_2pass_s1_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_mu);
-        }
-        const nb_inter = @divExact(inter, 256);
-        const q_sh = [_]c_int{ total_pairs, inter };
-        const s_sh = [_]c_int{ nb_inter, total_pairs };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nb_inter * 256, route.max_tiles, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
-        try g_2pass_s1_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_mu);
+    var kern: mlx.mlx_fast_metal_kernel = undefined;
+    var kcfg: mlx.mlx_fast_metal_kernel_config = undefined;
+    {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        kern = try get2PassS1SwigluRotQKernelLocked();
+        kcfg = g_2pass_s1_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            const nb_inter = @divExact(inter, 256);
+            const q_sh = [_]c_int{ total_pairs, inter };
+            const s_sh = [_]c_int{ nb_inter, total_pairs };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_sh, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nb_inter * 256, route.max_tiles, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_MSTEPS_T", max_msteps));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SIMT_MAX_CNT", simt_max_cnt));
+            try g_2pass_s1_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+    }
 
     const ins = [_]mlx.mlx_array{ xq, w_gu_q, w_gu_m, xs, ws_gu, route.tiles, route.tile_meta, route.rmap };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -4734,10 +4782,25 @@ pub fn moe2PassH4lStage1SwigluRotQ(
     return .{ .q = act_q, .s = act_s };
 }
 
-/// Big Swing #1A `HINT4_MOE_MODE == 33` (`hint4l_moe_2pass_s2_det2`):
-/// Fused Direct HINT4L -> INT8 NAX Stage-2 (`BM<=32, BN=128, BK=32, NSG=8`, `DIRECT_X`, `8,192 B` SMEM = 32 SGs/core) +
-/// unbounded Q31.22 `DET_I32=2` scatter + `finalizeDetI32` (with optional `shared_down_opt` + `gate_opt` fusion).
-pub fn moe2PassH4lStage2Det2(
+/// Big Swing #1A `HINT4_MOE_MODE == 32` (`hint4l_moe_2pass_s1_swiglu_rotq`):
+/// Fused Direct HINT4L -> INT8 NAX Stage-1 (`BM<=32, BN=128 [64g+64u], BK=32, NSG=8`, `<= 10,496 B` SMEM) +
+/// register-resident SwiGLU + SplitMix64 + FWHT256 + dynamic per-256-block INT8 quant -> `QuantI8 { q [P, inter] i8, s [inter/256, P] f32 }`.
+pub fn moe2PassH4lStage1SwigluRotQ(
+    xq: mlx.mlx_array,
+    w_gu_q: mlx.mlx_array,
+    w_gu_m: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    route: *const RouteBm1632Out,
+    total_pairs: c_int,
+    inter: c_int,
+    k_dim: c_int,
+    st: mlx.mlx_stream,
+) !hint8_moe_fused.QuantI8 {
+    return moe2PassH4lStage1SwigluRotQImpl(xq, w_gu_q, w_gu_m, xs, ws_gu, route, total_pairs, inter, k_dim, h4l2PassSimtMaxCnt(), st);
+}
+
+fn moe2PassH4lStage2Det2Impl(
     act_q: mlx.mlx_array,
     w_dn_q: mlx.mlx_array,
     w_dn_m: mlx.mlx_array,
@@ -4752,12 +4815,14 @@ pub fn moe2PassH4lStage2Det2(
     inter: c_int,
     m_rows: c_int,
     topk: c_int,
+    simt_max_cnt: c_int,
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
         m_rows < 1 or topk < 1 or m_rows * topk != total_pairs or
-        inter < 256 or @rem(inter, 256) != 0 or k_dim < 128 or @rem(k_dim, 128) != 0)
+        inter < 256 or @rem(inter, 256) != 0 or k_dim < 128 or @rem(k_dim, 128) != 0 or
+        simt_max_cnt < 0 or simt_max_cnt > 4)
     {
         return error.TurboNaxBadShape;
     }
@@ -4798,45 +4863,44 @@ pub fn moe2PassH4lStage2Det2(
     if (mlx.mlx_array_size(route.sorted_pair) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(scores) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
 
-    var scores_1d = mlx.mlx_array{ .ctx = null };
-    defer if (scores_1d.ctx != null) {
-        _ = mlx.mlx_array_free(scores_1d);
-    };
-    const scores_in = if (mlx.mlx_array_ndim(scores) != 1) blk_sc: {
-        scores_1d = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&scores_1d, scores, &[_]c_int{total_pairs}, 1, st));
-        break :blk_sc scores_1d;
-    } else scores;
-
-    const kern = try get2PassS2Det2Kernel();
+    // Pass `scores` directly (buildKernel enforces row-contiguity; MODE 33 indexes flat SCORES[orig_pair] without SCORES_shape).
+    // Avoids 40 redundant mlx_reshape graph nodes per 40-layer round!
+    const max_msteps: c_int = if (route.tile_bm == 16) 1 else 2;
     const key = TwoPassS2CfgKey{
         .m_rows = m_rows,
         .max_tiles = route.max_tiles,
         .k_dim = k_dim,
         .inter = inter,
         .topk = topk,
+        .max_msteps = max_msteps,
+        .simt_max_cnt = simt_max_cnt,
         .sc_dt = sc_dt,
     };
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    const kcfg = g_2pass_s2_cfgs.get(key) orelse blk_cfg: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_mu);
-        }
-        try hint8_moe_fused.addDetI32Outputs(c, m_rows, k_dim, 2);
-        const n_blocks = @divExact(k_dim, 128);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, route.max_tiles * 256, n_blocks, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
-        try g_2pass_s2_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_cfg c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_mu);
+    var kern: mlx.mlx_fast_metal_kernel = undefined;
+    var kcfg: mlx.mlx_fast_metal_kernel_config = undefined;
+    {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        kern = try get2PassS2Det2KernelLocked();
+        kcfg = g_2pass_s2_cfgs.get(key) orelse blk_cfg: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            try hint8_moe_fused.addDetI32Outputs(c, m_rows, k_dim, 2);
+            const n_blocks = @divExact(k_dim, 128);
+            // Grid (n_blocks * 256, max_tiles, 1): dispatches all 16 n_blocks of big tiles concurrently (16x L2 ACT_Q reuse) + smooth tail.
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_blocks * 256, route.max_tiles, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_MSTEPS_T", max_msteps));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SIMT_MAX_CNT", simt_max_cnt));
+            try g_2pass_s2_cfgs.put(std.heap.c_allocator, key, c);
+            break :blk_cfg c;
+        };
+    }
 
-    const ins = [_]mlx.mlx_array{ act_q, w_dn_q, w_dn_m, act_s, ws_dn, route.tiles, route.tile_meta, route.sorted_pair, scores_in };
+    const ins = [_]mlx.mlx_array{ act_q, w_dn_q, w_dn_m, act_s, ws_dn, route.tiles, route.tile_meta, route.sorted_pair, scores };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -4858,9 +4922,54 @@ pub fn moe2PassH4lStage2Det2(
     return try hint8_moe_fused.dispatchDetI32Finalize(ov, shared_down_opt, gate_opt, m_rows, k_dim, 2, out_dt, st);
 }
 
-/// End-to-end Big Swing #1A Unified 2-Pass Fused Direct HINT4L -> INT8 NAX MoE with explicit `tile_bm` (`16` or `32`):
-///   1. `MODE 31` (`moeRouteBm1632`): 1-TG bitmask route + 2-bucket (`big > 16` first, `small 1..16` next) tile emit
-///   2. `MODE 32` (`moe2PassH4lStage1SwigluRotQ`): BM<=32 BN=128 (64g+64u) BK=32 NSG=8 10,240B SMEM fused Gate+Up+SwiGLU+FWHT256+INT8 quant
+/// Big Swing #1A `HINT4_MOE_MODE == 33` (`hint4l_moe_2pass_s2_det2`):
+/// Fused Direct HINT4L -> INT8 NAX Stage-2 (`BM<=32, BN=128, BK=32, NSG=8`, `DIRECT_X`, `8,192 B` SMEM = 32 SGs/core) +
+/// unbounded Q31.22 `DET_I32=2` scatter + `finalizeDetI32` (with optional `shared_down_opt` + `gate_opt` fusion).
+pub fn moe2PassH4lStage2Det2(
+    act_q: mlx.mlx_array,
+    w_dn_q: mlx.mlx_array,
+    w_dn_m: mlx.mlx_array,
+    act_s: mlx.mlx_array,
+    ws_dn: mlx.mlx_array,
+    route: *const RouteBm1632Out,
+    scores: mlx.mlx_array,
+    shared_down_opt: ?mlx.mlx_array,
+    gate_opt: ?mlx.mlx_array,
+    total_pairs: c_int,
+    k_dim: c_int,
+    inter: c_int,
+    m_rows: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return moe2PassH4lStage2Det2Impl(
+        act_q,
+        w_dn_q,
+        w_dn_m,
+        act_s,
+        ws_dn,
+        route,
+        scores,
+        shared_down_opt,
+        gate_opt,
+        total_pairs,
+        k_dim,
+        inter,
+        m_rows,
+        topk,
+        h4l2PassSimtMaxCnt(),
+        out_dt,
+        st,
+    );
+}
+
+/// End-to-end Big Swing #1A Unified 2-Pass Fused Direct HINT4L -> INT8 NAX MoE with explicit `tile_bm` (`16`, `24`, or `32`):
+///   - `tile_bm == 16`: `MAX_MSTEPS_T = 1` pure `BM16` NAX (low-register single-step)
+///   - `tile_bm == 32`: `MAX_MSTEPS_T = 2` dynamic `BM16` (`cnt <= 16`) + `BM32` (`17..32`, 2x weight reuse)
+///   - `tile_bm == 24`: D4 hybrid (`cnt <= 3` zero-barrier INT8 SIMT, `4..16` 1-step `BM16` NAX, `17..32` 2-step `BM32` NAX)
+///   1. `MODE 31` (`moeRouteBm1632`): 1-TG bitmask route (`P <= 512` single-pass) + exact 2-bucket (`17..32` first, `1..16` next) tile emit
+///   2. `MODE 32` (`moe2PassH4lStage1SwigluRotQ`): BM<=32 BN=128 (64g+64u) BK=32 NSG=8 <=10,496B SMEM fused Gate+Up+SwiGLU+FWHT256+INT8 quant
 ///   3. `MODE 33` (`moe2PassH4lStage2Det2`): BM<=32 BN=128 BK=32 NSG=8 DIRECT_X 8,192B SMEM + unbounded Q31.22 DET_I32=2 scatter + `finalizeDetI32`
 ///      (fuses `routed + s_down * sigmoid(sg_logit)` when both `shared_down_opt` & `gate_opt` are provided, or pre-gated `routed + s_down`).
 /// 100% 0-ULP bit-for-bit deterministic (ZERO float atomics, ZERO `y1`/`act_sw`/`y2_sorted` DRAM roundtrips).
@@ -4887,14 +4996,18 @@ pub fn moe2PassH4lForwardWithTileBm(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (m_rows < 1 or topk < 1 or e_cnt < 1 or e_cnt > 256) return error.TurboNaxBadShape;
-    if (tile_bm != 16 and tile_bm != 32) return error.TurboNaxBadShape;
+    if (tile_bm != 16 and tile_bm != 24 and tile_bm != 32) return error.TurboNaxBadShape;
     const total_pairs = m_rows * topk;
     if (total_pairs < 1 or total_pairs > 8192) return error.TurboNaxBadShape;
 
-    var rt = try moeRouteBm1632(inds_u32, total_pairs, e_cnt, topk, tile_bm, st);
+    const route_tile_bm: c_int = if (tile_bm == 16) 16 else 32;
+    const env_simt = h4l2PassSimtMaxCnt();
+    const simt_max_cnt: c_int = if (tile_bm == 24) @max(@as(c_int, 3), env_simt) else env_simt;
+
+    var rt = try moeRouteBm1632(inds_u32, total_pairs, e_cnt, topk, route_tile_bm, st);
     defer rt.deinit();
 
-    var qa = try moe2PassH4lStage1SwigluRotQ(
+    var qa = try moe2PassH4lStage1SwigluRotQImpl(
         xq,
         w_gu_q,
         w_gu_m,
@@ -4904,11 +5017,12 @@ pub fn moe2PassH4lForwardWithTileBm(
         total_pairs,
         inter,
         k_dim,
+        simt_max_cnt,
         st,
     );
     defer qa.deinit();
 
-    return try moe2PassH4lStage2Det2(
+    return try moe2PassH4lStage2Det2Impl(
         qa.q,
         w_dn_q,
         w_dn_m,
@@ -4923,13 +5037,14 @@ pub fn moe2PassH4lForwardWithTileBm(
         inter,
         m_rows,
         topk,
+        simt_max_cnt,
         out_dt,
         st,
     );
 }
 
 /// End-to-end Big Swing #1A Unified 2-Pass Fused Direct HINT4L -> INT8 NAX MoE (`MODE 31 -> 32 -> 33 -> finalizeDetI32`),
-/// reading `tile_bm` from env `TNX_H4L_2PASS_TILE_BM` (`32` default, or `16`).
+/// reading `tile_bm` from atomically cached `TNX_H4L_2PASS_TILE_BM` (`32` default, `16`, or `24` D4 dual-bucket).
 pub fn moe2PassH4lForward(
     xq: mlx.mlx_array,
     xs: mlx.mlx_array,

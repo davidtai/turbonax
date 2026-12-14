@@ -10,7 +10,8 @@
 //!   - `gemvQ4G64PreRotated`: the affine Q4-G64 GEMV over MLX's packing (`M = 1..16`).
 //!   - `gemvHint8W8a16HwPreRotated`: the hardware `bfloat x int8` NAX W8A16 GEMV over RF weights (`M = 1..16`).
 //!   - `gemvI8B256SmallM`: the small-M int8 x int8 SIMD GEMV over block-major B256F scales (`M = 1..16`).
-//!   - `gemmI8NarrowB256F`: the narrow int8 NAX GEMM over block-major B256F scales (`M = 1..32`, 16-row tiles).
+//!   - `gemmI8NarrowB256F` / `gemmI8NarrowB256FBlkMajorXs`: the narrow int8 NAX GEMM over block-major B256F `ws`
+//!     scales (`M = 1..32`, 16-row tiles) with row-major `xs [M, K/256]` or zero-copy block-major `xs [K/256, M]`.
 //!   - `gemmI8NarrowFused`: the H256 rotation, the per-block quantizer and the narrow NAX GEMM in one launch
 //!     (`M = 1..16`, RF weights).
 //! The row-scaled GEMVs take `hint8_gemv`'s inner block (`resolveRowBBlk`: 128 from M 4 on 256-block weights). The
@@ -29,7 +30,7 @@ const SIGN_LUT_HEADER = @import("sign_lut.zig").SIGN_LUT_HEADER;
 /// The GEMV kernels' text (`HINT8_STEP` 2, 3 and 6 to 18).
 pub const SOURCE = @embedFile("hint8_decode.metal");
 pub const HEADER = @embedFile("../mpp.metal");
-/// The narrow NAX GEMMs' text (`NARROW_OP` 1 with `WS_BLK_MAJOR`, and `NARROW_OP` 3, the fused quantizer + GEMM).
+/// The narrow NAX GEMMs' text (`NARROW_OP` 1 with `WS_BLK_MAJOR` and optional `XS_BLK_MAJOR`, and `NARROW_OP` 3, the fused quantizer + GEMM).
 pub const NARROW_SOURCE = @embedFile("hint8_decode_narrow.metal");
 pub const W8A16_HW_SOURCE = @embedFile("hint8_w8a16_hw.metal");
 pub const suite = @import("hint8_decode_test.zig");
@@ -96,6 +97,10 @@ const SRC_NARROW_BLK_MAJ_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_
 const SRC_NARROW_BLK_MAJ_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_MAJ_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_MAJ_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_MAJ_XSBM_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_MAJ_XSBM_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_MAJ_XSBM_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
+const SRC_NARROW_BLK_MAJ_XSBM_32_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 32\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_W8A16_HW_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ W8A16_HW_SOURCE;
 const SRC_W8A16_HW_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ W8A16_HW_SOURCE;
 
@@ -237,6 +242,7 @@ pub fn setQ2WideNaxI8Override(enable: ?bool) void {
 }
 var swiglu_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var narrow_blk_maj_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var narrow_blk_maj_xsbm_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gemv_i8_blk_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var w8a16_hw_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var q4_g64_gemv_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
@@ -255,31 +261,43 @@ fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
     return newKernelWithHeader(name, ins, outs, src, "");
 }
 
-fn narrowBlkMajGemmKernel(bn: c_int, nsg: c_int) !mlx.mlx_fast_metal_kernel {
+fn narrowBlkMajGemmKernel(bn: c_int, nsg: c_int, xs_blk_major: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     const bn_idx: usize = @intFromBool(bn == 32);
     const sg_idx: usize = @intFromBool(nsg == 2);
     const slot_idx: usize = (bn_idx << 1) | sg_idx;
-    const slot = &narrow_blk_maj_kernels[slot_idx];
+    const slot = if (xs_blk_major) &narrow_blk_maj_xsbm_kernels[slot_idx] else &narrow_blk_maj_kernels[slot_idx];
     if (slot.*) |kern| return kern;
-    const names = [4][*:0]const u8{
+    const names_rm = [4][*:0]const u8{
         "tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4",
         "tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg2",
         "tnx_gemm_i8_narrow_b256f_bmaj_bn32_sg4",
         "tnx_gemm_i8_narrow_b256f_bmaj_bn32_sg2",
     };
-    const srcs = [4][*:0]const u8{
+    const names_bm = [4][*:0]const u8{
+        "tnx_gemm_i8_narrow_b256f_xsmaj_bn64_sg4",
+        "tnx_gemm_i8_narrow_b256f_xsmaj_bn64_sg2",
+        "tnx_gemm_i8_narrow_b256f_xsmaj_bn32_sg4",
+        "tnx_gemm_i8_narrow_b256f_xsmaj_bn32_sg2",
+    };
+    const srcs_rm = [4][*:0]const u8{
         SRC_NARROW_BLK_MAJ_64_4,
         SRC_NARROW_BLK_MAJ_64_2,
         SRC_NARROW_BLK_MAJ_32_4,
         SRC_NARROW_BLK_MAJ_32_2,
     };
+    const srcs_bm = [4][*:0]const u8{
+        SRC_NARROW_BLK_MAJ_XSBM_64_4,
+        SRC_NARROW_BLK_MAJ_XSBM_64_2,
+        SRC_NARROW_BLK_MAJ_XSBM_32_4,
+        SRC_NARROW_BLK_MAJ_XSBM_32_2,
+    };
     const kern = try newKernelWithHeader(
-        names[slot_idx],
+        if (xs_blk_major) names_bm[slot_idx] else names_rm[slot_idx],
         &.{ "xq", "wq", "xs", "ws" },
         &.{"y"},
-        srcs[slot_idx],
+        if (xs_blk_major) srcs_bm[slot_idx] else srcs_rm[slot_idx],
         HEADER,
     );
     slot.* = kern;
@@ -2392,9 +2410,7 @@ pub fn gemvHint8W8a16HwPreRotated(
     return runW8a16Hw(&.{ x_rot, wq, ws }, xs[0], wqs[0], out, bn, ks, s);
 }
 
-/// Why `gemmI8NarrowB256F` refuses a call, or null when it takes it.
-/// Expects B256F `xs [M, K/256]` and block-major `ws [K/256, N]`.
-pub fn refusalGemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+fn refusalGemmI8NarrowB256FImpl(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, xs_blk_major: bool) ?[]const u8 {
     if (bn != 32 and bn != 64) return "BN must be 32 or 64";
     if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
     const xqs = mlx.getShape(xq);
@@ -2411,7 +2427,11 @@ pub fn refusalGemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.ml
     const xss = mlx.getShape(xs);
     const wss = mlx.getShape(ws);
     const nb = @divExact(k, 256);
-    if (xss.len != 2 or xss[0] != m or xss[1] != nb) return "xs must be [M, K/256]";
+    if (xs_blk_major) {
+        if (xss.len != 2 or xss[0] != nb or xss[1] != m) return "xs must be [K/256, M]";
+    } else {
+        if (xss.len != 2 or xss[0] != m or xss[1] != nb) return "xs must be [M, K/256]";
+    }
     if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [K/256, N]";
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
     const tm: i64 = @divTrunc(m + 15, 16);
@@ -2420,17 +2440,24 @@ pub fn refusalGemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.ml
     return null;
 }
 
-/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`) for block-major `ws [K/256, N]`.
-pub fn gemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalGemmI8NarrowB256F(xq, xs, wq, ws, out, bn, nsg)) |why| {
-        std.debug.print("turbonax: gemmI8NarrowB256F refused: {s}\n", .{why});
-        return error.TurboNaxBadShape;
-    }
+/// Why `gemmI8NarrowB256F` refuses a call, or null when it takes it.
+/// Expects B256F `xs [M, K/256]` and block-major `ws [K/256, N]`.
+pub fn refusalGemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    return refusalGemmI8NarrowB256FImpl(xq, xs, wq, ws, out, bn, nsg, false);
+}
+
+/// Why `gemmI8NarrowB256FBlkMajorXs` refuses a call, or null when it takes it.
+/// Expects zero-copy block-major `xs [K/256, M]` (from `quantizeI8`) and block-major `ws [K/256, N]`.
+pub fn refusalGemmI8NarrowB256FBlkMajorXs(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
+    return refusalGemmI8NarrowB256FImpl(xq, xs, wq, ws, out, bn, nsg, true);
+}
+
+fn runGemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, xs_blk_major: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     const xqs = mlx.getShape(xq);
     const wqs = mlx.getShape(wq);
     const m = xqs[0];
     const n = wqs[0];
-    const kern = try narrowBlkMajGemmKernel(bn, nsg);
+    const kern = try narrowBlkMajGemmKernel(bn, nsg, xs_blk_major);
     const key = NarrowCfgKey{ .m = m, .n = n, .bn = bn, .nsg = nsg, .is_block = true, .out_dt = out };
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     const cfg = g_narrow_b256f_cfgs.get(key) orelse blk_cfg: {
@@ -2460,6 +2487,25 @@ pub fn gemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     return y;
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`) for row-major `xs [M, K/256]` and block-major `ws [K/256, N]`.
+pub fn gemmI8NarrowB256F(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusalGemmI8NarrowB256F(xq, xs, wq, ws, out, bn, nsg)) |why| {
+        std.debug.print("turbonax: gemmI8NarrowB256F refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    return runGemmI8NarrowB256F(xq, xs, wq, ws, out, bn, nsg, false, s);
+}
+
+/// Narrow M=1..32 INT8xINT8 NAX GEMM (`16 x BN`, `BN = 32|64`, `NSG = 2|4`) consuming block-major `xs [K/256, M]`
+/// directly (zero-copy `quantizeI8` output) and block-major `ws [K/256, N]`, preserving the exact tile and summation order of `gemmI8NarrowB256F`.
+pub fn gemmI8NarrowB256FBlkMajorXs(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (refusalGemmI8NarrowB256FBlkMajorXs(xq, xs, wq, ws, out, bn, nsg)) |why| {
+        std.debug.print("turbonax: gemmI8NarrowB256FBlkMajorXs refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    return runGemmI8NarrowB256F(xq, xs, wq, ws, out, bn, nsg, true, s);
 }
 
 /// Why `gemvI8B256SmallM` refuses a call, or null when it takes it.

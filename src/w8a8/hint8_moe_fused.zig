@@ -44,7 +44,7 @@ const SumTopKCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, out_dt:
 const SumTopKSharedCfgKey = struct { m_rows: c_int, k_out: c_int, topk: c_int, in_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, gt_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const AddSharedCfgKey = struct { m_rows: c_int, k_dim: c_int, rt_dt: mlx.mlx_dtype, sh_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, vec_w: c_int };
 const SwigluQuantCfgKey = struct { total_pairs: c_int, inter: c_int, h: c_int, b_blk: c_int, invb_bits: u32, in_dt: mlx.mlx_dtype, swq_4row: bool, swq_fast: bool, swq_rps: c_int };
-const SwigluQuantSkCfgKey = struct { m_rows: c_int, inter: c_int, sk: c_int, nsg: c_int, in_dt: mlx.mlx_dtype };
+const SwigluQuantSkCfgKey = struct { m_rows: c_int, inter: c_int, sk: c_int, nsg: c_int, in_dt: mlx.mlx_dtype, round_bf16: bool = false };
 const GemvI8H8CfgKey = struct { total_pairs: c_int, n_out: c_int, k_dim: c_int, topk: c_int, is_stage1: bool, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2I8H8CfgKey = struct { m_rows: c_int, k_dim: c_int, inter: c_int, topk: c_int, with_shared: bool, ind_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const RotRouterGateCfgKey = struct { m_rows: c_int, k_dim: c_int, e_cnt: c_int, rot_dt: mlx.mlx_dtype };
@@ -186,6 +186,7 @@ var scatter_red_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var scatter_red_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_sk_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var swiglu_quant_sk_wrow_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var stage1_gemv_v24_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1231,15 +1232,27 @@ fn getSwigluQuantKernel() !mlx.mlx_fast_metal_kernel {
     return kern;
 }
 
-fn getSwigluQuantSkKernel() !mlx.mlx_fast_metal_kernel {
+fn getSwigluQuantSkKernel(wrow: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_fused_mu);
+    if (wrow) {
+        if (swiglu_quant_sk_wrow_kernel) |kern| return kern;
+        const kern = try buildKernel(
+            "hint8_moe_swiglu_quant_from_splitk_wrow",
+            &.{ "PARTIALS", "WS" },
+            &.{ "ACT_Q", "ACT_S" },
+            "#define FUSED_MOE_MODE 53\n#define WROW 1\n" ++ SIGN_LUT_HEADER,
+            false,
+        );
+        swiglu_quant_sk_wrow_kernel = kern;
+        return kern;
+    }
     if (swiglu_quant_sk_kernel) |kern| return kern;
     const kern = try buildKernel(
         "hint8_moe_swiglu_quant_from_splitk",
         &.{"PARTIALS"},
         &.{ "ACT_Q", "ACT_S" },
-        "#define FUSED_MOE_MODE 53\n" ++ SIGN_LUT_HEADER,
+        "#define FUSED_MOE_MODE 53\n#define WROW 0\n" ++ SIGN_LUT_HEADER,
         false,
     );
     swiglu_quant_sk_kernel = kern;
@@ -4584,7 +4597,7 @@ pub fn swigluQuantHint8(
 
 /// Fused Split-K Reduce + SwiGLU + `splitmix64` sign + FWHT256 + symmetric B256F int8 quantization (`F`):
 /// sums `sk` (`2`, `4`, or `1..16`) Split-K partials (`[sk, M, 2 * inter]` or `[sk * M, 2 * inter]`)
-/// in registers in fixed `s = 0..sk-1` order (exact match to `kernels/reduce.metal` -> `swigluQuantHint8`),
+/// in registers in fixed `s = 0..sk-1` order (exact match to `kernels/reduce.metal` -> `swigluQuantHint8` in FP32),
 /// emitting `(xq [M, inter] int8, xs [inter / 256, M] f32)` in a single Metal dispatch.
 pub fn swigluQuantHint8FromSplitK(
     partials: mlx.mlx_array,
@@ -4592,7 +4605,37 @@ pub fn swigluQuantHint8FromSplitK(
     fmt_i: bf64.Format,
     st: mlx.mlx_stream,
 ) !QuantI8 {
-    if (sk < 1 or sk > 16) return error.TurboNaxBadShape;
+    return swigluQuantHint8FromSplitKImpl(partials, null, sk, fmt_i, false, st);
+}
+
+/// Exact BF16-boundary fused Split-K Reduce (+ optional B/R `ws[n]` row scale) + BF16 round +
+/// SwiGLU + `splitmix64` sign + FWHT256 + symmetric B256F int8 quantization (`F`).
+/// Sums `sk` Split-K partials (`[sk, M, 2 * inter]` or `[sk * M, 2 * inter]`) in fixed `s = 0..sk-1`
+/// order matching `kernels/reduce.metal` (`reduce` when `ws_opt == null`, `reduceWrow` when `ws_opt != null`),
+/// rounds both gate and up via `float(bfloat(val))` to reproduce the exact BF16 boundary of
+/// `gemmI8Block(..., .bfloat16) -> swigluQuantHint8` under the canonical `TNX_MOE_SWQ_FAST=0` contract
+/// (`metal::exp` + `precise::divide`; `TNX_MOE_SWQ_FAST=1` uses fast approximations and is not bit-equivalent),
+/// widens to `f32`, and quantizes in one Metal dispatch (0-ULP bit-for-bit identical `q` bytes and `s` scale bits,
+/// zero float atomics).
+pub fn swigluQuantHint8FromSplitKExactBf16(
+    partials: mlx.mlx_array,
+    ws_opt: ?mlx.mlx_array,
+    sk: c_int,
+    fmt_i: bf64.Format,
+    st: mlx.mlx_stream,
+) !QuantI8 {
+    return swigluQuantHint8FromSplitKImpl(partials, ws_opt, sk, fmt_i, true, st);
+}
+
+fn swigluQuantHint8FromSplitKImpl(
+    partials: mlx.mlx_array,
+    ws_opt: ?mlx.mlx_array,
+    sk: c_int,
+    fmt_i: bf64.Format,
+    round_bf16: bool,
+    st: mlx.mlx_stream,
+) !QuantI8 {
+    if (sk < 1 or sk > 16 or partials.ctx == null) return error.TurboNaxBadShape;
     const in_dt = mlx.mlx_array_dtype(partials);
     if (in_dt != .float32 and in_dt != .bfloat16 and in_dt != .float16) return error.TurboNaxBadShape;
     const sh = mlx.getShape(partials);
@@ -4607,6 +4650,7 @@ pub fn swigluQuantHint8FromSplitK(
         if (sh[0] != sk or sh[1] < 1) return error.TurboNaxBadShape;
         m_rows = sh[1];
         w2 = sh[2];
+        if (@as(i64, sk) * @as(i64, m_rows) > std.math.maxInt(c_int)) return error.TurboNaxBadShape;
         var reshaped = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(reshaped);
         try mlx.check(mlx.mlx_reshape(&reshaped, partials, &[_]c_int{ sk * m_rows, w2 }, 2, st));
@@ -4620,9 +4664,16 @@ pub fn swigluQuantHint8FromSplitK(
         return error.TurboNaxBadShape;
     }
     if (m_rows < 1 or w2 < 512 or @rem(w2, 2) != 0) return error.TurboNaxBadShape;
+    if (@as(i64, m_rows) * 256 > std.math.maxInt(c_int)) return error.TurboNaxBadShape;
     const inter = @divExact(w2, 2);
     if (fmt_i.scale != .block or fmt_i.h != 256 or fmt_i.b != 256 or fmt_i.wrow or @rem(inter, 256) != 0) {
         return error.TurboNaxBadShape;
+    }
+    const has_ws = ws_opt != null;
+    if (ws_opt) |ws| {
+        if (ws.ctx == null or mlx.mlx_array_dtype(ws) != .float32) return error.TurboNaxBadShape;
+        const wsh = mlx.getShape(ws);
+        if (wsh.len != 1 or wsh[0] != w2) return error.TurboNaxBadShape;
     }
 
     var part_c = mlx.mlx_array_new();
@@ -4631,13 +4682,15 @@ pub fn swigluQuantHint8FromSplitK(
 
     const nseg = @divExact(inter, 256);
     const nsg: c_int = @min(nseg, 8);
-    const kern = try getSwigluQuantSkKernel();
+    const tg_threads = nsg * 32;
+    const kern = try getSwigluQuantSkKernel(has_ws);
     const key = SwigluQuantSkCfgKey{
         .m_rows = m_rows,
         .inter = inter,
         .sk = sk,
         .nsg = nsg,
         .in_dt = in_dt,
+        .round_bf16 = round_bf16,
     };
     _ = std.c.pthread_mutex_lock(&g_fused_mu);
     const kcfg = g_swq_sk_h8_cfgs.get(key) orelse blk_cfg: {
@@ -4650,20 +4703,20 @@ pub fn swigluQuantHint8FromSplitK(
         const ssh = [_]c_int{ nseg, m_rows };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &qsh, 2, .int8));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ssh, 2, .float32));
-        const tg_threads = nsg * 32;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, m_rows * tg_threads, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "IN_T", in_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SK", sk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROUND_BF16", @intFromBool(round_bf16)));
         try g_swq_sk_h8_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
     };
     _ = std.c.pthread_mutex_unlock(&g_fused_mu);
 
-    const ins = [_]mlx.mlx_array{part_c};
-    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    const ins = [2]mlx.mlx_array{ part_c, ws_opt orelse part_c };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, if (has_ws) 2 else 1);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out_vec);

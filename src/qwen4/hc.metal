@@ -2244,6 +2244,9 @@ const size_t base = size_t(m_idx) * 256u + size_t(lane) * 8u;
 #ifndef WRITE_MIXED
 #define WRITE_MIXED 1
 #endif
+#ifndef HC6_DB_MT1
+#define HC6_DB_MT1 0
+#endif
 
 // Prefill fused up-GEMM (act_q [M, 256], act_s [M] @ up_q [HC*HIDDEN, 256], up_s [HC*HIDDEN])
 // + sigmoid(up) * n4 + mean_hc -> mixed [1, M, HIDDEN] bf16.
@@ -2960,7 +2963,7 @@ if constexpr (USE_H_TILE && N_HT_CHUNKS > 1) {
 
 float4 ws_pref = float4(0.0f);
 uint4 nw_pref = uint4(0);
-if constexpr (!USE_H_TILE && DIRECT_H_LOAD && (MT_UP > 1) && (CAP <= 32)) {
+if constexpr (!USE_H_TILE && DIRECT_H_LOAD && ((MT_UP > 1) || ((HC6_DB_MT1 != 0) && (FROM_H != 0))) && (CAP <= 32)) {
   if (m_live == BM) {
     auto hT_0 = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), bfloat>();
     auto hT_1 = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), bfloat>();
@@ -9417,11 +9420,14 @@ if (tid_21 < uint(HC)) {
 
 #elif HC_MODE == 22
 
-// Small-M NAX down GEMM (B256F) tiled over N (BN=64 -> 4 N-tiles, 64 TGs; or BN=32 -> 8 N-tiles, 128 TGs) x SPLIT_K (16):
+// Small-M NAX down GEMM (B256F) tiled over N (BN=64 -> 4 N-tiles, 64 TGs; or BN=32 -> 8 N-tiles, 128 TGs) x SPLIT_K (16 or 4):
 //   xq [M, K] int8, xs [K/256, M] f32 @ down_q [256, K] int8, down_s [K/256, 256] f32
-//   -> down_part [SPLIT_K, M, 256] f32.
+//   -> down_part [SPLIT_K, M, 256] f32 (or f16 when PART_F16 != 0).
 // BM in {32, 64, 128} so grid_y == 1 for all M <= 128 (W_down read ONCE, ZERO M-templated PSOs).
 // Grid: ((256 / BN) * NT, (M + BM - 1) / BM, SPLIT_K), TG: (NT, 1, 1). M read dynamically from xq_shape[0].
+#ifndef PART_F16
+#define PART_F16 0
+#endif
 using namespace mpp::tensor_ops;
 static_assert(K >= 256 && (K % 256) == 0, "HC_MODE 22 requires K multiple of 256");
 static_assert(BM == 32 || BM == 64 || BM == 128, "HC_MODE 22 requires BM in {32, 64, 128}");
@@ -9438,10 +9444,14 @@ constexpr int MAX_SG_B_22 = 4;
 constexpr int XS_SLOT_22 = MAX_SG_B_22 * BM;
 constexpr int WS_SLOT_22 = MAX_SG_B_22 * BN;
 constexpr int C_SC_22 = (XS_SLOT_22 + WS_SLOT_22) * 4;
+#if PART_F16 != 0
+constexpr int SMEM_22 = C_SC_22;
+#else
 constexpr int OT_ROWS_22 = 16;
 constexpr int OTP_22 = BN + 4;
 constexpr int OT_BYTES_22 = OT_ROWS_22 * OTP_22 * 4;
 constexpr int SMEM_22 = C_SC_22 > OT_BYTES_22 ? C_SC_22 : OT_BYTES_22;
+#endif
 static_assert(SMEM_22 <= 8192, "HC_MODE 22 SMEM exceeds 8 KB");
 
 const int M_22 = int(xq_shape[0]);
@@ -9541,6 +9551,40 @@ if (hover_22) {
   for (short i_ = 0; i_ < CAP_22; ++i_) acc_22[i_] = TNX_NAN;
 }
 
+#if PART_F16 != 0
+auto dT_22 = op_m_22.template get_destination_cooperative_tensor<decltype(a0_22), decltype(b0_22), half>();
+if (all_held_22) {
+#pragma clang loop unroll(full)
+  for (short i_ = 0; i_ < CAP_22; ++i_) dT_22[i_] = half(acc_22[i_]);
+} else {
+#pragma clang loop unroll(full)
+  TNX_FOR_HELD_IN_V(hm_22, CAP_22, i_) dT_22[i_] = half(acc_22[i_]);
+}
+if (hover_22) TNX_FOR_HELD_V(dT_22, i_) dT_22[i_] = half(TNX_NAN);
+if (m_live_22 == BM) {
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tC_22(
+      (device half*)down_part + (size_t(sk_idx_22) * size_t(M_22) + size_t(m0_22)) * 256u + size_t(n0_22),
+      dextents<int32_t, 2>(BN, BM),
+      array<int32_t, 2>({1, 256}));
+  dT_22.store(tC_22);
+} else {
+  if (all_held_22) {
+#pragma clang loop unroll(full)
+    TNX_FOR_ALL_IN(CAP_22, cT_22, i_, r_c, n_c) {
+      if (r_c < m_live_22) {
+        down_part[(size_t(sk_idx_22) * size_t(M_22) + size_t(m0_22 + r_c)) * 256u + size_t(n0_22 + n_c)] = half(acc_22[i_]);
+      }
+    }
+  } else {
+#pragma clang loop unroll(full)
+    TNX_FOR_HELD_IN(hm_22, CAP_22, cT_22, i_, r_c, n_c) {
+      if (r_c < m_live_22) {
+        down_part[(size_t(sk_idx_22) * size_t(M_22) + size_t(m0_22 + r_c)) * 256u + size_t(n0_22 + n_c)] = half(acc_22[i_]);
+      }
+    }
+  }
+}
+#else
 threadgroup float* ot_22 = (threadgroup float*)smem_22;
 constexpr int N_OT_CH_22 = BM / OT_ROWS_22;
 ulong ot_mask_22[N_OT_CH_22];
@@ -9578,15 +9622,19 @@ for (int ch_i = 0; ch_i < N_OT_CH_22; ++ch_i) {
     }
   }
 }
+#endif
 
 #elif HC_MODE == 23
 
-// Small-M deterministic 1-SG/TG reduction of down_part [SPLIT_K, M, 256] f32
+// Small-M deterministic 1-SG/TG reduction of down_part [SPLIT_K, M, 256] f32 (or f16 when PART_F16 != 0)
 // + SiLU + SplitMix64 + H=256 FWHT + INT8-RF quant -> (act_q [M, 256] int8, act_s [M] f32)
 // + optional deterministic reduction of inj_part [HC, M, HC] f32 -> inj [1, M, HC, 1] bf16.
 // Grid: (M * 32, 1, 1), TG: (32, 1, 1). Zero M-templated PSOs, zero barriers, zero SMEM.
 #ifndef HC_WITH_INJ_PART
 #define HC_WITH_INJ_PART 0
+#endif
+#ifndef PART_F16
+#define PART_F16 0
 #endif
 
 constexpr float FLOOR_S_23 = 1e-20f;
@@ -9609,6 +9657,16 @@ if (sk_cnt_23 == 16) {
   float4 e0 = float4(0.0f), e1 = float4(0.0f);
 #pragma clang loop unroll(full)
   for (int k_i = 0; k_i < 4; ++k_i) {
+#if PART_F16 != 0
+    const uint4 u0 = *(const device uint4*)(down_part + size_t(k_i * 4 + 0) * m_stride_23 + base_23);
+    const uint4 u1 = *(const device uint4*)(down_part + size_t(k_i * 4 + 1) * m_stride_23 + base_23);
+    const uint4 u2 = *(const device uint4*)(down_part + size_t(k_i * 4 + 2) * m_stride_23 + base_23);
+    const uint4 u3 = *(const device uint4*)(down_part + size_t(k_i * 4 + 3) * m_stride_23 + base_23);
+    a0 += float4(as_type<half4>(u0.xy)); a1 += float4(as_type<half4>(u0.zw));
+    b0 += float4(as_type<half4>(u1.xy)); b1 += float4(as_type<half4>(u1.zw));
+    c0 += float4(as_type<half4>(u2.xy)); c1 += float4(as_type<half4>(u2.zw));
+    e0 += float4(as_type<half4>(u3.xy)); e1 += float4(as_type<half4>(u3.zw));
+#else
     const device float4* p0 = (const device float4*)(down_part + size_t(k_i * 4 + 0) * m_stride_23 + base_23);
     const device float4* p1 = (const device float4*)(down_part + size_t(k_i * 4 + 1) * m_stride_23 + base_23);
     const device float4* p2 = (const device float4*)(down_part + size_t(k_i * 4 + 2) * m_stride_23 + base_23);
@@ -9617,10 +9675,29 @@ if (sk_cnt_23 == 16) {
     b0 += p1[0]; b1 += p1[1];
     c0 += p2[0]; c1 += p2[1];
     e0 += p3[0]; e1 += p3[1];
+#endif
   }
   d0_23 = (a0 + b0) + (c0 + e0);
   d1_23 = (a1 + b1) + (c1 + e1);
 } else if (sk_cnt_23 == 8) {
+#if PART_F16 != 0
+  const uint4 u0 = *(const device uint4*)(down_part + 0u * m_stride_23 + base_23);
+  const uint4 u1 = *(const device uint4*)(down_part + 1u * m_stride_23 + base_23);
+  const uint4 u2 = *(const device uint4*)(down_part + 2u * m_stride_23 + base_23);
+  const uint4 u3 = *(const device uint4*)(down_part + 3u * m_stride_23 + base_23);
+  const uint4 u4 = *(const device uint4*)(down_part + 4u * m_stride_23 + base_23);
+  const uint4 u5 = *(const device uint4*)(down_part + 5u * m_stride_23 + base_23);
+  const uint4 u6 = *(const device uint4*)(down_part + 6u * m_stride_23 + base_23);
+  const uint4 u7 = *(const device uint4*)(down_part + 7u * m_stride_23 + base_23);
+  d0_23 = ((float4(as_type<half4>(u0.xy)) + float4(as_type<half4>(u1.xy))) +
+           (float4(as_type<half4>(u2.xy)) + float4(as_type<half4>(u3.xy)))) +
+          ((float4(as_type<half4>(u4.xy)) + float4(as_type<half4>(u5.xy))) +
+           (float4(as_type<half4>(u6.xy)) + float4(as_type<half4>(u7.xy))));
+  d1_23 = ((float4(as_type<half4>(u0.zw)) + float4(as_type<half4>(u1.zw))) +
+           (float4(as_type<half4>(u2.zw)) + float4(as_type<half4>(u3.zw)))) +
+          ((float4(as_type<half4>(u4.zw)) + float4(as_type<half4>(u5.zw))) +
+           (float4(as_type<half4>(u6.zw)) + float4(as_type<half4>(u7.zw))));
+#else
   const device float4* p0 = (const device float4*)(down_part + 0u * m_stride_23 + base_23);
   const device float4* p1 = (const device float4*)(down_part + 1u * m_stride_23 + base_23);
   const device float4* p2 = (const device float4*)(down_part + 2u * m_stride_23 + base_23);
@@ -9631,18 +9708,36 @@ if (sk_cnt_23 == 16) {
   const device float4* p7 = (const device float4*)(down_part + 7u * m_stride_23 + base_23);
   d0_23 = ((p0[0] + p1[0]) + (p2[0] + p3[0])) + ((p4[0] + p5[0]) + (p6[0] + p7[0]));
   d1_23 = ((p0[1] + p1[1]) + (p2[1] + p3[1])) + ((p4[1] + p5[1]) + (p6[1] + p7[1]));
+#endif
 } else if (sk_cnt_23 == 4) {
+#if PART_F16 != 0
+  const uint4 u0 = *(const device uint4*)(down_part + 0u * m_stride_23 + base_23);
+  const uint4 u1 = *(const device uint4*)(down_part + 1u * m_stride_23 + base_23);
+  const uint4 u2 = *(const device uint4*)(down_part + 2u * m_stride_23 + base_23);
+  const uint4 u3 = *(const device uint4*)(down_part + 3u * m_stride_23 + base_23);
+  d0_23 = ((float4(as_type<half4>(u0.xy)) + float4(as_type<half4>(u1.xy))) +
+           float4(as_type<half4>(u2.xy))) + float4(as_type<half4>(u3.xy));
+  d1_23 = ((float4(as_type<half4>(u0.zw)) + float4(as_type<half4>(u1.zw))) +
+           float4(as_type<half4>(u2.zw))) + float4(as_type<half4>(u3.zw));
+#else
   const device float4* p0 = (const device float4*)(down_part + 0u * m_stride_23 + base_23);
   const device float4* p1 = (const device float4*)(down_part + 1u * m_stride_23 + base_23);
   const device float4* p2 = (const device float4*)(down_part + 2u * m_stride_23 + base_23);
   const device float4* p3 = (const device float4*)(down_part + 3u * m_stride_23 + base_23);
   d0_23 = ((p0[0] + p1[0]) + p2[0]) + p3[0];
   d1_23 = ((p0[1] + p1[1]) + p2[1]) + p3[1];
+#endif
 } else {
   for (int sk_i = 0; sk_i < sk_cnt_23; ++sk_i) {
+#if PART_F16 != 0
+    const uint4 u = *(const device uint4*)(down_part + size_t(sk_i) * m_stride_23 + base_23);
+    d0_23 += float4(as_type<half4>(u.xy));
+    d1_23 += float4(as_type<half4>(u.zw));
+#else
     const device float4* dp = (const device float4*)(down_part + size_t(sk_i) * m_stride_23 + base_23);
     d0_23 += dp[0];
     d1_23 += dp[1];
+#endif
   }
 }
 

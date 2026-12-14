@@ -538,7 +538,36 @@ pub fn gemmI8Block(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: ml
 
 pub const FinalDn = struct { det: hint8_moe_fused.Det5Deferred, gate: mlx.mlx_array };
 
-pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream, final: ?FinalDn) !mlx.mlx_array {
+/// Unreduced split-K FP32 slice partials `[split * M, N]` and validated `split` count (`> 1`)
+/// emitted by `gemmI8BlockSplitPartials`.
+pub const SplitPartials = struct {
+    partials: mlx.mlx_array,
+    split: c_int,
+
+    pub fn deinit(self: *SplitPartials) void {
+        _ = mlx.mlx_array_free(self.partials);
+    }
+};
+
+/// Exposes raw split-K FP32 slice partials `[cfg.split * M, N]` from the exact validated `gemmI8Block`
+/// producer (`cfg.split > 1`) and cached kernel configs, skipping the standalone `reduce` / `reduceWrow`
+/// pass so a fused epilogue (e.g. `hint8_moe_fused.swigluQuantHint8FromSplitKExactBf16`) can consume them
+/// directly. Refuses with `error.TurboNaxBadShape` if `cfg.split <= 1` or `refusalBlock` rejects the call.
+pub fn gemmI8BlockSplitPartials(
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    cfg: Config,
+    out: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !SplitPartials {
+    if (cfg.split <= 1) return error.TurboNaxBadShape;
+    const y = try gemmI8BlockCore(x, w, xs, ws, cfg, out, s, null);
+    return .{ .partials = y, .split = cfg.split };
+}
+
+fn gemmI8BlockCore(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream, final: ?FinalDn) !mlx.mlx_array {
     if (refusalBlock(cfg, x, w, xs, ws, out)) |why| {
         std.debug.print("turbonax: refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
@@ -600,9 +629,16 @@ pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, s));
     var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
-    if (!split) return y;
+    return y;
+}
+
+pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream, final: ?FinalDn) !mlx.mlx_array {
+    const y = try gemmI8BlockCore(x, w, xs, ws, cfg, out, s, final);
+    if (cfg.split <= 1) return y;
     defer _ = mlx.mlx_array_free(y);
+    const d = try dims(x, w);
     if (!cfg.wrow) return reduce(.bf16, y, null, null, d.m, d.n, cfg.split, out, s);
     return reduceWrow(y, ws, d.m, d.n, cfg.split, out, s);
 }
