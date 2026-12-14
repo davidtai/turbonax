@@ -1173,7 +1173,7 @@ def pack_lut_gptq_g16b_b256f_gpu(
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if cd_iters is None:
-        raise ValueError("the sweep-only switch is not defined for G16B (not a HINT4M/L/XL format): refused")
+        raise ValueError("the sweep-only switch is not defined for L4G16B (not a HINT4M/L/XL format): refused")
     lut_i8 = HINT4_LUT_G16B if lut is None else np.asarray(lut, dtype=np.int8)
     biases_i8 = HINT4_G16B_BIASES if biases is None else np.asarray(biases, dtype=np.int8)
     lut64_i8, _, _, _ = _get_g16b_tables(lut_i8, biases_i8)

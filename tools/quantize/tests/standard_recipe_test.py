@@ -15,7 +15,7 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    --hessians is refused; --dry-run needs no Hessians; --no-gpu and --no-verify turn their defaults off
   workers          --workers above 1 with --gpu (the default) is refused by name, by convert_settings and by main,
                    before any file is read (it used to be forced to 1 with a printed line); --no-gpu keeps the workers
-  build           the real convert, end to end, through main with the bare recipe command line (--src --dst
+  build            the real convert, end to end, through main with the bare recipe command line (--src --dst
                    --hessians) on the oracle's synthetic checkpoint plus an MTP head, with a collector-form H1 dir
                    (recipe_inputs): the pack's hint4l_quant marker, its report's hessian_policy and every quantized
                    tensor's record equal R0's recipe fields (R0_MARKER, R0_HESSIAN_POLICY, R0_TENSOR_CLASSES; no path,
@@ -31,9 +31,9 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    right sha256 assembles and records it in config.json's ple_ngram_table
 
 R0's argv below is copied from its records (collect.watchdog.json, build.watchdog.json; standard-recipe/r0-records),
-with the box paths replaced by placeholders. No placeholder path is read: the collect, quantize, hessians and ngram
-checks stop before the file system. The ngram case reads the repository's own table, src/hint4l/lut_g16_m8_v1.npy
-(fmt_of); the build case writes and reads only its own temporary directory.
+with the box paths replaced by placeholders. No placeholder path is read: the collect, quantize, hessians, workers and
+ngram checks stop before the file system. The ngram case reads the repository's own table, src/hint4l/lut_g16_m8_v1.npy
+(fmt_of); the build, rtn-record and ngram-sha cases write and read only their own temporary directories.
 
 Run on a box with the quantizer venv (MLX 0.33, Python 3.12), never on the laptop:
     <quantizer venv>/bin/python -I tools/quantize/tests/standard_recipe_test.py

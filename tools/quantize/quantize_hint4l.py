@@ -2360,7 +2360,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sweep-only", action="store_true",
                     help="GPTAQ's switch: keep the GPTQ sweep's own codes and scales (no coordinate descent, no scale "
                          "refit after it); recorded in the marker's post_sweep. Refused with --cd-iters, with "
-                         "--rounding yaqa, with --sketch and with the G16B formats")
+                         "--rounding yaqa, with --sketch and with L4G16B (hint4l-g16b)")
     ap.add_argument("--no-actorder", action="store_true", help="Disable descending Hessian sub-block ordering in GPTQ")
     ap.add_argument("--mixed-hint8-layers", type=str, default="", help="Layer indices/ranges (e.g. '0-3,38-39') to keep MoE experts at HINT8")
     ap.add_argument("--include-vision", action="store_true", help="Also quantize vision tower matrices")
