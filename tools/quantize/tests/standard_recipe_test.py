@@ -8,16 +8,24 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    settings, and the README's command (the bare one plus the memory guards) to R0's argv exactly
   quantize         quantize_hint4l.py with only --src, --dst and --hessians resolves, through convert_settings, to
                    the recipe's settings (hint4l_report.json of R0); R0's recorded argv resolves to the same settings
+                   (it also names its pack); a Namespace with only src, dst and hessians resolves exactly as the bare
+                   command line (every other field from build_parser()'s defaults, the one owner)
   hessians         leaving out --hessians without --no-hessians is refused by name, by convert_settings and by the
                    command line (main), before any file is read; --no-hessians gives an RTN build; --no-hessians with
                    --hessians is refused; --dry-run needs no Hessians; --no-gpu and --no-verify turn their defaults off
+  build            the real convert, end to end, through main with the bare recipe command line (--src --dst
+                   --hessians) on the oracle's synthetic checkpoint plus an MTP head, with a collector-form H1 dir
+                   (recipe_inputs): the pack's hint4l_quant marker, its report's hessian_policy and every quantized
+                   tensor's record equal R0's recipe fields (R0_MARKER, R0_HESSIAN_POLICY, R0_TENSOR_CLASSES; no path,
+                   sha256 or count). Needs MLX Metal (the recipe's --gpu): on a box without it the case fails and says so
   ngram            quantize_ple_ngram.py convert with only --src and --out resolves to the published table's
                    settings (--gram balanced, --format hint4xl: L4G16M8-B128F on the g16-m8-v1 table, checked by
                    fmt_of against hint_spec's sha256); the recipe's assemble command parses with the table beside it
 
 R0's argv below is copied from its records (collect.watchdog.json, build.watchdog.json; standard-recipe/r0-records),
-with the box paths replaced by placeholders. No placeholder path is read: every check stops before the file system.
-The only file read is the repository's own table, src/hint4l/lut_g16_m8_v1.npy (fmt_of, in the ngram case).
+with the box paths replaced by placeholders. No placeholder path is read: the collect, quantize, hessians and ngram
+checks stop before the file system. The ngram case reads the repository's own table, src/hint4l/lut_g16_m8_v1.npy
+(fmt_of); the build case writes and reads only its own temporary directory.
 
 Run on a box with the quantizer venv (MLX 0.33, Python 3.12), never on the laptop:
     <quantizer venv>/bin/python -I tools/quantize/tests/standard_recipe_test.py
@@ -56,8 +64,16 @@ RECIPE = {
         "max_nll": 6.0,
     },
     "quantize": {
+        "src": Path(SRC),
+        "dst": Path(DST),
+        "dry_run": False,
+        "pack_name": None,  # R0's argv names its pack (HINT4L-QA-R0): a label, not a setting
         "trunk_format": "hint8",
         "expert_format": "hint4l-g16",
+        "include_vision": False,
+        "include": None,
+        "exclude": None,
+        "chunk_rows": 1024,
         "passes": 2,
         "alphas": (0.9, 1.0, 1.1),
         "gptq_damp": 0.01,
@@ -93,6 +109,53 @@ RECIPE = {
         "lut": "HINT4_LUT_G16_M8",
         "row_bytes": 76,
     },
+}
+
+# R0's pack records, the recipe's fields only (no path, sha256, commit, pack name or count that depends on the
+# checkpoint), copied from standard-recipe/r0-records: config.json's hint4l_quant and hint4l_report.json.
+R0_MARKER = {
+    "trunk_format": "hint8",
+    "expert_format": "hint4l-g16",
+    "trunk_layout": "I8-H256-B256F",
+    "expert_layout": "L4G16-H256-B256F",
+    "emit_as_hint8": False,
+    "hadamard": 256,
+    "block_size": 256,
+    "passes": 2,
+    "alphas": [0.9, 1.0, 1.1],
+    "post_sweep": "2 rounds of coordinate descent, each followed by the H-weighted outer-scale refit",
+    "bf16_scales": False,
+    "gpu": True,
+    "hint8_scale": "s = max(a / 127, f32(1e-20)), correctly rounded f32 division (standard 2.2 rule 4)",
+    "rounding": "gptq",
+}
+# hint8_rounding: GPTQ on every HINT8 tensor with a Hessian, the MTP head's at RTN
+R0_HINT8_ROUNDING = {"rounding": "gptq+rtn", "mode": "gptq"}
+# hint4l_report.json's top level carries the marker's fields but the layouts, emit_as_hint8, hadamard and block_size
+R0_REPORT = {k: v for k, v in R0_MARKER.items()
+             if k not in ("trunk_layout", "expert_layout", "emit_as_hint8", "hadamard", "block_size")}
+R0_HESSIAN_POLICY = {
+    "default": "per-expert",
+    "shared_bank_hessian": False,
+    "min_expert_tokens": "K (the projection's input width)",
+    "expert_h_shrink": False,
+    "rtn_without_hessian_rule": "mtp",
+}
+R0_BANK_SOURCES = {"none", "per-expert"}  # hessian_policy.banks' keys: the MTP head's banks have no Hessian
+MTP_RTN = "no Hessian (--rtn-without-hessian mtp)"
+# R0's tensor records by class (kind, an MTP head tensor): the fields the recipe sets. An expert bank's record also
+# has experts = E and min_expert_tokens = K (checked as rules below); its token statistics depend on the checkpoint.
+R0_TENSOR_CLASSES = {
+    ("trunk_2d", False): {"format": "hint8", "gptq": True, "rounding": "gptq", "hessian": {"source": "tensor"}},
+    ("expert_3d", False): {"format": "hint4l-g16", "gptq": True, "rounding": "gptq",
+                           "hessian.source": "per-expert", "hessian.shrink": False,
+                           "hessian.fallback_to": "the bank H, damped as every H (--gptq-damp)"},
+    ("trunk_2d", True): {"format": "hint8", "gptq": False, "rounding": "rtn",
+                         "hessian": {"source": "none", "rtn": MTP_RTN}},
+    ("expert_3d", True): {"format": "hint4l-g16", "gptq": False, "rounding": "rtn",
+                          "hessian": {"source": "none", "rtn": MTP_RTN}},
+    # not in R0 (Qwen4 has no 2-D experts): the oracle checkpoint's w1 takes the recipe's expert format, GPTQ on its H
+    ("expert_2d", False): {"format": "hint4l-g16", "gptq": True, "rounding": "gptq", "hessian": {"source": "tensor"}},
 }
 
 BARE_COLLECT = ["collect", "--model", SRC, "--tokens", TOKENS, "--out", H1_OUT]
@@ -150,6 +213,8 @@ def collect():
 
 
 def quantize():
+    import argparse
+
     import quantize_hint4l as qh
 
     def settings(argv):
@@ -157,11 +222,17 @@ def quantize():
 
     bare, r0 = settings(BARE_QUANTIZE), settings(R0_QUANTIZE)
     bad = diff(bare, RECIPE["quantize"])
-    same = bare == r0
+    r0_name = r0.get("pack_name") == "HINT4L-QA-R0"
+    same = {**r0, "pack_name": None} == bare  # R0's argv also names its pack; every setting is the same
     post = qh.post_sweep_record(bare.get("cd_iters"))
-    case("quantize", not bad and same and post == RECIPE["quantize"]["post_sweep"],
+    # a Namespace with only the three recipe inputs takes every other field from build_parser()'s defaults
+    ns = qh.convert_settings(argparse.Namespace(src=Path(SRC), dst=Path(DST), hessians=Path(HESSIANS)))
+    ns_same = ns == bare
+    case("quantize", not bad and same and r0_name and post == RECIPE["quantize"]["post_sweep"] and ns_same,
          f"bare: {bad or 'the recipe, field by field'}; R0's argv resolves to the same settings {same}"
-         + ("" if same else f" (R0: {diff(r0, bare)})") + f"; marker post_sweep {post!r}")
+         + ("" if same else f" (R0: {diff(r0, bare)})") + f", with its pack name {r0_name}; marker post_sweep {post!r}; "
+         f"a Namespace(src, dst, hessians) resolves as the bare command line {ns_same}"
+         + ("" if ns_same else f" ({diff(ns, bare)})"))
 
 
 def hessians():
@@ -184,6 +255,132 @@ def hessians():
          f"--no-verify turn them off {off_ok}")
 
 
+RECIPE_QUANTIZED = (  # the tensors the recipe quantizes in recipe_inputs' checkpoint
+    "model.layers.0.self_attn.q_proj.weight",
+    "lm_head.weight",
+    "model.layers.0.mlp.experts.gate_up_proj",
+    "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+    "mtp.layers.0.self_attn.q_proj.weight",
+    "mtp.layers.0.mlp.experts.gate_up_proj",
+)
+RECIPE_KEPT = ("model.layers.0.mlp.bad_k_proj.weight", "model.layers.0.input_layernorm.weight")  # stored as they are
+FALLBACK_EXPERTS = [1]  # recipe_inputs plants 100 routed tokens for expert 1 of the bank, below K = 512
+
+
+def recipe_inputs(root):
+    """The recipe build's inputs under root: the oracle's checkpoint (quantize_hint4l.oracle_checkpoint) plus an MTP
+    head shard, and a collector-form H1 run dir, root/h1-out: h1/ holds each trunk linear's and each expert's Hessian
+    (block-diagonal, [K/256, 256, 256]), the bank's per-expert Hessians with its token counts and bank Hessian, and
+    meta.json is the collector's record (collect_h1.py collect's fields: forward, model config and tokens sha256,
+    sequences, every H1 file's sha256). The MTP head has no H1, as in the collector's forward. Returns (src, h1)."""
+    import json
+
+    import numpy as np
+
+    import collect_h1 as ch
+    import quantize_hint4l as qh
+
+    rng = np.random.default_rng(2026)
+    src = root / "src"
+    src.mkdir()
+    qh.oracle_checkpoint(src, rng)
+    mtp = {"mtp.layers.0.self_attn.q_proj.weight": rng.normal(0.0, 0.25, (64, 512)).astype(np.float32),
+           "mtp.layers.0.mlp.experts.gate_up_proj": rng.normal(0.0, 0.25, (4, 32, 512)).astype(np.float32)}
+    mtp_shard = "model-mtp.safetensors"
+    qh.write_safetensors(src / mtp_shard, [(n, "BF16", list(w.shape), qh._f32_to_bf16_bytes(w)) for n, w in mtp.items()])
+    idx = json.loads((src / "model.safetensors.index.json").read_text())
+    idx["weight_map"].update({n: mtp_shard for n in mtp})
+    (src / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2))
+
+    def blocks(n_blk):  # positive definite 256 x 256 blocks, x^T x over 1,024 samples
+        return np.stack([(lambda x: x.T @ x / 1024)(rng.standard_normal((1024, 256))) for _ in range(n_blk)]).astype(np.float32)
+
+    run = root / "h1-out"
+    h1 = run / "h1"
+    h1.mkdir(parents=True)
+    np.save(h1 / "layers.0.self_attn.q_proj.npy", blocks(2))
+    np.save(h1 / "lm_head.npy", blocks(2))
+    np.save(h1 / "layers.0.block_sparse_moe.experts.0.w1.npy", blocks(2))
+    bank = "layers.0.mlp.experts.gate_up_proj"
+    np.save(h1 / f"{bank}.npy", np.stack([blocks(2) for _ in range(4)]))
+    np.save(h1 / f"{bank}.bank.npy", blocks(2))
+    np.save(h1 / f"{bank}.tokens.npy", np.array([1000, 100, 1000, 1000], dtype=np.int64))
+    tokens = root / "calib.npy"
+    np.save(tokens, np.zeros((2, 8), dtype=np.int32))
+    meta = {"forward": "omlx-0.8.5", "forward_record": {"forward": "omlx-0.8.5"},
+            "model_config_sha256": ch.file_sha256(src / "config.json"), "calib": None, "tokens_file": str(tokens),
+            "tokens_sha256": ch.file_sha256(tokens), "sequences": 2, "ctx": 8, "batch": 1, "seq_start": 0,
+            "max_seqs": None, "sequence_range": [0, 2], "tool_commit": "standard_recipe_test",
+            "files": ch.h1_files_record(run)}
+    (run / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
+    return src, h1
+
+
+def record_fields(rec, want):
+    """rec's values for want's fields; a dotted field ("hessian.source") reads one level down."""
+    out = {}
+    for f in want:
+        head, _, sub = f.partition(".")
+        out[f] = (rec.get(head) or {}).get(sub) if sub else rec.get(head)
+    return out
+
+
+def build():
+    import json
+    import tempfile
+
+    import quantize_hint4l as qh
+
+    if not qh.is_gpu_available():
+        case("build", False, "MLX Metal is not available on this box: the recipe rounds on the GPU (--gpu, on by "
+             "default), so its build cannot run here. Run this case on a box with MLX on Apple silicon")
+        return
+    with tempfile.TemporaryDirectory(prefix="standard_recipe_build_") as td:
+        root = Path(td)
+        src, h1 = recipe_inputs(root)
+        dst = root / "pack"
+        rc = qh.main(["--src", str(src), "--dst", str(dst), "--hessians", str(h1)])  # the bare recipe command line
+        marker = json.loads((dst / "config.json").read_text())["hint4l_quant"]
+        report = json.loads((dst / "hint4l_report.json").read_text())
+        wm = json.loads((dst / "model.safetensors.index.json").read_text())["weight_map"]
+    bad = [] if rc == 0 else [f"main returned {rc}"]
+    bad += [f"marker {e}" for e in diff(record_fields(marker, R0_MARKER), R0_MARKER)]
+    bad += [f"report {e}" for e in diff(record_fields(report, R0_REPORT), R0_REPORT)]
+    for where, rec in (("marker", marker), ("report", report)):
+        hr = rec.get("hint8_rounding") or {}
+        bad += [f"{where} hint8_rounding {e}" for e in diff(record_fields(hr, R0_HINT8_ROUNDING), R0_HINT8_ROUNDING)]
+    hp = report.get("hessian_policy") or {}
+    bad += [f"hessian_policy {e}" for e in diff(record_fields(hp, R0_HESSIAN_POLICY), R0_HESSIAN_POLICY)]
+    if set(hp.get("banks") or {}) != R0_BANK_SOURCES:
+        bad.append(f"hessian_policy banks {hp.get('banks')}, want the sources {sorted(R0_BANK_SOURCES)}")
+    mtp_names = {n for n in RECIPE_QUANTIZED if qh.is_mtp_tensor(n)}
+    if set(hp.get("rtn_without_hessian") or []) != mtp_names:
+        bad.append(f"hessian_policy rtn_without_hessian {hp.get('rtn_without_hessian')}, want the MTP head {sorted(mtp_names)}")
+    hs = hp.get("hessian_source") or {}
+    if hs.get("forward") != "omlx-0.8.5" or hs.get("files_hashed") is not True:
+        bad.append(f"hessian_source {hs}: not the collector's record")
+    tensors = {t.get("name"): t for t in report.get("tensors") or []}
+    if set(tensors) != set(RECIPE_QUANTIZED):
+        bad.append(f"quantized {sorted(tensors)}, want {sorted(RECIPE_QUANTIZED)}")
+    for name, t in tensors.items():
+        cls = (t.get("kind"), qh.is_mtp_tensor(name))
+        want = R0_TENSOR_CLASSES.get(cls)
+        if want is None:
+            bad.append(f"{name}: class {cls} has no record in R0")
+            continue
+        bad += [f"{name} {e}" for e in diff(record_fields(t, want), want)]
+        if cls == ("expert_3d", False):  # the recipe's rules: E experts, threshold K, the planted fallback
+            rules = {"hessian.experts": t["shape"][0], "hessian.min_expert_tokens": t["shape"][-1],
+                     "hessian.fallback_experts": FALLBACK_EXPERTS}
+            bad += [f"{name} {e}" for e in diff(record_fields(t, rules), rules)]
+    for name in RECIPE_KEPT:
+        if name not in wm or name in tensors:
+            bad.append(f"{name}: not stored as it is")
+    case("build", not bad,
+         f"the bare recipe command line on the oracle checkpoint + an MTP head + a collector-form H1: "
+         f"{bad or 'marker, report, hessian_policy and every tensor record are the recipe fields of R0'}")
+
+
 def ngram():
     import hint_spec
     import quantize_ple_ngram as qn
@@ -202,7 +399,7 @@ def ngram():
          f"assemble --table parses (no --artifact) {asm_ok}")
 
 
-CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "ngram": ngram}
+CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "build": build, "ngram": ngram}
 
 
 def main(a):

@@ -1258,6 +1258,13 @@ def read_rotated(src_root: Path, wm: Dict[str, str], k: str, kind: str, use_gpu:
     return out
 
 
+def with_parser_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """args over build_parser()'s defaults. The parser is the one owner of every default: a caller's Namespace that
+    leaves a field out (the oracle, yaqa_sketch.py, a test) takes the command line's default for it, never a second
+    fallback written here. A field the caller gives, None included, is kept as given."""
+    return argparse.Namespace(**{**vars(build_parser().parse_args([])), **vars(args)})
+
+
 def round_settings(args: argparse.Namespace, in_memory_sketch: bool = False
                    ) -> Tuple[int, Tuple[float, ...], float, bool, Optional[int]]:
     """(passes, alphas, gptq_damp, actorder, cd_iters) from convert's arguments: the one owner, for convert and for
@@ -1265,23 +1272,22 @@ def round_settings(args: argparse.Namespace, in_memory_sketch: bool = False
     under --sweep-only (GPTAQ's switch: the GPTQ sweep's own codes and scales, no coordinate descent and no scale
     refit after it). --sweep-only is refused with an explicit --cd-iters, and with any sketch rounding (--rounding
     yaqa, --sketch <dir>, or convert's in-memory sketch store: in_memory_sketch): the sketch rounder,
-    yaqa_round_bank, has no sweep-only form."""
-    passes = 1 if args.fast else 2
-    alphas: Tuple[float, ...] = (1.0,) if args.fast else (0.90, 1.0, 1.10)
-    cd = getattr(args, "cd_iters", None)
-    if bool(getattr(args, "sweep_only", False)):
-        if cd is not None:
+    yaqa_round_bank, has no sweep-only form. A field args leaves out takes build_parser()'s default."""
+    a = with_parser_defaults(args)
+    passes = 1 if a.fast else 2
+    alphas: Tuple[float, ...] = (1.0,) if a.fast else (0.90, 1.0, 1.10)
+    if bool(a.sweep_only):
+        if a.cd_iters is not None:
             raise ValueError("--sweep-only and --cd-iters together: the sweep-only switch runs no coordinate descent")
-        if (getattr(args, "rounding", "gptq") or "gptq") == "yaqa":
+        if a.rounding == "yaqa":
             raise ValueError("--sweep-only with --rounding yaqa: the switch is GPTQ's (GPTAQ mode); refused")
-        if getattr(args, "sketch", None) is not None or in_memory_sketch:
+        if a.sketch is not None or in_memory_sketch:
             raise ValueError("--sweep-only with a sketch (--sketch or an in-memory sketch store): the sketch rounder "
                              "(yaqa_round_bank) has no sweep-only form; refused")
         cd_iters: Optional[int] = None
     else:
-        cd_iters = 2 if cd is None else int(cd)
-    return (passes, alphas, float(getattr(args, "gptq_damp", 0.01)), not bool(getattr(args, "no_actorder", False)),
-            cd_iters)
+        cd_iters = 2 if a.cd_iters is None else int(a.cd_iters)
+    return passes, alphas, float(a.gptq_damp), not bool(a.no_actorder), cd_iters
 
 
 def post_sweep_record(cd_iters: Optional[int]) -> str:
@@ -1300,40 +1306,52 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
     A rounding run needs one Hessian source: --hessians <dir> (the standard recipe), a sketch (--sketch <dir>,
     --rounding yaqa, or convert's in-memory sketch store: in_memory_sketch), or the explicit RTN opt-in --no-hessians
     (experimental). With none of them the run is refused by name; --no-hessians with a Hessian source is refused too.
-    --dry-run rounds nothing and needs no source."""
-    passes, alphas, gptq_damp, actorder, cd_iters = round_settings(args, in_memory_sketch=in_memory_sketch)
-    rounding = getattr(args, "rounding", "gptq") or "gptq"
-    hint8_rounding = getattr(args, "hint8_rounding", "gptq") or "gptq"
+    --dry-run rounds nothing and needs no source.
+
+    A field args leaves out takes build_parser()'s default (with_parser_defaults), so a Namespace with only --src,
+    --dst and --hessians resolves exactly as the bare command line does."""
+    a = with_parser_defaults(args)
+    passes, alphas, gptq_damp, actorder, cd_iters = round_settings(a, in_memory_sketch=in_memory_sketch)
+    rounding = a.rounding
+    hint8_rounding = a.hint8_rounding
     if hint8_rounding not in ("gptq", "rtn"):
         raise ValueError(f"--hint8-rounding {hint8_rounding!r}: gptq or rtn")
     if rounding not in ("gptq", "yaqa"):
         raise ValueError(f"--rounding {rounding!r}: gptq or yaqa")
-    hessians = getattr(args, "hessians", None)
-    no_hessians = bool(getattr(args, "no_hessians", False))
-    sketch_path = getattr(args, "sketch", None)
+    hessians = a.hessians
+    no_hessians = bool(a.no_hessians)
+    sketch_path = a.sketch
     sketch_use = "yaqa" if rounding == "yaqa" else ("h1" if (sketch_path is not None or in_memory_sketch) else None)
     if no_hessians and (hessians is not None or sketch_use is not None):
         raise ValueError("--no-hessians (RTN, experimental) with a Hessian source (--hessians, --sketch or --rounding "
                          "yaqa). Refused: give one")
-    if hessians is None and sketch_use is None and not no_hessians and not bool(getattr(args, "dry_run", False)):
+    if hessians is None and sketch_use is None and not no_hessians and not bool(a.dry_run):
         raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
                          "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
     return {
-        "trunk_format": getattr(args, "trunk_format", None),
-        "expert_format": getattr(args, "expert_format", None),
+        "src": a.src,
+        "dst": a.dst,
+        "dry_run": bool(a.dry_run),
+        "pack_name": a.pack_name,
+        "trunk_format": a.trunk_format,
+        "expert_format": a.expert_format,
+        "include_vision": bool(a.include_vision),
+        "include": a.include,
+        "exclude": a.exclude,
+        "chunk_rows": int(a.chunk_rows),
         "passes": passes,
         "alphas": alphas,
         "gptq_damp": gptq_damp,
         "actorder": actorder,
         "cd_iters": cd_iters,
         "post_sweep": post_sweep_record(cd_iters),
-        "workers": max(1, int(getattr(args, "workers", 1))),
-        "mixed_hint8_layers": _parse_layer_set(getattr(args, "mixed_hint8_layers", "")),
-        "emit_as_hint8": bool(getattr(args, "emit_as_hint8", False)),
-        "bf16_scales": bool(getattr(args, "bf16_scales", False)),
-        "gpu": bool(getattr(args, "gpu", False)),
-        "verify": bool(getattr(args, "verify", False)),
-        "lut_npy": getattr(args, "lut_npy", None),
+        "workers": max(1, int(a.workers)),
+        "mixed_hint8_layers": _parse_layer_set(a.mixed_hint8_layers),
+        "emit_as_hint8": bool(a.emit_as_hint8),
+        "bf16_scales": bool(a.bf16_scales),
+        "gpu": bool(a.gpu),
+        "verify": bool(a.verify),
+        "lut_npy": a.lut_npy,
         "rounding": rounding,
         "hint8_rounding": hint8_rounding,
         "hessians": hessians,
@@ -1342,14 +1360,14 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
         "rounding_record": rounding if (sketch_use is not None or hessians is not None) else "rtn",
         "sketch_path": sketch_path,
         "sketch_use": sketch_use,
-        "sketch_truncated_ok": bool(getattr(args, "sketch_truncated_ok", False)),
-        "yaqa_row_block": int(getattr(args, "yaqa_row_block", 64) or 64),
-        "yaqa_damp_out": getattr(args, "yaqa_damp_out", None),
-        "yaqa_paper": yaqa_paper_of(args),
-        "shared_bank_hessian": bool(getattr(args, "shared_bank_hessian", False)),
-        "min_expert_tokens": getattr(args, "min_expert_tokens", None),
-        "expert_h_shrink": bool(getattr(args, "expert_h_shrink", False)),
-        "rtn_without_hessian": getattr(args, "rtn_without_hessian", None) or "none",
+        "sketch_truncated_ok": bool(a.sketch_truncated_ok),
+        "yaqa_row_block": int(a.yaqa_row_block),
+        "yaqa_damp_out": a.yaqa_damp_out,
+        "yaqa_paper": yaqa_paper_of(a),
+        "shared_bank_hessian": bool(a.shared_bank_hessian),
+        "min_expert_tokens": a.min_expert_tokens,
+        "expert_h_shrink": bool(a.expert_h_shrink),
+        "rtn_without_hessian": a.rtn_without_hessian,
     }
 
 
@@ -1449,10 +1467,10 @@ YAQA_MODES = ("turbonax", "paper")
 
 def yaqa_paper_of(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     """--yaqa-mode, --yaqa-input-block and --yaqa-rht as the rounder's paper settings (None: turbonax mode), the one
-    owner. --yaqa-rht both is offline only (formats/yaqa_paper.round_paper): a pack has no output rotation."""
-    mode = getattr(args, "yaqa_mode", "turbonax") or "turbonax"
-    ib = getattr(args, "yaqa_input_block", None)
-    rht = getattr(args, "yaqa_rht", "input") or "input"
+    owner. --yaqa-rht both is offline only (formats/yaqa_paper.round_paper): a pack has no output rotation. A field
+    args leaves out takes build_parser()'s default."""
+    a = with_parser_defaults(args)
+    mode, ib, rht = a.yaqa_mode, a.yaqa_input_block, a.yaqa_rht
     if mode not in YAQA_MODES:
         raise ValueError(f"--yaqa-mode {mode!r}: one of {YAQA_MODES}")
     if rht == "both":
@@ -1521,15 +1539,21 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     """sketch_store: an in-memory SketchStore (yaqa_sketch.py run) instead of --sketch <dir>; its use must match
     --rounding (yaqa: "yaqa", gptq: "h1"), and the shards then run in this process."""
     t0 = time.perf_counter()
-    # every setting from its one owner, before any file is read (a run with no Hessian source stops here)
+    # every setting from its one owner, before any file is read (a run with no Hessian source stops here); below this
+    # line convert reads its settings from st only, never from args
     st = convert_settings(args, in_memory_sketch=sketch_store is not None)
-    src_root, shards, wm, is_sharded = discover_shards(args.src)
+    del args
+    src, dst, hessians = st["src"], st["dst"], st["hessians"]
+    expert_format, trunk_format = st["expert_format"], st["trunk_format"]
+    include_vision, include_pats, exclude_pats = st["include_vision"], st["include"], st["exclude"]
+    bf16_scales, chunk_rows, verify = st["bf16_scales"], st["chunk_rows"], st["verify"]
+    src_root, shards, wm, is_sharded = discover_shards(src)
     by_file: Dict[str, List[str]] = {f: [] for f in shards}
     for k, fname in wm.items():
         by_file.setdefault(fname, []).append(k)
 
-    includes = [re.compile(p) for p in args.include] if args.include else None
-    excludes = [re.compile(p) for p in args.exclude] if args.exclude else None
+    includes = [re.compile(p) for p in include_pats] if include_pats else None
+    excludes = [re.compile(p) for p in exclude_pats] if exclude_pats else None
     passes, alphas, gptq_damp, actorder, cd_iters = st["passes"], st["alphas"], st["gptq_damp"], st["actorder"], st["cd_iters"]
     workers = st["workers"]
     mixed_hint8_layers = st["mixed_hint8_layers"]
@@ -1547,7 +1571,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     expert_h_shrink = st["expert_h_shrink"]
     hint8_rounding = st["hint8_rounding"]
     rtn_without_hessian = st["rtn_without_hessian"]
-    hessian_source(args.hessians)  # refuses a Hessian dir that cannot name its source, before any rounding
+    hessian_source(hessians)  # refuses a Hessian dir that cannot name its source, before any rounding
     sketch_use = st["sketch_use"]
     sketch_truncated_ok = st["sketch_truncated_ok"]
     if sketch_store is not None:
@@ -1563,16 +1587,16 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         refusals = []
         if sketch_path is None and sketch_store is None:
             refusals.append("--rounding yaqa needs --sketch <dir> (yaqa_sketch.py's output)")
-        if args.hessians is not None:
+        if hessians is not None:
             refusals.append("--hessians and --sketch are two Hessian sources; give one")
         if emit_as_hint8:
             refusals.append("--emit-as-hint8 (rule 14)")
         if mixed_hint8_layers:
             refusals.append("--mixed-hint8-layers (rule 13: the marker does not record the layers)")
-        if args.expert_format not in YAQA_FORMATS:
-            refusals.append(f"--expert-format {args.expert_format} (a sketch rounds {', '.join(YAQA_FORMATS)})")
-        if args.trunk_format not in ("hint8", "raw"):
-            refusals.append(f"--trunk-format {args.trunk_format} (the sketches cover the expert tensors only)")
+        if expert_format not in YAQA_FORMATS:
+            refusals.append(f"--expert-format {expert_format} (a sketch rounds {', '.join(YAQA_FORMATS)})")
+        if trunk_format not in ("hint8", "raw"):
+            refusals.append(f"--trunk-format {trunk_format} (the sketches cover the expert tensors only)")
         if refusals:
             raise ValueError("refused: " + "; ".join(refusals))
         yaqa_info = {
@@ -1596,11 +1620,11 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         workers = 1
 
     npz_cache: Optional[Dict[str, np.ndarray]] = None
-    if args.hessians is not None and args.hessians.is_file() and args.hessians.suffix == ".npz":
-        loaded = np.load(args.hessians)
+    if hessians is not None and hessians.is_file() and hessians.suffix == ".npz":
+        loaded = np.load(hessians)
         npz_cache = {k: loaded[k] for k in loaded.files}
 
-    if args.dry_run:
+    if st["dry_run"]:
         proj_src_bytes = 0
         proj_dst_bytes = 0
         counts: Dict[str, int] = {"expert_hint4l": 0, "trunk_hint8": 0, "trunk_hint4l": 0, "skip": 0}
@@ -1612,12 +1636,12 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
                 o0, o1 = meta["data_offsets"]
                 nbytes = o1 - o0
                 proj_src_bytes += nbytes
-                kind = classify_tensor(k, sh, args.include_vision, includes, excludes)
+                kind = classify_tensor(k, sh, include_vision, includes, excludes)
                 if kind is None:
                     proj_dst_bytes += nbytes
                     counts["skip"] += 1
                     continue
-                fmt = args.expert_format if kind.startswith("expert") else args.trunk_format
+                fmt = expert_format if kind.startswith("expert") else trunk_format
                 if kind.startswith("expert") and mixed_hint8_layers:
                     li_val = _layer_idx_of(k)
                     if li_val is not None and li_val in mixed_hint8_layers:
@@ -1639,9 +1663,9 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         )
         return {"counts": counts, "src_bytes": proj_src_bytes, "dst_bytes": proj_dst_bytes}
 
-    if args.dst is None:
+    if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
-    args.dst.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(parents=True, exist_ok=True)
 
     new_wm: Dict[str, str] = {}
     report_tensors: List[Dict[str, Any]] = []
@@ -1655,19 +1679,19 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             len(shards),
             fname,
             src_root / fname,
-            args.dst / (fname if not args.src.is_file() else "model.safetensors"),
+            dst / (fname if not src.is_file() else "model.safetensors"),
             sorted(by_file[fname]),
-            args.expert_format,
-            args.trunk_format,
-            args.include_vision,
-            args.include,
-            args.exclude,
+            expert_format,
+            trunk_format,
+            include_vision,
+            include_pats,
+            exclude_pats,
             passes,
             alphas,
-            args.bf16_scales,
-            args.hessians,
-            args.chunk_rows,
-            args.verify,
+            bf16_scales,
+            hessians,
+            chunk_rows,
+            verify,
             gptq_damp,
             actorder,
             mixed_hint8_layers,
@@ -1724,13 +1748,13 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
 
     if is_sharded:
-        (args.dst / "model.safetensors.index.json").write_text(
+        (dst / "model.safetensors.index.json").write_text(
             json.dumps(
                 {
                     "metadata": {
                         "format": "hint8" if emit_as_hint8 else "hint4l",
-                        "trunk_format": args.trunk_format,
-                        "expert_format": args.expert_format,
+                        "trunk_format": trunk_format,
+                        "expert_format": expert_format,
                         "emit_as_hint8": emit_as_hint8,
                     },
                     "weight_map": new_wm,
@@ -1744,33 +1768,33 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
         cfg["hint4l_quant"] = {
-            "trunk_format": args.trunk_format,
-            "expert_format": args.expert_format,
-            "trunk_layout": FORMAT_LAYOUTS.get(args.trunk_format),
-            "expert_layout": FORMAT_LAYOUTS.get(args.expert_format),
+            "trunk_format": trunk_format,
+            "expert_format": expert_format,
+            "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
+            "expert_layout": FORMAT_LAYOUTS.get(expert_format),
             "emit_as_hint8": emit_as_hint8,
             "hadamard": 256,
             "block_size": 256,
             "passes": passes,
             "alphas": list(alphas),
             "post_sweep": st["post_sweep"],
-            "bf16_scales": args.bf16_scales,
+            "bf16_scales": bf16_scales,
             "gpu": use_gpu,
             "hint8_scale": HINT8_SCALE_RULE,
             "tool_commit": _tool_commit(),
             "counts": counts,
             "rounding": st["rounding_record"],
-            "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
+            "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
         }
-        if getattr(args, "pack_name", None):
-            cfg["hint4l_quant"]["pack_name"] = args.pack_name
+        if st["pack_name"]:
+            cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
         if yaqa_info is not None:
             cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        (args.dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     for name in AUX_COPY_ITEMS:
         sp = src_root / name
-        dp = args.dst / name
+        dp = dst / name
         if sp.is_symlink():
             if dp.exists() or dp.is_symlink():
                 dp.unlink()
@@ -1783,27 +1807,27 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             shutil.copy2(sp, dp)
 
     report = {
-        "trunk_format": args.trunk_format,
-        "expert_format": args.expert_format,
+        "trunk_format": trunk_format,
+        "expert_format": expert_format,
         "passes": passes,
         "alphas": list(alphas),
         "post_sweep": st["post_sweep"],
-        "bf16_scales": args.bf16_scales,
+        "bf16_scales": bf16_scales,
         "gpu": use_gpu,
         "hint8_scale": HINT8_SCALE_RULE,
         "tool_commit": _tool_commit(),
         "counts": counts,
         "rounding": st["rounding_record"],
-        "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
+        "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
         "sketch_rounding": yaqa_info,
         "hessian_policy": hessian_policy_summary(
-            report_tensors, args.hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink, rtn_without_hessian),
+            report_tensors, hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink, rtn_without_hessian),
         "src_bytes": total_src_bytes,
         "dst_bytes": total_dst_bytes,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "tensors": report_tensors,
     }
-    (args.dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
 
@@ -1812,6 +1836,42 @@ def _f32_to_bf16_bytes(arr_f32: np.ndarray) -> bytes:
     lsb = (u32 >> np.uint32(16)) & np.uint32(1)
     u16 = ((u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
     return u16.tobytes()
+
+
+ORACLE_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+
+
+def oracle_checkpoint(src_dir: Path, rng: np.random.Generator) -> Dict[str, np.ndarray]:
+    """The oracle's synthetic 16-bit checkpoint, written into src_dir (which must exist): two BF16 shards
+    (ORACLE_SHARDS), the index and a config.json. Shard 1: a trunk q_proj [64, 512], a K = 300 tensor (skipped), a norm
+    and lm_head [128, 512]; shard 2: a stacked expert bank gate_up_proj [4, 32, 512] and a 2-D expert w1 [32, 512].
+    Draws from rng in a fixed order; returns the f32 weights by tensor name (before the BF16 rounding). The one
+    builder, for run_oracle and tests/standard_recipe_test.py."""
+    w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
+    w_lm = rng.normal(0.0, 0.20, (128, 512)).astype(np.float32)
+    w_skip_k = rng.normal(0.0, 0.20, (32, 300)).astype(np.float32)  # K % 256 != 0 -> must skip
+    w_norm = rng.normal(1.0, 0.05, (512,)).astype(np.float32)
+    w_exp3d = rng.normal(0.0, 0.25, (4, 32, 512)).astype(np.float32)
+    w_exp2d = rng.normal(0.0, 0.25, (32, 512)).astype(np.float32)
+    shard1, shard2 = ORACLE_SHARDS
+    by_shard = {
+        shard1: [
+            ("model.layers.0.self_attn.q_proj.weight", w_q),
+            ("model.layers.0.mlp.bad_k_proj.weight", w_skip_k),
+            ("model.layers.0.input_layernorm.weight", w_norm),
+            ("lm_head.weight", w_lm),
+        ],
+        shard2: [
+            ("model.layers.0.mlp.experts.gate_up_proj", w_exp3d),
+            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", w_exp2d),
+        ],
+    }
+    for shard, tensors in by_shard.items():
+        write_safetensors(src_dir / shard, [(n, "BF16", list(w.shape), _f32_to_bf16_bytes(w)) for n, w in tensors])
+    wm = {n: shard for shard, tensors in by_shard.items() for n, _w in tensors}
+    (src_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}, indent=2))
+    (src_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}, indent=2))
+    return {n: w for tensors in by_shard.values() for n, w in tensors}
 
 
 def run_oracle() -> int:
@@ -1824,41 +1884,10 @@ def run_oracle() -> int:
         src_dir.mkdir(parents=True)
 
         # Build synthetic sharded HF checkpoint across 2 shards
-        w_q = rng.normal(0.0, 0.25, (64, 512)).astype(np.float32)
-        w_lm = rng.normal(0.0, 0.20, (128, 512)).astype(np.float32)
-        w_skip_k = rng.normal(0.0, 0.20, (32, 300)).astype(np.float32)  # K % 256 != 0 -> must skip
-        w_norm = rng.normal(1.0, 0.05, (512,)).astype(np.float32)
-        w_exp3d = rng.normal(0.0, 0.25, (4, 32, 512)).astype(np.float32)
-        w_exp2d = rng.normal(0.0, 0.25, (32, 512)).astype(np.float32)
-
-        shard1 = "model-00001-of-00002.safetensors"
-        shard2 = "model-00002-of-00002.safetensors"
-        write_safetensors(
-            src_dir / shard1,
-            [
-                ("model.layers.0.self_attn.q_proj.weight", "BF16", [64, 512], _f32_to_bf16_bytes(w_q)),
-                ("model.layers.0.mlp.bad_k_proj.weight", "BF16", [32, 300], _f32_to_bf16_bytes(w_skip_k)),
-                ("model.layers.0.input_layernorm.weight", "BF16", [512], _f32_to_bf16_bytes(w_norm)),
-                ("lm_head.weight", "BF16", [128, 512], _f32_to_bf16_bytes(w_lm)),
-            ],
-        )
-        write_safetensors(
-            src_dir / shard2,
-            [
-                ("model.layers.0.mlp.experts.gate_up_proj", "BF16", [4, 32, 512], _f32_to_bf16_bytes(w_exp3d)),
-                ("model.layers.0.block_sparse_moe.experts.0.w1.weight", "BF16", [32, 512], _f32_to_bf16_bytes(w_exp2d)),
-            ],
-        )
-        wm = {
-            "model.layers.0.self_attn.q_proj.weight": shard1,
-            "model.layers.0.mlp.bad_k_proj.weight": shard1,
-            "model.layers.0.input_layernorm.weight": shard1,
-            "lm_head.weight": shard1,
-            "model.layers.0.mlp.experts.gate_up_proj": shard2,
-            "model.layers.0.block_sparse_moe.experts.0.w1.weight": shard2,
-        }
-        (src_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}, indent=2))
-        (src_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}, indent=2))
+        ws = oracle_checkpoint(src_dir, rng)
+        w_q = ws["model.layers.0.self_attn.q_proj.weight"]
+        w_exp3d = ws["model.layers.0.mlp.experts.gate_up_proj"]
+        shard1, shard2 = ORACLE_SHARDS
 
         def _read_tensor(sfile: Path, key: str) -> Tuple[str, List[int], bytes]:
             hdr, base = read_safetensors_header(sfile)
@@ -1868,13 +1897,15 @@ def run_oracle() -> int:
                 f.seek(base + o0)
                 return m["dtype"], m["shape"], f.read(o1 - o0)
 
+        # Cases 1-12 check the CPU rounders: each convert names gpu=False, since a field a Namespace leaves out takes
+        # the command line's default (with_parser_defaults) and --gpu is on by default. Case 13 checks the GPU.
         # Case 1: Default hybrid (HINT8 trunk + HINT4L experts, 3-alpha + 2-pass)
         dst1 = root / "dst_hybrid"
         rep1 = convert(
             argparse.Namespace(
                 src=src_dir, dst=dst1, trunk_format="hint8", expert_format="hint4l-g16",
                 fast=False, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
-                include=None, exclude=None, chunk_rows=16, dry_run=False, verify=True,
+                include=None, exclude=None, chunk_rows=16, dry_run=False, verify=True, gpu=False,
             )
         )
         assert rep1["counts"] == {"expert_hint4l": 2, "trunk_hint8": 2, "trunk_hint4l": 0, "skipped": 2}, rep1["counts"]
@@ -1908,7 +1939,7 @@ def run_oracle() -> int:
             argparse.Namespace(
                 src=src_dir, dst=dst2, trunk_format="raw", expert_format="hint4l-g32",
                 fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
-                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
+                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True, gpu=False,
             )
         )
         assert rep2["counts"] == {"expert_hint4l": 2, "trunk_hint8": 0, "trunk_hint4l": 0, "skipped": 4}
@@ -1925,7 +1956,7 @@ def run_oracle() -> int:
             argparse.Namespace(
                 src=src_dir, dst=dst3, trunk_format="hint4l-g16", expert_format="hint4l-g16",
                 fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
-                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
+                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True, gpu=False,
             )
         )
         assert rep3["counts"] == {"expert_hint4l": 2, "trunk_hint8": 0, "trunk_hint4l": 2, "skipped": 2}
@@ -1938,7 +1969,7 @@ def run_oracle() -> int:
                 argparse.Namespace(
                     src=dst1, dst=dst4, trunk_format="hint4l-g16", expert_format="raw",
                     fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
-                    include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
+                    include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True, gpu=False,
                 )
             )
             raise AssertionError("re-quantizing a HINT8 source was not refused")
@@ -1964,7 +1995,7 @@ def run_oracle() -> int:
             argparse.Namespace(
                 src=src_dir, dst=dst_rtn, trunk_format="hint4l-g16", expert_format="raw",
                 fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
-                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
+                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True, gpu=False,
             )
         )
         dst_gptq = root / "dst_gptq_cmp"
@@ -1972,7 +2003,7 @@ def run_oracle() -> int:
             argparse.Namespace(
                 src=src_dir, dst=dst_gptq, trunk_format="hint4l-g16", expert_format="raw",
                 fast=True, bf16_scales=False, hessians=hess_path, rtn_without_hessian="any", include_vision=False,
-                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
+                include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True, gpu=False,
             )
         )
         assert any(t["gptq"] for t in rep5["tensors"])
@@ -2070,7 +2101,7 @@ def run_oracle() -> int:
                 src=src_dir, dst=dst_proxy_g8, trunk_format="hint8", expert_format="hint4l-g8",
                 fast=False, bf16_scales=False, hessians=hess_path, rtn_without_hessian="any", gptq_damp=0.01, cd_iters=0,
                 no_actorder=False, include_vision=False, include=None, exclude=None, chunk_rows=16,
-                dry_run=False, verify=True, emit_as_hint8=True,
+                dry_run=False, verify=True, emit_as_hint8=True, gpu=False,
             )
         )
         hdr_p, _ = read_safetensors_header(dst_proxy_g8 / shard2)
@@ -2088,7 +2119,7 @@ def run_oracle() -> int:
                 src=src_dir, dst=dst_raw_g8, trunk_format="hint8", expert_format="hint4l-g8",
                 fast=False, bf16_scales=False, hessians=hess_path, rtn_without_hessian="any", gptq_damp=0.01, cd_iters=0,
                 no_actorder=False, include_vision=False, include=None, exclude=None, chunk_rows=16,
-                dry_run=False, verify=True, emit_as_hint8=False,
+                dry_run=False, verify=True, emit_as_hint8=False, gpu=False,
             )
         )
         _, s_rc, bc = _read_tensor(dst_raw_g8 / shard2, "model.layers.0.mlp.experts.gate_up_proj.weight")
@@ -2123,7 +2154,7 @@ def run_oracle() -> int:
             convert(argparse.Namespace(
                 src=src_dir, dst=dst_, trunk_format="hint8", expert_format="raw", fast=True, bf16_scales=False,
                 hessians=hp_, no_hessians=hp_ is None, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
-                verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False))
+                verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False, gpu=False))
         for key_ in ("model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.q_proj.scales",
                      "lm_head.weight", "lm_head.scales"):
             assert _read_tensor(dst_rtn8 / shard1, key_) == _read_tensor(dst_id8 / shard1, key_), f"convert H=I != RTN: {key_}"
@@ -2152,7 +2183,7 @@ def run_oracle() -> int:
             convert(argparse.Namespace(
                 src=src_dir, dst=dst_, trunk_format="hint8", expert_format="hint8", fast=True, bf16_scales=False,
                 hessians=hp_, no_hessians=hp_ is None, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
-                verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False))
+                verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False, gpu=False))
         hr_e = json.loads((dst_c8e / "config.json").read_text())["hint4l_quant"]["hint8_rounding"]
         assert hr_e["gptq"] == 1 and "model.layers.0.mlp.experts.gate_up_proj" in hr_e["rtn_tensors"], hr_e
         assert splice_mod.check(argparse.Namespace(base=dst_rtn8e, dst=dst_c8e)) == 0, "splice_trunk check: an RTN bank read as GPTQ"
