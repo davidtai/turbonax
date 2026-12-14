@@ -12951,13 +12951,14 @@ pub fn runWave28QsaScorePooledParity(st: mlx.mlx_stream) !void {
         }};
         const blk1 = try qsaSelectTopBlocksBatch(sc1, &sel1, ratio, block_topk, w1, st);
         defer _ = mlx.mlx_array_free(blk1);
-        const blk1_ref = try qsaSelectTopBlocks(ref1, ht1, w1, nex1, ratio, block_topk, st);
-        defer _ = mlx.mlx_array_free(blk1_ref);
         const b1_h = try readHostI32(alloc, blk1, st);
         defer alloc.free(b1_h);
-        const b1r_h = try readHostI32(alloc, blk1_ref, st);
-        defer alloc.free(b1r_h);
-        try std.testing.expectEqualSlices(i32, b1r_h, b1_h);
+        try std.testing.expectEqual(@as(usize, @intCast(w1)), b1_h.len);
+        // Single block (nb=1): block 0 is selected iff score > -inf (i.e. vis_flag == 1), else QSA_SENTINEL.
+        for (0..@intCast(w1)) |r| {
+            const exp: i32 = if (vb1[r] != 0) 0 else QSA_SENTINEL;
+            try std.testing.expectEqual(exp, b1_h[r]);
+        }
     }
     std.debug.print("[wave28-qsa-score-pooled-parity] qsaScoreDecodePooled (K43, 4D+3D, B=1 nb_hist=0) + qsaSelectTopBlocksBatch (B=1/16/32) -> 0-ULP OK\n", .{});
 }
