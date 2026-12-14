@@ -1,6 +1,8 @@
 # HINT8 mixture-of-experts kernels
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These kernels were written
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+
+These kernels were written
 for Qwen4-35B-A3B (`src/qwen4/`), but their shapes are template arguments.
 
 ## What problem it solves
@@ -29,7 +31,7 @@ H a positive multiple of four, matching tiles and direct mode off. The remaining
 See [det-i32.md](../det-i32.md) for the accumulator arithmetic. A `WithShared` form adds the shared
 expert's output times the sigmoid of its gate in the same kernel.
 
-At decode width (M 1 to 8, or 1 to 16 with the shared expert; `hint8_moe_fused.zig:4239` and `:4255`),
+At decode width (M 1 to 8, or 1 to 16 with the shared expert; `hint8_moe_fused.zig`),
 `moeGemvStage1SwigluRot` gathers each pair's expert rows, applies SwiGLU and rotates the result into f32.
 `moeGemvStage2WeightedSum` then computes each token's `topk` down projections and adds them with the scores, so the
 [M × topk, H] rows never reach memory. Expert-grouped and deduplicated forms load each active expert once when several tokens
@@ -63,8 +65,8 @@ Stage 2 can sum in fixed point (section 7 and [det-i32.md](../det-i32.md)).
 
 `gpu-nax: hint8_moe_fused: ...` in `src/tests.zig` runs `hint8_moe_fused.suiteParity`. It compares the fused kernels
 with the unfused `hint8_moe` kernels plus `quantizeI8` at M from 1 to 1,024, with a cosine check at M 8,192
-(`hint8_moe_fused.zig:9460`). For the fused Stage-1 quantizer it allows a difference of one code and a scale difference
-of up to `1e-3 × max(|s|, 1)` (`hint8_moe_fused.zig:6761` and `:6769`), so those codes are not pinned bit for bit, even
+(`hint8_moe_fused.zig`). For the fused Stage-1 quantizer it allows a difference of one code and a scale difference
+of up to `1e-3 × max(|s|, 1)` (`hint8_moe_fused.zig`), so those codes are not pinned bit for bit, even
 though the code comment above that check says "bit-exact". Two more tests in the file, `DET_I32=5 parity and
 determinism` and `RQ_FAST=1 bit-for-bit parity`, run only when `hint8_moe_fused.zig` is a test root; `src/tests.zig`
 does not call them.
@@ -73,14 +75,16 @@ does not call them.
 
 | Function | Location |
 |---|---|
-| `moeRouterTopKGate`, `moeRouterTopKGatePrefill`, `moeRouterTopKGatePrefillI8` | `src/w8a8/hint8_moe_fused.zig:5436`, `:5637`, `:5522` |
-| `moeRouteTilesB256`, `moeRouteTilesB256Bm` | `src/w8a8/hint8_moe_fused.zig:2376`, `:2387` |
-| `coopGemmStage1SwigluQuantB256` | `src/w8a8/hint8_moe_fused.zig:2587` |
-| `swigluQuantHint8` (standalone SwiGLU, rotation and quantizer) | `src/w8a8/hint8_moe_fused.zig:3341` |
-| `coopGemmStage2ScatterB256Bm`, `...WithShared` | `src/w8a8/hint8_moe_fused.zig:3501`, `:3524` |
-| `moeGemvStage1SwigluRot`, `moeGemvStage2WeightedSum` | `src/w8a8/hint8_moe_fused.zig:4241`, `:4778` |
-| `moeGroupedGemvB256`, `moeSumTopK` | `src/w8a8/hint8_moe_fused.zig:1513`, `:1590` |
-| `gemmI8BlockSwigluQuant` (dense Stage 1 for a 2-D weight) | `src/w8a8/hint8_moe_fused.zig:5744` |
-| `prewarmPrefillPsos` | `src/w8a8/hint8_moe_fused.zig:5923` |
-| `coopGemmB256`, `moeGemvB256` (unfused reference) | `src/w8a8/hint8_moe.zig:54`, `:99` |
-| `moeGemvBf16Stage1Swiglu`, `moeGemvBf16Stage2Wsum` | `src/w8a8/bf16_moe.zig:61`, `:199` |
+| `moeRouterTopKGate`, `moeRouterTopKGatePrefill`, `moeRouterTopKGatePrefillI8` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `moeRouteTilesB256`, `moeRouteTilesB256Bm` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `coopGemmStage1SwigluQuantB256` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `swigluQuantHint8` (standalone SwiGLU, rotation and quantizer) | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `coopGemmStage2ScatterB256Bm`, `...WithShared` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `moeGemvStage1SwigluRot`, `moeGemvStage2WeightedSum` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `moeGroupedGemvB256`, `moeSumTopK` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `gemmI8BlockSwigluQuant` (dense Stage 1 for a 2-D weight) | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `prewarmPrefillPsos` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `coopGemmB256`, `moeGemvB256` (unfused reference) | [`src/w8a8/hint8_moe.zig`](../../src/w8a8/hint8_moe.zig) |
+| `moeGemvBf16Stage1Swiglu`, `moeGemvBf16Stage2Wsum` | [`src/w8a8/bf16_moe.zig`](../../src/w8a8/bf16_moe.zig) |
+| `moeRouteTilesB256Bm`, `buildPairTiles`, `rotQuant256` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `coopGemmStage2Det5DeferredB256Bm`, `dispatchDetI32Finalize` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |

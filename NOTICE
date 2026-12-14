@@ -1,15 +1,16 @@
 TurboNAX
 Copyright (c) 2026 David Tai
 
-TurboNAX as a whole is distributed under the MIT License (see LICENSE). It
+TurboNAX is distributed under the Apache License, Version 2.0 (see LICENSE). It
 incorporates or is derived from the material listed below, which remains under
-its own license. Those licenses continue to apply to those portions.
+its own license. Those licenses continue to apply to those portions. The MIT
+License text for the MIT-licensed components is in LICENSE-MIT.
 
 --------------------------------------------------------------------------------
 mlx-serve
 https://github.com/ddalcu/mlx-serve
 Copyright (c) 2026 David Dalcu
-Licensed under the MIT License.
+Licensed under the MIT License (see LICENSE-MIT).
 
 The library GEMM's int8 output formula (one f32 scale an x row and a w row,
 applied after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its
@@ -57,7 +58,7 @@ src/mpp.metal since the move; their arithmetic and its order are unchanged):
 oMLX, by jundot
 https://github.com/jundot/omlx
 Copyright oMLX contributors
-Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 src/gather/ (each file marked SPDX-License-Identifier: Apache-2.0 where it
 carries the port): the segmented sorted NAX gather_qmm tile scan and affine
@@ -77,7 +78,7 @@ Inc., MIT); the sliding-window bound and the hd-256 int8 QK kernel are mlx-serve
 MLX
 https://github.com/ml-explore/mlx
 Copyright (c) 2023-2025 Apple Inc.
-Licensed under the MIT License.
+Licensed under the MIT License (see LICENSE-MIT).
 
 MLX compiles and launches every kernel here as a custom Metal kernel.
 src/gather/gather_qmm_nax_header.metal adapts the NAX matmul fragment and MMA
@@ -88,7 +89,7 @@ License).
 MTPLX
 https://github.com/youssofal/mtplx
 Copyright 2026 Youssof Altoukhi
-Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 src/linear/vqmm_nax.metal is the body of MTPLX's `_build_kernel_m16_nax_ktmpl`
 (`mtplx/nax_verify.py`), as mlx-serve ported it. MTPLX's NOTICE: "This product
@@ -101,7 +102,7 @@ by Youssof Altoukhi, https://github.com/youssofal/mtplx.
 TensorFold
 https://github.com/ashhart/TensorFold
 Copyright (c) 2026 TensorFold contributors
-Licensed under the MIT License.
+Licensed under the MIT License (see LICENSE-MIT).
 
 src/qmm/lane_qmm.zig and its kernels port the row-exact tensor-unit lane matmul of
 TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, and
@@ -111,7 +112,7 @@ src/attention/lane_attn.zig the lane/stream attention of `lane_attention.py` and
 --------------------------------------------------------------------------------
 Inco Splash
 https://github.com/incoai/splash
-Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 src/attention/qkv_mpp.metal follows the structure of Splash's q8 attention tile
 (runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
@@ -122,7 +123,7 @@ partials, re-implemented by mlx-serve over MLX's affine group-quantized cache.
 ExLlamaV3
 https://github.com/turboderp-org/exllamav3
 Copyright (c) turboderp
-Licensed under the MIT License.
+Licensed under the MIT License (see LICENSE-MIT).
 
 tools/quantize/formats/trellis.py, a 4-bit trellis prototype that decodes
 straight to int8, follows ExLlamaV3's MUL1 codebook (the 0x83DCD12D multiplier)

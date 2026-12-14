@@ -8,8 +8,8 @@ and docs/formats/hint4.md:
 - HINT8 block b = `Format.hint8(K)` (256 when 256 | K and K > 256, else the largest power of two up to 256 dividing
   K, at least 32; K == b is the row form) and the F quantizer (`quantGroupF`: s = max(amax / 127, 1e-20) in f32,
   q = clamp(rint(x * (1 / s)), -127, 127));
-- HINT4L-M8 block = 256 when 256 | K, else 128;
-- names and layouts: linears keep `<base>.weight` with 1-D `.scales` (HINT8: block-major [K/b][N]; HINT4L-M8:
+- HINT4XL block = 256 when 256 | K, else 128;
+- names and layouts: linears keep `<base>.weight` with 1-D `.scales` (HINT8: block-major [K/b][N]; HINT4XL:
   row-major [N][K/b]) and 1-D row-major `.mscales` [N][K/16]; routed banks store `<bank>.codes` with `.scales`
   [E, N, K/b] and `.mscales` [E, N, K/16];
 - the `quantization_config` block and the source guard: every arm is made from the 16-bit
@@ -30,7 +30,7 @@ QUANT_METHOD = "hint"
 BLOCK_VERSION = 1
 ROTATION = "splitmix64-fwht"
 LUT_ID = "g16-m8-v1"
-# sha256 of the 4,096 bytes of the M8 LUT (docs/formats/hint4.md, "The lookup tables").
+# sha256 of the 4,096 bytes of the HINT4XL table (docs/formats/hint4.md, "The lookup tables").
 LUT_TABLE_SHA256 = "5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc"
 
 MAX_I8 = np.float32(127.0)
@@ -169,7 +169,7 @@ def pack_hint8(base: str, rot: np.ndarray, bank: bool) -> Tuple[Packed, np.ndarr
 
 
 def lut_decode(codes: np.ndarray, mscales: np.ndarray, scales: np.ndarray, lut: np.ndarray, b: int) -> Tuple[np.ndarray, np.ndarray]:
-    """HINT4L-M8 decode of row-major parts: codes [rows, K/2] u8, mscales [rows, K/16] u8, scales [rows, K/b] f32 ->
+    """HINT4XL decode of row-major parts: codes [rows, K/2] u8, mscales [rows, K/16] u8, scales [rows, K/b] f32 ->
     (q [rows, K] int8, w_rot [rows, K] f32)."""
     rows = codes.shape[0]
     k = codes.shape[1] * 2
@@ -183,7 +183,7 @@ def lut_decode(codes: np.ndarray, mscales: np.ndarray, scales: np.ndarray, lut: 
 
 
 def layout_hint4l(base: str, codes: np.ndarray, mscales: np.ndarray, scales: np.ndarray, shape: List[int], bank: bool, b: int) -> Packed:
-    """HINT4L-M8 parts, row-major per row ([rows, K/2], [rows, K/16], [rows, K/b]) to their stored keys."""
+    """HINT4XL parts, row-major per row ([rows, K/2], [rows, K/16], [rows, K/b]) to their stored keys."""
     k = shape[-1]
     if bank:
         e, n, _ = shape
@@ -254,9 +254,9 @@ def load_recipe(path: Path, arm: str) -> Recipe:
     lut = a.get("lut")
     uses_l4 = any(r.fmt == "hint4l-m8" for r in rules)
     if uses_l4 and lut != LUT_ID:
-        raise SpecError(f"recipe {path} arm {arm}: HINT4L-M8 rules need \"lut\": \"{LUT_ID}\" (got {lut!r})")
+        raise SpecError(f"recipe {path} arm {arm}: HINT4XL rules need \"lut\": \"{LUT_ID}\" (got {lut!r})")
     if not uses_l4 and lut is not None:
-        raise SpecError(f"recipe {path} arm {arm}: names a LUT but has no HINT4L-M8 rule")
+        raise SpecError(f"recipe {path} arm {arm}: names a LUT but has no HINT4XL rule")
     rid = f"{doc.get('id', Path(path).stem)}:{arm}"
     return Recipe(rid, doc.get("model", ""), doc.get("revision", ""), arm, lut, rules, renames)
 

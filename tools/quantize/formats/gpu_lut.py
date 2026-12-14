@@ -1,4 +1,4 @@
-"""MLX Metal GPU kernels for HINT4L / HINT8 quantization (fwht H256, scale search, GPTQ LDLQ, CD, bitpack)."""
+"""MLX Metal GPU kernels for HINT4 / HINT8 quantization (fwht H256, scale search, GPTQ LDLQ, CD, bitpack)."""
 from __future__ import annotations
 
 import math
@@ -1271,7 +1271,7 @@ def pack_lut_moe_g16b_gpu(
     actorder: bool = True,
     cd_iters: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """GPU 3D MoE quantizer for HINT4L-G16B (codes, mscales, mbiases, scales, q_i8)."""
+    """GPU 3D MoE quantizer for L4G16B (codes, mscales, mbiases, scales, q_i8)."""
     E, N, K = W_rot_3d.shape
     total_rows = E * N
     n_blk = K // 256

@@ -122,7 +122,7 @@ and the MoE kernels take h = 256 only.
 
 The two kernel families below read these formats with a layout or a sum order that differs from `gemmI8` and
 `gemmI8Block`. Other kernels on `main` also have their own layout or sum order, for example `gemmI8NarrowFused`, the
-HINT8 MoE kernels and the HINT4L kernels; their pages under [docs/kernels/](../kernels/) give it.
+HINT8 MoE kernels and the HINT4 kernels; their pages under [docs/kernels/](../kernels/) give it.
 
 `gemvHint8*` (M = 1 to 16) is a W8A16 product. Its activation is `x_rot`, rotated by `H<h>` but not quantized, in
 bf16 or f32, so its output is not the output of an int8 × int8 format. The GEMV splits each output row's K over

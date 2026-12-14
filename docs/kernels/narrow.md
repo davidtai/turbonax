@@ -1,6 +1,6 @@
 # Narrow int8 GEMMs and the small-M quantizer (1 to 64 rows)
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -65,12 +65,12 @@ GEMM's own launch (section 6).
 
 | Function | Location |
 |---|---|
-| `selectNarrowBmFor` | `src/w8a8/hint8_gemv.zig:175` |
-| `quantizeActSmallM` | `src/w8a8/hint8_gemv.zig:567` (exported at `src/root.zig:776`) |
-| `gemmI8NarrowWithOpts`, `gemmI8Narrow` | `src/w8a8/hint8_gemv.zig:646`, `:678` |
-| `gemmI8NarrowMulti3WithOpts`, `gemmI8NarrowMulti3` | `src/w8a8/hint8_gemv.zig:735`, `:780` |
-| `gemmI8NarrowB256F` | `src/w8a8/hint8_decode.zig:1737` |
-| `gemvI8B256SmallM` | `src/w8a8/hint8_decode.zig:1802` |
-| `gemmI8NarrowFused` | `src/w8a8/hint8_decode.zig:1914` |
-| `quantizeActSmallMOracle`, `foldNarrowRowMajor` | `src/w8a8/w8a8_block_f64.zig` |
-| Kernel text | `src/w8a8/hint8_nax_narrow.metal`, `src/w8a8/hint8_decode_narrow.metal` |
+| `selectNarrowBmFor` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `quantizeActSmallM` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig), [`src/root.zig`](../../src/root.zig) |
+| `gemmI8NarrowWithOpts`, `gemmI8Narrow` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `gemmI8NarrowMulti3WithOpts`, `gemmI8NarrowMulti3` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `gemmI8NarrowB256F` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvI8B256SmallM` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemmI8NarrowFused` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `quantizeActSmallMOracle`, `foldNarrowRowMajor` | [`src/w8a8/w8a8_block_f64.zig`](../../src/w8a8/w8a8_block_f64.zig) |
+| Kernel text | [`src/w8a8/hint8_nax_narrow.metal`](../../src/w8a8/hint8_nax_narrow.metal), [`src/w8a8/hint8_decode_narrow.metal`](../../src/w8a8/hint8_decode_narrow.metal) |

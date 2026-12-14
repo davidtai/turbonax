@@ -1,6 +1,6 @@
 # Attention kernels
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -60,7 +60,7 @@ depend on the number of rows or passes (section 10).
 
 | Test (`src/tests.zig`) | What it checks |
 |---|---|
-| `gpu-nax: qsa: ...` | Score, select, prefill (S 64, kv 2,500) and decode (S 1, 4 and 6) against dense reference math, and the int8 score and prefill by cosine (`src/attention/qsa.zig:4480`). |
+| `gpu-nax: qsa: ...` | Score, select, prefill (S 64, kv 2,500) and decode (S 1, 4 and 6) against dense reference math, and the int8 score and prefill by cosine (`src/attention/qsa.zig`). |
 | `gpu-nax: nax_attention: ...` (6) | Causal, windowed and sunk prefill against fp32 attention; key-range passes equal one dispatch bit for bit; the int8 Q/K quantizers' codes and scales pinned bit for bit. |
 | `gpu-nax: nax_attention_f64: ...` | Against float64, with planted controls. |
 | `gpu-nax: lane_attn: ...` (2), `lane_attn_f64` | Every window row equals the one-row step; a tree node equals the step over its own path; against MLX's sdpa and float64. |
@@ -71,10 +71,12 @@ depend on the number of rows or passes (section 10).
 
 | Function | Location |
 |---|---|
-| `qsaScoreFused`, `qsaScoreFusedI8`, `qsaScoreSelectFusedI8` | `src/attention/qsa.zig:738`, `:879`, `:1174` |
-| `qsaSelectTopBlocks` | `src/attention/qsa.zig:1363` |
-| `qsaGatherSdpaPrefill`, `qsaGatherSdpaPrefillI8`, `qsaGatherSdpaDecode` | `src/attention/qsa.zig:1688`, `:2046`, `:3354` |
-| `nax_attention.attention`, `.attention256Int8` | `src/attention/nax_attention.zig:64`, `:206` |
-| `lane_attn.sdpa` | `src/attention/lane_attn.zig:101` |
-| `qkv_mpp.launch` | `src/attention/qkv_mpp.zig:53` |
-| `int8_attn.attention`, `.attentionHeads` | `src/dit/int8_attn.zig:147`, `:205` |
+| `qsaScoreFused`, `qsaScoreFusedI8`, `qsaScoreSelectFusedI8` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `qsaSelectTopBlocks` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `qsaGatherSdpaPrefill`, `qsaGatherSdpaPrefillI8`, `qsaGatherSdpaDecode` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `nax_attention.attention`, `.attention256Int8` | [`src/attention/nax_attention.zig`](../../src/attention/nax_attention.zig) |
+| `lane_attn.sdpa` | [`src/attention/lane_attn.zig`](../../src/attention/lane_attn.zig) |
+| `qkv_mpp.launch` | [`src/attention/qkv_mpp.zig`](../../src/attention/qkv_mpp.zig) |
+| `int8_attn.attention`, `.attentionHeads` | [`src/dit/int8_attn.zig`](../../src/dit/int8_attn.zig) |
+| `qsaPoolNormRopeQuant`, `qsaTailCommitBatch`, `qsaRingAppendSlots` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `qsaGatherSdpaTreePooled`, `qsaKvPoolAppendBatch`, `qsaPoolCommitTailsAndBlocks` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |

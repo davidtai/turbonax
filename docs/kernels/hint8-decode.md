@@ -1,6 +1,6 @@
 # HINT8 decode GEMVs (1 to 16 rows)
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -12,9 +12,9 @@ activation keeps its precision.
 ## How it works
 
 The caller first rotates the activation with the weight's `H<h>` (`rotateHint8`, h of 64, 128 or 256). The result
-`x_rot` is f32, bf16 or f16. `gemvHint8PreRotated` takes the f32 and bf16 forms, and the HINT8 and HINT4L MoE decode
+`x_rot` is f32, bf16 or f16. `gemvHint8PreRotated` takes the f32 and bf16 forms, and the HINT8 and HINT4 MoE decode
 GEMVs also take the f16 form. Several weights that share one input can reuse one `x_rot`. `gemvHint8` rotates x itself
-and rounds `x_rot` to bf16, even when x is f32 (`src/root.zig:695`). To keep an f32 `x_rot`, call
+and rounds `x_rot` to bf16, even when x is f32 (`src/root.zig`). To keep an f32 `x_rot`, call
 `rotateHint8XWithDtype(x, .float32)` and then `gemvHint8PreRotated`.
 
 `gemvHint8` is the general HINT8 GEMV. Each output row is split over B_BLK / 16 lanes, where B_BLK is the GEMV's inner
@@ -67,7 +67,7 @@ the signed Hadamard rotation (section 2). The 2-bit LM-head scan with an exact r
 | `gpu-nax: rotateHint8 (...)` | The rotation at H 64 and 256, M 1, 8 and 64. |
 | `gpu-nax: hint8_decode: gemvQ4G64PreRotated ...` | Against MLX's `quantized_matmul` and the float64 sum. |
 | `gpu-nax: hint8_decode: gemvHint8W8a16HwPreRotated ...` | Against float64 and `gemvHint8PreRotated`; a planted late row fails. |
-| `gpu-nax: hint8_w8a16_b256: ...` | Against `gemvHint8PreRotated` (relative l2 at most 1e-4 with f32 output, 5e-3 otherwise) and `gemmI8Block` (at most 0.03) (`src/w8a8/hint8_w8a16_b256.zig:505`). |
+| `gpu-nax: hint8_w8a16_b256: ...` | Against `gemvHint8PreRotated` (relative l2 at most 1e-4 with f32 output, 5e-3 otherwise) and `gemmI8Block` (at most 0.03) (`src/w8a8/hint8_w8a16_b256.zig`). |
 
 The repository has no test for the prefetch and fused GEMVs, `gemvHint8SwigluRotInput`, or the LM-head argmax, top-k
 and Q2 forms.
@@ -76,13 +76,14 @@ and Q2 forms.
 
 | Function | Location |
 |---|---|
-| `rotateHint8`, `rotateHint8XWithDtype`, `rotateHint8X` | `src/w8a8/hint8_gemv.zig:364`, `:375`, `:387` |
-| `resolveRowBBlk` | `src/w8a8/hint8_gemv.zig:415` |
-| `gemvHint8PreRotatedWithOptsNsg`, `gemvHint8PreRotated`, `gemvHint8` | `src/w8a8/hint8_gemv.zig:473`, `:484`, `:491` |
-| `gemvHint8PreRotatedMulti3` | `src/w8a8/hint8_gemv.zig:525` |
-| `gemvHint8PreRotatedWithPipe`, `gemvHint8Fused` | `src/w8a8/hint8_decode.zig:517`, `:574` |
-| `gemvHint8BlockArgmax`, `gemvQ4G64TopK`, `gemvQ2G64Top32RerankHint8` | `src/w8a8/hint8_decode.zig:640`, `:881`, `:1342` |
-| `gemvHint8SwigluRotInput` | `src/w8a8/hint8_decode.zig:1447` |
-| `gemvQ4G64PreRotated` | `src/w8a8/hint8_decode.zig:1546` |
-| `gemvHint8W8a16HwPreRotated` | `src/w8a8/hint8_decode.zig:1686` |
-| `gemvW8a16B256PreRotated`, `gemvW8a16B256` | `src/w8a8/hint8_w8a16_b256.zig:290`, `:334` |
+| `rotateHint8`, `rotateHint8XWithDtype`, `rotateHint8X` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `resolveRowBBlk` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `gemvHint8PreRotatedWithOptsNsg`, `gemvHint8PreRotated`, `gemvHint8` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `gemvHint8PreRotatedMulti3` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
+| `gemvHint8PreRotatedWithPipe`, `gemvHint8Fused` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvHint8BlockArgmax`, `gemvQ4G64TopK`, `gemvQ2G64Top32RerankHint8` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvHint8SwigluRotInput` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvQ4G64PreRotated` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvHint8W8a16HwPreRotated` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `gemvW8a16B256PreRotated`, `gemvW8a16B256` | [`src/w8a8/hint8_w8a16_b256.zig`](../../src/w8a8/hint8_w8a16_b256.zig) |
+| `q2Pass1Scan`, `q2Top32RerankPass2`, `greedyArgmaxQ2G64Fast` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |

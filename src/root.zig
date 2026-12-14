@@ -64,7 +64,7 @@ pub const bf16_moe = @import("w8a8/bf16_moe.zig");
 pub const hint8_moe_fused = @import("w8a8/hint8_moe_fused.zig");
 /// The hardware NAX W8A16 GEMV over `I8-H256-B256F` weights (`M = 1..16`) (src/w8a8/hint8_w8a16_b256.zig).
 pub const hint8_w8a16_b256 = @import("w8a8/hint8_w8a16_b256.zig");
-/// HINT4L 4-bit LUT MoE kernels (`L4G16`, `L4G16-M8`, `L4G32`) (src/hint4l/).
+/// HINT4 4-bit LUT MoE kernels (`L4G16`, `L4G16-M8`, `L4G32`) (src/hint4l/).
 pub const hint4l = @import("hint4l/hint4l.zig");
 /// Qwen4's fused kernels: the 4-stream hyper-connections, the GDN and attention H256 epilogues, the per-layer
 /// embedding and the GDN chunked prefill (src/qwen4/).

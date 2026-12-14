@@ -1,10 +1,10 @@
 # Gathered MoE GEMMs over MLX and GGUF formats
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
-Models that are not stored in HINT8 or HINT4L still have MoE layers: banks in MLX's affine formats, MXFP4, NVFP4, or a
+Models that are not stored in HINT8 or HINT4 still have MoE layers: banks in MLX's affine formats, MXFP4, NVFP4, or a
 GGUF block format. MLX's `gather_qmm` serves them, but not on the matrix units for every shape. These modules run the
 gathered GEMMs of such banks on the matrix units. They came from mlx-serve on 2026-11-29, unchanged except for their
 imports ([NOTICE](../../NOTICE) lists them and their oMLX parts).
@@ -50,10 +50,10 @@ scales are decoded by the consumer's shared header (`sdk.nax_host.fp4_scale_head
 
 | Function | Location |
 |---|---|
-| `plan`, `scanTiles` | `src/gather/gather.zig:52`, `:147` |
-| `sortedGather`, `sortedGatherPrompt` | `src/gather/gather.zig:437`, `:443` |
-| `sortedGatherMapped` | `src/gather/gather.zig:601` |
-| `sortedGateUp` and its scaled, weighted and fused forms | `src/gather/gather.zig:628` to `:676` |
-| `sortedGateUpRouted`, `sortedGateUpRoutedStaged` | `src/gather/gather.zig:709`, `:898` |
-| `sortedGatherPromptStaged`, `sortedGatherPromptStagedTok` | `src/gather/gather.zig:912`, `:930` |
-| `decoded_gather` kernel bodies (`BODY`, `BODY_GU`) | `src/decoded_gather/decoded_gather.zig` |
+| `plan`, `scanTiles` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGather`, `sortedGatherPrompt` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGatherMapped` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGateUp` and its scaled, weighted and fused forms | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGateUpRouted`, `sortedGateUpRoutedStaged` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGatherPromptStaged`, `sortedGatherPromptStagedTok` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `decoded_gather` kernel bodies (`BODY`, `BODY_GU`) | [`src/decoded_gather/decoded_gather.zig`](../../src/decoded_gather/decoded_gather.zig) |
