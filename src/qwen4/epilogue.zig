@@ -3419,6 +3419,16 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
     const out_pt: mlx.mlx_dtype = if (gdnPreworkBf16Enabled()) dt else .float32;
     const use_inplace = inplace_req and (st_dt == .bfloat16 or st_dt == .float16);
+    if (use_inplace) {
+        if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
+            const exp2: i64 = @as(i64, dk);
+            const exp1: i64 = @as(i64, dv) * exp2;
+            const exp0: i64 = @as(i64, hv) * exp1;
+            if (st_str.len != 4 or st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or st_str[0] != exp0) {
+                return error.TurboNaxBadShape;
+            }
+        }
+    }
     const epi11_v2 = (gdnEpi11V2Enabled() or use_inplace) and (st_dt == .bfloat16 or st_dt == .float16);
     const tg256_slice = gdnLazyTg256Slice();
     const fork_dv4_mode: u8 = if (use_fork_tree and epi11_v2) gdnEpi11ForkDv4Mode() else 0;
@@ -4015,9 +4025,6 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     if (lane_modes_opt) |lm| {
         const lm_sh = mlx.getShape(lm);
         if (lm_sh.len != 1 or lm_sh[0] != batch or mlx.mlx_array_dtype(lm) != .int32) return error.TurboNaxBadShape;
-    }
-    if (prev_state_dep_opt) |dep| {
-        if (mlx.mlx_array_size(dep) < 1 or mlx.mlx_array_dtype(dep) != .uint32) return error.TurboNaxBadShape;
     }
     if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
