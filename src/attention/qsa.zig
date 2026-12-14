@@ -679,7 +679,7 @@ pub fn qsaScoreExtraBlocks(
     return out;
 }
 
-/// Fused decode (`n_q <= 8`) QSA scoring over historical `pooled_k [1, nb_hist, 128]`
+/// Fused decode (`n_q <= 16`) QSA scoring over historical `pooled_k [1, nb_hist, 128]`
 /// AND extra blocks pooled on the fly from `(tail_opt, kraw)` -> `[1, n_q, nb_hist + n_extra] f32`.
 pub fn qsaScoreDecodeWithExtra(
     q_rope: mlx.mlx_array,
@@ -1384,10 +1384,10 @@ pub fn qsaScoreFused(q_rope: mlx.mlx_array, pooled_k: mlx.mlx_array, s: mlx.mlx_
     }
 
     if (mlx.streamIsGpu(s) and qs[1] == QSA_IDX_HEADS and qs[3] == QSA_IDX_DIM and
-        seq_rows >= 1 and seq_rows <= 8 and
+        seq_rows >= 1 and seq_rows <= 16 and
         mlx.mlx_array_dtype(q_rope) == .bfloat16 and mlx.mlx_array_dtype(pooled_k) == .bfloat16)
     {
-        const use_join4_nax = qsaScoreJoin4NaxEnabled() and sdk.mlx_device.naxAvailable();
+        const use_join4_nax = qsaScoreJoin4NaxEnabled() and seq_rows <= 8 and sdk.mlx_device.naxAvailable();
         _ = std.c.pthread_mutex_lock(&g_qsa_mu);
         const sd_kern = (if (use_join4_nax) compileMetalKernel(
             &g_kern_score_decode_join4_nax,
@@ -5010,7 +5010,7 @@ pub fn attnPrefillQkvPrepQuant(
     return attnPrefillQkvPrepQuantMode(q_proj, k_proj, v_proj, q_norm_w, k_norm_w, hq, hk, seq_len, offset, rope_dims, rope_theta, eps, null, s);
 }
 
-/// Split-KV sparse flash-attention specialized for `S = 1` (and small `S <= 8`) decode.
+/// Split-KV sparse flash-attention specialized for `S = 1` (and small `S <= 16`) decode.
 ///
 /// Stride/view contract: `k` and `v` have shape `[1, kv_h, k_cap, 256]` where `k_cap >= kv`
 /// (supporting both sliced `KvView`s with `k_cap == kv` and `strides[1] = capacity * 256`, and
@@ -5018,8 +5018,8 @@ pub fn attnPrefillQkvPrepQuant(
 /// Query row `r` (`0 <= r < S`) sits at bottom-right position `p = (kv - S) + r` (`p = kv - 1` for `S = 1`).
 ///
 /// For `S == 1`, dispatches the coalesced `uint4` split-KV parts + merge kernels (`CH=32` keys/split,
-/// 1 simdgroup per query head sharing KV across the GQA group). For `1 < S <= 8`, dispatches the
-/// 16-way split-K `simdgroup_float8x8` kernels. Falls back to `qsaGatherSdpaPrefill` for `S > 8` or non-GPU.
+/// 1 simdgroup per query head sharing KV across the GQA group). For `1 < S <= 16`, dispatches the
+/// 16-way split-K `simdgroup_float8x8` kernels. Falls back to `qsaGatherSdpaPrefill` for `S > 16` or non-GPU.
 pub fn qsaGatherSdpaDecode(
     q: mlx.mlx_array,
     k: mlx.mlx_array,
@@ -5061,7 +5061,7 @@ pub fn qsaGatherSdpaDecode(
         mlx.mlx_array_dtype(k) == .bfloat16 and mlx.mlx_array_dtype(v) == .bfloat16 and
         mlx.mlx_array_dtype(blocks) == .int32;
 
-    if (!gpu_ok or seq_len > 8) {
+    if (!gpu_ok or seq_len > 16) {
         const k_sl = try sliceKvTo(k, kv, s);
         defer _ = mlx.mlx_array_free(k_sl);
         const v_sl = try sliceKvTo(v, kv, s);
@@ -5335,7 +5335,7 @@ pub fn qsaGatherSdpaTreeExact(
     const tree_mode_u8: u8 = @intFromBool(anc_mask != null);
     const use_tree_dec = qsaTreeDecodeEnabled() and
         mlx.streamIsGpu(s) and
-        seq_len <= 8 and
+        seq_len <= 16 and
         gqa <= 32 and
         q_dt == .bfloat16 and
         mlx.mlx_array_dtype(new_k) == .bfloat16 and
@@ -7978,12 +7978,12 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
     const hd: c_int = QSA_HEAD_DIM;
     const scale: f32 = 1.0 / 16.0;
 
-    // 1. qsaScoreFused parity (S=1, 3, 4, 8 via decode kernel; S=64 non-contiguous transposed, S=140 via NAX).
+    // 1. qsaScoreFused parity (S=1, 3, 4, 8, 12, 16 via decode kernel; S=64 non-contiguous transposed, S=140 via NAX).
     {
         const pool_k = try testRandBf16(&[_]c_int{ 1, nb, hd / 2 }, 0x101, s);
         defer _ = mlx.mlx_array_free(pool_k);
 
-        for ([_]c_int{ 1, 3, 4, 8, 64, 140 }) |test_s| {
+        for ([_]c_int{ 1, 3, 4, 8, 12, 16, 64, 140 }) |test_s| {
             const q_raw = try testRandBf16(&[_]c_int{ 1, test_s, QSA_IDX_HEADS, QSA_IDX_DIM }, @intCast(0x200 + test_s), s);
             defer _ = mlx.mlx_array_free(q_raw);
             var q_t = mlx.mlx_array_new();

@@ -1274,6 +1274,11 @@ static_assert(LAZY_COMMIT == 1 && OUT_Q8 == 1, "EPI_MODE 11 Q8 state requires LA
 #endif
 #if FORK_TREE
 static_assert(LAZY_COMMIT == 1 && TL <= 4, "FORK_TREE in EPI_MODE 11 requires LAZY_COMMIT=1 and TL<=4");
+#if !IN_Q8 && !OUT_Q8
+using StRootT = StT;
+#else
+using StRootT = float;
+#endif
 #endif
 #if PATH_PACK
 static_assert(LAZY_COMMIT == 1, "PATH_PACK in EPI_MODE 11 requires LAZY_COMMIT=1");
@@ -1728,7 +1733,7 @@ if constexpr (TG_SG == 8) {
     const uint sl_dv_base = dv_base + uint(sl * DV_SLICE);
     float st[DV_SLICE][4];
 #if FORK_TREE
-    float st_root[DV_SLICE][4];
+    vec<StRootT, 4> st_root[DV_SLICE];
 #endif
 #if IN_Q8
 #pragma clang loop unroll(full)
@@ -1847,10 +1852,11 @@ if constexpr (TG_SG == 8) {
       if ((lane_mode == 1 && t == 3) || (lane_mode == 2 && t >= 2)) {
 #pragma clang loop unroll(full)
         for (int r = 0; r < DV_SLICE; ++r) {
-          st[r][0] = st_root[r][0];
-          st[r][1] = st_root[r][1];
-          st[r][2] = st_root[r][2];
-          st[r][3] = st_root[r][3];
+          const vec<StRootT, 4> sr = st_root[r];
+          st[r][0] = float(sr[0]);
+          st[r][1] = float(sr[1]);
+          st[r][2] = float(sr[2]);
+          st[r][3] = float(sr[3]);
         }
       }
 #endif
@@ -1905,10 +1911,9 @@ if constexpr (TG_SG == 8) {
       if (t == 0 && lane_mode != 0) {
 #pragma clang loop unroll(full)
         for (int r = 0; r < DV_SLICE; ++r) {
-          st_root[r][0] = st[r][0];
-          st_root[r][1] = st[r][1];
-          st_root[r][2] = st[r][2];
-          st_root[r][3] = st[r][3];
+          st_root[r] = vec<StRootT, 4>(
+              static_cast<StRootT>(st[r][0]), static_cast<StRootT>(st[r][1]),
+              static_cast<StRootT>(st[r][2]), static_cast<StRootT>(st[r][3]));
         }
       }
 #endif
@@ -1918,7 +1923,7 @@ if constexpr (TG_SG == 8) {
 #endif
   float st[8][4];
 #if FORK_TREE
-  float st_root[8][4];
+  vec<StRootT, 4> st_root[8];
 #endif
 #if IN_Q8
   #pragma clang loop unroll(full)
@@ -2037,10 +2042,11 @@ if constexpr (TG_SG == 8) {
     if ((lane_mode == 1 && t == 3) || (lane_mode == 2 && t >= 2)) {
 #pragma clang loop unroll(full)
       for (int r = 0; r < 8; ++r) {
-        st[r][0] = st_root[r][0];
-        st[r][1] = st_root[r][1];
-        st[r][2] = st_root[r][2];
-        st[r][3] = st_root[r][3];
+        const vec<StRootT, 4> sr = st_root[r];
+        st[r][0] = float(sr[0]);
+        st[r][1] = float(sr[1]);
+        st[r][2] = float(sr[2]);
+        st[r][3] = float(sr[3]);
       }
     }
 #endif
@@ -2105,10 +2111,9 @@ if constexpr (TG_SG == 8) {
     if (t == 0 && lane_mode != 0) {
 #pragma clang loop unroll(full)
       for (int r = 0; r < 8; ++r) {
-        st_root[r][0] = st[r][0];
-        st_root[r][1] = st[r][1];
-        st_root[r][2] = st[r][2];
-        st_root[r][3] = st[r][3];
+        st_root[r] = vec<StRootT, 4>(
+            static_cast<StRootT>(st[r][0]), static_cast<StRootT>(st[r][1]),
+            static_cast<StRootT>(st[r][2]), static_cast<StRootT>(st[r][3]));
       }
     }
 #endif

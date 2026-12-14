@@ -5134,7 +5134,7 @@ if (row_ok) {
 
 #elif QSA_KERNEL == 16
 
-// TG-shared S<=8 / Tree split-KV sparse verify attention partials over (hist_k/v + new_k/v).
+// TG-shared S<=16 / Tree split-KV sparse verify attention partials over (hist_k/v + new_k/v).
 // Grid: (NS * GQA * 32, Hk, seq_len), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
 const int qL = q_shape[2];
 const int hk_id = int(threadgroup_position_in_grid.y);
@@ -5154,7 +5154,7 @@ const int nb_blk_limit = params[5];
 const long bl_off = (long)s * blocks_strides[1];
 const long bl_s2 = blocks_strides[2];
 threadgroup int nsel_tg;
-threadgroup int anc_pos[16];
+threadgroup int anc_pos[32];
 threadgroup int n_anc_tg;
 threadgroup uint4 k_tg[8][32];
 threadgroup uint4 v_tg[8][32];
@@ -5175,7 +5175,7 @@ if (tix == 0) {
   if constexpr (TREE_MODE != 0) {
     const uint msk = anc_mask[s];
     int na = 0;
-    const int lim = metal::min(nk_shape[2], 16);
+    const int lim = metal::min(nk_shape[2], 32);
     for (int u = 0; u < lim; ++u) {
       if ((msk >> u) & 1u) anc_pos[na++] = p0 + u;
     }
@@ -5482,15 +5482,13 @@ if (lane == 0u) {
 #define QSA_SCORE_JOIN4_NAX 0
 #endif
 
-// Decode (S=1..8) fused QSA block score:
+// Decode (S=1..16; JOIN4_NAX S=1..8) fused QSA block score:
 // Q [1, 4, ROWS, 128] bf16, POOL [1, nb, 128] bf16 -> OUT [1, ROWS, nb(+n_extra)] f32.
 // Default (QSA_SCORE_JOIN4_NAX == 0): register-direct, Grid: (((nb + 15) / 16) * 256, 1, 1), TG: (256, 1, 1).
 // Opt-in #1751 (QSA_SCORE_JOIN4_NAX == 1): 4-head joined 32x64 NAX matmul2d per 64-block slab,
 // Grid: ((((nb + 63) / 64) + n_extra) * 128, 1, 1), TG: (128, 1, 1) (NSG = 4, ROWS <= 8).
 #if QSA_SCORE_JOIN4_NAX != 0
 static_assert(ROWS >= 1 && ROWS <= 8, "QSA_SCORE_JOIN4_NAX requires ROWS 1..8");
-#elif QSA_SCORE_DEC_EXTRA == 0
-static_assert(ROWS >= 1 && ROWS <= 8, "ROWS must be 1..8");
 #else
 static_assert(ROWS >= 1 && ROWS <= 16, "ROWS must be 1..16");
 #endif
