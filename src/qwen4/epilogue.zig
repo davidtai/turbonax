@@ -3421,10 +3421,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     const use_inplace = inplace_req and (st_dt == .bfloat16 or st_dt == .float16);
     if (use_inplace) {
         if (mlx.arrayStridesIfAvailable(prev_ssm_state)) |st_str| {
-            const exp2: i64 = @as(i64, dk);
-            const exp1: i64 = @as(i64, dv) * exp2;
-            const exp0: i64 = @as(i64, hv) * exp1;
-            if (st_str.len != 4 or st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or st_str[0] != exp0) {
+            const exp2: usize = @intCast(dk);
+            const exp1: usize = @as(usize, @intCast(dv)) * exp2;
+            const exp0: usize = @as(usize, @intCast(hv)) * exp1;
+            if (st_str[3] != 1 or st_str[2] != exp2 or st_str[1] != exp1 or st_str[0] != exp0) {
                 return error.TurboNaxBadShape;
             }
         }
