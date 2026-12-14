@@ -45,9 +45,18 @@ const int n_safe = min(n, N - 1);
 const device XT* x_row = x + size_t(m) * size_t(K_DIM);
 const device uint* w_row = w_q + size_t(n_safe) * size_t(K_DIM / 8);
 const size_t sb_base = size_t(n_safe) * size_t(NG64);
+const bool x_aligned16 = (reinterpret_cast<ulong>(x) & 15ul) == 0ul;
+const bool w_aligned16 = (reinterpret_cast<ulong>(w_q) & 15ul) == 0ul;
 
 const ushort4 q4_mask_h = ushort4(0x6400u);
 const half4 q4_bias_h = half4(1024.0h);
+
+#define Q4RI_LOAD_W4(dst_, ptr_)                                                             \
+  do {                                                                                       \
+    const device uint* wp_ = (ptr_);                                                         \
+    (dst_) = w_aligned16 ? *(const device uint4*)wp_                                         \
+                         : uint4(wp_[0], wp_[1], wp_[2], wp_[3]);                            \
+  } while (0)
 
 #define Q4RI_DECODE8(u_, w_lo_, w_hi_)                                                       \
   do {                                                                                       \
@@ -63,14 +72,20 @@ const half4 q4_bias_h = half4(1024.0h);
     float4 w0_, w1_;                                                                         \
     Q4RI_DECODE8((u_), w0_, w1_);                                                            \
     float4 x0_, x1_;                                                                         \
-    if constexpr (sizeof(XT) == 2) {                                                         \
-      const uint4 xu_ = *(const device uint4*)(x_row + (k_idx_));                            \
-      x0_ = float4(as_type<vec<XT, 4>>(xu_.xy));                                             \
-      x1_ = float4(as_type<vec<XT, 4>>(xu_.zw));                                             \
+    if (x_aligned16) {                                                                       \
+      if constexpr (sizeof(XT) == 2) {                                                       \
+        const uint4 xu_ = *(const device uint4*)(x_row + (k_idx_));                          \
+        x0_ = float4(as_type<vec<XT, 4>>(xu_.xy));                                           \
+        x1_ = float4(as_type<vec<XT, 4>>(xu_.zw));                                           \
+      } else {                                                                               \
+        const device vec<XT, 4>* xp_ = (const device vec<XT, 4>*)(x_row + (k_idx_));         \
+        x0_ = float4(xp_[0]);                                                                \
+        x1_ = float4(xp_[1]);                                                                \
+      }                                                                                      \
     } else {                                                                                 \
-      const device vec<XT, 4>* xp_ = (const device vec<XT, 4>*)(x_row + (k_idx_));           \
-      x0_ = float4(xp_[0]);                                                                  \
-      x1_ = float4(xp_[1]);                                                                  \
+      const device XT* xs_p_ = x_row + (k_idx_);                                             \
+      x0_ = float4(float(xs_p_[0]), float(xs_p_[1]), float(xs_p_[2]), float(xs_p_[3]));      \
+      x1_ = float4(float(xs_p_[4]), float(xs_p_[5]), float(xs_p_[6]), float(xs_p_[7]));      \
     }                                                                                        \
     (dp_) = metal::fma(x0_, w0_, (dp_));                                                     \
     (dp_) = metal::fma(x1_, w1_, (dp_));                                                     \
@@ -96,7 +111,8 @@ float acc = 0.0f;
 {
 #pragma clang fp reassociate(off)
 if constexpr (NB > 0) {
-  uint4 pw_cur = *(const device uint4*)(w_row + size_t(lk) * 4u);
+  uint4 pw_cur;
+  Q4RI_LOAD_W4(pw_cur, w_row + size_t(lk) * 4u);
   float ws_cur = float(scales[sb_base + size_t(lk >> 1)]);
   float wb_cur = float(biases[sb_base + size_t(lk >> 1)]);
   for (int b = 0; b < NB; ++b) {
@@ -104,7 +120,7 @@ if constexpr (NB > 0) {
     float ws_nxt = 0.0f;
     float wb_nxt = 0.0f;
     if (b + 1 < NB) {
-      pw_nxt = *(const device uint4*)(w_row + size_t(b + 1) * 32u + size_t(lk) * 4u);
+      Q4RI_LOAD_W4(pw_nxt, w_row + size_t(b + 1) * 32u + size_t(lk) * 4u);
       const size_t g_nxt = size_t(b + 1) * 4u + size_t(lk >> 1);
       ws_nxt = float(scales[sb_base + g_nxt]);
       wb_nxt = float(biases[sb_base + g_nxt]);
@@ -119,7 +135,8 @@ if constexpr (NB > 0) {
 
 if constexpr (TAIL_G > 0) {
   if (lk < TAIL_G * 2) {
-    const uint4 pw_t = *(const device uint4*)(w_row + size_t(NB) * 32u + size_t(lk) * 4u);
+    uint4 pw_t;
+    Q4RI_LOAD_W4(pw_t, w_row + size_t(NB) * 32u + size_t(lk) * 4u);
     const size_t g_t = size_t(NB) * 4u + size_t(lk >> 1);
     const float ws_t = float(scales[sb_base + g_t]);
     const float wb_t = float(biases[sb_base + g_t]);
@@ -132,6 +149,7 @@ if constexpr (TAIL_G > 0) {
 #undef Q4RI_ACCUM32
 #undef Q4RI_WORD8
 #undef Q4RI_DECODE8
+#undef Q4RI_LOAD_W4
 
 acc += simd_shuffle_xor(acc, ushort(1));
 acc += simd_shuffle_xor(acc, ushort(2));

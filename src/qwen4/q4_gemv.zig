@@ -91,7 +91,7 @@ pub fn refusalQ4G64RowInvariant(
     if (n < 1) return "N must be at least 1";
     if (k < 64 or @rem(k, 64) != 0 or k > max_k_dim) return "K must be a multiple of 64 in 64..65536";
     const m_tot = computeTotalRows(x_sh) orelse return "x leading dims must be positive without overflow";
-    if (m_tot * 64 > std.math.maxInt(c_int)) return "grid.x is too large";
+    if (m_tot > @divTrunc(std.math.maxInt(c_int), 64)) return "grid.x is too large";
     if (@divTrunc(@as(i64, n) + 7, 8) > std.math.maxInt(c_int)) return "grid.y is too large";
     if (w_sh[1] != @divExact(k, 8)) return "w_q must be [N, K/8]";
     const ng64 = @divExact(k, 64);
@@ -494,6 +494,77 @@ fn checkRefusals(s: mlx.mlx_stream) !void {
     try mlx.check(mlx.mlx_eval(ev));
     for (0..2) |mi| {
         if (rawElemBits(y_nc, .bfloat16, mi) != rawElemBits(y_c, .bfloat16, mi)) return error.ParityTestFailed;
+    }
+
+    // Contiguous offset sub-slices (non-16B-aligned base pointers) must match un-offset copies 0-ULP
+    // across both tail (K=64, NB=0, TAIL_G=1) and main-loop (K=256, NB=1, TAIL_G=0) paths.
+    const step2 = [_]c_int{ 1, 1 };
+    inline for (.{ 64, 256 }) |k_sl| {
+        const k_u: usize = @intCast(k_sl);
+        const w_u: usize = k_u / 8;
+        const g_u: usize = k_u / 64;
+        var x_pad: [k_u + 2]f32 = undefined;
+        x_pad[0] = 0.0;
+        x_pad[k_u + 1] = 0.0;
+        for (0..k_u) |ki| x_pad[1 + ki] = splitmixF32(0x29C2_A110 +% k_u, ki) * 0.5;
+        var w_pad: [w_u + 2]u32 = undefined;
+        w_pad[0] = 0;
+        w_pad[w_u + 1] = 0;
+        for (0..w_u) |wi| {
+            const v_u: u32 = @truncate((@as(u64, wi + 1) *% 0x9E3779B97F4A7C15) >> 32);
+            w_pad[1 + wi] = v_u;
+        }
+        var sc_buf: [g_u]f32 = undefined;
+        var bi_buf: [g_u]f32 = undefined;
+        for (0..g_u) |gi| {
+            sc_buf[gi] = 0.125 + @as(f32, @floatFromInt(gi)) * 0.03125;
+            bi_buf[gi] = -0.25 + @as(f32, @floatFromInt(gi)) * 0.0625;
+        }
+
+        const xp_f32 = mlx.mlx_array_new_data(&x_pad, &[_]c_int{ 1, @intCast(k_u + 2) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(xp_f32);
+        var xp_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xp_bf);
+        try mlx.check(mlx.mlx_astype(&xp_bf, xp_f32, .bfloat16, s));
+        var x_off = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_off);
+        try mlx.check(mlx.mlx_slice(&x_off, xp_bf, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ 1, @intCast(k_u + 1) }, 2, &step2, 2, s));
+
+        const x0_f32 = mlx.mlx_array_new_data(x_pad[1..].ptr, &[_]c_int{ 1, @intCast(k_u) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x0_f32);
+        var x0_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x0_bf);
+        try mlx.check(mlx.mlx_astype(&x0_bf, x0_f32, .bfloat16, s));
+
+        const wp_arr = mlx.mlx_array_new_data(&w_pad, &[_]c_int{ 1, @intCast(w_u + 2) }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(wp_arr);
+        var w_off = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_off);
+        try mlx.check(mlx.mlx_slice(&w_off, wp_arr, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ 1, @intCast(w_u + 1) }, 2, &step2, 2, s));
+
+        const w0_arr = mlx.mlx_array_new_data(w_pad[1..].ptr, &[_]c_int{ 1, @intCast(w_u) }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(w0_arr);
+
+        const sc_f32 = mlx.mlx_array_new_data(&sc_buf, &[_]c_int{ 1, @intCast(g_u) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(sc_f32);
+        var sc_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_bf);
+        try mlx.check(mlx.mlx_astype(&sc_bf, sc_f32, .bfloat16, s));
+
+        const bi_f32 = mlx.mlx_array_new_data(&bi_buf, &[_]c_int{ 1, @intCast(g_u) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(bi_f32);
+        var bi_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi_bf);
+        try mlx.check(mlx.mlx_astype(&bi_bf, bi_f32, .bfloat16, s));
+
+        const y_off = try gemvQ4G64RowInvariant(x_off, w_off, sc_bf, bi_bf, s);
+        defer _ = mlx.mlx_array_free(y_off);
+        const y_aln = try gemvQ4G64RowInvariant(x0_bf, w0_arr, sc_bf, bi_bf, s);
+        defer _ = mlx.mlx_array_free(y_aln);
+        const ev_off = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ y_off, y_aln }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev_off);
+        try mlx.check(mlx.mlx_eval(ev_off));
+        if (rawElemBits(y_off, .bfloat16, 0) != rawElemBits(y_aln, .bfloat16, 0)) return error.ParityTestFailed;
     }
 }
 

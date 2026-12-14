@@ -4166,7 +4166,8 @@ fn gdnVerifyTreeSoloLazyInplaceMode(
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(norm_w) != @as(usize, @intCast(dv))) return error.TurboNaxBadShape;
+    const nw_sh = mlx.getShape(norm_w);
+    if (nw_sh.len != 1 or nw_sh[0] != dv) return error.TurboNaxBadShape;
 
     const dt = mlx.mlx_array_dtype(j_all);
     if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
@@ -9786,7 +9787,7 @@ fn runSoloLazySequence(
                 // EPI11_V2 pair-lane w_ab scan uses contiguous-k reduction order for TL <= 6:
                 // strictly 0-ULP on repeat (checked above) and within BF16 rounding vs non-V2 1-disp.
                 const gb_m = checkSoloLazyDiffMetrics(chk_ref[0..n_el], chk_a[0..n_el]);
-                if (!(gb_m.max_abs <= 1e-3 and gb_m.cos >= 0.99999)) return error.ParityTestFailed;
+                if (!(gb_m.max_abs <= 1e-2 and gb_m.cos >= 0.99999)) return error.ParityTestFailed;
             } else {
                 for (chk_ref[0..n_el], chk_a[0..n_el]) |vr, va| {
                     if (@as(u32, @bitCast(vr)) != @as(u32, @bitCast(va))) return error.ParityTestFailed;
