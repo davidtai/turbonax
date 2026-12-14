@@ -39,6 +39,10 @@ Many of these kernels have opt-in fast variants behind `TNX_*` environment varia
 and `TNX_ATTN_EPIQ_FAST`, compute the quantizer scale with a multiply and a fast divide, so their int8 codes can differ
 from the HINT8 rule ([integer-math.md](../integer-math.md) section 3).
 
+### Worked example
+
+A four-row verification call falls in the HC decode range. The four HC streams are a separate axis from the four rows. Use a three-row case with distinct stream values to catch swapped axes and check whether the downstream projection requires the prefill quantized outputs.
+
 ## Operands and shapes
 
 The table gives the row range and main operands of each kernel group.

@@ -33,6 +33,10 @@ same launch as the HINT4 routed experts.
 The table can sit in constant memory or be copied once into threadgroup memory. `TNX_HINT4_M8_LUT_MODE` picks one of
 four ways to hold the HINT4XL table (`src/hint4l/moe.metal`).
 
+### Worked example
+
+For one 256-weight block, all three formats read 128 code bytes. HINT4M adds four selector bytes, HINT4L eight and HINT4XL sixteen. Check columns 15/16 and 31/32 with distinct selectors. Those boundaries distinguish the two group widths even when every code byte is identical.
+
 ## Operands and shapes
 
 The table gives the shape and type of each operand of the HINT4 MoE kernels.

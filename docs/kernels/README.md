@@ -6,20 +6,21 @@ Start with the operation below. Each family guide explains the algorithm, shapes
 
 ## Table of contents
 
-| Operation and source map | Overview | Jump to |
+| Family guide | Implementation | Checks |
 |---|---|---|
-| [Dense projections and quantization](#dense-projections-and-quantization) | [Family guide](dense-gemm.md) | [Operands](dense-gemm.md#operands-and-shapes) · [Tests](dense-gemm.md#how-we-know-it-is-right) · [Entry points](dense-gemm.md#entry-points) |
-| [Token decode and LM heads](#token-decode-and-lm-heads) | [Family guide](hint8-decode.md) | [Operands](hint8-decode.md#operands-and-shapes) · [Tests](hint8-decode.md#how-we-know-it-is-right) · [Entry points](hint8-decode.md#entry-points) |
-| [Small batches and verification](#small-batches-and-verification) | [Family guide](narrow.md) | [Operands](narrow.md#operands-and-shapes) · [Tests](narrow.md#how-we-know-it-is-right) · [Entry points](narrow.md#entry-points) |
-| [Routed and shared experts](#routed-and-shared-experts) | [Family guide](hint8-moe.md) | [Operands](hint8-moe.md#operands-and-shapes) · [Tests](hint8-moe.md#how-we-know-it-is-right) · [Entry points](hint8-moe.md#entry-points) |
-| [Packed lookup-table experts](#packed-lookup-table-experts) | [Family guide](hint4-moe.md) | [Operands](hint4-moe.md#operands-and-shapes) · [Tests](hint4-moe.md#how-we-know-it-is-right) · [Entry points](hint4-moe.md#entry-points) |
-| [Qwen4 layer operations](#qwen4-layer-operations) | [Family guide](qwen4.md) | [Operands](qwen4.md#operands-and-shapes) · [Tests](qwen4.md#how-we-know-it-is-right) · [Entry points](qwen4.md#entry-points) |
-| [Attention and KV state](#attention-and-kv-state) | [Family guide](attention.md) | [Operands](attention.md#operands-and-shapes) · [Tests](attention.md#how-we-know-it-is-right) · [Entry points](attention.md#entry-points) |
-| [Gathered expert matmuls](#gathered-expert-matmuls) | [Family guide](gather.md) | [Operands](gather.md#operands-and-shapes) · [Tests](gather.md#how-we-know-it-is-right) · [Entry points](gather.md#entry-points) |
-| [Affine quantized matmuls](#affine-quantized-matmuls) | [Family guide](qmm.md) | [Operands](qmm.md#operands-and-shapes) · [Tests](qmm.md#how-we-know-it-is-right) · [Entry points](qmm.md#entry-points) |
-| [Floating-point matmuls](#floating-point-matmuls) | [Family guide](bf16-gemms.md) | [Operands](bf16-gemms.md#operands-and-shapes) · [Tests](bf16-gemms.md#how-we-know-it-is-right) · [Entry points](bf16-gemms.md#entry-points) |
-| [Conversion and pack preparation](#conversion-and-pack-preparation) | [Family guide](pack.md) | [Operands](pack.md#operands-and-shapes) · [Tests](pack.md#how-we-know-it-is-right) · [Entry points](pack.md#entry-points) |
-| [Shared Metal support](#shared-metal-support) | [Layout tests](../../README.md#tests) | [Digest list](../../src/digests.txt) |
+| [Dense projections and quantization](dense-gemm.md) | [Source map](#dense-projections-and-quantization) · [Entry points](dense-gemm.md#entry-points) | [Example](dense-gemm.md#worked-example) · [Tests](dense-gemm.md#how-we-know-it-is-right) |
+| [Token decode and LM heads](hint8-decode.md) | [Source map](#token-decode-and-lm-heads) · [Entry points](hint8-decode.md#entry-points) | [Example](hint8-decode.md#worked-example) · [Tests](hint8-decode.md#how-we-know-it-is-right) |
+| [Small batches and verification](narrow.md) | [Source map](#small-batches-and-verification) · [Entry points](narrow.md#entry-points) | [Example](narrow.md#worked-example) · [Tests](narrow.md#how-we-know-it-is-right) |
+| [Routed and shared experts](hint8-moe.md) | [Source map](#routed-and-shared-experts) · [Entry points](hint8-moe.md#entry-points) | [Example](hint8-moe.md#worked-example) · [Tests](hint8-moe.md#how-we-know-it-is-right) |
+| [Packed lookup-table experts](hint4-moe.md) | [Source map](#packed-lookup-table-experts) · [Entry points](hint4-moe.md#entry-points) | [Example](hint4-moe.md#worked-example) · [Tests](hint4-moe.md#how-we-know-it-is-right) |
+| [Qwen4 layer operations](qwen4.md) | [Source map](#qwen4-layer-operations) · [Entry points](qwen4.md#entry-points) | [Example](qwen4.md#worked-example) · [Tests](qwen4.md#how-we-know-it-is-right) |
+| [Attention and KV state](attention.md) | [Source map](#attention-and-kv-state) · [Entry points](attention.md#entry-points) | [Example](attention.md#worked-example) · [Tests](attention.md#how-we-know-it-is-right) |
+| [Gathered expert matmuls](gather.md) | [Source map](#gathered-expert-matmuls) · [Entry points](gather.md#entry-points) | [Example](gather.md#worked-example) · [Tests](gather.md#how-we-know-it-is-right) |
+| [Affine quantized matmuls](qmm.md) | [Source map](#affine-quantized-matmuls) · [Entry points](qmm.md#entry-points) | [Example](qmm.md#worked-example) · [Tests](qmm.md#how-we-know-it-is-right) |
+| [Floating-point matmuls](bf16-gemms.md) | [Source map](#floating-point-matmuls) · [Entry points](bf16-gemms.md#entry-points) | [Example](bf16-gemms.md#worked-example) · [Tests](bf16-gemms.md#how-we-know-it-is-right) |
+| [Conversion and pack preparation](pack.md) | [Source map](#conversion-and-pack-preparation) · [Entry points](pack.md#entry-points) | [Example](pack.md#worked-example) · [Tests](pack.md#how-we-know-it-is-right) |
+
+[Reading a dispatch](#reading-a-dispatch) · [Shared Metal support](#shared-metal-support) · [Maintaining this catalog](#maintaining-this-catalog)
 
 ## Reading a dispatch
 

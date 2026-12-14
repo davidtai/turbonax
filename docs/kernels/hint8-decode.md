@@ -43,6 +43,10 @@ row-scaled weights. `gemvW8a16B256PreRotated` (module `hint8_w8a16_b256`) takes 
 16 × 32 × 256 op per 256-block, scales each block's result by `ws[g, n]`, and adds the blocks and the K splits in
 threadgroup memory.
 
+### Worked example
+
+For a single token with K = 2,048 and B_BLK = 256, the block scale tensor has eight rows and N columns. If the caller already rotated the input to f32, pass that result to `gemvHint8PreRotated`. Compare against `gemvHint8` on the original input to catch a second rotation.
+
 ## Operands and shapes
 
 The table gives the operands, scales and row range of each entry point.

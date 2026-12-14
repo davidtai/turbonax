@@ -24,6 +24,10 @@ banks. The consumer composes the kernel from this module's body and its own bloc
 thread decodes two units of its weight row into a padded threadgroup tile, and each SIMD group multiplies 32 outputs
 through `matmul2d`. The pairs are sorted by expert, and each threadgroup takes one 64-row tile.
 
+### Worked example
+
+Eight tokens routed to four experts each give 32 pairs, even when many tokens choose the same expert. That is below the 64-pair minimum for `decoded_gather`. When comparing a sorted gather with a reference, undo the row permutation before comparing each pair.
+
 ## Operands and shapes
 
 The table gives the operands and output of each module.

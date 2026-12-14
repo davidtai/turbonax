@@ -25,6 +25,10 @@ a tree and rounded once. It is shaped for DeepSeek-V4.1's 32 indexer head weight
 multiple of 256. The module is named `narrow` for its 32-column output. It is not related to the narrow int8 GEMMs of
 [narrow.md](narrow.md), which take few activation rows.
 
+### Worked example
+
+For B = 2, M = 3, N = 128 and K = 256, compare the two output layouts by mapping `[b,m,n]` to `[m,b × 128 + n]`. A flat reshape of `[2,3,128]` to `[3,256]` would mix rows. Use distinct data for each batch to expose that error.
+
 ## Operands and shapes
 
 The table gives the operands, output and limits of each entry point.

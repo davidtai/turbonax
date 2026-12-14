@@ -32,6 +32,10 @@ to 32 in 16-row tiles. `gemvI8B256SmallM` is a SIMD int8 × int8 GEMV with int32
 `gemmI8NarrowFused` rotates, quantizes per 256-block and multiplies by row-scaled weights in one launch at M 1 to 16.
 It folds `NSG` contiguous block slices, adds the slices in order and multiplies by `ws[n]` once.
 
+### Worked example
+
+At M = 3 and K = 1,024, block quantization produces twelve activation scales in `[3,4]` order. Row quantization produces three. Match the layout when handing the result to `gemmI8Narrow` and use three distinct rows to detect accidental broadcasting.
+
 ## Operands and shapes
 
 The table gives the operands, row range and other limits of each entry point.

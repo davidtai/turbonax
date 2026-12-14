@@ -1,6 +1,8 @@
 # TurboNAX
 
-[Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Research report](docs/paper/README.md)
+<a id="what-it-holds"></a>
+
+[Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Research report](docs/paper/README.md) · [Contributing](CONTRIBUTING.md)
 
 TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs, and of the attention and
 mixture-of-experts kernels that run around them. Apple's Metal tensor ops, such as `matmul2d` from Metal Performance
@@ -12,7 +14,7 @@ the int8 format `HINT8` (Hadamard int8) and the 4-bit format family `HINT4` (Had
 host oracle that computes their bits. Around them it has decode GEMVs, narrow GEMMs, mixture-of-experts kernels, Qwen4's
 fused kernels and query-sparse attention. It also has the `hint8-rf` pack and the GPU converters that make the pack's
 tensors. Other modules came from mlx-serve, such as the gathered MoE GEMMs and several attention kernels.
-[docs/README.md](docs/README.md) is the index of the formats, the kernel families and the integer math.
+[docs/README.md](docs/README.md) explains the formats, scale layouts and integer math.
 
 TurboNAX is the NAX counterpart of [TurboEXL3](https://github.com/davidtai/turboexl3), the EXL3 kernel library for
 Apple GPUs, and it shares that library's package layout. In this README, "we" are the TurboNAX maintainers.
@@ -29,24 +31,6 @@ fixed order. So the int8 GEMMs and the quantizers can match a host oracle bit fo
 ([docs/formats/hint8.md](docs/formats/hint8.md), [docs/integer-math.md](docs/integer-math.md)). Other kernels do not
 give those bits. The W8A16 GEMVs multiply a float activation, and the int8 attention kernels are lossy. Each kernel page
 under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
-
-## What it holds
-
-The table lists the kernel families, their main entry points and the page that describes each one.
-
-| Family | Main entry points | Page |
-|---|---|---|
-| Dense GEMMs | `gemmI8`, `gemmI8Block`, `gemmBf16`, `quantizeI8`, the W8A8 tile | [docs/kernels/dense-gemm.md](docs/kernels/dense-gemm.md) |
-| Decode GEMVs, 1 to 16 rows | `rotateHint8`, `gemvHint8`, `hint8_decode` | [docs/kernels/hint8-decode.md](docs/kernels/hint8-decode.md) |
-| Narrow int8 GEMMs, 1 to 64 rows | `quantizeActSmallM`, `gemmI8Narrow`, `gemmI8NarrowFused` | [docs/kernels/narrow.md](docs/kernels/narrow.md) |
-| HINT8 MoE | `hint8_moe_fused` | [docs/kernels/hint8-moe.md](docs/kernels/hint8-moe.md) |
-| HINT4 MoE | `hint4l.moe` | [docs/kernels/hint4-moe.md](docs/kernels/hint4-moe.md) |
-| Qwen4 kernels | `qwen4.hc`, `.epilogue`, `.ple`, `.gdn_chunk` | [docs/kernels/qwen4.md](docs/kernels/qwen4.md) |
-| Attention | `qsa`, `nax_attention`, `lane_attn`, `qkv_mpp`, `int8_attn` | [docs/kernels/attention.md](docs/kernels/attention.md) |
-| Gathered MoE GEMMs | `gather`, `decoded_gather` | [docs/kernels/gather.md](docs/kernels/gather.md) |
-| Affine quantized matmuls | `lane_qmm`, `qmm_int8`, `qmv_nax2`, `vqmm_nax` | [docs/kernels/qmm.md](docs/kernels/qmm.md) |
-| bf16 GEMMs | `batched.bmmBf16`, `mlx_gemm`, `narrow.gemmN32` (a 32-column bf16 GEMM, not a narrow int8 GEMM) | [docs/kernels/bf16-gemms.md](docs/kernels/bf16-gemms.md) |
-| Pack and converters | `pack`, `hint8_convert` | [docs/kernels/pack.md](docs/kernels/pack.md) |
 
 ## Requirements
 

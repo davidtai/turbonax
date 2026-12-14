@@ -38,6 +38,10 @@ row count: BM 128 × BN 64 below 8,192 rows, and 64 × 128 from 8,192 rows.
 one row per threadgroup (`src/w8a8/w8a8_quant.metal`). `src/w8a8/rq.metal` holds the same quantizer for `I8-H256-RF`
 as Metal functions (`RQ_HEADER`) that a consumer's own kernels can include.
 
+### Worked example
+
+With M = 32, N = 128 and K = 512, `gemmI8` consumes 32 activation scales and 128 weight scales. If the two 256-wide halves have different scales, use the block path. Test with unequal scales so a single final multiply cannot accidentally pass.
+
 ## Operands and shapes
 
 The table lists the main operands. T is bf16, f16 or f32.

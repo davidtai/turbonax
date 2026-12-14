@@ -30,6 +30,10 @@ converters when it loads a source release and when it writes a pack, so the two 
 [HINT8, "The `hint8-rf` pack"](../formats/hint8.md#the-hint8-rf-pack) is the normative definition of the marker, the
 tensor rule and the files.
 
+### Worked example
+
+Converting a bank with E = 4, N = 128 and K = 512 yields `[4,128,512]` signed bytes and `[4,128]` float scales. Check the scale for the same output row in two experts with different ranges. This detects accidental sharing across experts.
+
 ## Operands and shapes
 
 The table gives the form of a converted tensor and the sources that the converters read.
