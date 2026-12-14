@@ -1,6 +1,8 @@
 # Qwen4 model kernels
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These kernels serve
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
+
+These kernels serve
 Qwen4-35B-A3B with HINT8 weights; their shapes are that model's (for example 4 hyper-connection streams, head dims of
 128 and 256).
 
@@ -59,11 +61,11 @@ finalization is in [det-i32.md](../det-i32.md).
 
 | Test | What it checks |
 |---|---|
-| `gpu-nax: qwen4/hc: ...` (`src/tests.zig`) | `hcNormRot`, `hcInject2Sig` and `hcSiluRotUpMix` with `gemvHint8PreRotated`, at M 1 and 4, against unfused MLX and `hint8_gemv` (`hc.zig:4858`). |
-| `gpu-nax: qwen4/ple: ... repeats byte-identically ...` | The fused gate-norm gives the same bf16 bytes over 32 launches at 256 rows and 8 at 8,192 rows (`ple.zig:821`). |
-| `gpu-nax: qwen4/ple: ... matches unfused MLX reference within bound` | Cosine at least 0.9999, largest error at most 5e-2, RMS error at most 5e-3 (`ple.zig:844`). |
-| `epilogue.runParityTests` (not in `src/tests.zig`) | `gdnNormGateQuantPrefill` against a float64 CPU reference (`epilogue.zig:2987`). |
-| `gdn_chunk.runParityTests` (not in `src/tests.zig`) | The chunked prefill against the float64 GDN recurrence: cosine at least 0.99999, largest error below 1e-2 (`gdn_chunk.zig:2417`). |
+| `gpu-nax: qwen4/hc: ...` (`src/tests.zig`) | `hcNormRot`, `hcInject2Sig` and `hcSiluRotUpMix` with `gemvHint8PreRotated`, at M 1 and 4, against unfused MLX and `hint8_gemv` (`hc.zig`). |
+| `gpu-nax: qwen4/ple: ... repeats byte-identically ...` | The fused gate-norm gives the same bf16 bytes over 32 launches at 256 rows and 8 at 8,192 rows (`ple.zig`). |
+| `gpu-nax: qwen4/ple: ... matches unfused MLX reference within bound` | Cosine at least 0.9999, largest error at most 5e-2, RMS error at most 5e-3 (`ple.zig`). |
+| `epilogue.runParityTests` (not in `src/tests.zig`) | `gdnNormGateQuantPrefill` against a float64 CPU reference (`epilogue.zig`). |
+| `gdn_chunk.runParityTests` (not in `src/tests.zig`) | The chunked prefill against the float64 GDN recurrence: cosine at least 0.99999, largest error below 1e-2 (`gdn_chunk.zig`). |
 
 The epilogue and GDN chunk tests are public functions that a consumer can call, but the package's test root does not
 call them.
@@ -72,12 +74,15 @@ call them.
 
 | Function | Location |
 |---|---|
-| `hcNormRot`, `hcInject2Sig` | `src/qwen4/hc.zig:899`, `:934` |
-| `hcSiluRotUpMix` | `src/qwen4/hc.zig:1347` |
-| `hcNormQuantDecode`, `hcNormQuantPrefill`, `hcSiluQuantRf` | `src/qwen4/hc.zig:2164`, `:3358`, `:3429` |
-| `hcNormWriteDownSiluQuantRfPrefillDet5Fused` | `src/qwen4/hc.zig:4200` |
-| `gdnNormGateRot`, `attnGateMulRot` | `src/qwen4/epilogue.zig:458`, `:526` |
-| `gdnNormGateQuantPrefill`, `attnGateMulQuantPrefill` | `src/qwen4/epilogue.zig:685`, `:792` |
-| `gdnDecodeSingleDispatch`, `rmsNormRotH256` | `src/qwen4/epilogue.zig:2253`, `:2529` |
-| `pleGateNorm`, `pleDilatedConvAdd` | `src/qwen4/ple.zig:208`, `:236` |
-| `gdnChunkWyPrefill` | `src/qwen4/gdn_chunk.zig:2380` |
+| `hcNormRot`, `hcInject2Sig` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
+| `hcSiluRotUpMix` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
+| `hcNormQuantDecode`, `hcNormQuantPrefill`, `hcSiluQuantRf` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
+| `hcNormWriteDownSiluQuantRfPrefillDet5Fused` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
+| `gdnNormGateRot`, `attnGateMulRot` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
+| `gdnNormGateQuantPrefill`, `attnGateMulQuantPrefill` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
+| `gdnDecodeSingleDispatch`, `rmsNormRotH256` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
+| `pleGateNorm`, `pleDilatedConvAdd` | [`src/qwen4/ple.zig`](../../src/qwen4/ple.zig) |
+| `gdnChunkWyPrefill` | [`src/qwen4/gdn_chunk.zig`](../../src/qwen4/gdn_chunk.zig) |
+| `gdnDecodeBatchSingleDispatch` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
+| `gdnChunkWyPreworkPrefill`, `gdnChunkWyPrefillWithDvSplit` | [`src/qwen4/gdn_chunk.zig`](../../src/qwen4/gdn_chunk.zig) |
+| `pleCommitBatch` | [`src/qwen4/ple.zig`](../../src/qwen4/ple.zig) |

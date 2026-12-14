@@ -1,6 +1,6 @@
 # Gathered MoE GEMMs over MLX and GGUF formats
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -50,10 +50,10 @@ scales are decoded by the consumer's shared header (`sdk.nax_host.fp4_scale_head
 
 | Function | Location |
 |---|---|
-| `plan`, `scanTiles` | `src/gather/gather.zig:52`, `:147` |
-| `sortedGather`, `sortedGatherPrompt` | `src/gather/gather.zig:437`, `:443` |
-| `sortedGatherMapped` | `src/gather/gather.zig:601` |
-| `sortedGateUp` and its scaled, weighted and fused forms | `src/gather/gather.zig:628` to `:676` |
-| `sortedGateUpRouted`, `sortedGateUpRoutedStaged` | `src/gather/gather.zig:709`, `:898` |
-| `sortedGatherPromptStaged`, `sortedGatherPromptStagedTok` | `src/gather/gather.zig:912`, `:930` |
-| `decoded_gather` kernel bodies (`BODY`, `BODY_GU`) | `src/decoded_gather/decoded_gather.zig` |
+| `plan`, `scanTiles` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGather`, `sortedGatherPrompt` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGatherMapped` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGateUp` and its scaled, weighted and fused forms | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGateUpRouted`, `sortedGateUpRoutedStaged` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `sortedGatherPromptStaged`, `sortedGatherPromptStagedTok` | [`src/gather/gather.zig`](../../src/gather/gather.zig) |
+| `decoded_gather` kernel bodies (`BODY`, `BODY_GU`) | [`src/decoded_gather/decoded_gather.zig`](../../src/decoded_gather/decoded_gather.zig) |

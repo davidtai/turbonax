@@ -1,6 +1,6 @@
 # Quantized matmuls over MLX affine banks
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -67,9 +67,9 @@ makes it row-exact (section 10).
 
 | Function | Location |
 |---|---|
-| `lane_qmm.qmm`, `.tiledQmm`, `.tileInPlace` | `src/qmm/lane_qmm.zig:566`, `:542`, `:286` |
-| `lane_qmm.int8QuantizeRows` | `src/qmm/lane_qmm.zig:475` |
-| `qmm_int8.qmm`, `.qmmRotated` | `src/qmm/qmm_int8.zig:299`, `:316` |
-| `qmm_int8.quantizeRows`, `.rotateQuantizeRows` | `src/qmm/qmm_int8.zig:109`, `:149` |
-| `qmv_nax2.formFor`, `.qmm` | `src/qmm/qmv_nax2.zig:155`, `:166` |
-| `vqmm_nax.launch` | `src/linear/vqmm_nax.zig:36` |
+| `lane_qmm.qmm`, `.tiledQmm`, `.tileInPlace` | [`src/qmm/lane_qmm.zig`](../../src/qmm/lane_qmm.zig) |
+| `lane_qmm.int8QuantizeRows` | [`src/qmm/lane_qmm.zig`](../../src/qmm/lane_qmm.zig) |
+| `qmm_int8.qmm`, `.qmmRotated` | [`src/qmm/qmm_int8.zig`](../../src/qmm/qmm_int8.zig) |
+| `qmm_int8.quantizeRows`, `.rotateQuantizeRows` | [`src/qmm/qmm_int8.zig`](../../src/qmm/qmm_int8.zig) |
+| `qmv_nax2.formFor`, `.qmm` | [`src/qmm/qmv_nax2.zig`](../../src/qmm/qmv_nax2.zig) |
+| `vqmm_nax.launch` | [`src/linear/vqmm_nax.zig`](../../src/linear/vqmm_nax.zig) |

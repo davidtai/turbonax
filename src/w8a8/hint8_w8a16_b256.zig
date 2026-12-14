@@ -1,4 +1,4 @@
-//! Hardware NAX W8A16 GEMV (`M = 1..16`) for `I8-H256-B256F`:
+//! Hardware NAX W8A16 GEMV (`M = 1..32` pre-rotated, `M = 1..16` unrotated) for `I8-H256-B256F`:
 //! pre-rotated `bfloat16` activations `x_rot [M, K]` x `int8` weights `wq [N, K]` with `float32` block-256
 //! scales `ws [K / 256, N]` (block-major `B256F` layout of `w8a8_block_f64.zig`).
 //!
@@ -29,6 +29,7 @@ const SRC_ROT_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_R
 const SRC_ROT_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
 
 pub const max_m: c_int = 16;
+pub const pre_rot_max_m: c_int = 32;
 pub const rot_max_m: c_int = 8;
 pub const max_k: c_int = 65536;
 pub const fg_blk: c_int = 256;
@@ -119,7 +120,8 @@ fn runW8a16B256(
         const osh = [_]c_int{ m_val, n_val };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out_dt));
         const grid_tgs = @divTrunc(n_val + bn_val - 1, bn_val);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, 1, 1));
+        const grid_y: c_int = @divTrunc(m_val + 15, 16);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, grid_y, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
         if (splits) |sp| {
@@ -194,7 +196,8 @@ fn runW8a16B256Rot(
         const osh = [_]c_int{ m_val, n_val };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out_dt));
         const grid_tgs = @divTrunc(n_val + bn_val - 1, bn_val);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, 1, 1));
+        const grid_y: c_int = @divTrunc(m_val + 15, 16);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, grid_y, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
@@ -224,7 +227,7 @@ pub fn refusalPreRotated(x_rot: mlx.mlx_array, wq_arr: mlx.mlx_array, ws_arr: ml
     const m_val = xsh[0];
     const n_val = wqsh[0];
     const k_val = xsh[1];
-    if (m_val < 1 or m_val > max_m) return "M must be 1 to 16";
+    if (m_val < 1 or m_val > pre_rot_max_m) return "M must be 1 to 32";
     if (n_val < 1) return "N must be at least 1";
     if (k_val < fg_blk or @rem(k_val, fg_blk) != 0 or k_val > max_k) return "K must be a multiple of 256 from 256 to 65536";
     if (mlx.mlx_array_dtype(wq_arr) != .int8) return "wq must be int8";
@@ -260,7 +263,7 @@ pub fn refusal(x_in: mlx.mlx_array, wq_arr: mlx.mlx_array, ws_arr: mlx.mlx_array
     return null;
 }
 
-/// Hardware NAX W8A16 GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
+/// Hardware NAX W8A16 GEMV (`M = 1..32`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
 /// `wq [N, K]` (`int8`), and block-256 scales `ws [K / 256, N]` (`float32`).
 /// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`. Caller frees the returned `[M, N]` array.
 pub fn gemvW8a16B256PreRotatedWithOpts(
@@ -285,7 +288,7 @@ pub fn gemvW8a16B256PreRotatedWithOpts(
     return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bn_val, ks_val, null, st);
 }
 
-/// Default-configured hardware NAX W8A16 GEMV (`M = 1..16`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
+/// Default-configured hardware NAX W8A16 GEMV (`M = 1..32`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
 /// `wq [N, K]` (`int8`), and `ws [K / 256, N]` (`float32`). Caller frees the returned array.
 pub fn gemvW8a16B256PreRotated(
     x_rot: mlx.mlx_array,
@@ -372,7 +375,7 @@ pub fn refusalPreRotatedMulti3(
     return null;
 }
 
-/// Multi-input hardware NAX W8A16 GEMV (`M = 1..16`, `I8-H256-B256F`) reading `x0` for `[0, n_split0)`,
+/// Multi-input hardware NAX W8A16 GEMV (`M = 1..32`, `I8-H256-B256F`) reading `x0` for `[0, n_split0)`,
 /// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
 pub fn gemvW8a16B256PreRotatedMulti3(
     x0: mlx.mlx_array,
@@ -601,12 +604,15 @@ fn checkMulti3ParityCase(
         }
     }
     const diff_l2 = computeRelL2(got_v, want_v);
+    if (diff_l2 > 1e-6 or std.math.isNan(diff_l2)) {
+        std.debug.print("hint8_w8a16_b256 multi3 M={d} bn={d} ks={d}: diff_l2={e:.3} -> FAIL\n", .{ m_cnt, bn_val, ks_val, diff_l2 });
+    }
     return diff_l2 <= 1e-6;
 }
 
 fn checkRefusalsAndPlants(st: mlx.mlx_stream) !bool {
     const alloc = std.heap.c_allocator;
-    const zf = try alloc.alloc(f32, 17 * 512);
+    const zf = try alloc.alloc(f32, 33 * 512);
     defer alloc.free(zf);
     @memset(zf, 0.0);
     const zi = try alloc.alloc(u8, 64 * 512);
@@ -624,6 +630,12 @@ fn checkRefusalsAndPlants(st: mlx.mlx_stream) !bool {
     var x_m17 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x_m17);
     try mlx.check(mlx.mlx_astype(&x_m17, x_m17_f32, .bfloat16, st));
+
+    const x_m33_f32 = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{ 33, 512 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_m33_f32);
+    var x_m33 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_m33);
+    try mlx.check(mlx.mlx_astype(&x_m33, x_m33_f32, .bfloat16, st));
 
     const x_k128_f32 = mlx.mlx_array_new_data(zf.ptr, &[_]c_int{ 4, 128 }, 2, .float32);
     defer _ = mlx.mlx_array_free(x_k128_f32);
@@ -644,14 +656,21 @@ fn checkRefusalsAndPlants(st: mlx.mlx_stream) !bool {
     defer _ = mlx.mlx_array_free(ws_trans);
 
     var ok = true;
-    ok = ok and (refusalPreRotated(x_f32, w_ok, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalPreRotated(x_m17, w_ok, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalPreRotated(x_k128, w_k128, ws_ok, .bfloat16) != null);
-    ok = ok and (refusalPreRotated(x_bf16, w_ok, ws_1d, .bfloat16) != null);
-    ok = ok and (refusalPreRotated(x_bf16, w_ok, ws_trans, .bfloat16) != null);
-    ok = ok and (refusalPreRotated(x_bf16, w_ok, ws_ok, .int32) != null);
-    ok = ok and (refusalPreRotated(x_bf16, w_ok, ws_ok, .bfloat16) == null);
-    ok = ok and (refusal(x_f32, w_ok, ws_ok, .bfloat16) == null);
+    inline for (.{
+        .{ "x_f32", refusalPreRotated(x_f32, w_ok, ws_ok, .bfloat16) != null },
+        .{ "x_m17_prerot", refusalPreRotated(x_m17, w_ok, ws_ok, .bfloat16) == null },
+        .{ "x_m33_prerot", refusalPreRotated(x_m33, w_ok, ws_ok, .bfloat16) != null },
+        .{ "x_m17_rot", refusal(x_m17, w_ok, ws_ok, .bfloat16) != null },
+        .{ "k128", refusalPreRotated(x_k128, w_k128, ws_ok, .bfloat16) != null },
+        .{ "ws_1d", refusalPreRotated(x_bf16, w_ok, ws_1d, .bfloat16) != null },
+        .{ "ws_trans", refusalPreRotated(x_bf16, w_ok, ws_trans, .bfloat16) != null },
+        .{ "dt_i32", refusalPreRotated(x_bf16, w_ok, ws_ok, .int32) != null },
+        .{ "valid_prerot", refusalPreRotated(x_bf16, w_ok, ws_ok, .bfloat16) == null },
+        .{ "valid_rot", refusal(x_f32, w_ok, ws_ok, .bfloat16) == null },
+    }) |chk| {
+        if (!chk[1]) std.debug.print("hint8_w8a16_b256 refusal check '{s}' -> FAIL\n", .{chk[0]});
+        ok = ok and chk[1];
+    }
 
     // Planted control: shifted ws blocks fail parity.
     const m_cnt: usize = 4;
@@ -708,16 +727,109 @@ fn checkRefusalsAndPlants(st: mlx.mlx_stream) !bool {
     return ok;
 }
 
+fn checkLargeMExactSplitSuite(st: mlx.mlx_stream) !bool {
+    const alloc = std.heap.c_allocator;
+    const fmt = bf64.Format{ .h = 256, .scale = .block, .b = 256 };
+    const n_cnt: usize = 2048;
+    const k_cnt: usize = 4096;
+
+    const w_vals = try alloc.alloc(f32, n_cnt * k_cnt);
+    defer alloc.free(w_vals);
+    fillNormalData(w_vals, 0xB256_3201, false);
+    var wq_host = try bf64.quantize(alloc, fmt, .w, w_vals, n_cnt, k_cnt, true);
+    defer wq_host.deinit(alloc);
+
+    const nb = @divExact(k_cnt, 256);
+    const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq_host.q), n_cnt, k_cnt);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const ws_arr = mlx.mlx_array_new_data(wq_host.s.ptr, &[_]c_int{ @intCast(nb), @intCast(n_cnt) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const cfgs = [_]struct { bn: c_int, ks: c_int }{
+        .{ .bn = 64, .ks = 2 },
+        .{ .bn = 32, .ks = 4 },
+    };
+    const st2 = [_]c_int{ 1, 1 };
+    var all_ok = true;
+
+    for ([_]usize{ 20, 24, 32 }) |m_cnt| {
+        const x_vals = try alloc.alloc(f32, m_cnt * k_cnt);
+        defer alloc.free(x_vals);
+        fillNormalData(x_vals, 0xB256_3300 + m_cnt, true);
+
+        const x_f32 = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(m_cnt), @intCast(k_cnt) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_f32);
+        var x_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf16);
+        try mlx.check(mlx.mlx_astype(&x_bf16, x_f32, .bfloat16, st));
+
+        const x_rot = try hint8_gemv.rotateHint8(x_bf16, 256, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(x_rot);
+
+        var x_lo_sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_lo_sl);
+        try mlx.check(mlx.mlx_slice(&x_lo_sl, x_rot, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 16, @intCast(k_cnt) }, 2, &st2, 2, st));
+        var x_lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_lo);
+        try mlx.check(mlx.mlx_contiguous(&x_lo, x_lo_sl, false, st));
+
+        var x_hi_sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_hi_sl);
+        try mlx.check(mlx.mlx_slice(&x_hi_sl, x_rot, &[_]c_int{ 16, 0 }, 2, &[_]c_int{ @intCast(m_cnt), @intCast(k_cnt) }, 2, &st2, 2, st));
+        var x_hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_hi);
+        try mlx.check(mlx.mlx_contiguous(&x_hi, x_hi_sl, false, st));
+
+        for (cfgs) |cfg| {
+            const y_full = try gemvW8a16B256PreRotatedWithOpts(x_rot, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_full);
+            try mlx.check(mlx.mlx_array_eval(y_full));
+
+            const y_lo = try gemvW8a16B256PreRotatedWithOpts(x_lo, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_lo);
+            try mlx.check(mlx.mlx_array_eval(y_lo));
+
+            const y_hi = try gemvW8a16B256PreRotatedWithOpts(x_hi, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_hi);
+            try mlx.check(mlx.mlx_array_eval(y_hi));
+
+            var max_diff: f64 = 0.0;
+            for (0..m_cnt) |row| {
+                for (0..n_cnt) |col| {
+                    const got = arrays.outAt(y_full, .bfloat16, row * n_cnt + col);
+                    const want = if (row < 16)
+                        arrays.outAt(y_lo, .bfloat16, row * n_cnt + col)
+                    else
+                        arrays.outAt(y_hi, .bfloat16, (row - 16) * n_cnt + col);
+                    const diff = @abs(got - want);
+                    if (diff > max_diff or std.math.isNan(diff)) max_diff = diff;
+                }
+            }
+            const pass = (max_diff == 0.0);
+            if (!pass) {
+                std.debug.print(
+                    "hint8_w8a16_b256 M={d}x{d}x{d} bn={d} ks={d} split parity: max_diff={e:.3} -> FAIL\n",
+                    .{ m_cnt, n_cnt, k_cnt, cfg.bn, cfg.ks, max_diff },
+                );
+            }
+            all_ok = all_ok and pass;
+        }
+    }
+    return all_ok;
+}
+
 /// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
 pub fn suiteParity() !void {
     return runParityTests(mlx.gpuStream());
 }
 
 /// Runs parity checks comparing `hint8_w8a16_b256` against `gemvHint8PreRotated` and `gemmI8Block`
-/// across `M = 1, 4, 8, 16` and `K = 512, 2048, 4096` (`(bn, ks)` = `(64, 2)` and `(32, 4)`).
+/// across `M = 1, 4, 8, 16` and `K = 512, 2048, 4096` (`(bn, ks)` = `(64, 2)` and `(32, 4)`),
+/// plus exact `M = 20, 24, 32` (`N = 2048, K = 4096`) split-equivalence checks.
 pub fn runParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     var ok = try checkRefusalsAndPlants(st);
+    ok = (try checkLargeMExactSplitSuite(st)) and ok;
     const cfgs = [_]struct { bn: c_int, ks: c_int }{
         .{ .bn = 64, .ks = 2 },
         .{ .bn = 32, .ks = 4 },
@@ -744,12 +856,12 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
         }
         // Edge N=1 (second CB simdgroup out of bounds when bn=64).
         ok = (try checkSingleParityCase(4, 1, 512, .float32, cfg.bn, cfg.ks, 0xB256_9001, st)) and ok;
-        // Multi3 parity across M=1, 8, 16.
-        for ([_]usize{ 1, 8, 16 }) |m_cnt| {
+        // Multi3 parity across M=1, 8, 16, 24.
+        for ([_]usize{ 1, 8, 16, 24 }) |m_cnt| {
             ok = (try checkMulti3ParityCase(m_cnt, 192, 2048, 64, 128, .bfloat16, cfg.bn, cfg.ks, 0xB256_A000 + m_cnt, st)) and ok;
         }
     }
-    std.debug.print("gpu-nax hint8_w8a16_b256: parity (M=1..16, K=512/2048/4096, bn64/ks2 + bn32/ks4) -> {s}\n", .{
+    std.debug.print("gpu-nax hint8_w8a16_b256: parity (M=1..32, K=512/2048/4096, bn64/ks2 + bn32/ks4) -> {s}\n", .{
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;

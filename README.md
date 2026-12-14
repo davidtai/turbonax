@@ -1,5 +1,7 @@
 # TurboNAX
 
+[Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Research report](docs/paper/README.md)
+
 TurboNAX is a Zig library of GEMM kernels for the matrix units of Apple's M5-class GPUs, and of the attention and
 mixture-of-experts kernels that run around them. Apple's Metal tensor ops, such as `matmul2d` from Metal Performance
 Primitives, run on these units. MLX calls the units NAX, and this README does the same. MLX launches every kernel as a
@@ -244,6 +246,8 @@ The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer bui
 root module, so a consumer can also call the functions of `turbonax.suite` from its own tests. Each GPU test's name
 starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel page under
 [docs/kernels/](docs/kernels/) names the tests of its family and the entry points that have none.
+
+Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
 ## Open items
 

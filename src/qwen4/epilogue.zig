@@ -69,7 +69,7 @@ const GdnEpiQuantCfgKey = struct {
     z_stride: c_int,
     eps_bits: u32,
     rows_per_sg: c_int,
-    ngq_fast: bool,
+    ngq_fast: c_int,
     y_dt: mlx.mlx_dtype,
     z_dt: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
@@ -79,7 +79,7 @@ const AttnEpiQuantCfgKey = struct {
     m_rows: c_int,
     q_stride: c_int,
     rows_per_sg: c_int,
-    epiq_fast: bool,
+    epiq_fast: c_int,
     a_dt: mlx.mlx_dtype,
     q_dt: mlx.mlx_dtype,
 };
@@ -137,11 +137,13 @@ const GdnVerify1DispCfgKey = struct {
     hv: c_int,
     dk: c_int,
     dv: c_int,
+    batch: c_int,
     t_len: c_int,
     qs: c_int,
     is_linear: bool,
     fuse_ab: bool,
     state_out_mode: u8,
+    out_i8: bool,
     k_or_abs: c_int,
     a_off: c_int,
     b_off: c_int,
@@ -178,6 +180,49 @@ const RmsNormRotCfgKey = struct {
     nw_dt: mlx.mlx_dtype,
     rot_dt: mlx.mlx_dtype,
 };
+const GdnVerifyLazyI8CfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    state_cap: c_int,
+    t_len: c_int,
+    qs: c_int,
+    k_dim: c_int,
+    eps_bits: u32,
+    use_row_map: bool,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    nw_dt: mlx.mlx_dtype,
+};
+const GdnVerifyLazyI8Q8CfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    state_cap: c_int,
+    t_len: c_int,
+    qs: c_int,
+    k_dim: c_int,
+    eps_bits: u32,
+    in_is_q8: bool,
+    use_row_map: bool,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    nw_dt: mlx.mlx_dtype,
+};
+const GdnCommitBatchCfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    mode: u8,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+};
 var g_gdn_epi_cfgs: std.AutoHashMapUnmanaged(GdnEpiCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_epi_quant_cfgs: std.AutoHashMapUnmanaged(GdnEpiQuantCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_attn_epi_cfgs: std.AutoHashMapUnmanaged(AttnEpiCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -190,8 +235,11 @@ var g_gdn_verify_pre_fused_ab_cfgs: std.AutoHashMapUnmanaged(GdnVerifyPreFusedAb
 var g_gdn_verify_tree_cfgs: std.AutoHashMapUnmanaged(GdnVerifyTreeCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_verify_tree_norm_gate_rot_cfgs: std.AutoHashMapUnmanaged(GdnVerifyTreeNormGateRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_verify_1disp_cfgs: std.AutoHashMapUnmanaged(GdnVerify1DispCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gdn_verify_lazy_i8_cfgs: std.AutoHashMapUnmanaged(GdnVerifyLazyI8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gdn_verify_lazy_i8_q8_cfgs: std.AutoHashMapUnmanaged(GdnVerifyLazyI8Q8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_attn_prep_cfgs: std.AutoHashMapUnmanaged(AttnPrepCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_rms_norm_rot_cfgs: std.AutoHashMapUnmanaged(RmsNormRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gdn_commit_batch_cfgs: std.AutoHashMapUnmanaged(GdnCommitBatchCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var gdn_epi_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var attn_epi_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_epi_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -203,9 +251,193 @@ var gdn_verify_pre_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_pre_fused_ab_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_tree_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_tree_norm_gate_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var gdn_verify_1disp_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
+var gdn_verify_1disp_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
+var gdn_verify_lazy_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_q8_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub const GdnCommitBatchOut = struct {
+    next_conv: mlx.mlx_array, // [B, 3, C]
+    next_state: mlx.mlx_array, // [B, HV, DV, DK]
+
+    pub fn deinit(self: *GdnCommitBatchOut) void {
+        if (self.next_conv.ctx != null) _ = mlx.mlx_array_free(self.next_conv);
+        if (self.next_state.ctx != null) _ = mlx.mlx_array_free(self.next_state);
+        self.* = .{ .next_conv = .{ .ctx = null }, .next_state = .{ .ctx = null } };
+    }
+};
+
+fn getGdnCommitBatchKernelMode(mode: u8) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (mode == 5) {
+        if (gdn_commit_batch_from_in_only_q8_row_map_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8_row_map",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens", "row_map" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define ROW_MAP 1\n#define IN_Q8 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_row_map_kernel = k;
+        return k;
+    }
+    if (mode == 4) {
+        if (gdn_commit_batch_from_in_only_q8_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define IN_Q8 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_kernel = k;
+        return k;
+    }
+    if (mode == 3) {
+        if (gdn_commit_batch_from_in_only_row_map_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_row_map",
+            &.{ "state_root", "pk", "pv", "pg", "conv_in", "path_lens", "row_map" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define ROW_MAP 1\n",
+        );
+        gdn_commit_batch_from_in_only_row_map_kernel = k;
+        return k;
+    }
+    if (mode == 2) {
+        if (gdn_commit_batch_from_in_only_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only",
+            &.{ "state_root", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n",
+        );
+        gdn_commit_batch_from_in_only_kernel = k;
+        return k;
+    }
+    if (mode == 1) {
+        if (gdn_commit_batch_from_in_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in",
+            &.{ "state_root", "state_final", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 1\n",
+        );
+        gdn_commit_batch_from_in_kernel = k;
+        return k;
+    }
+    if (gdn_commit_batch_kernel) |k| return k;
+    const k = try buildKernel(
+        "tnx_gdn_commit_batch",
+        &.{ "state_root", "state_final", "pk", "pv", "pg", "conv_in", "path_lens" },
+        &.{ "next_conv", "next_state" },
+        "#define EPI_MODE 14\n",
+    );
+    gdn_commit_batch_kernel = k;
+    return k;
+}
+
+fn getGdnVerifyLazyI8Kernel(use_row_map: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (use_row_map) {
+        if (gdn_verify_lazy_i8_row_map_kernel) |k| return k;
+        const ins_rm = [_][*:0]const u8{
+            "qkv", "x_in", "w_ab", "state_in",
+            "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+            "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+        };
+        const outs_rm = [_][*:0]const u8{
+            "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_state",
+        };
+        const k = try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_row_map",
+            &ins_rm,
+            &outs_rm,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n",
+        );
+        gdn_verify_lazy_i8_row_map_kernel = k;
+        return k;
+    }
+    if (gdn_verify_lazy_i8_kernel) |k| return k;
+    const ins = [_][*:0]const u8{
+        "qkv", "x_in", "w_ab", "state_in",
+        "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+        "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+    };
+    const outs = [_][*:0]const u8{
+        "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_state",
+    };
+    const k = try buildKernel(
+        "tnx_gdn_verify_1disp_lazy_commit_i8",
+        &ins,
+        &outs,
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n",
+    );
+    gdn_verify_lazy_i8_kernel = k;
+    return k;
+}
+
+fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    const slot: usize = (@as(usize, @intFromBool(in_is_q8)) << 1) | @as(usize, @intFromBool(use_row_map));
+    if (gdn_verify_lazy_i8_q8_kernels[slot]) |k| return k;
+    const outs = [_][*:0]const u8{
+        "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_q", "committed_s",
+    };
+    const k = switch (slot) {
+        0 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 0\n#define OUT_Q8 1\n",
+        ),
+        1 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 0\n#define OUT_Q8 1\n",
+        ),
+        2 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
+        ),
+        else => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
+        ),
+    };
+    gdn_verify_lazy_i8_q8_kernels[slot] = k;
+    return k;
+}
 
 pub const QuantI8 = struct {
     q: mlx.mlx_array,
@@ -334,37 +566,69 @@ fn getGdnVerifyTreeNormGateRotKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGdnVerifySingleDispKernel(fuse_ab: bool, state_out_mode: u8) !mlx.mlx_fast_metal_kernel {
+fn getGdnVerifySingleDispKernel(fuse_ab: bool, state_out_mode: u8, out_i8: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
-    const idx: usize = @as(usize, @intFromBool(fuse_ab)) * 3 + @as(usize, state_out_mode);
+    const idx: usize = @as(usize, @intFromBool(out_i8)) * 8 + @as(usize, @intFromBool(fuse_ab)) * 4 + @as(usize, state_out_mode);
     if (gdn_verify_1disp_kernels[idx]) |k| return k;
-    const names = [6][*:0]const u8{
+    const names = [16][*:0]const u8{
         "tnx_gdn_verify_1disp_strided",
         "tnx_gdn_decode_1disp_strided",
         "tnx_gdn_verify_1disp_strided_final",
+        "tnx_gdn_verify_1disp_strided_root_final",
         "tnx_gdn_verify_1disp_fused_ab",
         "tnx_gdn_decode_1disp_fused_ab",
         "tnx_gdn_verify_1disp_fused_ab_final",
+        "tnx_gdn_verify_1disp_fused_ab_root_final",
+        "tnx_gdn_verify_1disp_strided_i8",
+        "tnx_gdn_decode_1disp_strided_i8",
+        "tnx_gdn_verify_1disp_strided_final_i8",
+        "tnx_gdn_verify_1disp_strided_root_final_i8",
+        "tnx_gdn_verify_1disp_fused_ab_i8",
+        "tnx_gdn_decode_1disp_fused_ab_i8",
+        "tnx_gdn_verify_1disp_fused_ab_final_i8",
+        "tnx_gdn_verify_1disp_fused_ab_root_final_i8",
     };
-    const hdrs = [6][*:0]const u8{
+    const hdrs = [16][*:0]const u8{
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 0\n",
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 1\n",
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 2\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 3\n",
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n",
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 1\n",
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 2\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 3\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 0\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 1\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 2\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 3\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 1\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 2\n#define OUT_I8 1\n",
+        SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 3\n#define OUT_I8 1\n",
     };
     const ins_arr = [_][*:0]const u8{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "z_buf", "norm_w" };
     const ins_fus = [_][*:0]const u8{ "qkv", "x_in", "w_ab", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "z_buf", "norm_w" };
     const outs_ver = [_][*:0]const u8{ "x_rot", "pk", "pv", "pg", "conv_in" };
     const outs_dec = [_][*:0]const u8{ "x_rot", "conv_out", "state_out" };
     const outs_both = [_][*:0]const u8{ "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out" };
+    const outs_root_both = [_][*:0]const u8{ "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out", "state_root" };
+    const outs_ver_i8 = [_][*:0]const u8{ "out_q", "out_s", "pk", "pv", "pg", "conv_in" };
+    const outs_dec_i8 = [_][*:0]const u8{ "out_q", "out_s", "conv_out", "state_out" };
+    const outs_both_i8 = [_][*:0]const u8{ "out_q", "out_s", "pk", "pv", "pg", "conv_in", "conv_out", "state_out" };
+    const outs_root_both_i8 = [_][*:0]const u8{ "out_q", "out_s", "pk", "pv", "pg", "conv_in", "conv_out", "state_out", "state_root" };
     const ins: []const [*:0]const u8 = if (fuse_ab) &ins_fus else &ins_arr;
-    const outs: []const [*:0]const u8 = switch (state_out_mode) {
+    const outs: []const [*:0]const u8 = if (out_i8) switch (state_out_mode) {
+        0 => &outs_ver_i8,
+        1 => &outs_dec_i8,
+        2 => &outs_both_i8,
+        3 => &outs_root_both_i8,
+        else => return error.TurboNaxBadShape,
+    } else switch (state_out_mode) {
         0 => &outs_ver,
         1 => &outs_dec,
         2 => &outs_both,
+        3 => &outs_root_both,
         else => return error.TurboNaxBadShape,
     };
     const k = try buildKernel(names[idx], ins, outs, hdrs[idx]);
@@ -468,7 +732,7 @@ pub fn gdnNormGateRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 16 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    if (m_rows < 1 or m_rows > 1024 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     const y_dt = mlx.mlx_array_dtype(y);
     const z_dt = mlx.mlx_array_dtype(z_buf);
@@ -532,7 +796,7 @@ pub fn attnGateMulRot(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or m_rows > 16 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
+    if (m_rows < 1 or m_rows > 1024 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     const a_dt = mlx.mlx_array_dtype(attn_out);
@@ -560,7 +824,6 @@ pub fn attnGateMulRot(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "QT", q_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_COUNT", h_count));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_ROWS", m_rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_STRIDE", q_stride));
         try g_attn_epi_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
@@ -579,13 +842,18 @@ pub fn attnGateMulRot(
     return out;
 }
 
-pub fn ngqFastEnabled() bool {
+pub fn ngqFastMode() c_int {
     if (std.c.getenv("TNX_GDN_NGQ_FAST")) |raw| {
         const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return 1;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return 0;
     }
-    return false;
+    return 0;
+}
+
+pub fn ngqFastEnabled() bool {
+    return ngqFastMode() != 0;
 }
 
 pub fn ngqRpsOverride() ?c_int {
@@ -596,8 +864,8 @@ pub fn ngqRpsOverride() ?c_int {
     return null;
 }
 
-/// Fused prefill GDN epilogue with explicit `rows_per_sg` override and `NGQ_FAST` toggle.
-pub fn gdnNormGateQuantPrefillMode(
+/// Fused prefill GDN epilogue with explicit `rows_per_sg` override and integer `NGQ_FAST` mode (`0`, `1`, `2`).
+pub fn gdnNormGateQuantPrefillFastMode(
     y: mlx.mlx_array, // [1, M, hv, 128]
     z_buf: mlx.mlx_array, // [1, M, z_stride] or [M, z_stride]
     z_off: c_int,
@@ -608,7 +876,7 @@ pub fn gdnNormGateQuantPrefillMode(
     dv: c_int,
     m_rows: c_int,
     rps_override: ?c_int,
-    ngq_fast: bool,
+    ngq_fast_mode: c_int,
     st: mlx.mlx_stream,
 ) !QuantI8 {
     if (m_rows < 1 or dv != 128 or hv < 2 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
@@ -627,6 +895,7 @@ pub fn gdnNormGateQuantPrefillMode(
     const eps_bits: u32 = @bitCast(eps);
     const default_rps: c_int = if (m_rows >= 1024) 4 else if (m_rows >= 256) 2 else 1;
     const rows_per_sg: c_int = if (rps_override) |rv| (if (rv == 1 or rv == 2 or rv == 4 or rv == 8) rv else default_rps) else default_rps;
+    const fast_mode: c_int = if (ngq_fast_mode == 2) 2 else if (ngq_fast_mode != 0) 1 else 0;
     const n_blk = @divExact(hv, 2);
     const key = GdnEpiQuantCfgKey{
         .m_rows = m_rows,
@@ -635,7 +904,7 @@ pub fn gdnNormGateQuantPrefillMode(
         .z_stride = z_stride,
         .eps_bits = eps_bits,
         .rows_per_sg = rows_per_sg,
-        .ngq_fast = ngq_fast,
+        .ngq_fast = fast_mode,
         .y_dt = y_dt,
         .z_dt = z_dt,
         .nw_dt = nw_dt,
@@ -662,7 +931,7 @@ pub fn gdnNormGateQuantPrefillMode(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Z_STRIDE", z_stride));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS_BITS", @bitCast(eps_bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS_PER_SG", rows_per_sg));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NGQ_FAST", if (ngq_fast) 1 else 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NGQ_FAST", fast_mode));
         try g_gdn_epi_quant_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
     };
@@ -681,6 +950,24 @@ pub fn gdnNormGateQuantPrefillMode(
     return out;
 }
 
+/// Fused prefill GDN epilogue with explicit `rows_per_sg` override and `NGQ_FAST` toggle.
+pub fn gdnNormGateQuantPrefillMode(
+    y: mlx.mlx_array, // [1, M, hv, 128]
+    z_buf: mlx.mlx_array, // [1, M, z_stride] or [M, z_stride]
+    z_off: c_int,
+    z_stride: c_int,
+    norm_w: mlx.mlx_array, // [128]
+    eps: f32,
+    hv: c_int,
+    dv: c_int,
+    m_rows: c_int,
+    rps_override: ?c_int,
+    ngq_fast: bool,
+    st: mlx.mlx_stream,
+) !QuantI8 {
+    return gdnNormGateQuantPrefillFastMode(y, z_buf, z_off, z_stride, norm_w, eps, hv, dv, m_rows, rps_override, if (ngq_fast) 1 else 0, st);
+}
+
 /// Fused prefill GDN epilogue: per-head RMSNorm (`dv == 128`) * `norm_w` * `sigmoid(z)` + `splitmix64` + `H=256` FWHT + B256F INT8 quant.
 pub fn gdnNormGateQuantPrefill(
     y: mlx.mlx_array, // [1, M, hv, 128]
@@ -694,16 +981,21 @@ pub fn gdnNormGateQuantPrefill(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !QuantI8 {
-    return gdnNormGateQuantPrefillMode(y, z_buf, z_off, z_stride, norm_w, eps, hv, dv, m_rows, ngqRpsOverride(), ngqFastEnabled(), st);
+    return gdnNormGateQuantPrefillFastMode(y, z_buf, z_off, z_stride, norm_w, eps, hv, dv, m_rows, ngqRpsOverride(), ngqFastMode(), st);
+}
+
+pub fn epiqFastMode() c_int {
+    if (std.c.getenv("TNX_ATTN_EPIQ_FAST")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return 1;
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return 0;
+    }
+    return 0;
 }
 
 pub fn epiqFastEnabled() bool {
-    if (std.c.getenv("TNX_ATTN_EPIQ_FAST")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return epiqFastMode() != 0;
 }
 
 pub fn epiqRpsOverride() ?c_int {
@@ -714,15 +1006,15 @@ pub fn epiqRpsOverride() ?c_int {
     return null;
 }
 
-/// Fused prefill attention epilogue with explicit `rows_per_sg` override and `EPIQ_FAST` toggle.
-pub fn attnGateMulQuantPrefillMode(
+/// Fused prefill attention epilogue with explicit `rows_per_sg` override and integer `EPIQ_FAST` mode (`0`, `1`, `2`).
+pub fn attnGateMulQuantPrefillFastMode(
     attn_out: mlx.mlx_array, // [1, h_count, M, 256]
     q_proj: mlx.mlx_array, // [1, M, q_stride] or [M, q_stride]
     h_count: c_int,
     m_rows: c_int,
     q_stride: c_int,
     rps_override: ?c_int,
-    epiq_fast: bool,
+    epiq_fast: c_int,
     st: mlx.mlx_stream,
 ) !QuantI8 {
     if (m_rows < 1 or h_count < 1 or q_stride < h_count * 512 or @rem(q_stride, 8) != 0) {
@@ -736,8 +1028,9 @@ pub fn attnGateMulQuantPrefillMode(
     if (ash.len != 4 or ash[0] != 1 or ash[1] != h_count or ash[2] != m_rows or ash[3] != 256) return error.TurboNaxBadShape;
 
     const kern = try getAttnEpiQuantKernel();
-    const default_rps: c_int = if (epiq_fast) (if (m_rows >= 1024) 4 else if (m_rows >= 256) 2 else 1) else 1;
-    const rows_per_sg: c_int = if (epiq_fast)
+    const fast_mode: c_int = if (epiq_fast == 2) 2 else if (epiq_fast != 0) 1 else 0;
+    const default_rps: c_int = if (fast_mode != 0) (if (m_rows >= 1024) 4 else if (m_rows >= 256) 2 else 1) else 1;
+    const rows_per_sg: c_int = if (fast_mode != 0)
         (if (rps_override) |rv| (if (rv == 1 or rv == 2 or rv == 4 or rv == 8) rv else default_rps) else default_rps)
     else
         1;
@@ -746,7 +1039,7 @@ pub fn attnGateMulQuantPrefillMode(
         .m_rows = m_rows,
         .q_stride = q_stride,
         .rows_per_sg = rows_per_sg,
-        .epiq_fast = epiq_fast,
+        .epiq_fast = fast_mode,
         .a_dt = a_dt,
         .q_dt = q_dt,
     };
@@ -769,7 +1062,7 @@ pub fn attnGateMulQuantPrefillMode(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_COUNT", h_count));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_STRIDE", q_stride));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS_PER_SG", rows_per_sg));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPIQ_FAST", if (epiq_fast) 1 else 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPIQ_FAST", fast_mode));
         try g_attn_epi_quant_cfgs.put(std.heap.c_allocator, key, c);
         break :blk_cfg c;
     };
@@ -788,6 +1081,20 @@ pub fn attnGateMulQuantPrefillMode(
     return out;
 }
 
+/// Fused prefill attention epilogue with explicit `rows_per_sg` override and `EPIQ_FAST` toggle.
+pub fn attnGateMulQuantPrefillMode(
+    attn_out: mlx.mlx_array, // [1, h_count, M, 256]
+    q_proj: mlx.mlx_array, // [1, M, q_stride] or [M, q_stride]
+    h_count: c_int,
+    m_rows: c_int,
+    q_stride: c_int,
+    rps_override: ?c_int,
+    epiq_fast: bool,
+    st: mlx.mlx_stream,
+) !QuantI8 {
+    return attnGateMulQuantPrefillFastMode(attn_out, q_proj, h_count, m_rows, q_stride, rps_override, if (epiq_fast) @as(c_int, 1) else 0, st);
+}
+
 /// Fused prefill attention epilogue: untransposed SDPA [1, h_count, M, 256] * sigmoid(q_proj_gate) + splitmix64 + H=256 FWHT + B256F INT8 quant.
 pub fn attnGateMulQuantPrefill(
     attn_out: mlx.mlx_array, // [1, h_count, M, 256]
@@ -797,7 +1104,7 @@ pub fn attnGateMulQuantPrefill(
     q_stride: c_int,
     st: mlx.mlx_stream,
 ) !QuantI8 {
-    return attnGateMulQuantPrefillMode(attn_out, q_proj, h_count, m_rows, q_stride, epiqRpsOverride(), epiqFastEnabled(), st);
+    return attnGateMulQuantPrefillFastMode(attn_out, q_proj, h_count, m_rows, q_stride, epiqRpsOverride(), epiqFastMode(), st);
 }
 
 pub const GdnRotAbOut = struct {
@@ -817,7 +1124,7 @@ pub const GdnRotAbOut = struct {
     }
 };
 
-/// Fused GDN prologue (`M = 1..16`): RotateBlock(`x`) -> `x_rot [M, K]` + `joined_ab` GEMV -> contiguous `a_out/b_out [1, M, hv]`.
+/// Fused GDN prologue (`M = 1..512`): RotateBlock(`x`) -> `x_rot [M, K]` + `joined_ab` GEMV -> contiguous `a_out/b_out [1, M, hv]`.
 pub fn gdnRotAndAb(
     x: mlx.mlx_array, // [1, M, K] or [M, K] bf16
     w_ab: mlx.mlx_array, // [K, 2 * hv] bf16 (pre-transposed)
@@ -827,7 +1134,7 @@ pub fn gdnRotAndAb(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !GdnRotAbOut {
-    if (m_rows < 1 or m_rows > 16 or k_dim < 256 or k_dim > 4096 or @rem(k_dim, 256) != 0 or hv < 8 or @rem(hv, 8) != 0) {
+    if (m_rows < 1 or m_rows > 512 or k_dim < 256 or k_dim > 4096 or @rem(k_dim, 256) != 0 or hv < 8 or @rem(hv, 8) != 0) {
         return error.TurboNaxBadShape;
     }
     if (rot_dt != .bfloat16 and rot_dt != .float32) return error.TurboNaxBadShape;
@@ -1138,7 +1445,9 @@ pub const GdnVerifyTreeOut = struct {
 };
 
 fn gateDtype(act: mlx.mlx_dtype, state: mlx.mlx_dtype) mlx.mlx_dtype {
-    return if (act == .bfloat16) state else act;
+    _ = act;
+    _ = state;
+    return .float32;
 }
 
 const GdnVerifyAbSource = union(enum) {
@@ -1271,7 +1580,7 @@ fn gdnVerifyTreeStridedImpl(
         if (mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
     }
     const st_dt = mlx.mlx_array_dtype(ssm_state);
-    if (st_dt != dt and st_dt != .float32) return error.TurboNaxBadShape;
+    if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
 
     if (norm_gate_opt) |ngr| {
         if (@rem(hv, 2) != 0 or hv < 2) return error.TurboNaxBadShape;
@@ -1740,6 +2049,23 @@ pub const GdnDecodeSingleOut = struct {
     }
 };
 
+pub const GdnDecodeBatchSingleOut = struct {
+    x_rot: mlx.mlx_array, // [B * T, hv * dv] rot_dt
+    conv_out: mlx.mlx_array, // [B, 3, C] dt
+    state_out: mlx.mlx_array, // [B, hv, dv, dk] st_dt
+
+    pub fn deinit(self: *GdnDecodeBatchSingleOut) void {
+        if (self.x_rot.ctx != null) _ = mlx.mlx_array_free(self.x_rot);
+        if (self.conv_out.ctx != null) _ = mlx.mlx_array_free(self.conv_out);
+        if (self.state_out.ctx != null) _ = mlx.mlx_array_free(self.state_out);
+        self.* = .{
+            .x_rot = .{ .ctx = null },
+            .conv_out = .{ .ctx = null },
+            .state_out = .{ .ctx = null },
+        };
+    }
+};
+
 pub const GdnVerifyTreeRotFinalOut = struct {
     x_rot: mlx.mlx_array, // [T, hv * dv] rot_dt
     k: mlx.mlx_array, // [T, hk, dk] f32
@@ -1769,6 +2095,73 @@ pub const GdnVerifyTreeRotFinalOut = struct {
     }
 };
 
+pub const GdnVerifyTreeRotRootFinalOut = struct {
+    x_rot: mlx.mlx_array, // [B * T, hv * dv] rot_dt
+    k: mlx.mlx_array, // [B, T, hk, dk] f32
+    v: mlx.mlx_array, // [B, T, hv, dv] f32
+    gb: mlx.mlx_array, // [B, T, hv, 2] f32
+    conv_input: mlx.mlx_array, // [B, 3 + T, C] dt
+    conv_out: mlx.mlx_array, // [B, 3, C] dt
+    state_out: mlx.mlx_array, // [B, hv, dv, dk] st_dt
+    state_root: mlx.mlx_array, // [B, hv, dv, dk] st_dt
+
+    pub fn deinit(self: *GdnVerifyTreeRotRootFinalOut) void {
+        if (self.x_rot.ctx != null) _ = mlx.mlx_array_free(self.x_rot);
+        if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+        if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+        if (self.gb.ctx != null) _ = mlx.mlx_array_free(self.gb);
+        if (self.conv_input.ctx != null) _ = mlx.mlx_array_free(self.conv_input);
+        if (self.conv_out.ctx != null) _ = mlx.mlx_array_free(self.conv_out);
+        if (self.state_out.ctx != null) _ = mlx.mlx_array_free(self.state_out);
+        if (self.state_root.ctx != null) _ = mlx.mlx_array_free(self.state_root);
+        self.* = .{
+            .x_rot = .{ .ctx = null },
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .gb = .{ .ctx = null },
+            .conv_input = .{ .ctx = null },
+            .conv_out = .{ .ctx = null },
+            .state_out = .{ .ctx = null },
+            .state_root = .{ .ctx = null },
+        };
+    }
+};
+
+pub const GdnVerifyTreeI8Out = struct {
+    out_q: mlx.mlx_array, // [B * T, hv * dv] int8
+    out_s: mlx.mlx_array, // [hv / 2, B * T] f32
+    k: mlx.mlx_array, // [B, T, hk, dk] f32
+    v: mlx.mlx_array, // [B, T, hv, dv] f32
+    gb: mlx.mlx_array, // [B, T, hv, 2] f32
+    conv_input: mlx.mlx_array, // [B, 3 + T, C] dt
+    conv_out: mlx.mlx_array, // [B, 3, C] dt
+    state_out: mlx.mlx_array, // [B, hv, dv, dk] st_dt
+    state_root: mlx.mlx_array = .{ .ctx = null }, // [B, hv, dv, dk] st_dt when state_out_mode == 3
+
+    pub fn deinit(self: *GdnVerifyTreeI8Out) void {
+        if (self.out_q.ctx != null) _ = mlx.mlx_array_free(self.out_q);
+        if (self.out_s.ctx != null) _ = mlx.mlx_array_free(self.out_s);
+        if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+        if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+        if (self.gb.ctx != null) _ = mlx.mlx_array_free(self.gb);
+        if (self.conv_input.ctx != null) _ = mlx.mlx_array_free(self.conv_input);
+        if (self.conv_out.ctx != null) _ = mlx.mlx_array_free(self.conv_out);
+        if (self.state_out.ctx != null) _ = mlx.mlx_array_free(self.state_out);
+        if (self.state_root.ctx != null) _ = mlx.mlx_array_free(self.state_root);
+        self.* = .{
+            .out_q = .{ .ctx = null },
+            .out_s = .{ .ctx = null },
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .gb = .{ .ctx = null },
+            .conv_input = .{ .ctx = null },
+            .conv_out = .{ .ctx = null },
+            .state_out = .{ .ctx = null },
+            .state_root = .{ .ctx = null },
+        };
+    }
+};
+
 fn gdnVerifySingleDispatchImpl(
     j_all: mlx.mlx_array,
     ab_src: GdnVerifyAbSource,
@@ -1789,44 +2182,47 @@ fn gdnVerifySingleDispatchImpl(
     hv: c_int,
     dk: c_int,
     dv: c_int,
+    batch: c_int,
     t_len: c_int,
     is_linear: bool,
     state_out_mode: u8,
+    out_i8: bool,
     rot_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !struct {
     x_rot: mlx.mlx_array,
+    x_s: mlx.mlx_array,
     a1: mlx.mlx_array,
     a2: mlx.mlx_array,
     a3: mlx.mlx_array,
     a4: mlx.mlx_array,
     a5: mlx.mlx_array,
     a6: mlx.mlx_array,
+    a7: mlx.mlx_array,
 } {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
-    if (state_out_mode > 2 or (state_out_mode != 0 and !is_linear)) return error.TurboNaxBadShape;
+    if (state_out_mode > 3 or (state_out_mode != 0 and !is_linear)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 256 or (batch > 1 and !is_linear)) return error.TurboNaxBadShape;
     if (t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
     if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
-    if (false) {
-        return error.TurboNaxBadShape;
-    }
 
+    const total_t: c_int = batch * t_len;
     const c_dim: c_int = 2 * hk * dk + hv * dv;
     const j_sh = mlx.getShape(j_all);
     const qs: c_int = if (j_sh.len == 2) blk_j2: {
-        if (j_sh[0] != t_len or j_sh[1] < c_dim) return error.TurboNaxBadShape;
+        if (j_sh[0] != total_t or j_sh[1] < c_dim) return error.TurboNaxBadShape;
         break :blk_j2 j_sh[1];
     } else if (j_sh.len == 3) blk_j3: {
-        if (j_sh[0] != 1 or j_sh[1] != t_len or j_sh[2] < c_dim) return error.TurboNaxBadShape;
+        if (j_sh[0] != 1 or j_sh[1] != total_t or j_sh[2] < c_dim) return error.TurboNaxBadShape;
         break :blk_j3 j_sh[2];
     } else return error.TurboNaxBadShape;
 
     if (z_off < 0 or @rem(z_off, 4) != 0 or z_stride < z_off + hv * dv or @rem(z_stride, 4) != 0) return error.TurboNaxBadShape;
     if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(conv_state) != @as(usize, @intCast(3 * c_dim))) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(ssm_state) != @as(usize, @intCast(hv * dv * dk))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(conv_state) != @as(usize, @intCast(batch * 3 * c_dim))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(ssm_state) != @as(usize, @intCast(batch * hv * dv * dk))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
@@ -1844,7 +2240,7 @@ fn gdnVerifySingleDispatchImpl(
         if (mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
     }
     const st_dt = mlx.mlx_array_dtype(ssm_state);
-    if (st_dt != dt and st_dt != .float32) return error.TurboNaxBadShape;
+    if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
     const nw_dt = mlx.mlx_array_dtype(norm_w);
     if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
     if (rot_dt != .bfloat16 and rot_dt != .float16 and rot_dt != .float32) return error.TurboNaxBadShape;
@@ -1856,17 +2252,17 @@ fn gdnVerifySingleDispatchImpl(
             }
             const a_sh = mlx.getShape(ab.a_in);
             const b_sh = mlx.getShape(ab.b_in);
-            if (a_sh.len != 3 or a_sh[0] != 1 or a_sh[1] != t_len or a_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
-            if (b_sh.len != 3 or b_sh[0] != 1 or b_sh[1] != t_len or b_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
+            if (a_sh.len != 3 or a_sh[0] != 1 or a_sh[1] != total_t or a_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
+            if (b_sh.len != 3 or b_sh[0] != 1 or b_sh[1] != total_t or b_sh[2] != ab.ab_stride) return error.TurboNaxBadShape;
             if (mlx.mlx_array_dtype(ab.a_in) != dt or mlx.mlx_array_dtype(ab.b_in) != dt) return error.TurboNaxBadShape;
         },
         .fused => |f| {
             if (f.k_dim < 1) return error.TurboNaxBadShape;
             const x_sh = mlx.getShape(f.x_in);
             if (x_sh.len == 2) {
-                if (x_sh[0] != t_len or x_sh[1] != f.k_dim) return error.TurboNaxBadShape;
+                if (x_sh[0] != total_t or x_sh[1] != f.k_dim) return error.TurboNaxBadShape;
             } else if (x_sh.len == 3) {
-                if (x_sh[0] != 1 or x_sh[1] != t_len or x_sh[2] != f.k_dim) return error.TurboNaxBadShape;
+                if (x_sh[0] != 1 or x_sh[1] != total_t or x_sh[2] != f.k_dim) return error.TurboNaxBadShape;
             } else return error.TurboNaxBadShape;
             const w_sh = mlx.getShape(f.w_ab);
             if (w_sh.len != 2 or w_sh[0] != f.k_dim or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
@@ -1897,18 +2293,20 @@ fn gdnVerifySingleDispatchImpl(
 
     const fuse_ab = ab_src == .fused;
     const gt = gateDtype(dt, st_dt);
-    const kern = try getGdnVerifySingleDispKernel(fuse_ab, state_out_mode);
+    const kern = try getGdnVerifySingleDispKernel(fuse_ab, state_out_mode, out_i8);
     const eps_bits: u32 = @bitCast(eps);
     const key = GdnVerify1DispCfgKey{
         .hk = hk,
         .hv = hv,
         .dk = dk,
         .dv = dv,
+        .batch = batch,
         .t_len = t_len,
         .qs = qs,
         .is_linear = is_linear,
         .fuse_ab = fuse_ab,
         .state_out_mode = state_out_mode,
+        .out_i8 = out_i8,
         .k_or_abs = switch (ab_src) {
             .arrays => |ab| ab.ab_stride,
             .fused => |f| f.k_dim,
@@ -1927,7 +2325,7 @@ fn gdnVerifySingleDispatchImpl(
         .dt = dt,
         .st = st_dt,
         .nw_dt = nw_dt,
-        .rot_dt = rot_dt,
+        .rot_dt = if (out_i8) .int8 else rot_dt,
     };
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     const cfg = g_gdn_verify_1disp_cfgs.get(key) orelse blk_cfg: {
@@ -1936,27 +2334,49 @@ fn gdnVerifySingleDispatchImpl(
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             _ = std.c.pthread_mutex_unlock(&g_epi_mu);
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv * dv }, 2, rot_dt));
-        if (state_out_mode == 1) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3, c_dim }, 3, dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, hv, dv, dk }, 4, st_dt));
+        if (out_i8) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
         } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, rot_dt));
+        }
+        if (state_out_mode == 1) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+        } else if (batch == 1) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hk, dk }, 3, .float32));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv, dv }, 3, .float32));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ t_len, hv, 2 }, 3, .float32));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3 + t_len, c_dim }, 3, dt));
-            if (state_out_mode == 2) {
+            if (state_out_mode >= 2) {
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3, c_dim }, 3, dt));
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, hv, dv, dk }, 4, st_dt));
             }
+            if (state_out_mode == 3) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, hv, dv, dk }, 4, st_dt));
+            }
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hk, dk }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hv, dv }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, t_len, hv, 2 }, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3 + t_len, c_dim }, 3, dt));
+            if (state_out_mode >= 2) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+            }
+            if (state_out_mode == 3) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+            }
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
+        if (!out_i8) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ROT_T", rot_dt));
+        }
         inline for (.{
             .{ "HK", hk },
             .{ "HV", hv },
@@ -2012,6 +2432,10 @@ fn gdnVerifySingleDispatchImpl(
 
     var x_rot = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(x_rot);
+    var x_s = mlx.mlx_array{ .ctx = null };
+    errdefer if (x_s.ctx != null) {
+        _ = mlx.mlx_array_free(x_s);
+    };
     var a1 = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(a1);
     var a2 = mlx.mlx_array_new();
@@ -2032,22 +2456,35 @@ fn gdnVerifySingleDispatchImpl(
     errdefer if (a6.ctx != null) {
         _ = mlx.mlx_array_free(a6);
     };
+    var a7 = mlx.mlx_array{ .ctx = null };
+    errdefer if (a7.ctx != null) {
+        _ = mlx.mlx_array_free(a7);
+    };
+    const base_out: usize = if (out_i8) 2 else 1;
     try mlx.check(mlx.mlx_vector_array_get(&x_rot, ov, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&a1, ov, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&a2, ov, 2));
+    if (out_i8) {
+        x_s = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&x_s, ov, 1));
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&a1, ov, base_out + 0));
+    try mlx.check(mlx.mlx_vector_array_get(&a2, ov, base_out + 1));
     if (state_out_mode != 1) {
         a3 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&a3, ov, 3));
+        try mlx.check(mlx.mlx_vector_array_get(&a3, ov, base_out + 2));
         a4 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&a4, ov, 4));
+        try mlx.check(mlx.mlx_vector_array_get(&a4, ov, base_out + 3));
     }
-    if (state_out_mode == 2) {
+    if (state_out_mode >= 2) {
         a5 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&a5, ov, 5));
+        try mlx.check(mlx.mlx_vector_array_get(&a5, ov, base_out + 4));
         a6 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&a6, ov, 6));
+        try mlx.check(mlx.mlx_vector_array_get(&a6, ov, base_out + 5));
     }
-    return .{ .x_rot = x_rot, .a1 = a1, .a2 = a2, .a3 = a3, .a4 = a4, .a5 = a5, .a6 = a6 };
+    if (state_out_mode == 3) {
+        a7 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&a7, ov, base_out + 6));
+    }
+    return .{ .x_rot = x_rot, .x_s = x_s, .a1 = a1, .a2 = a2, .a3 = a3, .a4 = a4, .a5 = a5, .a6 = a6, .a7 = a7 };
 }
 
 /// Single-dispatch GDN verify (`EPI_MODE == 11`, `gdnVerifyTreeSingleDispatch`):
@@ -2101,9 +2538,77 @@ pub fn gdnVerifyTreeSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
         0,
+        false,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+    };
+}
+
+/// Batched single-dispatch linear GDN verify (`batch = 1..16`, `STATE_OUT == 0`):
+/// runs all `batch` lanes in one Metal dispatch across grid.z; outputs `(k, v, gb, conv_input)` have leading `batch` dim when `batch > 1`.
+pub fn gdnVerifyTreeBatchSingleDispatch(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeRotOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
+        0,
+        false,
         rot_dt,
         s,
     );
@@ -2166,9 +2671,11 @@ pub fn gdnVerifyTreeSingleDispatchWithFinalState(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
         2,
+        false,
         rot_dt,
         s,
     );
@@ -2181,6 +2688,881 @@ pub fn gdnVerifyTreeSingleDispatchWithFinalState(
         .conv_out = raw.a5,
         .state_out = raw.a6,
     };
+}
+
+/// Batched single-dispatch linear GDN verify (`batch = 1..16`, `STATE_OUT == 2`):
+/// runs all `batch` lanes in one Metal dispatch across grid.z; outputs `(k, v, gb, conv_input, conv_out, state_out)` have leading `batch` dim when `batch > 1`.
+pub fn gdnVerifyTreeBatchSingleDispatchWithFinalState(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeRotFinalOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
+        2,
+        false,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+        .conv_out = raw.a5,
+        .state_out = raw.a6,
+    };
+}
+
+pub fn gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeRotRootFinalOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
+        3,
+        false,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+        .conv_out = raw.a5,
+        .state_out = raw.a6,
+        .state_root = raw.a7,
+    };
+}
+
+/// Batched single-dispatch linear GDN verify with fused I8-B256F quantization (`OUT_I8 == 1`, `STATE_OUT == 0`, `2`, or `3`):
+/// emits `out_q [B*T, hv*dv] int8` and `out_s [hv/2, B*T] f32` directly from FWHT256 registers for `gemmI8Block`.
+pub fn gdnVerifyTreeBatchSingleDispatchI8(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    state_out_mode: u8, // 0 = no state_out (lazy cold start), 2 = final only (no state_root), 3 = root + final
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeI8Out {
+    if (state_out_mode != 0 and state_out_mode != 2 and state_out_mode != 3) return error.TurboNaxBadShape;
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
+        state_out_mode,
+        true,
+        .bfloat16,
+        s,
+    );
+    return .{
+        .out_q = raw.x_rot,
+        .out_s = raw.x_s,
+        .k = raw.a1,
+        .v = raw.a2,
+        .gb = raw.a3,
+        .conv_input = raw.a4,
+        .conv_out = raw.a5,
+        .state_out = raw.a6,
+        .state_root = raw.a7,
+    };
+}
+
+pub const GdnVerifyTreeLazyI8Out = struct {
+    out_q: mlx.mlx_array, // [B * T, hv * dv] int8
+    out_s: mlx.mlx_array, // [hv / 2, B * T] f32
+    committed_state: mlx.mlx_array, // [B, hv, dv, dk] StT (prev round committed state)
+    k: mlx.mlx_array, // [B, T, hk, dk] f32
+    v: mlx.mlx_array, // [B, T, hv, dv] f32
+    gb: mlx.mlx_array, // [B, T, hv, 2] f32
+    conv_input: mlx.mlx_array, // [B, 3 + T, C] bf16/f16
+
+    pub fn deinit(self: *GdnVerifyTreeLazyI8Out) void {
+        if (self.out_q.ctx != null) _ = mlx.mlx_array_free(self.out_q);
+        if (self.out_s.ctx != null) _ = mlx.mlx_array_free(self.out_s);
+        if (self.committed_state.ctx != null) _ = mlx.mlx_array_free(self.committed_state);
+        if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+        if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+        if (self.gb.ctx != null) _ = mlx.mlx_array_free(self.gb);
+        if (self.conv_input.ctx != null) _ = mlx.mlx_array_free(self.conv_input);
+        self.* = .{
+            .out_q = .{ .ctx = null },
+            .out_s = .{ .ctx = null },
+            .committed_state = .{ .ctx = null },
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .gb = .{ .ctx = null },
+            .conv_input = .{ .ctx = null },
+        };
+    }
+};
+
+/// Fused GDN Lazy-Commit + Linear Verify (`EPI_MODE == 11`, `LAZY_COMMIT == 1`, `FUSE_AB == 1`, `OUT_I8 == 1`, `STATE_OUT == 0`):
+/// reads `prev_ssm_state` ONCE, replays `0..prev_path_lens[b]-1` in registers (0-ULP vs `EPI_MODE == 14`),
+/// stores `committed_state` ONCE, slices conv history directly from `prev_conv_in`, runs `t = 0..T-1`,
+/// and emits `(out_q, out_s, committed_state, k, v, gb, conv_input)` in a single Metal dispatch (15 in + 7 out = 22 device buffers).
+fn gdnVerifyTreeBatchLazyCommitI8Impl(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    prev_ssm_state: mlx.mlx_array, // [cap, hv, dv, dk]
+    prev_pk: mlx.mlx_array, // [cap, prev_TL, hk, dk] f32
+    prev_pv: mlx.mlx_array, // [cap, prev_TL, hv, dv] f32
+    prev_pg: mlx.mlx_array, // [cap, prev_TL, hv, 2] f32
+    prev_conv_in: mlx.mlx_array, // [cap, 3 + prev_TL, C] bf16/f16
+    prev_path_lens: mlx.mlx_array, // [cap] i32
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array, // optional [B] i32 when ROW_MAP=1
+    state_cap: c_int, // cap >= B (equals B when row_map_opt == null)
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Out {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 256 or state_cap < batch or state_cap > 256 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
+    const use_row_map = row_map_opt != null;
+    if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    const grp = @divExact(hv, hk);
+    if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
+
+    const total_t: c_int = batch * t_len;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) blk_j2: {
+        if (j_sh[0] != total_t or j_sh[1] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j2 j_sh[1];
+    } else if (j_sh.len == 3) blk_j3: {
+        if (j_sh[0] != 1 or j_sh[1] != total_t or j_sh[2] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j3 j_sh[2];
+    } else return error.TurboNaxBadShape;
+
+    if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
+
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2 or w_sh[0] < 1 or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
+    const k_dim: c_int = w_sh[0];
+    const x_sh = mlx.getShape(x_in);
+    if (x_sh.len == 2) {
+        if (x_sh[0] != total_t or x_sh[1] != k_dim) return error.TurboNaxBadShape;
+    } else if (x_sh.len == 3) {
+        if (x_sh[0] != 1 or x_sh[1] != total_t or x_sh[2] != k_dim) return error.TurboNaxBadShape;
+    } else return error.TurboNaxBadShape;
+
+    const ppk_sh = mlx.getShape(prev_pk);
+    if (ppk_sh.len != 4 or ppk_sh[0] != state_cap or ppk_sh[1] < 1 or ppk_sh[1] > 16 or ppk_sh[2] != hk or ppk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const prev_tl: c_int = ppk_sh[1];
+    const ppv_sh = mlx.getShape(prev_pv);
+    const ppg_sh = mlx.getShape(prev_pg);
+    const pci_sh = mlx.getShape(prev_conv_in);
+    const ppl_sh = mlx.getShape(prev_path_lens);
+    const pst_sh = mlx.getShape(prev_ssm_state);
+    if (ppv_sh.len != 4 or ppv_sh[0] != state_cap or ppv_sh[1] != prev_tl or ppv_sh[2] != hv or ppv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (ppg_sh.len != 4 or ppg_sh[0] != state_cap or ppg_sh[1] != prev_tl or ppg_sh[2] != hv or ppg_sh[3] != 2) return error.TurboNaxBadShape;
+    if (pci_sh.len != 3 or pci_sh[0] != state_cap or pci_sh[1] != 3 + prev_tl or pci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (ppl_sh.len != 1 or ppl_sh[0] != state_cap) return error.TurboNaxBadShape;
+    if (pst_sh.len != 4 or pst_sh[0] != state_cap or pst_sh[1] != hv or pst_sh[2] != dv or pst_sh[3] != dk) return error.TurboNaxBadShape;
+    if (row_map_opt) |rm| {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(norm_w) != @as(usize, @intCast(dv))) return error.TurboNaxBadShape;
+
+    const dt = mlx.mlx_array_dtype(j_all);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    for ([_]mlx.mlx_array{ x_in, w_ab, prev_conv_in, conv_w, a_log, dt_bias, q_scale, k_scale }) |arr| {
+        if (mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
+    }
+    const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
+    if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(prev_pk) != .float32 or mlx.mlx_array_dtype(prev_pv) != .float32 or mlx.mlx_array_dtype(prev_pg) != .float32) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(prev_path_lens) != .int32) return error.TurboNaxBadShape;
+    const nw_dt = mlx.mlx_array_dtype(norm_w);
+    if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
+
+    var qs_sq = mlx.mlx_array{ .ctx = null };
+    defer if (qs_sq.ctx != null) {
+        _ = mlx.mlx_array_free(qs_sq);
+    };
+    var ks_sq = mlx.mlx_array{ .ctx = null };
+    defer if (ks_sq.ctx != null) {
+        _ = mlx.mlx_array_free(ks_sq);
+    };
+    const qs_0d = if (mlx.mlx_array_ndim(q_scale) == 0) q_scale else blk_qs: {
+        qs_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&qs_sq, q_scale, s));
+        break :blk_qs qs_sq;
+    };
+    const ks_0d = if (mlx.mlx_array_ndim(k_scale) == 0) k_scale else blk_ks: {
+        ks_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&ks_sq, k_scale, s));
+        break :blk_ks ks_sq;
+    };
+
+    const gt = gateDtype(dt, st_dt);
+    const kern = try getGdnVerifyLazyI8Kernel(use_row_map);
+    const eps_bits: u32 = @bitCast(eps);
+    const key = GdnVerifyLazyI8CfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = batch,
+        .state_cap = state_cap,
+        .t_len = t_len,
+        .qs = qs,
+        .k_dim = k_dim,
+        .eps_bits = eps_bits,
+        .use_row_map = use_row_map,
+        .dt = dt,
+        .st = st_dt,
+        .nw_dt = nw_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_verify_lazy_i8_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, 2 }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, 3 + t_len, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, dk }, 4, st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+            .{ "TL", t_len },
+            .{ "QS", qs },
+            .{ "LINEAR", @as(c_int, 1) },
+            .{ "Z_OFF", c_dim },
+            .{ "Z_STRIDE", qs },
+            .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
+            .{ "K", k_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_verify_lazy_i8_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    const ins15 = [_]mlx.mlx_array{
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, qs_0d, ks_0d, norm_w,
+    };
+    const ins16 = [_]mlx.mlx_array{
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, qs_0d, ks_0d, norm_w, row_map_opt orelse prev_path_lens,
+    };
+    const ins_slice: []const mlx.mlx_array = if (use_row_map) &ins16 else &ins15;
+    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+
+    var out = GdnVerifyTreeLazyI8Out{
+        .out_q = mlx.mlx_array_new(),
+        .out_s = mlx.mlx_array_new(),
+        .committed_state = mlx.mlx_array_new(),
+        .k = mlx.mlx_array_new(),
+        .v = mlx.mlx_array_new(),
+        .gb = mlx.mlx_array_new(),
+        .conv_input = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_s, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.k, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.v, ov, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.gb, ov, 4));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_input, ov, 5));
+    try mlx.check(mlx.mlx_vector_array_get(&out.committed_state, ov, 6));
+    return out;
+}
+
+pub fn gdnVerifyTreeBatchLazyCommitI8(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    prev_ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    prev_pk: mlx.mlx_array, // [B, prev_TL, hk, dk] f32
+    prev_pv: mlx.mlx_array, // [B, prev_TL, hv, dv] f32
+    prev_pg: mlx.mlx_array, // [B, prev_TL, hv, 2] f32
+    prev_conv_in: mlx.mlx_array, // [B, 3 + prev_TL, C] bf16/f16
+    prev_path_lens: mlx.mlx_array, // [B] i32
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Impl(
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Sparse row-mapped fused lazy-commit GDN verify (`EPI_MODE == 11`, `LAZY_COMMIT == 1`, `ROW_MAP == 1`):
+/// reads dense `[B * T, ...]` activations and sparse `[state_cap, ...]` persistent state via `row_map [B] i32`,
+/// emitting dense `(out_q, out_s)` and sparse `[state_cap, ...]` `(committed_state, k, v, gb, conv_input)`.
+pub fn gdnVerifyTreeBatchLazyCommitI8RowMap(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    prev_ssm_state: mlx.mlx_array, // [state_cap, hv, dv, dk]
+    prev_pk: mlx.mlx_array, // [state_cap, prev_TL, hk, dk] f32
+    prev_pv: mlx.mlx_array, // [state_cap, prev_TL, hv, dv] f32
+    prev_pg: mlx.mlx_array, // [state_cap, prev_TL, hv, 2] f32
+    prev_conv_in: mlx.mlx_array, // [state_cap, 3 + prev_TL, C] bf16/f16
+    prev_path_lens: mlx.mlx_array, // [state_cap] i32
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map: mlx.mlx_array, // [B] i32
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Impl(
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        row_map, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+pub const GdnVerifyTreeLazyI8Q8Out = struct {
+    out_q: mlx.mlx_array, // [B * T, hv * dv] i8
+    out_s: mlx.mlx_array, // [hv / 2, B * T] f32
+    committed_q: mlx.mlx_array, // [state_cap, hv, dv, dk] i8
+    committed_s: mlx.mlx_array, // [state_cap, hv, dv, 4] f16
+    k: mlx.mlx_array, // [state_cap, T, hk, dk] f32
+    v: mlx.mlx_array, // [state_cap, T, hv, dv] f32
+    gb: mlx.mlx_array, // [state_cap, T, hv, 2] f32
+    conv_input: mlx.mlx_array, // [state_cap, 3 + T, C] bf16/f16
+
+    pub fn deinit(self: *GdnVerifyTreeLazyI8Q8Out) void {
+        if (self.out_q.ctx != null) _ = mlx.mlx_array_free(self.out_q);
+        if (self.out_s.ctx != null) _ = mlx.mlx_array_free(self.out_s);
+        if (self.committed_q.ctx != null) _ = mlx.mlx_array_free(self.committed_q);
+        if (self.committed_s.ctx != null) _ = mlx.mlx_array_free(self.committed_s);
+        if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+        if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+        if (self.gb.ctx != null) _ = mlx.mlx_array_free(self.gb);
+        if (self.conv_input.ctx != null) _ = mlx.mlx_array_free(self.conv_input);
+        self.* = .{
+            .out_q = .{ .ctx = null },
+            .out_s = .{ .ctx = null },
+            .committed_q = .{ .ctx = null },
+            .committed_s = .{ .ctx = null },
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .gb = .{ .ctx = null },
+            .conv_input = .{ .ctx = null },
+        };
+    }
+};
+
+fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array, // [cap, hv, dv, dk] (bf16/f16/f32 when prev_ssm_scale_opt == null; i8 when non-null)
+    prev_ssm_scale_opt: ?mlx.mlx_array, // [cap, hv, dv, 4] f16 when in_is_q8 == true
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 256 or state_cap < batch or state_cap > 256 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
+    const use_row_map = row_map_opt != null;
+    const in_is_q8 = prev_ssm_scale_opt != null;
+    if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    const grp = @divExact(hv, hk);
+    if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
+
+    const total_t: c_int = batch * t_len;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) blk_j2: {
+        if (j_sh[0] != total_t or j_sh[1] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j2 j_sh[1];
+    } else if (j_sh.len == 3) blk_j3: {
+        if (j_sh[0] != 1 or j_sh[1] != total_t or j_sh[2] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j3 j_sh[2];
+    } else return error.TurboNaxBadShape;
+
+    if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
+
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2 or w_sh[0] < 1 or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
+    const k_dim: c_int = w_sh[0];
+    const x_sh = mlx.getShape(x_in);
+    if (x_sh.len == 2) {
+        if (x_sh[0] != total_t or x_sh[1] != k_dim) return error.TurboNaxBadShape;
+    } else if (x_sh.len == 3) {
+        if (x_sh[0] != 1 or x_sh[1] != total_t or x_sh[2] != k_dim) return error.TurboNaxBadShape;
+    } else return error.TurboNaxBadShape;
+
+    const ppk_sh = mlx.getShape(prev_pk);
+    if (ppk_sh.len != 4 or ppk_sh[0] != state_cap or ppk_sh[1] < 1 or ppk_sh[1] > 16 or ppk_sh[2] != hk or ppk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const prev_tl: c_int = ppk_sh[1];
+    const ppv_sh = mlx.getShape(prev_pv);
+    const ppg_sh = mlx.getShape(prev_pg);
+    const pci_sh = mlx.getShape(prev_conv_in);
+    const ppl_sh = mlx.getShape(prev_path_lens);
+    const pst_sh = mlx.getShape(prev_ssm_state);
+    if (ppv_sh.len != 4 or ppv_sh[0] != state_cap or ppv_sh[1] != prev_tl or ppv_sh[2] != hv or ppv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (ppg_sh.len != 4 or ppg_sh[0] != state_cap or ppg_sh[1] != prev_tl or ppg_sh[2] != hv or ppg_sh[3] != 2) return error.TurboNaxBadShape;
+    if (pci_sh.len != 3 or pci_sh[0] != state_cap or pci_sh[1] != 3 + prev_tl or pci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (ppl_sh.len != 1 or ppl_sh[0] != state_cap) return error.TurboNaxBadShape;
+    if (pst_sh.len != 4 or pst_sh[0] != state_cap or pst_sh[1] != hv or pst_sh[2] != dv or pst_sh[3] != dk) return error.TurboNaxBadShape;
+    if (prev_ssm_scale_opt) |ps_arr| {
+        const psc_sh = mlx.getShape(ps_arr);
+        if (psc_sh.len != 4 or psc_sh[0] != state_cap or psc_sh[1] != hv or psc_sh[2] != dv or psc_sh[3] != 4 or mlx.mlx_array_dtype(ps_arr) != .float16) {
+            return error.TurboNaxBadShape;
+        }
+    }
+    if (row_map_opt) |rm| {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(norm_w) != @as(usize, @intCast(dv))) return error.TurboNaxBadShape;
+
+    const dt = mlx.mlx_array_dtype(j_all);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    for ([_]mlx.mlx_array{ x_in, w_ab, prev_conv_in, conv_w, a_log, dt_bias, q_scale, k_scale }) |arr| {
+        if (mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
+    }
+    const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
+    if (in_is_q8) {
+        if (st_dt != .int8) return error.TurboNaxBadShape;
+    } else {
+        if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(prev_pk) != .float32 or mlx.mlx_array_dtype(prev_pv) != .float32 or mlx.mlx_array_dtype(prev_pg) != .float32) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(prev_path_lens) != .int32) return error.TurboNaxBadShape;
+    const nw_dt = mlx.mlx_array_dtype(norm_w);
+    if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
+
+    var qs_sq = mlx.mlx_array{ .ctx = null };
+    defer if (qs_sq.ctx != null) {
+        _ = mlx.mlx_array_free(qs_sq);
+    };
+    var ks_sq = mlx.mlx_array{ .ctx = null };
+    defer if (ks_sq.ctx != null) {
+        _ = mlx.mlx_array_free(ks_sq);
+    };
+    const qs_0d = if (mlx.mlx_array_ndim(q_scale) == 0) q_scale else blk_qs: {
+        qs_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&qs_sq, q_scale, s));
+        break :blk_qs qs_sq;
+    };
+    const ks_0d = if (mlx.mlx_array_ndim(k_scale) == 0) k_scale else blk_ks: {
+        ks_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&ks_sq, k_scale, s));
+        break :blk_ks ks_sq;
+    };
+
+    const gt = gateDtype(dt, .float32);
+    const kern = try getGdnVerifyLazyI8Q8Kernel(in_is_q8, use_row_map);
+    const eps_bits: u32 = @bitCast(eps);
+    const key = GdnVerifyLazyI8Q8CfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = batch,
+        .state_cap = state_cap,
+        .t_len = t_len,
+        .qs = qs,
+        .k_dim = k_dim,
+        .eps_bits = eps_bits,
+        .in_is_q8 = in_is_q8,
+        .use_row_map = use_row_map,
+        .dt = dt,
+        .st = st_dt,
+        .nw_dt = nw_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_verify_lazy_i8_q8_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, 2 }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, 3 + t_len, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, dk }, 4, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, 4 }, 4, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        if (!in_is_q8) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+            .{ "TL", t_len },
+            .{ "QS", qs },
+            .{ "LINEAR", @as(c_int, 1) },
+            .{ "Z_OFF", c_dim },
+            .{ "Z_STRIDE", qs },
+            .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
+            .{ "K", k_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_verify_lazy_i8_q8_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    var ins_buf: [17]mlx.mlx_array = undefined;
+    var n_ins: usize = 0;
+    ins_buf[n_ins] = j_all; n_ins += 1;
+    ins_buf[n_ins] = x_in; n_ins += 1;
+    ins_buf[n_ins] = w_ab; n_ins += 1;
+    ins_buf[n_ins] = prev_ssm_state; n_ins += 1;
+    if (prev_ssm_scale_opt) |ps_arr| {
+        ins_buf[n_ins] = ps_arr; n_ins += 1;
+    }
+    ins_buf[n_ins] = prev_pk; n_ins += 1;
+    ins_buf[n_ins] = prev_pv; n_ins += 1;
+    ins_buf[n_ins] = prev_pg; n_ins += 1;
+    ins_buf[n_ins] = prev_conv_in; n_ins += 1;
+    ins_buf[n_ins] = prev_path_lens; n_ins += 1;
+    ins_buf[n_ins] = conv_w; n_ins += 1;
+    ins_buf[n_ins] = a_log; n_ins += 1;
+    ins_buf[n_ins] = dt_bias; n_ins += 1;
+    ins_buf[n_ins] = qs_0d; n_ins += 1;
+    ins_buf[n_ins] = ks_0d; n_ins += 1;
+    ins_buf[n_ins] = norm_w; n_ins += 1;
+    if (row_map_opt) |rm| {
+        ins_buf[n_ins] = rm; n_ins += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+
+    var out = GdnVerifyTreeLazyI8Q8Out{
+        .out_q = mlx.mlx_array_new(),
+        .out_s = mlx.mlx_array_new(),
+        .committed_q = mlx.mlx_array_new(),
+        .committed_s = mlx.mlx_array_new(),
+        .k = mlx.mlx_array_new(),
+        .v = mlx.mlx_array_new(),
+        .gb = mlx.mlx_array_new(),
+        .conv_input = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_s, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.k, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.v, ov, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.gb, ov, 4));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_input, ov, 5));
+    try mlx.check(mlx.mlx_vector_array_get(&out.committed_q, ov, 6));
+    try mlx.check(mlx.mlx_vector_array_get(&out.committed_s, ov, 7));
+    return out;
+}
+
+/// Opt-in INT8 SSM state fused lazy-commit + linear verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, dense `ROW_MAP == 0`).
+/// Supports both transitions:
+///   - Group entry (`prev_ssm_scale_opt == null`): reads BF16/FP16/FP32 `prev_ssm_state`, runs `prev_L` replay + `TL` verify in FP32, writes Q8 `(committed_q [B, hv, 128, 128] i8, committed_s [B, hv, 128, 4] f16)`.
+///   - Steady state (`prev_ssm_scale_opt != null`): reads Q8 `(prev_ssm_state i8, prev_ssm_scale f16)`, runs `prev_L` replay + `TL` verify in FP32, writes Q8 `(committed_q, committed_s)`.
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped fused lazy-commit + linear verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, `ROW_MAP == 1`).
+/// Supports both group entry (`prev_ssm_scale_opt == null`, BF16/FP16/FP32 -> Q8) and steady state (`prev_ssm_scale_opt != null`, Q8 -> Q8)
+/// over sparse `[state_cap, ...]` persistent state indexed by `row_map [B] i32`.
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8RowMap(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        row_map, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
 }
 
 /// Single-dispatch GDN verify with precomputed `a_in, b_in` (`FUSE_AB == 0`).
@@ -2233,9 +3615,11 @@ pub fn gdnVerifyTreeStridedSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         is_linear,
         0,
+        false,
         rot_dt,
         s,
     );
@@ -2297,9 +3681,11 @@ pub fn gdnDecodeSingleDispatch(
         hv,
         dk,
         dv,
+        1,
         t_len,
         true,
         1,
+        false,
         rot_dt,
         s,
     );
@@ -2307,6 +3693,71 @@ pub fn gdnDecodeSingleDispatch(
         .x_rot = raw.x_rot,
         .conv_state = raw.a1,
         .ssm_state = raw.a2,
+    };
+}
+
+/// Batched single-dispatch linear GDN decode (`batch = 1..16`, `EPI_MODE == 11, STATE_OUT == 1, LINEAR == 1`):
+/// runs all `batch` lanes in one Metal dispatch across grid.z, returning `{ x_rot, conv_out, state_out }`
+/// without allocating or writing the 4 unused verify-replay tensors `(k, v, gb, conv_input)`.
+pub fn gdnDecodeBatchSingleDispatch(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    conv_state: mlx.mlx_array, // [B, 3, C]
+    ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    rot_dt: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !GdnDecodeBatchSingleOut {
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) j_sh[1] else if (j_sh.len == 3) j_sh[2] else return error.TurboNaxBadShape;
+    const raw = try gdnVerifySingleDispatchImpl(
+        j_all,
+        .{ .fused = .{ .x_in = x_in, .w_ab = w_ab, .k_dim = w_sh[0] } },
+        conv_state,
+        ssm_state,
+        conv_w,
+        a_log,
+        dt_bias,
+        q_scale,
+        k_scale,
+        null,
+        j_all,
+        c_dim,
+        qs,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        true,
+        1,
+        false,
+        rot_dt,
+        s,
+    );
+    return .{
+        .x_rot = raw.x_rot,
+        .conv_out = raw.a1,
+        .state_out = raw.a2,
     };
 }
 
@@ -2351,10 +3802,10 @@ fn attnPrepFromJoinedImpl(
 ) !AttnPrepOut {
     const with_idx_q = idx_q_norm_opt != null;
     if (!mlx.streamIsGpu(st)) return error.TurboNaxBadShape;
-    if (seq < 1 or seq > 32 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
+    if (seq < 1 or seq > 1024 or hq < 1 or hk < 1) return error.TurboNaxBadShape;
     if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return error.TurboNaxBadShape;
     if (with_kraw and (n_idx < 0 or idx_hd < 1)) return error.TurboNaxBadShape;
-    if (with_idx_q and (n_idx < 1 or idx_hd != 128)) return error.TurboNaxBadShape;
+    if (with_idx_q and (n_idx < 1 or idx_hd != 128 or rd > idx_hd)) return error.TurboNaxBadShape;
 
     const dt = mlx.mlx_array_dtype(j_all);
     const qt = mlx.mlx_array_dtype(q_norm_w);
@@ -2395,7 +3846,7 @@ fn attnPrepFromJoinedImpl(
         .seq = seq,
         .rd = rd,
         .j_stride = j_stride,
-        .n_idx = if (with_idx_q) n_idx else 0,
+        .n_idx = if (with_kraw or with_idx_q) n_idx else 0,
         .idx_hd = if (with_kraw or with_idx_q) idx_hd else 0,
         .with_kraw = with_kraw,
         .with_idx_q = with_idx_q,
@@ -2486,6 +3937,354 @@ fn attnPrepFromJoinedImpl(
     return out;
 }
 
+fn gdnCommitBatchImpl(
+    state_init: mlx.mlx_array, // [cap, HV, 128, 128] (state_root when mode==0, state_in when mode==1/2/3)
+    state_final_opt: ?mlx.mlx_array, // [cap, HV, 128, 128] (null when mode==2/3)
+    pk: mlx.mlx_array, // [cap, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [cap, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [cap, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [cap, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [cap] i32
+    row_map_opt: ?mlx.mlx_array, // [out_B] i32 when mode==3
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    mode: u8,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (mode > 3) return error.TurboNaxBadShape;
+    if ((mode == 3) != (row_map_opt != null)) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0 or hk < 1 or @rem(hv, hk) != 0) return error.TurboNaxBadShape;
+    const dt = mlx.mlx_array_dtype(conv_in);
+    const st_dt = mlx.mlx_array_dtype(state_init);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    if (st_dt != .float32 and st_dt != .bfloat16 and st_dt != .float16) return error.TurboNaxBadShape;
+    if (mode < 2) {
+        const sf = state_final_opt orelse return error.TurboNaxBadShape;
+        if (mlx.mlx_array_dtype(sf) != st_dt) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
+
+    const pk_sh = mlx.getShape(pk);
+    const min_tl: c_int = if (mode == 0) 2 else 1;
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 256 or pk_sh[1] < min_tl or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const state_cap = pk_sh[0];
+    const t_len = pk_sh[1];
+    const out_batch: c_int = if (row_map_opt) |rm| blk_rm: {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] < 1 or rm_sh[0] > state_cap or mlx.mlx_array_dtype(rm) != .int32) {
+            return error.TurboNaxBadShape;
+        }
+        break :blk_rm rm_sh[0];
+    } else state_cap;
+    const pv_sh = mlx.getShape(pv);
+    const pg_sh = mlx.getShape(pg);
+    if (pv_sh.len != 4 or pv_sh[0] != state_cap or pv_sh[1] != t_len or pv_sh[2] != hv or pv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (pg_sh.len != 4 or pg_sh[0] != state_cap or pg_sh[1] != t_len or pg_sh[2] != hv or pg_sh[3] != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const sr_sh = mlx.getShape(state_init);
+    const ci_sh = mlx.getShape(conv_in);
+    const pl_sh = mlx.getShape(path_lens);
+    if (sr_sh.len != 4 or sr_sh[0] != state_cap or sr_sh[1] != hv or sr_sh[2] != dv or sr_sh[3] != dk) return error.TurboNaxBadShape;
+    if (mode < 2) {
+        const sf_sh = mlx.getShape(state_final_opt.?);
+        if (sf_sh.len != 4 or sf_sh[0] != state_cap or sf_sh[1] != hv or sf_sh[2] != dv or sf_sh[3] != dk) return error.TurboNaxBadShape;
+    }
+    if (ci_sh.len != 3 or ci_sh[0] != state_cap or ci_sh[1] != 3 + t_len or ci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (pl_sh.len != 1 or pl_sh[0] != state_cap) return error.TurboNaxBadShape;
+
+    const kern = try getGdnCommitBatchKernelMode(mode);
+    const key = GdnCommitBatchCfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = out_batch,
+        .mode = mode,
+        .dt = dt,
+        .st = st_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, hv, dv, dk }, 4, st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), out_batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_commit_batch_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    const ins7 = [_]mlx.mlx_array{ state_init, state_final_opt orelse state_init, pk, pv, pg, conv_in, path_lens };
+    const ins6 = [_]mlx.mlx_array{ state_init, pk, pv, pg, conv_in, path_lens };
+    const ins7_rm = [_]mlx.mlx_array{ state_init, pk, pv, pg, conv_in, path_lens, row_map_opt orelse path_lens };
+    const ins_slice: []const mlx.mlx_array = if (mode == 3) &ins7_rm else if (mode == 2) &ins6 else &ins7;
+    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = GdnCommitBatchOut{
+        .next_conv = mlx.mlx_array_new(),
+        .next_state = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_conv, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_state, ov, 1));
+    return out;
+}
+
+/// Single-dispatch batched GDN commit (`EPI_MODE == 14`, `FROM_IN == 0`, `batch = 1..16`, `t_len = 2..16`):
+/// produces updated `(next_conv [B, 3, C], next_state [B, HV, DV, DK])` for heterogeneous per-lane accepted lengths
+/// `path_lens [B] i32` (`1..TL`) in one launch (0-ULP bit-exact vs `EPI_MODE == 11`, zero PSO recompile across B/TL).
+pub fn gdnCommitBatch(
+    state_root: mlx.mlx_array, // [B, HV, 128, 128]
+    state_final: mlx.mlx_array, // [B, HV, 128, 128]
+    pk: mlx.mlx_array, // [B, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [B, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [B, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [B, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_root, state_final, pk, pv, pg, conv_in, path_lens, null, hk, hv, dk, dv, 0, s);
+}
+
+/// Single-dispatch batched GDN commit from pre-round `state_in` (`EPI_MODE == 14`, `FROM_IN == 1`):
+/// eliminates `state_root` write in verify (`STATE_OUT == 2`), copying `state_final` for `L_safe == TL`
+/// and replaying `t = 0..L_safe-1` from `state_in` for `1 <= L_safe < TL` (0-ULP bit-exact vs `gdnCommitBatch`).
+pub fn gdnCommitBatchFromIn(
+    state_in: mlx.mlx_array, // [B, HV, 128, 128]
+    state_final: mlx.mlx_array, // [B, HV, 128, 128]
+    pk: mlx.mlx_array, // [B, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [B, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [B, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [B, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_in, state_final, pk, pv, pg, conv_in, path_lens, null, hk, hv, dk, dv, 1, s);
+}
+
+/// Single-dispatch batched GDN commit from pre-round `state_in` ONLY (`EPI_MODE == 14`, `FROM_IN == 2`):
+/// requires no `state_final` input (replays `t = 0..L_safe-1` for all `1 <= L_safe <= TL`, 0-ULP bit-exact).
+pub fn gdnCommitBatchFromInOnly(
+    state_in: mlx.mlx_array, // [B, HV, 128, 128]
+    pk: mlx.mlx_array, // [B, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [B, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [B, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [B, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_lens, null, hk, hv, dk, dv, 2, s);
+}
+
+/// Sparse row-mapped batched GDN commit/export from pre-round `state_in` (`EPI_MODE == 14`, `FROM_IN == 2`, `ROW_MAP == 1`):
+/// exports `out_B = row_map.len` live rows from sparse `[state_cap, ...]` buffers into dense `[out_B, ...]` outputs
+/// (1 single dispatch for flushing 1 solo slot or compacting `n_live` surviving slots, 0-ULP bit-exact).
+pub fn gdnCommitBatchFromInOnlyRowMap(
+    state_in: mlx.mlx_array, // [state_cap, HV, 128, 128]
+    pk: mlx.mlx_array, // [state_cap, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [state_cap, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [state_cap, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [state_cap, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [state_cap] i32
+    row_map: mlx.mlx_array, // [out_B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_lens, row_map, hk, hv, dk, dv, 3, s);
+}
+
+fn gdnCommitBatchQ8Impl(
+    state_in_q: mlx.mlx_array, // [cap, HV, 128, 128] i8
+    state_in_s: mlx.mlx_array, // [cap, HV, 128, 4] f16
+    pk: mlx.mlx_array, // [cap, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [cap, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [cap, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [cap, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [cap] i32
+    row_map_opt: ?mlx.mlx_array, // [out_B] i32 when use_row_map
+    out_state_dt: mlx.mlx_dtype, // .bfloat16 / .float16 / .float32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0 or hk < 1 or @rem(hv, hk) != 0) return error.TurboNaxBadShape;
+    const dt = mlx.mlx_array_dtype(conv_in);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    if (out_state_dt != .float32 and out_state_dt != .bfloat16 and out_state_dt != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(state_in_q) != .int8 or mlx.mlx_array_dtype(state_in_s) != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
+
+    const pk_sh = mlx.getShape(pk);
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 256 or pk_sh[1] < 1 or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const state_cap = pk_sh[0];
+    const t_len = pk_sh[1];
+    const out_batch: c_int = if (row_map_opt) |rm| blk_rm: {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] < 1 or rm_sh[0] > state_cap or mlx.mlx_array_dtype(rm) != .int32) {
+            return error.TurboNaxBadShape;
+        }
+        break :blk_rm rm_sh[0];
+    } else state_cap;
+    const pv_sh = mlx.getShape(pv);
+    const pg_sh = mlx.getShape(pg);
+    if (pv_sh.len != 4 or pv_sh[0] != state_cap or pv_sh[1] != t_len or pv_sh[2] != hv or pv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (pg_sh.len != 4 or pg_sh[0] != state_cap or pg_sh[1] != t_len or pg_sh[2] != hv or pg_sh[3] != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const sq_sh = mlx.getShape(state_in_q);
+    const ss_sh = mlx.getShape(state_in_s);
+    const ci_sh = mlx.getShape(conv_in);
+    const pl_sh = mlx.getShape(path_lens);
+    if (sq_sh.len != 4 or sq_sh[0] != state_cap or sq_sh[1] != hv or sq_sh[2] != dv or sq_sh[3] != dk) return error.TurboNaxBadShape;
+    if (ss_sh.len != 4 or ss_sh[0] != state_cap or ss_sh[1] != hv or ss_sh[2] != dv or ss_sh[3] != 4) return error.TurboNaxBadShape;
+    if (ci_sh.len != 3 or ci_sh[0] != state_cap or ci_sh[1] != 3 + t_len or ci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (pl_sh.len != 1 or pl_sh[0] != state_cap) return error.TurboNaxBadShape;
+
+    const mode: u8 = if (row_map_opt != null) 5 else 4;
+    const kern = try getGdnCommitBatchKernelMode(mode);
+    const key = GdnCommitBatchCfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = out_batch,
+        .mode = mode,
+        .dt = dt,
+        .st = out_state_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, hv, dv, dk }, 4, out_state_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), out_batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", out_state_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_commit_batch_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    const ins7 = [_]mlx.mlx_array{ state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens };
+    const ins8 = [_]mlx.mlx_array{ state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map_opt orelse path_lens };
+    const ins_slice: []const mlx.mlx_array = if (row_map_opt != null) &ins8 else &ins7;
+    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = GdnCommitBatchOut{
+        .next_conv = mlx.mlx_array_new(),
+        .next_state = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_conv, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_state, ov, 1));
+    return out;
+}
+
+/// Opt-in INT8 SSM state flush/exit (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 0`):
+/// dequantizes `(state_in_q [B, HV, 128, 128] i8, state_in_s [B, HV, 128, 4] f16)`, replays `0..path_lens[b]-1` in FP32,
+/// and writes `(next_conv [B, 3, C], next_state [B, HV, 128, 128] out_state_dt)` for `cache_ops.set_state`.
+pub fn gdnCommitBatchFromInOnlyQ8(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_lens: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, null, out_state_dt, hk, hv, dk, dv, s);
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped flush/exit (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 1`):
+/// exports `out_B = row_map.len` live rows from sparse Q8 `[state_cap, ...]` buffers into dense `[out_B, ...]`
+/// `(next_conv, next_state of out_state_dt)` for `cache_ops.set_state`.
+pub fn gdnCommitBatchFromInOnlyQ8RowMap(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_lens: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map, out_state_dt, hk, hv, dk, dv, s);
+}
+
 /// Fused Q/K RMSNorm+RoPE + V transpose (+ optional k_raw extract) directly from `joined_qkvi` output `[1, S, J_STRIDE]` or `[S, J_STRIDE]`.
 pub fn attnPrepFromJoined(
     j_all: mlx.mlx_array,
@@ -2536,7 +4335,7 @@ pub fn rmsNormRotH256(
     rot_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 16) return error.TurboNaxBadShape;
+    if (!mlx.streamIsGpu(st) or m_rows < 1 or m_rows > 1024) return error.TurboNaxBadShape;
     if (norm_dim < 256 or norm_dim > 8192 or @rem(norm_dim, 256) != 0) return error.TurboNaxBadShape;
     if (row_dim < 256 or @rem(row_dim, 256) != 0 or @rem(norm_dim, row_dim) != 0) return error.TurboNaxBadShape;
     const x_dt = mlx.mlx_array_dtype(x);
@@ -3178,8 +4977,13 @@ fn runAttnPrepAndNormRotParityTests(st: mlx.mlx_stream) !void {
     defer _ = mlx.mlx_array_free(qw_arr);
     const kw_arr = mlx.mlx_array_new_data(kw_raw.ptr, &[_]c_int{256}, 1, .bfloat16);
     defer _ = mlx.mlx_array_free(kw_arr);
+    const iqw_raw = try alloc.alloc(u16, @intCast(idx_hd));
+    defer alloc.free(iqw_raw);
+    for (iqw_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.2);
+    const iqw_arr = mlx.mlx_array_new_data(iqw_raw.ptr, &[_]c_int{idx_hd}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(iqw_arr);
 
-    for ([_]c_int{ 1, 3, 5 }) |seq| {
+    for ([_]c_int{ 1, 3, 5, 48, 64 }) |seq| {
         const s_u: usize = @intCast(seq);
         const js_u: usize = @intCast(j_stride);
         const j_raw = try alloc.alloc(u16, s_u * js_u);
@@ -3256,13 +5060,66 @@ fn runAttnPrepAndNormRotParityTests(st: mlx.mlx_stream) !void {
                 }
             }
         }
+
+        if (seq >= 48) {
+            var ap_idx = try attnPrepFromJoinedWithIdxQ(j_arr, qw_arr, kw_arr, iqw_arr, ang_arr, hq, hk, seq, rd, n_idx, idx_hd, true, eps, st);
+            defer ap_idx.deinit();
+            const oqi_got = try alloc.alloc(f32, @as(usize, @intCast(n_idx)) * s_u * @as(usize, @intCast(idx_hd)));
+            defer alloc.free(oqi_got);
+            try evalArrayF32(ap_idx.q_idx, oqi_got.len, oqi_got, st);
+            const idxq_off = @as(usize, @intCast(hq)) * 512 + 2 * @as(usize, @intCast(hk)) * 256;
+            const half_iq = @as(usize, @intCast(rd)) / 2;
+            for (0..@as(usize, @intCast(n_idx))) |ih| {
+                for (0..s_u) |si| {
+                    var sumsq: f32 = 0.0;
+                    const src = j_raw[si * js_u + idxq_off + ih * @as(usize, @intCast(idx_hd)) ..][0..128];
+                    for (src) |bv| {
+                        const fv = host.bf16Value(bv);
+                        sumsq += fv * fv;
+                    }
+                    const inv = 1.0 / @sqrt(sumsq / 128.0 + eps);
+                    var nrm_i: [128]f32 = undefined;
+                    for (0..128) |di| {
+                        nrm_i[di] = roundBf16F32(roundBf16F32(host.bf16Value(src[di]) * inv) * host.bf16Value(iqw_raw[di]));
+                    }
+                    const ar = ang_raw[si * @as(usize, @intCast(rd)) ..];
+                    for (0..128) |di| {
+                        const ref_i = if (di >= @as(usize, @intCast(rd))) nrm_i[di] else if (di < half_iq) roundBf16F32(nrm_i[di] * ar[di] - nrm_i[di + half_iq] * ar[half_iq + di]) else roundBf16F32(nrm_i[di - half_iq] * ar[di] + nrm_i[di] * ar[di - half_iq]);
+                        const got_i = oqi_got[(ih * s_u + si) * 128 + di];
+                        if (@abs(got_i - ref_i) > 2e-2 * @max(1.0, @abs(ref_i))) return error.ParityTestFailed;
+                    }
+                }
+            }
+            if (seq == 64) {
+                const ref_q64 = try alloc.alloc(f32, oq_got.len);
+                defer alloc.free(ref_q64);
+                const ref_qi64 = try alloc.alloc(f32, oqi_got.len);
+                defer alloc.free(ref_qi64);
+                try evalArrayF32(ap_idx.q_rope, ref_q64.len, ref_q64, st);
+                @memcpy(ref_qi64, oqi_got);
+                const got_q64 = try alloc.alloc(f32, ref_q64.len);
+                defer alloc.free(got_q64);
+                const got_qi64 = try alloc.alloc(f32, ref_qi64.len);
+                defer alloc.free(got_qi64);
+                for (0..8) |_| {
+                    var ap_rep = try attnPrepFromJoinedWithIdxQ(j_arr, qw_arr, kw_arr, iqw_arr, ang_arr, hq, hk, seq, rd, n_idx, idx_hd, true, eps, st);
+                    defer ap_rep.deinit();
+                    try evalArrayF32(ap_rep.q_rope, got_q64.len, got_q64, st);
+                    try evalArrayF32(ap_rep.q_idx, got_qi64.len, got_qi64, st);
+                    for (ref_q64, got_q64) |rv, gv| if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+                    for (ref_qi64, got_qi64) |rv, gv| if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+                }
+            }
+        }
     }
 
-    // Check rmsNormRotH256 on [1, 2048] and [1, 8192] -> [4, 2048]
+    // Check rmsNormRotH256 on [1, 2048] and [1, 8192] -> [4, 2048] up to M=64 (+ 8x determinism at M=64)
     for ([_]struct { nd: c_int, rd: c_int, m: c_int }{
         .{ .nd = 2048, .rd = 2048, .m = 1 },
         .{ .nd = 8192, .rd = 2048, .m = 1 },
         .{ .nd = 8192, .rd = 2048, .m = 3 },
+        .{ .nd = 2048, .rd = 2048, .m = 48 },
+        .{ .nd = 2048, .rd = 2048, .m = 64 },
     }) |tc| {
         const m_u: usize = @intCast(tc.m);
         const nd_u: usize = @intCast(tc.nd);
@@ -3326,8 +5183,185 @@ fn runAttnPrepAndNormRotParityTests(st: mlx.mlx_stream) !void {
             std.debug.print("gpu-nax epilogue rmsNormRotH256 ND={d} RD={d} M={d}: cos={d:.6} -> FAIL\n", .{ tc.nd, tc.rd, tc.m, cos });
             return error.ParityTestFailed;
         }
+        if (tc.m == 64) {
+            const got_rep = try alloc.alloc(f32, got.len);
+            defer alloc.free(got_rep);
+            for (0..8) |_| {
+                const r_arr = try rmsNormRotH256(x_arr, nw_arr, tc.nd, tc.rd, tc.m, eps, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(r_arr);
+                try evalArrayF32(r_arr, got_rep.len, got_rep, st);
+                for (got, got_rep) |rv, gv| if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+        }
     }
-    std.debug.print("gpu-nax epilogue: attnPrepFromJoined + rmsNormRotH256 parity -> ok\n", .{});
+    std.debug.print("gpu-nax epilogue: attnPrepFromJoined(M<=64+8x) + rmsNormRotH256(M<=64+8x) parity -> ok\n", .{});
+
+    // Check attnGateMulRot parity at M=24,32,48,64 vs 4x M=6..16 slices (max_diff == 0.0) + 8x determinism at M=64
+    for ([_]c_int{ 24, 32, 48, 64 }) |m_att| {
+        const quarter_m: c_int = @divExact(m_att, 4);
+        const hq_u: usize = @intCast(hq);
+        const m_u: usize = @intCast(m_att);
+        const js_u: usize = @intCast(j_stride);
+        const a_raw = try alloc.alloc(u16, hq_u * m_u * 256);
+        defer alloc.free(a_raw);
+        for (a_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        const a_arr = mlx.mlx_array_new_data(a_raw.ptr, &[_]c_int{ 1, hq, m_att, 256 }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(a_arr);
+
+        const q_raw = try alloc.alloc(u16, m_u * js_u);
+        defer alloc.free(q_raw);
+        for (q_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ m_att, j_stride }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(q_arr);
+
+        const rot_full = try attnGateMulRot(a_arr, q_arr, hq, m_att, j_stride, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(rot_full);
+
+        var rot_slices: [4]mlx.mlx_array = undefined;
+        for (0..4) |si| {
+            const lo: c_int = @as(c_int, @intCast(si)) * quarter_m;
+            const hi: c_int = lo + quarter_m;
+            var a_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_sl);
+            try mlx.check(mlx.mlx_slice(&a_sl, a_arr, &.{ 0, 0, lo, 0 }, 4, &.{ 1, hq, hi, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, st));
+            var a_slc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_slc);
+            try mlx.check(mlx.mlx_contiguous(&a_slc, a_sl, false, st));
+
+            var q_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sl);
+            try mlx.check(mlx.mlx_slice(&q_sl, q_arr, &.{ lo, 0 }, 2, &.{ hi, j_stride }, 2, &.{ 1, 1 }, 2, st));
+            var q_slc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_slc);
+            try mlx.check(mlx.mlx_contiguous(&q_slc, q_sl, false, st));
+
+            rot_slices[si] = try attnGateMulRot(a_slc, q_slc, hq, quarter_m, j_stride, .bfloat16, st);
+        }
+        defer for (0..4) |si| {
+            _ = mlx.mlx_array_free(rot_slices[si]);
+        };
+
+        const rv = mlx.mlx_vector_array_new_data(&rot_slices, 4);
+        defer _ = mlx.mlx_vector_array_free(rv);
+        var rot_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rot_ref);
+        try mlx.check(mlx.mlx_concatenate_axis(&rot_ref, rv, 0, st));
+
+        const tot_len: usize = m_u * hq_u * 256;
+        const got_f = try alloc.alloc(f32, tot_len);
+        defer alloc.free(got_f);
+        const ref_f = try alloc.alloc(f32, tot_len);
+        defer alloc.free(ref_f);
+        try evalArrayF32(rot_full, tot_len, got_f, st);
+        try evalArrayF32(rot_ref, tot_len, ref_f, st);
+        var max_diff: f32 = 0.0;
+        for (got_f, ref_f) |gv, rfv| {
+            if (!std.math.isFinite(gv) or !std.math.isFinite(rfv)) return error.ParityTestFailed;
+            max_diff = @max(max_diff, @abs(gv - rfv));
+        }
+        if (max_diff > 0.0) {
+            std.debug.print("gpu-nax epilogue attnGateMulRot M={d}: max_diff={e:.3} -> FAIL\n", .{ m_att, max_diff });
+            return error.ParityTestFailed;
+        }
+        if (m_att == 64) {
+            const rep_f = try alloc.alloc(f32, tot_len);
+            defer alloc.free(rep_f);
+            for (0..8) |_| {
+                const rot_r = try attnGateMulRot(a_arr, q_arr, hq, m_att, j_stride, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(rot_r);
+                try evalArrayF32(rot_r, tot_len, rep_f, st);
+                for (got_f, rep_f) |rv_f, gv_f| if (@as(u32, @bitCast(rv_f)) != @as(u32, @bitCast(gv_f))) return error.ParityTestFailed;
+            }
+        }
+    }
+    std.debug.print("gpu-nax epilogue: attnGateMulRot conc parity (M=24,32,48,64 + 8x det, max_diff=0.0) -> ok\n", .{});
+
+    // Check gdnNormGateRot parity at M=48,64 vs 4x M=12,16 slices (max_diff == 0.0) + 8x determinism at M=64
+    {
+        const hv_g: c_int = 8;
+        const dv_g: c_int = 128;
+        const z_off_g: c_int = 2560;
+        const z_stride_g: c_int = z_off_g + hv_g * dv_g;
+        const nw_g_raw = try alloc.alloc(u16, @intCast(dv_g));
+        defer alloc.free(nw_g_raw);
+        for (nw_g_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.25);
+        const nw_g_arr = mlx.mlx_array_new_data(nw_g_raw.ptr, &[_]c_int{dv_g}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(nw_g_arr);
+
+        for ([_]c_int{ 48, 64 }) |m_gdn| {
+            const quarter_m: c_int = @divExact(m_gdn, 4);
+            const m_u: usize = @intCast(m_gdn);
+            const hv_u: usize = @intCast(hv_g);
+            const dv_u: usize = @intCast(dv_g);
+            const zs_u: usize = @intCast(z_stride_g);
+            const y_raw = try alloc.alloc(u16, m_u * hv_u * dv_u);
+            defer alloc.free(y_raw);
+            for (y_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+            const y_arr = mlx.mlx_array_new_data(y_raw.ptr, &[_]c_int{ 1, m_gdn, hv_g, dv_g }, 4, .bfloat16);
+            defer _ = mlx.mlx_array_free(y_arr);
+
+            const z_raw = try alloc.alloc(u16, m_u * zs_u);
+            defer alloc.free(z_raw);
+            for (z_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+            const z_arr = mlx.mlx_array_new_data(z_raw.ptr, &[_]c_int{ m_gdn, z_stride_g }, 2, .bfloat16);
+            defer _ = mlx.mlx_array_free(z_arr);
+
+            const rot_full = try gdnNormGateRot(y_arr, z_arr, z_off_g, z_stride_g, nw_g_arr, eps, hv_g, dv_g, m_gdn, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(rot_full);
+
+            var rot_slices: [4]mlx.mlx_array = undefined;
+            for (0..4) |si| {
+                const lo: c_int = @as(c_int, @intCast(si)) * quarter_m;
+                const hi: c_int = lo + quarter_m;
+                var y_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_sl);
+                try mlx.check(mlx.mlx_slice(&y_sl, y_arr, &.{ 0, lo, 0, 0 }, 4, &.{ 1, hi, hv_g, dv_g }, 4, &.{ 1, 1, 1, 1 }, 4, st));
+                var y_slc = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_slc);
+                try mlx.check(mlx.mlx_contiguous(&y_slc, y_sl, false, st));
+
+                var z_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z_sl);
+                try mlx.check(mlx.mlx_slice(&z_sl, z_arr, &.{ lo, 0 }, 2, &.{ hi, z_stride_g }, 2, &.{ 1, 1 }, 2, st));
+                var z_slc = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z_slc);
+                try mlx.check(mlx.mlx_contiguous(&z_slc, z_sl, false, st));
+
+                rot_slices[si] = try gdnNormGateRot(y_slc, z_slc, z_off_g, z_stride_g, nw_g_arr, eps, hv_g, dv_g, quarter_m, .bfloat16, st);
+            }
+            defer for (0..4) |si| {
+                _ = mlx.mlx_array_free(rot_slices[si]);
+            };
+
+            const rv = mlx.mlx_vector_array_new_data(&rot_slices, 4);
+            defer _ = mlx.mlx_vector_array_free(rv);
+            var rot_ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rot_ref);
+            try mlx.check(mlx.mlx_concatenate_axis(&rot_ref, rv, 0, st));
+
+            const tot_len: usize = m_u * hv_u * dv_u;
+            const got_f = try alloc.alloc(f32, tot_len);
+            defer alloc.free(got_f);
+            const ref_f = try alloc.alloc(f32, tot_len);
+            defer alloc.free(ref_f);
+            try evalArrayF32(rot_full, tot_len, got_f, st);
+            try evalArrayF32(rot_ref, tot_len, ref_f, st);
+            for (got_f, ref_f) |gv, rfv| {
+                if (!std.math.isFinite(gv) or !std.math.isFinite(rfv) or gv != rfv) return error.ParityTestFailed;
+            }
+            if (m_gdn == 64) {
+                const rep_f = try alloc.alloc(f32, tot_len);
+                defer alloc.free(rep_f);
+                for (0..8) |_| {
+                    const rot_r = try gdnNormGateRot(y_arr, z_arr, z_off_g, z_stride_g, nw_g_arr, eps, hv_g, dv_g, m_gdn, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(rot_r);
+                    try evalArrayF32(rot_r, tot_len, rep_f, st);
+                    for (got_f, rep_f) |rv_f, gv_f| if (@as(u32, @bitCast(rv_f)) != @as(u32, @bitCast(gv_f))) return error.ParityTestFailed;
+                }
+            }
+        }
+        std.debug.print("gpu-nax epilogue: gdnNormGateRot conc parity (M=48,64 + 8x det, max_diff=0.0) -> ok\n", .{});
+    }
 }
 
 fn fillTreeTable(parents: []const i32, out: []i32) void {
@@ -3644,11 +5678,9 @@ fn checkGdnVerifyTreeCase(
                 const bsig = if (bv < 0.0) by else roundBf16F32(1.0 - by);
                 const av = host.bf16Value(a_raw[ti * hv_u + h_i]);
                 const dtv = host.bf16Value(dtb_raw[h_i]);
-                const apd_raw = av + dtv;
-                const apd = if (ssm_dt == .bfloat16) roundBf16F32(apd_raw) else apd_raw;
+                const apd = av + dtv;
                 const sp = @log(1.0 + @exp(apd));
-                const g_raw = @exp(-(ea * sp));
-                const g_val = if (ssm_dt == .bfloat16) roundBf16F32(g_raw) else g_raw;
+                const g_val = @exp(-(ea * sp));
                 gb_ref[(ti * hv_u + h_i) * 2 + 0] = g_val;
                 gb_ref[(ti * hv_u + h_i) * 2 + 1] = bsig;
             }
@@ -3817,7 +5849,393 @@ fn runGdnVerifyTreeParityTests(st: mlx.mlx_stream) !void {
     try checkGdnVerifyTreeFusedAbParity(&lin3, true, 2048, 0x7C01, st);
     try checkGdnVerifyTreeFusedAbParity(&tree5, false, 2048, 0x7D01, st);
     try checkGdnVerifyTreeFusedAbParity(&lin3, true, 100, 0x7E01, st);
-    std.debug.print("gpu-nax epilogue: gdnVerifyTreeStrided + gdnVerifyTreeFusedAb + Superfuse + 1-Dispatch parity (M=1/3 linear + M=5 tree, K=2048/100, bf16+f32 state) -> ok\n", .{});
+    try checkGdnVerifyBatch1DispParity(16, 3, 0x7F01, st); // M=48
+    try checkGdnVerifyBatch1DispParity(16, 4, 0x7F02, st); // M=64
+    try checkGdnVerifyBatch1DispParity(16, 5, 0x7F03, st); // M=80
+    std.debug.print("gpu-nax epilogue: gdnVerifyTreeStrided + gdnVerifyTreeFusedAb + Superfuse + 1-Dispatch + gdnCommitBatch (incl B=16 M=48,64,80 + 8x det) -> ok\n", .{});
+}
+
+fn checkGdnVerifyBatch1DispParity(batch: c_int, t_len: c_int, seed: u64, st: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    const hk: c_int = 2;
+    const hv: c_int = 8;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const b_u: usize = @intCast(batch);
+    const t_u: usize = @intCast(t_len);
+    const total_t: c_int = batch * t_len;
+    const tot_u: usize = @intCast(total_t);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+    const k_u: usize = @intCast(k_dim);
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const c_u: usize = @intCast(c_dim);
+    const qs_i: c_int = c_dim + hv * dv;
+    const qs_u: usize = @intCast(qs_i);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+
+    const j_raw = try alloc.alloc(u16, tot_u * qs_u);
+    defer alloc.free(j_raw);
+    for (j_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+    const x_raw = try alloc.alloc(u16, tot_u * k_u);
+    defer alloc.free(x_raw);
+    for (x_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+    const w_raw = try alloc.alloc(u16, k_u * 2 * hv_u);
+    defer alloc.free(w_raw);
+    for (w_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const cs_raw = try alloc.alloc(u16, b_u * 3 * c_u);
+    defer alloc.free(cs_raw);
+    for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+    const ssm_raw = try alloc.alloc(u16, b_u * hv_u * dv_u * dk_u);
+    defer alloc.free(ssm_raw);
+    for (ssm_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.2);
+    const cw_raw = try alloc.alloc(u16, 4 * c_u);
+    defer alloc.free(cw_raw);
+    for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+    const alog_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(alog_raw);
+    for (alog_raw) |*p| p.* = host.bf16Bits(-0.5 + rnd.floatNorm(f32) * 0.4);
+    const dtb_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(dtb_raw);
+    for (dtb_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+    const nw_raw = try alloc.alloc(u16, dv_u);
+    defer alloc.free(nw_raw);
+    for (nw_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.25);
+    const qs_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+    const ks_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+
+    const j_arr = mlx.mlx_array_new_data(j_raw.ptr, &[_]c_int{ 1, total_t, qs_i }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(j_arr);
+    const x_arr = mlx.mlx_array_new_data(x_raw.ptr, &[_]c_int{ 1, total_t, k_dim }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x_arr);
+    const w_arr = mlx.mlx_array_new_data(w_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(w_arr);
+    const cs_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ batch, 3, c_dim }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(cs_arr);
+    const ssm_arr = mlx.mlx_array_new_data(ssm_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(ssm_arr);
+    const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ 4, c_dim }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(cw_arr);
+    const alog_arr = mlx.mlx_array_new_data(alog_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(alog_arr);
+    const dtb_arr = mlx.mlx_array_new_data(dtb_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(dtb_arr);
+    const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(qs_arr);
+    const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(ks_arr);
+    const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(nw_arr);
+
+    var bat_fin = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+        j_arr,
+        x_arr,
+        w_arr,
+        cs_arr,
+        ssm_arr,
+        cw_arr,
+        alog_arr,
+        dtb_arr,
+        qs_arr,
+        ks_arr,
+        nw_arr,
+        1e-6,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        .bfloat16,
+        st,
+    );
+    defer bat_fin.deinit();
+
+    var bat_rfin = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+        j_arr,
+        x_arr,
+        w_arr,
+        cs_arr,
+        ssm_arr,
+        cw_arr,
+        alog_arr,
+        dtb_arr,
+        qs_arr,
+        ks_arr,
+        nw_arr,
+        1e-6,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        .bfloat16,
+        st,
+    );
+    defer bat_rfin.deinit();
+
+    {
+        const st_len_r = hv_u * dv_u * dk_u;
+        const c_len_r = 3 * @as(usize, @intCast(c_dim));
+        const so_fin = try alloc.alloc(f32, b_u * st_len_r);
+        defer alloc.free(so_fin);
+        const so_rfin = try alloc.alloc(f32, b_u * st_len_r);
+        defer alloc.free(so_rfin);
+        try evalArrayF32(bat_fin.state_out, b_u * st_len_r, so_fin, st);
+        try evalArrayF32(bat_rfin.state_out, b_u * st_len_r, so_rfin, st);
+        for (so_fin, so_rfin) |av, bv| {
+            if (@as(u32, @bitCast(av)) != @as(u32, @bitCast(bv))) return error.ParityTestFailed;
+        }
+        const sr_bat = try alloc.alloc(f32, b_u * st_len_r);
+        defer alloc.free(sr_bat);
+        try evalArrayF32(bat_rfin.state_root, b_u * st_len_r, sr_bat, st);
+        const sr_ref = try alloc.alloc(f32, st_len_r);
+        defer alloc.free(sr_ref);
+        const co_ref = try alloc.alloc(f32, c_len_r);
+        defer alloc.free(co_ref);
+        const ci_sl = try alloc.alloc(f32, c_len_r);
+        defer alloc.free(ci_sl);
+        const st3_r = [_]c_int{ 1, 1, 1 };
+        const st4_r = [_]c_int{ 1, 1, 1, 1 };
+        const qs_r = mlx.getShape(j_arr)[2];
+        for ([_]usize{ 0, 5, 11, b_u - 1 }) |bi_r| {
+            const bi_i: c_int = @intCast(bi_r);
+            const beg_r: c_int = bi_i * t_len;
+            var j0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(j0);
+            try mlx.check(mlx.mlx_slice(&j0, j_arr, &[_]c_int{ 0, beg_r, 0 }, 3, &[_]c_int{ 1, beg_r + 1, qs_r }, 3, &st3_r, 3, st));
+            var x0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x0);
+            try mlx.check(mlx.mlx_slice(&x0, x_arr, &[_]c_int{ 0, beg_r, 0 }, 3, &[_]c_int{ 1, beg_r + 1, k_dim }, 3, &st3_r, 3, st));
+            var cs0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cs0);
+            try mlx.check(mlx.mlx_slice(&cs0, cs_arr, &[_]c_int{ bi_i, 0, 0 }, 3, &[_]c_int{ bi_i + 1, 3, c_dim }, 3, &st3_r, 3, st));
+            var ssm0 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ssm0);
+            try mlx.check(mlx.mlx_slice(&ssm0, ssm_arr, &[_]c_int{ bi_i, 0, 0, 0 }, 4, &[_]c_int{ bi_i + 1, hv, dv, dk }, 4, &st4_r, 4, st));
+
+            var ref_s0 = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                j0, x0, w_arr, cs0, ssm0, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, 1, 1, .bfloat16, st,
+            );
+            defer ref_s0.deinit();
+            try evalArrayF32(ref_s0.state_out, st_len_r, sr_ref, st);
+            try evalArrayF32(ref_s0.conv_out, c_len_r, co_ref, st);
+            for (sr_ref, sr_bat[bi_r * st_len_r ..][0..st_len_r]) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+            var cin14 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cin14);
+            try mlx.check(mlx.mlx_slice(&cin14, bat_rfin.conv_input, &[_]c_int{ bi_i, 1, 0 }, 3, &[_]c_int{ bi_i + 1, 4, c_dim }, 3, &st3_r, 3, st));
+            try evalArrayF32(cin14, c_len_r, ci_sl, st);
+            for (co_ref, ci_sl) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+        }
+
+        // Verify 1-dispatch gdnCommitBatch (EPI_MODE == 14) with heterogeneous path_lens in 1..t_len (0-ULP bit-exact).
+        var pl_host: [16]i32 = @splat(1);
+        for (0..b_u) |bi_p| pl_host[bi_p] = @intCast((bi_p % t_u) + 1);
+        const pl_arr = mlx.mlx_array_new_data(&pl_host, &[_]c_int{batch}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pl_arr);
+        var cb_out = try gdnCommitBatch(
+            bat_rfin.state_root,
+            bat_rfin.state_out,
+            bat_rfin.k,
+            bat_rfin.v,
+            bat_rfin.gb,
+            bat_rfin.conv_input,
+            pl_arr,
+            hk,
+            hv,
+            dk,
+            dv,
+            st,
+        );
+        defer cb_out.deinit();
+        const cb_st = try alloc.alloc(f32, b_u * st_len_r);
+        defer alloc.free(cb_st);
+        const cb_cv = try alloc.alloc(f32, b_u * c_len_r);
+        defer alloc.free(cb_cv);
+        try evalArrayF32(cb_out.next_state, b_u * st_len_r, cb_st, st);
+        try evalArrayF32(cb_out.next_conv, b_u * c_len_r, cb_cv, st);
+        for (0..@min(b_u, t_u + 2)) |bi_c| {
+            const bi_i: c_int = @intCast(bi_c);
+            const lk: c_int = pl_host[bi_c];
+            const beg_c: c_int = bi_i * t_len;
+            var jl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(jl);
+            try mlx.check(mlx.mlx_slice(&jl, j_arr, &[_]c_int{ 0, beg_c, 0 }, 3, &[_]c_int{ 1, beg_c + lk, qs_r }, 3, &st3_r, 3, st));
+            var xl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xl);
+            try mlx.check(mlx.mlx_slice(&xl, x_arr, &[_]c_int{ 0, beg_c, 0 }, 3, &[_]c_int{ 1, beg_c + lk, k_dim }, 3, &st3_r, 3, st));
+            var csl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(csl);
+            try mlx.check(mlx.mlx_slice(&csl, cs_arr, &[_]c_int{ bi_i, 0, 0 }, 3, &[_]c_int{ bi_i + 1, 3, c_dim }, 3, &st3_r, 3, st));
+            var ssml = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ssml);
+            try mlx.check(mlx.mlx_slice(&ssml, ssm_arr, &[_]c_int{ bi_i, 0, 0, 0 }, 4, &[_]c_int{ bi_i + 1, hv, dv, dk }, 4, &st4_r, 4, st));
+
+            var ref_sl = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                jl, xl, w_arr, csl, ssml, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, 1, lk, .bfloat16, st,
+            );
+            defer ref_sl.deinit();
+            try evalArrayF32(ref_sl.state_out, st_len_r, sr_ref, st);
+            try evalArrayF32(ref_sl.conv_out, c_len_r, co_ref, st);
+            for (sr_ref, cb_st[bi_c * st_len_r ..][0..st_len_r]) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+            for (co_ref, cb_cv[bi_c * c_len_r ..][0..c_len_r]) |rv, gv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            }
+        }
+    }
+
+    var bat_no_fin = try gdnVerifyTreeBatchSingleDispatch(
+        j_arr,
+        x_arr,
+        w_arr,
+        cs_arr,
+        ssm_arr,
+        cw_arr,
+        alog_arr,
+        dtb_arr,
+        qs_arr,
+        ks_arr,
+        nw_arr,
+        1e-6,
+        hk,
+        hv,
+        dk,
+        dv,
+        batch,
+        t_len,
+        .bfloat16,
+        st,
+    );
+    defer bat_no_fin.deinit();
+
+    const xr_len = tot_u * hv_u * dv_u;
+    const xr_fin = try alloc.alloc(f32, xr_len);
+    defer alloc.free(xr_fin);
+    const xr_nf = try alloc.alloc(f32, xr_len);
+    defer alloc.free(xr_nf);
+    try evalArrayF32(bat_fin.x_rot, xr_len, xr_fin, st);
+    try evalArrayF32(bat_no_fin.x_rot, xr_len, xr_nf, st);
+    for (xr_fin, xr_nf) |a_v, b_v| {
+        if (@as(u32, @bitCast(a_v)) != @as(u32, @bitCast(b_v))) return error.ParityTestFailed;
+    }
+
+    const lane_xr_len = t_u * hv_u * dv_u;
+    const st_len = hv_u * dv_u * dk_u;
+    const xr_ref = try alloc.alloc(f32, lane_xr_len);
+    defer alloc.free(xr_ref);
+    const st_bat = try alloc.alloc(f32, b_u * st_len);
+    defer alloc.free(st_bat);
+    const st_ref = try alloc.alloc(f32, st_len);
+    defer alloc.free(st_ref);
+    try evalArrayF32(bat_fin.state_out, b_u * st_len, st_bat, st);
+
+    const dummy_tab = [_]i32{0};
+    const dummy_tab_arr = mlx.mlx_array_new_data(&dummy_tab, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dummy_tab_arr);
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+
+    for ([_]usize{ 0, 5, 11, b_u - 1 }) |bi| {
+        const b_i: c_int = @intCast(bi);
+        const beg: c_int = b_i * t_len;
+        const end: c_int = beg + t_len;
+        var jk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(jk);
+        try mlx.check(mlx.mlx_slice(&jk, j_arr, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, qs_i }, 3, &st3, 3, st));
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        try mlx.check(mlx.mlx_slice(&xk, x_arr, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, k_dim }, 3, &st3, 3, st));
+        var csk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(csk);
+        try mlx.check(mlx.mlx_slice(&csk, cs_arr, &[_]c_int{ b_i, 0, 0 }, 3, &[_]c_int{ b_i + 1, 3, c_dim }, 3, &st3, 3, st));
+        var ssmk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ssmk);
+        try mlx.check(mlx.mlx_slice(&ssmk, ssm_arr, &[_]c_int{ b_i, 0, 0, 0 }, 4, &[_]c_int{ b_i + 1, hv, dv, dk }, 4, &st4, 4, st));
+
+        var ref_1 = try gdnVerifyTreeSingleDispatchWithFinalState(
+            jk,
+            xk,
+            w_arr,
+            csk,
+            ssmk,
+            cw_arr,
+            alog_arr,
+            dtb_arr,
+            qs_arr,
+            ks_arr,
+            dummy_tab_arr,
+            nw_arr,
+            1e-6,
+            hk,
+            hv,
+            dk,
+            dv,
+            t_len,
+            true,
+            .bfloat16,
+            st,
+        );
+        defer ref_1.deinit();
+        try evalArrayF32(ref_1.x_rot, lane_xr_len, xr_ref, st);
+        try evalArrayF32(ref_1.state_out, st_len, st_ref, st);
+
+        const got_lane_xr = xr_fin[bi * lane_xr_len ..][0..lane_xr_len];
+        for (xr_ref, got_lane_xr) |rv, gv| {
+            if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+        }
+        const got_lane_st = st_bat[bi * st_len ..][0..st_len];
+        for (st_ref, got_lane_st) |rv, gv| {
+            if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+        }
+    }
+
+    // 8x bit-exact determinism repeat at M=64 (B=16, T=4).
+    if (total_t == 64) {
+        const rep_xr = try alloc.alloc(f32, xr_len);
+        defer alloc.free(rep_xr);
+        const rep_st = try alloc.alloc(f32, b_u * st_len);
+        defer alloc.free(rep_st);
+        for (0..8) |_| {
+            var r_fin = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                j_arr,
+                x_arr,
+                w_arr,
+                cs_arr,
+                ssm_arr,
+                cw_arr,
+                alog_arr,
+                dtb_arr,
+                qs_arr,
+                ks_arr,
+                nw_arr,
+                1e-6,
+                hk,
+                hv,
+                dk,
+                dv,
+                batch,
+                t_len,
+                .bfloat16,
+                st,
+            );
+            defer r_fin.deinit();
+            try evalArrayF32(r_fin.x_rot, xr_len, rep_xr, st);
+            try evalArrayF32(r_fin.state_out, b_u * st_len, rep_st, st);
+            for (xr_fin, rep_xr) |rv, gv| if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+            for (st_bat, rep_st) |rv, gv| if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+        }
+    }
 }
 
 fn checkGdnVerifyTreeFusedAbParity(
@@ -4347,4 +6765,1354 @@ fn checkGdnVerifyTreeFusedAbParity(
             });
         }
     }
+}
+
+/// GPU parity test for Wave 2A epilogue bugfixes:
+///   (a) `EPI_MODE == 6` (`gdnVerifyTreeStrided`) and `EPI_MODE == 11` (`gdnVerifyTreeStridedSingleDispatch`,
+///       `gdnDecodeBatchSingleDispatch`) with large `a = +100.0` produce finite (non-NaN) outputs, and
+///       `gdnDecodeBatchSingleDispatch` matches `gdnVerifyTreeBatchSingleDispatchWithFinalState` bit-for-bit.
+///   (b) `TNX_ATTN_EPIQ_FAST=2` (`EPI_MODE == 4`) matches `FAST=0` with 0-ULP across `M = 77, 257, 1025`.
+///   (c) `attnPrepFromJoinedWithIdxQ` supports `RD = 32, 64, 128` in `bfloat16`/`float16` and rejects `RD = 256`.
+pub fn runBugfixEpilogueParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    // (a) Softplus overflow guard (a = +100.0 -> apd > 88.72) for EPI_MODE == 6 and EPI_MODE == 11
+    {
+        const hk: c_int = 2;
+        const hv: c_int = 4;
+        const dk: c_int = 128;
+        const dv: c_int = 128;
+        const t_len: c_int = 2;
+        const batch: c_int = 4;
+        const k_dim: c_int = 256;
+        const t_u: usize = @intCast(t_len);
+        const b_u: usize = @intCast(batch);
+        const tot_u: usize = b_u * t_u;
+        const hv_u: usize = @intCast(hv);
+        const dk_u: usize = @intCast(dk);
+        const dv_u: usize = @intCast(dv);
+        const c_dim: c_int = 2 * hk * dk + hv * dv;
+        const c_u: usize = @intCast(c_dim);
+        const qs_i: c_int = c_dim + hv * dv;
+        const qs_u: usize = @intCast(qs_i);
+
+        var prng = std.Random.DefaultPrng.init(0x2A_0006);
+        const rnd = prng.random();
+
+        const j_raw = try alloc.alloc(u16, tot_u * qs_u);
+        defer alloc.free(j_raw);
+        for (j_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        const a_raw = try alloc.alloc(u16, tot_u * hv_u);
+        defer alloc.free(a_raw);
+        for (a_raw) |*p| p.* = host.bf16Bits(100.0);
+        const b_raw = try alloc.alloc(u16, tot_u * hv_u);
+        defer alloc.free(b_raw);
+        for (b_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.5);
+        const x_raw = try alloc.alloc(u16, tot_u * @as(usize, @intCast(k_dim)));
+        defer alloc.free(x_raw);
+        for (x_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+        const wab_raw = try alloc.alloc(u16, @as(usize, @intCast(k_dim)) * 2 * hv_u);
+        defer alloc.free(wab_raw);
+        for (wab_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.2);
+
+        const cs_raw = try alloc.alloc(u16, b_u * 3 * c_u);
+        defer alloc.free(cs_raw);
+        for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+        const ssm_raw = try alloc.alloc(u16, b_u * hv_u * dv_u * dk_u);
+        defer alloc.free(ssm_raw);
+        for (ssm_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.2);
+        const cw_raw = try alloc.alloc(u16, 4 * c_u);
+        defer alloc.free(cw_raw);
+        for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+        const alog_raw = try alloc.alloc(u16, hv_u);
+        defer alloc.free(alog_raw);
+        for (alog_raw) |*p| p.* = host.bf16Bits(-0.5);
+        const dtb_raw = try alloc.alloc(u16, hv_u);
+        defer alloc.free(dtb_raw);
+        for (dtb_raw) |*p| p.* = host.bf16Bits(1.0);
+        const nw_raw = try alloc.alloc(u16, dv_u);
+        defer alloc.free(nw_raw);
+        for (nw_raw) |*p| p.* = host.bf16Bits(1.0);
+        const qs_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+        const ks_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+
+        const par_lin = [_]i32{ -1, 0 };
+        const tab_buf = try alloc.alloc(i32, 6 * t_u);
+        defer alloc.free(tab_buf);
+        fillTreeTable(&par_lin, tab_buf);
+
+        const j1_arr = mlx.mlx_array_new_data(j_raw.ptr, &[_]c_int{ 1, t_len, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(j1_arr);
+        const a1_arr = mlx.mlx_array_new_data(a_raw.ptr, &[_]c_int{ 1, t_len, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(a1_arr);
+        const b1_arr = mlx.mlx_array_new_data(b_raw.ptr, &[_]c_int{ 1, t_len, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(b1_arr);
+        const cs1_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ 1, 3, c_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(cs1_arr);
+        const ssm1_arr = mlx.mlx_array_new_data(ssm_raw.ptr, &[_]c_int{ 1, hv, dv, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(ssm1_arr);
+        const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ 4, c_dim }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(cw_arr);
+        const alog_arr = mlx.mlx_array_new_data(alog_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(alog_arr);
+        const dtb_arr = mlx.mlx_array_new_data(dtb_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(dtb_arr);
+        const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{1}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(qs_arr);
+        const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{1}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(ks_arr);
+        const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(nw_arr);
+        const tab_arr = mlx.mlx_array_new_data(tab_buf.ptr, &[_]c_int{6 * t_len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(tab_arr);
+
+        // EPI_MODE == 6 with a = +100.0
+        var out6 = try gdnVerifyTreeStrided(j1_arr, a1_arr, b1_arr, cs1_arr, ssm1_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, tab_arr, hk, hv, dk, dv, t_len, true, st);
+        defer out6.deinit();
+        const y6 = try alloc.alloc(f32, t_u * hv_u * dv_u);
+        defer alloc.free(y6);
+        const gb6 = try alloc.alloc(f32, t_u * hv_u * 2);
+        defer alloc.free(gb6);
+        try evalArrayF32(out6.y, y6.len, y6, st);
+        try evalArrayF32(out6.gb, gb6.len, gb6, st);
+        for (y6) |v| if (!std.math.isFinite(v)) return error.ParityTestFailed;
+        for (gb6) |v| if (!std.math.isFinite(v)) return error.ParityTestFailed;
+
+        // EPI_MODE == 11 (strided, a = +100.0)
+        var out11 = try gdnVerifyTreeStridedSingleDispatch(j1_arr, a1_arr, b1_arr, hv, 0, 0, cs1_arr, ssm1_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, tab_arr, nw_arr, 1e-6, hk, hv, dk, dv, t_len, true, .bfloat16, st);
+        defer out11.deinit();
+        const xr11 = try alloc.alloc(f32, t_u * hv_u * dv_u);
+        defer alloc.free(xr11);
+        const gb11 = try alloc.alloc(f32, t_u * hv_u * 2);
+        defer alloc.free(gb11);
+        try evalArrayF32(out11.x_rot, xr11.len, xr11, st);
+        try evalArrayF32(out11.gb, gb11.len, gb11, st);
+        for (xr11) |v| if (!std.math.isFinite(v)) return error.ParityTestFailed;
+        for (gb11) |v| if (!std.math.isFinite(v)) return error.ParityTestFailed;
+        for (gb6, gb11) |v6, v11| {
+            if (@as(u32, @bitCast(v6)) != @as(u32, @bitCast(v11))) return error.ParityTestFailed;
+        }
+
+        // Batched decode wrapper gdnDecodeBatchSingleDispatch vs gdnVerifyTreeBatchSingleDispatchWithFinalState
+        const jb_arr = mlx.mlx_array_new_data(j_raw.ptr, &[_]c_int{ 1, batch * t_len, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(jb_arr);
+        const xb_arr = mlx.mlx_array_new_data(x_raw.ptr, &[_]c_int{ 1, batch * t_len, k_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(xb_arr);
+        const wab_arr = mlx.mlx_array_new_data(wab_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
+        defer _ = mlx.mlx_array_free(wab_arr);
+        const csb_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ batch, 3, c_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(csb_arr);
+        const ssmb_arr = mlx.mlx_array_new_data(ssm_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(ssmb_arr);
+
+        var dec_b = try gdnDecodeBatchSingleDispatch(jb_arr, xb_arr, wab_arr, csb_arr, ssmb_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st);
+        defer dec_b.deinit();
+        var ver_b = try gdnVerifyTreeBatchSingleDispatchWithFinalState(jb_arr, xb_arr, wab_arr, csb_arr, ssmb_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st);
+        defer ver_b.deinit();
+
+        const xr_d = try alloc.alloc(f32, tot_u * hv_u * dv_u);
+        defer alloc.free(xr_d);
+        const xr_v = try alloc.alloc(f32, tot_u * hv_u * dv_u);
+        defer alloc.free(xr_v);
+        try evalArrayF32(dec_b.x_rot, xr_d.len, xr_d, st);
+        try evalArrayF32(ver_b.x_rot, xr_v.len, xr_v, st);
+        for (xr_d, xr_v) |dv0, vv0| {
+            if (@as(u32, @bitCast(dv0)) != @as(u32, @bitCast(vv0))) return error.ParityTestFailed;
+        }
+        const co_d = try alloc.alloc(f32, b_u * 3 * c_u);
+        defer alloc.free(co_d);
+        const co_v = try alloc.alloc(f32, b_u * 3 * c_u);
+        defer alloc.free(co_v);
+        try evalArrayF32(dec_b.conv_out, co_d.len, co_d, st);
+        try evalArrayF32(ver_b.conv_out, co_v.len, co_v, st);
+        for (co_d, co_v) |dv0, vv0| {
+            if (@as(u32, @bitCast(dv0)) != @as(u32, @bitCast(vv0))) return error.ParityTestFailed;
+        }
+        const so_d = try alloc.alloc(f32, b_u * hv_u * dv_u * dk_u);
+        defer alloc.free(so_d);
+        const so_v = try alloc.alloc(f32, b_u * hv_u * dv_u * dk_u);
+        defer alloc.free(so_v);
+        try evalArrayF32(dec_b.state_out, so_d.len, so_d, st);
+        try evalArrayF32(ver_b.state_out, so_v.len, so_v, st);
+        for (so_d, so_v) |dv0, vv0| {
+            if (@as(u32, @bitCast(dv0)) != @as(u32, @bitCast(vv0))) return error.ParityTestFailed;
+        }
+    }
+
+    // (b) TNX_ATTN_EPIQ_FAST=2 (EPI_MODE == 4) matches FAST=0 with 0-ULP across M = 77, 257, 1025
+    {
+        const h_count: c_int = 8;
+        const q_stride: c_int = h_count * 512;
+        const h_u: usize = @intCast(h_count);
+        const cols: usize = h_u * 256;
+        const q_str_u: usize = @intCast(q_stride);
+
+        for ([_]c_int{ 77, 257, 1025 }, 0..) |m_rows, ci| {
+            const m_u: usize = @intCast(m_rows);
+            const a_raw = try alloc.alloc(u16, m_u * cols);
+            defer alloc.free(a_raw);
+            const q_raw = try alloc.alloc(u16, m_u * q_str_u);
+            defer alloc.free(q_raw);
+
+            var prng = std.Random.DefaultPrng.init(0x2A_0004 + ci);
+            const rnd = prng.random();
+            for (a_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+            for (q_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.5);
+
+            const a_arr = mlx.mlx_array_new_data(a_raw.ptr, &[_]c_int{ 1, h_count, m_rows, 256 }, 4, .bfloat16);
+            defer _ = mlx.mlx_array_free(a_arr);
+            const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ 1, m_rows, q_stride }, 3, .bfloat16);
+            defer _ = mlx.mlx_array_free(q_arr);
+
+            var f0 = try attnGateMulQuantPrefillFastMode(a_arr, q_arr, h_count, m_rows, q_stride, null, 0, st);
+            defer f0.deinit();
+            var f2 = try attnGateMulQuantPrefillFastMode(a_arr, q_arr, h_count, m_rows, q_stride, null, 2, st);
+            defer f2.deinit();
+
+            var q0_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q0_i32);
+            var q2_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q2_i32);
+            try mlx.check(mlx.mlx_astype(&q0_i32, f0.q, .int32, st));
+            try mlx.check(mlx.mlx_astype(&q2_i32, f2.q, .int32, st));
+            const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ q0_i32, f0.s, q2_i32, f2.s }, 4);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+
+            const q0_p = (mlx.mlx_array_data_int32(q0_i32) orelse return error.ParityTestFailed)[0 .. m_u * cols];
+            const q2_p = (mlx.mlx_array_data_int32(q2_i32) orelse return error.ParityTestFailed)[0 .. m_u * cols];
+            const s0_p = (mlx.mlx_array_data_float32(f0.s) orelse return error.ParityTestFailed)[0 .. h_u * m_u];
+            const s2_p = (mlx.mlx_array_data_float32(f2.s) orelse return error.ParityTestFailed)[0 .. h_u * m_u];
+
+            for (q0_p, q2_p) |v0, v2| {
+                if (v0 != v2) return error.ParityTestFailed;
+            }
+            for (s0_p, s2_p) |v0, v2| {
+                if (@as(u32, @bitCast(v0)) != @as(u32, @bitCast(v2))) return error.ParityTestFailed;
+            }
+        }
+    }
+
+    // (c) attnPrepFromJoinedWithIdxQ: RD = 32, 64, 128 parity (+ float16) and RD = 256 rejection
+    {
+        const hq: c_int = 4;
+        const hk: c_int = 2;
+        const seq: c_int = 4;
+        const n_idx: c_int = 2;
+        const idx_hd: c_int = 128;
+        const j_stride: c_int = hq * 512 + 2 * hk * 256 + (n_idx + 1) * idx_hd;
+        const s_u: usize = @intCast(seq);
+        const js_u: usize = @intCast(j_stride);
+        const eps: f32 = 1e-6;
+
+        var prng = std.Random.DefaultPrng.init(0x2A_0008);
+        const rnd = prng.random();
+
+        const j_f32 = try alloc.alloc(f32, s_u * js_u);
+        defer alloc.free(j_f32);
+        for (j_f32) |*p| p.* = rnd.floatNorm(f32) * 0.5;
+        const qw_f32 = try alloc.alloc(f32, 256);
+        defer alloc.free(qw_f32);
+        for (qw_f32) |*p| p.* = 1.0 + rnd.floatNorm(f32) * 0.2;
+        const kw_f32 = try alloc.alloc(f32, 256);
+        defer alloc.free(kw_f32);
+        for (kw_f32) |*p| p.* = 1.0 + rnd.floatNorm(f32) * 0.2;
+        const iqw_f32 = try alloc.alloc(f32, @intCast(idx_hd));
+        defer alloc.free(iqw_f32);
+        for (iqw_f32) |*p| p.* = 1.0 + rnd.floatNorm(f32) * 0.2;
+
+        const j_f32_arr = mlx.mlx_array_new_data(j_f32.ptr, &[_]c_int{ seq, j_stride }, 2, .float32);
+        defer _ = mlx.mlx_array_free(j_f32_arr);
+        const qw_f32_arr = mlx.mlx_array_new_data(qw_f32.ptr, &[_]c_int{256}, 1, .float32);
+        defer _ = mlx.mlx_array_free(qw_f32_arr);
+        const kw_f32_arr = mlx.mlx_array_new_data(kw_f32.ptr, &[_]c_int{256}, 1, .float32);
+        defer _ = mlx.mlx_array_free(kw_f32_arr);
+        const iqw_f32_arr = mlx.mlx_array_new_data(iqw_f32.ptr, &[_]c_int{idx_hd}, 1, .float32);
+        defer _ = mlx.mlx_array_free(iqw_f32_arr);
+
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+            var j_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(j_dt);
+            var qw_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qw_dt);
+            var kw_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kw_dt);
+            var iqw_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(iqw_dt);
+            try mlx.check(mlx.mlx_astype(&j_dt, j_f32_arr, dt, st));
+            try mlx.check(mlx.mlx_astype(&qw_dt, qw_f32_arr, dt, st));
+            try mlx.check(mlx.mlx_astype(&kw_dt, kw_f32_arr, dt, st));
+            try mlx.check(mlx.mlx_astype(&iqw_dt, iqw_f32_arr, dt, st));
+
+            const j_dt_f = try alloc.alloc(f32, j_f32.len);
+            defer alloc.free(j_dt_f);
+            const iqw_dt_f = try alloc.alloc(f32, iqw_f32.len);
+            defer alloc.free(iqw_dt_f);
+            try evalArrayF32(j_dt, j_dt_f.len, j_dt_f, st);
+            try evalArrayF32(iqw_dt, iqw_dt_f.len, iqw_dt_f, st);
+
+            for ([_]c_int{ 32, 64, 128 }) |rd| {
+                const rd_u: usize = @intCast(rd);
+                const half_iq = rd_u / 2;
+                const ang_raw = try alloc.alloc(f32, s_u * rd_u);
+                defer alloc.free(ang_raw);
+                for (0..s_u) |si| {
+                    for (0..half_iq) |pi| {
+                        const th = @as(f32, @floatFromInt(si + 3)) * 0.17 / @as(f32, @floatFromInt(pi + 1));
+                        ang_raw[si * rd_u + pi] = @cos(th);
+                        ang_raw[si * rd_u + half_iq + pi] = @sin(th);
+                    }
+                }
+                const ang_arr = mlx.mlx_array_new_data(ang_raw.ptr, &[_]c_int{seq * rd}, 1, .float32);
+                defer _ = mlx.mlx_array_free(ang_arr);
+
+                var ap = try attnPrepFromJoinedWithIdxQ(j_dt, qw_dt, kw_dt, iqw_dt, ang_arr, hq, hk, seq, rd, n_idx, idx_hd, true, eps, st);
+                defer ap.deinit();
+                const oqi = try alloc.alloc(f32, @as(usize, @intCast(n_idx)) * s_u * @as(usize, @intCast(idx_hd)));
+                defer alloc.free(oqi);
+                try evalArrayF32(ap.q_idx, oqi.len, oqi, st);
+
+                const idxq_off = @as(usize, @intCast(hq)) * 512 + 2 * @as(usize, @intCast(hk)) * 256;
+                for (0..@as(usize, @intCast(n_idx))) |ih| {
+                    for (0..s_u) |si| {
+                        var ss: f32 = 0.0;
+                        const src = j_dt_f[si * js_u + idxq_off + ih * @as(usize, @intCast(idx_hd)) ..][0..128];
+                        for (src) |fv| ss += fv * fv;
+                        const inv = 1.0 / @sqrt(ss / 128.0 + eps);
+                        var nrm: [128]f32 = undefined;
+                        for (0..128) |di| nrm[di] = (src[di] * inv) * iqw_dt_f[di];
+                        const ar = ang_raw[si * rd_u ..];
+                        for (0..128) |di| {
+                            const ref_v = if (di >= rd_u) nrm[di] else if (di < half_iq) (nrm[di] * ar[di] - nrm[di + half_iq] * ar[half_iq + di]) else (nrm[di - half_iq] * ar[di] + nrm[di] * ar[di - half_iq]);
+                            const got_v = oqi[(ih * s_u + si) * 128 + di];
+                            if (!std.math.isFinite(got_v) or @abs(got_v - ref_v) > 2e-2 * @max(1.0, @abs(ref_v))) {
+                                return error.ParityTestFailed;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const ang256 = try alloc.alloc(f32, s_u * 256);
+            defer alloc.free(ang256);
+            @memset(ang256, 1.0);
+            const ang256_arr = mlx.mlx_array_new_data(ang256.ptr, &[_]c_int{seq * 256}, 1, .float32);
+            defer _ = mlx.mlx_array_free(ang256_arr);
+            if (attnPrepFromJoinedWithIdxQ(j_dt, qw_dt, kw_dt, iqw_dt, ang256_arr, hq, hk, seq, 256, n_idx, idx_hd, true, eps, st)) |bad_ap_val| {
+                var bad = bad_ap_val;
+                bad.deinit();
+                return error.ParityTestFailed;
+            } else |err| {
+                if (err != error.TurboNaxBadShape) return error.ParityTestFailed;
+            }
+        }
+    }
+
+    std.debug.print("gpu-nax epilogue: bugfix parity (softplus a=+100 M6/M11 + gdnDecodeBatch + EPIQ_FAST=2 0-ULP + idx_q RD32/64/128) -> ok\n", .{});
+}
+
+/// GPU parity + 30-layer warm microbenchmark for Wave 4 GDN batch optimizations (`B=16, W=4` and `B=16, W=5`):
+///   1. `gdnCommitBatchFromIn` (`STATE_OUT == 2` + `FROM_IN == 1`) vs `gdnCommitBatch` (`STATE_OUT == 3` + `FROM_IN == 0`):
+///      0-ULP bit-for-bit across mixed `path_lens` (including `L_safe == 1` and `L_safe == W`), all-root `L_safe == 1`, and 0-ULP repeat.
+///   2. `gdnVerifyTreeBatchSingleDispatchI8` (`OUT_I8 == 1`) vs `OUT_I8 == 0 -> quantizeI8(h=0)`:
+///      dequantized `cosine > 0.9999`, `STATE_OUT=2` vs `STATE_OUT=3` 0-ULP, and 0-ULP repeat.
+///   3. 30-layer warm GPU microbenchmark at `B=16, W=4` and `B=16, W=5`:
+///      `STATE_OUT=3 bf16` vs `STATE_OUT=2 bf16` vs `STATE_OUT=2 OUT_I8=1` (plus `STATE_OUT=3 bf16 + quantizeI8(h=0)`).
+pub fn runWave4GdnBatchParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const tnx_root = @import("../root.zig");
+    const alloc = std.heap.c_allocator;
+
+    const nowMs = struct {
+        fn get() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
+        }
+    }.get;
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const batch: c_int = 16;
+    const b_u: usize = @intCast(batch);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+    const k_u: usize = @intCast(k_dim);
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const c_u: usize = @intCast(c_dim);
+    const qs_i: c_int = c_dim + hv * dv;
+    const qs_u: usize = @intCast(qs_i);
+    const st_len_1: usize = hv_u * dv_u * dk_u;
+    const st_len_b: usize = b_u * st_len_1;
+    const cv_len_b: usize = b_u * 3 * c_u;
+    const nb_u: usize = hv_u / 2;
+    const cols_u: usize = hv_u * dv_u;
+    const fmt_h0: tnx_root.w8a8_block_f64.Format = .{ .h = 0, .scale = .block, .b = 256, .wrow = false };
+
+    var prng = std.Random.DefaultPrng.init(0x04_6D4B);
+    const rnd = prng.random();
+
+    const wab_raw = try alloc.alloc(u16, k_u * 2 * hv_u);
+    defer alloc.free(wab_raw);
+    for (wab_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.08);
+    const cs_raw = try alloc.alloc(u16, cv_len_b);
+    defer alloc.free(cs_raw);
+    for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const ssm_raw = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(ssm_raw);
+    for (ssm_raw) |*p| p.* = rnd.floatNorm(f32) * 0.15;
+    const cw_raw = try alloc.alloc(u16, 4 * c_u);
+    defer alloc.free(cw_raw);
+    for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const alog_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(alog_raw);
+    for (alog_raw) |*p| p.* = host.bf16Bits(-0.5 + rnd.floatNorm(f32) * 0.2);
+    const dtb_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(dtb_raw);
+    for (dtb_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+    const nw_raw = try alloc.alloc(u16, dv_u);
+    defer alloc.free(nw_raw);
+    for (nw_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.1);
+    const qs_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+    const ks_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+
+    const wab_arr = mlx.mlx_array_new_data(wab_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(wab_arr);
+    const cs_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ batch, 3, c_dim }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(cs_arr);
+    const ssm_arr = mlx.mlx_array_new_data(ssm_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .float32);
+    defer _ = mlx.mlx_array_free(ssm_arr);
+    const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ 4, c_dim }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(cw_arr);
+    const alog_arr = mlx.mlx_array_new_data(alog_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(alog_arr);
+    const dtb_arr = mlx.mlx_array_new_data(dtb_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(dtb_arr);
+    const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(qs_arr);
+    const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(ks_arr);
+    const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(nw_arr);
+
+    const st_ref_buf = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_ref_buf);
+    const st_got_buf = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_got_buf);
+    const st_rep_buf = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_rep_buf);
+    const cv_ref_buf = try alloc.alloc(f32, cv_len_b);
+    defer alloc.free(cv_ref_buf);
+    const cv_got_buf = try alloc.alloc(f32, cv_len_b);
+    defer alloc.free(cv_got_buf);
+    const cv_rep_buf = try alloc.alloc(f32, cv_len_b);
+    defer alloc.free(cv_rep_buf);
+
+    for ([_]c_int{ 4, 5 }) |t_len| {
+        const t_u: usize = @intCast(t_len);
+        const tot_i: c_int = batch * t_len;
+        const tot_u: usize = b_u * t_u;
+
+        const j_raw = try alloc.alloc(u16, tot_u * qs_u);
+        defer alloc.free(j_raw);
+        for (j_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+        const x_raw = try alloc.alloc(u16, tot_u * k_u);
+        defer alloc.free(x_raw);
+        for (x_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+
+        const j_arr = mlx.mlx_array_new_data(j_raw.ptr, &[_]c_int{ 1, tot_i, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(j_arr);
+        const x_arr = mlx.mlx_array_new_data(x_raw.ptr, &[_]c_int{ 1, tot_i, k_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x_arr);
+
+        var bat_s3 = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+            j_arr, x_arr, wab_arr, cs_arr, ssm_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
+        );
+        defer bat_s3.deinit();
+        var bat_s2 = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+            j_arr, x_arr, wab_arr, cs_arr, ssm_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
+        );
+        defer bat_s2.deinit();
+
+        // (1) Opt 1: gdnCommitBatchFromIn (STATE_OUT=2 + FROM_IN=1) vs gdnCommitBatch (STATE_OUT=3 + FROM_IN=0)
+        // Test both mixed path_lens (covering 1..W incl. L_safe==1 and L_safe==W) and all-root (L_safe==1).
+        var pl_cases: [2][16]i32 = @splat(@splat(1));
+        for (0..b_u) |bi| {
+            pl_cases[0][bi] = @intCast((bi % t_u) + 1);
+            pl_cases[1][bi] = 1;
+        }
+        for (pl_cases) |pl_host| {
+            const pl_arr = mlx.mlx_array_new_data(&pl_host, &[_]c_int{batch}, 1, .int32);
+            defer _ = mlx.mlx_array_free(pl_arr);
+
+            var cb_ref = try gdnCommitBatch(
+                bat_s3.state_root, bat_s3.state_out, bat_s3.k, bat_s3.v, bat_s3.gb, bat_s3.conv_input, pl_arr, hk, hv, dk, dv, st,
+            );
+            defer cb_ref.deinit();
+            var cb_in = try gdnCommitBatchFromIn(
+                ssm_arr, bat_s2.state_out, bat_s2.k, bat_s2.v, bat_s2.gb, bat_s2.conv_input, pl_arr, hk, hv, dk, dv, st,
+            );
+            defer cb_in.deinit();
+            var cb_rep = try gdnCommitBatchFromIn(
+                ssm_arr, bat_s2.state_out, bat_s2.k, bat_s2.v, bat_s2.gb, bat_s2.conv_input, pl_arr, hk, hv, dk, dv, st,
+            );
+            defer cb_rep.deinit();
+
+            try evalArrayF32(cb_ref.next_state, st_len_b, st_ref_buf, st);
+            try evalArrayF32(cb_in.next_state, st_len_b, st_got_buf, st);
+            try evalArrayF32(cb_rep.next_state, st_len_b, st_rep_buf, st);
+            try evalArrayF32(cb_ref.next_conv, cv_len_b, cv_ref_buf, st);
+            try evalArrayF32(cb_in.next_conv, cv_len_b, cv_got_buf, st);
+            try evalArrayF32(cb_rep.next_conv, cv_len_b, cv_rep_buf, st);
+
+            for (st_ref_buf, st_got_buf, st_rep_buf) |rv, gv, pv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv)) or @as(u32, @bitCast(gv)) != @as(u32, @bitCast(pv))) {
+                    return error.ParityTestFailed;
+                }
+            }
+            for (cv_ref_buf, cv_got_buf, cv_rep_buf) |rv, gv, pv| {
+                if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv)) or @as(u32, @bitCast(gv)) != @as(u32, @bitCast(pv))) {
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+
+        // (2) Opt 2: OUT_I8 == 1 vs OUT_I8 == 0 -> quantizeI8(h=0) (cosine > 0.9999 + 0-ULP repeat)
+        var bat_i8_s2 = try gdnVerifyTreeBatchSingleDispatchI8(
+            j_arr, x_arr, wab_arr, cs_arr, ssm_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, 2, st,
+        );
+        defer bat_i8_s2.deinit();
+        var bat_i8_s3 = try gdnVerifyTreeBatchSingleDispatchI8(
+            j_arr, x_arr, wab_arr, cs_arr, ssm_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, 3, st,
+        );
+        defer bat_i8_s3.deinit();
+        var bat_i8_rep = try gdnVerifyTreeBatchSingleDispatchI8(
+            j_arr, x_arr, wab_arr, cs_arr, ssm_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, 2, st,
+        );
+        defer bat_i8_rep.deinit();
+        var qa_ref = try tnx_root.quantizeI8(bat_s2.x_rot, fmt_h0, .x, st);
+        defer qa_ref.deinit();
+
+        try evalArrayF32(bat_s2.state_out, st_len_b, st_ref_buf, st);
+        try evalArrayF32(bat_i8_s2.state_out, st_len_b, st_got_buf, st);
+        for (st_ref_buf, st_got_buf) |rv, gv| {
+            if (@as(u32, @bitCast(rv)) != @as(u32, @bitCast(gv))) return error.ParityTestFailed;
+        }
+
+        var q2_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q2_i32);
+        var q3_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q3_i32);
+        var qr_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qr_i32);
+        var qref_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qref_i32);
+        try mlx.check(mlx.mlx_astype(&q2_i32, bat_i8_s2.out_q, .int32, st));
+        try mlx.check(mlx.mlx_astype(&q3_i32, bat_i8_s3.out_q, .int32, st));
+        try mlx.check(mlx.mlx_astype(&qr_i32, bat_i8_rep.out_q, .int32, st));
+        try mlx.check(mlx.mlx_astype(&qref_i32, qa_ref.q, .int32, st));
+
+        const ev_i8 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{
+            q2_i32, bat_i8_s2.out_s, q3_i32, bat_i8_s3.out_s, qr_i32, bat_i8_rep.out_s, qref_i32, qa_ref.s,
+        }, 8);
+        defer _ = mlx.mlx_vector_array_free(ev_i8);
+        try mlx.check(mlx.mlx_eval(ev_i8));
+
+        const q2_p = (mlx.mlx_array_data_int32(q2_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+        const q3_p = (mlx.mlx_array_data_int32(q3_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+        const qr_p = (mlx.mlx_array_data_int32(qr_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+        const qref_p = (mlx.mlx_array_data_int32(qref_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+        const s2_p = (mlx.mlx_array_data_float32(bat_i8_s2.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+        const s3_p = (mlx.mlx_array_data_float32(bat_i8_s3.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+        const sr_p = (mlx.mlx_array_data_float32(bat_i8_rep.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+        const sref_p = (mlx.mlx_array_data_float32(qa_ref.s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+
+        for (q2_p, q3_p, qr_p) |v2, v3, vr| {
+            if (v2 != v3 or v2 != vr) return error.ParityTestFailed;
+        }
+        for (s2_p, s3_p, sr_p) |v2, v3, vr| {
+            if (@as(u32, @bitCast(v2)) != @as(u32, @bitCast(v3)) or @as(u32, @bitCast(v2)) != @as(u32, @bitCast(vr))) {
+                return error.ParityTestFailed;
+            }
+        }
+
+        var dot_i8: f64 = 0.0;
+        var na_i8: f64 = 0.0;
+        var nb_i8: f64 = 0.0;
+        for (0..tot_u) |r_idx| {
+            for (0..nb_u) |blk_idx| {
+                const sc_got: f64 = s2_p[blk_idx * tot_u + r_idx];
+                const sc_ref: f64 = sref_p[blk_idx * tot_u + r_idx];
+                const base_col = r_idx * cols_u + blk_idx * 256;
+                for (0..256) |e_idx| {
+                    const vg = @as(f64, @floatFromInt(q2_p[base_col + e_idx])) * sc_got;
+                    const vr = @as(f64, @floatFromInt(qref_p[base_col + e_idx])) * sc_ref;
+                    dot_i8 += vg * vr;
+                    na_i8 += vg * vg;
+                    nb_i8 += vr * vr;
+                }
+            }
+        }
+        const cos_i8 = dot_i8 / (@sqrt(na_i8 * nb_i8) + 1e-30);
+        if (!(cos_i8 > 0.9999)) {
+            std.debug.print("gpu-nax epilogue wave4 OUT_I8 B=16 W={d}: cos={d:.6} -> FAIL\n", .{ t_len, cos_i8 });
+            return error.ParityTestFailed;
+        }
+
+        // (3) 30-layer warm GPU microbenchmark: STATE_OUT=3 bf16 vs STATE_OUT=2 bf16 vs STATE_OUT=2 OUT_I8=1 vs S3+qI8
+        var mode_ms: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 };
+        for (0..4) |mode| {
+            const n_waves: usize = 3;
+            var sum_ms: f64 = 0.0;
+            for (0..(1 + n_waves)) |wave| {
+                const t0 = nowMs();
+                var cur_ssm = ssm_arr;
+                var cur_ssm_owned = false;
+                defer if (cur_ssm_owned) {
+                    _ = mlx.mlx_array_free(cur_ssm);
+                };
+                var cur_conv = cs_arr;
+                var cur_conv_owned = false;
+                defer if (cur_conv_owned) {
+                    _ = mlx.mlx_array_free(cur_conv);
+                };
+                var keep_arrs: [62]mlx.mlx_array = @splat(.{ .ctx = null });
+                var keep_n: usize = 0;
+                defer for (0..keep_n) |ki| {
+                    if (keep_arrs[ki].ctx != null) _ = mlx.mlx_array_free(keep_arrs[ki]);
+                };
+
+                for (0..30) |li| {
+                    switch (mode) {
+                        0 => {
+                            var rec = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
+                            );
+                            defer rec.deinit();
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.state_out;
+                            rec.state_out = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
+                            cur_conv = rec.conv_out;
+                            rec.conv_out = .{ .ctx = null };
+                            cur_conv_owned = true;
+                            if (li == 29) {
+                                keep_arrs[keep_n] = rec.x_rot;
+                                rec.x_rot = .{ .ctx = null };
+                                keep_n += 1;
+                                keep_arrs[keep_n] = rec.state_root;
+                                rec.state_root = .{ .ctx = null };
+                                keep_n += 1;
+                            }
+                        },
+                        1 => {
+                            var rec = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
+                            );
+                            defer rec.deinit();
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.state_out;
+                            rec.state_out = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
+                            cur_conv = rec.conv_out;
+                            rec.conv_out = .{ .ctx = null };
+                            cur_conv_owned = true;
+                            if (li == 29) {
+                                keep_arrs[keep_n] = rec.x_rot;
+                                rec.x_rot = .{ .ctx = null };
+                                keep_n += 1;
+                            }
+                        },
+                        2 => {
+                            var rec = try gdnVerifyTreeBatchSingleDispatchI8(
+                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, 2, st,
+                            );
+                            defer rec.deinit();
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.state_out;
+                            rec.state_out = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
+                            cur_conv = rec.conv_out;
+                            rec.conv_out = .{ .ctx = null };
+                            cur_conv_owned = true;
+                            if (li == 29) {
+                                keep_arrs[keep_n] = rec.out_q;
+                                rec.out_q = .{ .ctx = null };
+                                keep_n += 1;
+                                keep_arrs[keep_n] = rec.out_s;
+                                rec.out_s = .{ .ctx = null };
+                                keep_n += 1;
+                            }
+                        },
+                        else => {
+                            var rec = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
+                            );
+                            defer rec.deinit();
+                            var qa_l = try tnx_root.quantizeI8(rec.x_rot, fmt_h0, .x, st);
+                            defer qa_l.deinit();
+                            keep_arrs[keep_n] = qa_l.q;
+                            qa_l.q = .{ .ctx = null };
+                            keep_n += 1;
+                            keep_arrs[keep_n] = qa_l.s;
+                            qa_l.s = .{ .ctx = null };
+                            keep_n += 1;
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.state_out;
+                            rec.state_out = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
+                            cur_conv = rec.conv_out;
+                            rec.conv_out = .{ .ctx = null };
+                            cur_conv_owned = true;
+                            if (li == 29) {
+                                keep_arrs[keep_n] = rec.state_root;
+                                rec.state_root = .{ .ctx = null };
+                                keep_n += 1;
+                            }
+                        },
+                    }
+                }
+                var ev_arrs: [64]mlx.mlx_array = undefined;
+                ev_arrs[0] = cur_ssm;
+                ev_arrs[1] = cur_conv;
+                for (0..keep_n) |ki| ev_arrs[2 + ki] = keep_arrs[ki];
+                const ev_w = mlx.mlx_vector_array_new_data(&ev_arrs, 2 + keep_n);
+                defer _ = mlx.mlx_vector_array_free(ev_w);
+                try mlx.check(mlx.mlx_eval(ev_w));
+                const dt_ms = nowMs() - t0;
+                if (wave > 0) sum_ms += dt_ms;
+            }
+            mode_ms[mode] = sum_ms / @as(f64, @floatFromInt(n_waves));
+        }
+
+        std.debug.print("[wave4-gdn-30L B=16 W={d}] S3_bf16={d:.2}ms | S2_bf16={d:.2}ms | S2_i8={d:.2}ms | S3_bf16+qI8={d:.2}ms | cos_i8={d:.6}\n", .{
+            t_len, mode_ms[0], mode_ms[1], mode_ms[2], mode_ms[3], cos_i8,
+        });
+    }
+
+    std.debug.print("gpu-nax epilogue: wave4 GDN batch parity (B=16 W=4,5; FROM_IN 0-ULP + OUT_I8 cos>0.9999 + 0-ULP repeat + 30L bench) -> ok\n", .{});
+}
+
+/// GPU parity + 30-layer warm microbenchmark for Wave 7C Fused GDN Lazy-Commit (`B=16, W=4`, plus `prev_W=5 -> W=4`):
+///   1. `gdnCommitBatchFromInOnly` (`FROM_IN == 2`) vs `gdnCommitBatchFromIn` (`FROM_IN == 1`): 0-ULP bit-exact.
+///   2. 2-round sequence with heterogeneous `prev_path_lens`: `(EPI_MODE=14 -> EPI_MODE=11)` vs single fused
+///      `gdnVerifyTreeBatchLazyCommitI8` (`LAZY_COMMIT == 1`): 0-ULP bit-exact on `committed_state`, `out_q`, `out_s`,
+///      `k`, `v`, `gb`, `conv_input` (for both `StT = f32` and `StT = bf16`, plus 0-ULP repeat).
+///   3. 30-layer warm timing comparison at `B=16, W=4`: `separate` (`EPI_MODE=14 + EPI_MODE=11`) vs `fused_lazy`.
+pub fn runWave7CGdnLazyCommitParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const nowMs = struct {
+        fn get() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
+        }
+    }.get;
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const batch: c_int = 16;
+    const b_u: usize = @intCast(batch);
+    const hk_u: usize = @intCast(hk);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+    const k_u: usize = @intCast(k_dim);
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const c_u: usize = @intCast(c_dim);
+    const qs_i: c_int = c_dim + hv * dv;
+    const qs_u: usize = @intCast(qs_i);
+    const st_len_b: usize = b_u * hv_u * dv_u * dk_u;
+    const cv_len_b: usize = b_u * 3 * c_u;
+    const nb_u: usize = hv_u / 2;
+    const cols_u: usize = hv_u * dv_u;
+
+    var prng = std.Random.DefaultPrng.init(0x7C_6D4B);
+    const rnd = prng.random();
+
+    const wab_raw = try alloc.alloc(u16, k_u * 2 * hv_u);
+    defer alloc.free(wab_raw);
+    for (wab_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.08);
+    const cs_raw = try alloc.alloc(u16, cv_len_b);
+    defer alloc.free(cs_raw);
+    for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const ssm_f32_raw = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(ssm_f32_raw);
+    for (ssm_f32_raw) |*p| p.* = rnd.floatNorm(f32) * 0.15;
+    const ssm_bf16_raw = try alloc.alloc(u16, st_len_b);
+    defer alloc.free(ssm_bf16_raw);
+    for (ssm_bf16_raw, ssm_f32_raw) |*dst_b, src_f| dst_b.* = host.bf16Bits(src_f);
+    const cw_raw = try alloc.alloc(u16, 4 * c_u);
+    defer alloc.free(cw_raw);
+    for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const alog_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(alog_raw);
+    for (alog_raw) |*p| p.* = host.bf16Bits(-0.5 + rnd.floatNorm(f32) * 0.2);
+    const dtb_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(dtb_raw);
+    for (dtb_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+    const nw_raw = try alloc.alloc(u16, dv_u);
+    defer alloc.free(nw_raw);
+    for (nw_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.1);
+    const qs_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+    const ks_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+
+    const wab_arr = mlx.mlx_array_new_data(wab_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(wab_arr);
+    const cs_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ batch, 3, c_dim }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(cs_arr);
+    const ssm_f32_arr = mlx.mlx_array_new_data(ssm_f32_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .float32);
+    defer _ = mlx.mlx_array_free(ssm_f32_arr);
+    const ssm_bf16_arr = mlx.mlx_array_new_data(ssm_bf16_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(ssm_bf16_arr);
+    const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ 4, c_dim }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(cw_arr);
+    const alog_arr = mlx.mlx_array_new_data(alog_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(alog_arr);
+    const dtb_arr = mlx.mlx_array_new_data(dtb_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(dtb_arr);
+    const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(qs_arr);
+    const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(ks_arr);
+    const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(nw_arr);
+
+    const st_a = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_a);
+    const st_b = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_b);
+    const st_c = try alloc.alloc(f32, st_len_b);
+    defer alloc.free(st_c);
+    const cv_a = try alloc.alloc(f32, cv_len_b);
+    defer alloc.free(cv_a);
+    const cv_b = try alloc.alloc(f32, cv_len_b);
+    defer alloc.free(cv_b);
+
+    const Case = struct {
+        prev_w: c_int,
+        curr_w: c_int,
+        pl: [16]i32,
+        is_bf16: bool,
+    };
+    const cases = [_]Case{
+        .{ .prev_w = 4, .curr_w = 4, .pl = .{ 1, 2, 3, 4, 1, 4, 2, 3, 2, 1, 4, 3, 3, 2, 1, 4 }, .is_bf16 = false },
+        .{ .prev_w = 4, .curr_w = 4, .pl = .{ 1, 2, 3, 4, 1, 4, 2, 3, 2, 1, 4, 3, 3, 2, 1, 4 }, .is_bf16 = true },
+        .{ .prev_w = 5, .curr_w = 4, .pl = .{ 1, 2, 3, 4, 5, 1, 5, 2, 4, 3, 2, 5, 1, 4, 3, 5 }, .is_bf16 = true },
+    };
+
+    for (cases) |tc| {
+        const ssm_in = if (tc.is_bf16) ssm_bf16_arr else ssm_f32_arr;
+        const prev_tot_i: c_int = batch * tc.prev_w;
+        const prev_tot_u: usize = @intCast(prev_tot_i);
+        const curr_tot_i: c_int = batch * tc.curr_w;
+        const curr_tot_u: usize = @intCast(curr_tot_i);
+        const curr_w_u: usize = @intCast(tc.curr_w);
+
+        const j0_raw = try alloc.alloc(u16, prev_tot_u * qs_u);
+        defer alloc.free(j0_raw);
+        for (j0_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+        const x0_raw = try alloc.alloc(u16, prev_tot_u * k_u);
+        defer alloc.free(x0_raw);
+        for (x0_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+
+        const j1_raw = try alloc.alloc(u16, curr_tot_u * qs_u);
+        defer alloc.free(j1_raw);
+        for (j1_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+        const x1_raw = try alloc.alloc(u16, curr_tot_u * k_u);
+        defer alloc.free(x1_raw);
+        for (x1_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+
+        const j0_arr = mlx.mlx_array_new_data(j0_raw.ptr, &[_]c_int{ 1, prev_tot_i, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(j0_arr);
+        const x0_arr = mlx.mlx_array_new_data(x0_raw.ptr, &[_]c_int{ 1, prev_tot_i, k_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x0_arr);
+        const j1_arr = mlx.mlx_array_new_data(j1_raw.ptr, &[_]c_int{ 1, curr_tot_i, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(j1_arr);
+        const x1_arr = mlx.mlx_array_new_data(x1_raw.ptr, &[_]c_int{ 1, curr_tot_i, k_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x1_arr);
+        const pl_arr = mlx.mlx_array_new_data(&tc.pl, &[_]c_int{batch}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pl_arr);
+
+        // Round 0 verify (also checks STATE_OUT=0 vs STATE_OUT=2 parity on k/v/gb/conv_input/out_q/out_s)
+        var r0 = try gdnVerifyTreeBatchSingleDispatchI8(
+            j0_arr, x0_arr, wab_arr, cs_arr, ssm_in, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.prev_w, 2, st,
+        );
+        defer r0.deinit();
+
+        // Reference commit (EPI_MODE=14 FROM_IN=1) + FROM_IN=2 parity
+        var cb_ref = try gdnCommitBatchFromIn(
+            ssm_in, r0.state_out, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, hk, hv, dk, dv, st,
+        );
+        defer cb_ref.deinit();
+        var cb_only = try gdnCommitBatchFromInOnly(
+            ssm_in, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, hk, hv, dk, dv, st,
+        );
+        defer cb_only.deinit();
+        try evalArrayF32(cb_ref.next_state, st_len_b, st_a, st);
+        try evalArrayF32(cb_only.next_state, st_len_b, st_b, st);
+        try evalArrayF32(cb_ref.next_conv, cv_len_b, cv_a, st);
+        try evalArrayF32(cb_only.next_conv, cv_len_b, cv_b, st);
+        for (st_a, st_b) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+        for (cv_a, cv_b) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+
+        // Reference Round 1 verify
+        var ref_r1 = try gdnVerifyTreeBatchSingleDispatchI8(
+            j1_arr, x1_arr, wab_arr, cb_ref.next_conv, cb_ref.next_state, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, 2, st,
+        );
+        defer ref_r1.deinit();
+
+        // Fused Lazy-Commit Round 1 verify (plus deterministic repeat)
+        var lazy_r1 = try gdnVerifyTreeBatchLazyCommitI8(
+            j1_arr, x1_arr, wab_arr, ssm_in, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, st,
+        );
+        defer lazy_r1.deinit();
+        var lazy_rep = try gdnVerifyTreeBatchLazyCommitI8(
+            j1_arr, x1_arr, wab_arr, ssm_in, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, st,
+        );
+        defer lazy_rep.deinit();
+
+        // 0-ULP check on committed_state
+        try evalArrayF32(lazy_r1.committed_state, st_len_b, st_b, st);
+        try evalArrayF32(lazy_rep.committed_state, st_len_b, st_c, st);
+        for (st_a, st_b, st_c) |ra, rb, rc| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb)) or @as(u32, @bitCast(rb)) != @as(u32, @bitCast(rc))) {
+                return error.ParityTestFailed;
+            }
+        }
+
+        // 0-ULP check on out_q and out_s
+        var q_ref_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_ref_i32);
+        var q_got_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_got_i32);
+        var q_rep_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_rep_i32);
+        try mlx.check(mlx.mlx_astype(&q_ref_i32, ref_r1.out_q, .int32, st));
+        try mlx.check(mlx.mlx_astype(&q_got_i32, lazy_r1.out_q, .int32, st));
+        try mlx.check(mlx.mlx_astype(&q_rep_i32, lazy_rep.out_q, .int32, st));
+        const ev_qs = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{
+            q_ref_i32, q_got_i32, q_rep_i32, ref_r1.out_s, lazy_r1.out_s, lazy_rep.out_s,
+        }, 6);
+        defer _ = mlx.mlx_vector_array_free(ev_qs);
+        try mlx.check(mlx.mlx_eval(ev_qs));
+
+        const qr_p = (mlx.mlx_array_data_int32(q_ref_i32) orelse return error.ParityTestFailed)[0 .. curr_tot_u * cols_u];
+        const qg_p = (mlx.mlx_array_data_int32(q_got_i32) orelse return error.ParityTestFailed)[0 .. curr_tot_u * cols_u];
+        const qp_p = (mlx.mlx_array_data_int32(q_rep_i32) orelse return error.ParityTestFailed)[0 .. curr_tot_u * cols_u];
+        for (qr_p, qg_p, qp_p) |vr, vg, vp| {
+            if (vr != vg or vg != vp) return error.ParityTestFailed;
+        }
+        const sr_p = (mlx.mlx_array_data_float32(ref_r1.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * curr_tot_u];
+        const sg_p = (mlx.mlx_array_data_float32(lazy_r1.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * curr_tot_u];
+        const sp_p = (mlx.mlx_array_data_float32(lazy_rep.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * curr_tot_u];
+        for (sr_p, sg_p, sp_p) |vr, vg, vp| {
+            if (@as(u32, @bitCast(vr)) != @as(u32, @bitCast(vg)) or @as(u32, @bitCast(vg)) != @as(u32, @bitCast(vp))) {
+                return error.ParityTestFailed;
+            }
+        }
+
+        // 0-ULP check on pk, pv, pg, conv_input
+        const pk_len: usize = b_u * curr_w_u * hk_u * dk_u;
+        const pv_len: usize = b_u * curr_w_u * hv_u * dv_u;
+        const pg_len: usize = b_u * curr_w_u * hv_u * 2;
+        const ci_len: usize = b_u * (3 + curr_w_u) * c_u;
+        const chk_a = try alloc.alloc(f32, @max(@max(pv_len, ci_len), pk_len));
+        defer alloc.free(chk_a);
+        const chk_b = try alloc.alloc(f32, chk_a.len);
+        defer alloc.free(chk_b);
+        const chk_c = try alloc.alloc(f32, chk_a.len);
+        defer alloc.free(chk_c);
+
+        inline for (.{
+            .{ ref_r1.k, lazy_r1.k, lazy_rep.k, pk_len },
+            .{ ref_r1.v, lazy_r1.v, lazy_rep.v, pv_len },
+            .{ ref_r1.gb, lazy_r1.gb, lazy_rep.gb, pg_len },
+            .{ ref_r1.conv_input, lazy_r1.conv_input, lazy_rep.conv_input, ci_len },
+        }) |tup| {
+            const n_el = tup[3];
+            try evalArrayF32(tup[0], n_el, chk_a[0..n_el], st);
+            try evalArrayF32(tup[1], n_el, chk_b[0..n_el], st);
+            try evalArrayF32(tup[2], n_el, chk_c[0..n_el], st);
+            for (chk_a[0..n_el], chk_b[0..n_el], chk_c[0..n_el]) |va, vb, vc| {
+                if (@as(u32, @bitCast(va)) != @as(u32, @bitCast(vb)) or @as(u32, @bitCast(vb)) != @as(u32, @bitCast(vc))) {
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+
+        // 30-layer warm timing comparison at W=4 -> W=4
+        if (tc.prev_w == 4 and tc.curr_w == 4) {
+            const n_waves: usize = 3;
+            var mode_ms: [2]f64 = .{ 0.0, 0.0 };
+            for (0..2) |mode_i| {
+                var sum_ms: f64 = 0.0;
+                for (0..(1 + n_waves)) |wave| {
+                    const t0 = nowMs();
+                    var cur_ssm = ssm_in;
+                    var cur_ssm_owned = false;
+                    defer if (cur_ssm_owned) {
+                        _ = mlx.mlx_array_free(cur_ssm);
+                    };
+                    var keep_q: mlx.mlx_array = .{ .ctx = null };
+                    var keep_s: mlx.mlx_array = .{ .ctx = null };
+                    defer if (keep_q.ctx != null) {
+                        _ = mlx.mlx_array_free(keep_q);
+                    };
+                    defer if (keep_s.ctx != null) {
+                        _ = mlx.mlx_array_free(keep_s);
+                    };
+                    for (0..30) |li| {
+                        if (mode_i == 0) {
+                            var cb = try gdnCommitBatchFromIn(
+                                cur_ssm, r0.state_out, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, hk, hv, dk, dv, st,
+                            );
+                            defer cb.deinit();
+                            var rec = try gdnVerifyTreeBatchSingleDispatchI8(
+                                j1_arr, x1_arr, wab_arr, cb.next_conv, cb.next_state, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, 2, st,
+                            );
+                            defer rec.deinit();
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.state_out;
+                            rec.state_out = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (li == 29) {
+                                keep_q = rec.out_q;
+                                rec.out_q = .{ .ctx = null };
+                                keep_s = rec.out_s;
+                                rec.out_s = .{ .ctx = null };
+                            }
+                        } else {
+                            var rec = try gdnVerifyTreeBatchLazyCommitI8(
+                                j1_arr, x1_arr, wab_arr, cur_ssm, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, st,
+                            );
+                            defer rec.deinit();
+                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
+                            cur_ssm = rec.committed_state;
+                            rec.committed_state = .{ .ctx = null };
+                            cur_ssm_owned = true;
+                            if (li == 29) {
+                                keep_q = rec.out_q;
+                                rec.out_q = .{ .ctx = null };
+                                keep_s = rec.out_s;
+                                rec.out_s = .{ .ctx = null };
+                            }
+                        }
+                    }
+                    const ev_w = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ cur_ssm, keep_q, keep_s }, 3);
+                    defer _ = mlx.mlx_vector_array_free(ev_w);
+                    try mlx.check(mlx.mlx_eval(ev_w));
+                    const dt_ms = nowMs() - t0;
+                    if (wave > 0) sum_ms += dt_ms;
+                }
+                mode_ms[mode_i] = sum_ms / @as(f64, @floatFromInt(n_waves));
+            }
+            const dt_label: []const u8 = if (tc.is_bf16) "bf16" else "f32";
+            std.debug.print("[wave7c-gdn-lazy-30L B=16 W=4 st={s}] separate={d:.2}ms | fused_lazy={d:.2}ms | delta={d:.2}ms ({d:.2}x)\n", .{
+                dt_label, mode_ms[0], mode_ms[1], mode_ms[1] - mode_ms[0], mode_ms[0] / @max(mode_ms[1], 1e-6),
+            });
+        }
+    }
+
+    std.debug.print("gpu-nax epilogue: wave7c GDN lazy-commit parity (B=16 W=4,5->4; f32+bf16 StT; 0-ULP all 7 outputs + repeat + 30L bench) -> ok\n", .{});
+}
+
+/// Wave 12B GPU parity test for Persistent Tombstoned GDN `ROW_MAP=1` (`EPI_MODE=11` + `EPI_MODE=14`):
+/// Compares dense `B=4` (slot 1 dropped -> dense `B=3` reference for rows `{0,2,3}`) against sparse `B=4 -> B=3`
+/// (`state_cap=4, row_map={0,2,3}`) over 3 rounds with mixed accepts/rejects and varying widths (`W=4 -> 4 -> 3 -> 4`),
+/// plus single-row and multi-row `gdnCommitBatchFromInOnlyRowMap` export. Asserts 0-ULP (`max_diff == 0.0`, exact bits)
+/// for both `StT = f32` and `StT = bf16`.
+pub fn runWave12PersistGdnRowMapParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const cap_i: c_int = 4;
+    const cap_u: usize = 4;
+    const live_i: c_int = 3;
+    const live_u: usize = 3;
+    const hk_u: usize = @intCast(hk);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+    const k_u: usize = @intCast(k_dim);
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const c_u: usize = @intCast(c_dim);
+    const qs_i: c_int = c_dim + hv * dv;
+    const qs_u: usize = @intCast(qs_i);
+    const st_row_len: usize = hv_u * dv_u * dk_u;
+    const cv_row_len: usize = 3 * c_u;
+    const nb_u: usize = hv_u / 2;
+    const cols_u: usize = hv_u * dv_u;
+
+    var prng = std.Random.DefaultPrng.init(0x12B_77A3);
+    const rnd = prng.random();
+
+    const wab_raw = try alloc.alloc(u16, k_u * 2 * hv_u);
+    defer alloc.free(wab_raw);
+    for (wab_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.08);
+    const cs_raw = try alloc.alloc(u16, cap_u * cv_row_len);
+    defer alloc.free(cs_raw);
+    for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const ssm_f32_raw = try alloc.alloc(f32, cap_u * st_row_len);
+    defer alloc.free(ssm_f32_raw);
+    for (ssm_f32_raw) |*p| p.* = rnd.floatNorm(f32) * 0.15;
+    const ssm_bf16_raw = try alloc.alloc(u16, cap_u * st_row_len);
+    defer alloc.free(ssm_bf16_raw);
+    for (ssm_bf16_raw, ssm_f32_raw) |*dst_b, src_f| dst_b.* = host.bf16Bits(src_f);
+    const cw_raw = try alloc.alloc(u16, 4 * c_u);
+    defer alloc.free(cw_raw);
+    for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+    const alog_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(alog_raw);
+    for (alog_raw) |*p| p.* = host.bf16Bits(-0.5 + rnd.floatNorm(f32) * 0.2);
+    const dtb_raw = try alloc.alloc(u16, hv_u);
+    defer alloc.free(dtb_raw);
+    for (dtb_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+    const nw_raw = try alloc.alloc(u16, dv_u);
+    defer alloc.free(nw_raw);
+    for (nw_raw) |*p| p.* = host.bf16Bits(1.0 + rnd.floatNorm(f32) * 0.1);
+    const qs_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+    const ks_val = [_]u16{host.bf16Bits(1.0 / @sqrt(@as(f32, @floatFromInt(dk))))};
+
+    const wab_arr = mlx.mlx_array_new_data(wab_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(wab_arr);
+    const cs_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ cap_i, 3, c_dim }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(cs_arr);
+    const ssm_f32_arr = mlx.mlx_array_new_data(ssm_f32_raw.ptr, &[_]c_int{ cap_i, hv, dv, dk }, 4, .float32);
+    defer _ = mlx.mlx_array_free(ssm_f32_arr);
+    const ssm_bf16_arr = mlx.mlx_array_new_data(ssm_bf16_raw.ptr, &[_]c_int{ cap_i, hv, dv, dk }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(ssm_bf16_arr);
+    const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ 4, c_dim }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(cw_arr);
+    const alog_arr = mlx.mlx_array_new_data(alog_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(alog_arr);
+    const dtb_arr = mlx.mlx_array_new_data(dtb_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(dtb_arr);
+    const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(qs_arr);
+    const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{1}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(ks_arr);
+    const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+    defer _ = mlx.mlx_array_free(nw_arr);
+
+    const row_map_vals = [_]i32{ 0, 2, 3 };
+    const row_map_arr = mlx.mlx_array_new_data(&row_map_vals, &[_]c_int{live_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(row_map_arr);
+    const single_rm_vals = [_]i32{2};
+    const single_rm_arr = mlx.mlx_array_new_data(&single_rm_vals, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(single_rm_arr);
+
+    const st_a = try alloc.alloc(f32, live_u * st_row_len);
+    defer alloc.free(st_a);
+    const st_b = try alloc.alloc(f32, live_u * st_row_len);
+    defer alloc.free(st_b);
+    const cv_a = try alloc.alloc(f32, live_u * cv_row_len);
+    defer alloc.free(cv_a);
+    const cv_b = try alloc.alloc(f32, live_u * cv_row_len);
+    defer alloc.free(cv_b);
+
+    const round_ws = [_]c_int{ 4, 3, 4 };
+    const round_pl_live = [_][3]i32{
+        .{ 4, 1, 2 },
+        .{ 2, 3, 1 },
+        .{ 1, 4, 3 },
+    };
+
+    for ([_]bool{ false, true }) |is_bf16| {
+        const ssm_in0 = if (is_bf16) ssm_bf16_arr else ssm_f32_arr;
+
+        // Round 0: dense B=4, W=4, accept={1, 3, 2, 4} (slot 1 will be tombstoned after Round 0)
+        const w0: c_int = 4;
+        const tot0: usize = cap_u * @as(usize, @intCast(w0));
+        const j0_raw = try alloc.alloc(u16, tot0 * qs_u);
+        defer alloc.free(j0_raw);
+        for (j0_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+        const x0_raw = try alloc.alloc(u16, tot0 * k_u);
+        defer alloc.free(x0_raw);
+        for (x0_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+        const j0_arr = mlx.mlx_array_new_data(j0_raw.ptr, &[_]c_int{ 1, cap_i * w0, qs_i }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(j0_arr);
+        const x0_arr = mlx.mlx_array_new_data(x0_raw.ptr, &[_]c_int{ 1, cap_i * w0, k_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x0_arr);
+
+        var r0 = try gdnVerifyTreeBatchSingleDispatchI8(
+            j0_arr, x0_arr, wab_arr, cs_arr, ssm_in0, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, cap_i, w0, 0, st,
+        );
+        defer r0.deinit();
+
+        const pl0_vals = [_]i32{ 1, 3, 2, 4 };
+        const pl0_arr = mlx.mlx_array_new_data(&pl0_vals, &[_]c_int{cap_i}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pl0_arr);
+
+        // Dense reference state for surviving rows {0, 2, 3} after Round 0
+        var ref_cb0 = try gdnCommitBatchFromInOnlyRowMap(
+            ssm_in0, r0.k, r0.v, r0.gb, r0.conv_input, pl0_arr, row_map_arr, hk, hv, dk, dv, st,
+        );
+        defer ref_cb0.deinit();
+        var ref_conv = ref_cb0.next_conv;
+        ref_cb0.next_conv = .{ .ctx = null };
+        defer _ = mlx.mlx_array_free(ref_conv);
+        var ref_ssm = ref_cb0.next_state;
+        ref_cb0.next_state = .{ .ctx = null };
+        defer _ = mlx.mlx_array_free(ref_ssm);
+
+        // Sparse persistent state (cap=4, slot 1 tombstoned -> pl0_sparse[1]=0)
+        const pl0_sp_vals = [_]i32{ 1, 0, 2, 4 };
+        var sp_pl = mlx.mlx_array_new_data(&pl0_sp_vals, &[_]c_int{cap_i}, 1, .int32);
+        defer _ = mlx.mlx_array_free(sp_pl);
+        var sp_ssm = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&sp_ssm, ssm_in0));
+        defer _ = mlx.mlx_array_free(sp_ssm);
+        var sp_pk = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&sp_pk, r0.k));
+        defer _ = mlx.mlx_array_free(sp_pk);
+        var sp_pv = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&sp_pv, r0.v));
+        defer _ = mlx.mlx_array_free(sp_pv);
+        var sp_pg = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&sp_pg, r0.gb));
+        defer _ = mlx.mlx_array_free(sp_pg);
+        var sp_cin = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&sp_cin, r0.conv_input));
+        defer _ = mlx.mlx_array_free(sp_cin);
+
+        // 3 consecutive sparse rounds with row_map={0, 2, 3}
+        for (round_ws, round_pl_live, 0..) |cur_w, cur_pl_live, r_idx| {
+            _ = r_idx;
+            const tot_u: usize = live_u * @as(usize, @intCast(cur_w));
+            const jr_raw = try alloc.alloc(u16, tot_u * qs_u);
+            defer alloc.free(jr_raw);
+            for (jr_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+            const xr_raw = try alloc.alloc(u16, tot_u * k_u);
+            defer alloc.free(xr_raw);
+            for (xr_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+            const jr_arr = mlx.mlx_array_new_data(jr_raw.ptr, &[_]c_int{ 1, live_i * cur_w, qs_i }, 3, .bfloat16);
+            defer _ = mlx.mlx_array_free(jr_arr);
+            const xr_arr = mlx.mlx_array_new_data(xr_raw.ptr, &[_]c_int{ 1, live_i * cur_w, k_dim }, 3, .bfloat16);
+            defer _ = mlx.mlx_array_free(xr_arr);
+
+            var ref_out = try gdnVerifyTreeBatchSingleDispatchI8(
+                jr_arr, xr_arr, wab_arr, ref_conv, ref_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, live_i, cur_w, 0, st,
+            );
+            defer ref_out.deinit();
+
+            var sp_out = try gdnVerifyTreeBatchLazyCommitI8RowMap(
+                jr_arr, xr_arr, wab_arr, sp_ssm, sp_pk, sp_pv, sp_pg, sp_cin, sp_pl, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, row_map_arr, cap_i, 1e-6, hk, hv, dk, dv, live_i, cur_w, st,
+            );
+            defer sp_out.deinit();
+
+            // 0-ULP check on dense out_q and out_s
+            var q_ref_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_ref_i32);
+            var q_sp_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sp_i32);
+            try mlx.check(mlx.mlx_astype(&q_ref_i32, ref_out.out_q, .int32, st));
+            try mlx.check(mlx.mlx_astype(&q_sp_i32, sp_out.out_q, .int32, st));
+            const ev_qs = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ q_ref_i32, q_sp_i32, ref_out.out_s, sp_out.out_s }, 4);
+            defer _ = mlx.mlx_vector_array_free(ev_qs);
+            try mlx.check(mlx.mlx_eval(ev_qs));
+
+            const qr_p = (mlx.mlx_array_data_int32(q_ref_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+            const qg_p = (mlx.mlx_array_data_int32(q_sp_i32) orelse return error.ParityTestFailed)[0 .. tot_u * cols_u];
+            for (qr_p, qg_p) |vr, vg| {
+                if (vr != vg) return error.ParityTestFailed;
+            }
+            const sr_p = (mlx.mlx_array_data_float32(ref_out.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+            const sg_p = (mlx.mlx_array_data_float32(sp_out.out_s) orelse return error.ParityTestFailed)[0 .. nb_u * tot_u];
+            for (sr_p, sg_p) |vr, vg| {
+                if (@as(u32, @bitCast(vr)) != @as(u32, @bitCast(vg))) return error.ParityTestFailed;
+            }
+
+            // Advance dense reference via dense gdnCommitBatchFromInOnly
+            const pl_dense_arr = mlx.mlx_array_new_data(&cur_pl_live, &[_]c_int{live_i}, 1, .int32);
+            defer _ = mlx.mlx_array_free(pl_dense_arr);
+            var next_ref = try gdnCommitBatchFromInOnly(
+                ref_ssm, ref_out.k, ref_out.v, ref_out.gb, ref_out.conv_input, pl_dense_arr, hk, hv, dk, dv, st,
+            );
+            defer next_ref.deinit();
+            _ = mlx.mlx_array_free(ref_conv);
+            ref_conv = next_ref.next_conv;
+            next_ref.next_conv = .{ .ctx = null };
+            _ = mlx.mlx_array_free(ref_ssm);
+            ref_ssm = next_ref.next_state;
+            next_ref.next_state = .{ .ctx = null };
+
+            // Advance sparse persistent state (no commit dispatch — just replace handles + upload [cap] path_lens!)
+            const next_sp_pl_vals = [_]i32{ cur_pl_live[0], 0, cur_pl_live[1], cur_pl_live[2] };
+            const next_sp_pl = mlx.mlx_array_new_data(&next_sp_pl_vals, &[_]c_int{cap_i}, 1, .int32);
+            _ = mlx.mlx_array_free(sp_pl);
+            sp_pl = next_sp_pl;
+            _ = mlx.mlx_array_free(sp_ssm);
+            sp_ssm = sp_out.committed_state;
+            sp_out.committed_state = .{ .ctx = null };
+            _ = mlx.mlx_array_free(sp_pk);
+            sp_pk = sp_out.k;
+            sp_out.k = .{ .ctx = null };
+            _ = mlx.mlx_array_free(sp_pv);
+            sp_pv = sp_out.v;
+            sp_out.v = .{ .ctx = null };
+            _ = mlx.mlx_array_free(sp_pg);
+            sp_pg = sp_out.gb;
+            sp_out.gb = .{ .ctx = null };
+            _ = mlx.mlx_array_free(sp_cin);
+            sp_cin = sp_out.conv_input;
+            sp_out.conv_input = .{ .ctx = null };
+        }
+
+        // Flush all 3 live rows via gdnCommitBatchFromInOnlyRowMap and assert 0-ULP vs ref_conv / ref_ssm
+        var flush_all = try gdnCommitBatchFromInOnlyRowMap(
+            sp_ssm, sp_pk, sp_pv, sp_pg, sp_cin, sp_pl, row_map_arr, hk, hv, dk, dv, st,
+        );
+        defer flush_all.deinit();
+        try evalArrayF32(ref_ssm, live_u * st_row_len, st_a, st);
+        try evalArrayF32(flush_all.next_state, live_u * st_row_len, st_b, st);
+        try evalArrayF32(ref_conv, live_u * cv_row_len, cv_a, st);
+        try evalArrayF32(flush_all.next_conv, live_u * cv_row_len, cv_b, st);
+        for (st_a, st_b) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+        for (cv_a, cv_b) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+
+        // Also flush single row sr=2 (lane index 1 in live {0,2,3}) and assert 0-ULP vs lane 1 of ref
+        var flush_one = try gdnCommitBatchFromInOnlyRowMap(
+            sp_ssm, sp_pk, sp_pv, sp_pg, sp_cin, sp_pl, single_rm_arr, hk, hv, dk, dv, st,
+        );
+        defer flush_one.deinit();
+        try evalArrayF32(flush_one.next_state, st_row_len, st_b[0..st_row_len], st);
+        try evalArrayF32(flush_one.next_conv, cv_row_len, cv_b[0..cv_row_len], st);
+        for (st_a[st_row_len .. 2 * st_row_len], st_b[0..st_row_len]) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+        for (cv_a[cv_row_len .. 2 * cv_row_len], cv_b[0..cv_row_len]) |ra, rb| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(rb))) return error.ParityTestFailed;
+        }
+        _ = hk_u;
+    }
+
+    std.debug.print("gpu-nax epilogue: wave12b persistent tombstoned GDN ROW_MAP=1 parity (B=4->3 cap=4, 3 rounds, f32+bf16, 0-ULP) -> ok\n", .{});
 }

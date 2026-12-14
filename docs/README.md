@@ -1,9 +1,11 @@
 # TurboNAX documentation
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. These pages are the reference
-documentation of the kernels that mlx-serve plugins call to serve HINT8 (Hadamard int8) and HINT4 (Hadamard int4 with a
-lookup table) packs, and of the other kernels in the library. They describe the code on `main`; where a page uses a
-branch, it says so.
+[Kernel table of contents](kernels/README.md) · [Mode reference](kernels/modes.md) · [Formats](#the-formats) · [Scale layouts](#scale-layouts) · [Integer math](integer-math.md) · [Research report](paper/README.md)
+
+Start with the [kernel catalog](kernels/README.md) to find an operation, its Zig entry point and its Metal source.
+If you already have a mode number from a trace, use the [mode reference](kernels/modes.md).
+For a model pack, start with the weight format and scale layout below. Historical measurements refer to the
+revisions and workloads identified in the individual reports.
 
 TurboNAX is a Zig library of integer and low-bit GEMM kernels for Apple M5-class GPUs, whose matrix units MLX calls
 NAX. It also holds the attention, mixture-of-experts and model-specific kernels that run around those GEMMs. Where a
@@ -106,11 +108,11 @@ them with its own expert kernels.
 
 ## The kernels
 
-The kernel families split the work by the number of rows and by the format. Prefill-width GEMMs use full int8 tiles.
-Decode and verify steps of 1 to 16 rows read the int8 weights with the activation kept in float, because there the
-weight bytes, not the arithmetic, set the time. Between them, narrow kernels quantize a few rows and run short int8
-tiles. The mixture-of-experts kernels fuse routing, both expert projections, SwiGLU and the activation quantizer. Other
-modules came from mlx-serve and serve formats outside HINT8, such as MLX's affine and fp4 banks.
+Input format and row count narrow the choice of kernel. Dense int8 tiles amortize weight reads over many rows.
+For a few rows, a GEMV can keep the activation in floating point and avoid quantization. Narrow kernels instead
+quantize a small batch and run short int8 tiles. Expert kernels combine selected parts of routing, projection,
+activation and reduction. The [mode reference](kernels/modes.md) shows which boundaries remain between launches.
+Other modules support formats such as MLX affine and fp4 banks.
 
 | Family | What it does | Page |
 |---|---|---|
@@ -128,8 +130,8 @@ modules came from mlx-serve and serve formats outside HINT8, such as MLX's affin
 
 ### Which kernel at which width
 
-TurboNAX does not choose a kernel for a call; the consumer does. `src/root.zig` has no dispatcher, and the repository
-states no rule for the choice. The row ranges of the int8 families overlap. The decode GEMVs `gemvHint8` and
+The consumer chooses a family and its public entry point. The wrapper can then choose a specialization.
+Row ranges overlap. The decode GEMVs `gemvHint8` and
 `gemvW8a16B256PreRotated` take M 1 to 16, and so does `gemmI8NarrowFused`. `gemmI8Narrow` takes M 1 to 64, and the dense
 GEMMs `gemmI8` and `gemmI8Block` take any M. So at M = 12 all six accept the row count, each for its own operand
 formats.
@@ -190,7 +192,7 @@ sums, which use atomic adds, can run in fixed-point int32 (`DET_I32`), so that t
 order of the adds. [integer-math.md](integer-math.md) describes each technique with the kernels that use it, and
 [det-i32.md](det-i32.md) gives the full treatment of `DET_I32`.
 
-## Gaps in these pages
+## Test coverage limits
 
 | Gap | What closes it |
 |---|---|
@@ -206,7 +208,7 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 | fold | The f32 steps that turn the int32 sums into the output, in a fixed order. |
 | W8A8, W8A16 | An int8 weight times an int8 activation, or times a float activation. |
 | prefill width | Many rows in one call, as in a prompt pass; the dense GEMMs and the MoE prefill kernels serve it. |
-| decode, verify width | One row for each token generated; a verify step of speculative decoding checks a few drafted tokens at once, here 1 to 16 rows. |
+| decode, verify width | M counts scheduled rows. A verify batch can combine multiple proposed tokens from several requests. |
 | Stage 1, Stage 2 | A MoE layer's gate-and-up projection with SwiGLU, and its down projection with the weighted sum. |
 | `topk` | The number of experts that each token uses. |
 | GDN, WY | The gated delta network layer of Qwen4, and the WY form that its chunked prefill uses to apply many rank-one updates at once. |

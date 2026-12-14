@@ -1,6 +1,6 @@
 # The hint8-rf pack and the retrofit converters
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -60,9 +60,9 @@ No test in the repository runs the converters on a real model layer. `suite.retr
 
 | Function | Location |
 |---|---|
-| `hint8_convert.convertBank`, `.refusalBank` | `src/w8a8/hint8_convert.zig:115`, `:80` |
-| `hint8_convert.convertLinear`, `.linearFormat` | `src/w8a8/hint8_convert.zig:272`, `:235` |
-| `pack.rf.parse`, `.check` | `src/pack/rf.zig:63`, `:106` |
-| `pack.writer.Writer.init`, `.replaceLinear`, `.addShard`, `.finish` | `src/pack/writer.zig:62`, `:90`, `:124`, `:167` |
-| `pack.retrofit.reference` | `src/pack/retrofit.zig:72` |
-| `suite.retrofitDiff` | `src/suite.zig:910` |
+| `hint8_convert.convertBank`, `.refusalBank` | [`src/w8a8/hint8_convert.zig`](../../src/w8a8/hint8_convert.zig) |
+| `hint8_convert.convertLinear`, `.linearFormat` | [`src/w8a8/hint8_convert.zig`](../../src/w8a8/hint8_convert.zig) |
+| `pack.rf.parse`, `.check` | [`src/pack/rf.zig`](../../src/pack/rf.zig) |
+| `pack.writer.Writer.init`, `.replaceLinear`, `.addShard`, `.finish` | [`src/pack/writer.zig`](../../src/pack/writer.zig) |
+| `pack.retrofit.reference` | [`src/pack/retrofit.zig`](../../src/pack/retrofit.zig) |
+| `suite.retrofitDiff` | [`src/suite.zig`](../../src/suite.zig) |

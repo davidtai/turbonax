@@ -1,6 +1,6 @@
 # Batched, MLX-order and 32-column bf16 GEMMs
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -64,6 +64,6 @@ Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC). The run log is not
 
 | Function | Location |
 |---|---|
-| `batched.bmmBf16`, `.bmmWith`, `.refusal` | `src/batched/batched.zig:61`, `:95`, `:67` |
-| `mlx_gemm.admitted`, `.mlxRegular`, `.launch` | `src/mlx_gemm/mlx_gemm.zig:25`, `:37`, `:122` |
-| `narrow.gemmN32` | `src/narrow/narrow.zig:25` |
+| `batched.bmmBf16`, `.bmmWith`, `.refusal` | [`src/batched/batched.zig`](../../src/batched/batched.zig) |
+| `mlx_gemm.admitted`, `.mlxRegular`, `.launch` | [`src/mlx_gemm/mlx_gemm.zig`](../../src/mlx_gemm/mlx_gemm.zig) |
+| `narrow.gemmN32` | [`src/narrow/narrow.zig`](../../src/narrow/narrow.zig) |

@@ -4,6 +4,7 @@
 //!   3. `tnx_gdn_wy_par_pass2a/2b/2c`: exact `G = 8` segment-parallel scan (`DV_SPLIT = 2`) when `n_chunks >= 32 and n_chunks % 8 == 0`.
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const host = @import("../host.zig");
@@ -20,13 +21,15 @@ var wy_prep_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_prep_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var wy_prep_prework_v6_vconv4_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_prep_prework_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_fast_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v3_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v4_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v5_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v6_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v6_vconv4_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v6_smem_qk_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var wy_prep_prework_v6_vconv4_smem_qk_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var wy_state_out_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -35,6 +38,13 @@ var wy_state_out_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v6_gqa_pair_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_v6_dv8_smem_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_p2_reg_u_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_hsplit1_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_dv8_smem_hsplit1_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_hsplit2_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_dv8_smem_hsplit2_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_hsplit3_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_state_out_v6_dv8_smem_hsplit3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_state_out_quant_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2a_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -51,6 +61,8 @@ var wy_par_pass2c_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_v6_dv8_smem_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_v6_p2_reg_u_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -58,12 +70,16 @@ var wy_par_pass2c_g2_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_g2_v6_gqa_pair_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_g2_v6_dv8_smem_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_g2_v6_p2_reg_u_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_fast_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v3_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v4_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v5_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_tree_v6_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_tree_v6_dv8_smem_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var wy_par_pass2c_tree_v6_p2_reg_u_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_par_pass2c_quant_g2_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -208,120 +224,87 @@ fn buildKernel(
 }
 
 fn wyPrepNaxEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_PREP_NAX")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-    }
-    return true;
+    return dispatch_env.flag("TNX_GDN_WY_PREP_NAX", true);
 }
 
 pub fn wyFastEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_FAST")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_FAST", false);
 }
 
 pub fn wyV3Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V3")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V3", false);
 }
 
 pub fn wyV4Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V4")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V4", false);
 }
 
 pub fn wyV5Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V5")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V5", false);
 }
 
 pub fn wyV6Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V6")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V6", false);
+}
+
+fn wyFastOrVariantEnabled() bool {
+    return wyFastEnabled() or wyV4Enabled() or wyV5Enabled() or wyV6Enabled();
 }
 
 pub fn wyGqaPairEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_GQA_PAIR")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_GQA_PAIR", false);
 }
 
 pub fn wyDv8SmemEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_DV8_SMEM")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_DV8_SMEM", false);
 }
 
 pub fn wyV6Vconv4Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V6_VCONV4")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V6_VCONV4", false);
+}
+
+pub fn wyP1SmemQkEnabled() bool {
+    return dispatch_env.flag("TNX_GDN_WY_P1_SMEM_QK", false);
+}
+
+pub fn wyP2RegUEnabled() bool {
+    return dispatch_env.flag("TNX_GDN_WY_P2_REG_U", false);
+}
+
+pub fn qkChunkEnabled() bool {
+    return dispatch_env.flag("TNX_GDN_QK_CHUNK", false);
 }
 
 pub fn wyTailEnabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_GDN_WY_TAIL")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("MLX_SERVE_QWEN4_GDN_WY_TAIL", false);
 }
 
 pub fn fuseNgqV2Enabled() bool {
-    if (std.c.getenv("TNX_GDN_FUSE_NGQ_V2")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_FUSE_NGQ_V2", false);
 }
 
 pub fn wyStep2NaxEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_STEP2_NAX")) |raw| {
+    return dispatch_env.flag("TNX_GDN_WY_STEP2_NAX", false);
+}
+
+/// Decouples Pass 1 FP32 `a + dt_bias` + exact `exp`/`log` behind `TNX_GDN_P1_F32=1` (default `0`).
+fn wyP1F32Enabled() bool {
+    return dispatch_env.flag("TNX_GDN_P1_F32", false);
+}
+
+/// Returns the GDN chunked state feedback split mode (`TNX_GDN_WY_H_SPLIT2`: 0=off, 1=H_hi+H_lo+exact_exp, 2=+vn_dec_hi+lo, 3=vn_dec_hi+lo+exact_exp).
+pub fn wyHSplit2Mode() c_int {
+    if (std.c.getenv("TNX_GDN_WY_H_SPLIT2")) |raw| {
         const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+        if (std.mem.eql(u8, s, "1")) return 1;
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "3")) return 3;
     }
-    return false;
+    return 0;
 }
 
 fn parAnyEnabled() bool {
-    if (std.c.getenv("TNX_GDN_PAR_ANY")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_PAR_ANY", false);
 }
 
 fn getPrepKernelMode(fast: bool, v3: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
@@ -360,23 +343,44 @@ fn getPrepKernelMode(fast: bool, v3: bool, v5: bool, v6: bool) !mlx.mlx_fast_met
     return k;
 }
 
-fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getPrepKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), v5, v6);
-}
-
-fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
+fn getPrepPreworkKernelModeOpt(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, p1_smem_qk: bool, wy_hsplit2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     const v6_vconv4 = v6 and wyV6Vconv4Enabled();
-    const slot = if (v6_vconv4) &wy_prep_prework_v6_vconv4_kernel else if (v6) &wy_prep_prework_v6_kernel else if (v4) &wy_prep_prework_v4_kernel else if (v3) &wy_prep_prework_v3_kernel else if (v5) &wy_prep_prework_v5_kernel else if (fast) &wy_prep_prework_fast_kernel else &wy_prep_prework_kernel;
+    const use_p1_smem_qk = v6 and p1_smem_qk;
+    const base_slot = if (v6_vconv4 and use_p1_smem_qk)
+        &wy_prep_prework_v6_vconv4_smem_qk_kernel
+    else if (v6_vconv4)
+        &wy_prep_prework_v6_vconv4_kernel
+    else if (use_p1_smem_qk)
+        &wy_prep_prework_v6_smem_qk_kernel
+    else if (v6)
+        &wy_prep_prework_v6_kernel
+    else if (v4)
+        &wy_prep_prework_v4_kernel
+    else if (v3)
+        &wy_prep_prework_v3_kernel
+    else if (v5)
+        &wy_prep_prework_v5_kernel
+    else if (fast)
+        &wy_prep_prework_fast_kernel
+    else
+        &wy_prep_prework_kernel;
+    const slot = &base_slot[@intFromBool(wy_hsplit2)];
     if (slot.*) |k| return k;
     const nax = wyPrepNaxEnabled();
-    const hdr = if (nax and v6_vconv4)
+    const base_hdr: [:0]const u8 = if (nax and v6_vconv4 and use_p1_smem_qk)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n#define WY_P1_SMEM_QK 1\n"
+    else if (v6_vconv4 and use_p1_smem_qk)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n#define WY_P1_SMEM_QK 1\n"
+    else if (nax and v6_vconv4)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n"
     else if (v6_vconv4)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_V6_VCONV4 1\n"
+    else if (nax and use_p1_smem_qk)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P1_SMEM_QK 1\n"
+    else if (use_p1_smem_qk)
+        MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P1_SMEM_QK 1\n"
     else if (nax and v6)
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n"
     else if (v6)
@@ -401,8 +405,38 @@ fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) 
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n#define WY_FAST 1\n"
     else
         MPP_HEADER ++ "#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 0\n";
+    const base_name: [:0]const u8 = if (v6_vconv4 and use_p1_smem_qk)
+        "tnx_gdn_wy_prep_prework_fused_v6_vconv4_smem_qk"
+    else if (v6_vconv4)
+        "tnx_gdn_wy_prep_prework_fused_v6_vconv4"
+    else if (use_p1_smem_qk)
+        "tnx_gdn_wy_prep_prework_fused_v6_smem_qk"
+    else if (v6)
+        "tnx_gdn_wy_prep_prework_fused_v6"
+    else if (v4)
+        "tnx_gdn_wy_prep_prework_fused_v4"
+    else if (v3)
+        "tnx_gdn_wy_prep_prework_fused_v3"
+    else if (v5)
+        "tnx_gdn_wy_prep_prework_fused_v5"
+    else if (fast)
+        "tnx_gdn_wy_prep_prework_fused_fast"
+    else
+        "tnx_gdn_wy_prep_prework_fused";
+    const hdr_alloc: ?[:0]u8 = if (wy_hsplit2)
+        try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}#define WY_H_SPLIT2 1\n", .{base_hdr}, 0)
+    else
+        null;
+    defer if (hdr_alloc) |h| std.heap.c_allocator.free(h);
+    const name_alloc: ?[:0]u8 = if (wy_hsplit2)
+        try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}_hs", .{base_name}, 0)
+    else
+        null;
+    defer if (name_alloc) |n| std.heap.c_allocator.free(n);
+    const hdr: [*:0]const u8 = if (hdr_alloc) |h| h.ptr else base_hdr.ptr;
+    const kname: [*:0]const u8 = if (name_alloc) |n| n.ptr else base_name.ptr;
     const k = try buildKernel(
-        if (v6_vconv4) "tnx_gdn_wy_prep_prework_fused_v6_vconv4" else if (v6) "tnx_gdn_wy_prep_prework_fused_v6" else if (v4) "tnx_gdn_wy_prep_prework_fused_v4" else if (v3) "tnx_gdn_wy_prep_prework_fused_v3" else if (v5) "tnx_gdn_wy_prep_prework_fused_v5" else if (fast) "tnx_gdn_wy_prep_prework_fused_fast" else "tnx_gdn_wy_prep_prework_fused",
+        kname,
         &.{ "qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "q_scale", "k_scale" },
         &.{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" },
         hdr,
@@ -411,25 +445,81 @@ fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) 
     return k;
 }
 
-fn getPrepPreworkKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getPrepPreworkKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
-}
-
-fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool) !mlx.mlx_fast_metal_kernel {
+fn getStateOutKernelModeOptSplit(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool, p2_reg_u: bool, h_split2: c_int) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     const use_gqa_pair = v6 and gqa_pair;
-    const use_dv8_smem = !use_gqa_pair and v6 and dv8_smem;
-    const slot = if (use_gqa_pair) &wy_state_out_v6_gqa_pair_kernel else if (use_dv8_smem) &wy_state_out_v6_dv8_smem_kernel else if (v6) &wy_state_out_v6_kernel else if (v4) &wy_state_out_v4_kernel else if (v3) &wy_state_out_v3_kernel else if (v5) &wy_state_out_v5_kernel else if (fast) &wy_state_out_fast_kernel else &wy_state_out_kernel;
+    const use_p2_reg_u = !use_gqa_pair and v6 and p2_reg_u;
+    const use_dv8_smem = !use_gqa_pair and !use_p2_reg_u and v6 and dv8_smem;
+    const use_split: c_int = if (!use_gqa_pair and !use_p2_reg_u and v6 and !v4) h_split2 else 0;
+    const slot = if (use_split == 1)
+        (if (use_dv8_smem) &wy_state_out_v6_dv8_smem_hsplit1_kernel else &wy_state_out_v6_hsplit1_kernel)
+    else if (use_split == 2)
+        (if (use_dv8_smem) &wy_state_out_v6_dv8_smem_hsplit2_kernel else &wy_state_out_v6_hsplit2_kernel)
+    else if (use_split >= 3)
+        (if (use_dv8_smem) &wy_state_out_v6_dv8_smem_hsplit3_kernel else &wy_state_out_v6_hsplit3_kernel)
+    else if (use_gqa_pair)
+        &wy_state_out_v6_gqa_pair_kernel
+    else if (use_p2_reg_u)
+        &wy_state_out_v6_p2_reg_u_kernel
+    else if (use_dv8_smem)
+        &wy_state_out_v6_dv8_smem_kernel
+    else if (v6)
+        &wy_state_out_v6_kernel
+    else if (v4)
+        &wy_state_out_v4_kernel
+    else if (v3)
+        &wy_state_out_v3_kernel
+    else if (v5)
+        &wy_state_out_v5_kernel
+    else if (fast)
+        &wy_state_out_fast_kernel
+    else
+        &wy_state_out_kernel;
     if (slot.*) |k| return k;
     const k = try buildKernel(
-        if (use_gqa_pair) "tnx_gdn_wy_state_out_fused_v6_gqa_pair" else if (use_dv8_smem) "tnx_gdn_wy_state_out_fused_v6_dv8_smem" else if (v6) "tnx_gdn_wy_state_out_fused_v6" else if (v4) "tnx_gdn_wy_state_out_fused_v4" else if (v3) "tnx_gdn_wy_state_out_fused_v3" else if (v5) "tnx_gdn_wy_state_out_fused_v5" else if (fast) "tnx_gdn_wy_state_out_fused_fast" else "tnx_gdn_wy_state_out_fused",
+        if (use_split == 1)
+            (if (use_dv8_smem) "tnx_gdn_wy_state_out_fused_v6_dv8_smem_hsplit1" else "tnx_gdn_wy_state_out_fused_v6_hsplit1")
+        else if (use_split == 2)
+            (if (use_dv8_smem) "tnx_gdn_wy_state_out_fused_v6_dv8_smem_hsplit2" else "tnx_gdn_wy_state_out_fused_v6_hsplit2")
+        else if (use_split >= 3)
+            (if (use_dv8_smem) "tnx_gdn_wy_state_out_fused_v6_dv8_smem_hsplit3" else "tnx_gdn_wy_state_out_fused_v6_hsplit3")
+        else if (use_gqa_pair)
+            "tnx_gdn_wy_state_out_fused_v6_gqa_pair"
+        else if (use_p2_reg_u)
+            "tnx_gdn_wy_state_out_fused_v6_p2_reg_u"
+        else if (use_dv8_smem)
+            "tnx_gdn_wy_state_out_fused_v6_dv8_smem"
+        else if (v6)
+            "tnx_gdn_wy_state_out_fused_v6"
+        else if (v4)
+            "tnx_gdn_wy_state_out_fused_v4"
+        else if (v3)
+            "tnx_gdn_wy_state_out_fused_v3"
+        else if (v5)
+            "tnx_gdn_wy_state_out_fused_v5"
+        else if (fast)
+            "tnx_gdn_wy_state_out_fused_fast"
+        else
+            "tnx_gdn_wy_state_out_fused",
         &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" },
         &.{ "y", "state_out" },
-        if (use_gqa_pair)
+        if (use_split == 1 and use_dv8_smem)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n#define WY_H_SPLIT2 1\n"
+        else if (use_split == 1)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_H_SPLIT2 1\n"
+        else if (use_split == 2 and use_dv8_smem)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n#define WY_H_SPLIT2 2\n"
+        else if (use_split == 2)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_H_SPLIT2 2\n"
+        else if (use_split >= 3 and use_dv8_smem)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n#define WY_H_SPLIT2 3\n"
+        else if (use_split >= 3)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_H_SPLIT2 3\n"
+        else if (use_gqa_pair)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_GQA_PAIR 1\n"
+        else if (use_p2_reg_u)
+            MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P2_REG_U 1\n"
         else if (use_dv8_smem)
             MPP_HEADER ++ "#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n"
         else if (v6)
@@ -449,12 +539,6 @@ fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa
     return k;
 }
 
-fn getStateOutKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getStateOutKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false, false);
-}
-
 fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
@@ -471,10 +555,6 @@ fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
     );
     slot.* = k;
     return k;
-}
-
-fn getStateOutQuantKernel() !mlx.mlx_fast_metal_kernel {
-    return getStateOutQuantKernelMode(fuseNgqV2Enabled());
 }
 
 fn getParPass2aKernelMode(par_g2: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
@@ -502,10 +582,6 @@ fn getParPass2aKernelMode(par_g2: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
     );
     slot.* = k;
     return k;
-}
-
-fn getParPass2aKernel() !mlx.mlx_fast_metal_kernel {
-    return getParPass2aKernelMode(false, wyV5Enabled() or wyV6Enabled());
 }
 
 fn getParPass2bKernel() !mlx.mlx_fast_metal_kernel {
@@ -564,19 +640,25 @@ fn getParPass2b3Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool) !mlx.mlx_fast_metal_kernel {
+fn getParPass2cKernelModeOpt(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool, p2_reg_u: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     if (par_g2) {
         const use_gqa_pair = v6 and gqa_pair;
-        const slot = if (use_gqa_pair) &wy_par_pass2c_g2_v6_gqa_pair_kernel else if (v6) &wy_par_pass2c_g2_v6_kernel else if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
+        const use_p2_reg_u = !use_gqa_pair and v6 and p2_reg_u;
+        const use_dv8_smem = !use_gqa_pair and !use_p2_reg_u and v6 and dv8_smem;
+        const slot = if (use_gqa_pair) &wy_par_pass2c_g2_v6_gqa_pair_kernel else if (use_p2_reg_u) &wy_par_pass2c_g2_v6_p2_reg_u_kernel else if (use_dv8_smem) &wy_par_pass2c_g2_v6_dv8_smem_kernel else if (v6) &wy_par_pass2c_g2_v6_kernel else if (v4) &wy_par_pass2c_g2_v4_kernel else if (v3) &wy_par_pass2c_g2_v3_kernel else if (v5) &wy_par_pass2c_g2_v5_kernel else if (fast) &wy_par_pass2c_g2_fast_kernel else &wy_par_pass2c_g2_kernel;
         if (slot.*) |k| return k;
         const k = try buildKernel(
-            if (use_gqa_pair) "tnx_gdn_wy_par_pass2c_g2_v6_gqa_pair" else if (v6) "tnx_gdn_wy_par_pass2c_g2_v6" else if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
+            if (use_gqa_pair) "tnx_gdn_wy_par_pass2c_g2_v6_gqa_pair" else if (use_p2_reg_u) "tnx_gdn_wy_par_pass2c_g2_v6_p2_reg_u" else if (use_dv8_smem) "tnx_gdn_wy_par_pass2c_g2_v6_dv8_smem" else if (v6) "tnx_gdn_wy_par_pass2c_g2_v6" else if (v4) "tnx_gdn_wy_par_pass2c_g2_v4" else if (v3) "tnx_gdn_wy_par_pass2c_g2_v3" else if (v5) "tnx_gdn_wy_par_pass2c_g2_v5" else if (fast) "tnx_gdn_wy_par_pass2c_g2_fast" else "tnx_gdn_wy_par_pass2c_g2",
             &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "s_out_p" },
             &.{ "y", "state_out" },
             if (use_gqa_pair)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_GQA_PAIR 1\n"
+            else if (use_p2_reg_u)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P2_REG_U 1\n"
+            else if (use_dv8_smem)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n"
             else if (v6)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define PAR_G2 1\n#define WY_FAST 1\n#define WY_V6 1\n"
             else if (v4)
@@ -594,13 +676,19 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
         return k;
     }
     if (tree_2b) {
-        const slot = if (v6) &wy_par_pass2c_tree_v6_kernel else if (v4) &wy_par_pass2c_tree_v4_kernel else if (v3) &wy_par_pass2c_tree_v3_kernel else if (v5) &wy_par_pass2c_tree_v5_kernel else if (fast) &wy_par_pass2c_tree_fast_kernel else &wy_par_pass2c_tree_kernel;
+        const use_p2_reg_u = v6 and p2_reg_u;
+        const use_dv8_smem = !use_p2_reg_u and v6 and dv8_smem;
+        const slot = if (use_p2_reg_u) &wy_par_pass2c_tree_v6_p2_reg_u_kernel else if (use_dv8_smem) &wy_par_pass2c_tree_v6_dv8_smem_kernel else if (v6) &wy_par_pass2c_tree_v6_kernel else if (v4) &wy_par_pass2c_tree_v4_kernel else if (v3) &wy_par_pass2c_tree_v3_kernel else if (v5) &wy_par_pass2c_tree_v5_kernel else if (fast) &wy_par_pass2c_tree_fast_kernel else &wy_par_pass2c_tree_kernel;
         if (slot.*) |k| return k;
         const k = try buildKernel(
-            if (v6) "tnx_gdn_wy_par_pass2c_tree_v6" else if (v4) "tnx_gdn_wy_par_pass2c_tree_v4" else if (v3) "tnx_gdn_wy_par_pass2c_tree_v3" else if (v5) "tnx_gdn_wy_par_pass2c_tree_v5" else if (fast) "tnx_gdn_wy_par_pass2c_tree_fast" else "tnx_gdn_wy_par_pass2c_tree",
+            if (use_p2_reg_u) "tnx_gdn_wy_par_pass2c_tree_v6_p2_reg_u" else if (use_dv8_smem) "tnx_gdn_wy_par_pass2c_tree_v6_dv8_smem" else if (v6) "tnx_gdn_wy_par_pass2c_tree_v6" else if (v4) "tnx_gdn_wy_par_pass2c_tree_v4" else if (v3) "tnx_gdn_wy_par_pass2c_tree_v3" else if (v5) "tnx_gdn_wy_par_pass2c_tree_v5" else if (fast) "tnx_gdn_wy_par_pass2c_tree_fast" else "tnx_gdn_wy_par_pass2c_tree",
             &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "h_bounds", "hb_blk", "hb_sub", "s_out_p" },
             &.{"y"},
-            if (v6)
+            if (use_p2_reg_u)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P2_REG_U 1\n"
+            else if (use_dv8_smem)
+                MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n"
+            else if (v6)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V6 1\n"
             else if (v4)
                 MPP_HEADER ++ "#define WY_KERNEL 5\n#define TREE_2B 1\n#define WY_FAST 1\n#define WY_V4 1\n"
@@ -616,13 +704,19 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
         slot.* = k;
         return k;
     }
-    const slot = if (v6) &wy_par_pass2c_v6_kernel else if (v4) &wy_par_pass2c_v4_kernel else if (v3) &wy_par_pass2c_v3_kernel else if (v5) &wy_par_pass2c_v5_kernel else if (fast) &wy_par_pass2c_fast_kernel else &wy_par_pass2c_kernel;
+    const use_p2_reg_u = v6 and p2_reg_u;
+    const use_dv8_smem = !use_p2_reg_u and v6 and dv8_smem;
+    const slot = if (use_p2_reg_u) &wy_par_pass2c_v6_p2_reg_u_kernel else if (use_dv8_smem) &wy_par_pass2c_v6_dv8_smem_kernel else if (v6) &wy_par_pass2c_v6_kernel else if (v4) &wy_par_pass2c_v4_kernel else if (v3) &wy_par_pass2c_v3_kernel else if (v5) &wy_par_pass2c_v5_kernel else if (fast) &wy_par_pass2c_fast_kernel else &wy_par_pass2c_kernel;
     if (slot.*) |k| return k;
     const k = try buildKernel(
-        if (v6) "tnx_gdn_wy_par_pass2c_v6" else if (v4) "tnx_gdn_wy_par_pass2c_v4" else if (v3) "tnx_gdn_wy_par_pass2c_v3" else if (v5) "tnx_gdn_wy_par_pass2c_v5" else if (fast) "tnx_gdn_wy_par_pass2c_fast" else "tnx_gdn_wy_par_pass2c",
+        if (use_p2_reg_u) "tnx_gdn_wy_par_pass2c_v6_p2_reg_u" else if (use_dv8_smem) "tnx_gdn_wy_par_pass2c_v6_dv8_smem" else if (v6) "tnx_gdn_wy_par_pass2c_v6" else if (v4) "tnx_gdn_wy_par_pass2c_v4" else if (v3) "tnx_gdn_wy_par_pass2c_v3" else if (v5) "tnx_gdn_wy_par_pass2c_v5" else if (fast) "tnx_gdn_wy_par_pass2c_fast" else "tnx_gdn_wy_par_pass2c",
         &.{ "q", "k", "w", "u", "a", "g_cum", "state_in", "h_b1", "h_bounds", "s_out_p" },
         &.{"y"},
-        if (v6)
+        if (use_p2_reg_u)
+            MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_P2_REG_U 1\n"
+        else if (use_dv8_smem)
+            MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n"
+        else if (v6)
             MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V6 1\n"
         else if (v4)
             MPP_HEADER ++ "#define WY_KERNEL 5\n#define WY_FAST 1\n#define WY_V4 1\n"
@@ -637,12 +731,6 @@ fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4:
     );
     slot.* = k;
     return k;
-}
-
-fn getParPass2cKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false);
 }
 
 fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_fast_metal_kernel {
@@ -691,10 +779,6 @@ fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_f
     );
     slot.* = k;
     return k;
-}
-
-fn getParPass2cQuantKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
-    return getParPass2cQuantKernelMode(tree_2b, false, fuseNgqV2Enabled());
 }
 
 fn getPrepConfig(key: PrepCfgKey) !mlx.mlx_fast_metal_kernel_config {
@@ -803,12 +887,6 @@ fn getPar2aConfig(key: Par2aCfgKey) !mlx.mlx_fast_metal_kernel_config {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
     if (g_par2a_cfgs.get(key)) |c| return c;
-    // Pass 2a's stacked tiles (DV_SPLIT 8 and 16, every SEG_G but 2) stage a segment's H in a bfloat threadgroup
-    // array (gdn_chunk.metal `Pass2aSmem.tg_h`) before writing it out; a 4-byte segment state would overrun it.
-    if (key.seg_g != 2 and (key.dv_split == 8 or key.dv_split == 16) and key.seg_dt == .float32) {
-        std.debug.print("turbonax: gdn_chunk pass 2a refused: an f32 segment state (TNX_GDN_PAR_ST_DT=f32 or TNX_GDN_PAR_ST_BF16=0) needs DV_SPLIT 2 or 4, not {d}\n", .{key.dv_split});
-        return error.TurboNaxBadShape;
-    }
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const hb1_sh = [_]c_int{ key.batch, key.hv, 128, 128 };
@@ -1018,7 +1096,7 @@ fn resolveParDvSplit(seg_g: c_int) c_int {
         const val = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch 4;
         if (val == 2 or val == 4 or val == 8 or val == 16) return val;
     }
-    if (wyFastEnabled() and seg_g >= 8 and sdk.system.gpuCoreCount() >= 40) return 16;
+    if (wyFastOrVariantEnabled() and seg_g >= 8 and sdk.system.gpuCoreCount() >= 40) return 16;
     return if (seg_g == 4 and sdk.system.gpuCoreCount() >= 40) 8 else 4;
 }
 
@@ -1039,7 +1117,7 @@ fn resolvePar2cDvSplit(seg_g: c_int) c_int {
         const val = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch 4;
         if (val == 2 or val == 4 or val == 8) return val;
     }
-    if (wyFastEnabled() and seg_g >= 8 and sdk.system.gpuCoreCount() >= 40) return 2;
+    if (wyFastOrVariantEnabled() and seg_g >= 8 and sdk.system.gpuCoreCount() >= 40) return 2;
     return if (seg_g == 4 and sdk.system.gpuCoreCount() >= 40) 8 else 4;
 }
 
@@ -1122,9 +1200,9 @@ fn resolveParSegGForMode(n_chunks: c_int, seg_override: ?c_int, par_any: bool) c
         }
     }
     if (sdk.system.gpuCoreCount() >= 40) {
-        if (wyFastEnabled() and n_chunks >= 64 and (par_any or @rem(n_chunks, 16) == 0)) return 16;
-        if (n_chunks >= 128 and (par_any or @rem(n_chunks, 32) == 0)) return 32;
+        if (wyFastOrVariantEnabled() and n_chunks >= 64 and (par_any or @rem(n_chunks, 16) == 0)) return 16;
         if (n_chunks >= 128 and (par_any or @rem(n_chunks, 64) == 0)) return 64;
+        if (n_chunks >= 128 and (par_any or @rem(n_chunks, 32) == 0)) return 32;
         if (n_chunks >= 64 and (par_any or @rem(n_chunks, 16) == 0)) return 16;
     }
     return 8;
@@ -1135,6 +1213,7 @@ fn resolveParSegGFor(n_chunks: c_int, seg_override: ?c_int) c_int {
 }
 
 fn resolveWyParEnabled(n_chunks: c_int) bool {
+    if (wyHSplit2Mode() != 0) return false;
     const par_any = parAnyEnabled();
     if (n_chunks < 2) return false;
     if (std.c.getenv("TNX_GDN_PAR")) |raw| {
@@ -1148,9 +1227,11 @@ fn resolveWyParEnabled(n_chunks: c_int) bool {
         }
         if (val == 2) return par_any or @rem(n_chunks, 2) == 0;
         if (par_any) {
-            if (val == 4 or val == 8 or val == 16 or val == 32 or val == 64) {
-                return n_chunks >= val and (val == 4 or n_chunks >= 32);
-            }
+            if (val == 4) return n_chunks >= 4;
+            if (val == 8) return n_chunks >= 16;
+            if (val == 16) return n_chunks >= 32;
+            if (val == 32) return n_chunks >= 64;
+            if (val == 64) return n_chunks >= 128;
             return false;
         }
         if (n_chunks < 16 or @rem(n_chunks, 4) != 0) return false;
@@ -1162,19 +1243,21 @@ fn resolveWyParEnabled(n_chunks: c_int) bool {
     }
     if (std.c.getenv("TNX_GDN_PAR_G")) |raw| {
         const val = std.fmt.parseInt(c_int, std.mem.span(raw), 10) catch 0;
-        if (val == 2 and (par_any or @rem(n_chunks, 2) == 0)) {
+        const wy_par_ok = blk_wp: {
             if (std.c.getenv("TNX_GDN_WY_PAR")) |wraw| {
                 const ws = std.mem.span(wraw);
-                if (std.mem.eql(u8, ws, "0") or std.mem.eql(u8, ws, "false")) return false;
+                if (std.mem.eql(u8, ws, "0") or std.mem.eql(u8, ws, "false")) break :blk_wp false;
             }
-            return true;
-        }
-        if (val == 4 and n_chunks >= 16 and (par_any or @rem(n_chunks, 4) == 0)) {
-            if (std.c.getenv("TNX_GDN_WY_PAR")) |wraw| {
-                const ws = std.mem.span(wraw);
-                if (std.mem.eql(u8, ws, "0") or std.mem.eql(u8, ws, "false")) return false;
-            }
-            return true;
+            break :blk_wp true;
+        };
+        if (!wy_par_ok) return false;
+        if (val == 2 and (par_any or @rem(n_chunks, 2) == 0)) return true;
+        if (val == 4 and ((par_any and n_chunks >= 4) or (n_chunks >= 16 and @rem(n_chunks, 4) == 0))) return true;
+        if (par_any) {
+            if (val == 8) return n_chunks >= 16;
+            if (val == 16) return n_chunks >= 32;
+            if (val == 32) return n_chunks >= 64;
+            if (val == 64) return n_chunks >= 128;
         }
     }
     if (n_chunks < 32 or (!par_any and @rem(n_chunks, 8) != 0)) return false;
@@ -1275,7 +1358,7 @@ const PrepPreworkOutputs = struct {
     }
 };
 
-fn dispatchPrepPreworkFusedMode(
+fn dispatchPrepPreworkFusedModeOpt(
     args: WyPreworkArgs,
     batch: c_int,
     seq_len: c_int,
@@ -1286,9 +1369,11 @@ fn dispatchPrepPreworkFusedMode(
     v5: bool,
     v6: bool,
     step2_nax: bool,
+    p1_smem_qk: bool,
     st: mlx.mlx_stream,
 ) !PrepPreworkOutputs {
-    const kern = try getPrepPreworkKernelMode(fast or v5 or v6, v3, v4, v5, v6);
+    const kern = try getPrepPreworkKernelModeOpt(fast or v5 or v6, v3, v4, v5, v6, p1_smem_qk, wyP1F32Enabled());
+    const qk_chunk = v4 or (v6 and qkChunkEnabled());
     const cfg = try getPrepPreworkConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1302,7 +1387,7 @@ fn dispatchPrepPreworkFusedMode(
         .b_off = args.b_off,
         .eps_bits = @bitCast(args.qk_eps),
         .in_dt = in_dt,
-        .qk_chunk = v4,
+        .qk_chunk = qk_chunk,
         .has_conv_init = args.has_conv_init,
         .wy_step2_nax = step2_nax,
     });
@@ -1323,7 +1408,7 @@ fn dispatchPrepPreworkFusedMode(
         .q_bf = mlx.mlx_array_new(),
         .k_bf = mlx.mlx_array_new(),
         .conv_state = mlx.mlx_array_new(),
-        .qk_chunk = v4,
+        .qk_chunk = qk_chunk,
     };
     errdefer out.deinit();
     try mlx.check(mlx.mlx_vector_array_get(&out.prep.w, ov, 0));
@@ -1334,6 +1419,22 @@ fn dispatchPrepPreworkFusedMode(
     try mlx.check(mlx.mlx_vector_array_get(&out.k_bf, ov, 5));
     try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, ov, 6));
     return out;
+}
+
+fn dispatchPrepPreworkFusedMode(
+    args: WyPreworkArgs,
+    batch: c_int,
+    seq_len: c_int,
+    in_dt: mlx.mlx_dtype,
+    fast: bool,
+    v3: bool,
+    v4: bool,
+    v5: bool,
+    v6: bool,
+    step2_nax: bool,
+    st: mlx.mlx_stream,
+) !PrepPreworkOutputs {
+    return dispatchPrepPreworkFusedModeOpt(args, batch, seq_len, in_dt, fast, v3, v4, v5, v6, step2_nax, wyP1SmemQkEnabled(), st);
 }
 
 fn dispatchPrepPreworkFused(
@@ -1440,7 +1541,7 @@ fn dispatchPrepFused(
     return dispatchPrepFusedMode(q, k, v, g, beta, batch, seq_len, hk, hv, in_dt, g_dt, beta_dt, wyFastEnabled() or v5 or v6, wyV3Enabled(), v5, v6, wyStep2NaxEnabled(), st);
 }
 
-fn dispatchStateOutSerialMode(
+fn dispatchStateOutSerialModeOptSplit(
     q_bf: mlx.mlx_array,
     k_bf: mlx.mlx_array,
     prep: PrepOutputs,
@@ -1460,11 +1561,13 @@ fn dispatchStateOutSerialMode(
     v4: bool,
     v5: bool,
     v6: bool,
+    gqa_pair: bool,
+    dv8_smem: bool,
+    p2_reg_u: bool,
+    h_split2: c_int,
     st: mlx.mlx_stream,
 ) !GdnChunkOut {
-    const gqa_pair = wyGqaPairEnabled() and v6 and dv_split == 8 and nsg == 4 and hk > 0 and hv == 2 * hk;
-    const dv8_smem = !gqa_pair and v6 and dv_split == 8 and nsg == 4 and wyDv8SmemEnabled();
-    const kern = try getStateOutKernelMode(fast or v5 or v6, v3, v4, v5, v6, gqa_pair, dv8_smem);
+    const kern = try getStateOutKernelModeOptSplit(fast or v5 or v6, v3, v4, v5, v6, gqa_pair, dv8_smem, p2_reg_u, h_split2);
     const cfg = try getStateOutConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1494,6 +1597,87 @@ fn dispatchStateOutSerialMode(
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
     try mlx.check(mlx.mlx_vector_array_get(&state_out, ov, 1));
     return .{ .y = y, .ssm_state = state_out };
+}
+
+fn dispatchStateOutSerialModeOpt(
+    q_bf: mlx.mlx_array,
+    k_bf: mlx.mlx_array,
+    prep: PrepOutputs,
+    ssm_in: mlx.mlx_array,
+    batch: c_int,
+    seq_len: c_int,
+    hk: c_int,
+    hv: c_int,
+    dv_split: c_int,
+    nsg: c_int,
+    qk_chunk: bool,
+    has_ssm_init: bool,
+    st_dt: mlx.mlx_dtype,
+    out_dtype: mlx.mlx_dtype,
+    fast: bool,
+    v3: bool,
+    v4: bool,
+    v5: bool,
+    v6: bool,
+    gqa_pair: bool,
+    dv8_smem: bool,
+    p2_reg_u: bool,
+    st: mlx.mlx_stream,
+) !GdnChunkOut {
+    return dispatchStateOutSerialModeOptSplit(
+        q_bf,
+        k_bf,
+        prep,
+        ssm_in,
+        batch,
+        seq_len,
+        hk,
+        hv,
+        dv_split,
+        nsg,
+        qk_chunk,
+        has_ssm_init,
+        st_dt,
+        out_dtype,
+        fast,
+        v3,
+        v4,
+        v5,
+        v6,
+        gqa_pair,
+        dv8_smem,
+        p2_reg_u,
+        wyHSplit2Mode(),
+        st,
+    );
+}
+
+fn dispatchStateOutSerialMode(
+    q_bf: mlx.mlx_array,
+    k_bf: mlx.mlx_array,
+    prep: PrepOutputs,
+    ssm_in: mlx.mlx_array,
+    batch: c_int,
+    seq_len: c_int,
+    hk: c_int,
+    hv: c_int,
+    dv_split: c_int,
+    nsg: c_int,
+    qk_chunk: bool,
+    has_ssm_init: bool,
+    st_dt: mlx.mlx_dtype,
+    out_dtype: mlx.mlx_dtype,
+    fast: bool,
+    v3: bool,
+    v4: bool,
+    v5: bool,
+    v6: bool,
+    st: mlx.mlx_stream,
+) !GdnChunkOut {
+    const gqa_pair = wyGqaPairEnabled() and v6 and dv_split == 8 and nsg == 4 and hk > 0 and hv == 2 * hk;
+    const p2_reg_u = !gqa_pair and v6 and dv_split == 8 and nsg == 4 and wyP2RegUEnabled();
+    const dv8_smem = !gqa_pair and !p2_reg_u and v6 and dv_split == 8 and nsg == 4 and wyDv8SmemEnabled();
+    return dispatchStateOutSerialModeOpt(q_bf, k_bf, prep, ssm_in, batch, seq_len, hk, hv, dv_split, nsg, qk_chunk, has_ssm_init, st_dt, out_dtype, fast, v3, v4, v5, v6, gqa_pair, dv8_smem, p2_reg_u, st);
 }
 
 fn dispatchStateOutSerial(
@@ -1529,7 +1713,7 @@ const Par2aOut = struct {
     }
 };
 
-fn dispatchParPass2aDvMode(
+fn dispatchParPass2aDvSegMode(
     prep: PrepOutputs,
     k_bf: mlx.mlx_array,
     ssm_in: mlx.mlx_array,
@@ -1543,11 +1727,12 @@ fn dispatchParPass2aDvMode(
     has_ssm_init: bool,
     st_dt: mlx.mlx_dtype,
     v5: bool,
+    seg_dt_override: ?mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !Par2aOut {
     const par_g2 = (seg_g == 2);
     const kern = try getParPass2aKernelMode(par_g2, v5);
-    const seg_dt = if (par_g2) st_dt else resolveParSegDtype();
+    const seg_dt = if (par_g2) st_dt else (seg_dt_override orelse resolveParSegDtype());
     const cfg = try getPar2aConfig(.{
         .batch = batch,
         .n_chunks = n_chunks,
@@ -1577,6 +1762,25 @@ fn dispatchParPass2aDvMode(
         try mlx.check(mlx.mlx_vector_array_get(&out.m_seg, ov, 2));
     }
     return out;
+}
+
+fn dispatchParPass2aDvMode(
+    prep: PrepOutputs,
+    k_bf: mlx.mlx_array,
+    ssm_in: mlx.mlx_array,
+    batch: c_int,
+    n_chunks: c_int,
+    hk: c_int,
+    hv: c_int,
+    seg_g: c_int,
+    dv_split_override: ?c_int,
+    qk_chunk: bool,
+    has_ssm_init: bool,
+    st_dt: mlx.mlx_dtype,
+    v5: bool,
+    st: mlx.mlx_stream,
+) !Par2aOut {
+    return dispatchParPass2aDvSegMode(prep, k_bf, ssm_in, batch, n_chunks, hk, hv, seg_g, dv_split_override, qk_chunk, has_ssm_init, st_dt, v5, null, st);
 }
 
 fn dispatchParPass2aMode(
@@ -1628,7 +1832,7 @@ const Par2bOut = struct {
     }
 };
 
-fn dispatchParPass2b(
+fn dispatchParPass2bSegMode(
     h_b1: mlx.mlx_array,
     b_seg: mlx.mlx_array,
     m_seg: mlx.mlx_array,
@@ -1636,9 +1840,10 @@ fn dispatchParPass2b(
     hv: c_int,
     seg_g: c_int,
     st_dt: mlx.mlx_dtype,
+    seg_dt_override: ?mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !Par2bOut {
-    const seg_dt = resolveParSegDtype();
+    const seg_dt = seg_dt_override orelse resolveParSegDtype();
     const dv_split = resolvePar2bDvSplit();
     if (resolvePar2bTreeEnabled(seg_g)) {
         const tree_key = Par2bTreeCfgKey{
@@ -1727,6 +1932,19 @@ fn dispatchParPass2b(
     return .{ .h_bounds = h_bounds, .state_out = state_out };
 }
 
+fn dispatchParPass2b(
+    h_b1: mlx.mlx_array,
+    b_seg: mlx.mlx_array,
+    m_seg: mlx.mlx_array,
+    batch: c_int,
+    hv: c_int,
+    seg_g: c_int,
+    st_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !Par2bOut {
+    return dispatchParPass2bSegMode(h_b1, b_seg, m_seg, batch, hv, seg_g, st_dt, null, st);
+}
+
 fn dispatchParPass2cMode(
     q_bf: mlx.mlx_array,
     k_bf: mlx.mlx_array,
@@ -1754,7 +1972,9 @@ fn dispatchParPass2cMode(
     const par_g2 = (seg_g == 2);
     const tree_2b = !par_g2 and (p2b.hb_blk.ctx != null);
     const gqa_pair = wyGqaPairEnabled() and par_g2 and v6 and dv_split == 8 and hk > 0 and hv == 2 * hk;
-    const kern = try getParPass2cKernelMode(tree_2b, par_g2, fast or v5 or v6, v3, v4, v5, v6, gqa_pair);
+    const p2_reg_u = !gqa_pair and v6 and dv_split == 8 and wyP2RegUEnabled();
+    const dv8_smem = !gqa_pair and !p2_reg_u and v6 and dv_split == 8 and wyDv8SmemEnabled();
+    const kern = try getParPass2cKernelModeOpt(tree_2b, par_g2, fast or v5 or v6, v3, v4, v5, v6, gqa_pair, dv8_smem, p2_reg_u);
     const cfg = try getPar2cConfig(.{
         .batch = batch,
         .seq_len = seq_len,
@@ -1984,7 +2204,7 @@ fn finishQuantFromPrepMode(
 ) !NgqOut {
     const n_chunks = @divTrunc(seq_len + 63, 64);
     const allow_par_any = par_any or parAnyEnabled();
-    if (use_par and n_chunks >= 2) {
+    if (use_par and n_chunks >= 2 and (seg_g_override != null or wyHSplit2Mode() == 0)) {
         const seg_g = resolveParSegGForMode(n_chunks, seg_g_override, allow_par_any);
         const seg_ok = (seg_g == 2 and (allow_par_any or @rem(n_chunks, 2) == 0)) or
             (seg_g == 4 and ((allow_par_any and n_chunks >= 4) or (n_chunks >= 16 and @rem(n_chunks, 4) == 0))) or
@@ -2060,7 +2280,7 @@ fn finishFromPrepMode(
 ) !GdnChunkOut {
     const n_chunks = @divTrunc(seq_len + 63, 64);
     const allow_par_any = par_any or parAnyEnabled();
-    if (use_par and n_chunks >= 2) {
+    if (use_par and n_chunks >= 2 and (seg_g_override != null or wyHSplit2Mode() == 0)) {
         const seg_g = resolveParSegGForMode(n_chunks, seg_g_override, allow_par_any);
         const seg_ok = (seg_g == 2 and (allow_par_any or @rem(n_chunks, 2) == 0)) or
             (seg_g == 4 and ((allow_par_any and n_chunks >= 4) or (n_chunks >= 16 and @rem(n_chunks, 4) == 0))) or
@@ -2287,15 +2507,6 @@ fn validatePreworkArgsMode(args: WyPreworkArgs, allow_tail: bool, st: mlx.mlx_st
         if (!((ssh.len == 1 and ssh[0] == 1) or (ssh.len == 4 and ssh[0] == batch and ssh[1] == args.hv and ssh[2] == 128 and ssh[3] == 128))) return null;
     }
     return .{ .batch = batch, .seq_len = seq_len, .in_dt = in_dt, .st_dt = st_dt };
-}
-
-fn validatePreworkArgs(args: WyPreworkArgs, st: mlx.mlx_stream) ?struct {
-    batch: c_int,
-    seq_len: c_int,
-    in_dt: mlx.mlx_dtype,
-    st_dt: mlx.mlx_dtype,
-} {
-    return validatePreworkArgsMode(args, wyTailEnabled(), st);
 }
 
 fn gdnChunkWyPreworkPrefillMode(args: WyPreworkArgs, allow_tail: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, step2_nax: bool, dv_override: ?c_int, nsg_override: ?c_int, st: mlx.mlx_stream) !?WyPreworkOut {
@@ -5017,4 +5228,963 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             });
         }
     }
+}
+
+/// GPU parity test for Wave 4Z-A GDN WY optimizations:
+///   1) `TNX_GDN_WY_P1_SMEM_QK=1` vs baseline (`cos >= 0.99999` + 2x bit-exact repeat) at S=128 and S=1340.
+///   2) `TNX_GDN_WY_P2_REG_U=1` vs `WY_DV8_SMEM=1` (0-ULP bit-exact + 2x repeat) at S=128 and S=1340.
+pub fn runWave4zGdnParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const batch: c_int = 1;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const hk_u: usize = @intCast(hk);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+    const conv_dim: c_int = hk * dk * 2 + hv * dv;
+    const conv_dim_u: usize = @intCast(conv_dim);
+    const qkv_stride: c_int = conv_dim + hv * dv;
+    const qkv_stride_u: usize = @intCast(qkv_stride);
+
+    const readF32 = struct {
+        fn run(a: std.mem.Allocator, arr: mlx.mlx_array, count: usize, s: mlx.mlx_stream) ![]f32 {
+            var f_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f_arr);
+            try mlx.check(mlx.mlx_astype(&f_arr, arr, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(f_arr));
+            const ptr = mlx.mlx_array_data_float32(f_arr) orelse return error.ParityTestFailed;
+            return try a.dupe(f32, ptr[0..count]);
+        }
+    }.run;
+
+    const calcCos = struct {
+        fn run(got: []const f32, ref: []const f32) struct { cos: f64, max_abs: f64, all_finite: bool } {
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var max_abs: f64 = 0.0;
+            var all_finite: bool = true;
+            for (got, ref) |gv, rv| {
+                if (!std.math.isFinite(gv) or !std.math.isFinite(rv)) all_finite = false;
+                const gf: f64 = gv;
+                const rf: f64 = rv;
+                dot += gf * rf;
+                na += gf * gf;
+                nb += rf * rf;
+                const d = @abs(gf - rf);
+                if (d > max_abs) max_abs = d;
+            }
+            return .{
+                .cos = if (all_finite) dot / (@sqrt(na * nb) + 1e-30) else 0.0,
+                .max_abs = max_abs,
+                .all_finite = all_finite,
+            };
+        }
+    }.run;
+
+    const expectBf16Bits = struct {
+        fn run(cand: mlx.mlx_array, ref: mlx.mlx_array, count: usize, label: []const u8) !void {
+            const ev = mlx.mlx_vector_array_new_data(&.{ cand, ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const cp = mlx.mlx_array_data_bfloat16(cand) orelse return error.ParityTestFailed;
+            const rp = mlx.mlx_array_data_bfloat16(ref) orelse return error.ParityTestFailed;
+            for (0..count) |idx| {
+                const cv: u16 = cp[idx];
+                const rv: u16 = rp[idx];
+                if (cv != rv) {
+                    std.debug.print("gpu-nax gdn_chunk wave4z 0-ULP bf16 mismatch ({s}) idx={d}: got=0x{x:0>4} ref=0x{x:0>4}\n", .{ label, idx, cv, rv });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }.run;
+
+    const expectF32Bits = struct {
+        fn run(cand: mlx.mlx_array, ref: mlx.mlx_array, count: usize, label: []const u8) !void {
+            const ev = mlx.mlx_vector_array_new_data(&.{ cand, ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const cp = mlx.mlx_array_data_float32(cand) orelse return error.ParityTestFailed;
+            const rp = mlx.mlx_array_data_float32(ref) orelse return error.ParityTestFailed;
+            for (0..count) |idx| {
+                const cb: u32 = @bitCast(cp[idx]);
+                const rb: u32 = @bitCast(rp[idx]);
+                if (cb != rb) {
+                    std.debug.print("gpu-nax gdn_chunk wave4z 0-ULP f32 mismatch ({s}) idx={d}: got=0x{x:0>8} ref=0x{x:0>8}\n", .{ label, idx, cb, rb });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }.run;
+
+    for ([_]c_int{ 128, 1340 }) |seq_len| {
+        const s_u: usize = @intCast(seq_len);
+        const n_chunks: usize = @intCast(@divTrunc(seq_len + 63, 64));
+        const qkv_raw = try alloc.alloc(u16, s_u * qkv_stride_u);
+        defer alloc.free(qkv_raw);
+        const ab_raw = try alloc.alloc(u16, s_u * hv_u * 2);
+        defer alloc.free(ab_raw);
+        const cs_raw = try alloc.alloc(u16, 3 * conv_dim_u);
+        defer alloc.free(cs_raw);
+        const cw_raw = try alloc.alloc(u16, conv_dim_u * 4);
+        defer alloc.free(cw_raw);
+        const al_raw = try alloc.alloc(f32, hv_u);
+        defer alloc.free(al_raw);
+        const dt_raw = try alloc.alloc(u16, hv_u);
+        defer alloc.free(dt_raw);
+        const ssm_raw = try alloc.alloc(u16, hv_u * dv_u * dk_u);
+        defer alloc.free(ssm_raw);
+
+        var prng = std.Random.DefaultPrng.init(0x4A2E_0000 + s_u);
+        const rnd = prng.random();
+        for (qkv_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.35);
+        for (ab_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.45);
+        for (cs_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+        for (cw_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.25);
+        for (al_raw) |*p| p.* = -1.0 + 0.4 * rnd.floatNorm(f32);
+        for (dt_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.3);
+        for (ssm_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.15);
+
+        const qkv_arr = mlx.mlx_array_new_data(qkv_raw.ptr, &[_]c_int{ batch, seq_len, qkv_stride }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(qkv_arr);
+        const ab_arr = mlx.mlx_array_new_data(ab_raw.ptr, &[_]c_int{ batch, seq_len, hv * 2 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(ab_arr);
+        const cs_arr = mlx.mlx_array_new_data(cs_raw.ptr, &[_]c_int{ batch, 3, conv_dim }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(cs_arr);
+        const cw_arr = mlx.mlx_array_new_data(cw_raw.ptr, &[_]c_int{ conv_dim, 4, 1 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(cw_arr);
+        const al_arr = mlx.mlx_array_new_data(al_raw.ptr, &[_]c_int{hv}, 1, .float32);
+        defer _ = mlx.mlx_array_free(al_arr);
+        const dt_arr = mlx.mlx_array_new_data(dt_raw.ptr, &[_]c_int{hv}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(dt_arr);
+        const ssm_arr = mlx.mlx_array_new_data(ssm_raw.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(ssm_arr);
+        const qs_val = host.bf16Bits(1.0 / 128.0);
+        const ks_val = host.bf16Bits(1.0 / @sqrt(128.0));
+        const qs_arr = mlx.mlx_array_new_data(&qs_val, &[_]c_int{}, 0, .bfloat16);
+        defer _ = mlx.mlx_array_free(qs_arr);
+        const ks_arr = mlx.mlx_array_new_data(&ks_val, &[_]c_int{}, 0, .bfloat16);
+        defer _ = mlx.mlx_array_free(ks_arr);
+
+        const pw_args = WyPreworkArgs{
+            .qkv = qkv_arr,
+            .qkv_off = 0,
+            .qkv_stride = qkv_stride,
+            .a = ab_arr,
+            .a_off = 0,
+            .a_stride = hv * 2,
+            .b = ab_arr,
+            .b_off = hv,
+            .b_stride = hv * 2,
+            .A_log = al_arr,
+            .dt_bias = dt_arr,
+            .conv_state = cs_arr,
+            .conv_w = cw_arr,
+            .q_scale = qs_arr,
+            .k_scale = ks_arr,
+            .qk_eps = 1e-6,
+            .ssm_in = ssm_arr,
+            .hk = hk,
+            .hv = hv,
+            .out_dtype = .bfloat16,
+        };
+
+        // 1) WY_P1_SMEM_QK=1 vs baseline (cos >= 0.99999 + 2x bit-exact repeat)
+        var base_pw = try dispatchPrepPreworkFusedModeOpt(pw_args, batch, seq_len, .bfloat16, true, false, false, false, true, false, false, st);
+        defer base_pw.deinit();
+        var smem_pw0 = try dispatchPrepPreworkFusedModeOpt(pw_args, batch, seq_len, .bfloat16, true, false, false, false, true, false, true, st);
+        defer smem_pw0.deinit();
+        var smem_pw1 = try dispatchPrepPreworkFusedModeOpt(pw_args, batch, seq_len, .bfloat16, true, false, false, false, true, false, true, st);
+        defer smem_pw1.deinit();
+
+        const wu_cnt = hv_u * n_chunks * 64 * 128;
+        const a_cnt = hv_u * n_chunks * 64 * 64;
+        const gc_cnt = hv_u * n_chunks * 64;
+        const qk_cnt = n_chunks * 64 * hk_u * 128;
+        const cs_cnt = 3 * conv_dim_u;
+
+        const checkCosPair = struct {
+            fn run(ra: std.mem.Allocator, cand: mlx.mlx_array, ref: mlx.mlx_array, count: usize, s: mlx.mlx_stream, tag: []const u8) !f64 {
+                const cf = try readF32(ra, cand, count, s);
+                defer ra.free(cf);
+                const rf = try readF32(ra, ref, count, s);
+                defer ra.free(rf);
+                const m = calcCos(cf, rf);
+                if (!m.all_finite or m.cos < 0.99999) {
+                    std.debug.print("gpu-nax gdn_chunk wave4z P1_SMEM_QK cos fail ({s}): cos={d:.7} max_abs={e:.3} finite={any}\n", .{ tag, m.cos, m.max_abs, m.all_finite });
+                    return error.ParityTestFailed;
+                }
+                return m.cos;
+            }
+        }.run;
+
+        const cos_w = try checkCosPair(alloc, smem_pw0.prep.w, base_pw.prep.w, wu_cnt, st, "w");
+        const cos_u = try checkCosPair(alloc, smem_pw0.prep.u, base_pw.prep.u, wu_cnt, st, "u");
+        const cos_a = try checkCosPair(alloc, smem_pw0.prep.a, base_pw.prep.a, a_cnt, st, "a");
+        const cos_gc = try checkCosPair(alloc, smem_pw0.prep.g_cum, base_pw.prep.g_cum, gc_cnt, st, "g_cum");
+        try expectBf16Bits(smem_pw0.q_bf, base_pw.q_bf, qk_cnt, "p1_smem_qk q_bf vs base");
+        try expectBf16Bits(smem_pw0.k_bf, base_pw.k_bf, qk_cnt, "p1_smem_qk k_bf vs base");
+        try expectBf16Bits(smem_pw0.conv_state, base_pw.conv_state, cs_cnt, "p1_smem_qk conv_state vs base");
+
+        // 2x bit-exact repeat on P1_SMEM_QK
+        try expectBf16Bits(smem_pw0.prep.w, smem_pw1.prep.w, wu_cnt, "p1_smem_qk repeat w");
+        try expectBf16Bits(smem_pw0.prep.u, smem_pw1.prep.u, wu_cnt, "p1_smem_qk repeat u");
+        try expectBf16Bits(smem_pw0.prep.a, smem_pw1.prep.a, a_cnt, "p1_smem_qk repeat a");
+        try expectF32Bits(smem_pw0.prep.g_cum, smem_pw1.prep.g_cum, gc_cnt, "p1_smem_qk repeat g_cum");
+        try expectBf16Bits(smem_pw0.q_bf, smem_pw1.q_bf, qk_cnt, "p1_smem_qk repeat q_bf");
+        try expectBf16Bits(smem_pw0.k_bf, smem_pw1.k_bf, qk_cnt, "p1_smem_qk repeat k_bf");
+        try expectBf16Bits(smem_pw0.conv_state, smem_pw1.conv_state, cs_cnt, "p1_smem_qk repeat conv_state");
+
+        // End-to-end WY_KERNEL=2 cos check for P1_SMEM_QK vs baseline
+        var base_so_p1 = try dispatchStateOutSerialModeOpt(base_pw.q_bf, base_pw.k_bf, base_pw.prep, ssm_arr, batch, seq_len, hk, hv, 8, 4, base_pw.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, true, false, true, false, st);
+        defer base_so_p1.deinit();
+        var smem_so_p1 = try dispatchStateOutSerialModeOpt(smem_pw0.q_bf, smem_pw0.k_bf, smem_pw0.prep, ssm_arr, batch, seq_len, hk, hv, 8, 4, smem_pw0.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, true, false, true, false, st);
+        defer smem_so_p1.deinit();
+        const y_cnt = s_u * hv_u * dv_u;
+        const st_cnt = hv_u * dv_u * dk_u;
+        const cos_y_p1 = try checkCosPair(alloc, smem_so_p1.y, base_so_p1.y, y_cnt, st, "e2e_y");
+        const cos_s_p1 = try checkCosPair(alloc, smem_so_p1.ssm_state, base_so_p1.ssm_state, st_cnt, st, "e2e_state");
+
+        // 2) WY_P2_REG_U=1 vs WY_DV8_SMEM=1 (0-ULP bit-exact + 2x repeat)
+        var reg_so0 = try dispatchStateOutSerialModeOpt(base_pw.q_bf, base_pw.k_bf, base_pw.prep, ssm_arr, batch, seq_len, hk, hv, 8, 4, base_pw.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, true, false, false, true, st);
+        defer reg_so0.deinit();
+        var reg_so1 = try dispatchStateOutSerialModeOpt(base_pw.q_bf, base_pw.k_bf, base_pw.prep, ssm_arr, batch, seq_len, hk, hv, 8, 4, base_pw.qk_chunk, true, .bfloat16, .bfloat16, true, false, false, false, true, false, false, true, st);
+        defer reg_so1.deinit();
+
+        try expectBf16Bits(reg_so0.y, base_so_p1.y, y_cnt, "p2_reg_u vs dv8_smem y");
+        try expectBf16Bits(reg_so0.ssm_state, base_so_p1.ssm_state, st_cnt, "p2_reg_u vs dv8_smem state");
+        try expectBf16Bits(reg_so0.y, reg_so1.y, y_cnt, "p2_reg_u repeat y");
+        try expectBf16Bits(reg_so0.ssm_state, reg_so1.ssm_state, st_cnt, "p2_reg_u repeat state");
+
+        const reg_y_f = try readF32(alloc, reg_so0.y, y_cnt, st);
+        defer alloc.free(reg_y_f);
+        const reg_s_f = try readF32(alloc, reg_so0.ssm_state, st_cnt, st);
+        defer alloc.free(reg_s_f);
+        for (reg_y_f) |v| {
+            if (!std.math.isFinite(v)) return error.ParityTestFailed;
+        }
+        for (reg_s_f) |v| {
+            if (!std.math.isFinite(v)) return error.ParityTestFailed;
+        }
+
+        std.debug.print(
+            "gpu-nax gdn_chunk wave4z S={d}: p1_smem_qk(cos_w={d:.7} cos_u={d:.7} cos_a={d:.7} cos_gc={d:.7} cos_y={d:.7} cos_s={d:.7} 2x=exact) p2_reg_u(vs_dv8_smem=0ulp 2x=exact) -> PASS\n",
+            .{ seq_len, cos_w, cos_u, cos_a, cos_gc, cos_y_p1, cos_s_p1 },
+        );
+    }
+}
+
+/// Wave 5D accuracy audit for `WY_H_SPLIT2` (`0` = current BF16 state trunc + fast::exp2 vs `1` = two-term H split + exact exp vs `2` = +vn_dec split)
+/// at Qwen4 `S=8,192` (`128` chunks, `hk=16, hv=32, dk=128, dv=128`) against an exact `f64` chunkwise reference on `hv=0`.
+pub fn runWave5dGdnAccuracyAudit(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const batch: c_int = 1;
+    const seq_len: c_int = 8192;
+    const s_u: usize = 8192;
+    const n_chunks: usize = 128;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const hk_u: usize = 16;
+    const hv_u: usize = 32;
+    const dk_u: usize = 128;
+    const dv_u: usize = 128;
+
+    const q_raw = try alloc.alloc(u16, s_u * hk_u * dk_u);
+    defer alloc.free(q_raw);
+    const k_raw = try alloc.alloc(u16, s_u * hk_u * dk_u);
+    defer alloc.free(k_raw);
+    const v_raw = try alloc.alloc(u16, s_u * hv_u * dv_u);
+    defer alloc.free(v_raw);
+    const g_raw = try alloc.alloc(u16, s_u * hv_u);
+    defer alloc.free(g_raw);
+    const b_raw = try alloc.alloc(u16, s_u * hv_u);
+    defer alloc.free(b_raw);
+
+    var prng = std.Random.DefaultPrng.init(0x5D_6D41_8192);
+    const rnd = prng.random();
+    const inv_rms_norm: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+    for (0..s_u * hk_u) |row| {
+        const base = row * dk_u;
+        var sq_q: f32 = 0.0;
+        var sq_k: f32 = 0.0;
+        for (0..dk_u) |d| {
+            const qv = rnd.floatNorm(f32);
+            const kv = rnd.floatNorm(f32);
+            sq_q += qv * qv;
+            sq_k += kv * kv;
+            q_raw[base + d] = host.bf16Bits(qv);
+            k_raw[base + d] = host.bf16Bits(kv);
+        }
+        const iq = 1.0 / @sqrt(sq_q + 1e-6);
+        const ik = 1.0 / @sqrt(sq_k + 1e-6);
+        for (0..dk_u) |d| {
+            q_raw[base + d] = host.bf16Bits(host.bf16Value(q_raw[base + d]) * iq * inv_rms_norm * 4.0);
+            k_raw[base + d] = host.bf16Bits(host.bf16Value(k_raw[base + d]) * ik);
+        }
+    }
+    for (v_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.5);
+    for (g_raw) |*p| p.* = host.bf16Bits(0.95 + rnd.float(f32) * 0.049);
+    for (b_raw) |*p| p.* = host.bf16Bits(0.05 + rnd.float(f32) * 0.35);
+
+    const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ batch, seq_len, hk, 128 }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(q_arr);
+    const k_arr = mlx.mlx_array_new_data(k_raw.ptr, &[_]c_int{ batch, seq_len, hk, 128 }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(k_arr);
+    const v_arr = mlx.mlx_array_new_data(v_raw.ptr, &[_]c_int{ batch, seq_len, hv, 128 }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(v_arr);
+    const g_arr = mlx.mlx_array_new_data(g_raw.ptr, &[_]c_int{ batch, seq_len, hv }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(g_arr);
+    const b_arr = mlx.mlx_array_new_data(b_raw.ptr, &[_]c_int{ batch, seq_len, hv }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(b_arr);
+
+    var ssm_zero = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_zero);
+    try mlx.check(mlx.mlx_zeros(&ssm_zero, &[_]c_int{ batch, hv, 128, 128 }, 4, .float32, st));
+    try mlx.check(mlx.mlx_array_eval(ssm_zero));
+
+    var prep = try dispatchPrepFusedMode(q_arr, k_arr, v_arr, g_arr, b_arr, batch, seq_len, hk, hv, .bfloat16, .bfloat16, .bfloat16, true, false, false, true, false, st);
+    defer prep.deinit();
+    const pev = mlx.mlx_vector_array_new_data(&.{ prep.w, prep.u, prep.a, prep.g_cum }, 4);
+    defer _ = mlx.mlx_vector_array_free(pev);
+    try mlx.check(mlx.mlx_eval(pev));
+
+    const w_ptr = mlx.mlx_array_data_bfloat16(prep.w) orelse return error.ParityTestFailed;
+    const u_ptr = mlx.mlx_array_data_bfloat16(prep.u) orelse return error.ParityTestFailed;
+    const a_ptr = mlx.mlx_array_data_bfloat16(prep.a) orelse return error.ParityTestFailed;
+    const gc_ptr = mlx.mlx_array_data_float32(prep.g_cum) orelse return error.ParityTestFailed;
+
+    // Exact f64 reference for hv=0 across all 128 chunks
+    const ref_y0 = try alloc.alloc(f64, s_u * dv_u);
+    defer alloc.free(ref_y0);
+    const ref_h0 = try alloc.alloc(f64, dv_u * dk_u);
+    defer alloc.free(ref_h0);
+    @memset(ref_h0, 0.0);
+    const wh_buf = try alloc.alloc(f64, 64 * dv_u);
+    defer alloc.free(wh_buf);
+    const qh_buf = try alloc.alloc(f64, 64 * dv_u);
+    defer alloc.free(qh_buf);
+    const vn_buf = try alloc.alloc(f64, 64 * dv_u);
+    defer alloc.free(vn_buf);
+    const vn_dec_buf = try alloc.alloc(f64, 64 * dv_u);
+    defer alloc.free(vn_dec_buf);
+
+    for (0..n_chunks) |c| {
+        const wu_base = c * 64 * 128;
+        const a_base = c * 64 * 64;
+        const gc_base = c * 64;
+        const gc_last: f64 = gc_ptr[gc_base + 63];
+        const decay_last = @exp(gc_last);
+        for (0..64) |r| {
+            const w_row = w_ptr[wu_base + r * 128 ..][0..128];
+            const q_row = q_raw[(c * 64 + r) * hk_u * 128 ..][0..128];
+            const eg = @exp(@as(f64, gc_ptr[gc_base + r]));
+            const dec = @exp(gc_last - @as(f64, gc_ptr[gc_base + r]));
+            for (0..dv_u) |d| {
+                const h_row = ref_h0[d * 128 ..][0..128];
+                var swh: f64 = 0.0;
+                var sqh: f64 = 0.0;
+                for (0..128) |k_i| {
+                    const hv_val = h_row[k_i];
+                    swh += @as(f64, host.bf16Value(w_row[k_i])) * hv_val;
+                    sqh += @as(f64, host.bf16Value(q_row[k_i])) * hv_val;
+                }
+                wh_buf[r * dv_u + d] = swh;
+                qh_buf[r * dv_u + d] = sqh * eg;
+                const vn = @as(f64, host.bf16Value(u_ptr[wu_base + r * 128 + d])) - swh;
+                vn_buf[r * dv_u + d] = vn;
+                vn_dec_buf[r * dv_u + d] = vn * dec;
+            }
+        }
+        for (0..64) |r| {
+            const y_row = ref_y0[(c * 64 + r) * dv_u ..][0..dv_u];
+            const a_row = a_ptr[a_base + r * 64 ..][0..64];
+            for (0..dv_u) |d| {
+                var acc: f64 = qh_buf[r * dv_u + d];
+                for (0..64) |j| {
+                    acc += @as(f64, host.bf16Value(a_row[j])) * vn_buf[j * dv_u + d];
+                }
+                y_row[d] = acc;
+            }
+        }
+        for (0..dv_u) |d| {
+            const h_row = ref_h0[d * 128 ..][0..128];
+            for (0..128) |k_i| {
+                var acc: f64 = h_row[k_i] * decay_last;
+                for (0..64) |r| {
+                    const kv: f64 = host.bf16Value(k_raw[(c * 64 + r) * hk_u * 128 + k_i]);
+                    acc += vn_dec_buf[r * dv_u + d] * kv;
+                }
+                h_row[k_i] = acc;
+            }
+        }
+    }
+
+    const ModeStats = struct { cos_st: f64, rmse_st: f64, cos_yt: f64, rmse_yt: f64 };
+    var stats: [4]ModeStats = undefined;
+
+    for ([_]c_int{ 0, 1, 2, 3 }) |hs| {
+        const hs_idx: usize = @intCast(hs);
+        var out0 = try dispatchStateOutSerialModeOptSplit(q_arr, k_arr, prep, ssm_zero, batch, seq_len, hk, hv, 8, 4, false, false, .float32, .bfloat16, true, false, false, false, true, false, true, false, hs, st);
+        defer out0.deinit();
+        var out1 = try dispatchStateOutSerialModeOptSplit(q_arr, k_arr, prep, ssm_zero, batch, seq_len, hk, hv, 8, 4, false, false, .float32, .bfloat16, true, false, false, false, true, false, true, false, hs, st);
+        defer out1.deinit();
+        const oev0 = mlx.mlx_vector_array_new_data(&.{ out0.y, out0.ssm_state }, 2);
+        defer _ = mlx.mlx_vector_array_free(oev0);
+        try mlx.check(mlx.mlx_eval(oev0));
+        const oev1 = mlx.mlx_vector_array_new_data(&.{ out1.y, out1.ssm_state }, 2);
+        defer _ = mlx.mlx_vector_array_free(oev1);
+        try mlx.check(mlx.mlx_eval(oev1));
+
+        const y0_ptr = mlx.mlx_array_data_bfloat16(out0.y) orelse return error.ParityTestFailed;
+        const y1_ptr = mlx.mlx_array_data_bfloat16(out1.y) orelse return error.ParityTestFailed;
+        const s0_ptr = mlx.mlx_array_data_float32(out0.ssm_state) orelse return error.ParityTestFailed;
+        const s1_ptr = mlx.mlx_array_data_float32(out1.ssm_state) orelse return error.ParityTestFailed;
+
+        // Full 32-head repeatability
+        const y_tot = s_u * hv_u * dv_u;
+        const s_tot = hv_u * dv_u * dk_u;
+        for (0..y_tot) |idx| {
+            if (y0_ptr[idx] != y1_ptr[idx]) return error.ParityTestFailed;
+        }
+        for (0..s_tot) |idx| {
+            if (@as(u32, @bitCast(s0_ptr[idx])) != @as(u32, @bitCast(s1_ptr[idx]))) return error.ParityTestFailed;
+        }
+
+        // Accuracy on hv=0
+        var dot_st: f64 = 0.0;
+        var na_st: f64 = 0.0;
+        var nb_st: f64 = 0.0;
+        var sqe_st: f64 = 0.0;
+        var max_st: f64 = 0.0;
+        for (0..dv_u * dk_u) |idx| {
+            const g: f64 = s0_ptr[idx];
+            const r: f64 = ref_h0[idx];
+            dot_st += g * r;
+            na_st += g * g;
+            nb_st += r * r;
+            const d = g - r;
+            sqe_st += d * d;
+            if (@abs(d) > max_st) max_st = @abs(d);
+        }
+        const cos_st = dot_st / (@sqrt(na_st * nb_st) + 1e-30);
+        const rmse_st = @sqrt(sqe_st / @as(f64, dv_u * dk_u));
+
+        // Tail chunk (last 512 tokens) y for hv=0
+        const tail_start: usize = s_u - 512;
+        var dot_yt: f64 = 0.0;
+        var na_yt: f64 = 0.0;
+        var nb_yt: f64 = 0.0;
+        var sqe_yt: f64 = 0.0;
+        var max_yt: f64 = 0.0;
+        for (tail_start..s_u) |t_i| {
+            for (0..dv_u) |d| {
+                const g: f64 = host.bf16Value(y0_ptr[(t_i * hv_u + 0) * dv_u + d]);
+                const r: f64 = ref_y0[t_i * dv_u + d];
+                dot_yt += g * r;
+                na_yt += g * g;
+                nb_yt += r * r;
+                const df = g - r;
+                sqe_yt += df * df;
+                if (@abs(df) > max_yt) max_yt = @abs(df);
+            }
+        }
+        const cos_yt = dot_yt / (@sqrt(na_yt * nb_yt) + 1e-30);
+        const rmse_yt = @sqrt(sqe_yt / @as(f64, 512 * dv_u));
+
+        // Time 30 layers equivalent (5 iters x 6 calls batched, take min of 3 trials)
+        const monoNs = struct {
+            fn now() i64 {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &ts);
+                return @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+            }
+        }.now;
+        var min_ms: f64 = 1e9;
+        for (0..3) |_| {
+            var outs: [6]GdnChunkOut = undefined;
+            var ev_a: [12]mlx.mlx_array = undefined;
+            const t0 = monoNs();
+            for (0..6) |ti| {
+                outs[ti] = try dispatchStateOutSerialModeOptSplit(q_arr, k_arr, prep, ssm_zero, batch, seq_len, hk, hv, 8, 4, false, false, .float32, .bfloat16, true, false, false, false, true, false, true, false, hs, st);
+                ev_a[ti * 2] = outs[ti].y;
+                ev_a[ti * 2 + 1] = outs[ti].ssm_state;
+            }
+            const tev = mlx.mlx_vector_array_new_data(&ev_a, 12);
+            defer _ = mlx.mlx_vector_array_free(tev);
+            try mlx.check(mlx.mlx_eval(tev));
+            const dt_ms = @as(f64, @floatFromInt(monoNs() - t0)) / 1e6;
+            for (&outs) |*o| o.deinit();
+            const equiv30 = dt_ms * 5.0; // 6 * 5 = 30 GDN layers
+            if (equiv30 < min_ms) min_ms = equiv30;
+        }
+
+        stats[hs_idx] = .{ .cos_st = cos_st, .rmse_st = rmse_st, .cos_yt = cos_yt, .rmse_yt = rmse_yt };
+        std.debug.print(
+            "  [w5d-gdn S=8192 WY_H_SPLIT2={d}] st(cos={d:.7} rmse={e:.3} max={e:.3}) y_tail(cos={d:.7} rmse={e:.3} max={e:.3}) 30L_ms={d:.2} repeat=exact\n",
+            .{ hs, cos_st, rmse_st, max_st, cos_yt, rmse_yt, max_yt, min_ms },
+        );
+    }
+
+    for ([_]usize{ 1, 2, 3 }) |hs_i| {
+        if (stats[hs_i].cos_st < 0.9999 or stats[hs_i].cos_yt < 0.9999) {
+            std.debug.print("gpu-nax gdn_chunk w5d audit: WY_H_SPLIT2={d} cosine below 0.9999!\n", .{hs_i});
+            return error.ParityTestFailed;
+        }
+    }
+}
+
+/// GPU parity test for bugfixes #3, #4, and #5:
+///   a) `PAR_ANY` (`SEG_G=4` at `DV_SPLIT=8` and `SEG_G=8` at `DV_SPLIT=16`, tail `S=512,576,1024`) with `seg_dt=.float32` vs serial `f32` baseline (`cos >= 0.999999`).
+///   b) `WY_V4=1` at `DV_SPLIT=2,4,8` (serial) and `DV_SPLIT=4,8` (parallel `SEG_G=2,4`) vs baseline + 2x bit-exact repeat.
+///   c) `NGQ_FAST=1` parity on `epilogue` (`S=512`, `cos >= 0.99999` vs `NGQ_FAST=0`, 0-ULP repeat).
+pub fn runBugfixGdnParity(st: mlx.mlx_stream) !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const batch: c_int = 1;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const hk_u: usize = @intCast(hk);
+    const hv_u: usize = @intCast(hv);
+    const dk_u: usize = @intCast(dk);
+    const dv_u: usize = @intCast(dv);
+
+    const readF32 = struct {
+        fn run(a: std.mem.Allocator, arr: mlx.mlx_array, count: usize, s: mlx.mlx_stream) ![]f32 {
+            var f_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f_arr);
+            try mlx.check(mlx.mlx_astype(&f_arr, arr, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(f_arr));
+            const ptr = mlx.mlx_array_data_float32(f_arr) orelse return error.ParityTestFailed;
+            return try a.dupe(f32, ptr[0..count]);
+        }
+    }.run;
+
+    const calcCos = struct {
+        fn run(got: []const f32, ref: []const f32) struct { cos: f64, max_abs: f64, all_finite: bool } {
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var max_abs: f64 = 0.0;
+            var all_finite: bool = true;
+            for (got, ref) |gv, rv| {
+                if (!std.math.isFinite(gv) or !std.math.isFinite(rv)) all_finite = false;
+                const gf: f64 = gv;
+                const rf: f64 = rv;
+                dot += gf * rf;
+                na += gf * gf;
+                nb += rf * rf;
+                const d = @abs(gf - rf);
+                if (d > max_abs) max_abs = d;
+            }
+            return .{
+                .cos = if (all_finite) dot / (@sqrt(na * nb) + 1e-30) else 0.0,
+                .max_abs = max_abs,
+                .all_finite = all_finite,
+            };
+        }
+    }.run;
+
+    const expectBf16Bits = struct {
+        fn run(cand: mlx.mlx_array, ref: mlx.mlx_array, count: usize, label: []const u8) !void {
+            const ev = mlx.mlx_vector_array_new_data(&.{ cand, ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const cp = mlx.mlx_array_data_bfloat16(cand) orelse return error.ParityTestFailed;
+            const rp = mlx.mlx_array_data_bfloat16(ref) orelse return error.ParityTestFailed;
+            for (0..count) |idx| {
+                if (cp[idx] != rp[idx]) {
+                    std.debug.print("gpu-nax gdn_chunk bugfix 0-ULP bf16 mismatch ({s}) idx={d}: got=0x{x:0>4} ref=0x{x:0>4}\n", .{ label, idx, cp[idx], rp[idx] });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }.run;
+
+    const expectF32Bits = struct {
+        fn run(cand: mlx.mlx_array, ref: mlx.mlx_array, count: usize, label: []const u8) !void {
+            const ev = mlx.mlx_vector_array_new_data(&.{ cand, ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const cp = mlx.mlx_array_data_float32(cand) orelse return error.ParityTestFailed;
+            const rp = mlx.mlx_array_data_float32(ref) orelse return error.ParityTestFailed;
+            for (0..count) |idx| {
+                const cb: u32 = @bitCast(cp[idx]);
+                const rb: u32 = @bitCast(rp[idx]);
+                if (cb != rb) {
+                    std.debug.print("gpu-nax gdn_chunk bugfix 0-ULP f32 mismatch ({s}) idx={d}: got=0x{x:0>8} ref=0x{x:0>8}\n", .{ label, idx, cb, rb });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }.run;
+
+    // a) PAR_ANY (SEG_G=4 DV_SPLIT=8 and SEG_G=8 DV_SPLIT=16, tail S=512/576/1024) with f32 segment state vs serial f32 baseline
+    // b) WY_V4=1 at DV_SPLIT=2,4,8 (serial) and DV_SPLIT=4,8 (parallel SEG_G=2,4)
+    for ([_]c_int{ 512, 576, 1024 }) |seq_len| {
+        const s_u: usize = @intCast(seq_len);
+        const n_chunks = @divExact(seq_len, 64);
+        const y_cnt = s_u * hv_u * dv_u;
+        const st_cnt = hv_u * dv_u * dk_u;
+
+        const q_raw = try alloc.alloc(u16, s_u * hk_u * dk_u);
+        defer alloc.free(q_raw);
+        const k_raw = try alloc.alloc(u16, s_u * hk_u * dk_u);
+        defer alloc.free(k_raw);
+        const v_raw = try alloc.alloc(u16, s_u * hv_u * dv_u);
+        defer alloc.free(v_raw);
+        const g_raw = try alloc.alloc(u16, s_u * hv_u);
+        defer alloc.free(g_raw);
+        const beta_raw = try alloc.alloc(u16, s_u * hv_u);
+        defer alloc.free(beta_raw);
+        const ssm_f32 = try alloc.alloc(f32, st_cnt);
+        defer alloc.free(ssm_f32);
+        const ssm_bf = try alloc.alloc(u16, st_cnt);
+        defer alloc.free(ssm_bf);
+
+        var prng = std.Random.DefaultPrng.init(0xB09F_1000 + s_u);
+        const rnd = prng.random();
+        const qk_sc: f32 = 1.0 / @sqrt(128.0);
+        for (q_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * qk_sc);
+        for (k_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * qk_sc);
+        for (v_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.4);
+        for (g_raw) |*p| p.* = host.bf16Bits(0.55 + 0.43 * rnd.float(f32));
+        for (beta_raw) |*p| p.* = host.bf16Bits(0.1 + 0.8 * rnd.float(f32));
+        for (ssm_f32, ssm_bf) |*pf, *pb| {
+            const b = host.bf16Bits(rnd.floatNorm(f32) * 0.2);
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+
+        const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ batch, seq_len, hk, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(q_arr);
+        const k_arr = mlx.mlx_array_new_data(k_raw.ptr, &[_]c_int{ batch, seq_len, hk, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(k_arr);
+        const v_arr = mlx.mlx_array_new_data(v_raw.ptr, &[_]c_int{ batch, seq_len, hv, dv }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const g_arr = mlx.mlx_array_new_data(g_raw.ptr, &[_]c_int{ batch, seq_len, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(g_arr);
+        const beta_arr = mlx.mlx_array_new_data(beta_raw.ptr, &[_]c_int{ batch, seq_len, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(beta_arr);
+        const ssm_f32_arr = mlx.mlx_array_new_data(ssm_f32.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .float32);
+        defer _ = mlx.mlx_array_free(ssm_f32_arr);
+        const ssm_bf_arr = mlx.mlx_array_new_data(ssm_bf.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(ssm_bf_arr);
+
+        var prep = try dispatchPrepFusedMode(q_arr, k_arr, v_arr, g_arr, beta_arr, batch, seq_len, hk, hv, .bfloat16, .bfloat16, .bfloat16, true, false, false, false, false, st);
+        defer prep.deinit();
+
+        // Serial f32 baseline (OutT=float32 for high-precision segment-state verification)
+        var ser_f32 = try dispatchStateOutSerialMode(q_arr, k_arr, prep, ssm_f32_arr, batch, seq_len, hk, hv, 4, 4, false, true, .float32, .float32, false, false, false, false, false, st);
+        defer ser_f32.deinit();
+        const ser_yf = try readF32(alloc, ser_f32.y, y_cnt, st);
+        defer alloc.free(ser_yf);
+        const ser_sf = try readF32(alloc, ser_f32.ssm_state, st_cnt, st);
+        defer alloc.free(ser_sf);
+
+        // a) PAR_ANY with seg_dt = .float32 and Pass 2a DV_SPLIT = 8 (SEG_G = 4) and DV_SPLIT = 16 (SEG_G = 8 for S=512,1024)
+        for ([_]struct { seg_g: c_int, dv2a: c_int }{
+            .{ .seg_g = 4, .dv2a = 8 },
+            .{ .seg_g = 8, .dv2a = 16 },
+        }) |cfg_p| {
+            if (n_chunks < cfg_p.seg_g) continue;
+            if (cfg_p.seg_g == 8 and seq_len == 576) continue;
+            var p2a = try dispatchParPass2aDvSegMode(prep, k_arr, ssm_f32_arr, batch, n_chunks, hk, hv, cfg_p.seg_g, cfg_p.dv2a, false, true, .float32, false, .float32, st);
+            defer p2a.deinit();
+            var p2b = try dispatchParPass2bSegMode(p2a.h_b1, p2a.b_seg, p2a.m_seg, batch, hv, cfg_p.seg_g, .float32, .float32, st);
+            defer {
+                p2b.deinitBounds();
+                _ = mlx.mlx_array_free(p2b.state_out);
+            }
+            const p2c = try dispatchParPass2cMode(q_arr, k_arr, prep, ssm_f32_arr, p2a.h_b1, p2b, batch, seq_len, hk, hv, cfg_p.seg_g, 8, false, true, .float32, .float32, true, false, false, false, false, st);
+            defer _ = mlx.mlx_array_free(p2c.y);
+
+            const par_yf = try readF32(alloc, p2c.y, y_cnt, st);
+            defer alloc.free(par_yf);
+            const par_sf = try readF32(alloc, p2b.state_out, st_cnt, st);
+            defer alloc.free(par_sf);
+            const my = calcCos(par_yf, ser_yf);
+            const ms = calcCos(par_sf, ser_sf);
+            if (!my.all_finite or !ms.all_finite or my.cos < 0.999999 or ms.cos < 0.999999) {
+                std.debug.print("gpu-nax gdn_chunk bugfix PAR_ANY f32 S={d} SEG_G={d} DV2A={d}: cos_y={d:.8} cos_s={d:.8} finite={}/{}\n", .{ seq_len, cfg_p.seg_g, cfg_p.dv2a, my.cos, ms.cos, my.all_finite, ms.all_finite });
+                return error.ParityTestFailed;
+            }
+        }
+
+        // b) WY_V4=1 parity at S=512 and S=1024 (serial DV_SPLIT=2,4,8 and parallel SEG_G=2,4 DV_SPLIT=4,8)
+        if (seq_len == 512 or seq_len == 1024) {
+            var base_bf = try dispatchStateOutSerialMode(q_arr, k_arr, prep, ssm_bf_arr, batch, seq_len, hk, hv, 4, 4, false, true, .bfloat16, .bfloat16, false, false, false, false, false, st);
+            defer base_bf.deinit();
+            const base_yf = try readF32(alloc, base_bf.y, y_cnt, st);
+            defer alloc.free(base_yf);
+            const base_sf = try readF32(alloc, base_bf.ssm_state, st_cnt, st);
+            defer alloc.free(base_sf);
+
+            for ([_]c_int{ 2, 4, 8 }) |dv_s| {
+                const nsg_s: c_int = if (dv_s == 2) 8 else 4;
+                var v4_0 = try dispatchStateOutSerialMode(q_arr, k_arr, prep, ssm_bf_arr, batch, seq_len, hk, hv, dv_s, nsg_s, false, true, .bfloat16, .bfloat16, true, false, true, false, false, st);
+                defer v4_0.deinit();
+                var v4_1 = try dispatchStateOutSerialMode(q_arr, k_arr, prep, ssm_bf_arr, batch, seq_len, hk, hv, dv_s, nsg_s, false, true, .bfloat16, .bfloat16, true, false, true, false, false, st);
+                defer v4_1.deinit();
+
+                try expectBf16Bits(v4_0.y, v4_1.y, y_cnt, "wy_v4 serial repeat y");
+                try expectBf16Bits(v4_0.ssm_state, v4_1.ssm_state, st_cnt, "wy_v4 serial repeat s");
+                const v4_yf = try readF32(alloc, v4_0.y, y_cnt, st);
+                defer alloc.free(v4_yf);
+                const v4_sf = try readF32(alloc, v4_0.ssm_state, st_cnt, st);
+                defer alloc.free(v4_sf);
+                const my = calcCos(v4_yf, base_yf);
+                const ms = calcCos(v4_sf, base_sf);
+                if (!my.all_finite or !ms.all_finite or my.cos < 0.99999 or ms.cos < 0.99999) {
+                    std.debug.print("gpu-nax gdn_chunk bugfix WY_V4 serial S={d} DV={d}: cos_y={d:.7} cos_s={d:.7}\n", .{ seq_len, dv_s, my.cos, ms.cos });
+                    return error.ParityTestFailed;
+                }
+            }
+
+            // Parallel WY_V4=1 at SEG_G=2 and SEG_G=4 across DV_SPLIT=4,8
+            for ([_]c_int{ 2, 4 }) |vg| {
+                var p2a_v = try dispatchParPass2aDvMode(prep, k_arr, ssm_bf_arr, batch, n_chunks, hk, hv, vg, 8, false, true, .bfloat16, false, st);
+                defer p2a_v.deinit();
+                var p2b_v: Par2bOut = .{ .h_bounds = .{ .ctx = null }, .state_out = .{ .ctx = null } };
+                if (vg != 2) {
+                    p2b_v = try dispatchParPass2b(p2a_v.h_b1, p2a_v.b_seg, p2a_v.m_seg, batch, hv, vg, .bfloat16, st);
+                }
+                defer {
+                    p2b_v.deinitBounds();
+                    if (p2b_v.state_out.ctx != null) _ = mlx.mlx_array_free(p2b_v.state_out);
+                }
+                for ([_]c_int{ 4, 8 }) |dv_p| {
+                    var vp0 = try dispatchParPass2cMode(q_arr, k_arr, prep, ssm_bf_arr, p2a_v.h_b1, p2b_v, batch, seq_len, hk, hv, vg, dv_p, false, true, .bfloat16, .bfloat16, true, false, true, false, false, st);
+                    defer vp0.deinit();
+                    var vp1 = try dispatchParPass2cMode(q_arr, k_arr, prep, ssm_bf_arr, p2a_v.h_b1, p2b_v, batch, seq_len, hk, hv, vg, dv_p, false, true, .bfloat16, .bfloat16, true, false, true, false, false, st);
+                    defer vp1.deinit();
+                    try expectBf16Bits(vp0.y, vp1.y, y_cnt, "wy_v4 par repeat y");
+                    const vpy = try readF32(alloc, vp0.y, y_cnt, st);
+                    defer alloc.free(vpy);
+                    const myp = calcCos(vpy, base_yf);
+                    if (!myp.all_finite or myp.cos < 0.99999) {
+                        std.debug.print("gpu-nax gdn_chunk bugfix WY_V4 par S={d} SEG_G={d} DV={d}: cos_y={d:.7}\n", .{ seq_len, vg, dv_p, myp.cos });
+                        return error.ParityTestFailed;
+                    }
+                    if (vg == 2) {
+                        try expectBf16Bits(vp0.ssm_state, vp1.ssm_state, st_cnt, "wy_v4 par g2 repeat s");
+                        const vps = try readF32(alloc, vp0.ssm_state, st_cnt, st);
+                        defer alloc.free(vps);
+                        const msp = calcCos(vps, base_sf);
+                        if (!msp.all_finite or msp.cos < 0.99999) {
+                            std.debug.print("gpu-nax gdn_chunk bugfix WY_V4 par g2 S={d} DV={d}: cos_s={d:.7}\n", .{ seq_len, dv_p, msp.cos });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // c) TNX_GDN_NGQ_FAST=1 parity on epilogue (S=512, cos >= 0.99999 vs NGQ_FAST=0, 0-ULP repeat)
+    {
+        const epilogue = @import("epilogue.zig");
+        const s_epi: c_int = 512;
+        const s_epi_u: usize = @intCast(s_epi);
+        const z_off: c_int = 0;
+        const z_stride: c_int = hv * dv;
+        const n_blk: usize = @divExact(hv_u, 2);
+        const cols: usize = hv_u * dv_u;
+
+        const y_raw = try alloc.alloc(u16, s_epi_u * cols);
+        defer alloc.free(y_raw);
+        const z_raw = try alloc.alloc(u16, s_epi_u * cols);
+        defer alloc.free(z_raw);
+        const nw_raw = try alloc.alloc(u16, dv_u);
+        defer alloc.free(nw_raw);
+
+        var prng = std.Random.DefaultPrng.init(0xE911_0512);
+        const rnd = prng.random();
+        for (y_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 0.5);
+        for (z_raw) |*p| p.* = host.bf16Bits(rnd.floatNorm(f32) * 1.2);
+        for (nw_raw) |*p| p.* = host.bf16Bits(0.8 + rnd.float(f32) * 0.4);
+
+        const y_arr = mlx.mlx_array_new_data(y_raw.ptr, &[_]c_int{ 1, s_epi, hv, dv }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(y_arr);
+        const z_arr = mlx.mlx_array_new_data(z_raw.ptr, &[_]c_int{ 1, s_epi, z_stride }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(z_arr);
+        const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
+        defer _ = mlx.mlx_array_free(nw_arr);
+
+        const deqNgq = struct {
+            fn run(a: std.mem.Allocator, q_a: mlx.mlx_array, s_a: mlx.mlx_array, rows: usize, nb: usize, ncols: usize, stream: mlx.mlx_stream) ![]f32 {
+                var q_i32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q_i32);
+                try mlx.check(mlx.mlx_astype(&q_i32, q_a, .int32, stream));
+                const ev = mlx.mlx_vector_array_new_data(&.{ q_i32, s_a }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const qp = (mlx.mlx_array_data_int32(q_i32) orelse return error.ParityTestFailed)[0 .. rows * ncols];
+                const sp = (mlx.mlx_array_data_float32(s_a) orelse return error.ParityTestFailed)[0 .. nb * rows];
+                const out = try a.alloc(f32, rows * ncols);
+                for (0..rows) |r| {
+                    for (0..nb) |bk| {
+                        const sv: f32 = sp[bk * rows + r];
+                        for (0..256) |d| out[r * ncols + bk * 256 + d] = @as(f32, @floatFromInt(qp[r * ncols + bk * 256 + d])) * sv;
+                    }
+                }
+                return out;
+            }
+        }.run;
+
+        for ([_]?c_int{ null, 4 }) |rps_ov| {
+            var ngq_ref = try epilogue.gdnNormGateQuantPrefillMode(y_arr, z_arr, z_off, z_stride, nw_arr, 1e-6, hv, dv, s_epi, rps_ov, false, st);
+            defer ngq_ref.deinit();
+            var ngq_f0 = try epilogue.gdnNormGateQuantPrefillMode(y_arr, z_arr, z_off, z_stride, nw_arr, 1e-6, hv, dv, s_epi, rps_ov, true, st);
+            defer ngq_f0.deinit();
+            var ngq_f1 = try epilogue.gdnNormGateQuantPrefillMode(y_arr, z_arr, z_off, z_stride, nw_arr, 1e-6, hv, dv, s_epi, rps_ov, true, st);
+            defer ngq_f1.deinit();
+
+            // 0-ULP repeat on NGQ_FAST=1 (both q int8 and s f32)
+            var q0_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q0_i32);
+            var q1_i32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q1_i32);
+            try mlx.check(mlx.mlx_astype(&q0_i32, ngq_f0.q, .int32, st));
+            try mlx.check(mlx.mlx_astype(&q1_i32, ngq_f1.q, .int32, st));
+            const qev = mlx.mlx_vector_array_new_data(&.{ q0_i32, q1_i32 }, 2);
+            defer _ = mlx.mlx_vector_array_free(qev);
+            try mlx.check(mlx.mlx_eval(qev));
+            const q0p = mlx.mlx_array_data_int32(q0_i32) orelse return error.ParityTestFailed;
+            const q1p = mlx.mlx_array_data_int32(q1_i32) orelse return error.ParityTestFailed;
+            for (0..s_epi_u * cols) |idx| {
+                if (q0p[idx] != q1p[idx]) {
+                    std.debug.print("gpu-nax gdn_chunk bugfix NGQ_FAST=1 repeat q mismatch at {d}\n", .{idx});
+                    return error.ParityTestFailed;
+                }
+            }
+            try expectF32Bits(ngq_f0.s, ngq_f1.s, n_blk * s_epi_u, "ngq_fast=1 repeat s");
+
+            const ref_deq = try deqNgq(alloc, ngq_ref.q, ngq_ref.s, s_epi_u, n_blk, cols, st);
+            defer alloc.free(ref_deq);
+            const f0_deq = try deqNgq(alloc, ngq_f0.q, ngq_f0.s, s_epi_u, n_blk, cols, st);
+            defer alloc.free(f0_deq);
+            const m_epi = calcCos(f0_deq, ref_deq);
+            if (!m_epi.all_finite or m_epi.cos < 0.99999) {
+                std.debug.print("gpu-nax gdn_chunk bugfix NGQ_FAST=1 S=512 rps={any}: cos={d:.7} finite={}\n", .{ rps_ov, m_epi.cos, m_epi.all_finite });
+                return error.ParityTestFailed;
+            }
+        }
+    }
+
+    // d) float32 non-PREWORK gdnChunkWyPrefill parity vs bfloat16 & exact CPU float64 reference
+    for ([_]c_int{ 128, 512 }) |seq_f32| {
+        const sf_u: usize = @intCast(seq_f32);
+        const y_cnt_f = sf_u * hv_u * dv_u;
+        const st_cnt_f = hv_u * dv_u * dk_u;
+
+        const q_f32 = try alloc.alloc(f32, sf_u * hk_u * dk_u);
+        defer alloc.free(q_f32);
+        const k_f32 = try alloc.alloc(f32, sf_u * hk_u * dk_u);
+        defer alloc.free(k_f32);
+        const v_f32 = try alloc.alloc(f32, sf_u * hv_u * dv_u);
+        defer alloc.free(v_f32);
+        const g_f32 = try alloc.alloc(f32, sf_u * hv_u);
+        defer alloc.free(g_f32);
+        const beta_f32 = try alloc.alloc(f32, sf_u * hv_u);
+        defer alloc.free(beta_f32);
+        const ssm0_f32 = try alloc.alloc(f32, st_cnt_f);
+        defer alloc.free(ssm0_f32);
+
+        const q_bf = try alloc.alloc(u16, q_f32.len);
+        defer alloc.free(q_bf);
+        const k_bf = try alloc.alloc(u16, k_f32.len);
+        defer alloc.free(k_bf);
+        const v_bf = try alloc.alloc(u16, v_f32.len);
+        defer alloc.free(v_bf);
+        const g_bf = try alloc.alloc(u16, g_f32.len);
+        defer alloc.free(g_bf);
+        const beta_bf = try alloc.alloc(u16, beta_f32.len);
+        defer alloc.free(beta_bf);
+
+        var prng_f32 = std.Random.DefaultPrng.init(0xF32B_0000 + sf_u);
+        const rnd_f32 = prng_f32.random();
+        const qk_sc_f: f32 = 1.0 / @sqrt(128.0);
+        for (q_f32, q_bf) |*pf, *pb| {
+            const b = host.bf16Bits(rnd_f32.floatNorm(f32) * qk_sc_f);
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+        for (k_f32, k_bf) |*pf, *pb| {
+            const b = host.bf16Bits(rnd_f32.floatNorm(f32) * qk_sc_f);
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+        for (v_f32, v_bf) |*pf, *pb| {
+            const b = host.bf16Bits(rnd_f32.floatNorm(f32) * 0.4);
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+        for (g_f32, g_bf) |*pf, *pb| {
+            const b = host.bf16Bits(0.55 + 0.43 * rnd_f32.float(f32));
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+        for (beta_f32, beta_bf) |*pf, *pb| {
+            const b = host.bf16Bits(0.1 + 0.8 * rnd_f32.float(f32));
+            pb.* = b;
+            pf.* = host.bf16Value(b);
+        }
+        for (ssm0_f32) |*pf| pf.* = host.bf16Value(host.bf16Bits(rnd_f32.floatNorm(f32) * 0.2));
+
+        const q32_arr = mlx.mlx_array_new_data(q_f32.ptr, &[_]c_int{ batch, seq_f32, hk, dk }, 4, .float32);
+        defer _ = mlx.mlx_array_free(q32_arr);
+        const k32_arr = mlx.mlx_array_new_data(k_f32.ptr, &[_]c_int{ batch, seq_f32, hk, dk }, 4, .float32);
+        defer _ = mlx.mlx_array_free(k32_arr);
+        const v32_arr = mlx.mlx_array_new_data(v_f32.ptr, &[_]c_int{ batch, seq_f32, hv, dv }, 4, .float32);
+        defer _ = mlx.mlx_array_free(v32_arr);
+        const g32_arr = mlx.mlx_array_new_data(g_f32.ptr, &[_]c_int{ batch, seq_f32, hv }, 3, .float32);
+        defer _ = mlx.mlx_array_free(g32_arr);
+        const b32_arr = mlx.mlx_array_new_data(beta_f32.ptr, &[_]c_int{ batch, seq_f32, hv }, 3, .float32);
+        defer _ = mlx.mlx_array_free(b32_arr);
+        const s32_arr = mlx.mlx_array_new_data(ssm0_f32.ptr, &[_]c_int{ batch, hv, dv, dk }, 4, .float32);
+        defer _ = mlx.mlx_array_free(s32_arr);
+
+        const qbf_arr = mlx.mlx_array_new_data(q_bf.ptr, &[_]c_int{ batch, seq_f32, hk, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(qbf_arr);
+        const kbf_arr = mlx.mlx_array_new_data(k_bf.ptr, &[_]c_int{ batch, seq_f32, hk, dk }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(kbf_arr);
+        const vbf_arr = mlx.mlx_array_new_data(v_bf.ptr, &[_]c_int{ batch, seq_f32, hv, dv }, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(vbf_arr);
+        const gbf_arr = mlx.mlx_array_new_data(g_bf.ptr, &[_]c_int{ batch, seq_f32, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(gbf_arr);
+        const bbf_arr = mlx.mlx_array_new_data(beta_bf.ptr, &[_]c_int{ batch, seq_f32, hv }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(bbf_arr);
+
+        var out_bf_ref = try gdnChunkWyPrefill(qbf_arr, kbf_arr, vbf_arr, gbf_arr, bbf_arr, s32_arr, .float32, st);
+        defer out_bf_ref.deinit();
+        const ref_y_f = try readF32(alloc, out_bf_ref.y, y_cnt_f, st);
+        defer alloc.free(ref_y_f);
+        const ref_s_f = try readF32(alloc, out_bf_ref.ssm_state, st_cnt_f, st);
+        defer alloc.free(ref_s_f);
+
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |out_dt_f| {
+            var out_f32 = try gdnChunkWyPrefill(q32_arr, k32_arr, v32_arr, g32_arr, b32_arr, s32_arr, out_dt_f, st);
+            defer out_f32.deinit();
+            const got_y_f = try readF32(alloc, out_f32.y, y_cnt_f, st);
+            defer alloc.free(got_y_f);
+            const got_s_f = try readF32(alloc, out_f32.ssm_state, st_cnt_f, st);
+            defer alloc.free(got_s_f);
+            const my_f = calcCos(got_y_f, ref_y_f);
+            const ms_f = calcCos(got_s_f, ref_s_f);
+            if (!my_f.all_finite or !ms_f.all_finite or my_f.cos < 0.99999 or ms_f.cos < 0.99999) {
+                std.debug.print("gpu-nax gdn_chunk bugfix float32 S={d} out={s}: cos_y={d:.7} cos_s={d:.7} finite={}/{}\n", .{ seq_f32, @tagName(out_dt_f), my_f.cos, ms_f.cos, my_f.all_finite, ms_f.all_finite });
+                return error.ParityTestFailed;
+            }
+        }
+    }
+
+    std.debug.print("gpu-nax gdn_chunk: bugfix parity (PAR_ANY f32 DV8/DV16 + WY_V4 DV2/4/8 + NGQ_FAST=1 S=512 + f32 non-PREWORK) -> ok\n", .{});
 }

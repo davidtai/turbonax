@@ -1,6 +1,6 @@
 # Dense GEMMs and the int8 quantizer
 
-Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers.
+[Kernel catalog](README.md) · [Mode reference](modes.md) · [Entry points](#entry-points)
 
 ## What problem it solves
 
@@ -66,11 +66,11 @@ against exact integer sums. The tests are in `src/suite.zig` and run from `src/t
 
 | Test | What it checks |
 |---|---|
-| `gpu-nax: gemm int8 correct` (`suite.correctness`, `suite.zig:166`) | Every candidate config, full and edge tiles. With unit scales every f32 output equals its int32 sum. A planted shifted row fails. |
-| `gpu-nax: gemmI8Block: ...` (`suite.zig:412`) | Every B and B/R fold on layouts C and S, split-K and one row, against the oracle's bits. Planted late rows and wrong block scales fail. |
-| `gpu-nax: quantizeI8: ...` (`suite.zig:616`) | Codes and scales against the oracle bit for bit at K 1,152, 2,304 and 3,072. An unrotated reference fails. |
-| `gpu-nax: rq reference: ...` (`suite.zig:748`) | `rq.metal`, `quantizeI8` and `quantizeActSmallM` give the same bits. |
-| `gpu-nax: w8a8 tile matches gemmI8` (`suite.zig:249`) | The W8A8 tile gives `gemmI8`'s bits at both tile heights. |
+| `gpu-nax: gemm int8 correct` (`suite.correctness`, `suite.zig`) | Every candidate config, full and edge tiles. With unit scales every f32 output equals its int32 sum. A planted shifted row fails. |
+| `gpu-nax: gemmI8Block: ...` (`suite.zig`) | Every B and B/R fold on layouts C and S, split-K and one row, against the oracle's bits. Planted late rows and wrong block scales fail. |
+| `gpu-nax: quantizeI8: ...` (`suite.zig`) | Codes and scales against the oracle bit for bit at K 1,152, 2,304 and 3,072. An unrotated reference fails. |
+| `gpu-nax: rq reference: ...` (`suite.zig`) | `rq.metal`, `quantizeI8` and `quantizeActSmallM` give the same bits. |
+| `gpu-nax: w8a8 tile matches gemmI8` (`suite.zig`) | The W8A8 tile gives `gemmI8`'s bits at both tile heights. |
 | `gpu-nax: mpp layout: ...` | The destination layout of every launched `matmul2d` op on the running OS. |
 
 The correctness tests of `gemmI8` and `gemmBf16` use three bounds. With unit scales, each f32 output of `gemmI8` must
@@ -82,12 +82,12 @@ float64 product, plus the output type's own rounding.
 
 | Function | Location |
 |---|---|
-| `gemmI8` | `src/root.zig:177` |
-| `gemmBf16` | `src/root.zig:183` |
-| `gemmWith` (explicit config) | `src/root.zig:243` |
-| `blockConfigFor` | `src/root.zig:410` |
-| `gemmI8Block` | `src/root.zig:429` |
-| `quantizeI8` | `src/root.zig:577` |
-| `w8a8.gemm` | `src/w8a8/w8a8.zig:89` |
-| `tune.pick`, `tune.candidates` | `src/tune.zig:461`, `src/tune.zig:481` |
-| `w8a8_block_f64.fold`, `.quantize` | `src/w8a8/w8a8_block_f64.zig:408`, `:284` |
+| `gemmI8` | [`src/root.zig`](../../src/root.zig) |
+| `gemmBf16` | [`src/root.zig`](../../src/root.zig) |
+| `gemmWith` (explicit config) | [`src/root.zig`](../../src/root.zig) |
+| `blockConfigFor` | [`src/root.zig`](../../src/root.zig) |
+| `gemmI8Block` | [`src/root.zig`](../../src/root.zig) |
+| `quantizeI8` | [`src/root.zig`](../../src/root.zig) |
+| `w8a8.gemm` | [`src/w8a8/w8a8.zig`](../../src/w8a8/w8a8.zig) |
+| `tune.pick`, `tune.candidates` | [`src/tune.zig`](../../src/tune.zig) |
+| `w8a8_block_f64.fold`, `.quantize` | [`src/w8a8/w8a8_block_f64.zig`](../../src/w8a8/w8a8_block_f64.zig) |

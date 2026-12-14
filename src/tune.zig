@@ -8,6 +8,7 @@
 //!   3. `fallback` (any NAX machine without rows).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The operand kinds of the library's GEMM.
 pub const Kind = enum { int8, bf16 };
@@ -380,6 +381,163 @@ pub const block_rows = [_]Row{
     .{ .arch = "applegpu_g17d", .kind = .int8, .m_min = 8192, .cfg = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 } },
 };
 
+var g_smallm_blk_max_m_env: std.atomic.Value(c_int) = .init(0);
+
+/// Opt-in max `M` for `qwen4SmallMBlockConfig` mode 6 (`512` default; `512..1024` via
+/// `TNX_SMALLM_BLK_TILE_MAX_M` or `1024` via `TNX_SMALLM_BLK_M1024=1`).
+pub fn smallMBlockMode6MaxM() c_int {
+    const cached = g_smallm_blk_max_m_env.load(.acquire);
+    if (cached > 0) return cached;
+    const val: c_int = if (builtin.link_libc) blk: {
+        if (std.c.getenv("TNX_SMALLM_BLK_TILE_MAX_M")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            const parsed = std.fmt.parseInt(c_int, sp, 10) catch 512;
+            break :blk @max(@as(c_int, 512), @min(@as(c_int, 1024), parsed));
+        }
+        if (std.c.getenv("TNX_SMALLM_BLK_M1024")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            if (std.mem.eql(u8, sp, "1") or std.mem.eql(u8, sp, "true")) break :blk 1024;
+        }
+        break :blk 512;
+    } else 512;
+    g_smallm_blk_max_m_env.store(val, .release);
+    return val;
+}
+
+/// Explicit override for `smallMBlockMode6MaxM` (tests & benchmarks; `null` restores env-driven cache).
+pub fn setSmallMBlkMaxMOverride(max_m: ?c_int) void {
+    const v: c_int = if (max_m) |m_val| @max(@as(c_int, 512), @min(@as(c_int, 1024), m_val)) else 0;
+    g_smallm_blk_max_m_env.store(v, .release);
+}
+
+/// Opt-in small-M (`M = 16..128` for modes 1..4; `M = 16..256` for mode 5; `M = 16..512` default or up to `1024` via
+/// `TNX_SMALLM_BLK_M1024=1` / `TNX_SMALLM_BLK_TILE_MAX_M` for mode 6) block-fold NAX tile presets for
+/// Qwen4-35B-A3B verify & DFlash2 shapes on M5 Ultra:
+///   - `N=2048, K=4096` (30x GDN `out_proj` + 10x Attn `o_proj`): baseline `BM=128, BN=64, split=1` launches only
+///     32 TGs on 80 cores; `BM=32/64` + `split=2/4` lifts occupancy to 64..128 TGs with less M-padding waste.
+///   - `N=12288, K=2048` (GDN `in_proj_qkvz` & DFlash2 `gate_up`) and `N=9856, K=2048` (Attn `joined_qkvi`): `BM=64`
+///     avoids 2x M-padding waste at `M <= 64` (modes 2/3) or across `M <= 128` (mode 4).
+///   - MoE shared expert & DFlash2 `BITS=80` shapes (modes 3/4):
+///     - `(1024, 2048)` (`shared_gate_up`): `BM=64, BN=64, NSG=4`, `split=4` (`M <= 64`, 64 TGs) / `split=2` (`65..128`, 64 TGs).
+///     - `(2048, 512)` (`shared_down`): `BM=64, BN=64, NSG=4, split=2` (`M <= 64`, 64 TGs).
+///     - `(2560, 2048)` (DFlash2 `qkv_proj`): `BM=64, BN=64, NSG=4, split=2` (`M <= 64`, 80 TGs; `65..128`, 160 TGs).
+///     - `(2048, 2048)` (DFlash2 `o_proj`): `BM=64, BN=64, NSG=4, split=2` (`M <= 64`, 64 TGs; `65..128`, 128 TGs).
+///     - `(2048, 6144)` (DFlash2 `mlp_down`): `BM=64, BN=64, NSG=4`, `split=4` (`M <= 64`, 128 TGs) / `split=2` (`65..128`, 128 TGs).
+///     - `(12288, 2048)` (DFlash2 `gate_up` at `65..128`): `BM=64, BN=64, NSG=4, split=1` (384 TGs in modes 3/4).
+///   - Law-3 `BN=32` presets (modes 5/6, `M = 16..256`; mode 6 extends `M = 257..512` with `BM=64, BN=64, NSG=4, split=1`
+///     on `(2048, 4096)`, `(2048, 512)`, `(1024, 2048)` for 96..256 TGs at half the weight reads of `BN=32`):
+///     double N-tiles on 2048/1024-wide shapes to hit >=128 TGs with `split=1` (zero reduce) or 2x smaller partials,
+///     and lift `(9856, 2048)` at `M <= 64` from 77 to 154 TGs.
+/// Mode `0` returns `null` so default `block_rows` selection is untouched until A/B-verified.
+pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Format, m: c_int, n: c_int, k: c_int) ?Config {
+    if (mode < 1 or mode > 6) return null;
+    const mode6_max_m: c_int = if (mode == 6) smallMBlockMode6MaxM() else 512;
+    if (m < 16 or (mode <= 4 and m > 128) or (mode <= 5 and m > 256) or m > mode6_max_m) return null;
+    if (f.scale != .block or f.b != 256 or f.wrow) return null;
+    const base: ?Config = if (n == 2048 and k == 4096) switch (mode) {
+        1, 2 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
+        3 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 64, .nsg = 4, .swz = 0, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
+        4 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 2 },
+        5 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        6 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 64, .nsg = 4, .swz = 0, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 256)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        else => null,
+    } else if ((n == 12288 or n == 9856) and k == 2048) switch (mode) {
+        2 => if (m <= 64) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null,
+        3 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
+        else if (n == 12288)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            null,
+        4 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        5, 6 => if (n == 9856)
+            (if (m <= 128) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null)
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            null,
+        else => null,
+    } else if (n == 1024 and k == 2048) switch (mode) {
+        3, 4 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 },
+        5 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        6 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 256)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        else => null,
+    } else if (n == 2048 and k == 512) switch (mode) {
+        3, 4 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            null,
+        5 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        6 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 256)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        else => null,
+    } else if ((n == 2048 or n == 2560) and k == 2048) switch (mode) {
+        3, 4, 5, 6 => if (m <= 128) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 } else null,
+        else => null,
+    } else if (n == 2048 and k == 6144) switch (mode) {
+        3, 4, 5, 6 => if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            null,
+        else => null,
+    } else null;
+    return withFormat(base orelse return null, f);
+}
+
 /// The fold tile of a NAX machine with no block rows: 32 accumulators a thread, room for the f32 sums beside them.
 pub const block_fallback: Config = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 };
 
@@ -445,7 +603,7 @@ pub fn parseShapeOverrides(raw: []const u8, out: *ShapeOverrides) ?[]const u8 {
         const n, const k, const bm, const bn, const nsg, const swz = nums;
         if (n <= 0 or k <= 0) return "N and K must be positive";
         if (bm != 32 and bm != 64 and bm != 128 and bm != 256) return "BM is not 32, 64, 128 or 256";
-        if (bn != 32 and bn != 64 and bn != 128) return "BN is not 32, 64 or 128";
+        if (bn != 32 and bn != 64 and bn != 128 and bn != 256) return "BN is not 32, 64, 128 or 256";
         if (nsg < 1 or nsg > 32) return "NSG is not 1..32";
         if (@rem(bm * bn, nsg * 32) != 0 or @divTrunc(bm * bn, nsg * 32) > 64) return "BM x BN is not a multiple of NSG x 32 with at most 64 accumulators a thread";
         if (swz < 0 or swz > 8) return "SWZ is not 0..8";
@@ -604,19 +762,22 @@ test "turbonax tune: every row in rows and block_rows keeps K/split alignment an
 
 test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malformed one by its reason" {
     var o: ShapeOverrides = .{};
-    try std.testing.expectEqual(@as(?[]const u8, null), parseShapeOverrides("12288,2048,64,128,8,4,1;9856,2048,64,128,8,3,1; ;2048,512,64,128,8,3,0", &o));
-    try std.testing.expectEqual(@as(usize, 3), o.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseShapeOverrides("12288,2048,64,128,8,4,1;9856,2048,64,128,8,3,1; ;2048,512,64,128,8,3,0;10240,1024,64,256,16,3,1;2048,4096,128,256,16,3,1", &o));
+    try std.testing.expectEqual(@as(usize, 5), o.len);
     const c = o.get(12288, 2048).?;
     try std.testing.expectEqual(Config{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 4, .two = true }, c);
     try std.testing.expect(!o.get(2048, 512).?.two);
-    try std.testing.expectEqual(@as(?Config, null), o.get(2048, 4096));
+    try std.testing.expectEqual(Config{ .mode = 2, .bm = 64, .bn = 256, .nsg = 16, .swz = 3, .two = true }, o.get(10240, 1024).?);
+    try std.testing.expectEqual(Config{ .mode = 2, .bm = 128, .bn = 256, .nsg = 16, .swz = 3, .two = true }, o.get(2048, 4096).?);
+    try std.testing.expectEqual(@as(?Config, null), o.get(2048, 5120));
     for ([_][]const u8{
         "12288,2048,64,128,8,4", // 6 fields
         "12288,2048,64,128,8,4,1,0", // 8 fields
         "12288,2048,64,x,8,4,1",
         "12288,2048,64,128,8,4,yes",
         "12288,2048,48,128,8,4,1", // BM
-        "12288,2048,64,256,8,4,1", // BN
+        "12288,2048,64,192,8,4,1", // BN
+        "12288,2048,128,256,8,4,1", // 32768 elements > 64 accumulators a thread
         "12288,2048,32,32,3,4,1", // 1024 elements over 96 threads
         "12288,2048,64,128,8,9,1", // SWZ
         "0,2048,64,128,8,4,1",
@@ -626,4 +787,224 @@ test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malfo
     var w: usize = 0;
     for (0..17) |i| w += (std.fmt.bufPrint(many[w..], "{d},2048,64,128,8,3,1;", .{i + 1}) catch unreachable).len;
     try std.testing.expect(parseShapeOverrides(many[0..w], &o) != null);
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig returns valid mode-2 B256F tiles and stays off at mode 0" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    const shapes = [_][2]c_int{
+        .{ 2048, 4096 },
+        .{ 12288, 2048 },
+        .{ 9856, 2048 },
+        .{ 1024, 2048 },
+        .{ 2048, 512 },
+        .{ 2560, 2048 },
+        .{ 2048, 2048 },
+        .{ 2048, 6144 },
+    };
+    const ms = [_]c_int{ 15, 16, 32, 48, 64, 80, 128, 129 };
+    for (shapes) |sh| {
+        const n_dim = sh[0];
+        const k_dim = sh[1];
+        for (ms) |m_val| {
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(0, fmt, m_val, n_dim, k_dim));
+            for ([_]u8{ 1, 2, 3, 4 }) |mode_v| {
+                const got = qwen4SmallMBlockConfig(mode_v, fmt, m_val, n_dim, k_dim);
+                if (m_val < 16 or m_val > 128) {
+                    try std.testing.expectEqual(@as(?Config, null), got);
+                    continue;
+                }
+                if (got) |cfg| {
+                    try std.testing.expectEqual(@as(c_int, 2), cfg.mode);
+                    try std.testing.expectEqual(@as(c_int, 1), cfg.fold);
+                    try std.testing.expectEqual(@as(c_int, 256), cfg.fb);
+                    try std.testing.expect(!cfg.wrow);
+                    const cap = @divExact(cfg.bm * cfg.bn, 32 * cfg.nsg);
+                    try std.testing.expect(cap <= 32);
+                    try std.testing.expect(@rem(k_dim, cfg.split) == 0);
+                    try std.testing.expect(@rem(@divExact(k_dim, cfg.split), cfg.fb) == 0);
+                }
+            }
+        }
+    }
+    // Verify mode 1 and mode 3 concrete picks for (2048, 4096) at M=32, 64, 80
+    const m1_64 = qwen4SmallMBlockConfig(1, fmt, 64, 2048, 4096).?;
+    try std.testing.expect(m1_64.bm == 64 and m1_64.bn == 64 and m1_64.nsg == 4 and m1_64.split == 2);
+    const m3_32 = qwen4SmallMBlockConfig(3, fmt, 32, 2048, 4096).?;
+    try std.testing.expect(m3_32.bm == 32 and m3_32.bn == 64 and m3_32.nsg == 4 and m3_32.split == 4);
+    const m3_80 = qwen4SmallMBlockConfig(3, fmt, 80, 2048, 4096).?;
+    try std.testing.expect(m3_80.bm == 64 and m3_80.bn == 64 and m3_80.nsg == 4 and m3_80.split == 2);
+    const m4_80 = qwen4SmallMBlockConfig(4, fmt, 80, 2048, 4096).?;
+    try std.testing.expect(m4_80.bm == 128 and m4_80.bn == 64 and m4_80.nsg == 8 and m4_80.split == 2);
+    // Verify MoE shared expert & DFlash2 shapes stay off in modes 1/2 and activate in modes 3/4
+    for ([_]u8{ 1, 2 }) |m_off| {
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_off, fmt, 64, 1024, 2048));
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_off, fmt, 64, 2048, 512));
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_off, fmt, 64, 2560, 2048));
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_off, fmt, 64, 2048, 2048));
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_off, fmt, 64, 2048, 6144));
+    }
+    for ([_]u8{ 3, 4 }) |m_on| {
+        const sg_64 = qwen4SmallMBlockConfig(m_on, fmt, 64, 1024, 2048).?;
+        try std.testing.expect(sg_64.bm == 64 and sg_64.bn == 64 and sg_64.nsg == 4 and sg_64.swz == 3 and sg_64.split == 4);
+        const sg_80 = qwen4SmallMBlockConfig(m_on, fmt, 80, 1024, 2048).?;
+        try std.testing.expect(sg_80.bm == 64 and sg_80.bn == 64 and sg_80.nsg == 4 and sg_80.swz == 3 and sg_80.split == 2);
+        const sd_64 = qwen4SmallMBlockConfig(m_on, fmt, 64, 2048, 512).?;
+        try std.testing.expect(sd_64.bm == 64 and sd_64.bn == 64 and sd_64.nsg == 4 and sd_64.swz == 3 and sd_64.split == 2);
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(m_on, fmt, 80, 2048, 512));
+        const dq_64 = qwen4SmallMBlockConfig(m_on, fmt, 64, 2560, 2048).?;
+        try std.testing.expect(dq_64.bm == 64 and dq_64.bn == 64 and dq_64.nsg == 4 and dq_64.swz == 3 and dq_64.split == 2);
+        const dq_128 = qwen4SmallMBlockConfig(m_on, fmt, 128, 2560, 2048).?;
+        try std.testing.expect(dq_128.bm == 64 and dq_128.bn == 64 and dq_128.nsg == 4 and dq_128.swz == 3 and dq_128.split == 2);
+        const do_64 = qwen4SmallMBlockConfig(m_on, fmt, 64, 2048, 2048).?;
+        try std.testing.expect(do_64.bm == 64 and do_64.bn == 64 and do_64.nsg == 4 and do_64.swz == 3 and do_64.split == 2);
+        const do_128 = qwen4SmallMBlockConfig(m_on, fmt, 128, 2048, 2048).?;
+        try std.testing.expect(do_128.bm == 64 and do_128.bn == 64 and do_128.nsg == 4 and do_128.swz == 3 and do_128.split == 2);
+        const dm_64 = qwen4SmallMBlockConfig(m_on, fmt, 64, 2048, 6144).?;
+        try std.testing.expect(dm_64.bm == 64 and dm_64.bn == 64 and dm_64.nsg == 4 and dm_64.swz == 3 and dm_64.split == 4);
+        const dm_128 = qwen4SmallMBlockConfig(m_on, fmt, 128, 2048, 6144).?;
+        try std.testing.expect(dm_128.bm == 64 and dm_128.bn == 64 and dm_128.nsg == 4 and dm_128.swz == 3 and dm_128.split == 2);
+        const dgu_128 = qwen4SmallMBlockConfig(m_on, fmt, 128, 12288, 2048).?;
+        try std.testing.expect(dgu_128.bm == 64 and dgu_128.bn == 64 and dgu_128.nsg == 4 and dgu_128.swz == 3 and dgu_128.split == 1);
+    }
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512) tiles" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    const shapes = [_][2]c_int{
+        .{ 2048, 512 },
+        .{ 1024, 2048 },
+        .{ 2048, 4096 },
+        .{ 9856, 2048 },
+        .{ 12288, 2048 },
+        .{ 2560, 2048 },
+        .{ 2048, 2048 },
+        .{ 2048, 6144 },
+    };
+    const ms = [_]c_int{ 15, 16, 32, 33, 64, 65, 128, 129, 256, 257, 384, 512, 513 };
+    for (shapes) |sh| {
+        const n_dim = sh[0];
+        const k_dim = sh[1];
+        for (ms) |m_val| {
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(7, fmt, m_val, n_dim, k_dim));
+            for ([_]u8{ 5, 6 }) |mode_v| {
+                const got = qwen4SmallMBlockConfig(mode_v, fmt, m_val, n_dim, k_dim);
+                const max_m_mode: c_int = if (mode_v == 6) 512 else 256;
+                if (m_val < 16 or m_val > max_m_mode) {
+                    try std.testing.expectEqual(@as(?Config, null), got);
+                    continue;
+                }
+                if (got) |cfg| {
+                    try std.testing.expectEqual(@as(c_int, 2), cfg.mode);
+                    try std.testing.expectEqual(@as(c_int, 1), cfg.fold);
+                    try std.testing.expectEqual(@as(c_int, 256), cfg.fb);
+                    try std.testing.expect(!cfg.wrow);
+                    const cap = @divExact(cfg.bm * cfg.bn, 32 * cfg.nsg);
+                    try std.testing.expect(cap >= 8 and cap <= 32);
+                    try std.testing.expect(@rem(k_dim, cfg.split) == 0);
+                    try std.testing.expect(@rem(@divExact(k_dim, cfg.split), cfg.fb) == 0);
+                }
+            }
+        }
+    }
+
+    // (2048, 512) shared_down
+    const sd5_32 = qwen4SmallMBlockConfig(5, fmt, 32, 2048, 512).?;
+    try std.testing.expect(sd5_32.bm == 32 and sd5_32.bn == 32 and sd5_32.nsg == 4 and sd5_32.split == 2);
+    const sd5_64 = qwen4SmallMBlockConfig(5, fmt, 64, 2048, 512).?;
+    try std.testing.expect(sd5_64.bm == 32 and sd5_64.bn == 32 and sd5_64.nsg == 4 and sd5_64.split == 1);
+    const sd6_64 = qwen4SmallMBlockConfig(6, fmt, 64, 2048, 512).?;
+    try std.testing.expect(sd6_64.bm == 64 and sd6_64.bn == 32 and sd6_64.nsg == 4 and sd6_64.split == 2);
+    for ([_]u8{ 5, 6 }) |mv| {
+        for ([_]c_int{ 65, 128, 129, 256 }) |m_hi| {
+            const sd_hi = qwen4SmallMBlockConfig(mv, fmt, m_hi, 2048, 512).?;
+            try std.testing.expect(sd_hi.bm == 64 and sd_hi.bn == 32 and sd_hi.nsg == 4 and sd_hi.split == 1);
+        }
+    }
+    for ([_]c_int{ 257, 384, 512 }) |m_512| {
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_512, 2048, 512));
+        const sd6_512 = qwen4SmallMBlockConfig(6, fmt, m_512, 2048, 512).?;
+        try std.testing.expect(sd6_512.bm == 64 and sd6_512.bn == 64 and sd6_512.nsg == 4 and sd6_512.swz == 3 and sd6_512.split == 1);
+    }
+
+    // (1024, 2048) shared_gate_up
+    const sg5_64 = qwen4SmallMBlockConfig(5, fmt, 64, 1024, 2048).?;
+    try std.testing.expect(sg5_64.bm == 32 and sg5_64.bn == 32 and sg5_64.nsg == 4 and sg5_64.split == 2);
+    const sg6_64 = qwen4SmallMBlockConfig(6, fmt, 64, 1024, 2048).?;
+    try std.testing.expect(sg6_64.bm == 64 and sg6_64.bn == 32 and sg6_64.nsg == 4 and sg6_64.split == 4);
+    const sg5_128 = qwen4SmallMBlockConfig(5, fmt, 128, 1024, 2048).?;
+    try std.testing.expect(sg5_128.bm == 32 and sg5_128.bn == 32 and sg5_128.nsg == 4 and sg5_128.split == 1);
+    const sg6_128 = qwen4SmallMBlockConfig(6, fmt, 128, 1024, 2048).?;
+    try std.testing.expect(sg6_128.bm == 64 and sg6_128.bn == 32 and sg6_128.nsg == 4 and sg6_128.split == 2);
+    for ([_]u8{ 5, 6 }) |mv| {
+        const sg_256 = qwen4SmallMBlockConfig(mv, fmt, 256, 1024, 2048).?;
+        try std.testing.expect(sg_256.bm == 64 and sg_256.bn == 32 and sg_256.nsg == 4 and sg_256.split == 1);
+    }
+    for ([_]c_int{ 257, 384, 512 }) |m_512| {
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_512, 1024, 2048));
+        const sg6_512 = qwen4SmallMBlockConfig(6, fmt, m_512, 1024, 2048).?;
+        try std.testing.expect(sg6_512.bm == 64 and sg6_512.bn == 64 and sg6_512.nsg == 4 and sg6_512.swz == 3 and sg6_512.split == 1);
+    }
+
+    // (2048, 4096) GDN out_proj / QSA o_proj
+    const op5_64 = qwen4SmallMBlockConfig(5, fmt, 64, 2048, 4096).?;
+    try std.testing.expect(op5_64.bm == 64 and op5_64.bn == 32 and op5_64.nsg == 4 and op5_64.split == 2);
+    const op6_64 = qwen4SmallMBlockConfig(6, fmt, 64, 2048, 4096).?;
+    try std.testing.expect(op6_64.bm == 64 and op6_64.bn == 64 and op6_64.nsg == 4 and op6_64.split == 4);
+    for ([_]u8{ 5, 6 }) |mv| {
+        for ([_]c_int{ 65, 128, 129, 256 }) |m_hi| {
+            const op_hi = qwen4SmallMBlockConfig(mv, fmt, m_hi, 2048, 4096).?;
+            try std.testing.expect(op_hi.bm == 64 and op_hi.bn == 32 and op_hi.nsg == 4 and op_hi.split == 1);
+        }
+    }
+    for ([_]c_int{ 257, 384, 512 }) |m_512| {
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_512, 2048, 4096));
+        const op6_512 = qwen4SmallMBlockConfig(6, fmt, m_512, 2048, 4096).?;
+        try std.testing.expect(op6_512.bm == 64 and op6_512.bn == 64 and op6_512.nsg == 4 and op6_512.swz == 3 and op6_512.split == 1);
+    }
+
+    // (9856, 2048) QSA joined_qkvi & (12288, 2048) GDN in_proj_qkvz stay null above M=128
+    for ([_]u8{ 5, 6 }) |mv| {
+        for ([_]c_int{ 33, 64, 65, 128 }) |m_qk| {
+            const qk = qwen4SmallMBlockConfig(mv, fmt, m_qk, 9856, 2048).?;
+            try std.testing.expect(qk.bm == 64 and qk.bn == 64 and qk.nsg == 4 and qk.split == 1);
+        }
+        for ([_]c_int{ 129, 384, 512 }) |m_off| {
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(mv, fmt, m_off, 9856, 2048));
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(mv, fmt, m_off, 12288, 2048));
+        }
+    }
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    defer setSmallMBlkMaxMOverride(null);
+
+    // Default (512): M=513..1024 returns null (explicitly pin 512 so exported env vars cannot flake this check).
+    setSmallMBlkMaxMOverride(512);
+    try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 513, 2048, 4096));
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 1024, 1024, 2048));
+
+    // Opt-in 1024: (2048, 4096), (1024, 2048), (2048, 512) get BM=64, BN=64, NSG=4, swz=3, split=1 at M=513..1024.
+    setSmallMBlkMaxMOverride(1024);
+    try std.testing.expectEqual(@as(c_int, 1024), smallMBlockMode6MaxM());
+    for ([_][2]c_int{ .{ 2048, 4096 }, .{ 1024, 2048 }, .{ 2048, 512 } }) |sh| {
+        for ([_]c_int{ 513, 768, 1024 }) |m_ext| {
+            const cfg = qwen4SmallMBlockConfig(6, fmt, m_ext, sh[0], sh[1]).?;
+            try std.testing.expect(cfg.mode == 2 and cfg.bm == 64 and cfg.bn == 64 and cfg.nsg == 4 and cfg.swz == 3 and cfg.split == 1);
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_ext, sh[0], sh[1]));
+        }
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 1025, sh[0], sh[1]));
+    }
+    // Wide projections remain null above M=128 even with 1024 extension enabled.
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 768, 9856, 2048));
+    try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 768, 12288, 2048));
+    // Clamp bounds check.
+    setSmallMBlkMaxMOverride(2048);
+    try std.testing.expectEqual(@as(c_int, 1024), smallMBlockMode6MaxM());
+    setSmallMBlkMaxMOverride(128);
+    try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
 }
