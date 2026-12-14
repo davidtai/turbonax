@@ -58,7 +58,7 @@ them.
 | After the sweep | 2 rounds of coordinate descent, each followed by the H-weighted outer-scale refit (`--cd-iters` 2) |
 | Expert Hessians | one Hessian per expert; an expert with fewer routed tokens than K takes the bank Hessian; no shrink; no shared bank Hessian |
 | Tensors without a Hessian | the MTP head's tensors round RTN (`--rtn-without-hessian mtp`); any other such tensor is refused |
-| Compute | Metal GPU (`--gpu`); every tensor's unpack round trip checked (`--verify`) |
+| Compute | Metal GPU (`--gpu`), one shard at a time (`--workers 1`; more than 1 with `--gpu` is refused, so give `--no-gpu` for parallel CPU workers); every tensor's unpack round trip checked (`--verify`) |
 | N-gram table format | `hint4xl` (`L4G16M8-B128F`), `--gram balanced` |
 
 R0's recorded commands also gave `--batch 1 --forward omlx`, `--trunk-format hint8 --expert-format hint4l-g16 --gpu

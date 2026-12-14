@@ -1328,6 +1328,10 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
     if hessians is None and sketch_use is None and not no_hessians and not bool(a.dry_run):
         raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
                          "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
+    workers = max(1, int(a.workers))
+    if bool(a.gpu) and workers > 1:
+        raise ValueError(f"--workers {workers} with --gpu: the GPU rounds the shards one at a time in one process. "
+                         f"Refused: give --no-gpu to run {workers} CPU shard workers, or leave --workers at 1")
     return {
         "src": a.src,
         "dst": a.dst,
@@ -1345,7 +1349,7 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
         "actorder": actorder,
         "cd_iters": cd_iters,
         "post_sweep": post_sweep_record(cd_iters),
-        "workers": max(1, int(a.workers)),
+        "workers": workers,
         "mixed_hint8_layers": _parse_layer_set(a.mixed_hint8_layers),
         "emit_as_hint8": bool(a.emit_as_hint8),
         "bf16_scales": bool(a.bf16_scales),
@@ -1615,10 +1619,6 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         if yaqa_paper is not None and sketch_use == "yaqa" and "settings" not in sk_ and sk_.get("gate_up") != "split":
             raise ValueError("refused: --yaqa-mode paper rounds gate and up as two linears; the sketch is "
                              f"{sk_.get('gate_up')} (yaqa_sketch.py --gate-up split)")
-    if use_gpu and workers > 1:
-        print("[gpu] --gpu enabled: running shards sequentially on single Metal GPU (workers=1)", flush=True)
-        workers = 1
-
     npz_cache: Optional[Dict[str, np.ndarray]] = None
     if hessians is not None and hessians.is_file() and hessians.suffix == ".npz":
         loaded = np.load(hessians)
@@ -2361,7 +2361,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--include", action="append", default=None, help="Regex of extra tensor names to quantize")
     ap.add_argument("--exclude", action="append", default=None, help="Regex of tensor names to skip")
     ap.add_argument("--chunk-rows", type=int, default=1024, help="Row chunk size to bound memory")
-    ap.add_argument("--workers", type=int, default=1, help="Number of parallel shard worker processes")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="Number of parallel shard worker processes (CPU only: more than 1 with --gpu is refused; "
+                         "give --no-gpu)")
     ap.add_argument("--dry-run", action="store_true", help="Inspect headers and print conversion plan only")
     ap.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
                     help="Verify the bit-exact unpack round trip of every quantized tensor (on by default; --no-verify "

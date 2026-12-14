@@ -13,7 +13,9 @@ through the tool's own owner, then compares them field by field to RECIPE below.
   hessians         leaving out --hessians without --no-hessians is refused by name, by convert_settings and by the
                    command line (main), before any file is read; --no-hessians gives an RTN build; --no-hessians with
                    --hessians is refused; --dry-run needs no Hessians; --no-gpu and --no-verify turn their defaults off
-  build            the real convert, end to end, through main with the bare recipe command line (--src --dst
+  workers          --workers above 1 with --gpu (the default) is refused by name, by convert_settings and by main,
+                   before any file is read (it used to be forced to 1 with a printed line); --no-gpu keeps the workers
+  build           the real convert, end to end, through main with the bare recipe command line (--src --dst
                    --hessians) on the oracle's synthetic checkpoint plus an MTP head, with a collector-form H1 dir
                    (recipe_inputs): the pack's hint4l_quant marker, its report's hessian_policy and every quantized
                    tensor's record equal R0's recipe fields (R0_MARKER, R0_HESSIAN_POLICY, R0_TENSOR_CLASSES; no path,
@@ -399,7 +401,21 @@ def ngram():
          f"assemble --table parses (no --artifact) {asm_ok}")
 
 
-CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "build": build, "ngram": ngram}
+def workers():
+    import quantize_hint4l as qh
+
+    ap = qh.build_parser()
+    r1, m1 = refusal(lambda: qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--workers", "4"])), "--workers", "--gpu")
+    r2, m2 = refusal(lambda: qh.main(BARE_QUANTIZE + ["--workers", "4"]), "--workers", "--gpu")
+    cpu = qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--no-gpu", "--workers", "4"]))
+    cpu_ok = cpu["workers"] == 4 and cpu["gpu"] is False
+    case("workers", r1 and r2 and cpu_ok,
+         f"--workers 4 with the default --gpu refused by convert_settings {r1} ({m1}); by main {r2} ({m2}); "
+         f"--no-gpu --workers 4 keeps 4 CPU workers {cpu_ok}")
+
+
+CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "workers": workers, "build": build,
+         "ngram": ngram}
 
 
 def main(a):
