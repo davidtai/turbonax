@@ -184,6 +184,7 @@ var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l34_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l12_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_fuse_l34_bm64_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_fuse_l34_opt_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_solo_fuse_flag: std.atomic.Value(u8) = .init(0);
 var g_hc_smallm_max_m_env: std.atomic.Value(c_int) = .init(0);
 
@@ -199,11 +200,11 @@ var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@
 var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_norm_fast_cfgs: [513][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_smallm_down_fast_cfgs: [513][7][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
 var g_smallm_silu_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_up_fast_cfgs: [513][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_up_m192_opt_fast_cfgs: [513]std.atomic.Value(?*anyopaque) = @splat(.init(null));
-var g_smallm_silu_up_mix_fast_cfgs: [513][3][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
+var g_smallm_up_m192_opt_fast_cfgs: [513][4]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_silu_up_mix_fast_cfgs: [513][3][2][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(@splat(@splat(.init(null)))))));
 var g_smallm_norm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
@@ -238,6 +239,7 @@ pub fn reloadHcEnv() void {
     g_hc_smallm_fuse_l34_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l12_env.store(-1, .monotonic);
     g_hc_fuse_l34_bm64_flag.store(0, .monotonic);
+    g_hc_fuse_l34_opt_env.store(-1, .monotonic);
     g_hc_solo_fuse_flag.store(0, .monotonic);
     g_hc_smallm_max_m_env.store(0, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
@@ -281,10 +283,8 @@ pub fn reloadHcEnv() void {
         }
     }
     for (&g_smallm_down_fast_cfgs) |*m_row| {
-        for (m_row) |*bn_row| {
-            for (bn_row) |*sk_row| {
-                for (sk_row) |*slot| slot.store(null, .release);
-            }
+        for (m_row) |*mode_row| {
+            for (mode_row) |*slot| slot.store(null, .release);
         }
     }
     for (&g_smallm_silu_fast_cfgs) |*m_row| {
@@ -295,11 +295,17 @@ pub fn reloadHcEnv() void {
             for (bn_row) |*slot| slot.store(null, .release);
         }
     }
-    for (&g_smallm_up_m192_opt_fast_cfgs) |*slot| slot.store(null, .release);
+    for (&g_smallm_up_m192_opt_fast_cfgs) |*m_row| {
+        for (m_row) |*slot| slot.store(null, .release);
+    }
     for (&g_smallm_silu_up_mix_fast_cfgs) |*m_row| {
-        for (m_row) |*b_row| {
-            for (b_row) |*i_row| {
-                for (i_row) |*slot| slot.store(null, .release);
+        for (m_row) |*bm_row| {
+            for (bm_row) |*bn_row| {
+                for (bn_row) |*swz_row| {
+                    for (swz_row) |*i_row| {
+                        for (i_row) |*slot| slot.store(null, .release);
+                    }
+                }
             }
         }
     }
@@ -3257,18 +3263,18 @@ pub fn hcSmallMM192T64() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_m192_t64_env, "TNX_HC_SMALLM_M192_T64", null, &.{1});
 }
 
-/// Opt-in HC-1 small-M M>=192 up-mix optimization (`TNX_HC_SMALLM_M192_OPT`: `0` = default OFF, `1` = ON):
-/// selects `BM=64, BN=64, NSG=4` (`CAP=32`, 128 TGs at M=256), `HC6_SWZ=1` (`SWZ_W=8`), and `hT_0/hT_1`
-/// double-buffering at `MT_UP=1` (`HC6_DB_MT1=1`) when `m_rows >= 192` and `hidden % 64 == 0` (0-ULP bit-exact).
+/// Opt-in HC-1 small-M M>=192 up-mix optimization (`TNX_HC_SMALLM_M192_OPT`: `0` = default OFF,
+/// `1` = `BM=64, BN=64, NSG=4`, `2` = `BM=64, BN=32, NSG=4`, `3` = `BM=128, BN=32, NSG=4`, `4` = `BM=128, BN=32, NSG=8`;
+/// all with `HC6_SWZ=1` (`SWZ_W=8`) and `hT_0/hT_1` double-buffering `HC6_DB_MT1=1` at `m_rows >= 192`, 0-ULP bit-exact).
 pub fn hcSmallMM192Opt() c_int {
-    return readCachedChoiceEnv(&g_hc_smallm_m192_opt_env, "TNX_HC_SMALLM_M192_OPT", null, &.{1});
+    return readCachedChoiceEnv(&g_hc_smallm_m192_opt_env, "TNX_HC_SMALLM_M192_OPT", null, &.{ 1, 2, 3, 4 });
 }
 
-/// Opt-in HC-2 small-M M>=192 down-splitK optimization (`TNX_HC_SMALLM_M192_SK4`: `0` = default OFF, `1` = ON):
-/// switches `HC_MODE == 22` to `SPLIT_K=4, BM=64, BN=32, NSG=4` (`128 TGs` at M=256, `CAP=16`, 8 K-blocks/TG,
-/// 4x smaller `down_part`) when `m_rows >= 192` and `k_tot == 8192`.
+/// Opt-in HC-2 small-M M>=192 down-splitK optimization (`TNX_HC_SMALLM_M192_SK4`: `0` = default OFF,
+/// `1` = `BM=64, BN=32, NSG=4, SK=4`, `2` = `BM=128, BN=32, NSG=4, SK=8`, `3` = `BM=128, BN=16, NSG=4, SK=4`,
+/// `4` = `BM=64, BN=32, NSG=4, SK=8`, `5` = `BM=64, BN=16, NSG=4, SK=4`; when `m_rows >= 192` and `k_tot == 8192`).
 pub fn hcSmallMM192Sk4() c_int {
-    return readCachedChoiceEnv(&g_hc_smallm_m192_sk4_env, "TNX_HC_SMALLM_M192_SK4", null, &.{1});
+    return readCachedChoiceEnv(&g_hc_smallm_m192_sk4_env, "TNX_HC_SMALLM_M192_SK4", null, &.{ 1, 2, 3, 4, 5 });
 }
 
 /// Opt-in HC-2 FP16 `down_part` storage (`TNX_HC_SMALLM_PART_F16`: `0` = default OFF, `1` = ON):
@@ -3297,6 +3303,13 @@ pub fn hcSmallMFuseL12() c_int {
 /// at `m_rows >= 192` (`TNX_HC_FUSE_L34_BM64=1`, default OFF; halves redundant `up_w` DRAM reads vs `BM=32`, 0-ULP bit-exact).
 pub fn hcFuseL34Bm64Enabled() bool {
     return readCachedBoolEnv(&g_hc_fuse_l34_bm64_flag, "TNX_HC_FUSE_L34_BM64", false);
+}
+
+/// Opt-in Wave 29B `HC_MODE == 24` upgrade (`TNX_HC_FUSE_L34_OPT`: `0` = default unchanged,
+/// `1` = `BM=32, BN=64, NSG=4, HC6_SWZ=1` + `hT` DB at `m_rows >= 192`,
+/// `2` = `BM=32, BN=128, NSG=4, HC6_SWZ=1` + `hT` DB at `m_rows >= 192`; <=16KB SMEM, 0-ULP bit-exact).
+pub fn hcFuseL34Opt() c_int {
+    return readCachedChoiceEnv(&g_hc_fuse_l34_opt_env, "TNX_HC_FUSE_L34_OPT", null, &.{ 1, 2 });
 }
 
 /// Opt-in Wave 21B 2-launch NAX HC (`HC_MODE == 25 -> 24`, 162 launches/rd) for solo `M = 1..16` (`TNX_HC_SOLO_FUSE=1`, default OFF).
@@ -3480,22 +3493,40 @@ pub fn hcSmallMDownSplitK(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (m_rows < 1 or k_tot < 256 or @rem(k_tot, 256) != 0) return error.TurboNaxBadShape;
-    const m192_sk4 = (hcSmallMM192Sk4() != 0 and m_rows >= 192 and k_tot == 8192);
+    const m192_sk_mode: c_int = if (m_rows >= 192 and k_tot == 8192) hcSmallMM192Sk4() else 0;
     const part_f16 = (hcSmallMPartF16() != 0);
     const kern = try getSmallMDownSplitKKernel(part_f16);
-    const bn: c_int = if (m192_sk4) 32 else if (hcSmallMDownBn() == 32 and m_rows <= 256) 32 else 64;
-    const bn_idx: usize = @intFromBool(bn == 32);
-    const sk4_idx: usize = @intFromBool(m192_sk4);
+    const bn: c_int = switch (m192_sk_mode) {
+        1, 2, 4 => 32,
+        3, 5 => 16,
+        else => if (hcSmallMDownBn() == 32 and m_rows <= 256) 32 else 64,
+    };
+    const mode_idx: usize = switch (m192_sk_mode) {
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        4 => 5,
+        5 => 6,
+        else => @intFromBool(bn == 32),
+    };
     const f16_idx: usize = @intFromBool(part_f16);
     const is_std_shape = (k_tot == 8192 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx][sk4_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_smallm_down_fast_cfgs[@intCast(m_rows)][mode_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = if (m192_sk4) 64 else smallMNaxBm(m_rows);
-        const nsg: c_int = if (bm == 32 or bn == 32) 4 else 8;
-        const split_k: c_int = if (m192_sk4) 4 else smallMNaxSplitK(k_tot);
+        const bm: c_int = switch (m192_sk_mode) {
+            1, 4, 5 => 64,
+            2, 3 => 128,
+            else => smallMNaxBm(m_rows),
+        };
+        const nsg: c_int = if (m192_sk_mode != 0) 4 else if (bm == 32 or bn == 32) 4 else 8;
+        const split_k: c_int = switch (m192_sk_mode) {
+            1, 3, 5 => 4,
+            2, 4 => 8,
+            else => smallMNaxSplitK(k_tot),
+        };
         const key = SmallMDownSplitKCfgKey{
             .k_tot = k_tot,
             .m_rows = m_rows,
@@ -3529,7 +3560,7 @@ pub fn hcSmallMDownSplitK(
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx][sk4_idx][f16_idx].store(c_found.ctx, .release);
+            g_smallm_down_fast_cfgs[@intCast(m_rows)][mode_idx][f16_idx].store(c_found.ctx, .release);
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;
@@ -3638,22 +3669,40 @@ pub fn hcUpMixPrefillFromHSmallM(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const m192_opt = (hcSmallMM192Opt() != 0 and m_rows >= 192 and @rem(hidden, 64) == 0);
+    const m192_opt_raw = hcSmallMM192Opt();
+    const m192_opt_mode: c_int = if (m_rows >= 192) switch (m192_opt_raw) {
+        1 => if (@rem(hidden, 64) == 0) 1 else 0,
+        2, 3, 4 => if (@rem(hidden, 32) == 0) m192_opt_raw else 0,
+        else => 0,
+    } else 0;
+    const m192_opt = (m192_opt_mode != 0);
     const m192_t64 = (!m192_opt and hcSmallMM192T64() != 0 and m_rows >= 192 and @rem(hidden, 64) == 0);
     const use_bn32 = (!m192_opt and !m192_t64 and hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
-    if (m_rows < 1 or hc < 1 or hc > 8 or (if (use_bn32) (hidden < 32 or @rem(hidden, 32) != 0) else (hidden < 64 or @rem(hidden, 64) != 0))) {
+    const bn: c_int = switch (m192_opt_mode) {
+        1 => 64,
+        2, 3, 4 => 32,
+        else => if (use_bn32) 32 else 64,
+    };
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < bn or @rem(hidden, bn) != 0) {
         return error.TurboNaxBadShape;
     }
     const kern = if (m192_opt) try getUpMixPrefillFromHDbKernel() else try getUpMixPrefillFromHKernel();
     const up_bm_ovr = hcSmallMUpBm();
-    const bn: c_int = if (use_bn32) 32 else 64;
-    const bm: c_int = if (m192_opt or m192_t64)
-        64
-    else if (use_bn32)
-        (if (up_bm_ovr >= 32) @min(up_bm_ovr, @as(c_int, 64)) else 32)
-    else
-        (if (up_bm_ovr > 0) @min(up_bm_ovr, smallMNaxBm(m_rows)) else smallMNaxBm(m_rows));
-    const nsg: c_int = if (m192_opt or use_bn32) 4 else if (bm <= 32) 4 else 8;
+    const bm: c_int = switch (m192_opt_mode) {
+        1, 2 => 64,
+        3, 4 => 128,
+        else => if (m192_t64)
+            64
+        else if (use_bn32)
+            (if (up_bm_ovr >= 32) @min(up_bm_ovr, @as(c_int, 64)) else 32)
+        else
+            (if (up_bm_ovr > 0) @min(up_bm_ovr, smallMNaxBm(m_rows)) else smallMNaxBm(m_rows)),
+    };
+    const nsg: c_int = switch (m192_opt_mode) {
+        1, 2, 3 => 4,
+        4 => 8,
+        else => if (use_bn32) 4 else if (bm <= 32) 4 else 8,
+    };
     const swz: c_int = if (m192_opt) 1 else 0;
     const bn_idx: usize = @intFromBool(use_bn32);
     const bm_idx: usize = switch (bm) {
@@ -3666,7 +3715,7 @@ pub fn hcUpMixPrefillFromHSmallM(
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (m192_opt)
-            (if (g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)].load(.acquire)) |ctx| .{ .ctx = ctx } else null)
+            (if (g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)][@intCast(m192_opt_mode - 1)].load(.acquire)) |ctx| .{ .ctx = ctx } else null)
         else
             (if (g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null)
     else
@@ -3731,7 +3780,7 @@ pub fn hcUpMixPrefillFromHSmallM(
         };
         if (is_std_shape) {
             if (m192_opt) {
-                g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)].store(c_found.ctx, .release);
+                g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)][@intCast(m192_opt_mode - 1)].store(c_found.ctx, .release);
             } else {
                 g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].store(c_found.ctx, .release);
             }
@@ -3776,9 +3825,21 @@ pub fn hcSmallMSiluUpMixFromDownPart(
     const part_f16 = (dp_dt == .float16);
     const with_inj = inj_part_opt != null;
     const kern = try getSmallMSiluUpMixKernel(with_inj, part_f16);
-    const fuse_l34_bm64 = (hcFuseL34Bm64Enabled() and m_rows >= 192);
+    const fuse_l34_opt_raw = hcFuseL34Opt();
+    const fuse_l34_opt: c_int = if (m_rows >= 192)
+        (if (fuse_l34_opt_raw == 2 and hidden >= 128 and @rem(hidden, 128) == 0)
+            2
+        else if (fuse_l34_opt_raw == 1)
+            1
+        else
+            0)
+    else
+        0;
+    const fuse_l34_bm64 = (fuse_l34_opt == 0 and hcFuseL34Bm64Enabled() and m_rows >= 192);
     const up_bm_ovr = hcSmallMUpBm();
-    const bm: c_int = if (fuse_l34_bm64)
+    const bm: c_int = if (fuse_l34_opt != 0)
+        32
+    else if (fuse_l34_bm64)
         64
     else if (m_rows <= 16)
         16
@@ -3786,23 +3847,25 @@ pub fn hcSmallMSiluUpMixFromDownPart(
         32
     else
         16;
-    const swz: c_int = if (fuse_l34_bm64) 1 else 0;
+    const bn: c_int = if (fuse_l34_opt == 2) 128 else 64;
+    const nsg: c_int = 4;
+    const swz: c_int = if (fuse_l34_opt != 0 or fuse_l34_bm64) 1 else 0;
     const bm_idx: usize = switch (bm) {
         16 => 0,
         32 => 1,
         64 => 2,
         else => 0,
     };
+    const bn_idx: usize = @intFromBool(bn == 128);
+    const swz_idx: usize = @intFromBool(swz != 0);
     const inj_idx: usize = @intFromBool(with_inj);
     const f16_idx: usize = @intFromBool(part_f16);
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][inj_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][bn_idx][swz_idx][inj_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bn: c_int = 64;
-        const nsg: c_int = 4;
         const key = SmallMSiluUpMixCfgKey{
             .hc = hc,
             .hidden = hidden,
@@ -3847,7 +3910,7 @@ pub fn hcSmallMSiluUpMixFromDownPart(
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][inj_idx][f16_idx].store(c_found.ctx, .release);
+            g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][bn_idx][swz_idx][inj_idx][f16_idx].store(c_found.ctx, .release);
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;

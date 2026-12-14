@@ -7031,7 +7031,30 @@ pub fn qsaGatherSdpaTreePooled(
     return qsaGatherSdpaTreePooledWithOpts(
         q_all, new_k_all, new_v_all, kv_pool, slot_rows, hist_lens,
         blocks_all, anc_mask_all, dep_in, lanes, ratio, scale,
-        qsaTreeMultiQMode(), qsaK37FastMode(), s,
+        0, qsaTreeMultiQMode(), qsaK37FastMode(), s,
+    );
+}
+
+pub fn qsaGatherSdpaTreePooledWithNs(
+    q_all: mlx.mlx_array,
+    new_k_all: mlx.mlx_array,
+    new_v_all: mlx.mlx_array,
+    kv_pool: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    hist_lens: mlx.mlx_array,
+    blocks_all: ?mlx.mlx_array,
+    anc_mask_all: ?mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    lanes: []const QsaPooledTreeLane,
+    ratio: c_int,
+    scale: f32,
+    min_ns: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaGatherSdpaTreePooledWithOpts(
+        q_all, new_k_all, new_v_all, kv_pool, slot_rows, hist_lens,
+        blocks_all, anc_mask_all, dep_in, lanes, ratio, scale,
+        min_ns, qsaTreeMultiQMode(), qsaK37FastMode(), s,
     );
 }
 
@@ -7048,6 +7071,7 @@ fn qsaGatherSdpaTreePooledWithOpts(
     lanes: []const QsaPooledTreeLane,
     ratio: c_int,
     scale: f32,
+    min_ns: c_int,
     multiq_mode: i32,
     k40_fast_mode: i32,
     s: mlx.mlx_stream,
@@ -7188,6 +7212,8 @@ fn qsaGatherSdpaTreePooledWithOpts(
         max_ns = @max(max_ns, @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch)));
     }
     if (max_ns > QSA_DECODE_MAX_NS) return error.TurboNaxBadShape;
+    max_ns = @max(max_ns, min_ns);
+    if (max_ns > QSA_DECODE_MAX_NS) max_ns = QSA_DECODE_MAX_NS;
 
     const scale_bits: i32 = @bitCast(scale);
     meta_vals[0] = ratio;
