@@ -1014,6 +1014,8 @@ const Stage2H4CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk:
 const Stage1SwigluH4CfgKey = struct { total_pairs: c_int, inter: c_int, k: c_int, topk: c_int, gs: c_int, n_lut: u32, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const UnpackH4CfgKey = struct { e: c_int, n: c_int, k: c_int, row_off: c_int, gs: c_int, n_lut: u32, with_dep: bool, unpack_mode: u8, tg_stage: bool, v3_shuf: bool, unpack_v4: u8 };
 const GroupedH4CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, apply_score: bool, gs: c_int, n_lut: u32, max_u: c_int, s2_iters: c_int, reuse_variant: u8 = 0, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const GroupedH4S1SharedCfgKey = struct { m_rows: c_int, total_pairs: c_int, n: c_int, k: c_int, topk: c_int, max_u: c_int, fix57: bool, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const GroupedH4S2SharedCfgKey = struct { m_rows: c_int, total_pairs: c_int, n: c_int, k: c_int, topk: c_int, max_u: c_int, s2_iters: c_int, s2_reuse: u8, x_dt: mlx.mlx_dtype, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const GemvH4I8CfgKey = struct { total_pairs: c_int, n: c_int, k: c_int, topk: c_int, is_stage1: bool, gs: c_int, n_lut: u32, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Stage2H4I8CfgKey = struct { m_rows: c_int, k_out: c_int, inter: c_int, topk: c_int, gs: c_int, n_lut: u32, with_shared: bool, out_dt: mlx.mlx_dtype };
 const CoopGemmH4CfgKey = struct { total_pairs: c_int, max_tiles: c_int, n: c_int, k: c_int, is_mapped: bool, gs: c_int, n_lut: u32, out_dt: mlx.mlx_dtype };
@@ -1040,6 +1042,8 @@ var g_stage2_h4_cfgs: std.AutoHashMapUnmanaged(Stage2H4CfgKey, mlx.mlx_fast_meta
 var g_unpack_h4_cfgs: std.AutoHashMapUnmanaged(UnpackH4CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_grouped_h4_cfgs: std.AutoHashMapUnmanaged(GroupedH4CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_grouped_h4_fast_cfgs: std.AutoHashMapUnmanaged(GroupedH4CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_grouped_h4_s1_shared_cfgs: std.AutoHashMapUnmanaged(GroupedH4S1SharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_grouped_h4_s2_shared_cfgs: std.AutoHashMapUnmanaged(GroupedH4S2SharedCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gemv_h4_i8_cfgs: std.AutoHashMapUnmanaged(GemvH4I8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_stage2_h4_i8_cfgs: std.AutoHashMapUnmanaged(Stage2H4I8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_coop_h4_cfgs: std.AutoHashMapUnmanaged(CoopGemmH4CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -1155,6 +1159,8 @@ var det5_build_table_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var det5_build_table_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var grouped_gemv_kernel: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var grouped_gemv_fast_kernel: [17]?mlx.mlx_fast_metal_kernel = @splat(null);
+var grouped_s1_shared_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var grouped_s2_shared_kernel: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var group_small_m_2048_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var group_hybrid_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hot_s1_ws_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1200,6 +1206,7 @@ var g_h4l_s1_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_grp_fast_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_s1_reuse_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_s2_reuse_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+var g_h4l_s2_reuse_min_p_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_h4l_m17_reglut_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_m17_reglut_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_s1_fix57_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
@@ -1274,6 +1281,49 @@ fn h4lS2ReuseMode() u8 {
     const val: i32 = dispatch_env.mode("TNX_H4L_S2_REUSE", "012", 0);
     g_h4l_s2_reuse_atomic.store(val, .monotonic);
     return @intCast(val);
+}
+
+/// Optional minimum `total_pairs` override for Constant-LUT `MODE 17` S2 reuse (`TNX_H4L_S2_REUSE_MIN_P`).
+/// Returns `0` when unset (preserving legacy per-mode thresholds: `128` for mode 1, `192` for mode 2),
+/// or the clamped `>= 1` override (e.g. `32` to unlock `MODE 17` S2 reuse for `B=1` `W=4..16` `P=32..128`).
+pub fn h4lS2ReuseMinP() c_int {
+    const cached = g_h4l_s2_reuse_min_p_atomic.load(.monotonic);
+    if (cached >= 0) return cached;
+    var val: i32 = 0;
+    if (std.c.getenv("TNX_H4L_S2_REUSE_MIN_P")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.fmt.parseInt(i32, sp, 10)) |parsed| {
+            if (parsed > 0) val = parsed;
+        } else |_| {}
+    }
+    g_h4l_s2_reuse_min_p_atomic.store(val, .monotonic);
+    return val;
+}
+
+/// Explicit override for `TNX_H4L_S2_REUSE_MIN_P` (`null` restores env-driven cache, `0` uses legacy defaults).
+pub fn setH4lS2ReuseMinPOverride(val: ?c_int) void {
+    g_h4l_s2_reuse_min_p_atomic.store(if (val) |v| @max(@as(i32, 0), v) else -1, .monotonic);
+}
+
+/// Reloads grouped S2 reuse / fast / iters env caches (for parity/microbench harnesses).
+pub fn reloadH4lS2ReuseEnv() void {
+    g_h4l_s2_reuse_atomic.store(-1, .monotonic);
+    g_h4l_s2_reuse_min_p_atomic.store(-1, .monotonic);
+    g_h4l_grp_fast_atomic.store(-1, .monotonic);
+    g_h4l_grp_s2_iters_atomic.store(-1, .monotonic);
+}
+
+fn resolveH4lS2ReuseMode(total_pairs: c_int) u8 {
+    const mode = h4lS2ReuseMode();
+    const ovr_min_p = h4lS2ReuseMinP();
+    if (mode == 1) {
+        const min_p: c_int = if (ovr_min_p > 0) ovr_min_p else 128;
+        if (total_pairs >= min_p) return 1;
+    } else if (mode == 2) {
+        const min_p: c_int = if (ovr_min_p > 0) ovr_min_p else 192;
+        if (total_pairs >= min_p) return 2;
+    }
+    return 0;
 }
 
 /// Opt-in Wave 6 MODE 17 Reg-LUT grouped HINT4L MoE (`TNX_H4L_M17_REGLUT=1` or `MLX_SERVE_QWEN4_H4L_M17_REGLUT=1`, default OFF).
@@ -2647,6 +2697,44 @@ fn getGroupedGemvFastKernel(variant: u8) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getGroupedS1SharedKernel(fix57: bool) !mlx.mlx_fast_metal_kernel {
+    const slot: usize = @intFromBool(fix57);
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (grouped_s1_shared_kernel[slot]) |k| return k;
+    const kname: [*:0]const u8 = if (fix57) "hint4l_moe_grp_s1_shared_fix57" else "hint4l_moe_grp_s1_shared";
+    const hdr: [*:0]const u8 = if (fix57)
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 1\n" ++ H4L_FAST_HEADER
+    else
+        "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 1\n#define H4_S1_REUSE 0\n#define H4_S1_FIX57 0\n" ++ H4L_FAST_HEADER;
+    const ins = [_][*:0]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "W_SH", "WS_SH" };
+    const k = try buildKernel(kname, &ins, &.{"Y"}, hdr, false);
+    grouped_s1_shared_kernel[slot] = k;
+    return k;
+}
+
+fn getGroupedS2SharedKernel(s2_reuse: u8) !mlx.mlx_fast_metal_kernel {
+    const slot: usize = @min(@as(usize, s2_reuse), 2);
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    if (grouped_s2_shared_kernel[slot]) |k| return k;
+    const kname: [*:0]const u8 = switch (slot) {
+        1 => "hint4l_moe_grp_s2_shared_r1",
+        2 => "hint4l_moe_grp_s2_shared_r2",
+        else => "hint4l_moe_grp_s2_shared",
+    };
+    const hdr: [*:0]const u8 = switch (slot) {
+        1 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 1\n" ++ H4L_FAST_HEADER,
+        2 => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n#define H4_S2_REUSE 2\n" ++ H4L_FAST_HEADER,
+        else => "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_WITH_SHARED 2\n" ++ H4L_FAST_HEADER,
+    };
+    const ins = [_][*:0]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "W_SH", "WS_SH" };
+    const outs = [_][*:0]const u8{ "Y", "Y_SH" };
+    const k = try buildKernel(kname, &ins, &outs, hdr, false);
+    grouped_s2_shared_kernel[slot] = k;
+    return k;
+}
+
 fn getGroupSmallM2048Kernel(emit_inv: bool) !mlx.mlx_fast_metal_kernel {
     const slot: usize = @intFromBool(emit_inv);
     _ = std.c.pthread_mutex_lock(&g_mu);
@@ -3826,14 +3914,274 @@ fn moeGroupedGemvHint4lB256ModeWithIters(
     req_s2_iters: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const s2_mode: u8 = if (k == 512 and !is_stage1) blk: {
-        const m = h4lS2ReuseMode();
-        if (m == 1 and total_pairs >= 128) break :blk 1;
-        if (m == 2 and total_pairs >= 192) break :blk 2;
-        break :blk 0;
-    } else 0;
+    const s2_mode: u8 = if (k == 512 and !is_stage1) resolveH4lS2ReuseMode(total_pairs) else 0;
     const s1_reuse: bool = is_stage1 and k >= 1024 and h4lS1ReuseEnabled();
     return groupedWithReuse(x_rot, w, ms, ws, grp, scores_opt, total_pairs, n, k, topk, is_stage1, group_size, out_dt, fast, req_s2_iters, s2_mode, s1_reuse, s);
+}
+
+/// Output of `moeGroupedGemvHint4lS2WithShared`: disjoint `[P, N]` routed weighted outputs
+/// and `[M, N]` shared down outputs, ready for zero-copy `hint8_moe_fused.moeSumTopKWithShared`.
+pub const GroupedS2WithSharedOut = struct {
+    y_routed: mlx.mlx_array,
+    y_shared: mlx.mlx_array,
+
+    pub fn deinit(self: *GroupedS2WithSharedOut) void {
+        if (self.y_routed.ctx != null) {
+            _ = mlx.mlx_array_free(self.y_routed);
+            self.y_routed.ctx = null;
+        }
+        if (self.y_shared.ctx != null) {
+            _ = mlx.mlx_array_free(self.y_shared);
+            self.y_shared.ctx = null;
+        }
+    }
+};
+
+/// Wave 22B Parallel Grouped+Shared HINT4L Stage-1 (`MODE 17`, `H4_WITH_SHARED == 1`, `grid.z = max_u + ceil(M/8)`):
+///   - `z < max_u`: parallel expert-grouped HINT4L L4G16 Stage-1 -> `Y[0 .. P, N]`
+///   - `z >= max_u`: parallel HINT8 B256F `shared_gate_up` (`W_SH [N, K]` i8, `WS_SH [K/256, N]` f32) -> `Y[P .. P+M, N]`
+/// Emits `Y1_ALL [P + M, N]` for a single fused `swigluRotHint8` launch. Zero host sync, 0-ULP deterministic.
+pub fn moeGroupedGemvHint4lS1WithShared(
+    x_rot: mlx.mlx_array,
+    w_gu: mlx.mlx_array,
+    ms_gu: mlx.mlx_array,
+    ws_gu: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    w_sgu: mlx.mlx_array,
+    ws_sgu: mlx.mlx_array,
+    m_rows: c_int,
+    n: c_int,
+    k: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (m_rows < 1 or m_rows > 16 or topk < 1 or topk > 128 or n < 1 or k < 256 or @rem(k, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    const total_pairs = m_rows * topk;
+    if (total_pairs < 1 or total_pairs > 128 or grp.max_u < 1) return error.TurboNaxBadShape;
+    const x_dt = mlx.mlx_array_dtype(x_rot);
+    if (x_dt != .float32 and x_dt != .bfloat16 and x_dt != .float16) return error.TurboNaxBadShape;
+    if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(w_gu) != .uint8 or mlx.mlx_array_dtype(ms_gu) != .uint64 or mlx.mlx_array_dtype(ws_gu) != .float32) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(w_sgu) != .int8 or mlx.mlx_array_dtype(ws_sgu) != .float32) return error.TurboNaxBadShape;
+
+    const nb_k = @divExact(k, 256);
+    const x_sh = mlx.getShape(x_rot);
+    if (x_sh.len < 2 or x_sh[x_sh.len - 1] != k or mlx.mlx_array_size(x_rot) < @as(usize, @intCast(m_rows)) * @as(usize, @intCast(k))) {
+        return error.TurboNaxBadShape;
+    }
+    const wq_sh = mlx.getShape(w_gu);
+    const wm_sh = mlx.getShape(ms_gu);
+    const ws_sh = mlx.getShape(ws_gu);
+    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != n or wq_sh[2] != @divExact(k, 2)) return error.TurboNaxBadShape;
+    if (wm_sh.len != 3 or wm_sh[0] != wq_sh[0] or wm_sh[1] != n or wm_sh[2] != nb_k) return error.TurboNaxBadShape;
+    if (ws_sh.len != 3 or ws_sh[0] != wq_sh[0] or ws_sh[1] != n or ws_sh[2] != nb_k) return error.TurboNaxBadShape;
+    const wsg_sh = mlx.getShape(w_sgu);
+    const wss_sh = mlx.getShape(ws_sgu);
+    if (wsg_sh.len != 2 or wsg_sh[0] != n or wsg_sh[1] != k) return error.TurboNaxBadShape;
+    if (wss_sh.len != 2 or wss_sh[0] != nb_k or wss_sh[1] != n) return error.TurboNaxBadShape;
+
+    const scores_arr = getDummyOneArr();
+    const sc_dt = mlx.mlx_array_dtype(scores_arr);
+    const fix57 = (k >= 1024) and h4lS1Fix57Enabled();
+    const kern = try getGroupedS1SharedKernel(fix57);
+    const sgs: c_int = 8;
+    const rows_per_sg: c_int = 2;
+    const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
+    const sh_z_slices: c_int = @divTrunc(m_rows + 7, 8);
+    const key = GroupedH4S1SharedCfgKey{
+        .m_rows = m_rows,
+        .total_pairs = total_pairs,
+        .n = n,
+        .k = k,
+        .topk = topk,
+        .max_u = grp.max_u,
+        .fix57 = fix57,
+        .x_dt = x_dt,
+        .out_dt = out_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    const kcfg = g_grouped_h4_s1_shared_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_mu);
+        }
+        const osh = [_]c_int{ total_pairs + m_rows, n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, n_blocks * sgs, grp.max_u + sh_z_slices));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, sgs, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", sc_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_TOP", topk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IS_STAGE1", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "APPLY_SCORE", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S2_ITERS", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_U", grp.max_u));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOTAL_PAIRS", total_pairs));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_TOK", m_rows));
+        try g_grouped_h4_s1_shared_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_mu);
+
+    const ins = [_]mlx.mlx_array{ x_rot, w_gu, ms_gu, ws_gu, grp.active_exp, grp.exp_off, grp.num_active, grp.sorted_pair, scores_arr, w_sgu, ws_sgu };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
+    return y;
+}
+
+/// Wave 22B Parallel Grouped+Shared HINT4L Stage-2 (`MODE 17`, `H4_WITH_SHARED == 2`, `grid.z = max_u + ceil(M/8)`):
+///   - `z < max_u`: parallel expert-grouped HINT4L L4G16 Stage-2 (honoring `TNX_H4L_S2_REUSE` + `TNX_H4L_S2_REUSE_MIN_P`) -> `y_routed [P, N]`
+///   - `z >= max_u`: parallel HINT8 B256F `shared_down` (`W_SH [N, K]` i8, `WS_SH [K/256, N]` f32) -> `y_shared [M, N]`
+/// Consumes `ACT_ROT_ALL [P + M, K]` and emits disjoint `y_routed` + `y_shared` directly for `moeSumTopKWithShared`.
+pub fn moeGroupedGemvHint4lS2WithShared(
+    act_rot_all: mlx.mlx_array,
+    w_dn: mlx.mlx_array,
+    ms_dn: mlx.mlx_array,
+    ws_dn: mlx.mlx_array,
+    grp: *const hint8_moe_fused.GroupSmallMOut,
+    scores: mlx.mlx_array,
+    w_sdn: mlx.mlx_array,
+    ws_sdn: mlx.mlx_array,
+    m_rows: c_int,
+    n: c_int,
+    k: c_int,
+    topk: c_int,
+    out_dt: mlx.mlx_dtype,
+    st: mlx.mlx_stream,
+) !GroupedS2WithSharedOut {
+    if (m_rows < 1 or m_rows > 16 or topk < 1 or topk > 128 or n < 1 or k < 256 or @rem(k, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    const total_pairs = m_rows * topk;
+    if (total_pairs < 1 or total_pairs > 128 or grp.max_u < 1) return error.TurboNaxBadShape;
+    const x_dt = mlx.mlx_array_dtype(act_rot_all);
+    if (x_dt != .float32 and x_dt != .bfloat16 and x_dt != .float16) return error.TurboNaxBadShape;
+    if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(w_dn) != .uint8 or mlx.mlx_array_dtype(ms_dn) != .uint64 or mlx.mlx_array_dtype(ws_dn) != .float32) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(w_sdn) != .int8 or mlx.mlx_array_dtype(ws_sdn) != .float32) return error.TurboNaxBadShape;
+    const sc_dt = mlx.mlx_array_dtype(scores);
+    if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
+
+    const nb_k = @divExact(k, 256);
+    const act_sh = mlx.getShape(act_rot_all);
+    if (act_sh.len != 2 or act_sh[0] != total_pairs + m_rows or act_sh[1] != k) return error.TurboNaxBadShape;
+    const wq_sh = mlx.getShape(w_dn);
+    const wm_sh = mlx.getShape(ms_dn);
+    const ws_sh = mlx.getShape(ws_dn);
+    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != n or wq_sh[2] != @divExact(k, 2)) return error.TurboNaxBadShape;
+    if (wm_sh.len != 3 or wm_sh[0] != wq_sh[0] or wm_sh[1] != n or wm_sh[2] != nb_k) return error.TurboNaxBadShape;
+    if (ws_sh.len != 3 or ws_sh[0] != wq_sh[0] or ws_sh[1] != n or ws_sh[2] != nb_k) return error.TurboNaxBadShape;
+    const wsd_sh = mlx.getShape(w_sdn);
+    const wss_sh = mlx.getShape(ws_sdn);
+    if (wsd_sh.len != 2 or wsd_sh[0] != n or wsd_sh[1] != k) return error.TurboNaxBadShape;
+    if (wss_sh.len != 2 or wss_sh[0] != nb_k or wss_sh[1] != n) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(scores) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+
+    var flat_sc = mlx.mlx_array{ .ctx = null };
+    defer if (flat_sc.ctx != null) {
+        _ = mlx.mlx_array_free(flat_sc);
+    };
+    const scores_arr = if (mlx.mlx_array_ndim(scores) != 1) blk_s1: {
+        flat_sc = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&flat_sc, scores, &[_]c_int{total_pairs}, 1, st));
+        break :blk_s1 flat_sc;
+    } else scores;
+
+    const sgs: c_int = 8;
+    const req_s2_iters = h4lGrpS2Iters();
+    const s2_iters: c_int = if (k == 512) blk_s2i: {
+        if (req_s2_iters == 4 and @rem(n, sgs * 8) == 0) break :blk_s2i 4;
+        if (req_s2_iters >= 2 and @rem(n, sgs * 4) == 0) break :blk_s2i 2;
+        break :blk_s2i 1;
+    } else 1;
+    const req_reuse = if (k == 512) resolveH4lS2ReuseMode(total_pairs) else 0;
+    const s2_reuse: u8 = if (req_reuse == 2 and k == 512 and sdk.mlx_device.naxAvailable())
+        2
+    else if (req_reuse == 1 and k == 512 and s2_iters == 2 and @rem(n, 32) == 0 and
+        topk == 8 and x_dt == .bfloat16 and out_dt == .bfloat16 and sdk.mlx_device.naxAvailable())
+        1
+    else
+        0;
+
+    const kern = try getGroupedS2SharedKernel(s2_reuse);
+    const rows_per_sg: c_int = 2 * s2_iters;
+    const n_blocks = @divTrunc(n + sgs * rows_per_sg - 1, sgs * rows_per_sg);
+    const sh_z_slices: c_int = @divTrunc(m_rows + 7, 8);
+    const key = GroupedH4S2SharedCfgKey{
+        .m_rows = m_rows,
+        .total_pairs = total_pairs,
+        .n = n,
+        .k = k,
+        .topk = topk,
+        .max_u = grp.max_u,
+        .s2_iters = s2_iters,
+        .s2_reuse = s2_reuse,
+        .x_dt = x_dt,
+        .sc_dt = sc_dt,
+        .out_dt = out_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    const kcfg = g_grouped_h4_s2_shared_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_mu);
+        }
+        const osh_r = [_]c_int{ total_pairs, n };
+        const osh_s = [_]c_int{ m_rows, n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh_r, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh_s, 2, out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, n_blocks * sgs, grp.max_u + sh_z_slices));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, sgs, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", sc_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_TOP", topk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IS_STAGE1", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "APPLY_SCORE", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S2_ITERS", s2_iters));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_U", grp.max_u));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOTAL_PAIRS", total_pairs));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M_TOK", m_rows));
+        try g_grouped_h4_s2_shared_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_mu);
+
+    const ins = [_]mlx.mlx_array{ act_rot_all, w_dn, ms_dn, ws_dn, grp.active_exp, grp.exp_off, grp.num_active, grp.sorted_pair, scores_arr, w_sdn, ws_sdn };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, kcfg, st));
+
+    var y_routed = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y_routed);
+    var y_shared = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y_shared);
+    try mlx.check(mlx.mlx_vector_array_get(&y_routed, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&y_shared, ov, 1));
+    return .{ .y_routed = y_routed, .y_shared = y_shared };
 }
 
 /// Wave 6 MODE 17 Reg-LUT Stage-1 emitting contiguous sorted rows `y1_sorted[p, N]`

@@ -4776,19 +4776,9 @@ static_assert(K >= 256 && (K % 256) == 0, "K must be a multiple of 256");
 #ifndef H4_COLD_OFFSET
 #define H4_COLD_OFFSET 0
 #endif
-const uint lane = thread_index_in_simdgroup;
-#if H4_COLD_OFFSET != 0
-const uint u = thread_position_in_grid.z + HOT_META[0];
-#else
-const uint u = thread_position_in_grid.z;
+#ifndef H4_WITH_SHARED
+#define H4_WITH_SHARED 0
 #endif
-if (u >= NUM_ACTIVE[0]) return;
-
-const uint ex = ACTIVE_EXP[u];
-const uint p_lo = EXP_OFF[u];
-const uint p_hi = EXP_OFF[u + 1u];
-
-constexpr int NB = K / 256;
 #ifndef H4_S1_REUSE
 #define H4_S1_REUSE 0
 #endif
@@ -4813,6 +4803,8 @@ constexpr int NB = K / 256;
 #ifndef H4_S1_FIX57
 #define H4_S1_FIX57 0
 #endif
+
+constexpr int NB = K / 256;
 static_assert(S2_ITERS >= 1, "S2_ITERS must be >= 1");
 static_assert(NB == 2 || S2_ITERS == 1, "S2_ITERS > 1 requires NB == 2");
 static_assert(H4_S1_SWIGLU == 0 || H4_S1_REUSE == 0, "H4_S1_SWIGLU requires H4_S1_REUSE == 0");
@@ -4830,6 +4822,154 @@ static_assert(H4_S1_SWIGLU == 0 || H4_S1_REUSE == 0, "H4_S1_SWIGLU requires H4_S
       if (HAS_N1_) (Y_PTR_)[(OFF_) + 1u] = T(O1_);                                      \
     }                                                                                   \
   } while (0)
+
+const uint lane = thread_index_in_simdgroup;
+#if H4_COLD_OFFSET != 0
+const uint u = thread_position_in_grid.z + HOT_META[0];
+#else
+const uint u = thread_position_in_grid.z;
+#endif
+
+#if H4_WITH_SHARED == 1
+if (u >= uint(MAX_U)) {
+  const int n0 = int(thread_position_in_grid.y) * 2;
+  if (n0 >= N) return;
+  const bool has_n1 = (n0 + 1 < N);
+  const int tok_lo = int(u - uint(MAX_U)) * 8;
+  const int tok_hi = metal::min(tok_lo + 8, M_TOK);
+  if (tok_lo >= tok_hi) return;
+  const int n_tok = tok_hi - tok_lo;
+  const uint half_sg = lane >> 4;
+  const uint sub = lane & 15u;
+  const device int8_t* w_srow0 = W_SH + size_t(n0) * size_t(K);
+  const device int8_t* w_srow1 = has_n1 ? (w_srow0 + size_t(K)) : w_srow0;
+  float s_acc0[8];
+  float s_acc1[8];
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < 8; ++j) {
+    s_acc0[j] = 0.0f;
+    s_acc1[j] = 0.0f;
+  }
+  for (int g_s = int(half_sg); g_s < NB; g_s += 2) {
+    const uint k0_s = uint(g_s) * 256u + sub * 16u;
+    const uint4 wq0 = *(const device uint4*)(w_srow0 + k0_s);
+    const uint4 wq1 = has_n1 ? *(const device uint4*)(w_srow1 + k0_s) : uint4(0u);
+    const float ws_s0 = WS_SH[size_t(g_s) * size_t(N) + size_t(n0)];
+    const float ws_s1 = has_n1 ? WS_SH[size_t(g_s) * size_t(N) + size_t(n0 + 1)] : 0.0f;
+    if (has_n1) {
+      for (int j = 0; j < n_tok; ++j) {
+        float d0, d1;
+        h4_dot16_i8_2row_lowreg_dev(wq0, wq1, X_ROT + size_t(tok_lo + j) * size_t(K) + k0_s, d0, d1);
+        s_acc0[j] = metal::fma(d0, ws_s0, s_acc0[j]);
+        s_acc1[j] = metal::fma(d1, ws_s1, s_acc1[j]);
+      }
+    } else {
+      for (int j = 0; j < n_tok; ++j) {
+        const float d0 = h4_dot16_i8_lowreg_dev(wq0, X_ROT + size_t(tok_lo + j) * size_t(K) + k0_s);
+        s_acc0[j] = metal::fma(d0, ws_s0, s_acc0[j]);
+      }
+    }
+  }
+  for (int j = 0; j < n_tok; ++j) {
+    const float tot0 = simd_sum(s_acc0[j]);
+    const float tot1 = has_n1 ? simd_sum(s_acc1[j]) : 0.0f;
+    if (lane == 0u) {
+      const size_t y_base = size_t(TOTAL_PAIRS + tok_lo + j) * size_t(N) + size_t(n0);
+      H4_M17_STORE2(Y, y_base, tot0, tot1, has_n1);
+    }
+  }
+  return;
+}
+#elif H4_WITH_SHARED == 2
+if (u >= uint(MAX_U)) {
+  const int tok_lo = int(u - uint(MAX_U)) * 8;
+  const int tok_hi = metal::min(tok_lo + 8, M_TOK);
+  if (tok_lo >= tok_hi) return;
+  if constexpr (NB == 2) {
+    const int n0_base = int(thread_position_in_grid.y) * (2 * S2_ITERS);
+    if (n0_base >= N) return;
+    const uint half_sg = lane >> 4;
+    const uint sub16 = lane & 15u;
+    const uint g = sub16 >> 3;
+    const uint x_off = sub16 * 32u;
+    for (int it = 0; it < S2_ITERS; ++it) {
+      const int n0 = n0_base + it * 2;
+      if (n0 >= N) break;
+      const bool has_n1 = (n0 + 1 < N);
+      const bool active_row = (half_sg == 0u) || has_n1;
+      const int row_my = active_row ? (n0 + int(half_sg)) : n0;
+      const device int8_t* w_ptr = W_SH + size_t(row_my) * 512u + x_off;
+      const uint4 wq_lo = *(const device uint4*)w_ptr;
+      const uint4 wq_hi = *(const device uint4*)(w_ptr + 16u);
+      const float ws_s = WS_SH[size_t(g) * size_t(N) + size_t(row_my)];
+      for (int tok = tok_lo; tok < tok_hi; ++tok) {
+        const device XT* xp = X_ROT + size_t(TOTAL_PAIRS + tok) * 512u + x_off;
+        const float d0 = h4_dot16_i8_lowreg_dev(wq_lo, xp);
+        const float d1 = h4_dot16_i8_lowreg_dev(wq_hi, xp + 16u);
+        float v = (d0 + d1) * ws_s;
+        v += simd_shuffle_xor(v, ushort(8));
+        v += simd_shuffle_xor(v, ushort(4));
+        v += simd_shuffle_xor(v, ushort(2));
+        v += simd_shuffle_xor(v, ushort(1));
+        const float v1 = simd_shuffle(v, ushort(16));
+        if (lane == 0u) {
+          H4_M17_STORE2(Y_SH, size_t(tok) * size_t(N) + size_t(n0), v, v1, has_n1);
+        }
+      }
+    }
+  } else {
+    const int n0 = int(thread_position_in_grid.y) * 2;
+    if (n0 >= N) return;
+    const bool has_n1 = (n0 + 1 < N);
+    const int n_tok = tok_hi - tok_lo;
+    const uint half_sg = lane >> 4;
+    const uint sub = lane & 15u;
+    const device int8_t* w_srow0 = W_SH + size_t(n0) * size_t(K);
+    const device int8_t* w_srow1 = has_n1 ? (w_srow0 + size_t(K)) : w_srow0;
+    float s_acc0[8];
+    float s_acc1[8];
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 8; ++j) {
+      s_acc0[j] = 0.0f;
+      s_acc1[j] = 0.0f;
+    }
+    for (int g_s = int(half_sg); g_s < NB; g_s += 2) {
+      const uint k0_s = uint(g_s) * 256u + sub * 16u;
+      const uint4 wq0 = *(const device uint4*)(w_srow0 + k0_s);
+      const uint4 wq1 = has_n1 ? *(const device uint4*)(w_srow1 + k0_s) : uint4(0u);
+      const float ws_s0 = WS_SH[size_t(g_s) * size_t(N) + size_t(n0)];
+      const float ws_s1 = has_n1 ? WS_SH[size_t(g_s) * size_t(N) + size_t(n0 + 1)] : 0.0f;
+      if (has_n1) {
+        for (int j = 0; j < n_tok; ++j) {
+          float d0, d1;
+          h4_dot16_i8_2row_lowreg_dev(wq0, wq1, X_ROT + size_t(TOTAL_PAIRS + tok_lo + j) * size_t(K) + k0_s, d0, d1);
+          s_acc0[j] = metal::fma(d0, ws_s0, s_acc0[j]);
+          s_acc1[j] = metal::fma(d1, ws_s1, s_acc1[j]);
+        }
+      } else {
+        for (int j = 0; j < n_tok; ++j) {
+          const float d0 = h4_dot16_i8_lowreg_dev(wq0, X_ROT + size_t(TOTAL_PAIRS + tok_lo + j) * size_t(K) + k0_s);
+          s_acc0[j] = metal::fma(d0, ws_s0, s_acc0[j]);
+        }
+      }
+    }
+    for (int j = 0; j < n_tok; ++j) {
+      const float tot0 = simd_sum(s_acc0[j]);
+      const float tot1 = has_n1 ? simd_sum(s_acc1[j]) : 0.0f;
+      if (lane == 0u) {
+        H4_M17_STORE2(Y_SH, size_t(tok_lo + j) * size_t(N) + size_t(n0), tot0, tot1, has_n1);
+      }
+    }
+  }
+  return;
+}
+#endif
+
+if (u >= NUM_ACTIVE[0]) return;
+
+const uint ex = ACTIVE_EXP[u];
+const uint p_lo = EXP_OFF[u];
+const uint p_hi = EXP_OFF[u + 1u];
 
 if constexpr (NB == 2) {
   const int n0_base = int(thread_position_in_grid.y) * (2 * S2_ITERS);
