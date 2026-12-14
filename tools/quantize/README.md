@@ -46,7 +46,8 @@ table directory's name, which `assemble` records.
 ### Resolved settings
 
 `quantize_hint4l.convert_settings` turns the arguments into these settings, and R0's `hint4l_report.json` records
-them.
+them. `build_parser()` owns every default: a field that a caller's arguments leave out, from the command line or from
+Python, takes the parser's default, and `convert` reads its settings from `convert_settings` only.
 
 | Setting | Value |
 |---|---|
@@ -63,7 +64,8 @@ them.
 
 R0's recorded commands also gave `--batch 1 --forward omlx`, `--trunk-format hint8 --expert-format hint4l-g16 --gpu
 --rtn-without-hessian mtp --verify` explicitly. `tests/standard_recipe_test.py` checks that those commands and the
-commands above resolve to the same settings.
+commands above resolve to the same settings. Its `build` case runs the bare quantize command end to end on a small
+synthetic checkpoint and checks that the pack records R0's recipe fields.
 
 ### Time and memory
 
@@ -205,9 +207,11 @@ HINT8 tensors (the trunk, and the experts with `--expert-format hint8`) also tak
 Hessian. The MTP head's tensors have no Hessian, and they round RTN with a logged line (`--rtn-without-hessian mtp`,
 the default). Any other tensor without a Hessian is refused by name. `--hint8-rounding rtn` keeps all HINT8 tensors
 RTN. The HINT8 grid is plain symmetric int8, -127..127, under the RTN block scales s = max(a/127, 1e-20), which GPTQ
-leaves unchanged. Each column rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the same
-sweep, damping and 16-column act-order as the HINT4L GPTQ (`gptq_hint8_rows`, `formats/block_lut.py`). With an
-identity Hessian the codes are exactly RTN's (`--oracle`, case 12). The marker's `hint8_rounding` records which HINT8
+leaves unchanged. Each column rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the
+Cholesky factor, with the same damping as the HINT4 GPTQ. HINT8 has no selector groups, so act-order moves single
+columns, as in the GPTQ paper, and the error reaches later columns in lazy batches of 16 (`gptq_hint8_rows`,
+`_ldlq_int8_sweep`, `formats/block_lut.py`). With an identity Hessian the codes are exactly RTN's (`--oracle`, case
+12). The marker's `hint8_rounding` records which HINT8
 tensors took GPTQ and names the ones left at RTN.
 
 The report checked this GPTQ against the authors' code. Set up alike in float64, the codes matched in every case but
@@ -262,7 +266,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 
 | Command | What it checks |
 |---|---|
-| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings |
+| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusals (no Hessians, `--workers` with `--gpu`); the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`, needs MLX Metal) |
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
