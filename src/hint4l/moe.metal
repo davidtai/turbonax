@@ -12352,6 +12352,12 @@ if constexpr (BN_SG_T == 16) {
 
     float acc0[8];
     float acc1[8];
+    const device int8_t* x0_0 = XQ + size_t(tok0) * size_t(K) + size_t(fn);
+    const device int8_t* x1_0 = XQ + size_t(tok1) * size_t(K) + size_t(fn);
+    uint a_lo0 = *(const device uint*)(x0_0);
+    uint a_lo1 = *(const device uint*)(x1_0);
+    uint a_hi0 = *(const device uint*)(x0_0 + 16);
+    uint a_hi1 = *(const device uint*)(x1_0 + 16);
 
     uint m0 = 0u, m1 = 0u;
     uint4 pw0 = uint4(0u), pw1 = uint4(0u);
@@ -12393,28 +12399,51 @@ if constexpr (BN_SG_T == 16) {
 
         #pragma clang loop unroll(full)
         for (int s = 0; s < 4; ++s) {
-          const size_t k_fn = size_t((g * 8 + h * 4 + s) * 32) + size_t(fn);
+          const int sl = g * 8 + h * 4 + s;
+          const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
+          const size_t k_fn = size_t(sl) * 32u + size_t(fn);
+
+          H4_REGDIR_STORE4(ct_a, 0,  a_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  a_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  a_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, a_hi1);
 
           H4_REGDIR_DECODE_ROW_U32_S(bT, 0, 8, m0, s, ws0[s]);
           H4_REGDIR_DECODE_ROW_U32_S(bT, 1, 8, m1, s, ws1[s]);
 
-          const device int8_t* x0p = XQ + size_t(tok0) * size_t(K) + k_fn;
-          const device int8_t* x1p = XQ + size_t(tok1) * size_t(K) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x0p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x1p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x0p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x1p + 16));
+          const device int8_t* x2p = XQ + size_t(tok2) * size_t(K) + k_fn;
+          const device int8_t* x3p = XQ + size_t(tok3) * size_t(K) + k_fn;
+          const uint b_lo0 = *(const device uint*)(x2p);
+          const uint b_lo1 = *(const device uint*)(x3p);
+          const uint b_hi0 = *(const device uint*)(x2p + 16);
+          const uint b_hi1 = *(const device uint*)(x3p + 16);
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT0);
           else                  op_a.run(ct_a, bT, cT0);
 
-          const device int8_t* x2p = XQ + size_t(tok2) * size_t(K) + k_fn;
-          const device int8_t* x3p = XQ + size_t(tok3) * size_t(K) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x2p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x3p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x2p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x3p + 16));
+          H4_REGDIR_STORE4(ct_a, 0,  b_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  b_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  b_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, b_hi1);
+
+          uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+          if (has_nxt) {
+            const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
+            const device int8_t* x0p = XQ + size_t(tok0) * size_t(K) + kn_fn;
+            const device int8_t* x1p = XQ + size_t(tok1) * size_t(K) + kn_fn;
+            n_lo0 = *(const device uint*)(x0p);
+            n_lo1 = *(const device uint*)(x1p);
+            n_hi0 = *(const device uint*)(x0p + 16);
+            n_hi1 = *(const device uint*)(x1p + 16);
+          }
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT1);
           else                  op_a.run(ct_a, bT, cT1);
+
+          a_lo0 = n_lo0;
+          a_lo1 = n_lo1;
+          a_hi0 = n_hi0;
+          a_hi1 = n_hi1;
         }
 
         if constexpr (W_PREF_T != 0) {
@@ -12653,6 +12682,12 @@ if constexpr (BN_SG_T == 16) {
 
     float acc0[16];
     float acc1[16];
+    const device int8_t* x0_0 = XQ + size_t(tok0) * size_t(K) + size_t(fn);
+    const device int8_t* x1_0 = XQ + size_t(tok1) * size_t(K) + size_t(fn);
+    uint a_lo0 = *(const device uint*)(x0_0);
+    uint a_lo1 = *(const device uint*)(x1_0);
+    uint a_hi0 = *(const device uint*)(x0_0 + 16);
+    uint a_hi1 = *(const device uint*)(x1_0 + 16);
 
     uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint4 pw0 = uint4(0u), pw1 = uint4(0u), pw2 = uint4(0u), pw3 = uint4(0u);
@@ -12709,30 +12744,53 @@ if constexpr (BN_SG_T == 16) {
 
         #pragma clang loop unroll(full)
         for (int s = 0; s < 4; ++s) {
-          const size_t k_fn = size_t((g * 8 + h * 4 + s) * 32) + size_t(fn);
+          const int sl = g * 8 + h * 4 + s;
+          const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
+          const size_t k_fn = size_t(sl) * 32u + size_t(fn);
+
+          H4_REGDIR_STORE4(ct_a, 0,  a_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  a_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  a_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, a_hi1);
 
           H4_REGDIR_DECODE_ROW_U32(bT, 0, m0, s, ws0[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 1, m1, s, ws1[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 2, m2, s, ws2[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 3, m3, s, ws3[s]);
 
-          const device int8_t* x0p = XQ + size_t(tok0) * size_t(K) + k_fn;
-          const device int8_t* x1p = XQ + size_t(tok1) * size_t(K) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x0p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x1p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x0p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x1p + 16));
+          const device int8_t* x2p = XQ + size_t(tok2) * size_t(K) + k_fn;
+          const device int8_t* x3p = XQ + size_t(tok3) * size_t(K) + k_fn;
+          const uint b_lo0 = *(const device uint*)(x2p);
+          const uint b_lo1 = *(const device uint*)(x3p);
+          const uint b_hi0 = *(const device uint*)(x2p + 16);
+          const uint b_hi1 = *(const device uint*)(x3p + 16);
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT0);
           else                  op_a.run(ct_a, bT, cT0);
 
-          const device int8_t* x2p = XQ + size_t(tok2) * size_t(K) + k_fn;
-          const device int8_t* x3p = XQ + size_t(tok3) * size_t(K) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x2p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x3p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x2p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x3p + 16));
+          H4_REGDIR_STORE4(ct_a, 0,  b_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  b_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  b_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, b_hi1);
+
+          uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+          if (has_nxt) {
+            const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
+            const device int8_t* x0p = XQ + size_t(tok0) * size_t(K) + kn_fn;
+            const device int8_t* x1p = XQ + size_t(tok1) * size_t(K) + kn_fn;
+            n_lo0 = *(const device uint*)(x0p);
+            n_lo1 = *(const device uint*)(x1p);
+            n_hi0 = *(const device uint*)(x0p + 16);
+            n_hi1 = *(const device uint*)(x1p + 16);
+          }
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT1);
           else                  op_a.run(ct_a, bT, cT1);
+
+          a_lo0 = n_lo0;
+          a_lo1 = n_lo1;
+          a_hi0 = n_hi0;
+          a_hi1 = n_hi1;
         }
 
         if constexpr (W_PREF_T != 0) {
@@ -13034,6 +13092,12 @@ if constexpr (BN_SG_T == 16) {
 
     float acc0[8];
     float acc1[8];
+    const device int8_t* x0_0 = ACT_Q + size_t(row0) * size_t(K_IN) + size_t(fn);
+    const device int8_t* x1_0 = ACT_Q + size_t(row1) * size_t(K_IN) + size_t(fn);
+    uint a_lo0 = *(const device uint*)(x0_0);
+    uint a_lo1 = *(const device uint*)(x1_0);
+    uint a_hi0 = *(const device uint*)(x0_0 + 16);
+    uint a_hi1 = *(const device uint*)(x1_0 + 16);
 
     uint m0 = 0u, m1 = 0u;
     uint4 pw0 = uint4(0u), pw1 = uint4(0u);
@@ -13075,28 +13139,51 @@ if constexpr (BN_SG_T == 16) {
 
         #pragma clang loop unroll(full)
         for (int s = 0; s < 4; ++s) {
-          const size_t k_fn = size_t((g * 8 + h * 4 + s) * 32) + size_t(fn);
+          const int sl = g * 8 + h * 4 + s;
+          const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
+          const size_t k_fn = size_t(sl) * 32u + size_t(fn);
+
+          H4_REGDIR_STORE4(ct_a, 0,  a_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  a_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  a_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, a_hi1);
 
           H4_REGDIR_DECODE_ROW_U32_S(bT, 0, 8, m0, s, ws0[s]);
           H4_REGDIR_DECODE_ROW_U32_S(bT, 1, 8, m1, s, ws1[s]);
 
-          const device int8_t* x0p = ACT_Q + size_t(row0) * size_t(K_IN) + k_fn;
-          const device int8_t* x1p = ACT_Q + size_t(row1) * size_t(K_IN) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x0p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x1p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x0p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x1p + 16));
+          const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
+          const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
+          const uint b_lo0 = *(const device uint*)(x2p);
+          const uint b_lo1 = *(const device uint*)(x3p);
+          const uint b_hi0 = *(const device uint*)(x2p + 16);
+          const uint b_hi1 = *(const device uint*)(x3p + 16);
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT0);
           else                  op_a.run(ct_a, bT, cT0);
 
-          const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
-          const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x2p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x3p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x2p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x3p + 16));
+          H4_REGDIR_STORE4(ct_a, 0,  b_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  b_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  b_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, b_hi1);
+
+          uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+          if (has_nxt) {
+            const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
+            const device int8_t* x0p = ACT_Q + size_t(row0) * size_t(K_IN) + kn_fn;
+            const device int8_t* x1p = ACT_Q + size_t(row1) * size_t(K_IN) + kn_fn;
+            n_lo0 = *(const device uint*)(x0p);
+            n_lo1 = *(const device uint*)(x1p);
+            n_hi0 = *(const device uint*)(x0p + 16);
+            n_hi1 = *(const device uint*)(x1p + 16);
+          }
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT1);
           else                  op_a.run(ct_a, bT, cT1);
+
+          a_lo0 = n_lo0;
+          a_lo1 = n_lo1;
+          a_hi0 = n_hi0;
+          a_hi1 = n_hi1;
         }
 
         if constexpr (W_PREF_T != 0) {
@@ -13334,6 +13421,12 @@ if constexpr (BN_SG_T == 16) {
 
     float acc0[16];
     float acc1[16];
+    const device int8_t* x0_0 = ACT_Q + size_t(row0) * size_t(K_IN) + size_t(fn);
+    const device int8_t* x1_0 = ACT_Q + size_t(row1) * size_t(K_IN) + size_t(fn);
+    uint a_lo0 = *(const device uint*)(x0_0);
+    uint a_lo1 = *(const device uint*)(x1_0);
+    uint a_hi0 = *(const device uint*)(x0_0 + 16);
+    uint a_hi1 = *(const device uint*)(x1_0 + 16);
 
     uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     uint4 pw0 = uint4(0u), pw1 = uint4(0u), pw2 = uint4(0u), pw3 = uint4(0u);
@@ -13390,30 +13483,53 @@ if constexpr (BN_SG_T == 16) {
 
         #pragma clang loop unroll(full)
         for (int s = 0; s < 4; ++s) {
-          const size_t k_fn = size_t((g * 8 + h * 4 + s) * 32) + size_t(fn);
+          const int sl = g * 8 + h * 4 + s;
+          const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
+          const size_t k_fn = size_t(sl) * 32u + size_t(fn);
+
+          H4_REGDIR_STORE4(ct_a, 0,  a_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  a_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  a_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, a_hi1);
 
           H4_REGDIR_DECODE_ROW_U32(bT, 0, m0, s, ws0[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 1, m1, s, ws1[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 2, m2, s, ws2[s]);
           H4_REGDIR_DECODE_ROW_U32(bT, 3, m3, s, ws3[s]);
 
-          const device int8_t* x0p = ACT_Q + size_t(row0) * size_t(K_IN) + k_fn;
-          const device int8_t* x1p = ACT_Q + size_t(row1) * size_t(K_IN) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x0p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x1p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x0p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x1p + 16));
+          const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
+          const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
+          const uint b_lo0 = *(const device uint*)(x2p);
+          const uint b_lo1 = *(const device uint*)(x3p);
+          const uint b_hi0 = *(const device uint*)(x2p + 16);
+          const uint b_hi1 = *(const device uint*)(x3p + 16);
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT0);
           else                  op_a.run(ct_a, bT, cT0);
 
-          const device int8_t* x2p = ACT_Q + size_t(row2) * size_t(K_IN) + k_fn;
-          const device int8_t* x3p = ACT_Q + size_t(row3) * size_t(K_IN) + k_fn;
-          H4_REGDIR_STORE4(ct_a, 0,  *(const device uint*)(x2p));
-          H4_REGDIR_STORE4(ct_a, 4,  *(const device uint*)(x3p));
-          H4_REGDIR_STORE4(ct_a, 8,  *(const device uint*)(x2p + 16));
-          H4_REGDIR_STORE4(ct_a, 12, *(const device uint*)(x3p + 16));
+          H4_REGDIR_STORE4(ct_a, 0,  b_lo0);
+          H4_REGDIR_STORE4(ct_a, 4,  b_lo1);
+          H4_REGDIR_STORE4(ct_a, 8,  b_hi0);
+          H4_REGDIR_STORE4(ct_a, 12, b_hi1);
+
+          uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+          if (has_nxt) {
+            const size_t kn_fn = size_t(sl + 1) * 32u + size_t(fn);
+            const device int8_t* x0p = ACT_Q + size_t(row0) * size_t(K_IN) + kn_fn;
+            const device int8_t* x1p = ACT_Q + size_t(row1) * size_t(K_IN) + kn_fn;
+            n_lo0 = *(const device uint*)(x0p);
+            n_lo1 = *(const device uint*)(x1p);
+            n_hi0 = *(const device uint*)(x0p + 16);
+            n_hi1 = *(const device uint*)(x1p + 16);
+          }
+
           if (h == 0 && s == 0) op_m.run(ct_a, bT, cT1);
           else                  op_a.run(ct_a, bT, cT1);
+
+          a_lo0 = n_lo0;
+          a_lo1 = n_lo1;
+          a_hi0 = n_hi0;
+          a_hi1 = n_hi1;
         }
 
         if constexpr (W_PREF_T != 0) {
