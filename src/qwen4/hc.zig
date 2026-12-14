@@ -6,6 +6,7 @@
 //!     + mean across `hc` -> `mixed [M, hidden] bf16`.
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("../w8a8/w8a8_block_f64.zig");
@@ -1404,26 +1405,13 @@ pub fn hcInject2Sig(
 }
 
 fn readBoolEnv(env_name: [*:0]const u8, default_val: bool) bool {
-    if (std.c.getenv(env_name)) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return default_val;
+    return dispatch_env.mode(env_name, "01", @intFromBool(default_val)) == 1;
 }
 
 fn readCachedBoolEnv(slot: *std.atomic.Value(u8), env_name: [*:0]const u8, default_val: bool) bool {
     const cached = slot.load(.monotonic);
     if (cached != 0) return cached == 2;
-    var val = default_val;
-    if (std.c.getenv(env_name)) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) {
-            val = false;
-        } else if (std.mem.eql(u8, sp, "1")) {
-            val = true;
-        }
-    }
+    const val = readBoolEnv(env_name, default_val);
     slot.store(if (val) 2 else 1, .monotonic);
     return val;
 }
@@ -1455,12 +1443,11 @@ fn hcFullBmEnabled() bool {
     return readCachedBoolEnv(&g_hc_full_bm_flag, "TNX_HC_FULL_BM", false);
 }
 
-fn hcL2ColSg(m_rows: c_int, dec_v2: bool, split_l2: bool) c_int {
+fn hcL2ColSg(dec_v2: bool, split_l2: bool) c_int {
     if (!dec_v2) return 2;
     const v = readCachedChoiceEnv(&g_hc_l2_col_sg_env, "TNX_HC_L2_COL_SG", null, &.{ 1, 2, 4, 8 });
     if (v != 0) return v;
     if (split_l2) return 1;
-    _ = m_rows;
     return 2;
 }
 
@@ -1775,7 +1762,7 @@ fn launchUpMixCoreWithCfg(
         const dec_v2 = hcDecV2Enabled();
         const up_vec = (!with_rot and hc == 4 and @rem(hidden, 16) == 0);
         const use_jhs = (rot_out_mode == 2) or (up_vec and up_jhs);
-        const col_sg: c_int = if (rot_out_mode == 2) 16 else if (up_vec) hcL2ColSg(m_rows, dec_v2, false) else 2;
+        const col_sg: c_int = if (rot_out_mode == 2) 16 else if (up_vec) hcL2ColSg(dec_v2, false) else 2;
         const nsg: c_int = if (rot_out_mode == 2) 16 else if (rot_out_mode == 1) 8 else if (up_vec) blk_nsg: {
             const v = nsg_opt orelse hcL2Nsg(dec_v2);
             if (v != 2 and v != 4 and v != 8) return error.TurboNaxBadShape;
@@ -2494,7 +2481,7 @@ pub fn hcUpMixJhsOnly(
         break :blk_bm 1;
     };
     const grid_y: c_int = @divExact(m_rows, bm);
-    const col_sg: c_int = hcL2ColSg(m_rows, dec_v2, true);
+    const col_sg: c_int = hcL2ColSg(dec_v2, true);
     const nsg: c_int = hcL2Nsg(dec_v2);
     const n_groups: c_int = @divExact(hidden, nsg * col_sg);
     const nt: c_int = nsg * 32;
@@ -4247,21 +4234,11 @@ pub fn hcNormQuantDecode(
 }
 
 fn hcUpV2Enabled() bool {
-    if (std.c.getenv("TNX_HC_UP_V2")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return true;
+    return readBoolEnv("TNX_HC_UP_V2", true);
 }
 
 fn hcUpFastEnabled() bool {
-    if (std.c.getenv("TNX_HC_UP_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_UP_FAST", false);
 }
 
 fn hcUpExp2Enabled() bool {
@@ -4291,34 +4268,13 @@ pub fn hcUpSwzW() c_int {
 }
 
 fn hcUpDirect256Enabled() bool {
-    if (std.c.getenv("TNX_HC_UP_DIRECT_256")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_UP_DIRECT_256", false);
 }
 
-fn upMixPrefillCfgSel(m_rows: c_int) u8 {
-    _ = m_rows;
-    if (std.c.getenv("TNX_HC_UP_CFG")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return 0;
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "3")) return 3;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "5")) return 5;
-        if (std.mem.eql(u8, sp, "6")) return 6;
-        if (std.mem.eql(u8, sp, "7")) return 7;
-        if (std.mem.eql(u8, sp, "8")) return 8;
-    }
-    if (std.c.getenv("TNX_HC_UP_WIDE")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "0")) return 0;
-    }
-    return 0;
+fn upMixPrefillCfgSel() u8 {
+    const cfg = dispatch_env.mode("TNX_HC_UP_CFG", "012345678", 255);
+    if (cfg != 255) return cfg;
+    return dispatch_env.mode("TNX_HC_UP_WIDE", "01", 0);
 }
 
 fn launchUpMixPrefillWithOpts(
@@ -4475,7 +4431,7 @@ fn launchUpMixPrefillFull(
     }
 
     if (!up_fast and !(want_direct_256 and hidden >= 256 and @rem(hidden, 256) == 0)) {
-        const cfg_sel = cfg_opt orelse upMixPrefillCfgSel(m_rows);
+        const cfg_sel = cfg_opt orelse upMixPrefillCfgSel();
         const can_256 = hidden >= 256 and @rem(hidden, 256) == 0;
         const can_128 = hidden >= 128 and @rem(hidden, 128) == 0;
         const force_wide_256 = can_256 and (cfg_sel == 5 or cfg_sel == 6 or cfg_sel == 7 or cfg_sel == 8);
@@ -5129,34 +5085,18 @@ pub const NormQuantPrefillOut = struct {
 };
 
 fn hcNqV2Enabled() bool {
-    if (std.c.getenv("TNX_HC_NQ_V2")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return true;
+    return readBoolEnv("TNX_HC_NQ_V2", true);
 }
 
 fn hcNqV3Enabled() bool {
-    if (std.c.getenv("TNX_HC_NQ_V3")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_NQ_V3", false);
 }
 
 fn hcNqFastEnabled() bool {
-    if (std.c.getenv("TNX_HC_NQ_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_NQ_FAST", false);
 }
 
-fn normQuantPrefillCfg(m_rows: c_int, hidden: c_int, hc: c_int, with_write: bool) struct { bm_r: c_int, nsg: c_int, mt_steps: c_int, v2: bool, v3: bool } {
-    _ = with_write;
+fn normQuantPrefillCfg(m_rows: c_int, hidden: c_int, hc: c_int) struct { bm_r: c_int, nsg: c_int, mt_steps: c_int, v2: bool, v3: bool } {
     const nq_v2 = hcNqV2Enabled();
     const nq_fast = hcNqFastEnabled();
     const nb_stream = @divExact(hidden, 256);
@@ -5265,7 +5205,7 @@ fn launchNormQuantPrefill(
     }
     const kern = if (drop_n4) try getNormQuantPrefillNoN4Kernel(with_write) else try getNormQuantPrefillKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
-    const nq_cfg = normQuantPrefillCfg(m_rows, hidden, hc, with_write);
+    const nq_cfg = normQuantPrefillCfg(m_rows, hidden, hc);
     const bm_r = nq_cfg.bm_r;
     const nsg = nq_cfg.nsg;
     const mt_steps = nq_cfg.mt_steps;
@@ -5530,30 +5470,15 @@ pub fn hcSiluQuantRf(
 }
 
 fn hcDownV2Enabled() bool {
-    if (std.c.getenv("TNX_HC_DOWN_V2")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return true;
+    return readBoolEnv("TNX_HC_DOWN_V2", true);
 }
 
 fn hcDownDbEnabled() bool {
-    if (std.c.getenv("TNX_HC_DOWN_DB")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_DOWN_DB", false);
 }
 
 fn hcDownFastEnabled() bool {
-    if (std.c.getenv("TNX_HC_DOWN_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_DOWN_FAST", false);
 }
 
 fn hcDownSplitK(nb: c_int, m_rows: c_int, down_fast: bool) c_int {
@@ -5786,39 +5711,19 @@ pub const NormWriteDownSiluQuantRfPrefillOut = struct {
 };
 
 pub fn hcMegaFastEnabled() bool {
-    if (std.c.getenv("TNX_HC_MEGA_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_MEGA_FAST", false);
 }
 
 fn megaRegHEnabled() bool {
-    if (std.c.getenv("TNX_HC_MEGA_REGH")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_MEGA_REGH", false);
 }
 
 pub fn hcMega1PassEnabled() bool {
-    if (std.c.getenv("TNX_HC_MEGA_1PASS")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_MEGA_1PASS", false);
 }
 
 fn hcMegaPartF16Enabled() bool {
-    if (std.c.getenv("TNX_HC_MEGA_PART_F16")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return false;
-        if (std.mem.eql(u8, sp, "1")) return true;
-    }
-    return false;
+    return readBoolEnv("TNX_HC_MEGA_PART_F16", false);
 }
 
 pub fn hcMegaDb2Enabled() bool {

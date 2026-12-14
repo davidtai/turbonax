@@ -2207,9 +2207,6 @@ fn gdnVerifySingleDispatchImpl(
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
     if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
-    if (false) {
-        return error.TurboNaxBadShape;
-    }
 
     const total_t: c_int = batch * t_len;
     const c_dim: c_int = 2 * hk * dk + hv * dv;

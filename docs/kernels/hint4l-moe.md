@@ -18,8 +18,8 @@ At prefill width, `coopGemmHint4lB256` decodes 32 codes at a time into int8 in t
 against HINT8 activation codes, two 128-deep steps per block, and folds each 256-block with
 `acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)`. This is the B256F fold of HINT8. The fused Stage-1 kernel, which runs
 the gate-and-up projection of the experts, adds SwiGLU, the H256 rotation and the `F` quantizer in its epilogue. The
-Stage-2 kernel multiplies each row by its routing score and adds it into the token's output row, with f32 atomics by
-default or in fixed point with `TNX_HINT4L_MOE_S2_DET_I32=2` ([det-i32.md](../det-i32.md)). For M8 banks, paired-M forms
+Stage-2 kernel multiplies each row by its routing score and adds it into the token's output row, using fixed point by
+default with `TNX_HINT4L_MOE_S2_DET_I32=2` ([det-i32.md](../det-i32.md)). For M8 banks, paired-M forms
 pair two consecutive 64-row tiles of one expert so that one threadgroup reads the expert's weights once for 128 rows
 (`routePairTilesHint4l`).
 

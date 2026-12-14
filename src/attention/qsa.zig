@@ -6,6 +6,7 @@
 //!   - `runParityTests`: parity suite comparing all four ops against dense reference math
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const int8_attn = @import("../dit/int8_attn.zig");
@@ -228,11 +229,7 @@ fn qsaK14GridMode() c_int {
 }
 
 fn qsaK21SmemEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K21_SMEM")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K21_SMEM") orelse false;
 }
 
 fn qsaK21Mode() c_int {
@@ -249,27 +246,15 @@ fn qsaK21Mode() c_int {
 }
 
 fn qsaBlkKvVecOpt() ?bool {
-    if (std.c.getenv("TNX_QSA_BLK_KV_VEC")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return null;
+    return dispatch_env.leadingFlag("TNX_QSA_BLK_KV_VEC");
 }
 
 fn qsaK21MirrorOpt() ?bool {
-    if (std.c.getenv("TNX_QSA_K21_MIRROR")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return null;
+    return dispatch_env.leadingFlag("TNX_QSA_K21_MIRROR");
 }
 
 fn qsaKvZerocopyEnabled() bool {
-    if (std.c.getenv("TNX_QSA_KV_ZEROCOPY")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_KV_ZEROCOPY") orelse false;
 }
 
 fn qsaPairThresh() c_int {
@@ -302,11 +287,7 @@ fn qsaXchgI16Mode() c_int {
 }
 
 fn qsaK27V2Enabled() bool {
-    if (std.c.getenv("TNX_QSA_K27_V2")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K27_V2") orelse false;
 }
 
 fn qsaK27Nsg() c_int {
@@ -318,11 +299,7 @@ fn qsaK27Nsg() c_int {
 }
 
 fn qsaK2FastEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K2_FAST")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K2_FAST") orelse false;
 }
 
 /// Opt-in #1751 Joined-4-Head 32x64 NAX decode block score (`TNX_QSA_SCORE_JOIN4_NAX=1`, default `0`).
@@ -344,35 +321,19 @@ pub fn qsaSelectPackedEnabled() bool {
 }
 
 fn qsaK2Tg256FastEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K2_TG256_FAST")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K2_TG256_FAST") orelse false;
 }
 
 pub fn qsaK26FastEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K26_FAST")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K26_FAST") orelse false;
 }
 
 pub fn qsaK31FastEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K31_FAST")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K31_FAST") orelse false;
 }
 
 fn qsaGroup4Enabled() bool {
-    if (std.c.getenv("TNX_QSA_GROUP4")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_GROUP4") orelse false;
 }
 
 fn qsaK25Nsg() c_int {
@@ -384,11 +345,7 @@ fn qsaK25Nsg() c_int {
 }
 
 fn qsaK28WideEnabled() bool {
-    if (std.c.getenv("TNX_QSA_K28_WIDE")) |v| {
-        if (v[0] == '1') return true;
-        if (v[0] == '0') return false;
-    }
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_K28_WIDE") orelse false;
 }
 
 fn qsaK28Mode() c_int {
@@ -399,11 +356,7 @@ fn qsaK28Mode() c_int {
 }
 
 fn qsaAdaptivePairExplicit() ?bool {
-    if (std.c.getenv("TNX_QSA_ADAPTIVE_PAIR")) |v| {
-        if (v[0] == '0') return false;
-        if (v[0] == '1') return true;
-    }
-    return null;
+    return dispatch_env.leadingFlag("TNX_QSA_ADAPTIVE_PAIR");
 }
 
 fn qsaAdaptivePairEnabled() bool {
@@ -411,21 +364,7 @@ fn qsaAdaptivePairEnabled() bool {
 }
 
 fn qsaPairedOverride() ?bool {
-    if (std.c.getenv("TNX_QSA_PAIRED_NAX")) |v| {
-        if (v[0] == '0') return false;
-        if (v[0] == '1') return true;
-    }
-    if (std.c.getenv("TNX_QSA_PAIRED")) |v| {
-        if (v[0] == '0') return false;
-        if (v[0] == '1') return true;
-    }
-    return null;
-}
-
-fn qsaPairedNaxEnabled(seq_len: c_int) bool {
-    if (qsaPairedOverride()) |ovr| return ovr;
-    _ = seq_len;
-    return false;
+    return dispatch_env.leadingFlag("TNX_QSA_PAIRED_NAX") orelse dispatch_env.leadingFlag("TNX_QSA_PAIRED");
 }
 
 fn CfgCache(comptime KeyT: type, comptime NOut: usize) type {
@@ -2924,7 +2863,7 @@ fn qsaGatherSdpaPrefillImpl(
     defer _ = mlx.mlx_array_free(params_arr);
 
     const use_nax = sdk.mlx_device.naxAvailable() and ratio == 4 and gqa <= 16;
-    const use_paired_nax = use_nax and gqa == 8 and kb <= 2048 and (paired_override orelse qsaPairedNaxEnabled(seq_len));
+    const use_paired_nax = use_nax and gqa == 8 and kb <= 2048 and (paired_override orelse qsaPairedOverride() orelse false);
     if (use_paired_nax) {
         const topk_cap: c_int = if (kb <= 64) 64 else if (kb <= 128) 128 else if (kb <= 256) 256 else if (kb <= 512) 512 else if (kb <= 1024) 1024 else 2048;
         const n_pairs: c_int = @divTrunc(seq_len + 1, 2);
@@ -3364,21 +3303,6 @@ fn storePreQuantBuffers(
     cache.ks_buf = p_ks;
     cache.cap_blk = use_cap;
     cache.kv_len = kv_len;
-}
-
-fn prepKvStatsAndQuantI8Cached(
-    k: mlx.mlx_array,
-    v: mlx.mlx_array,
-    hkv: c_int,
-    kv_len: c_int,
-    offset: c_int,
-    blk_kv: bool,
-    blk_kv_vec: bool,
-    q_dt: mlx.mlx_dtype,
-    cache_opt: ?*KvPreQuantState,
-    s: mlx.mlx_stream,
-) !KvQuantI8Out {
-    return prepKvStatsAndQuantI8CachedOpt(k, v, hkv, kv_len, offset, blk_kv, blk_kv_vec, q_dt, cache_opt, qsaKvZerocopyEnabled(), s);
 }
 
 fn prepKvStatsAndQuantI8CachedOpt(
@@ -7821,17 +7745,6 @@ fn benchPrefillKernelK28(
     return (@as(f64, @floatFromInt(@max(1, t1 - t0))) / 1_000_000.0) / @as(f64, @floatFromInt(n_it));
 }
 
-fn benchDenseCausalI8Kernel(
-    q: mlx.mlx_array,
-    k: mlx.mlx_array,
-    v: mlx.mlx_array,
-    offset: c_int,
-    scale: f32,
-    stream: mlx.mlx_stream,
-) !f64 {
-    return benchDenseCausalI8KernelMode(q, k, v, offset, scale, null, null, null, stream);
-}
-
 fn benchDenseCausalI8KernelMode(
     q: mlx.mlx_array,
     k: mlx.mlx_array,
@@ -7921,18 +7834,6 @@ fn benchScoreI8Kernel(
     try mlx.check(mlx.mlx_eval(ev));
     const t1 = qsaNowNs();
     return (@as(f64, @floatFromInt(@max(1, t1 - t0))) / 1_000_000.0) / @as(f64, @floatFromInt(n_it));
-}
-
-fn benchSelectKernel(
-    scores: mlx.mlx_array,
-    offset: c_int,
-    seq_len: c_int,
-    nb: c_int,
-    ratio: c_int,
-    kb: c_int,
-    stream: mlx.mlx_stream,
-) !f64 {
-    return benchSelectKernelMode(scores, offset, seq_len, nb, ratio, kb, null, stream);
 }
 
 fn benchSelectKernelMode(

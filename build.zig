@@ -18,8 +18,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, the kernel digests, the hint8-rf pack, the int8 formats' oracle, the HINT8 GEMV's float64 reference)");
-    for ([_][]const u8{ "tune", "host", "digests", "pack_test" }) |name| {
+    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, dispatch flags, the kernel digests, the hint8-rf pack, the int8 formats' oracle, the HINT8 GEMV's float64 reference)");
+    for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
         // The pack's files go through libc's stdio.
         const libc = std.mem.eql(u8, name, "pack_test");
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
