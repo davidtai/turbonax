@@ -14730,7 +14730,7 @@ if constexpr (BN_SG_T == 16) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 constexpr float FLOOR_S_40 = 1e-20f;
-const size_t total_pairs = size_t(ACT_S_shape[1]);
+const size_t total_pairs = size_t(RMAP_shape[0]);
 const uint col0 = lane * 8u;
 const size_t col_off = size_t(n_base) + size_t(col0);
 const uint smask = tnx_sign_mask8(col_off);

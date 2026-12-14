@@ -5909,7 +5909,8 @@ fn moe2PassH4lStage1SwigluRotQImpl(
     const xs_sh = mlx.getShape(xs);
     if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
     if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(route.rmap) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    const rmap_sh = mlx.getShape(route.rmap);
+    if (rmap_sh.len != 1 or rmap_sh[0] != total_pairs) return error.TurboNaxBadShape;
 
     const max_msteps: c_int = if (route.tile_bm == 16) 1 else 2;
     const key = TwoPassS1CfgKey{
@@ -6707,7 +6708,8 @@ fn regDirectS1Dispatch(
     const xs_sh = mlx.getShape(xs);
     if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
     if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(route.rmap) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    const rmap_sh = mlx.getShape(route.rmap);
+    if (rmap_sh.len != 1 or rmap_sh[0] != total_pairs) return error.TurboNaxBadShape;
 
     const inplace = (inplace_in_opt != null);
     const key = RegDirectS1CfgKey{
@@ -6901,7 +6903,8 @@ fn regDirectS1FuseRqDispatch(
     const xs_sh = mlx.getShape(xs);
     if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
     if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(route.rmap) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    const rmap_sh = mlx.getShape(route.rmap);
+    if (rmap_sh.len != 1 or rmap_sh[0] != total_pairs) return error.TurboNaxBadShape;
 
     const key = RegDirectS1FuseRqCfgKey{
         .total_pairs = total_pairs,
@@ -7214,6 +7217,7 @@ pub fn moeRegDirectH4lStage2SortedSplit(
 ///   1. `moeRouteRegDirect` (`MODE 31` or Wave 20 `MODE 38`+`39` via `TNX_H4L_REGDIR_PAR_ROUTE=1`):
 ///      deterministic route -> `SORTED_PAIR`, `RMAP`, `TILES`, `TILE_META`, `INV_PAIR`
 ///   2. `MODE 36` (`moeRegDirectH4lStage1SwigluSplit`): single-bucket or Wave 20 2-bucket Hot/Cold (`TNX_H4L_REGDIR_SPLIT_BM=1`) -> `ACT_SW [P, INTER] bf16`
+///      (or Wave 30C `MODE 40` via `TNX_H4L_REGDIR_S1_FUSE_RQ=1`: fuses Step 2 + Step 3 directly in SMEM -> `ACT_Q`, `ACT_S` without `ACT_SW`)
 ///   3. `rotQuant256` / `stripedStage1Finish` (when `s1.dep != null`): 0-ULP SplitMix64 + FWHT256 + dynamic INT8 quant -> `ACT_Q [P, INTER] i8`, `ACT_S [INTER/256, P] f32`
 ///   4. `MODE 37` (`moeRegDirectH4lStage2SortedSplit`): single-bucket or Wave 20 2-bucket Hot/Cold -> `Y2_SORTED [P, K]`
 ///   5. `moeSumTopKWithSharedInv[WithDep]` / `moeSumTopKInv[WithDep]`: deterministic `0..topk-1` reduction (+ optional `shared_down * sigmoid(gate)`) -> `OUT [M, K]`.
@@ -17064,6 +17068,7 @@ pub fn runRegDirectS1FuseRqParity(st: mlx.mlx_stream) !void {
         .{ .label = "bm32_bn16_nsg8_sw1", .bm32 = "1", .s1_nsg = "8", .bn16 = "1", .grid_swap = "1", .wpref = "0", .split_bm = "0", .par_route = "0" },
         .{ .label = "split_bm_par_route", .bm32 = "0", .s1_nsg = "8", .bn16 = "0", .grid_swap = "1", .wpref = "0", .split_bm = "1", .par_route = "1" },
         .{ .label = "bm32_bn32_nsg8_wpref1", .bm32 = "1", .s1_nsg = "8", .bn16 = "0", .grid_swap = "0", .wpref = "1", .split_bm = "0", .par_route = "0" },
+        .{ .label = "bm32_bn16_nsg4_wpref1", .bm32 = "1", .s1_nsg = "4", .bn16 = "1", .grid_swap = "0", .wpref = "1", .split_bm = "0", .par_route = "0" },
     };
 
     const m_cases = [_]usize{ 256, 320 };
