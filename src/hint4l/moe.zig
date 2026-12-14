@@ -1092,9 +1092,9 @@ const TwoPassS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_
 var g_2pass_s1_cfgs: std.AutoHashMapUnmanaged(TwoPassS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const TwoPassS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, max_msteps: c_int, simt_max_cnt: c_int, sc_dt: mlx.mlx_dtype };
 var g_2pass_s2_cfgs: std.AutoHashMapUnmanaged(TwoPassS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const RegDirectS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int };
+const RegDirectS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8 };
 var g_regdirect_s1_cfgs: std.AutoHashMapUnmanaged(RegDirectS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const RegDirectS2CfgKey = struct { total_pairs: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const RegDirectS2CfgKey = struct { total_pairs: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 var g_regdirect_s2_cfgs: std.AutoHashMapUnmanaged(RegDirectS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_det2_zero_init_cfgs: std.AutoHashMapUnmanaged(Det2ZeroInitCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const SelfGrpS1CfgKey = struct { m_rows: c_int, n: c_int, k: c_int, topk: c_int, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
@@ -1192,6 +1192,10 @@ var g_h4l_m17_reglut_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8
 var g_h4l_s1_fix57_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_2pass_tile_bm_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
 var g_h4l_2pass_simt_max_atomic: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+var g_h4l_regdir_bm32_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_regdir_s1_nsg_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_regdir_s2_nsg_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_regdir_grid_swap_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_dummy_one_arr: mlx.mlx_array = .{ .ctx = null };
 
 fn getDummyOneArr() mlx.mlx_array {
@@ -1348,6 +1352,74 @@ pub fn h4l2PassSimtMaxCnt() c_int {
 /// Explicit override for `TNX_H4L_2PASS_SIMT_MAX` / `TNX_H4L_2PASS_DUAL_BM` parity/benchmark harnesses (`null` restores env cache).
 pub fn setH4l2PassSimtMaxOverride(simt_max: ?c_int) void {
     g_h4l_2pass_simt_max_atomic.store(simt_max orelse -1, .release);
+}
+
+/// Wave 17 opt-in `TNX_H4L_REGDIR_BM32=1` (default `0`): dynamic BM=32 dual-M-step weight reuse in RegDirect S1/S2.
+pub fn h4lRegDirBm32Enabled() bool {
+    const cached = g_h4l_regdir_bm32_atomic.load(.acquire);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_H4L_REGDIR_BM32")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) val = 1;
+    }
+    g_h4l_regdir_bm32_atomic.store(val, .release);
+    return val != 0;
+}
+
+/// Wave 17 opt-in `TNX_H4L_REGDIR_S1_NSG=4|8` (default `8`): simdgroups per TG for RegDirect Stage-1 (`MODE 36`).
+pub fn h4lRegDirS1Nsg() c_int {
+    const cached = g_h4l_regdir_s1_nsg_atomic.load(.acquire);
+    if (cached > 0) return cached;
+    var val: i8 = 8;
+    if (std.c.getenv("TNX_H4L_REGDIR_S1_NSG")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "4")) {
+            val = 4;
+        } else if (std.mem.eql(u8, sp, "8")) {
+            val = 8;
+        }
+    }
+    g_h4l_regdir_s1_nsg_atomic.store(val, .release);
+    return val;
+}
+
+/// Wave 17 opt-in `TNX_H4L_REGDIR_S2_NSG=4|8` (default `8`): simdgroups per TG for RegDirect Stage-2 (`MODE 37`).
+pub fn h4lRegDirS2Nsg() c_int {
+    const cached = g_h4l_regdir_s2_nsg_atomic.load(.acquire);
+    if (cached > 0) return cached;
+    var val: i8 = 8;
+    if (std.c.getenv("TNX_H4L_REGDIR_S2_NSG")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "4")) {
+            val = 4;
+        } else if (std.mem.eql(u8, sp, "8")) {
+            val = 8;
+        }
+    }
+    g_h4l_regdir_s2_nsg_atomic.store(val, .release);
+    return val;
+}
+
+/// Wave 17 opt-in `TNX_H4L_REGDIR_GRID_SWAP=1` (default `0`): swap grid X/Y to `(max_tiles * tg_threads, n_blocks, 1)` in RegDirect S1/S2.
+pub fn h4lRegDirGridSwapEnabled() bool {
+    const cached = g_h4l_regdir_grid_swap_atomic.load(.acquire);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_H4L_REGDIR_GRID_SWAP")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) val = 1;
+    }
+    g_h4l_regdir_grid_swap_atomic.store(val, .release);
+    return val != 0;
+}
+
+/// Invalidates cached RegDirect v2 env vars so in-process parity/benchmark sweeps see updated `setenv`/`unsetenv` values.
+pub fn reloadHint4lMoeEnv() void {
+    g_h4l_regdir_bm32_atomic.store(-1, .release);
+    g_h4l_regdir_s1_nsg_atomic.store(-1, .release);
+    g_h4l_regdir_s2_nsg_atomic.store(-1, .release);
+    g_h4l_regdir_grid_swap_atomic.store(-1, .release);
 }
 
 fn h4lUnpackMode() u8 {
@@ -5741,8 +5813,9 @@ pub fn moeRouteBm16WithInvPair(
     };
 }
 
-/// Wave 16 `HINT4_MOE_MODE == 36` (`hint4l_moe_regdirect_s1_swiglu`):
-/// Zero-SMEM, zero-barrier, zero-atomic register-direct `bT` INT8-NAX Stage-1 Gate+Up+SwiGLU (`BM=16, BN_SG=32, BK=32, NSG=8`) -> `ACT_SW [total_pairs, inter] bf16`.
+/// Wave 17 `HINT4_MOE_MODE == 36` (`hint4l_moe_regdirect_s1_swiglu`):
+/// Zero-SMEM, zero-barrier, zero-atomic register-direct `bT` INT8-NAX Stage-1 Gate+Up+SwiGLU
+/// (`TILE_BM_T=16/32, BN_SG=32 [16g+16u], BK=32, NSG_T=4/8, GRID_SWAP_T=0/1`) -> `ACT_SW [total_pairs, inter] bf16`.
 pub fn moeRegDirectH4lStage1Swiglu(
     xq: mlx.mlx_array,
     w_gu_q: mlx.mlx_array,
@@ -5755,8 +5828,12 @@ pub fn moeRegDirectH4lStage1Swiglu(
     k_dim: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (total_pairs < 1 or route.max_tiles < 1 or route.tile_bm != 16 or
-        inter < 128 or @rem(inter, 128) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
+    const nsg: c_int = h4lRegDirS1Nsg();
+    const grid_swap: u8 = if (h4lRegDirGridSwapEnabled()) 1 else 0;
+    const inter_tg: c_int = nsg * 16;
+    const tg_threads: c_int = nsg * 32;
+    if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
+        inter < inter_tg or @rem(inter, inter_tg) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
     {
         return error.TurboNaxBadShape;
     }
@@ -5786,6 +5863,9 @@ pub fn moeRegDirectH4lStage1Swiglu(
         .max_tiles = route.max_tiles,
         .inter = inter,
         .k_dim = k_dim,
+        .tile_bm = route.tile_bm,
+        .nsg = nsg,
+        .grid_swap = grid_swap,
     };
     var kern: mlx.mlx_fast_metal_kernel = undefined;
     var kcfg: mlx.mlx_fast_metal_kernel_config = undefined;
@@ -5797,12 +5877,17 @@ pub fn moeRegDirectH4lStage1Swiglu(
             const c = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
             const out_sh = [_]c_int{ total_pairs, inter };
-            const n_blocks = @divExact(inter, 128);
+            const n_blocks = @divExact(inter, inter_tg);
+            const grid_x: c_int = if (grid_swap != 0) route.max_tiles * tg_threads else n_blocks * tg_threads;
+            const grid_y: c_int = if (grid_swap != 0) n_blocks else route.max_tiles;
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 2, .bfloat16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_blocks * 256, route.max_tiles, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, grid_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM_T", route.tile_bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG_T", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GRID_SWAP_T", @as(c_int, grid_swap)));
             try g_regdirect_s1_cfgs.put(std.heap.c_allocator, key, c);
             break :blk_cfg c;
         };
@@ -5821,8 +5906,9 @@ pub fn moeRegDirectH4lStage1Swiglu(
     return act_sw;
 }
 
-/// Wave 16 `HINT4_MOE_MODE == 37` (`hint4l_moe_regdirect_s2_sorted`):
-/// Zero-SMEM, zero-barrier, zero-atomic register-direct `bT` INT8-NAX Stage-2 Down*SCORES (`BM=16, BN_SG=32, BK=32, NSG=8`) -> `Y2_SORTED [total_pairs, k_dim] out_dt`.
+/// Wave 17 `HINT4_MOE_MODE == 37` (`hint4l_moe_regdirect_s2_sorted`):
+/// Zero-SMEM, zero-barrier, zero-atomic register-direct `bT` INT8-NAX Stage-2 Down*SCORES
+/// (`TILE_BM_T=16/32, BN_SG=32, BK=32, NSG_T=4/8, GRID_SWAP_T=0/1`) -> `Y2_SORTED [total_pairs, k_dim] out_dt`.
 pub fn moeRegDirectH4lStage2Sorted(
     act_q: mlx.mlx_array,
     w_dn_q: mlx.mlx_array,
@@ -5837,8 +5923,12 @@ pub fn moeRegDirectH4lStage2Sorted(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (total_pairs < 1 or route.max_tiles < 1 or route.tile_bm != 16 or
-        inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
+    const nsg: c_int = h4lRegDirS2Nsg();
+    const grid_swap: u8 = if (h4lRegDirGridSwapEnabled()) 1 else 0;
+    const bn_tg: c_int = nsg * 32;
+    const tg_threads: c_int = nsg * 32;
+    if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
+        inter < 256 or @rem(inter, 256) != 0 or k_dim < bn_tg or @rem(k_dim, bn_tg) != 0)
     {
         return error.TurboNaxBadShape;
     }
@@ -5873,6 +5963,9 @@ pub fn moeRegDirectH4lStage2Sorted(
         .max_tiles = route.max_tiles,
         .k_dim = k_dim,
         .inter = inter,
+        .tile_bm = route.tile_bm,
+        .nsg = nsg,
+        .grid_swap = grid_swap,
         .sc_dt = sc_dt,
         .out_dt = out_dt,
     };
@@ -5886,12 +5979,17 @@ pub fn moeRegDirectH4lStage2Sorted(
             const c = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
             const out_sh = [_]c_int{ total_pairs, k_dim };
-            const n_blocks = @divExact(k_dim, 256);
+            const n_blocks = @divExact(k_dim, bn_tg);
+            const grid_x: c_int = if (grid_swap != 0) route.max_tiles * tg_threads else n_blocks * tg_threads;
+            const grid_y: c_int = if (grid_swap != 0) n_blocks else route.max_tiles;
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 2, out_dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, n_blocks * 256, route.max_tiles, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, grid_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM_T", route.tile_bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG_T", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GRID_SWAP_T", @as(c_int, grid_swap)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
             try g_regdirect_s2_cfgs.put(std.heap.c_allocator, key, c);
             break :blk_cfg c;
@@ -5911,8 +6009,8 @@ pub fn moeRegDirectH4lStage2Sorted(
     return y2_sorted;
 }
 
-/// End-to-end Wave 16 Zero-SMEM, Zero-Barrier, Zero-Atomic Register-Direct `bT` INT8-NAX MoE (5 deterministic dispatches):
-///   1. `MODE 31` (`EMIT_INV_PAIR=1`, `tile_bm=16`): 1-TG bitmask route -> `SORTED_PAIR`, `RMAP`, `TILES`, `TILE_META`, `INV_PAIR`
+/// End-to-end Wave 17 Zero-SMEM, Zero-Barrier, Zero-Atomic Register-Direct `bT` INT8-NAX MoE (5 deterministic dispatches):
+///   1. `MODE 31` (`EMIT_INV_PAIR=1`, `tile_bm=16|32` via `TNX_H4L_REGDIR_BM32`): 1-TG bitmask route -> `SORTED_PAIR`, `RMAP`, `TILES`, `TILE_META`, `INV_PAIR`
 ///   2. `MODE 36` (`moeRegDirectH4lStage1Swiglu`): 0B SMEM, 0-barrier `execution_simdgroup` `bT` Stage-1 Gate+Up+SwiGLU -> `ACT_SW [P, INTER] bf16`
 ///   3. `rotQuant256`: 0-ULP SplitMix64 + FWHT256 + dynamic INT8 quant -> `ACT_Q [P, INTER] i8`, `ACT_S [INTER/256, P] f32`
 ///   4. `MODE 37` (`moeRegDirectH4lStage2Sorted`): 0B SMEM, 0-barrier, 0-atomic `execution_simdgroup` `bT` Stage-2 Down*SCORES -> `Y2_SORTED [P, K]`
@@ -5944,7 +6042,8 @@ pub fn moeRegDirectH4lForward(
     const total_pairs = m_rows * topk;
     if (total_pairs < 1 or total_pairs > 8192) return error.TurboNaxBadShape;
 
-    var rt = try moeRouteBm16WithInvPair(inds_u32, total_pairs, e_cnt, topk, 16, st);
+    const tile_bm: c_int = if (h4lRegDirBm32Enabled()) 32 else 16;
+    var rt = try moeRouteBm16WithInvPair(inds_u32, total_pairs, e_cnt, topk, tile_bm, st);
     defer rt.deinit();
 
     const act_sw = try moeRegDirectH4lStage1Swiglu(xq, w_gu_q, w_gu_m, xs, ws_gu, &rt, total_pairs, inter, k_dim, st);

@@ -482,19 +482,11 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
         else
             null,
         4 => .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
-        5 => if (n == 9856)
+        5, 6 => if (n == 9856)
             (if (m <= 128) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null)
         else if (m <= 64)
             .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
         else if (m <= 128)
-            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
-        else
-            null,
-        6 => if (n == 9856)
-            (if (m <= 256) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null)
-        else if (m <= 64)
-            .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
-        else if (m <= 256)
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
         else
             null,
@@ -1011,25 +1003,15 @@ test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512
         try std.testing.expect(op6_512.bm == 64 and op6_512.bn == 64 and op6_512.nsg == 4 and op6_512.swz == 3 and op6_512.split == 1);
     }
 
-    // (9856, 2048) QSA joined_qkvi & (12288, 2048) GDN in_proj_qkvz:
-    // mode 5 stays null above M=128; mode 6 uses BM=64, BN=64, NSG=4, split=1 through M=256 and stays null above M=256.
+    // (9856, 2048) QSA joined_qkvi & (12288, 2048) GDN in_proj_qkvz stay null above M=128
     for ([_]u8{ 5, 6 }) |mv| {
         for ([_]c_int{ 33, 64, 65, 128 }) |m_qk| {
             const qk = qwen4SmallMBlockConfig(mv, fmt, m_qk, 9856, 2048).?;
             try std.testing.expect(qk.bm == 64 and qk.bn == 64 and qk.nsg == 4 and qk.split == 1);
         }
-    }
-    for ([_]c_int{ 129, 384, 512 }) |m_off| {
-        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_off, 9856, 2048));
-        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(5, fmt, m_off, 12288, 2048));
-    }
-    for ([_][2]c_int{ .{ 9856, 2048 }, .{ 12288, 2048 } }) |sh| {
-        for ([_]c_int{ 129, 192, 256 }) |m_mid| {
-            const c6 = qwen4SmallMBlockConfig(6, fmt, m_mid, sh[0], sh[1]).?;
-            try std.testing.expect(c6.bm == 64 and c6.bn == 64 and c6.nsg == 4 and c6.swz == 3 and !c6.two and c6.split == 1);
-        }
-        for ([_]c_int{ 257, 384, 512 }) |m_off| {
-            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, m_off, sh[0], sh[1]));
+        for ([_]c_int{ 129, 384, 512 }) |m_off| {
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(mv, fmt, m_off, 9856, 2048));
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(mv, fmt, m_off, 12288, 2048));
         }
     }
 }
@@ -1119,15 +1101,13 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 7 M=129..256 dense tile fix" {
         }
     }
 
-    // M in [129, 256]: (12288, 2048) and (9856, 2048) -> mode 7 BM=64, BN=128, NSG=8, two=true; mode 6 BM=64, BN=64, NSG=4, two=false.
+    // M in [129, 256]: (12288, 2048) and (9856, 2048) -> BM=64, BN=128, NSG=8, swz=3, two=true, split=1.
     for ([_][2]c_int{ .{ 12288, 2048 }, .{ 9856, 2048 } }) |sh| {
         for ([_]c_int{ 129, 192, 256 }) |m_mid| {
             const c7 = qwen4SmallMBlockConfig(7, fmt, m_mid, sh[0], sh[1]).?;
             try std.testing.expect(c7.bm == 64 and c7.bn == 128 and c7.nsg == 8 and c7.swz == 3 and c7.two and c7.split == 1);
-            const c6 = qwen4SmallMBlockConfig(6, fmt, m_mid, sh[0], sh[1]).?;
-            try std.testing.expect(c6.bm == 64 and c6.bn == 64 and c6.nsg == 4 and c6.swz == 3 and !c6.two and c6.split == 1);
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, m_mid, sh[0], sh[1]));
         }
         try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(7, fmt, 257, sh[0], sh[1]));
-        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, 257, sh[0], sh[1]));
     }
 }
