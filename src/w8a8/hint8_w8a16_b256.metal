@@ -1,7 +1,7 @@
 // turbonax_hint8_w8a16_b256: M=1..32 (pre-rotated) / M=1..16 (rot-x) hardware NAX W8A16 GEMV for I8-H256-B256F
 // (pre-rotated bfloat16 activations x int8 weights, 256-element K-blocks with f32 scales ws [K/256, N]).
 //
-// Uses 1-SG 16x32x256 `matmul2d(..., transpose_right=true, relaxed=false, multiply)`
+// Uses 1-SG BM_TILEx32x256 `matmul2d(..., transpose_right=true, relaxed=false, multiply)`
 // (`execution_simdgroup`) directly over device tensors per FG=256 block, multiplies each block
 // accumulator by `ws[g * N + col]`, accumulates in f32 across blocks and K-splits in shared memory,
 // and writes `y [M, N]` in T (bfloat, half, or float).
@@ -9,27 +9,34 @@
 // Preprocessor defines:
 //   W8A16_MULTI3  0: single x_rot [M, K] bf16; 1: multi3 x0, x1, x2 (each [M, K] bf16) with N_SPLIT0, N_SPLIT1.
 //   W8A16_ROT_X   0: pre-rotated x_rot [M, K] bf16; 1: single-launch unrotated x [M, K] XT + FWHT256 in TG SRAM.
+//   BM_TILE       8 or 16 (default 16).
 //   CB_PER_TG     1 (BN=32) or 2 (BN=64).
-//   KS_PER_TG     2 or 4 (CB_PER_TG * KS_PER_TG == 4 simdgroups/threadgroup).
+//   KS_PER_TG     2 or 4 (NSG = CB_PER_TG * KS_PER_TG in {2, 4} simdgroups/threadgroup).
 //
 // Template args:
 //   dtype T       bfloat, half, or float (output y [M, N]).
 //   int N_SPLIT0, N_SPLIT1 (when W8A16_MULTI3 == 1; multiples of 32, 0 < N_SPLIT0 <= N_SPLIT1 <= N).
 //   dtype XT, int MAX_M    (when W8A16_ROT_X == 1; MAX_M is 4 or 8).
 //
-// Grid: (ceil(N / (32 * CB_PER_TG)) * 128, ceil(M / 16), 1) when W8A16_ROT_X == 0 (else y = 1), threadgroup: (128, 1, 1).
+// Grid: (ceil(N / (32 * CB_PER_TG)) * (NSG * 32), ceil(M / BM_TILE), 1) when W8A16_ROT_X == 0 (else y = 1),
+// threadgroup: (NSG * 32, 1, 1).
 // Compiled with src/mpp.metal (+ sign_lut header when W8A16_ROT_X == 1).
 
 #ifndef W8A16_ROT_X
 #define W8A16_ROT_X 0
 #endif
+#ifndef BM_TILE
+#define BM_TILE 16
+#endif
 
 static_assert(W8A16_MULTI3 == 0 || W8A16_MULTI3 == 1, "W8A16_MULTI3");
 static_assert(W8A16_ROT_X == 0 || W8A16_ROT_X == 1, "W8A16_ROT_X");
 static_assert(!(W8A16_MULTI3 == 1 && W8A16_ROT_X == 1), "W8A16_MULTI3 and W8A16_ROT_X");
+static_assert(BM_TILE == 8 || BM_TILE == 16, "BM_TILE");
 static_assert(CB_PER_TG == 1 || CB_PER_TG == 2, "CB_PER_TG");
 static_assert(KS_PER_TG == 2 || KS_PER_TG == 4, "KS_PER_TG");
-static_assert(CB_PER_TG * KS_PER_TG == 4, "NSG == 4");
+constexpr int NSG = CB_PER_TG * KS_PER_TG;
+static_assert(NSG == 2 || NSG == 4, "NSG");
 
 #if W8A16_ROT_X
 #ifndef TNX_FWHT256
@@ -81,12 +88,13 @@ const int tg_x = int(threadgroup_position_in_grid.x);
 const int tg_col0 = tg_x * (32 * CB_PER_TG);
 if (tg_col0 >= N) return;
 #if W8A16_ROT_X
+static_assert(MAX_M <= BM_TILE, "MAX_M <= BM_TILE");
 if (M <= 0 || M > MAX_M) return;
 const int m0 = 0;
 const int m_tile = M;
 #else
-const int m0 = int(threadgroup_position_in_grid.y) * 16;
-const int m_tile = min(16, M - m0);
+const int m0 = int(threadgroup_position_in_grid.y) * BM_TILE;
+const int m_tile = min(BM_TILE, M - m0);
 if (m_tile <= 0) return;
 #endif
 
@@ -97,11 +105,16 @@ const int ks = int(sg) % KS_PER_TG;
 const int col0 = tg_col0 + cb * 32;
 const int n_live = max(0, min(32, N - col0));
 
+// Keep CAP=16 so both native 8-element and padded 16-element MPP capacities for BM_TILE=8 work without `over`;
+// when MPP returns get_capacity()==8, Metal LLVM dead-eliminates acc[8..15] and unused red slots.
+constexpr int CAP = 16;
+constexpr int RED_STRIDE = CAP * 32;
+
 #if W8A16_ROT_X
 // Pad row stride to 264 bfloats (528 B, 16 B aligned) to avoid TG bank conflicts; reuse buffer for cross-SG red.
 constexpr int SG_X_STRIDE = 264;
-constexpr int TG_X_BYTES = 4 * MAX_M * SG_X_STRIDE * 2;
-constexpr int TG_RED_BYTES = (KS_PER_TG > 1) ? (CB_PER_TG * (KS_PER_TG - 1) * 16 * 32 * 4) : 0;
+constexpr int TG_X_BYTES = NSG * MAX_M * SG_X_STRIDE * 2;
+constexpr int TG_RED_BYTES = (KS_PER_TG > 1) ? (CB_PER_TG * (KS_PER_TG - 1) * RED_STRIDE * 4) : 0;
 constexpr int TG_BYTES = (TG_X_BYTES > TG_RED_BYTES) ? TG_X_BYTES : TG_RED_BYTES;
 threadgroup uint4 tg_sram[(TG_BYTES + 15) / 16];
 threadgroup bfloat* sg_x_ptr = (threadgroup bfloat*)tg_sram + size_t(sg) * size_t(MAX_M) * size_t(SG_X_STRIDE);
@@ -112,7 +125,7 @@ const device bfloat* x_ptr = x_rot;
 #endif
 
 constexpr auto desc = matmul2d_descriptor(
-    16, 32, FG, false, true, false,
+    BM_TILE, 32, FG, false, true, false,
     matmul2d_descriptor::mode::multiply);
 matmul2d<desc, metal::execution_simdgroup> gemm_op;
 
@@ -138,11 +151,11 @@ auto ct_c = gemm_op.template get_destination_cooperative_tensor<
     decltype(tA0), decltype(tB0), float>();
 
 bool over = false;
-const ulong hm = tnx_held_mask<16>(ct_c, over);
+const ulong hm = tnx_held_mask<CAP>(ct_c, over);
 
-float acc[16];
+float acc[CAP];
 #pragma clang loop unroll(full)
-for (short idx_ = 0; idx_ < 16; ++idx_) acc[idx_] = 0.0f;
+for (short idx_ = 0; idx_ < CAP; ++idx_) acc[idx_] = 0.0f;
 
 const int nb = K / FG;
 const int per_g = (nb + KS_PER_TG - 1) / KS_PER_TG;
@@ -202,7 +215,7 @@ if (n_live > 0) {
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
 #pragma clang loop unroll(full)
-    TNX_FOR_HELD_IN(hm, 16, ct_c, idx_, row_, col_) {
+    TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
       const int col = safe_col0 + col_;
       const float wsv = (col < N) ? float(ws[size_t(g) * size_t(N) + size_t(col)]) : 0.0f;
       acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_]);
@@ -216,12 +229,12 @@ if (n_live > 0) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 threadgroup float* red = (threadgroup float*)tg_sram;
 #else
-threadgroup float red[CB_PER_TG * (KS_PER_TG - 1) * 16 * 32] __attribute__((aligned(16)));
+threadgroup float red[CB_PER_TG * (KS_PER_TG - 1) * RED_STRIDE] __attribute__((aligned(16)));
 #endif
 if (n_live > 0 && ks > 0) {
-  const int base = (cb * (KS_PER_TG - 1) + (ks - 1)) * 512;
+  const int base = (cb * (KS_PER_TG - 1) + (ks - 1)) * RED_STRIDE;
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 16, idx_) {
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
     red[base + int(idx_) * 32 + int(lane)] = acc[idx_];
   }
 }
@@ -229,9 +242,9 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (ks != 0 || n_live == 0) return;
 #pragma clang loop unroll(full)
 for (int s = 1; s < KS_PER_TG; ++s) {
-  const int base = (cb * (KS_PER_TG - 1) + (s - 1)) * 512;
+  const int base = (cb * (KS_PER_TG - 1) + (s - 1)) * RED_STRIDE;
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN_V(hm, 16, idx_) {
+  TNX_FOR_HELD_IN_V(hm, CAP, idx_) {
     acc[idx_] += red[base + int(idx_) * 32 + int(lane)];
   }
 }
@@ -247,7 +260,7 @@ if (over) {
   }
 } else {
 #pragma clang loop unroll(full)
-  TNX_FOR_HELD_IN(hm, 16, ct_c, idx_, row_, col_) {
+  TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
     if (row_ < m_tile && col0 + col_ < N) {
       y[size_t(m0 + row_) * size_t(N) + size_t(col0 + col_)] = T(acc[idx_]);
     }

@@ -11668,18 +11668,27 @@ if (int(lane) < NK) {
 
 #elif FUSED_MOE_MODE == 53
 
-// Fused Split-K Reduce + SwiGLU + splitmix64 sign + FWHT256 + B256F int8 quantizer:
+// Fused Split-K Reduce (+ optional B/R ws[n] scale + optional exact BF16 boundary) + SwiGLU +
+// splitmix64 sign + FWHT256 + B256F int8 quantizer:
 //   PARTIALS [SK * M, 2 * INTER] IN_T (f32 native Split-K output, or bf16/f16; reshaped from [SK, M, 2 * INTER])
+//   WS       [2 * INTER]         float (only when WROW == 1, for B/R format)
 // -> ACT_Q    [M, INTER]         int8
 // -> ACT_S    [INTER / 256, M]   float
-// Template ints: INTER, SK, NSG. Template dtype: IN_T.
+// Template ints: INTER, SK, NSG, ROUND_BF16. Template dtype: IN_T.
 // Grid: (M * NSG * 32, 1, 1), TG: (NSG * 32, 1, 1) where NSG = min(INTER / 256, 8).
 //   - For Qwen4 shared_gate_up (INTER=512): NSG=2 (64 threads/TG), 1 row/TG -> M=128 launches 128 TGs (100% 80-core fill).
-//   - Fixed sequential s=0..SK-1 FP32 sum matching turbonax/src/kernels/reduce.metal, zero atomics, zero SMEM/barriers
-//     -> 0-ULP bit-for-bit match vs reduce(partials -> f32) -> swigluQuantHint8.
+//   - Fixed sequential s=0..SK-1 FP32 sum matching turbonax/src/kernels/reduce.metal, zero atomics, zero SMEM/barriers:
+//     * ROUND_BF16 == 0: 0-ULP bit-for-bit match vs reduce(partials -> f32) -> swigluQuantHint8.
+//     * ROUND_BF16 == 1: applies optional ws[n] and rounds both gate and up via float(bfloat(val)) to reproduce
+//       the exact BF16 boundary of gemmI8Block(..., .bfloat16) -> swigluQuantHint8 (0-ULP on q bytes and s bits).
+#ifndef WROW
+#define WROW 0
+#endif
+
 static_assert(INTER >= 256 && (INTER % 256) == 0, "MODE 53 requires INTER >= 256 and INTER % 256 == 0");
 static_assert(SK >= 1 && SK <= 16, "MODE 53 requires SK in 1..16");
 static_assert(NSG >= 1 && NSG <= 8, "MODE 53 requires NSG in 1..8");
+static_assert(ROUND_BF16 == 0 || ROUND_BF16 == 1, "MODE 53 requires ROUND_BF16 in {0, 1}");
 
 constexpr int NSEG = INTER / 256;
 constexpr int SPG = (NSEG + NSG - 1) / NSG;
@@ -11734,6 +11743,23 @@ for (int j = 0; j < SPG; ++j) {
     }
   }
 
+#if WROW != 0
+  g0 *= *(const device float4*)(WS + size_t(k0));
+  g1 *= *(const device float4*)(WS + size_t(k0) + 4u);
+  u0 *= *(const device float4*)(WS + size_t(INTER) + size_t(k0));
+  u1 *= *(const device float4*)(WS + size_t(INTER) + size_t(k0) + 4u);
+#endif
+
+  if constexpr (ROUND_BF16 != 0) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+      g0[r] = float(bfloat(g0[r]));
+      g1[r] = float(bfloat(g1[r]));
+      u0[r] = float(bfloat(u0[r]));
+      u1[r] = float(bfloat(u1[r]));
+    }
+  }
+
   const uint smask = tnx_sign_mask8(size_t(k0));
   float v[8];
 #pragma clang loop unroll(full)
@@ -11765,6 +11791,8 @@ for (int j = 0; j < SPG; ++j) {
     ACT_S[size_t(seg) * total_rows + size_t(m)] = sv;
   }
 }
+
+#undef WROW
 
 #endif
 

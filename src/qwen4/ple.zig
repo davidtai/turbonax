@@ -15,8 +15,8 @@ var g_ple_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 const GateNormCfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden: c_int, eps_bits: u32, has_joined: bool };
 const GateNormV2CfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden: c_int, eps_bits: u32, has_write: bool };
 const ConvAddCfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool };
-const ConvAddOutOnlyCfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool, use_row_map: bool };
-const PleCommitBatchCfgKey = struct { batch: c_int, state_cap: c_int, c_tot: c_int, state_len: c_int, has_prev: bool, use_row_map: bool };
+const ConvAddOutOnlyCfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool, use_row_map: bool, use_fork_tree: bool };
+const PleCommitBatchCfgKey = struct { batch: c_int, state_cap: c_int, c_tot: c_int, state_len: c_int, has_prev: bool, use_row_map: bool, path_pack: bool };
 const ConvAddV2CfgKey = struct { batch: c_int, seq_len: c_int, c_tot: c_int, state_len: c_int, k_size: c_int, dilation: c_int, has_prev: bool };
 const GateNormConvAddV2CfgKey = struct { batch: c_int, seq_len: c_int, hc: c_int, hidden: c_int, state_len: c_int, k_size: c_int, dilation: c_int, eps_bits: u32, has_write: bool, has_prev: bool };
 
@@ -32,8 +32,8 @@ var gate_norm_sep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gate_norm_joined_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gate_norm_v2_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var conv_add_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
-var conv_add_out_only_kernel: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
-var ple_commit_batch_kernel: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
+var conv_add_out_only_kernel: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
+var ple_commit_batch_kernel: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var conv_add_v2_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var gate_norm_conv_add_v2_kernel: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
@@ -92,32 +92,43 @@ fn getConvAddKernel(has_prev: bool) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getConvAddOutOnlyKernel(has_prev: bool, use_row_map: bool) !mlx.mlx_fast_metal_kernel {
-    const idx: usize = (@as(usize, @intFromBool(use_row_map)) << 1) | @as(usize, @intFromBool(has_prev));
+fn getConvAddOutOnlyKernel(has_prev: bool, use_row_map: bool, use_fork_tree: bool) !mlx.mlx_fast_metal_kernel {
+    const idx: usize = (@as(usize, @intFromBool(use_fork_tree)) << 2) | (@as(usize, @intFromBool(use_row_map)) << 1) | @as(usize, @intFromBool(has_prev));
     _ = std.c.pthread_mutex_lock(&g_ple_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_ple_mu);
     if (conv_add_out_only_kernel[idx]) |k| return k;
     const ins_dense = [_][*:0]const u8{ "prev_state", "gvn", "gv", "stream_in", "conv_w" };
     const ins_rm = [_][*:0]const u8{ "prev_state", "gvn", "gv", "stream_in", "conv_w", "row_map" };
+    const ins_fk_dense = [_][*:0]const u8{ "prev_state", "gvn", "gv", "stream_in", "conv_w", "lane_modes" };
+    const ins_fk_rm = [_][*:0]const u8{ "prev_state", "gvn", "gv", "stream_in", "conv_w", "row_map", "lane_modes" };
     const names = [_][*:0]const u8{
         "tnx_ple_dilated_conv_add_out_noprev",
         "tnx_ple_dilated_conv_add_out",
         "tnx_ple_dilated_conv_add_out_noprev_rm",
         "tnx_ple_dilated_conv_add_out_rm",
+        "tnx_ple_dilated_conv_add_out_fork_noprev",
+        "tnx_ple_dilated_conv_add_out_fork",
+        "tnx_ple_dilated_conv_add_out_fork_noprev_rm",
+        "tnx_ple_dilated_conv_add_out_fork_rm",
     };
     const hdrs = [_][:0]const u8{
         "#define PLE_MODE 2\n#define HAS_PREV 0\n#define ROW_MAP 0\n#define SKIP_NEW_STATE 1\n",
         "#define PLE_MODE 2\n#define HAS_PREV 1\n#define ROW_MAP 0\n#define SKIP_NEW_STATE 1\n",
         "#define PLE_MODE 2\n#define HAS_PREV 0\n#define ROW_MAP 1\n#define SKIP_NEW_STATE 1\n",
         "#define PLE_MODE 2\n#define HAS_PREV 1\n#define ROW_MAP 1\n#define SKIP_NEW_STATE 1\n",
+        "#define PLE_MODE 2\n#define HAS_PREV 0\n#define ROW_MAP 0\n#define SKIP_NEW_STATE 1\n#define FORK_TREE 1\n",
+        "#define PLE_MODE 2\n#define HAS_PREV 1\n#define ROW_MAP 0\n#define SKIP_NEW_STATE 1\n#define FORK_TREE 1\n",
+        "#define PLE_MODE 2\n#define HAS_PREV 0\n#define ROW_MAP 1\n#define SKIP_NEW_STATE 1\n#define FORK_TREE 1\n",
+        "#define PLE_MODE 2\n#define HAS_PREV 1\n#define ROW_MAP 1\n#define SKIP_NEW_STATE 1\n#define FORK_TREE 1\n",
     };
-    const k = try buildKernel(names[idx], if (use_row_map) &ins_rm else &ins_dense, &.{"out"}, hdrs[idx]);
+    const ins: []const [*:0]const u8 = if (use_fork_tree) (if (use_row_map) &ins_fk_rm else &ins_fk_dense) else (if (use_row_map) &ins_rm else &ins_dense);
+    const k = try buildKernel(names[idx], ins, &.{"out"}, hdrs[idx]);
     conv_add_out_only_kernel[idx] = k;
     return k;
 }
 
-fn getPleCommitBatchKernel(has_prev: bool, use_row_map: bool) !mlx.mlx_fast_metal_kernel {
-    const idx: usize = (@as(usize, @intFromBool(use_row_map)) << 1) | @as(usize, @intFromBool(has_prev));
+fn getPleCommitBatchKernel(has_prev: bool, use_row_map: bool, path_pack: bool) !mlx.mlx_fast_metal_kernel {
+    const idx: usize = (@as(usize, @intFromBool(path_pack)) << 2) | (@as(usize, @intFromBool(use_row_map)) << 1) | @as(usize, @intFromBool(has_prev));
     _ = std.c.pthread_mutex_lock(&g_ple_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_ple_mu);
     if (ple_commit_batch_kernel[idx]) |k| return k;
@@ -128,12 +139,20 @@ fn getPleCommitBatchKernel(has_prev: bool, use_row_map: bool) !mlx.mlx_fast_meta
         "tnx_ple_commit_batch",
         "tnx_ple_commit_batch_noprev_rm",
         "tnx_ple_commit_batch_rm",
+        "tnx_ple_commit_batch_pathpack_noprev",
+        "tnx_ple_commit_batch_pathpack",
+        "tnx_ple_commit_batch_pathpack_noprev_rm",
+        "tnx_ple_commit_batch_pathpack_rm",
     };
     const hdrs = [_][:0]const u8{
         "#define PLE_MODE 6\n#define HAS_PREV 0\n#define ROW_MAP 0\n",
         "#define PLE_MODE 6\n#define HAS_PREV 1\n#define ROW_MAP 0\n",
         "#define PLE_MODE 6\n#define HAS_PREV 0\n#define ROW_MAP 1\n",
         "#define PLE_MODE 6\n#define HAS_PREV 1\n#define ROW_MAP 1\n",
+        "#define PLE_MODE 6\n#define HAS_PREV 0\n#define ROW_MAP 0\n#define PATH_PACK 1\n",
+        "#define PLE_MODE 6\n#define HAS_PREV 1\n#define ROW_MAP 0\n#define PATH_PACK 1\n",
+        "#define PLE_MODE 6\n#define HAS_PREV 0\n#define ROW_MAP 1\n#define PATH_PACK 1\n",
+        "#define PLE_MODE 6\n#define HAS_PREV 1\n#define ROW_MAP 1\n#define PATH_PACK 1\n",
     };
     const k = try buildKernel(names[idx], if (use_row_map) &ins_rm else &ins_dense, &.{"next_conv"}, hdrs[idx]);
     ple_commit_batch_kernel[idx] = k;
@@ -386,16 +405,14 @@ pub fn pleDilatedConvAdd(
     return out;
 }
 
-/// Fused dilated conv1d + SiLU + gv + stream residual add (`PLE_MODE == 2`, `SKIP_NEW_STATE == 1`),
-/// with optional sparse `row_map [batch] i32` indexing into persistent `prev_state [cap, state_len, c_tot]`.
-/// Emits only `out [batch, seq_len, c_tot]` (zero unused `new_state` allocation/write during verify).
-pub fn pleDilatedConvAddOutOnly(
+fn pleDilatedConvAddOutOnlyImpl(
     prev_state_opt: ?mlx.mlx_array,
     gvn: mlx.mlx_array,
     gv: mlx.mlx_array,
     stream_in: mlx.mlx_array,
     conv_w: mlx.mlx_array,
     row_map_opt: ?mlx.mlx_array,
+    lane_modes_opt: ?mlx.mlx_array,
     batch: c_int,
     seq_len: c_int,
     c_tot: c_int,
@@ -409,11 +426,17 @@ pub fn pleDilatedConvAddOutOnly(
     const state_len: c_int = (k_size - 1) * dilation;
     const has_prev = prev_state_opt != null;
     const use_row_map = row_map_opt != null;
+    const use_fork_tree = lane_modes_opt != null;
+    if (use_fork_tree and seq_len > 4) return error.TurboNaxBadShape;
     if (row_map_opt) |rm| {
         const rm_sh = mlx.getShape(rm);
         if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
     }
-    const kern = try getConvAddOutOnlyKernel(has_prev, use_row_map);
+    if (lane_modes_opt) |lm| {
+        const lm_sh = mlx.getShape(lm);
+        if (lm_sh.len != 1 or lm_sh[0] != batch or mlx.mlx_array_dtype(lm) != .int32) return error.TurboNaxBadShape;
+    }
+    const kern = try getConvAddOutOnlyKernel(has_prev, use_row_map, use_fork_tree);
     const key = ConvAddOutOnlyCfgKey{
         .batch = batch,
         .seq_len = seq_len,
@@ -423,6 +446,7 @@ pub fn pleDilatedConvAddOutOnly(
         .dilation = dilation,
         .has_prev = has_prev,
         .use_row_map = use_row_map,
+        .use_fork_tree = use_fork_tree,
     };
     _ = std.c.pthread_mutex_lock(&g_ple_mu);
     const cfg = g_conv_add_out_only_cfgs.get(key) orelse blk_cfg: {
@@ -447,10 +471,20 @@ pub fn pleDilatedConvAddOutOnly(
     _ = std.c.pthread_mutex_unlock(&g_ple_mu);
 
     const prev_in = prev_state_opt orelse gvn;
-    const ins5 = [_]mlx.mlx_array{ prev_in, gvn, gv, stream_in, conv_w };
-    const ins6 = [_]mlx.mlx_array{ prev_in, gvn, gv, stream_in, conv_w, row_map_opt orelse prev_in };
-    const ins_slice: []const mlx.mlx_array = if (use_row_map) &ins6 else &ins5;
-    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    var ins_buf: [7]mlx.mlx_array = undefined;
+    var n_ins: usize = 0;
+    ins_buf[n_ins] = prev_in; n_ins += 1;
+    ins_buf[n_ins] = gvn; n_ins += 1;
+    ins_buf[n_ins] = gv; n_ins += 1;
+    ins_buf[n_ins] = stream_in; n_ins += 1;
+    ins_buf[n_ins] = conv_w; n_ins += 1;
+    if (row_map_opt) |rm| {
+        ins_buf[n_ins] = rm; n_ins += 1;
+    }
+    if (lane_modes_opt) |lm| {
+        ins_buf[n_ins] = lm; n_ins += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -461,15 +495,52 @@ pub fn pleDilatedConvAddOutOnly(
     return out;
 }
 
-/// Single-dispatch batched PLE `conv_state` commit (`PLE_MODE == 6`):
-/// updates persistent `[state_cap, state_len, c_tot]` bf16 state from `prev_conv_opt [state_cap, state_len, c_tot]`
-/// and dense `gvn_bat [batch, w_len, c_tot]` using per-lane accepted lengths `path_lens [batch] i32`
-/// and optional sparse `row_map_opt [batch] i32`. Eliminates `concatList + mlx_split + B*slice + B*detachCopy`.
-pub fn pleCommitBatch(
+/// Fused dilated conv1d + SiLU + gv + stream residual add (`PLE_MODE == 2`, `SKIP_NEW_STATE == 1`),
+/// with optional sparse `row_map [batch] i32` indexing into persistent `prev_state [cap, state_len, c_tot]`.
+/// Emits only `out [batch, seq_len, c_tot]` (zero unused `new_state` allocation/write during verify).
+pub fn pleDilatedConvAddOutOnly(
+    prev_state_opt: ?mlx.mlx_array,
+    gvn: mlx.mlx_array,
+    gv: mlx.mlx_array,
+    stream_in: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    batch: c_int,
+    seq_len: c_int,
+    c_tot: c_int,
+    k_size: c_int,
+    dilation: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return pleDilatedConvAddOutOnlyImpl(prev_state_opt, gvn, gv, stream_in, conv_w, row_map_opt, null, batch, seq_len, c_tot, k_size, dilation, st);
+}
+
+/// Fused dilated conv1d + SiLU + gv + stream residual add for fixed-stride `W<=4` depth-1 fork tree
+/// (`PLE_MODE == 2`, `SKIP_NEW_STATE == 1`, `FORK_TREE == 1`), taking per-lane `lane_modes [batch] i32` (`0=LINEAR, 1=FORK2, 2=FORK3`).
+pub fn pleDilatedConvAddOutOnlyFork(
+    prev_state_opt: ?mlx.mlx_array,
+    gvn: mlx.mlx_array,
+    gv: mlx.mlx_array,
+    stream_in: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    lane_modes: mlx.mlx_array,
+    batch: c_int,
+    seq_len: c_int,
+    c_tot: c_int,
+    k_size: c_int,
+    dilation: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return pleDilatedConvAddOutOnlyImpl(prev_state_opt, gvn, gv, stream_in, conv_w, row_map_opt, lane_modes, batch, seq_len, c_tot, k_size, dilation, st);
+}
+
+fn pleCommitBatchImpl(
     prev_conv_opt: ?mlx.mlx_array,
     gvn_bat: mlx.mlx_array,
     path_lens: mlx.mlx_array,
     row_map_opt: ?mlx.mlx_array,
+    path_pack: bool,
     state_cap: c_int,
     state_len: c_int,
     c_tot: c_int,
@@ -500,7 +571,7 @@ pub fn pleCommitBatch(
         if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
     }
 
-    const kern = try getPleCommitBatchKernel(has_prev, use_row_map);
+    const kern = try getPleCommitBatchKernel(has_prev, use_row_map, path_pack);
     const key = PleCommitBatchCfgKey{
         .batch = batch,
         .state_cap = state_cap,
@@ -508,6 +579,7 @@ pub fn pleCommitBatch(
         .state_len = state_len,
         .has_prev = has_prev,
         .use_row_map = use_row_map,
+        .path_pack = path_pack,
     };
     _ = std.c.pthread_mutex_lock(&g_ple_mu);
     const cfg = g_ple_commit_batch_cfgs.get(key) orelse blk_cfg: {
@@ -542,6 +614,38 @@ pub fn pleCommitBatch(
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
     return out;
+}
+
+/// Single-dispatch batched PLE `conv_state` commit (`PLE_MODE == 6`):
+/// updates persistent `[state_cap, state_len, c_tot]` bf16 state from `prev_conv_opt [state_cap, state_len, c_tot]`
+/// and dense `gvn_bat [batch, w_len, c_tot]` using per-lane accepted lengths `path_lens [batch] i32`
+/// and optional sparse `row_map_opt [batch] i32`. Eliminates `concatList + mlx_split + B*slice + B*detachCopy`.
+pub fn pleCommitBatch(
+    prev_conv_opt: ?mlx.mlx_array,
+    gvn_bat: mlx.mlx_array,
+    path_lens: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    state_cap: c_int,
+    state_len: c_int,
+    c_tot: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return pleCommitBatchImpl(prev_conv_opt, gvn_bat, path_lens, row_map_opt, false, state_cap, state_len, c_tot, st);
+}
+
+/// Single-dispatch batched PLE `conv_state` commit with packed fork paths (`PLE_MODE == 6`, `PATH_PACK == 1`):
+/// `path_packs [batch] i32` carries `L | (n0 << 4) | (n1 << 6) | (n2 << 8) | (n3 << 10)`.
+pub fn pleCommitBatchPathPack(
+    prev_conv_opt: ?mlx.mlx_array,
+    gvn_bat: mlx.mlx_array,
+    path_packs: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    state_cap: c_int,
+    state_len: c_int,
+    c_tot: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return pleCommitBatchImpl(prev_conv_opt, gvn_bat, path_packs, row_map_opt, true, state_cap, state_len, c_tot, st);
 }
 
 /// Fused V2 GateNorm (`PLE_MODE == 3`): optional Layer-0 `hcWrite` + GateNorm, returning

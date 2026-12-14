@@ -207,6 +207,12 @@ for (int c = 0; c < MAX_C; ++c) {
 #ifndef SKIP_NEW_STATE
 #define SKIP_NEW_STATE 0
 #endif
+#ifndef FORK_TREE
+#define FORK_TREE 0
+#endif
+#if FORK_TREE != 0
+static_assert(SKIP_NEW_STATE != 0, "PLE_MODE 2 FORK_TREE requires SKIP_NEW_STATE != 0");
+#endif
 
 static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");
 static_assert(K_SIZE >= 1 && K_SIZE <= 8, "K_SIZE must be 1..8");
@@ -233,10 +239,32 @@ if (t < s_len) {
     for (int k = 0; k < K_SIZE; ++k) cw[r][k] = float(cwp[k]);
   }
   float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#if FORK_TREE != 0
+  const int raw_mode = int(lane_modes[b]);
+  const int lane_mode = (raw_mode == 1 || raw_mode == 2) ? raw_mode : 0;
+  const int dr = (t == 0) ? 0 : ((t == 1) ? 1 : ((t == 2) ? ((lane_mode == 2) ? 1 : 2) : ((lane_mode == 0) ? 3 : 1)));
+#endif
 #pragma clang loop unroll(full)
   for (int k = 0; k < K_SIZE; ++k) {
-    const int idx = t + k * DILATION;
     vec<bfloat, 4> xv;
+#if FORK_TREE != 0
+    if (k == K_SIZE - 1) {
+      xv = *(const device vec<bfloat, 4>*)(gvn + (size_t(b) * size_t(s_len) + size_t(t)) * size_t(C_TOT) + size_t(c0));
+    } else {
+      const int idx = dr + k * DILATION;
+      if (idx < STATE_LEN) {
+        if (HAS_PREV != 0) {
+          xv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(s_row) * size_t(STATE_LEN) + size_t(idx)) * size_t(C_TOT) + size_t(c0));
+        } else {
+          xv = vec<bfloat, 4>(bfloat(0.0f));
+        }
+      } else {
+        const int g_t = idx - STATE_LEN;
+        xv = *(const device vec<bfloat, 4>*)(gvn + (size_t(b) * size_t(s_len) + size_t(g_t)) * size_t(C_TOT) + size_t(c0));
+      }
+    }
+#else
+    const int idx = t + k * DILATION;
     if (idx < STATE_LEN) {
       if (HAS_PREV != 0) {
         xv = *(const device vec<bfloat, 4>*)(prev_state + (size_t(s_row) * size_t(STATE_LEN) + size_t(idx)) * size_t(C_TOT) + size_t(c0));
@@ -247,6 +275,7 @@ if (t < s_len) {
       const int g_t = idx - STATE_LEN;
       xv = *(const device vec<bfloat, 4>*)(gvn + (size_t(b) * size_t(s_len) + size_t(g_t)) * size_t(C_TOT) + size_t(c0));
     }
+#endif
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
       acc[r] = metal::fma(float(xv[r]), cw[r][k], acc[r]);
@@ -896,6 +925,9 @@ for (int u = 0; u < (K_SIZE - 1) + T_TILE; ++u) {
 #ifndef HAS_PREV
 #define HAS_PREV 1
 #endif
+#ifndef PATH_PACK
+#define PATH_PACK 0
+#endif
 static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");
 static_assert(STATE_LEN >= 1 && STATE_LEN <= 64, "STATE_LEN must be 1..64");
 
@@ -911,7 +943,12 @@ const int s_row = int(row_map[b]);
 const int s_row = b;
 #endif
 const int w_len = int(gvn_shape[1]);
+#if PATH_PACK != 0
+const int pack = path_lens[b];
+const int L_safe = clamp(int(uint(pack) & 7u), 0, min(w_len, 4));
+#else
 const int L_safe = clamp(path_lens[b], 0, w_len);
+#endif
 const int src_idx = L_safe + t;
 vec<bfloat, 4> sv;
 if (src_idx < STATE_LEN) {
@@ -921,7 +958,11 @@ if (src_idx < STATE_LEN) {
     sv = vec<bfloat, 4>(bfloat(0.0f));
   }
 } else {
+#if PATH_PACK != 0
+  const int g_t = min(int((uint(pack) >> (4u + 2u * uint(src_idx - STATE_LEN))) & 3u), w_len - 1);
+#else
   const int g_t = src_idx - STATE_LEN;
+#endif
   sv = *(const device vec<bfloat, 4>*)(gvn + (size_t(b) * size_t(w_len) + size_t(g_t)) * size_t(C_TOT) + size_t(c0));
 }
 *(device vec<bfloat, 4>*)(next_conv + (size_t(s_row) * size_t(STATE_LEN) + size_t(t)) * size_t(C_TOT) + size_t(c0)) = sv;

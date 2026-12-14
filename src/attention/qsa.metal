@@ -5134,7 +5134,7 @@ if (row_ok) {
 
 #elif QSA_KERNEL == 16
 
-// TG-shared S<=8 / Tree split-KV sparse verify attention partials over (hist_k/v + new_k/v).
+// TG-shared S<=16 / Tree split-KV sparse verify attention partials over (hist_k/v + new_k/v).
 // Grid: (NS * GQA * 32, Hk, seq_len), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
 const int qL = q_shape[2];
 const int hk_id = int(threadgroup_position_in_grid.y);
@@ -5154,7 +5154,7 @@ const int nb_blk_limit = params[5];
 const long bl_off = (long)s * blocks_strides[1];
 const long bl_s2 = blocks_strides[2];
 threadgroup int nsel_tg;
-threadgroup int anc_pos[16];
+threadgroup int anc_pos[32];
 threadgroup int n_anc_tg;
 threadgroup uint4 k_tg[8][32];
 threadgroup uint4 v_tg[8][32];
@@ -5175,7 +5175,7 @@ if (tix == 0) {
   if constexpr (TREE_MODE != 0) {
     const uint msk = anc_mask[s];
     int na = 0;
-    const int lim = metal::min(nk_shape[2], 16);
+    const int lim = metal::min(nk_shape[2], 32);
     for (int u = 0; u < lim; ++u) {
       if ((msk >> u) & 1u) anc_pos[na++] = p0 + u;
     }
@@ -5482,15 +5482,13 @@ if (lane == 0u) {
 #define QSA_SCORE_JOIN4_NAX 0
 #endif
 
-// Decode (S=1..8) fused QSA block score:
+// Decode (S=1..16; JOIN4_NAX S=1..8) fused QSA block score:
 // Q [1, 4, ROWS, 128] bf16, POOL [1, nb, 128] bf16 -> OUT [1, ROWS, nb(+n_extra)] f32.
 // Default (QSA_SCORE_JOIN4_NAX == 0): register-direct, Grid: (((nb + 15) / 16) * 256, 1, 1), TG: (256, 1, 1).
 // Opt-in #1751 (QSA_SCORE_JOIN4_NAX == 1): 4-head joined 32x64 NAX matmul2d per 64-block slab,
 // Grid: ((((nb + 63) / 64) + n_extra) * 128, 1, 1), TG: (128, 1, 1) (NSG = 4, ROWS <= 8).
 #if QSA_SCORE_JOIN4_NAX != 0
 static_assert(ROWS >= 1 && ROWS <= 8, "QSA_SCORE_JOIN4_NAX requires ROWS 1..8");
-#elif QSA_SCORE_DEC_EXTRA == 0
-static_assert(ROWS >= 1 && ROWS <= 8, "ROWS must be 1..8");
 #else
 static_assert(ROWS >= 1 && ROWS <= 16, "ROWS must be 1..16");
 #endif
@@ -15795,18 +15793,31 @@ if (lane == 0u) OUT_S[b] = sc;
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
+#ifndef QSA_TREE_BATCH_SOLO
+#define QSA_TREE_BATCH_SOLO 0
+#endif
 #ifndef K37_FAST_MODE
 #define K37_FAST_MODE 0
 #endif
+#ifndef K37_ALLOW_W8
+#define K37_ALLOW_W8 0
+#endif
 static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
+#if QSA_TREE_BATCH_SOLO != 0
+constexpr int B_CAP_TREE = 1;
+constexpr int META_LANE_STRIDE = 12;
+#else
 constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
-#if K37_FAST_MODE != 0
-static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 37 MAX_W out of range");
+#endif
+#if (K37_FAST_MODE != 0) || (K37_ALLOW_W8 != 0)
+static_assert(MAX_W >= 2 && MAX_W <= 8, "QSA_KERNEL 37 MAX_W out of range");
 constexpr int K37_MAX_W = MAX_W;
 #else
 constexpr int K37_MAX_W = 5;
 #endif
+constexpr uint K37_WMASK_BITS = (K37_MAX_W <= 5) ? 5u : 8u;
+constexpr uint K37_WMASK_MASK = (1u << K37_WMASK_BITS) - 1u;
 constexpr int K37_MAX_KB = 512;
 constexpr int K37_SLICE_CAP = 640;
 
@@ -15837,6 +15848,18 @@ const int tree_mode = metab[m_off + 9];
 const int KB = metab[m_off + 10];
 if (qL < 1 || qL > K37_MAX_W) return;
 
+#if QSA_TREE_BATCH_SOLO != 0
+(void)M_tot_l;
+const long q_st1 = qb_strides[1];
+const long q_st2 = qb_strides[2];
+const long q_st3 = qb_strides[3];
+const long nk_st1 = nkb_strides[1];
+const long nk_st2 = nkb_strides[2];
+const long nk_st3 = nkb_strides[3];
+const long nv_st1 = nvb_strides[1];
+const long nv_st2 = nvb_strides[2];
+const long nv_st3 = nvb_strides[3];
+#else
 const long q_st1 = M_tot_l * 256l;
 const long q_st2 = 256l;
 const long q_st3 = 1l;
@@ -15846,8 +15869,14 @@ const long nk_st3 = 1l;
 const long nv_st1 = M_tot_l * 256l;
 const long nv_st2 = 256l;
 const long nv_st3 = 1l;
+#endif
 
-#if QSA_TREE_BATCH_NO_STRIDES != 0
+#if QSA_TREE_BATCH_SOLO != 0
+const device T* hk_ptr = hk0;
+const device T* hv_ptr = hv0;
+const long hk_st1 = hk0_strides[1], hk_st2 = hk0_strides[2], hk_st3 = hk0_strides[3];
+const long hv_st1 = hv0_strides[1], hv_st2 = hv0_strides[2], hv_st3 = hv0_strides[3];
+#elif QSA_TREE_BATCH_NO_STRIDES != 0
 const device T* hk_ptr = tk0;
 const device T* hv_ptr = tv0;
 const long hk_st1 = (long)(((ulong)(uint)metab[m_off + 5] << 32) | (ulong)(uint)metab[m_off + 4]);
@@ -15922,7 +15951,7 @@ struct K37Smem {
   uchar part2_mask[16];
   uchar tok_wmask[8];
 };
-static_assert(sizeof(K37Smem) <= 16384u, "K37Smem must fit in 16 KB");
+static_assert(sizeof(K37Smem) <= ((K37_MAX_W <= 6) ? 16384u : 24576u), "K37Smem budget exceeded");
 threadgroup uint4 k37_sm_raw[(sizeof(K37Smem) + 15u) / 16u];
 threadgroup auto& sm = *(threadgroup K37Smem*)k37_sm_raw;
 
@@ -16020,23 +16049,23 @@ if (KB == 0) {
   const long bl_off0 = (long)row_off * bl_s2;
   int v0_0 = 0;
   int v0_1 = 0;
-  if (tix < n0) {
+  if (tix < n0 && tix < K37_MAX_KB) {
     v0_0 = blkb[bl_off0 + (long)tix];
     sm.b_sm[0][tix] = v0_0;
   }
-  if (tix + 256 < n0) {
+  if (tix + 256 < n0 && tix + 256 < K37_MAX_KB) {
     v0_1 = blkb[bl_off0 + (long)(tix + 256)];
     sm.b_sm[0][tix + 256] = v0_1;
   }
   for (int w = 1; w < qL; ++w) {
     const int nw = sm.nsel_h[w];
     const long bl_off_w = (long)(row_off + w) * bl_s2;
-    if (tix < nw) {
+    if (tix < nw && tix < K37_MAX_KB) {
       const int vw = blkb[bl_off_w + (long)tix];
       sm.b_sm[w][tix] = vw;
       if (lens_eq && vw != v0_0) any_diff = 1u;
     }
-    if (tix + 256 < nw) {
+    if (tix + 256 < nw && tix + 256 < K37_MAX_KB) {
       const int vw = blkb[bl_off_w + (long)(tix + 256)];
       sm.b_sm[w][tix + 256] = vw;
       if (lens_eq && vw != v0_1) any_diff = 1u;
@@ -16127,40 +16156,40 @@ uint tot_diff = 0u;
 #pragma clang loop unroll(full)
 for (int s_i = 0; s_i < 8; ++s_i) tot_diff |= sm.diff_sg[s_i];
 
-// Step 3: construct this split's union slice sm.slice_uni[0..n_u-1] (entry = (blk_id << 5) | w_mask).
+// Step 3: construct this split's union slice sm.slice_uni[0..n_u-1] (entry = (blk_id << K37_WMASK_BITS) | w_mask).
 int n_u = 0;
 if (KB == 0) {
   const int U = hist_complete;
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
-    sm.slice_uni[u] = (uint(u_lo + u) << 5) | full_mask;
+    sm.slice_uni[u] = (uint(u_lo + u) << K37_WMASK_BITS) | full_mask;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else if (tot_diff == 0u) {
-  const int U = n0;
+  const int U = metal::min(n0, K37_MAX_KB);
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
     const int bx = sm.b_sm[0][u_lo + u];
-    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << 5) | full_mask) : 0u;
+    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << K37_WMASK_BITS) | full_mask) : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else {
   auto has_blk = [&](int w_tgt, int x) -> bool {
     int lo = 0;
-    int hi = sm.nsel_h[w_tgt];
+    int hi = metal::min(sm.nsel_h[w_tgt], K37_MAX_KB);
     while (lo < hi) {
       const int mid = (lo + hi) >> 1;
       const int mv = sm.b_sm[w_tgt][mid];
       if (mv < x) lo = mid + 1;
       else hi = mid;
     }
-    return (lo < sm.nsel_h[w_tgt]) && (sm.b_sm[w_tgt][lo] == x);
+    return (lo < metal::min(sm.nsel_h[w_tgt], K37_MAX_KB)) && (sm.b_sm[w_tgt][lo] == x);
   };
 
   uint my_pack[K37_MAX_W][2];
@@ -16171,7 +16200,7 @@ if (KB == 0) {
     my_pack[w][1] = 0u;
     int cnt = 0;
     if (w < qL) {
-      const int nw = sm.nsel_h[w];
+      const int nw = metal::min(sm.nsel_h[w], K37_MAX_KB);
       #pragma clang loop unroll(full)
       for (int k = 0; k < 2; ++k) {
         const int idx = 2 * tix + k;
@@ -16190,7 +16219,7 @@ if (KB == 0) {
               for (int v = w + 1; v < qL; ++v) {
                 if (has_blk(v, x)) msk |= (1u << v);
               }
-              my_pack[w][k] = (uint(x) << 5) | msk;
+              my_pack[w][k] = (uint(x) << K37_WMASK_BITS) | msk;
               cnt += 1;
             }
           }
@@ -16219,14 +16248,14 @@ if (KB == 0) {
   const int U = run_u;
   const int u_lo = (U * split) / NS;
   const int u_hi = (U * (split + 1)) / NS;
-  n_u = u_hi - u_lo;
+  n_u = metal::min(u_hi - u_lo, K37_SLICE_CAP);
   #pragma clang loop unroll(full)
   for (int w = 0; w < K37_MAX_W; ++w) {
     int pos = sg_base[w] + my_sg_off[w];
     #pragma clang loop unroll(full)
     for (int k = 0; k < 2; ++k) {
       if (my_pack[w][k] != 0u) {
-        if (pos >= u_lo && pos < u_hi) {
+        if (pos >= u_lo && pos < u_lo + n_u) {
           sm.slice_uni[pos - u_lo] = my_pack[w][k];
         }
         pos += 1;
@@ -16240,8 +16269,13 @@ if (KB == 0) {
 const long q_base0 = (long)head * q_st1 + (long)row_off * q_st2;
 const long hk_base = (long)hk_id * hk_st1;
 const long hv_base = (long)hk_id * hv_st1;
+#if QSA_TREE_BATCH_SOLO != 0
+const long nk_base = (long)hk_id * nk_st1;
+const long nv_base = (long)hk_id * nv_st1;
+#else
 const long nk_base = (long)hk_id * nk_st1 + (long)row_off * nk_st2;
 const long nv_base = (long)hk_id * nv_st1 + (long)row_off * nv_st2;
+#endif
 const bool q_vec = (reinterpret_cast<ulong>(qb + q_base0) & 15ul) == 0 && q_st3 == 1 && (q_st2 & 7) == 0;
 const bool hk_vec = (p0 > 0) && (reinterpret_cast<ulong>(hk_ptr + hk_base) & 15ul) == 0 && hk_st3 == 1 && (hk_st2 & 7) == 0;
 const bool hv_vec = (p0 > 0) && (reinterpret_cast<ulong>(hv_ptr + hv_base) & 15ul) == 0 && hv_st3 == 1 && (hv_st2 & 7) == 0;
@@ -16328,9 +16362,9 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
       const int u_i = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
       const int r_in_b = (RATIO == 4) ? (vi & 3) : (vi - u_i * RATIO);
       const uint entry = sm.slice_uni[u_i];
-      wm = uchar(entry & 31u);
+      wm = uchar(entry & K37_WMASK_MASK);
       if (wm != 0u) {
-        pos_load = int(entry >> 5) * RATIO + r_in_b;
+        pos_load = int(entry >> K37_WMASK_BITS) * RATIO + r_in_b;
         do_load = (pos_load >= 0 && pos_load < p0);
         if (!do_load) wm = 0u;
       }
@@ -16612,6 +16646,9 @@ for (int i = tid; i < TOTAL4; i += 256) {
 #endif
 #ifndef K40_FAST_MODE
 #define K40_FAST_MODE 0
+#endif
+#ifndef K40_ALLOW_W8
+#define K40_ALLOW_W8 0
 #endif
 
 const int hk_id = int(threadgroup_position_in_grid.y);
@@ -16943,12 +16980,14 @@ if (tix == 0x7fffffff && dep_tok != 0) pml[0] = float(dep_tok);
 #else // K40_MULTIQ != 0
 
 static_assert(GQA == 8, "QSA_KERNEL 40 Multi-Q requires GQA == 8");
-#if K40_FAST_MODE != 0
-static_assert(MAX_W >= 2 && MAX_W <= 5, "QSA_KERNEL 40 MAX_W out of range");
+#if (K40_FAST_MODE != 0) || (K40_ALLOW_W8 != 0)
+static_assert(MAX_W >= 2 && MAX_W <= 8, "QSA_KERNEL 40 MAX_W out of range");
 constexpr int K40_MAX_W = MAX_W;
 #else
 constexpr int K40_MAX_W = 5;
 #endif
+constexpr uint K40_WMASK_BITS = (K40_MAX_W <= 5) ? 5u : 8u;
+constexpr uint K40_WMASK_MASK = (1u << K40_WMASK_BITS) - 1u;
 constexpr int K40_MAX_KB = 512;
 constexpr int K40_SLICE_CAP = 640;
 
@@ -16986,7 +17025,7 @@ struct K40Smem {
   uchar part2_mask[16];
   uchar tok_wmask[8];
 };
-static_assert(sizeof(K40Smem) <= 16384u, "K40Smem must fit in 16 KB");
+static_assert(sizeof(K40Smem) <= ((K40_MAX_W <= 6) ? 16384u : 24576u), "K40Smem budget exceeded");
 threadgroup uint4 k40_sm_raw[(sizeof(K40Smem) + 15u) / 16u];
 threadgroup auto& sm = *(threadgroup K40Smem*)k40_sm_raw;
 
@@ -17192,7 +17231,7 @@ if (KB == 0) {
   n_u = metal::min(u_hi - u_lo, K40_SLICE_CAP);
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
-    sm.slice_uni[u] = (uint(u_lo + u) << 5) | full_mask;
+    sm.slice_uni[u] = (uint(u_lo + u) << K40_WMASK_BITS) | full_mask;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else if (tot_diff == 0u) {
@@ -17203,7 +17242,7 @@ if (KB == 0) {
   const uint full_mask = (1u << qL) - 1u;
   for (int u = tix; u < n_u; u += 256) {
     const int bx = sm.b_sm[0][u_lo + u];
-    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << 5) | full_mask) : 0u;
+    sm.slice_uni[u] = (bx >= 0) ? ((uint(bx) << K40_WMASK_BITS) | full_mask) : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 } else {
@@ -17246,7 +17285,7 @@ if (KB == 0) {
               for (int v = w + 1; v < qL; ++v) {
                 if (has_blk(v, x)) msk |= (1u << v);
               }
-              my_pack[w][k] = (uint(x) << 5) | msk;
+              my_pack[w][k] = (uint(x) << K40_WMASK_BITS) | msk;
               cnt += 1;
             }
           }
@@ -17378,9 +17417,9 @@ for (int ti = 0; ti < n_tiles_tot; ++ti) {
       const int u_i = (RATIO == 4) ? (vi >> 2) : (vi / RATIO);
       const int r_in_b = (RATIO == 4) ? (vi & 3) : (vi - u_i * RATIO);
       const uint entry = sm.slice_uni[u_i];
-      wm = uchar(entry & 31u);
+      wm = uchar(entry & K40_WMASK_MASK);
       if (wm != 0u) {
-        pos_load = int(entry >> 5) * RATIO + r_in_b;
+        pos_load = int(entry >> K40_WMASK_BITS) * RATIO + r_in_b;
         do_load = (pos_load >= 0 && pos_load < p0);
         if (!do_load) wm = 0u;
       }
@@ -17539,6 +17578,10 @@ if (tix == 0x7fffffff && dep_tok != 0) pml[0] = float(dep_tok);
 
 #elif QSA_KERNEL == 41
 
+#ifndef PATH_PACK
+#define PATH_PACK 0
+#endif
+
 // Single-launch batched in-place KV pool append for ALL B <= 256 lanes with DEP sync token output.
 // Mutates `kv_pool [cap, 2, hkv, kv_cap, 256]` bf16 directly from `k_acc`/`v_acc` (`[1, hkv, M_src, 256]` or `[M_src, hkv, 256]`).
 // Grid: (32 * max(max_acc_len, 1), 2 * hkv, B), TG: (32, 1, 1).
@@ -17560,12 +17603,23 @@ if (t == 0 && kv_h == 0 && b == 0 && lane == 0u) {
 }
 if (b >= B || t >= max_acc_len || kv_h >= 2 * hkv) return;
 
+#if PATH_PACK
+const int pack = acc_lens[b];
+const int acc_len = metal::min(int(uint(pack) & 7u), 4);
+if (t >= acc_len) return;
+
+const int slot_row = slot_rows[b];
+const int dst_pos = dst_offsets[b] + t;
+const int node_t = int((uint(pack) >> (4u + 2u * uint(t))) & 3u);
+const int src_row = acc_src_offsets[b] + node_t;
+#else
 const int acc_len = acc_lens[b];
 if (t >= acc_len) return;
 
 const int slot_row = slot_rows[b];
 const int dst_pos = dst_offsets[b] + t;
 const int src_row = acc_src_offsets[b] + t;
+#endif
 if (slot_row < 0 || slot_row >= pool_cap) return;
 if (dst_pos < 0 || dst_pos >= kv_cap) return;
 if (src_row < 0 || src_row >= M_src) return;
@@ -17591,6 +17645,10 @@ if (((reinterpret_cast<ulong>(src_ptr) | reinterpret_cast<ulong>(dst_ptr)) & 15u
 
 #elif QSA_KERNEL == 42
 
+#ifndef PATH_PACK
+#define PATH_PACK 0
+#endif
+
 // Single-launch batched in-place QSA raw_tail [cap, 3, 128] + pooled_k [cap, max_nb, 128] commit (ratio=4, D=128)
 // for ALL B <= 256 lanes with DEP sync token output. Exact 0-ULP match with QSA_KERNEL == 36.
 // Grid: (32, B, 1), TG: (32, 1, 1) (1 simdgroup per lane; loads old_tail[0..2] into registers before overwriting).
@@ -17611,13 +17669,26 @@ if (b == 0 && lane == 0u) {
 if (b >= B) return;
 
 const int slot_row = slot_rows[b];
+#if PATH_PACK
+const int pack = acc_lens[b];
+const int acc_len = metal::min(int(uint(pack) & 7u), 4);
+#else
 const int acc_len = acc_lens[b];
+#endif
 const int src_off = acc_src_offsets[b];
 const int old_tail_len = old_tail_lens[b];
 const int dst_blk0 = dst_blk_offsets[b];
 if (slot_row < 0 || slot_row >= pool_cap) return;
 if (acc_len <= 0 || old_tail_len < 0 || old_tail_len >= 4) return;
+#if PATH_PACK
+if (src_off < 0) return;
+for (int j_chk = 0; j_chk < acc_len; ++j_chk) {
+  const int node_chk = int((uint(pack) >> (4u + 2u * uint(j_chk))) & 3u);
+  if (src_off + node_chk >= M_tot) return;
+}
+#else
 if (src_off < 0 || src_off + acc_len > M_tot) return;
+#endif
 
 device bfloat* tail_slot = (device bfloat*)raw_tail_pool + (size_t)slot_row * 3ul * 128ul;
 device bfloat* pool_slot = (device bfloat*)pooled_k_pool + (size_t)slot_row * (size_t)max_nb * 128ul;
@@ -17664,7 +17735,12 @@ for (int blk_i = 0; blk_i < n_new_blks; ++blk_i) {
       acc2 += float(ot2[r]);
       acc3 += float(ot3[r]);
     } else {
+#if PATH_PACK
+      const int node_p = int((uint(pack) >> (4u + 2u * uint(r - old_tail_len))) & 3u);
+      const device bfloat* rp = raw_k_all + (size_t)(src_off + node_p) * 128ul;
+#else
       const device bfloat* rp = raw_k_all + (size_t)(src_off + (r - old_tail_len)) * 128ul;
+#endif
       acc0 += float(rp[lane]);
       acc1 += float(rp[lane + 32u]);
       acc2 += float(rp[lane + 64u]);
@@ -17713,7 +17789,12 @@ for (int tr = 0; tr < 3; ++tr) {
       tp[lane + 64u] = ot2[r];
       tp[lane + 96u] = ot3[r];
     } else {
+#if PATH_PACK
+      const int node_p = int((uint(pack) >> (4u + 2u * uint(r - old_tail_len))) & 3u);
+      const device bfloat* rp = raw_k_all + (size_t)(src_off + node_p) * 128ul;
+#else
       const device bfloat* rp = raw_k_all + (size_t)(src_off + (r - old_tail_len)) * 128ul;
+#endif
       tp[lane] = rp[lane];
       tp[lane + 32u] = rp[lane + 32u];
       tp[lane + 64u] = rp[lane + 64u];

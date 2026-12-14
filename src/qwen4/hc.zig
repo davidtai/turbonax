@@ -27,9 +27,9 @@ const InjectCfgKey = struct { hc: c_int, k_w: c_int, m_rows: c_int };
 const NormRotDownCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, rows_sg: c_int, nsg: c_int, ksplit: c_int, eps_bits: u32, with_write: bool, with_inj: bool, dec_v2: bool, l1_v3: bool, l1_ntg: c_int };
 const NormRotDownFastCfgKey = struct { hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int, bm: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool, fast3: bool, row_par: bool };
 const SmallMNormQuantCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
-const SmallMDownSplitKCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, split_k: c_int };
+const SmallMDownSplitKCfgKey = struct { k_tot: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, split_k: c_int, part_f16: bool };
 const SmallMSiluQuantRfCfgKey = struct { m_rows: c_int, hc: c_int, with_inj: bool };
-const SmallMSiluUpMixCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, with_inj: bool };
+const SmallMSiluUpMixCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, swz: c_int, with_inj: bool, part_f16: bool };
 const SmallMNormDownFusedCfgKey = struct { hc: c_int, hidden: c_int, m_rows: c_int, bm: c_int, bn: c_int, nsg: c_int, eps_bits: u32, with_write: bool, with_inj: bool };
 const SiluQuantRfCfgKey = struct { m_rows: c_int, hc5_fast: bool };
 const UpMixRouterPartsCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, e_cnt: c_int, bm: c_int, nsg: c_int, l2_ntg: c_int };
@@ -100,9 +100,9 @@ var norm_rot_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_down_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_rot_down_fast_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 var smallm_norm_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
-var smallm_down_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var smallm_silu_quant_rf_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
-var smallm_silu_up_mix_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var smallm_down_splitk_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var smallm_silu_quant_rf_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var smallm_silu_up_mix_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var smallm_norm_down_fused_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var bf16_norm_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var bf16_norm_down_write_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -119,6 +119,7 @@ var silu_quant_rf_part_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var silu_quant_rf_part_inj_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var up_mix_prefill_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_mix_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var up_mix_prefill_from_h_db_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_mix_quant_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_mix_quant_only_prefill_from_h_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var silu_rot_only_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
@@ -144,11 +145,12 @@ var g_router_parts_reduce_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(n
 var g_norm_rot_down_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_norm_rot_down_fast_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_smallm_norm_quant_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
-var g_smallm_down_splitk_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
-var g_smallm_silu_quant_rf_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
-var g_smallm_silu_up_mix_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_down_splitk_kernels_atomic: [2]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_silu_quant_rf_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_silu_up_mix_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_smallm_norm_down_fused_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_up_mix_prefill_from_h_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
+var g_up_mix_prefill_from_h_db_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
 var g_silu_rot_only_kernels_atomic: [4]std.atomic.Value(?*anyopaque) = @splat(.init(null));
 var g_up_mix_jhs_only_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
 var g_down_gemv_kernel_atomic: std.atomic.Value(?*anyopaque) = .init(null);
@@ -174,9 +176,15 @@ var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_row_par_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bn_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_m192_t64_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_m192_opt_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_m192_sk4_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_part_f16_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l34_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l12_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_fuse_l34_bm64_flag: std.atomic.Value(u8) = .init(0);
+var g_hc_solo_fuse_flag: std.atomic.Value(u8) = .init(0);
 var g_hc_smallm_max_m_env: std.atomic.Value(c_int) = .init(0);
 
 // Lock-free flat config fast-paths for standard Qwen4 decode (hc=4, hidden=2048, n_down=256, m=1..64)
@@ -191,10 +199,11 @@ var g_l2_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@
 var g_l2_u2v_fast_cfgs: [65][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_mixed_rot256_fast_cfgs: [65][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_norm_fast_cfgs: [513][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_down_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_smallm_silu_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
 var g_smallm_up_fast_cfgs: [513][2][4]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(.init(null))));
-var g_smallm_silu_up_mix_fast_cfgs: [513][2]std.atomic.Value(?*anyopaque) = @splat(@splat(.init(null)));
+var g_smallm_up_m192_opt_fast_cfgs: [513]std.atomic.Value(?*anyopaque) = @splat(.init(null));
+var g_smallm_silu_up_mix_fast_cfgs: [513][3][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 var g_smallm_norm_down_fast_cfgs: [513][2][2][2]std.atomic.Value(?*anyopaque) = @splat(@splat(@splat(@splat(.init(null)))));
 
 /// Clears cached L1/L2 env knobs and flat fast-path configs so unit tests calling `setenv` take effect immediately.
@@ -221,9 +230,15 @@ pub fn reloadHcEnv() void {
     g_hc_l1_row_par_env.store(-1, .monotonic);
     g_hc_smallm_up_bm_env.store(-1, .monotonic);
     g_hc_smallm_up_bn_env.store(-1, .monotonic);
+    g_hc_smallm_m192_t64_env.store(-1, .monotonic);
+    g_hc_smallm_m192_opt_env.store(-1, .monotonic);
+    g_hc_smallm_m192_sk4_env.store(-1, .monotonic);
+    g_hc_smallm_part_f16_env.store(-1, .monotonic);
     g_hc_smallm_down_bn_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l34_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l12_env.store(-1, .monotonic);
+    g_hc_fuse_l34_bm64_flag.store(0, .monotonic);
+    g_hc_solo_fuse_flag.store(0, .monotonic);
     g_hc_smallm_max_m_env.store(0, .monotonic);
     g_hc_fast_eps_bits.store(0, .release);
     g_hc_mode18_eps_bits.store(0, .release);
@@ -266,7 +281,11 @@ pub fn reloadHcEnv() void {
         }
     }
     for (&g_smallm_down_fast_cfgs) |*m_row| {
-        for (m_row) |*slot| slot.store(null, .release);
+        for (m_row) |*bn_row| {
+            for (bn_row) |*sk_row| {
+                for (sk_row) |*slot| slot.store(null, .release);
+            }
+        }
     }
     for (&g_smallm_silu_fast_cfgs) |*m_row| {
         for (m_row) |*slot| slot.store(null, .release);
@@ -276,8 +295,13 @@ pub fn reloadHcEnv() void {
             for (bn_row) |*slot| slot.store(null, .release);
         }
     }
+    for (&g_smallm_up_m192_opt_fast_cfgs) |*slot| slot.store(null, .release);
     for (&g_smallm_silu_up_mix_fast_cfgs) |*m_row| {
-        for (m_row) |*slot| slot.store(null, .release);
+        for (m_row) |*b_row| {
+            for (b_row) |*i_row| {
+                for (i_row) |*slot| slot.store(null, .release);
+            }
+        }
     }
     for (&g_smallm_norm_down_fast_cfgs) |*m_row| {
         for (m_row) |*b_row| {
@@ -576,27 +600,37 @@ fn getSmallMNormQuantKernel(with_write: bool, with_inj: bool) !mlx.mlx_fast_meta
     return k;
 }
 
-fn getSmallMDownSplitKKernel() !mlx.mlx_fast_metal_kernel {
-    if (g_smallm_down_splitk_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
+fn getSmallMDownSplitKKernel(part_f16: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = @intFromBool(part_f16);
+    if (g_smallm_down_splitk_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
-    if (smallm_down_splitk_kernel) |k| {
-        g_smallm_down_splitk_kernel_atomic.store(k.ctx, .release);
+    const slot = &smallm_down_splitk_kernels[a_idx];
+    if (slot.*) |k| {
+        g_smallm_down_splitk_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
-    const k = try buildKernel(
-        "tnx_hc_smallm_down_splitk",
-        &.{ "xq", "xs", "down_q", "down_s" },
-        &.{"down_part"},
-        MPP_HEADER ++ "\n#define HC_MODE 22\n",
-    );
-    smallm_down_splitk_kernel = k;
-    g_smallm_down_splitk_kernel_atomic.store(k.ctx, .release);
+    const k = if (part_f16)
+        try buildKernel(
+            "tnx_hc_smallm_down_splitk_f16",
+            &.{ "xq", "xs", "down_q", "down_s" },
+            &.{"down_part"},
+            MPP_HEADER ++ "\n#define HC_MODE 22\n#define PART_F16 1\n",
+        )
+    else
+        try buildKernel(
+            "tnx_hc_smallm_down_splitk",
+            &.{ "xq", "xs", "down_q", "down_s" },
+            &.{"down_part"},
+            MPP_HEADER ++ "\n#define HC_MODE 22\n",
+        );
+    slot.* = k;
+    g_smallm_down_splitk_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
 }
 
-fn getSmallMSiluQuantRfKernel(with_inj: bool) !mlx.mlx_fast_metal_kernel {
-    const a_idx: usize = @intFromBool(with_inj);
+fn getSmallMSiluQuantRfKernel(with_inj: bool, part_f16: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = (@as(usize, @intFromBool(part_f16)) << 1) | @as(usize, @intFromBool(with_inj));
     if (g_smallm_silu_quant_rf_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
@@ -605,17 +639,20 @@ fn getSmallMSiluQuantRfKernel(with_inj: bool) !mlx.mlx_fast_metal_kernel {
         g_smallm_silu_quant_rf_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
-    const k = if (with_inj)
-        try buildKernel("tnx_hc_smallm_silu_quant_rf_inj", &.{ "down_part", "inj_part" }, &.{ "act_q", "act_s", "inj" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 1\n")
-    else
-        try buildKernel("tnx_hc_smallm_silu_quant_rf", &.{"down_part"}, &.{ "act_q", "act_s" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 0\n");
+    const k = switch (a_idx) {
+        0 => try buildKernel("tnx_hc_smallm_silu_quant_rf", &.{"down_part"}, &.{ "act_q", "act_s" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 0\n"),
+        1 => try buildKernel("tnx_hc_smallm_silu_quant_rf_inj", &.{ "down_part", "inj_part" }, &.{ "act_q", "act_s", "inj" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 1\n"),
+        2 => try buildKernel("tnx_hc_smallm_silu_quant_rf_f16", &.{"down_part"}, &.{ "act_q", "act_s" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 0\n#define PART_F16 1\n"),
+        3 => try buildKernel("tnx_hc_smallm_silu_quant_rf_inj_f16", &.{ "down_part", "inj_part" }, &.{ "act_q", "act_s", "inj" }, "#define HC_MODE 23\n#define HC_WITH_INJ_PART 1\n#define PART_F16 1\n"),
+        else => unreachable,
+    };
     slot.* = k;
     g_smallm_silu_quant_rf_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
 }
 
-fn getSmallMSiluUpMixKernel(with_inj: bool) !mlx.mlx_fast_metal_kernel {
-    const a_idx: usize = @intFromBool(with_inj);
+fn getSmallMSiluUpMixKernel(with_inj: bool, part_f16: bool) !mlx.mlx_fast_metal_kernel {
+    const a_idx: usize = (@as(usize, @intFromBool(part_f16)) << 1) | @as(usize, @intFromBool(with_inj));
     if (g_smallm_silu_up_mix_kernels_atomic[a_idx].load(.acquire)) |ctx| return .{ .ctx = ctx };
     _ = std.c.pthread_mutex_lock(&g_hc_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
@@ -624,20 +661,33 @@ fn getSmallMSiluUpMixKernel(with_inj: bool) !mlx.mlx_fast_metal_kernel {
         g_smallm_silu_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
         return k;
     }
-    const k = if (with_inj)
-        try buildKernel(
-            "tnx_hc_smallm_silu_up_mix_inj",
-            &.{ "down_part", "up_q", "up_s", "h_cur", "norm_w", "inv_rms", "inj_part" },
-            &.{ "mixed", "inj" },
-            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 1\n",
-        )
-    else
-        try buildKernel(
+    const k = switch (a_idx) {
+        0 => try buildKernel(
             "tnx_hc_smallm_silu_up_mix",
             &.{ "down_part", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" },
             &.{"mixed"},
-            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 0\n",
-        );
+            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 0\n#define PART_F16 0\n",
+        ),
+        1 => try buildKernel(
+            "tnx_hc_smallm_silu_up_mix_inj",
+            &.{ "down_part", "up_q", "up_s", "h_cur", "norm_w", "inv_rms", "inj_part" },
+            &.{ "mixed", "inj" },
+            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 1\n#define PART_F16 0\n",
+        ),
+        2 => try buildKernel(
+            "tnx_hc_smallm_silu_up_mix_f16",
+            &.{ "down_part", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" },
+            &.{"mixed"},
+            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 0\n#define PART_F16 1\n",
+        ),
+        3 => try buildKernel(
+            "tnx_hc_smallm_silu_up_mix_inj_f16",
+            &.{ "down_part", "up_q", "up_s", "h_cur", "norm_w", "inv_rms", "inj_part" },
+            &.{ "mixed", "inj" },
+            MPP_HEADER ++ "\n#define HC_MODE 24\n#define HC_WITH_INJ_PART 1\n#define PART_F16 1\n",
+        ),
+        else => unreachable,
+    };
     slot.* = k;
     g_smallm_silu_up_mix_kernels_atomic[a_idx].store(k.ctx, .release);
     return k;
@@ -887,6 +937,20 @@ fn getUpMixPrefillFromHKernel() !mlx.mlx_fast_metal_kernel {
     const k = try buildKernel("tnx_hc_up_mix_prefill_from_h", &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{"mixed"}, MPP_HEADER ++ "\n#define HC_MODE 6\n#define FROM_H 1\n");
     up_mix_prefill_from_h_kernel = k;
     g_up_mix_prefill_from_h_kernel_atomic.store(k.ctx, .release);
+    return k;
+}
+
+fn getUpMixPrefillFromHDbKernel() !mlx.mlx_fast_metal_kernel {
+    if (g_up_mix_prefill_from_h_db_kernel_atomic.load(.acquire)) |ctx| return .{ .ctx = ctx };
+    _ = std.c.pthread_mutex_lock(&g_hc_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_hc_mu);
+    if (up_mix_prefill_from_h_db_kernel) |k| {
+        g_up_mix_prefill_from_h_db_kernel_atomic.store(k.ctx, .release);
+        return k;
+    }
+    const k = try buildKernel("tnx_hc_up_mix_prefill_from_h_db", &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{"mixed"}, MPP_HEADER ++ "\n#define HC_MODE 6\n#define FROM_H 1\n#define HC6_DB_MT1 1\n");
+    up_mix_prefill_from_h_db_kernel = k;
+    g_up_mix_prefill_from_h_db_kernel_atomic.store(k.ctx, .release);
     return k;
 }
 
@@ -2683,8 +2747,8 @@ pub fn hcL1FastMode() c_int {
     return readCachedChoiceEnv(&g_hc_l1_fast_env, "TNX_HC_L1_FAST", null, &.{ 1, 2, 3, 4, 5, 6, 7 });
 }
 
-/// Opt-in `#1751` dual-die row-parallel HC L1 (`HC_MODE=18`) for `2 <= m_rows <= 8` (`TNX_HC_L1_ROW_PAR`, default `0` OFF):
-///   - `1`: adjacent weight-hot `BM=1, ROW_PAR=1`, `grid = (m_rows * nt, total_tgs, 1)` (injection TGs first -> 660-792 TGs @ M=5..6)
+/// Opt-in `#1751` dual-die row-parallel HC L1 (`HC_MODE=18`) for `2 <= m_rows <= 16` (`TNX_HC_L1_ROW_PAR`, default `0` OFF):
+///   - `1`: adjacent weight-hot `BM=1, ROW_PAR=1`, `grid = (m_rows * nt, total_tgs, 1)` (injection TGs first -> 660-2112 TGs @ M=5..16)
 ///   - `2`: token-hot `BM=1, ROW_PAR=0`, `grid = (total_tgs * nt, m_rows, 1)`
 ///   - 0-ULP bit-exact to `TNX_HC_L1_FAST=5`.
 pub fn hcL1RowParMode() c_int {
@@ -2745,7 +2809,7 @@ fn launchNormRotDownFastCore(
     const kern = try getNormRotDownFastKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
     const row_par_mode = hcL1RowParMode();
-    const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 8);
+    const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 16);
     const row_par_x = use_row_par and (row_par_mode == 1);
     const row_par_idx: usize = if (!use_row_par) 0 else if (row_par_x) 1 else 2;
     const allow_flat = use_flat_cache and !cap_bm4;
@@ -2902,7 +2966,7 @@ pub fn hcNormRotDownWithCfg(
             6 => m_rows <= 8 or m_rows >= 33,
             7 => m_rows <= 16,
             else => l1_fast != 0,
-        }) or (l1_row_par != 0 and m_rows >= 2 and m_rows <= 8);
+        }) or (l1_row_par != 0 and m_rows >= 2 and m_rows <= 16);
         if (l1_ok) {
             const fast_nsg: c_int = if (l1_fast == 2) 4 else 8;
             const fast3 = l1_fast == 3;
@@ -3187,6 +3251,33 @@ pub fn hcSmallMUpBn() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_up_bn_env, "TNX_HC_SMALLM_UP_BN", null, &.{ 32, 64 });
 }
 
+/// Opt-in adaptive `UP_BM=64, UP_BN=64` when `m_rows >= 192` (`TNX_HC_SMALLM_M192_T64`: `0` = default OFF, `1` = ON):
+/// overrides `TNX_HC_SMALLM_UP_BN=32` / `TNX_HC_SMALLM_UP_BM=32` at `m_rows >= 192` for 2x fewer `up_w` DRAM reads.
+pub fn hcSmallMM192T64() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_m192_t64_env, "TNX_HC_SMALLM_M192_T64", null, &.{1});
+}
+
+/// Opt-in HC-1 small-M M>=192 up-mix optimization (`TNX_HC_SMALLM_M192_OPT`: `0` = default OFF, `1` = ON):
+/// selects `BM=64, BN=64, NSG=4` (`CAP=32`, 128 TGs at M=256), `HC6_SWZ=1` (`SWZ_W=8`), and `hT_0/hT_1`
+/// double-buffering at `MT_UP=1` (`HC6_DB_MT1=1`) when `m_rows >= 192` and `hidden % 64 == 0` (0-ULP bit-exact).
+pub fn hcSmallMM192Opt() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_m192_opt_env, "TNX_HC_SMALLM_M192_OPT", null, &.{1});
+}
+
+/// Opt-in HC-2 small-M M>=192 down-splitK optimization (`TNX_HC_SMALLM_M192_SK4`: `0` = default OFF, `1` = ON):
+/// switches `HC_MODE == 22` to `SPLIT_K=4, BM=64, BN=32, NSG=4` (`128 TGs` at M=256, `CAP=16`, 8 K-blocks/TG,
+/// 4x smaller `down_part`) when `m_rows >= 192` and `k_tot == 8192`.
+pub fn hcSmallMM192Sk4() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_m192_sk4_env, "TNX_HC_SMALLM_M192_SK4", null, &.{1});
+}
+
+/// Opt-in HC-2 FP16 `down_part` storage (`TNX_HC_SMALLM_PART_F16`: `0` = default OFF, `1` = ON):
+/// stores `down_part` as `float16` in `HC_MODE == 22` and promotes `half -> float` before summing in `HC_MODE == 23`
+/// (works with both `SPLIT_K=16` and `SPLIT_K=4`; 2x less `down_part` DRAM traffic).
+pub fn hcSmallMPartF16() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_part_f16_env, "TNX_HC_SMALLM_PART_F16", null, &.{1});
+}
+
 /// Opt-in `BN` for `hcSmallMDownSplitK` (`TNX_HC_SMALLM_DOWN_BN`: `0` / `64` = default 64 TGs, `32` -> BN=32/NSG=4 for `m <= 256`, 128+ TGs).
 pub fn hcSmallMDownBn() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_down_bn_env, "TNX_HC_SMALLM_DOWN_BN", null, &.{ 32, 64 });
@@ -3200,6 +3291,17 @@ pub fn hcSmallMFuseL34() c_int {
 /// Opt-in Wave 9B fusion of Launch 1 + Launch 2 (`TNX_HC_SMALLM_FUSE_L12`: `0` = default OFF, `1` = `HC_MODE == 25` BM=16/128TG, `2` = BM=32/64TG).
 pub fn hcSmallMFuseL12() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_fuse_l12_env, "TNX_HC_SMALLM_FUSE_L12", null, &.{ 1, 2 });
+}
+
+/// Opt-in Wave 21B `BM=64, BN=64, NSG=4, HC6_SWZ=1` upgrade for `HC_MODE == 24` (`hcSmallMSiluUpMixFromDownPart`)
+/// at `m_rows >= 192` (`TNX_HC_FUSE_L34_BM64=1`, default OFF; halves redundant `up_w` DRAM reads vs `BM=32`, 0-ULP bit-exact).
+pub fn hcFuseL34Bm64Enabled() bool {
+    return readCachedBoolEnv(&g_hc_fuse_l34_bm64_flag, "TNX_HC_FUSE_L34_BM64", false);
+}
+
+/// Opt-in Wave 21B 2-launch NAX HC (`HC_MODE == 25 -> 24`, 162 launches/rd) for solo `M = 1..16` (`TNX_HC_SOLO_FUSE=1`, default OFF).
+pub fn hcSoloFuseEnabled() bool {
+    return readCachedBoolEnv(&g_hc_solo_fuse_flag, "TNX_HC_SOLO_FUSE", false);
 }
 
 pub const SmallMNormDownFusedOut = struct {
@@ -3378,18 +3480,22 @@ pub fn hcSmallMDownSplitK(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (m_rows < 1 or k_tot < 256 or @rem(k_tot, 256) != 0) return error.TurboNaxBadShape;
-    const kern = try getSmallMDownSplitKKernel();
-    const bn: c_int = if (hcSmallMDownBn() == 32 and m_rows <= 256) 32 else 64;
+    const m192_sk4 = (hcSmallMM192Sk4() != 0 and m_rows >= 192 and k_tot == 8192);
+    const part_f16 = (hcSmallMPartF16() != 0);
+    const kern = try getSmallMDownSplitKKernel(part_f16);
+    const bn: c_int = if (m192_sk4) 32 else if (hcSmallMDownBn() == 32 and m_rows <= 256) 32 else 64;
     const bn_idx: usize = @intFromBool(bn == 32);
+    const sk4_idx: usize = @intFromBool(m192_sk4);
+    const f16_idx: usize = @intFromBool(part_f16);
     const is_std_shape = (k_tot == 8192 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx][sk4_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = smallMNaxBm(m_rows);
+        const bm: c_int = if (m192_sk4) 64 else smallMNaxBm(m_rows);
         const nsg: c_int = if (bm == 32 or bn == 32) 4 else 8;
-        const split_k: c_int = smallMNaxSplitK(k_tot);
+        const split_k: c_int = if (m192_sk4) 4 else smallMNaxSplitK(k_tot);
         const key = SmallMDownSplitKCfgKey{
             .k_tot = k_tot,
             .m_rows = m_rows,
@@ -3397,6 +3503,7 @@ pub fn hcSmallMDownSplitK(
             .bn = bn,
             .nsg = nsg,
             .split_k = split_k,
+            .part_f16 = part_f16,
         };
         _ = std.c.pthread_mutex_lock(&g_hc_mu);
         const c_found = g_smallm_down_splitk_cfgs.get(key) orelse blk_cfg: {
@@ -3406,7 +3513,8 @@ pub fn hcSmallMDownSplitK(
                 _ = std.c.pthread_mutex_unlock(&g_hc_mu);
             }
             const p_sh = [_]c_int{ split_k, m_rows, 256 };
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &p_sh, 3, .float32));
+            const part_dt: mlx.mlx_dtype = if (part_f16) .float16 else .float32;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &p_sh, 3, part_dt));
             const nt: c_int = nsg * 32;
             const n_tiles: c_int = @divExact(256, bn);
             const gy: c_int = @divTrunc(m_rows + bm - 1, bm);
@@ -3421,7 +3529,7 @@ pub fn hcSmallMDownSplitK(
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx].store(c_found.ctx, .release);
+            g_smallm_down_fast_cfgs[@intCast(m_rows)][bn_idx][sk4_idx][f16_idx].store(c_found.ctx, .release);
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;
@@ -3449,8 +3557,11 @@ pub fn hcSmallMSiluQuantRf(
     st: mlx.mlx_stream,
 ) !SmallMSiluQuantRfOut {
     if (m_rows < 1 or hc < 1 or hc > 8) return error.TurboNaxBadShape;
+    const dp_dt = mlx.mlx_array_dtype(down_part);
+    if (dp_dt != .float32 and dp_dt != .float16) return error.TurboNaxBadShape;
+    const part_f16 = (dp_dt == .float16);
     const with_inj = inj_part_opt != null;
-    const kern = try getSmallMSiluQuantRfKernel(with_inj);
+    const kern = try getSmallMSiluQuantRfKernel(with_inj, part_f16);
     const is_std_shape = (hc == 4 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
         if (g_smallm_silu_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
@@ -3527,18 +3638,23 @@ pub fn hcUpMixPrefillFromHSmallM(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const use_bn32 = (hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
+    const m192_opt = (hcSmallMM192Opt() != 0 and m_rows >= 192 and @rem(hidden, 64) == 0);
+    const m192_t64 = (!m192_opt and hcSmallMM192T64() != 0 and m_rows >= 192 and @rem(hidden, 64) == 0);
+    const use_bn32 = (!m192_opt and !m192_t64 and hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
     if (m_rows < 1 or hc < 1 or hc > 8 or (if (use_bn32) (hidden < 32 or @rem(hidden, 32) != 0) else (hidden < 64 or @rem(hidden, 64) != 0))) {
         return error.TurboNaxBadShape;
     }
-    const kern = try getUpMixPrefillFromHKernel();
+    const kern = if (m192_opt) try getUpMixPrefillFromHDbKernel() else try getUpMixPrefillFromHKernel();
     const up_bm_ovr = hcSmallMUpBm();
     const bn: c_int = if (use_bn32) 32 else 64;
-    const bm: c_int = if (use_bn32)
+    const bm: c_int = if (m192_opt or m192_t64)
+        64
+    else if (use_bn32)
         (if (up_bm_ovr >= 32) @min(up_bm_ovr, @as(c_int, 64)) else 32)
     else
         (if (up_bm_ovr > 0) @min(up_bm_ovr, smallMNaxBm(m_rows)) else smallMNaxBm(m_rows));
-    const nsg: c_int = if (use_bn32) 4 else if (bm <= 32) 4 else 8;
+    const nsg: c_int = if (m192_opt or use_bn32) 4 else if (bm <= 32) 4 else 8;
+    const swz: c_int = if (m192_opt) 1 else 0;
     const bn_idx: usize = @intFromBool(use_bn32);
     const bm_idx: usize = switch (bm) {
         16 => 0,
@@ -3549,7 +3665,10 @@ pub fn hcUpMixPrefillFromHSmallM(
     };
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (m192_opt)
+            (if (g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)].load(.acquire)) |ctx| .{ .ctx = ctx } else null)
+        else
+            (if (g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null)
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
@@ -3564,7 +3683,7 @@ pub fn hcUpMixPrefillFromHSmallM(
             .v2 = true,
             .use_htile = 0,
             .ot_rows = 16,
-            .swz = 0,
+            .swz = swz,
             .swz_w_ovr = 0,
             .up_fast = false,
             .mt_up = 1,
@@ -3583,7 +3702,15 @@ pub fn hcUpMixPrefillFromHSmallM(
             const nt: c_int = nsg * 32;
             const tn: c_int = @divExact(hidden, bn);
             const tm: c_int = @divTrunc(m_rows + bm - 1, bm);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            if (swz != 0) {
+                const swz_w_base: c_int = 8;
+                const swz_w: c_int = if (tn >= swz_w_base) swz_w_base else tn;
+                const n_blks: c_int = @divTrunc(tn + swz_w - 1, swz_w);
+                const total_tgs: c_int = n_blks * tm * swz_w;
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, 1, 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
@@ -3593,7 +3720,7 @@ pub fn hcUpMixPrefillFromHSmallM(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_V2", 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_USE_HTILE", 0));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Q_OT_ROWS", 16));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ", 0));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ", swz));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ_W_OVR", 0));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "UP_FAST", 0));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MT_UP", 1));
@@ -3603,7 +3730,11 @@ pub fn hcUpMixPrefillFromHSmallM(
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].store(c_found.ctx, .release);
+            if (m192_opt) {
+                g_smallm_up_m192_opt_fast_cfgs[@intCast(m_rows)].store(c_found.ctx, .release);
+            } else {
+                g_smallm_up_fast_cfgs[@intCast(m_rows)][bn_idx][bm_idx].store(c_found.ctx, .release);
+            }
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;
@@ -3640,15 +3771,36 @@ pub fn hcSmallMSiluUpMixFromDownPart(
     if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 64 or @rem(hidden, 64) != 0) {
         return error.TurboNaxBadShape;
     }
+    const dp_dt = mlx.mlx_array_dtype(down_part);
+    if (dp_dt != .float32 and dp_dt != .float16) return error.TurboNaxBadShape;
+    const part_f16 = (dp_dt == .float16);
     const with_inj = inj_part_opt != null;
-    const kern = try getSmallMSiluUpMixKernel(with_inj);
+    const kern = try getSmallMSiluUpMixKernel(with_inj, part_f16);
+    const fuse_l34_bm64 = (hcFuseL34Bm64Enabled() and m_rows >= 192);
+    const up_bm_ovr = hcSmallMUpBm();
+    const bm: c_int = if (fuse_l34_bm64)
+        64
+    else if (m_rows <= 16)
+        16
+    else if (up_bm_ovr >= 32 or (up_bm_ovr == 0 and hcSmallMM192Opt() != 0 and m_rows >= 192))
+        32
+    else
+        16;
+    const swz: c_int = if (fuse_l34_bm64) 1 else 0;
+    const bm_idx: usize = switch (bm) {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        else => 0,
+    };
+    const inj_idx: usize = @intFromBool(with_inj);
+    const f16_idx: usize = @intFromBool(part_f16);
     const is_std_shape = (hc == 4 and hidden == 2048 and m_rows >= 1 and m_rows <= 512);
     const fast_cfg: ?mlx.mlx_fast_metal_kernel_config = if (is_std_shape)
-        if (g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].load(.acquire)) |ctx| .{ .ctx = ctx } else null
+        if (g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][inj_idx][f16_idx].load(.acquire)) |ctx| .{ .ctx = ctx } else null
     else
         null;
     const cfg = fast_cfg orelse blk_slow: {
-        const bm: c_int = if (hcSmallMUpBm() == 32) 32 else 16;
         const bn: c_int = 64;
         const nsg: c_int = 4;
         const key = SmallMSiluUpMixCfgKey{
@@ -3658,7 +3810,9 @@ pub fn hcSmallMSiluUpMixFromDownPart(
             .bm = bm,
             .bn = bn,
             .nsg = nsg,
+            .swz = swz,
             .with_inj = with_inj,
+            .part_f16 = part_f16,
         };
         _ = std.c.pthread_mutex_lock(&g_hc_mu);
         const c_found = g_smallm_silu_up_mix_cfgs.get(key) orelse blk_cfg: {
@@ -3674,18 +3828,26 @@ pub fn hcSmallMSiluUpMixFromDownPart(
             const nt: c_int = nsg * 32;
             const tn: c_int = @divExact(hidden, bn);
             const tm: c_int = @divTrunc(m_rows + bm - 1, bm);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            if (swz != 0) {
+                const swz_w: c_int = if (tn >= 8) 8 else tn;
+                const n_blks: c_int = @divTrunc(tn + swz_w - 1, swz_w);
+                const total_tgs: c_int = n_blks * tm * swz_w;
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_tgs * nt, 1, 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tn * nt, tm, 1));
+            }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC", hc));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BM", bm));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN", bn));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HC6_SWZ", swz));
             try g_smallm_silu_up_mix_cfgs.put(std.heap.c_allocator, key, c);
             break :blk_cfg c;
         };
         if (is_std_shape) {
-            g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][@intFromBool(with_inj)].store(c_found.ctx, .release);
+            g_smallm_silu_up_mix_fast_cfgs[@intCast(m_rows)][bm_idx][inj_idx][f16_idx].store(c_found.ctx, .release);
         }
         _ = std.c.pthread_mutex_unlock(&g_hc_mu);
         break :blk_slow c_found;
@@ -3893,8 +4055,10 @@ pub fn hcSmallMNax(
     st: mlx.mlx_stream,
 ) !HcSmallMNaxOut {
     if (!canUseHcSmallMNax(hc, hidden, n_down, m_rows)) return error.TurboNaxBadShape;
-    const fuse_l12 = hcSmallMFuseL12();
-    const fuse_l34 = hcSmallMFuseL34();
+    const solo_fuse = (m_rows <= 16 and hcSoloFuseEnabled());
+    const fuse_l12_raw = hcSmallMFuseL12();
+    const fuse_l12: c_int = if (solo_fuse) (if (fuse_l12_raw != 0) fuse_l12_raw else 1) else fuse_l12_raw;
+    const fuse_l34: c_int = if (solo_fuse) 1 else hcSmallMFuseL34();
 
     var h_next_owned: mlx.mlx_array = .{ .ctx = null };
     errdefer if (h_next_owned.ctx != null) {
@@ -3942,7 +4106,8 @@ pub fn hcSmallMNax(
     const injp_opt: ?mlx.mlx_array = if (inj_part_owned.ctx != null) inj_part_owned else null;
     const h_for_up = if (h_next_owned.ctx != null) h_next_owned else h_in;
 
-    if (fuse_l34 != 0) {
+    const dp_dt = mlx.mlx_array_dtype(down_part_owned);
+    if (fuse_l34 != 0 and (dp_dt == .float32 or dp_dt == .float16)) {
         var um = try hcSmallMSiluUpMixFromDownPart(down_part_owned, up_q, up_s, h_for_up, norm_w, inv_rms_owned, injp_opt, hc, hidden, m_rows, st);
         defer um.deinit();
         const out: HcSmallMNaxOut = .{
