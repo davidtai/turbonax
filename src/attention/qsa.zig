@@ -77,6 +77,7 @@ const QSA_SRC_KV_POOL_APPEND_BATCH: [*:0]const u8 = "#define QSA_KERNEL 41\n" ++
 const QSA_SRC_KV_POOL_APPEND_BATCH_PATHPACK: [*:0]const u8 = "#define QSA_KERNEL 41\n#define PATH_PACK 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_POOL_COMMIT_TAILS_BLOCKS: [*:0]const u8 = "#define QSA_KERNEL 42\n" ++ QSA_METAL_SRC;
 const QSA_SRC_POOL_COMMIT_TAILS_BLOCKS_PATHPACK: [*:0]const u8 = "#define QSA_KERNEL 42\n#define PATH_PACK 1\n" ++ QSA_METAL_SRC;
+const QSA_SRC_SCORE_DEC_POOLED: [*:0]const u8 = "#define QSA_KERNEL 43\n" ++ QSA_METAL_SRC;
 
 const QSA_HEAD_DIM: c_int = 256;
 const QSA_IDX_HEADS: c_int = 4;
@@ -158,6 +159,7 @@ var g_kern_kv_pool_append_batch: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_kv_pool_append_batch_pathpack: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_pool_commit_tails_blocks: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_pool_commit_tails_blocks_pathpack: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_score_dec_pooled: ?mlx.mlx_fast_metal_kernel = null;
 var g_dummy_blocks: mlx.mlx_array = .{ .ctx = null };
 var g_dummy_anc_u32: mlx.mlx_array = .{ .ctx = null };
 var g_dummy_pos: mlx.mlx_array = .{ .ctx = null };
@@ -472,6 +474,7 @@ const TreeDecPooledCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, m_tot: c
 const TreeDecPooledMultiQCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, n_act: c_int, m_tot: c_int, ns: c_int, max_w: c_int, dtype: mlx.mlx_dtype };
 const KvPoolAppendBatchCfgKey = struct { b_cnt: c_int, hkv: c_int, max_acc_len: c_int, dtype: mlx.mlx_dtype, path_pack: bool };
 const PoolCommitTailsBlocksCfgKey = struct { b_cnt: c_int, knorm_dt: mlx.mlx_dtype, path_pack: bool };
+const ScoreDecPooledCfgKey = struct { b_cnt: c_int, rows: c_int, nb_max: c_int, n_hist_tgs_max: c_int, n_extra_max: c_int, knorm_dt: mlx.mlx_dtype };
 
 var g_cfg_score = CfgCache(ScoreCfgKey, 1){};
 var g_cfg_score_i8 = CfgCache(ScoreI8CfgKey, 1){};
@@ -515,6 +518,7 @@ var g_cfg_tree_dec_pooled = CfgCache(TreeDecPooledCfgKey, 2){};
 var g_cfg_tree_dec_pooled_multiq = CfgCache(TreeDecPooledMultiQCfgKey, 2){};
 var g_cfg_kv_pool_append_batch = CfgCache(KvPoolAppendBatchCfgKey, 1){};
 var g_cfg_pool_commit_tails_blocks = CfgCache(PoolCommitTailsBlocksCfgKey, 1){};
+var g_cfg_score_dec_pooled = CfgCache(ScoreDecPooledCfgKey, 1){};
 
 const DecodeSource = struct {
     body: [:0]u8,
@@ -547,7 +551,7 @@ fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
     const first = std.mem.find(u8, QSA_METAL_SRC, chain ++ "1\n") orelse return null;
     const number = std.fmt.parseInt(u8, id, 10) catch return null;
     switch (number) {
-        7, 8, 9, 10, 15, 16, 17, 18, 19, 34, 35, 36, 37, 38, 39, 40, 41, 42 => {},
+        7, 8, 9, 10, 15, 16, 17, 18, 19, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43 => {},
         else => return null,
     }
     var marker_buf: [48]u8 = undefined;
@@ -881,7 +885,8 @@ pub const QsaScoreBatchLane = struct {
 };
 
 fn concatIntArraysPad8(arrs: []const mlx.mlx_array, offsets: []i32, total_elems: *c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    var list_buf: [17]mlx.mlx_array = undefined;
+    if (arrs.len > 256) return error.InvalidShape;
+    var list_buf: [257]mlx.mlx_array = undefined;
     var n_list: usize = 0;
     var cur: i32 = 0;
     var can_cpu_pack = true;
@@ -902,8 +907,8 @@ fn concatIntArraysPad8(arrs: []const mlx.mlx_array, offsets: []i32, total_elems:
             }
         }
     }
-    if (can_cpu_pack and cur <= 1024 and (n_list != 1 or cur < 8)) {
-        var cpu_buf: [1024]i32 = undefined;
+    if (can_cpu_pack and cur <= 4096 and (n_list != 1 or cur < 8)) {
+        var cpu_buf: [4096]i32 = undefined;
         var pos: usize = 0;
         var all_readable = true;
         for (0..n_list) |li| {
@@ -1197,6 +1202,264 @@ pub fn qsaScoreDecodeWithExtraBatch(
         pools[13],
         pools[14],
         pools[15],
+    };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfgs[0], s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+pub const QsaScorePooledLane = struct {
+    row_off: c_int,
+    n_q: c_int,
+    gather_ids: ?mlx.mlx_array,
+    vis_flags: ?mlx.mlx_array,
+    nb_hist: c_int,
+    n_extra: c_int,
+    n_htail: c_int,
+    abs_blk0: c_int,
+};
+
+/// Single-launch pooled `GroupKvPool` QSA decode scoring for ALL `B = 1..256` lanes (`QSA_KERNEL == 43`).
+/// Reads `pooled_k_pool [pool_cap, nb_cap, 128]` bf16 and `raw_tail_pool [pool_cap, tail_cap, 128]` bf16 directly
+/// via `slot_rows [B] int32` (ZERO per-lane `mlx_slice` / `mlx_concatenate` on pool buffers!), with optional
+/// `dep_in [1] int32` sync token from `qsaPoolCommitTailsAndBlocks`.
+/// Accepts `q_all` as `[1, 4, M_tot, 128]` or `[M_tot, 4, 128]` bf16, `kraw_all` as `[1, M_tot, 128]` or `[M_tot, 128]` bf16.
+/// Returns `[B, w_max, nb_max]` float32 (0-ULP bit-exact to `qsaScoreDecodeWithExtraBatch`, feeds directly into `qsaSelectTopBlocksBatch`).
+pub fn qsaScoreDecodePooled(
+    q_all: mlx.mlx_array,
+    kraw_all: mlx.mlx_array,
+    pooled_k_pool: mlx.mlx_array,
+    raw_tail_pool: mlx.mlx_array,
+    idx_k_norm: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    lanes: []const QsaScorePooledLane,
+    ratio: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
+    if (q_all.ctx == null or kraw_all.ctx == null or pooled_k_pool.ctx == null or
+        raw_tail_pool.ctx == null or idx_k_norm.ctx == null or slot_rows.ctx == null)
+    {
+        return error.InvalidArgument;
+    }
+    if (lanes.len == 0 or lanes.len > 256 or ratio < 1) return error.InvalidShape;
+    if (rope_dims != 64 and rope_dims != 0) return error.InvalidShape;
+
+    const q_ndim = mlx.mlx_array_ndim(q_all);
+    const k_ndim = mlx.mlx_array_ndim(kraw_all);
+    if ((q_ndim != 4 and q_ndim != 3) or (k_ndim != 3 and k_ndim != 2)) return error.InvalidShape;
+    const qs = mlx.getShape(q_all);
+    const ks = mlx.getShape(kraw_all);
+    const q_is_3d: bool = (q_ndim == 3);
+    const m_tot: c_int = if (q_is_3d) qs[0] else qs[2];
+    if (q_is_3d) {
+        if (qs[1] != QSA_IDX_HEADS or qs[2] != QSA_IDX_DIM or m_tot < 1) return error.InvalidShape;
+    } else {
+        if (qs[0] != 1 or qs[1] != QSA_IDX_HEADS or qs[3] != QSA_IDX_DIM or m_tot < 1) return error.InvalidShape;
+    }
+    if (k_ndim == 3 and ks[0] != 1) return error.InvalidShape;
+    if (ks[k_ndim - 2] != m_tot or ks[k_ndim - 1] != QSA_IDX_DIM) return error.InvalidShape;
+
+    if (mlx.mlx_array_ndim(pooled_k_pool) != 3 or mlx.mlx_array_ndim(raw_tail_pool) != 3) return error.InvalidShape;
+    const psh = mlx.getShape(pooled_k_pool);
+    const tsh = mlx.getShape(raw_tail_pool);
+    const pool_cap = psh[0];
+    const nb_cap = psh[1];
+    const tail_cap = tsh[1];
+    if (pool_cap < 1 or pool_cap > 256 or nb_cap < 1 or psh[2] != QSA_IDX_DIM) return error.InvalidShape;
+    if (tsh[0] != pool_cap or tail_cap < 1 or tsh[2] != QSA_IDX_DIM) return error.InvalidShape;
+
+    if (mlx.mlx_array_dtype(q_all) != .bfloat16 or mlx.mlx_array_dtype(kraw_all) != .bfloat16 or
+        mlx.mlx_array_dtype(pooled_k_pool) != .bfloat16 or mlx.mlx_array_dtype(raw_tail_pool) != .bfloat16)
+    {
+        return error.InvalidShape;
+    }
+    if (mlx.arrayStridesIfAvailable(pooled_k_pool) != null and !isRowContiguous(pooled_k_pool)) return error.InvalidShape;
+    if (mlx.arrayStridesIfAvailable(raw_tail_pool) != null and !isRowContiguous(raw_tail_pool)) return error.InvalidShape;
+
+    const knorm_dt = mlx.mlx_array_dtype(idx_k_norm);
+    if (knorm_dt != .bfloat16 and knorm_dt != .float32 and knorm_dt != .float16) return error.InvalidShape;
+    if (mlx.mlx_array_size(idx_k_norm) != QSA_IDX_DIM) return error.InvalidShape;
+
+    const b_cnt: c_int = @intCast(lanes.len);
+    if (mlx.mlx_array_dtype(slot_rows) != .int32 or mlx.mlx_array_size(slot_rows) < lanes.len) return error.InvalidShape;
+    if (dep_in) |di| {
+        if (mlx.mlx_array_dtype(di) != .int32 or mlx.mlx_array_size(di) < 1) return error.InvalidShape;
+    }
+
+    var w_max: c_int = 1;
+    var nb_max: c_int = 1;
+    var n_hist_tgs_max: c_int = 0;
+    var n_extra_max: c_int = 0;
+
+    var gids_in: [256]mlx.mlx_array = @splat(.{ .ctx = null });
+    var vflags_in: [256]mlx.mlx_array = @splat(.{ .ctx = null });
+    var meta_vals: [16 + 256 * 8]i32 = @splat(0);
+
+    for (lanes, 0..) |l, i| {
+        if (l.n_q < 1 or l.n_q > 16 or l.nb_hist < 0 or l.nb_hist > nb_cap or l.n_extra < 0 or
+            l.nb_hist + l.n_extra < 1 or l.n_htail < 0 or l.n_htail > tail_cap)
+        {
+            return error.InvalidShape;
+        }
+        if (l.row_off < 0 or l.row_off + l.n_q > m_tot) return error.InvalidShape;
+
+        if (l.n_extra > 0) {
+            const g_arr = l.gather_ids orelse return error.InvalidArgument;
+            const v_arr = l.vis_flags orelse return error.InvalidArgument;
+            if (mlx.mlx_array_dtype(g_arr) != .int32 or mlx.mlx_array_dtype(v_arr) != .int32) return error.InvalidShape;
+            gids_in[i] = g_arr;
+            vflags_in[i] = v_arr;
+        }
+
+        w_max = @max(w_max, l.n_q);
+        nb_max = @max(nb_max, l.nb_hist + l.n_extra);
+        if (l.nb_hist > 0) {
+            n_hist_tgs_max = @max(n_hist_tgs_max, @divTrunc(l.nb_hist + 15, 16));
+        }
+        n_extra_max = @max(n_extra_max, l.n_extra);
+
+        const mb = 16 + i * 8;
+        meta_vals[mb + 0] = l.row_off;
+        meta_vals[mb + 1] = l.n_q;
+        meta_vals[mb + 2] = l.nb_hist;
+        meta_vals[mb + 3] = l.n_extra;
+        meta_vals[mb + 4] = l.n_htail;
+        meta_vals[mb + 5] = l.abs_blk0;
+    }
+
+    var gids_offs: [256]i32 = @splat(0);
+    var vflags_offs: [256]i32 = @splat(0);
+    var dummy_i: i32 = 0;
+    const gids_all = try concatIntArraysPad8(gids_in[0..lanes.len], gids_offs[0..lanes.len], &dummy_i, s);
+    defer _ = mlx.mlx_array_free(gids_all);
+    const vflags_all = try concatIntArraysPad8(vflags_in[0..lanes.len], vflags_offs[0..lanes.len], &dummy_i, s);
+    defer _ = mlx.mlx_array_free(vflags_all);
+    for (0..lanes.len) |i| {
+        const mb = 16 + i * 8;
+        meta_vals[mb + 6] = gids_offs[i];
+        meta_vals[mb + 7] = vflags_offs[i];
+    }
+
+    const theta_bits: i32 = @bitCast(rope_theta);
+    const eps_bits: i32 = @bitCast(eps);
+    meta_vals[0] = m_tot;
+    meta_vals[1] = b_cnt;
+    meta_vals[2] = w_max;
+    meta_vals[3] = nb_max;
+    meta_vals[4] = ratio;
+    meta_vals[5] = rope_dims;
+    meta_vals[6] = n_hist_tgs_max;
+    meta_vals[7] = theta_bits;
+    meta_vals[8] = eps_bits;
+    meta_vals[9] = pool_cap;
+    meta_vals[10] = nb_cap;
+    meta_vals[11] = tail_cap;
+    meta_vals[12] = if (q_is_3d) 1 else 0;
+
+    const meta_len: usize = 16 + lanes.len * 8;
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{@intCast(meta_len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    var q_own: mlx.mlx_array = .{ .ctx = null };
+    defer if (q_own.ctx != null) {
+        _ = mlx.mlx_array_free(q_own);
+    };
+    const q_c: mlx.mlx_array = if (isRowContiguous(q_all)) q_all else blk_qc: {
+        q_own = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&q_own, q_all, false, s));
+        break :blk_qc q_own;
+    };
+    var kr_own: mlx.mlx_array = .{ .ctx = null };
+    defer if (kr_own.ctx != null) {
+        _ = mlx.mlx_array_free(kr_own);
+    };
+    const kr_c: mlx.mlx_array = if (isRowContiguous(kraw_all)) kraw_all else blk_krc: {
+        kr_own = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&kr_own, kraw_all, false, s));
+        break :blk_krc kr_own;
+    };
+    var kn_own: mlx.mlx_array = .{ .ctx = null };
+    defer if (kn_own.ctx != null) {
+        _ = mlx.mlx_array_free(kn_own);
+    };
+    const kn_c: mlx.mlx_array = if (isRowContiguous(idx_k_norm)) idx_k_norm else blk_knc: {
+        kn_own = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&kn_own, idx_k_norm, false, s));
+        break :blk_knc kn_own;
+    };
+    var sr_own: mlx.mlx_array = .{ .ctx = null };
+    defer if (sr_own.ctx != null) {
+        _ = mlx.mlx_array_free(sr_own);
+    };
+    const sr_c: mlx.mlx_array = if (isRowContiguous(slot_rows)) slot_rows else blk_src: {
+        sr_own = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_contiguous(&sr_own, slot_rows, false, s));
+        break :blk_src sr_own;
+    };
+
+    _ = std.c.pthread_mutex_lock(&g_qsa_mu);
+    const dep_arr: mlx.mlx_array = dep_in orelse getDummyDep();
+    const kern = compileMetalKernel(
+        &g_kern_score_dec_pooled,
+        "tnx_qsa_score_dec_pooled",
+        &.{ "q_bat", "kraw_bat", "pooled_k_pool", "raw_tail_pool", "knorm_b", "gids_b", "vflags_b", "slot_rows", "meta_b", "dep_in" },
+        &.{"out_bat"},
+        QSA_SRC_SCORE_DEC_POOLED,
+        QSA_HDR_STD,
+        false,
+    ) catch |err_k| {
+        _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        return err_k;
+    };
+    const key = ScoreDecPooledCfgKey{
+        .b_cnt = b_cnt,
+        .rows = w_max,
+        .nb_max = nb_max,
+        .n_hist_tgs_max = n_hist_tgs_max,
+        .n_extra_max = n_extra_max,
+        .knorm_dt = knorm_dt,
+    };
+    const cfgs = g_cfg_score_dec_pooled.get(key) orelse blk_cfg: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+        }
+        const osh = [_]c_int{ b_cnt, w_max, nb_max };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &osh, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, (n_hist_tgs_max + n_extra_max) * 256, 1, b_cnt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", w_max));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KNORM_T", knorm_dt));
+        const pair = [1]mlx.mlx_fast_metal_kernel_config{cfg};
+        try g_cfg_score_dec_pooled.put(key, pair);
+        break :blk_cfg pair;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
+
+    const ins = [_]mlx.mlx_array{
+        q_c,
+        kr_c,
+        pooled_k_pool,
+        raw_tail_pool,
+        kn_c,
+        gids_all,
+        vflags_all,
+        sr_c,
+        meta_arr,
+        dep_arr,
     };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -2633,7 +2896,7 @@ pub const QsaSelectBatchLane = struct {
     offset: c_int,
 };
 
-/// Batched MSD radix top-k block selection (`B = 1..16` lanes in 1 Metal dispatch):
+/// Batched MSD radix top-k block selection (`B = 1..256` lanes in 1 Metal dispatch):
 /// `scores [B, w_max, nb_max]` f32/f16 -> `[1, m_tot, kb]` int32 (`QSA_SENTINEL` padded).
 pub fn qsaSelectTopBlocksBatch(
     scores: mlx.mlx_array,
@@ -2644,7 +2907,7 @@ pub fn qsaSelectTopBlocksBatch(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or scores.ctx == null) return error.InvalidArgument;
-    if (lanes.len == 0 or lanes.len > 16 or ratio <= 0 or block_topk < 0 or m_tot < 1) return error.InvalidShape;
+    if (lanes.len == 0 or lanes.len > 256 or ratio <= 0 or block_topk < 0 or m_tot < 1) return error.InvalidShape;
     if (mlx.mlx_array_ndim(scores) != 3) return error.InvalidShape;
     const ssh = mlx.getShape(scores);
     const b_cnt: c_int = @intCast(lanes.len);
@@ -2655,7 +2918,7 @@ pub fn qsaSelectTopBlocksBatch(
     if (sc_dt != .float32 and sc_dt != .float16) return error.InvalidShape;
 
     var max_lane_nb: c_int = 1;
-    var meta_vals: [64]i32 = @splat(0);
+    var meta_vals: [256 * 4]i32 = @splat(0);
     for (lanes, 0..) |l, i| {
         if (l.n_q < 1 or l.n_q > w_max or l.nb < 1 or l.nb > nb_max) return error.InvalidShape;
         if (l.row_off < 0 or l.row_off + l.n_q > m_tot) return error.InvalidShape;
@@ -2685,7 +2948,7 @@ pub fn qsaSelectTopBlocksBatch(
     var pvals = [_]i32{ ratio, b_cnt, w_max, m_tot, 0, 0, 0, 0 };
     const params_arr = mlx.mlx_array_new_data(&pvals, &[_]c_int{8}, 1, .int32);
     defer _ = mlx.mlx_array_free(params_arr);
-    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{64}, 1, .int32);
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{@intCast(lanes.len * 4)}, 1, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
     const use_packed_b = qsaSelectPackedEnabled();
@@ -12359,4 +12622,224 @@ test "gpu-nax: qsa parity" {
     mlx.installErrorHandler();
     if (mlx.noGpuBackend() or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     try runParityTests(mlx.gpuStream());
+}
+
+/// Wave 28B-1 parity check for `qsaScoreDecodePooled` (`QSA_KERNEL == 43`) + raised `qsaSelectTopBlocksBatch` (`B <= 256`):
+/// verifies 0-ULP bit-exact scores and exact int32 selected block IDs against chunked `qsaScoreDecodeWithExtraBatch`
+/// at `B = 16` and `B = 32` (crossing the old `16` cap) with permuted `slot_rows`, mixed `n_q`/`nb_hist`/`n_htail`/`n_extra`,
+/// and both 4D `[1, 4, M_tot, 128]` and 3D `[M_tot, 4, 128]` query layouts.
+pub fn runWave28QsaScorePooledParity(st: mlx.mlx_stream) !void {
+    if (!mlx.streamIsGpu(st)) return;
+    const alloc = std.heap.c_allocator;
+    const ratio: c_int = 4;
+    const rope_dims: c_int = 64;
+    const rope_theta: f32 = 1000000.0;
+    const eps: f32 = 1e-6;
+    const block_topk: c_int = 64;
+    const pool_cap: c_int = 40;
+    const nb_cap: c_int = 160;
+    const tail_cap: c_int = 3;
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    const pooled_k_pool = try testRandBf16(&[_]c_int{ pool_cap, nb_cap, QSA_IDX_DIM }, 0x28B3_0001, st);
+    defer _ = mlx.mlx_array_free(pooled_k_pool);
+    const raw_tail_pool = try testRandBf16(&[_]c_int{ pool_cap, tail_cap, QSA_IDX_DIM }, 0x28B3_0002, st);
+    defer _ = mlx.mlx_array_free(raw_tail_pool);
+    const ikn = try testRandBf16(&[_]c_int{QSA_IDX_DIM}, 0x28B3_0003, st);
+    defer _ = mlx.mlx_array_free(ikn);
+    try mlx.check(mlx.mlx_array_eval(pooled_k_pool));
+    try mlx.check(mlx.mlx_array_eval(raw_tail_pool));
+    try mlx.check(mlx.mlx_array_eval(ikn));
+
+    const dep_val = [_]i32{7};
+    const dep_arr = mlx.mlx_array_new_data(&dep_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dep_arr);
+
+    for ([_]usize{ 16, 32 }) |n_b| {
+        const max_b: usize = 32;
+        var ws: [max_b]c_int = undefined;
+        var p0s: [max_b]c_int = undefined;
+        var row_offs: [max_b]c_int = undefined;
+        var slot_buf: [max_b]i32 = undefined;
+        var nb_hs: [max_b]c_int = undefined;
+        var n_htails: [max_b]c_int = undefined;
+        var n_extras: [max_b]c_int = undefined;
+        var m_tot: c_int = 0;
+        var w_max: c_int = 1;
+        var nb_max: c_int = 1;
+        for (0..n_b) |k| {
+            ws[k] = @intCast((k % 5) + 1);
+            p0s[k] = 100 * ratio + @as(c_int, @intCast((k * 13) % 180));
+            row_offs[k] = m_tot;
+            m_tot += ws[k];
+            slot_buf[k] = @intCast((k * 7 + 3) % @as(usize, @intCast(pool_cap)));
+            nb_hs[k] = @divTrunc(p0s[k], ratio);
+            n_htails[k] = p0s[k] - nb_hs[k] * ratio;
+            n_extras[k] = @divTrunc(n_htails[k] + ws[k], ratio);
+            w_max = @max(w_max, ws[k]);
+            nb_max = @max(nb_max, nb_hs[k] + n_extras[k]);
+        }
+
+        const q_idx_4d = try testRandBf16(&[_]c_int{ 1, QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, @intCast(0x28B4_0000 + n_b), st);
+        defer _ = mlx.mlx_array_free(q_idx_4d);
+        const kraw_3d = try testRandBf16(&[_]c_int{ 1, m_tot, QSA_IDX_DIM }, @intCast(0x28B5_0000 + n_b), st);
+        defer _ = mlx.mlx_array_free(kraw_3d);
+        try mlx.check(mlx.mlx_array_eval(q_idx_4d));
+        try mlx.check(mlx.mlx_array_eval(kraw_3d));
+
+        // Also build 3D [M_tot, 4, 128] q_all and 2D [M_tot, 128] kraw_all view to verify both layouts.
+        var q_sq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_sq);
+        try mlx.check(mlx.mlx_reshape(&q_sq, q_idx_4d, &[_]c_int{ QSA_IDX_HEADS, m_tot, QSA_IDX_DIM }, 3, st));
+        var q_tr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_tr);
+        try mlx.check(mlx.mlx_transpose_axes(&q_tr, q_sq, &[_]c_int{ 1, 0, 2 }, 3, st));
+        var q_idx_3d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_idx_3d);
+        try mlx.check(mlx.mlx_contiguous(&q_idx_3d, q_tr, false, st));
+        var kraw_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kraw_2d);
+        try mlx.check(mlx.mlx_reshape(&kraw_2d, kraw_3d, &[_]c_int{ m_tot, QSA_IDX_DIM }, 2, st));
+
+        const slot_arr = mlx.mlx_array_new_data(&slot_buf, &[_]c_int{@intCast(n_b)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(slot_arr);
+
+        var pools_sl: [max_b]mlx.mlx_array = @splat(.{ .ctx = null });
+        var tails_sl: [max_b]?mlx.mlx_array = @splat(null);
+        var gids: [max_b]?mlx.mlx_array = @splat(null);
+        var vflags: [max_b]?mlx.mlx_array = @splat(null);
+        defer for (0..n_b) |k| {
+            if (pools_sl[k].ctx != null) _ = mlx.mlx_array_free(pools_sl[k]);
+            if (tails_sl[k]) |a| _ = mlx.mlx_array_free(a);
+            if (gids[k]) |a| _ = mlx.mlx_array_free(a);
+            if (vflags[k]) |a| _ = mlx.mlx_array_free(a);
+        };
+
+        var p_lanes: [max_b]QsaScorePooledLane = undefined;
+        var b_lanes: [max_b]QsaScoreBatchLane = undefined;
+        var sel_lanes: [max_b]QsaSelectBatchLane = undefined;
+
+        for (0..n_b) |k| {
+            const sr_k: c_int = slot_buf[k];
+            pools_sl[k] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&pools_sl[k], pooled_k_pool, &[_]c_int{ sr_k, 0, 0 }, 3, &[_]c_int{ sr_k + 1, nb_hs[k], QSA_IDX_DIM }, 3, &st3, 3, st));
+            if (n_htails[k] > 0) {
+                var t_sl = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&t_sl, raw_tail_pool, &[_]c_int{ sr_k, 0, 0 }, 3, &[_]c_int{ sr_k + 1, n_htails[k], QSA_IDX_DIM }, 3, &st3, 3, st));
+                tails_sl[k] = t_sl;
+            }
+            if (n_extras[k] > 0) {
+                var gb: [8 * 16 * 4]i32 = @splat(0);
+                var vb: [8 * 16]i32 = @splat(0);
+                for (0..@intCast(n_extras[k])) |bi| {
+                    for (0..@intCast(ws[k])) |r| {
+                        const vi = bi * @as(usize, @intCast(ws[k])) + r;
+                        vb[vi] = if ((n_htails[k] + @as(c_int, @intCast(r)) + 1) >= @as(c_int, @intCast((bi + 1) * 4))) 1 else 0;
+                        for (0..4) |j| {
+                            const pos_i = @as(c_int, @intCast(bi * 4 + j));
+                            gb[vi * 4 + j] = @min(pos_i, n_htails[k] + @as(c_int, @intCast(r)));
+                        }
+                    }
+                }
+                gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{n_extras[k] * ws[k] * 4}, 1, .int32);
+                vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{n_extras[k] * ws[k]}, 1, .int32);
+            }
+            p_lanes[k] = .{
+                .row_off = row_offs[k],
+                .n_q = ws[k],
+                .gather_ids = gids[k],
+                .vis_flags = vflags[k],
+                .nb_hist = nb_hs[k],
+                .n_extra = n_extras[k],
+                .n_htail = n_htails[k],
+                .abs_blk0 = nb_hs[k] * ratio,
+            };
+            b_lanes[k] = .{
+                .row_off = row_offs[k],
+                .n_q = ws[k],
+                .pooled_k = pools_sl[k],
+                .tail_opt = tails_sl[k],
+                .gather_ids = gids[k],
+                .vis_flags = vflags[k],
+                .nb_hist = nb_hs[k],
+                .n_extra = n_extras[k],
+                .n_htail = n_htails[k],
+                .abs_blk0 = nb_hs[k] * ratio,
+            };
+            sel_lanes[k] = .{
+                .row_off = row_offs[k],
+                .n_q = ws[k],
+                .nb = nb_hs[k] + n_extras[k],
+                .offset = (nb_hs[k] + n_extras[k]) * ratio,
+            };
+        }
+
+        // Single-launch pooled score (both 4D and 3D layouts) + single-launch select (B <= 256).
+        const sc_pool = try qsaScoreDecodePooled(q_idx_4d, kraw_3d, pooled_k_pool, raw_tail_pool, ikn, slot_arr, dep_arr, p_lanes[0..n_b], ratio, rope_dims, rope_theta, eps, st);
+        defer _ = mlx.mlx_array_free(sc_pool);
+        const sc_pool_3d = try qsaScoreDecodePooled(q_idx_3d, kraw_2d, pooled_k_pool, raw_tail_pool, ikn, slot_arr, null, p_lanes[0..n_b], ratio, rope_dims, rope_theta, eps, st);
+        defer _ = mlx.mlx_array_free(sc_pool_3d);
+        const blk_pool = try qsaSelectTopBlocksBatch(sc_pool, sel_lanes[0..n_b], ratio, block_topk, m_tot, st);
+        defer _ = mlx.mlx_array_free(blk_pool);
+
+        const sp_h = try readHostF32(alloc, sc_pool, st);
+        defer alloc.free(sp_h);
+        const sp3_h = try readHostF32(alloc, sc_pool_3d, st);
+        defer alloc.free(sp3_h);
+        const bp_h = try readHostI32(alloc, blk_pool, st);
+        defer alloc.free(bp_h);
+
+        // Reference via 16-lane chunks of qsaScoreDecodeWithExtraBatch + qsaSelectTopBlocksBatch.
+        const wm_u: usize = @intCast(w_max);
+        const nbm_u: usize = @intCast(nb_max);
+        const kb_u: usize = @intCast(@min(nb_max, block_topk));
+        var c0: usize = 0;
+        while (c0 < n_b) : (c0 += 16) {
+            const c1 = @min(n_b, c0 + 16);
+            const sc_ref = try qsaScoreDecodeWithExtraBatch(q_idx_4d, kraw_3d, ikn, b_lanes[c0..c1], ratio, rope_dims, rope_theta, eps, st);
+            defer _ = mlx.mlx_array_free(sc_ref);
+            const rsh = mlx.getShape(sc_ref);
+            const rw_u: usize = @intCast(rsh[1]);
+            const rnb_u: usize = @intCast(rsh[2]);
+            const sr_h = try readHostF32(alloc, sc_ref, st);
+            defer alloc.free(sr_h);
+
+            var sel_sub: [16]QsaSelectBatchLane = undefined;
+            var ch_m: c_int = 0;
+            for (c0..c1) |k| {
+                sel_sub[k - c0] = sel_lanes[k];
+                sel_sub[k - c0].row_off = ch_m;
+                ch_m += ws[k];
+            }
+            const blk_ref = try qsaSelectTopBlocksBatch(sc_ref, sel_sub[0 .. c1 - c0], ratio, block_topk, ch_m, st);
+            defer _ = mlx.mlx_array_free(blk_ref);
+            const br_h = try readHostI32(alloc, blk_ref, st);
+            defer alloc.free(br_h);
+
+            for (c0..c1) |k| {
+                const lk = k - c0;
+                const nb_k: usize = @intCast(nb_hs[k] + n_extras[k]);
+                for (0..@intCast(ws[k])) |r| {
+                    for (0..nb_k) |bi| {
+                        const p_idx = (k * wm_u + r) * nbm_u + bi;
+                        const r_idx = (lk * rw_u + r) * rnb_u + bi;
+                        try std.testing.expectEqual(@as(u32, @bitCast(sr_h[r_idx])), @as(u32, @bitCast(sp_h[p_idx])));
+                        try std.testing.expectEqual(@as(u32, @bitCast(sr_h[r_idx])), @as(u32, @bitCast(sp3_h[p_idx])));
+                    }
+                    const p_row: usize = @as(usize, @intCast(row_offs[k])) + r;
+                    const r_row: usize = @as(usize, @intCast(sel_sub[lk].row_off)) + r;
+                    for (0..kb_u) |ki| {
+                        try std.testing.expectEqual(br_h[r_row * kb_u + ki], bp_h[p_row * kb_u + ki]);
+                    }
+                }
+            }
+        }
+    }
+    std.debug.print("[wave28-qsa-score-pooled-parity] qsaScoreDecodePooled (K43, 4D+3D) + qsaSelectTopBlocksBatch (B=16/32) -> 0-ULP OK\n", .{});
+}
+
+test "gpu-nax: wave28 qsa score decode pooled parity" {
+    mlx.installErrorHandler();
+    if (mlx.noGpuBackend() or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    try runWave28QsaScorePooledParity(mlx.gpuStream());
 }
