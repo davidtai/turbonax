@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Streaming safetensors quantizer for hybrid HINT8-trunk + HINT4L-expert checkpoints.
 
-Defaults:
+Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_settings is the one owner):
   - Trunk linears (attention, dense MLP, shared_expert, hc, ple, lm_head): HINT8 (I8-H256-B256F / RF)
   - MoE experts (3D stacked or 2D per-expert): HINT4L-G16 (L4G16-H256-B256F, 4.375 bpw)
-  - Quality mode: 3-alpha + 2-pass RTN (or --fast for 1-pass), plus optional --hessians block-wise GPTQ.
+  - --hessians is required: GPTQ on collect_h1.py's Hessians, 3 start-scale alphas, 2 passes, 2 rounds of coordinate
+    descent. A run without it is refused unless --no-hessians (experimental: RTN, or --fast for 1-pass RTN).
+  - --gpu (MLX Metal) and --verify (the unpack round trip) are on; --no-gpu and --no-verify turn them off.
+  - --rtn-without-hessian mtp: the MTP head's tensors (no H1: the collector's forward has no MTP head) round RTN.
   - Expert banks with --hessians: each expert is rounded on its own H by default (resolve_bank_hessian: the collector's
     per-expert files, with the bank H for experts below --min-expert-tokens, every fallback counted in
     hint4l_report.json); a shared bank H is refused unless --shared-bank-hessian (warned, recorded in the report);
     shrinkage toward the bank H is off unless --expert-h-shrink. README.md, "GPTQ Hessians for expert banks".
-  - Rounding: --rounding gptq (default: RTN, or GPTQ/LDLQ with --hessians) or --rounding yaqa --sketch <dir>
+  - Rounding: --rounding gptq (default: GPTQ/LDLQ with --hessians, RTN with --no-hessians) or --rounding yaqa --sketch <dir>
     (YAQA, formats/yaqa.py: two-sided LDLQ on a Kronecker-factored Hessian sketched by yaqa_sketch.py).
     --rounding gptq --sketch <dir> is GPTQ with the sketch's own H1 (sum x^T x on the same tokens, per expert).
     A sketch rounds the expert tensors only; the HINT8 trunk is the F quantizer (docs/formats/hint8.md). With --gpu the
@@ -1290,6 +1293,66 @@ def post_sweep_record(cd_iters: Optional[int]) -> str:
     return f"{cd_iters} rounds of coordinate descent, each followed by the H-weighted outer-scale refit"
 
 
+def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -> Dict[str, Any]:
+    """convert's settings from its arguments: the one owner. convert reads every setting from here, and
+    tests/standard_recipe_test.py checks a bare command line against the standard recipe through it. It reads no file.
+
+    A rounding run needs one Hessian source: --hessians <dir> (the standard recipe), a sketch (--sketch <dir>,
+    --rounding yaqa, or convert's in-memory sketch store: in_memory_sketch), or the explicit RTN opt-in --no-hessians
+    (experimental). With none of them the run is refused by name; --no-hessians with a Hessian source is refused too.
+    --dry-run rounds nothing and needs no source."""
+    passes, alphas, gptq_damp, actorder, cd_iters = round_settings(args, in_memory_sketch=in_memory_sketch)
+    rounding = getattr(args, "rounding", "gptq") or "gptq"
+    hint8_rounding = getattr(args, "hint8_rounding", "gptq") or "gptq"
+    if hint8_rounding not in ("gptq", "rtn"):
+        raise ValueError(f"--hint8-rounding {hint8_rounding!r}: gptq or rtn")
+    if rounding not in ("gptq", "yaqa"):
+        raise ValueError(f"--rounding {rounding!r}: gptq or yaqa")
+    hessians = getattr(args, "hessians", None)
+    no_hessians = bool(getattr(args, "no_hessians", False))
+    sketch_path = getattr(args, "sketch", None)
+    sketch_use = "yaqa" if rounding == "yaqa" else ("h1" if (sketch_path is not None or in_memory_sketch) else None)
+    if no_hessians and (hessians is not None or sketch_use is not None):
+        raise ValueError("--no-hessians (RTN, experimental) with a Hessian source (--hessians, --sketch or --rounding "
+                         "yaqa). Refused: give one")
+    if hessians is None and sketch_use is None and not no_hessians and not bool(getattr(args, "dry_run", False)):
+        raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
+                         "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
+    return {
+        "trunk_format": getattr(args, "trunk_format", None),
+        "expert_format": getattr(args, "expert_format", None),
+        "passes": passes,
+        "alphas": alphas,
+        "gptq_damp": gptq_damp,
+        "actorder": actorder,
+        "cd_iters": cd_iters,
+        "post_sweep": post_sweep_record(cd_iters),
+        "workers": max(1, int(getattr(args, "workers", 1))),
+        "mixed_hint8_layers": _parse_layer_set(getattr(args, "mixed_hint8_layers", "")),
+        "emit_as_hint8": bool(getattr(args, "emit_as_hint8", False)),
+        "bf16_scales": bool(getattr(args, "bf16_scales", False)),
+        "gpu": bool(getattr(args, "gpu", False)),
+        "verify": bool(getattr(args, "verify", False)),
+        "lut_npy": getattr(args, "lut_npy", None),
+        "rounding": rounding,
+        "hint8_rounding": hint8_rounding,
+        "hessians": hessians,
+        "no_hessians": no_hessians,
+        # the marker's and the report's "rounding": RTN when no Hessian source rounds anything
+        "rounding_record": rounding if (sketch_use is not None or hessians is not None) else "rtn",
+        "sketch_path": sketch_path,
+        "sketch_use": sketch_use,
+        "sketch_truncated_ok": bool(getattr(args, "sketch_truncated_ok", False)),
+        "yaqa_row_block": int(getattr(args, "yaqa_row_block", 64) or 64),
+        "yaqa_damp_out": getattr(args, "yaqa_damp_out", None),
+        "yaqa_paper": yaqa_paper_of(args),
+        "shared_bank_hessian": bool(getattr(args, "shared_bank_hessian", False)),
+        "min_expert_tokens": getattr(args, "min_expert_tokens", None),
+        "expert_h_shrink": bool(getattr(args, "expert_h_shrink", False)),
+        "rtn_without_hessian": getattr(args, "rtn_without_hessian", None) or "none",
+    }
+
+
 def hint4l_group_lut(fmt: str, lut_npy: Optional[Path]) -> Tuple[int, np.ndarray, str]:
     """(group size, LUT, selector dtype) of a HINT4L format: the one owner, for convert and yaqa_sketch.py group."""
     if fmt in ("hint4l-g16-m6", "hint4l-g16-m8"):
@@ -1378,7 +1441,7 @@ def chain_args(src: Path, dst: Path, use: str, gpu: bool = True, row_block: int 
          "--rounding", "yaqa" if use == "yaqa" else "gptq", "--gptq-damp", "0.01", "--cd-iters", "2", "--verify",
          "--yaqa-row-block", str(int(row_block))]
         + (["--yaqa-mode", "paper", "--yaqa-input-block", str(int(paper["input_block"]))] if paper is not None else [])
-        + (["--gpu"] if gpu else []))
+        + (["--gpu"] if gpu else ["--no-gpu"]))  # --gpu is on by default: the CPU arm names --no-gpu
 
 
 YAQA_MODES = ("turbonax", "paper")
@@ -1458,6 +1521,8 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     """sketch_store: an in-memory SketchStore (yaqa_sketch.py run) instead of --sketch <dir>; its use must match
     --rounding (yaqa: "yaqa", gptq: "h1"), and the shards then run in this process."""
     t0 = time.perf_counter()
+    # every setting from its one owner, before any file is read (a run with no Hessian source stops here)
+    st = convert_settings(args, in_memory_sketch=sketch_store is not None)
     src_root, shards, wm, is_sharded = discover_shards(args.src)
     by_file: Dict[str, List[str]] = {f: [] for f in shards}
     for k, fname in wm.items():
@@ -1465,30 +1530,26 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
     includes = [re.compile(p) for p in args.include] if args.include else None
     excludes = [re.compile(p) for p in args.exclude] if args.exclude else None
-    passes, alphas, gptq_damp, actorder, cd_iters = round_settings(args, in_memory_sketch=sketch_store is not None)
-    workers = max(1, int(getattr(args, "workers", 1)))
-    mixed_hint8_layers = _parse_layer_set(getattr(args, "mixed_hint8_layers", ""))
-    emit_as_hint8 = bool(getattr(args, "emit_as_hint8", False))
-    use_gpu = bool(getattr(args, "gpu", False))
-    lut_npy = getattr(args, "lut_npy", None)
-    rounding = getattr(args, "rounding", "gptq") or "gptq"
-    sketch_path = getattr(args, "sketch", None)
-    yaqa_row_block = int(getattr(args, "yaqa_row_block", 64) or 64)
-    yaqa_damp_out = getattr(args, "yaqa_damp_out", None)
-    yaqa_paper = yaqa_paper_of(args)
+    passes, alphas, gptq_damp, actorder, cd_iters = st["passes"], st["alphas"], st["gptq_damp"], st["actorder"], st["cd_iters"]
+    workers = st["workers"]
+    mixed_hint8_layers = st["mixed_hint8_layers"]
+    emit_as_hint8 = st["emit_as_hint8"]
+    use_gpu = st["gpu"]
+    lut_npy = st["lut_npy"]
+    rounding = st["rounding"]
+    sketch_path = st["sketch_path"]
+    yaqa_row_block = st["yaqa_row_block"]
+    yaqa_damp_out = st["yaqa_damp_out"]
+    yaqa_paper = st["yaqa_paper"]
     yaqa_info: Optional[Dict[str, Any]] = None
-    shared_bank_hessian = bool(getattr(args, "shared_bank_hessian", False))
-    min_expert_tokens = getattr(args, "min_expert_tokens", None)
-    expert_h_shrink = bool(getattr(args, "expert_h_shrink", False))
-    hint8_rounding = getattr(args, "hint8_rounding", "gptq") or "gptq"
-    rtn_without_hessian = getattr(args, "rtn_without_hessian", None) or "none"
+    shared_bank_hessian = st["shared_bank_hessian"]
+    min_expert_tokens = st["min_expert_tokens"]
+    expert_h_shrink = st["expert_h_shrink"]
+    hint8_rounding = st["hint8_rounding"]
+    rtn_without_hessian = st["rtn_without_hessian"]
     hessian_source(args.hessians)  # refuses a Hessian dir that cannot name its source, before any rounding
-    if hint8_rounding not in ("gptq", "rtn"):
-        raise ValueError(f"--hint8-rounding {hint8_rounding!r}: gptq or rtn")
-    if rounding not in ("gptq", "yaqa"):
-        raise ValueError(f"--rounding {rounding!r}: gptq or yaqa")
-    sketch_use = "yaqa" if rounding == "yaqa" else ("h1" if (sketch_path is not None or sketch_store is not None) else None)
-    sketch_truncated_ok = bool(getattr(args, "sketch_truncated_ok", False))
+    sketch_use = st["sketch_use"]
+    sketch_truncated_ok = st["sketch_truncated_ok"]
     if sketch_store is not None:
         if sketch_path is not None:
             raise ValueError("an in-memory sketch and --sketch <dir> are two Hessian sources; give one")
@@ -1692,13 +1753,13 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "block_size": 256,
             "passes": passes,
             "alphas": list(alphas),
-            "post_sweep": post_sweep_record(cd_iters),
+            "post_sweep": st["post_sweep"],
             "bf16_scales": args.bf16_scales,
             "gpu": use_gpu,
             "hint8_scale": HINT8_SCALE_RULE,
             "tool_commit": _tool_commit(),
             "counts": counts,
-            "rounding": rounding if (sketch_use is not None or args.hessians is not None) else "rtn",
+            "rounding": st["rounding_record"],
             "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
         }
         if getattr(args, "pack_name", None):
@@ -1726,13 +1787,13 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "expert_format": args.expert_format,
         "passes": passes,
         "alphas": list(alphas),
-        "post_sweep": post_sweep_record(cd_iters),
+        "post_sweep": st["post_sweep"],
         "bf16_scales": args.bf16_scales,
         "gpu": use_gpu,
         "hint8_scale": HINT8_SCALE_RULE,
         "tool_commit": _tool_commit(),
         "counts": counts,
-        "rounding": rounding if (sketch_use is not None or args.hessians is not None) else "rtn",
+        "rounding": st["rounding_record"],
         "hint8_rounding": hint8_rounding_summary(report_tensors, args.hessians, hint8_rounding),
         "sketch_rounding": yaqa_info,
         "hessian_policy": hessian_policy_summary(
@@ -1812,7 +1873,7 @@ def run_oracle() -> int:
         rep1 = convert(
             argparse.Namespace(
                 src=src_dir, dst=dst1, trunk_format="hint8", expert_format="hint4l-g16",
-                fast=False, bf16_scales=False, hessians=None, include_vision=False,
+                fast=False, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
                 include=None, exclude=None, chunk_rows=16, dry_run=False, verify=True,
             )
         )
@@ -1846,7 +1907,7 @@ def run_oracle() -> int:
         rep2 = convert(
             argparse.Namespace(
                 src=src_dir, dst=dst2, trunk_format="raw", expert_format="hint4l-g32",
-                fast=True, bf16_scales=False, hessians=None, include_vision=False,
+                fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
                 include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
             )
         )
@@ -1863,7 +1924,7 @@ def run_oracle() -> int:
         rep3 = convert(
             argparse.Namespace(
                 src=src_dir, dst=dst3, trunk_format="hint4l-g16", expert_format="hint4l-g16",
-                fast=True, bf16_scales=False, hessians=None, include_vision=False,
+                fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
                 include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
             )
         )
@@ -1876,7 +1937,7 @@ def run_oracle() -> int:
             convert(
                 argparse.Namespace(
                     src=dst1, dst=dst4, trunk_format="hint4l-g16", expert_format="raw",
-                    fast=True, bf16_scales=False, hessians=None, include_vision=False,
+                    fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
                     include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
                 )
             )
@@ -1902,7 +1963,7 @@ def run_oracle() -> int:
         convert(
             argparse.Namespace(
                 src=src_dir, dst=dst_rtn, trunk_format="hint4l-g16", expert_format="raw",
-                fast=True, bf16_scales=False, hessians=None, include_vision=False,
+                fast=True, bf16_scales=False, hessians=None, no_hessians=True, include_vision=False,
                 include=None, exclude=None, chunk_rows=1024, dry_run=False, verify=True,
             )
         )
@@ -2061,7 +2122,7 @@ def run_oracle() -> int:
         for dst_, hp_ in ((dst_rtn8, None), (dst_id8, hess_id)):
             convert(argparse.Namespace(
                 src=src_dir, dst=dst_, trunk_format="hint8", expert_format="raw", fast=True, bf16_scales=False,
-                hessians=hp_, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
+                hessians=hp_, no_hessians=hp_ is None, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
                 verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False))
         for key_ in ("model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.q_proj.scales",
                      "lm_head.weight", "lm_head.scales"):
@@ -2090,7 +2151,7 @@ def run_oracle() -> int:
         for dst_, hp_ in ((dst_rtn8e, None), (dst_c8e, hess_c)):
             convert(argparse.Namespace(
                 src=src_dir, dst=dst_, trunk_format="hint8", expert_format="hint8", fast=True, bf16_scales=False,
-                hessians=hp_, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
+                hessians=hp_, no_hessians=hp_ is None, rtn_without_hessian="any", include_vision=False, include=None, exclude=None, chunk_rows=16, dry_run=False,
                 verify=True, gptq_damp=0.01, cd_iters=0, no_actorder=False))
         hr_e = json.loads((dst_c8e / "config.json").read_text())["hint4l_quant"]["hint8_rounding"]
         assert hr_e["gptq"] == 1 and "model.layers.0.mlp.experts.gate_up_proj" in hr_e["rtn_tensors"], hr_e
@@ -2233,8 +2294,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fast", action="store_true", help="Use 1-pass RTN instead of 3-alpha + 2-pass quality RTN")
     ap.add_argument("--bf16-scales", action="store_true", help="Round HINT4L outer scales to RNE BF16")
     ap.add_argument("--hessians", type=Path, default=None,
-                    help="Optional .npz or directory of rotated Hessians for GPTQ: per expert bank [E,K//256,256,256] "
+                    help="Required (the standard recipe: collect_h1.py's <out>/h1) unless --no-hessians or a sketch: "
+                         ".npz or directory of rotated Hessians for GPTQ: per expert bank [E,K//256,256,256] "
                          "with <name>.tokens and <name>.bank (the collector's default), or [K//256,256,256] / [K,K]")
+    ap.add_argument("--no-hessians", action="store_true",
+                    help="experimental: round every tensor RTN, with no Hessians; without it a run with no Hessian "
+                         "source is refused")
     ap.add_argument("--shared-bank-hessian", action="store_true",
                     help="round every expert of a bank on one shared bank H (warned and recorded); by default each "
                          "expert takes its own H and a shared one is refused")
@@ -2243,10 +2308,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: K, the projection's input width)")
     ap.add_argument("--expert-h-shrink", action="store_true",
                     help="shrink each expert's H toward the bank H, a = n / (n + 256) (off by default; recorded)")
-    ap.add_argument("--rtn-without-hessian", choices=RTN_WITHOUT_HESSIAN, default="none",
-                    help="with --hessians, a tensor without a Hessian is refused by name (none, the default); mtp rounds "
-                         "the MTP head's tensors RTN (the collector's forward has no MTP head); any rounds every such "
-                         "tensor RTN (tests). Each RTN tensor is logged and recorded in hessian_policy")
+    ap.add_argument("--rtn-without-hessian", choices=RTN_WITHOUT_HESSIAN, default="mtp",
+                    help="with --hessians: mtp (the default, the standard recipe) rounds the MTP head's tensors RTN (the "
+                         "collector's forward has no MTP head) and refuses any other tensor without a Hessian by name; "
+                         "none refuses every tensor without a Hessian; any rounds every such tensor RTN (tests). Each RTN "
+                         "tensor is logged and recorded in hessian_policy")
     ap.add_argument("--pack-name", type=str, default=None,
                     help="the pack's name, recorded in the marker (hint4l_quant.pack_name), e.g. HINT4XL")
     ap.add_argument("--hint8-rounding", choices=("gptq", "rtn"), default="gptq",
@@ -2266,11 +2332,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--chunk-rows", type=int, default=1024, help="Row chunk size to bound memory")
     ap.add_argument("--workers", type=int, default=1, help="Number of parallel shard worker processes")
     ap.add_argument("--dry-run", action="store_true", help="Inspect headers and print conversion plan only")
-    ap.add_argument("--verify", action="store_true", help="Verify bit-exact unpack round-trip on every quantized tensor")
+    ap.add_argument("--verify", action=argparse.BooleanOptionalAction, default=True,
+                    help="Verify the bit-exact unpack round trip of every quantized tensor (on by default; --no-verify "
+                         "skips it)")
     ap.add_argument("--lut-npy", type=Path, default=None, help="Path to custom int8 LUT .npy for hint4l-g16-m6/m8")
-    ap.add_argument("--gpu", action="store_true", help="Accelerate H256 rotation, HINT8, and HINT4L/GPTQ quantization on Metal GPU")
+    ap.add_argument("--gpu", action=argparse.BooleanOptionalAction, default=True,
+                    help="Run the H256 rotation, HINT8 and HINT4L/GPTQ rounding on the Metal GPU through MLX (on by "
+                         "default, the standard recipe; --no-gpu runs them on the CPU)")
     ap.add_argument("--rounding", choices=("gptq", "yaqa"), default="gptq",
-                    help="gptq: RTN, or GPTQ/LDLQ with --hessians (the default and recommended); yaqa: two-sided LDLQ from --sketch "
+                    help="gptq: GPTQ/LDLQ with --hessians (the default, the standard recipe), RTN with --no-hessians; "
+                         "yaqa: two-sided LDLQ from --sketch "
                          "(opt-in research option: it lost to GPTQ on the held-out Fisher gate, see README)")
     ap.add_argument("--sketch", type=Path, default=None,
                     help="sketch directory (yaqa_sketch.py collect's --out): with --rounding yaqa its H_I and H_O, "
@@ -2298,9 +2369,9 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     ap = build_parser()
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.oracle:
         return run_oracle()

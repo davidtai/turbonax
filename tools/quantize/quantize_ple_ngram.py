@@ -33,7 +33,9 @@ Subcommands (box only; CPU):
     selftest                                       round trip of each row format; GPTQ beats RTN on its objective
     proxy    --src BF16 --calib X.npy --seqs a:b   held-out output error of RTN vs GPTQ on calibration n-grams, per
              [--gram G] [--formats hint4l,hint4xl] format (and HINT4XL against HINT4L when both run)
-    convert  --src BF16 --out ARTIFACT --gram G --format F   the whole table -> ARTIFACT (8 files + marker + report)
+    convert  --src BF16 --out ARTIFACT [--gram G] [--format F]   the whole table -> ARTIFACT (8 files + marker +
+             report); defaults --gram balanced --format hint4xl, the published table's settings (rebuild only: the
+             standard recipe assembles the published table, README.md "Standard recipe")
     assemble --pack PACK --artifact A --dst NEW    NEW = PACK with the table replaced (hard links, no copies)
     table    --artifact A --dst TABLEDIR --repo ID the table as its own directory (its own HF repo): the artifact's files
                                                    (hard links), their index, and ple_ngram_table.json (format, rows,
@@ -53,7 +55,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -916,7 +918,9 @@ def cmd_assemble(args) -> int:
     return 0
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line: the one owner of the subcommands' defaults (tests/standard_recipe_test.py parses through it).
+    convert's defaults are the published table's settings: --gram balanced, --format hint4xl."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selftest")
@@ -932,8 +936,10 @@ def main() -> int:
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--workers", type=int, default=24)
-    p.add_argument("--gram", choices=GRAMS, required=True)
-    p.add_argument("--format", choices=FORMAT_KEYS, required=True)
+    p.add_argument("--gram", choices=GRAMS, default="balanced",
+                   help="default balanced, the published table's (OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL)")
+    p.add_argument("--format", choices=FORMAT_KEYS, default="hint4xl",
+                   help="default hint4xl, the published table's")
     p = sub.add_parser("assemble")
     p.add_argument("--pack", type=Path, required=True)
     p.add_argument("--artifact", type=Path)
@@ -943,7 +949,11 @@ def main() -> int:
     p.add_argument("--artifact", type=Path, required=True)
     p.add_argument("--dst", type=Path, required=True)
     p.add_argument("--repo", required=True)
-    a = ap.parse_args()
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    a = build_parser().parse_args(argv)
     return {"selftest": cmd_selftest, "proxy": cmd_proxy, "convert": cmd_convert, "assemble": cmd_assemble,
             "table": cmd_table}[a.cmd](a)
 

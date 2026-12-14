@@ -3,14 +3,17 @@
 
     collect_h1.py selftest
     collect_h1.py collect --model <bf16 dir> --tokens <calib.npy> --out <dir> [--split-at 1536 --split-layers 0,20,39]
-                          [--forward e2e|omlx]
+                          [--forward omlx|e2e] [--batch 1]
     collect_h1.py compare <new H1 dir> <reference H1 dir> [--json <out.json>]
 
---forward e2e (the default) is e2e_kld_scale_ft.py's Qwen4 with BF16 routed experts (the model yaqa_sketch.py ran when
-it summed the per-expert H1 of the HINT4L-GPTQ-RP pack, on the same calibration file), forward only, one layer at a
-time. The model calls a tap with each quantized linear's input (Qwen4TrainableModel.tap).
+The defaults are the standard recipe's (README.md, "Standard recipe"): --forward omlx and --batch 1, run in the oMLX
+0.8.5 venv.
 
---forward omlx is oMLX's own model (run it in oMLX's Python): oMLX's loader (its pre-load patches, which put oMLX's
+--forward e2e (experimental, only when named) is e2e_kld_scale_ft.py's Qwen4 with BF16 routed experts (the model
+yaqa_sketch.py ran when it summed the per-expert H1 of the HINT4L-GPTQ-RP pack, on the same calibration file), forward
+only, one layer at a time. The model calls a tap with each quantized linear's input (Qwen4TrainableModel.tap).
+
+--forward omlx (the default) is oMLX's own model (run it in oMLX's Python): oMLX's loader (its pre-load patches, which put oMLX's
 vendored mlx_vlm.models.qwen4_exp in place of mlx-vlm's, then mlx_vlm.load's model half, lazy, trust_remote_code off), and
 its language model's forward on the whole sequences, no cache. OmlxTaps takes each input at oMLX's own call sites, with
 no oMLX or mlx-vlm file changed: nn.Linear and SwitchLinear calls (class-level wrappers that keep every type), and the
@@ -1000,7 +1003,9 @@ def selftest(args: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line: the one owner of collect's defaults (tests/standard_recipe_test.py parses through it). The
+    defaults are the standard recipe's: --forward omlx, --batch 1."""
     ap = argparse.ArgumentParser(description="GPTQ H1 for every quantized linear of Qwen4-35B-A3B (MLX, a box)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selftest")
@@ -1009,7 +1014,7 @@ def main() -> int:
     c.add_argument("--tokens", type=Path, required=True, help="int [sequences, ctx] .npy (yaqa_calib*.py)")
     c.add_argument("--out", type=Path, required=True, help="written as <out>.partial, renamed at the end")
     c.add_argument("--max-seqs", type=int, default=None)
-    c.add_argument("--batch", type=int, default=4, help="sequences a forward")
+    c.add_argument("--batch", type=int, default=1, help="sequences a forward (default 1, the standard recipe)")
     c.add_argument("--split-layers", type=str, default="", help="these layers' inputs also keep fit / held-out sums")
     c.add_argument("--split-at", type=int, default=1536, help="the first held-out sequence")
     c.add_argument("--max-nll", type=float, default=6.0)
@@ -1020,14 +1025,18 @@ def main() -> int:
                    help="write only each routed expert's routed-token counts (h1/<bank>.tokens.npy) and meta.json, no H1")
     c.add_argument("--mem-limit-gib", type=float, default=None)
     c.add_argument("--cache-limit-gib", type=float, default=None)
-    c.add_argument("--forward", choices=("e2e", "omlx"), required=True,
-                   help="required (no default): omlx = oMLX's own model (run in oMLX's Python), the forward every shipped "
-                        "pack's H1 came from; e2e = e2e_kld_scale_ft.py's Qwen4")
+    c.add_argument("--forward", choices=("e2e", "omlx"), default="omlx",
+                   help="omlx (the default, the standard recipe) = oMLX's own model (run in oMLX's Python), the forward "
+                        "every shipped pack's H1 came from; e2e (experimental, named only) = e2e_kld_scale_ft.py's Qwen4")
     p = sub.add_parser("compare")
     p.add_argument("new", type=Path)
     p.add_argument("ref", type=Path)
     p.add_argument("--json", type=Path, default=None)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.cmd == "selftest":
         return selftest(args)
     if args.cmd == "compare":

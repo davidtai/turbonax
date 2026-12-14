@@ -10,7 +10,10 @@ path at its boundary. Every case was red on 3d2c6fd (the audited tree) and is gr
                  --rtn-without-hessian mtp, and recorded; without --hessians (an RTN build) nothing is refused
   expert-dtype   collect_h1's per-expert blocks are exact for inputs that are not exactly bf16 (f32 activations are
                  summed outside the matrix units' scope); needs MLX
-  forward        collect_h1.py collect without --forward stops at the argument parser, naming --forward
+  forward        collect_h1.py collect without --forward never takes e2e: it resolves to omlx (oMLX's forward, the one
+                 every shipped pack's H1 came from), and e2e runs only when named. Until the standard recipe made omlx
+                 the default (quantize/standard-recipe), --forward was required and this case checked that a bare
+                 collect stopped at the argument parser; the case now parses through collect_h1.build_parser
   hint8-actorder HINT8 GPTQ orders columns one at a time by descending Hessian diagonal (GPTQ's act-order; HINT8 has
                  no selector groups): its codes equal a textbook per-column GPTQ (Frantar et al. 2023, Algorithm 1,
                  act-order, no lazy batch) on a planted W and H, full and block form
@@ -23,8 +26,10 @@ path at its boundary. Every case was red on 3d2c6fd (the audited tree) and is gr
   records        a Hessian dir without the collector's meta.json is refused (the pack could not name its source); a
                  calibration record whose sha256 is not its tokens file's is refused; the collector records every H1
                  file's sha256 (links by target). The layers splice's pack_name is covered by the oracle (case 12)
-  alloc-step     alloc_sens.py layers on measured single-layer steps to XL with proxy ratios: every format's change is
-                 the measured XL change times (P(F) - P(L)) / (P(XL) - P(L)), not the H8 step's ratio
+
+The alloc-step case (alloc_sens.py layers' proxy ratios) is not here: this branch leaves out alloc_sens.py, the
+experimental per-layer allocation tool, and the case tests only that tool. It lives with alloc_sens.py on
+quantize/per-layer.
 
 Run on a box (CPU; factor-gpu needs MLX), never on the laptop. Exit 0: every case passed; 1: a case failed."""
 import sys
@@ -133,48 +138,13 @@ def expert_dtype():
 
 
 def forward():
-    import subprocess
+    import collect_h1 as ch
 
-    p = subprocess.run([sys.executable, "-I", str(HERE.parent / "collect_h1.py"), "collect", "--model", "/nonexistent",
-                        "--tokens", "/nonexistent.npy", "--out", "/nonexistent-out"], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, text=True, timeout=300)
-    last = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else ""
-    case("forward", p.returncode == 2 and "--forward" in last, f"rc {p.returncode}: {last[:160]}")
-
-
-def alloc_step():
-    import argparse
-    import json
-    import tempfile
-
-    import alloc_sens as al
-
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        layers, vals = [0, 1], {"M": 4.0, "L": 3.0, "XL": 2.0, "H8": 0.0}
-        z = {}
-        for l in layers:
-            for p in al.PROJ:
-                b = al.bank_name(l, p)
-                z[f"{b}|sig"] = np.ones(2)
-                for f, v in vals.items():
-                    z[f"{b}|err-{f}"] = np.array([v, 3 * v]) if p == "dn" else np.zeros(2)
-        z["meta"] = np.array(json.dumps({"layers": layers, "packs": {f: f for f in vals}}))
-        np.savez(td / "scores.npz", **z)
-        tok = td / "tok"
-        tok.mkdir()
-        for l in layers:
-            np.save(tok / f"{al.bank_name(l, 'gu')}.tokens.npy", np.array([10, 30]))
-        m = td / "m.json"
-        m.write_text(json.dumps({"text_sha256": "sel", "base": "b", "base_format": "L", "step": "XL", "windows": 3,
-                                 "deltas": {"0": {"kld": -0.001}, "1": {"kld": -0.002}}}))
-        al.layers_cmd(argparse.Namespace(out_dir=td / "plans", scores=td / "scores.npz", measured=[m], n_layers=2,
-                                         ratio=[], tokens=[tok], kappa=1.0, test_text_sha=["test"], budgets="4.375",
-                                         group_kld=None, group_step="H8"))
-        ch = json.loads((td / "plans" / "layers.json").read_text())["changes"]
-    want_h8 = [3.0 * x for x in ch["XL"]]  # (P(H8) - P(L)) / (P(XL) - P(L)) = (0 - 3) / (2 - 3)
-    ok = np.allclose(ch["XL"], [-0.001, -0.002]) and np.allclose(ch["H8"], want_h8) and np.allclose(ch["M"], [-x for x in ch["XL"]])
-    case("alloc-step", ok, f"XL {ch['XL']}, H8 {ch['H8']} (want {want_h8}), M {ch['M']}")
+    base = ["collect", "--model", "/nonexistent", "--tokens", "/nonexistent.npy", "--out", "/nonexistent-out"]
+    bare = ch.build_parser().parse_args(base).forward
+    named = ch.build_parser().parse_args(base + ["--forward", "e2e"]).forward
+    case("forward", bare == "omlx" and named == "e2e",
+         f"a bare collect resolves to {bare!r} (want 'omlx', never 'e2e'); --forward e2e resolves to {named!r}")
 
 
 def ref_gptq_int8(W, H, damp):
@@ -354,7 +324,7 @@ def records():
 
 
 CASES = {"factor-cpu": factor_cpu, "factor-gpu": factor_gpu, "missing-h": missing_h, "expert-dtype": expert_dtype,
-         "forward": forward, "alloc-step": alloc_step, "records": records,
+         "forward": forward, "records": records,
          "hint8-actorder": hint8_actorder, "sweep-only-cpu": sweep_only_cpu, "sweep-only-gpu": sweep_only_gpu,
          "sweep-only-sketch": sweep_only_sketch}
 

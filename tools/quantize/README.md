@@ -1,24 +1,150 @@
 # tools/quantize: the HINT4L quantizer
 
+## Standard recipe
+
+The standard recipe makes the Qwen4-35B-A3B HINT4L pack in three steps: collect the GPTQ Hessians, quantize, and
+attach the n-gram table. The tools' defaults are the recipe's settings. Each command below gives only its inputs and
+the collector's two memory limits. We built the pack R0 with these settings on 2026-12-14, and R0 scores the same KLD
+as the shipped HINT4L pack (see "Evidence" below).
+
+Two Python environments run the steps:
+
+- The oMLX 0.8.5 venv runs step 1. `collect_h1.py` uses oMLX's own Qwen4 forward (`--forward omlx`), so it must run in
+  oMLX's Python.
+- The quantizer venv (MLX 0.33, Python 3.12) runs steps 2 and 3, and the tests.
+
+```bash
+# 1. Hessians (oMLX 0.8.5 venv)
+<omlx-0.8.5-venv>/bin/python -I tools/quantize/collect_h1.py collect \
+    --model /path/to/Qwen4-35B-A3B --tokens /path/to/calib-B-ctx2048-n2048.npy --out /path/to/h1-out \
+    --cache-limit-gib 16 --mem-limit-gib 240
+
+# 2. Quantize (quantizer venv)
+<quantizer-venv>/bin/python -I tools/quantize/quantize_hint4l.py \
+    --src /path/to/Qwen4-35B-A3B --dst /path/to/pack --hessians /path/to/h1-out/h1 [--pack-name NAME]
+
+# 3. N-gram table (quantizer venv). First download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL into
+#    /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL, in the same folder as the new pack.
+<quantizer-venv>/bin/python -I tools/quantize/quantize_ple_ngram.py assemble \
+    --pack /path/to/pack --table /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL --dst /path/to/pack-TL4XL
+```
+
+### Inputs
+
+| Input | Value |
+|---|---|
+| Source | Qwen/Qwen4-35B-A3B, revision c06f0c19, BF16; `config.json` sha256 `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba` |
+| Calibration file | `calib-B-ctx2048-n2048.npy`, sha256 `03d4c10c66cc9ec02ee707aa2e465203917d04562612016394d4ea6e42af4df2` |
+| Calibration shape | 2,048 sequences of 2,048 tokens (tokenizer acfb8b5f, eos 248044) |
+| Calibration text | RedPajama-Data-1T v1.0.0: one 256 MiB head per source, books excluded, mixed by the sources' token counts, seed 0 |
+| Calibration record | `calib-B-ctx2048-n2048.npy.json`, sha256 f70d8b7c; written by `yaqa_calib.py` at TurboNAX 9f6bbb4 (not on this branch) |
+| N-gram table | OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL; `ple_ngram_table.json` sha256 `9b7ea42dedaa7b30a76674a8b96e6af682c6f7402ec679da470f0727c775e7df` |
+
+The plugin loads the n-gram table from the folder next to the pack. The pack's `config.json` names that folder by the
+table directory's name, which `assemble` records.
+
+### Resolved settings
+
+`quantize_hint4l.convert_settings` turns the arguments into these settings, and R0's `hint4l_report.json` records
+them.
+
+| Setting | Value |
+|---|---|
+| Collector forward | `--forward omlx` (oMLX 0.8.5's Qwen4), `--batch 1`, every sequence of the calibration file |
+| Trunk format | `hint8` (`I8-H256-B256F`), GPTQ rounding (`--hint8-rounding gptq`) |
+| Expert format | `hint4l-g16` (`L4G16-H256-B256F`, 4.375 bits per weight) |
+| Rounding | GPTQ (`--rounding gptq`) on the collected Hessians, act-order on, damping 0.01 (`--gptq-damp`) |
+| Start scales and passes | alphas 0.9, 1.0 and 1.1; 2 passes |
+| After the sweep | 2 rounds of coordinate descent, each followed by the H-weighted outer-scale refit (`--cd-iters` 2) |
+| Expert Hessians | one Hessian per expert; an expert with fewer routed tokens than K takes the bank Hessian; no shrink; no shared bank Hessian |
+| Tensors without a Hessian | the MTP head's tensors round RTN (`--rtn-without-hessian mtp`); any other such tensor is refused |
+| Compute | Metal GPU (`--gpu`); every tensor's unpack round trip checked (`--verify`) |
+| N-gram table format | `hint4xl` (`L4G16M8-B128F`), `--gram balanced` |
+
+R0's recorded commands also gave `--batch 1 --forward omlx`, `--trunk-format hint8 --expert-format hint4l-g16 --gpu
+--rtn-without-hessian mtp --verify` explicitly. `tests/standard_recipe_test.py` checks that those commands and the
+commands above resolve to the same settings.
+
+### Time and memory
+
+These numbers come from R0's run records (2026-12-14), on the box that built R0.
+
+| Step | Process peak memory | Wall time |
+|---|---:|---:|
+| 1. Hessians (`collect_h1.py collect`) | 125 GiB | 1,826 s |
+| 2. Quantize (`quantize_hint4l.py`) | 15.3 GiB | 2,216 s |
+
+### Evidence: R0 scores the same as the shipped HINT4L pack
+
+We scored R0 and the shipped HINT4L pack against the strict-f32 oMLX 0.8.5 reference on two selection texts, sel-rp
+and sel-code. Each text has 36 windows of 8,192 tokens. Both arms ran on CommunityServe 41f40b61 (dylib 1fd86b37) on
+the mlx-serve host f8e4152c, with the 4-bit n-gram table on both arms.
+
+| Pack | sel-rp KLD | sel-rp top-1 | sel-code KLD | sel-code top-1 |
+|---|---:|---:|---:|---:|
+| Shipped HINT4L | 0.033528 | 92.695% | 0.047800 | 95.370% |
+| R0 | 0.033502 | 92.721% | 0.047794 | 95.370% |
+
+The paired block bootstrap over windows (blocks of 1 window, 10,000 replicates, 95% percentile interval) gives the KLD difference shipped HINT4L − R0:
+
+| Text | Difference | 95% interval |
+|---|---:|---|
+| sel-rp | +0.000027 | −0.000291 to +0.000348 |
+| sel-code | +0.000006 | −0.000493 to +0.000531 |
+
+Both intervals contain zero.
+
+### How to check a new pack against the recipe
+
+Run `tests/standard_recipe_test.py` to check that the tools still resolve to the recipe. Then score the pack with the
+KLD harness above (llm-test-infra `harness/kld`, run through `lanes/qwen4-35b/kld_candidate.sh`) on the same score path, and compare it with the shipped HINT4L pack by the paired block bootstrap.
+
+### Rebuilding the n-gram table (not part of the recipe)
+
+The published table was built at TurboNAX 6136bcf (ticket 1169) with `quantize_ple_ngram.py convert --gram balanced
+--format hint4xl`, then `table --repo OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL`. `convert` now defaults to those two
+settings. Use `convert` to rebuild the table only. This branch has the `formats/block_lut.py` of 4d6030f, not of
+6136bcf, and nobody has checked that `convert` here gives the published bytes.
+
+### Experimental options
+
+Every other option is experimental and off by default. The recipe does not use any of them.
+
+| Option | What it does |
+|---|---|
+| `quantize_hint4l.py --no-hessians` | Rounds every tensor RTN, with no calibration data |
+| `quantize_hint4l.py --fast` | One RTN pass at alpha 1.0 (with `--no-hessians`), or six start scales for GPTQ |
+| `quantize_hint4l.py --sweep-only` | GPTAQ's switch: keeps the GPTQ sweep's codes and scales, with no coordinate descent and no refit |
+| `quantize_hint4l.py --rounding yaqa --sketch <dir>`, `--rounding gptq --sketch <dir>` | YAQA, or GPTQ on a sketch's H1 (see "Rounding") |
+| `quantize_hint4l.py --mixed-hint8-layers` | Keeps the named layers' experts in HINT8 |
+| `quantize_hint4l.py --emit-as-hint8` | Writes decoded int8 and f32 tensors, for a proxy evaluation with no HINT4L kernels |
+| `quantize_hint4l.py --expert-h-shrink` | Mixes each expert's Hessian with the bank Hessian |
+| `quantize_hint4l.py --shared-bank-hessian` | Rounds every expert of a bank on one shared Hessian |
+| `collect_h1.py --forward e2e` | Runs `e2e_kld_scale_ft.py`'s Qwen4 forward instead of oMLX's |
+| `collect_h1.py --full-k-layers` | Sums the whole K × K Hessian of each expert in the named layers |
+| `collect_h1.py --counts-only` | Writes only each expert's routed-token counts |
+| `collect_h1.py --seq-start` | Starts at a later calibration sequence (with `--max-seqs`, a range) |
+| Per-layer allocation | `splice_trunk.py layers` builds a pack from a per-layer plan; the tool that makes plans, `alloc_sens.py`, is not on this branch |
+
+These are not on this branch: the calibration mix (`calib_code.py`), sequential GPTAQ and the T1 n-gram table.
+
+## Other uses
+
 `quantize_hint4l.py` converts a 16-bit safetensors checkpoint into a pack with a HINT8 trunk and HINT4L expert banks.
 HINT8 is Hadamard int8 ([docs/formats/hint8.md](../../docs/formats/hint8.md)), and HINT4L is Hadamard int4 with a lookup
 table ([docs/formats/hint4.md](../../docs/formats/hint4.md)). We made our Qwen4-35B-A3B HINT4L packs with this tool,
-including the shipped HINT4L-GPTQ-RP pack that the [research report](../../docs/paper/README.md) measures. The tool
-refuses a source that is already quantized, so every pack starts from the 16-bit checkpoint.
+including the HINT4L-GPTQ-RP pack that the [research report](../../docs/paper/README.md) measures. The tool refuses a
+source that is already quantized, so every pack starts from the 16-bit checkpoint.
 
-The quantizer needs Python 3 and NumPy. The `--gpu` option also needs MLX on an Apple silicon Mac. Run it from any
-directory; it finds its `formats` package next to itself.
+The quantizer needs Python 3.9 or later and NumPy. Its default `--gpu` also needs MLX on an Apple silicon Mac; give
+`--no-gpu` to run on the CPU. Run it from any directory; it finds its `formats` package next to itself.
 
 ```bash
-# Default: HINT8 trunk and HINT4L-G16 experts, rounded to nearest (no calibration data)
-python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dst /path/to/model-hint4l --verify
-
-# Print the plan (each tensor's format and the estimated size) without writing
+# Print the plan (each tensor's format and the estimated size) without writing; needs no Hessians
 python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dry-run
 
-# GPTQ from collected Hessians (see "Hessian files" below)
-python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dst /path/to/model-hint4l-gptq \
-    --hessians /path/to/hessians --verify
+# Experimental: round to nearest, with no calibration data
+python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dst /path/to/model-hint4l-rtn --no-hessians
 
 # The self-contained check: synthetic checkpoints, round trips and GPTQ gains (the GPU cases need MLX)
 python3 tools/quantize/quantize_hint4l.py --oracle
@@ -26,21 +152,18 @@ python3 tools/quantize/quantize_hint4l.py --oracle
 
 ## What it writes
 
-The tool classifies each tensor by its name and shape (`classify_tensor`, `quantize_hint4l.py:162`). The trunk linears
-are attention, the dense MLP, the shared expert, the hyper-connections, the per-layer embedding and the LM head
-(`TRUNK_2D_SUFFIXES`, `quantize_hint4l.py:83`). Norms, biases, embeddings and the router stay as they are. A tensor
-whose K is not a multiple of 256 also stays as it is.
+The tool classifies each tensor by its name and shape (`classify_tensor`). The trunk linears are attention, the dense
+MLP, the shared expert, the hyper-connections, the per-layer embedding and the LM head (`TRUNK_2D_SUFFIXES`). Norms,
+biases, embeddings and the router stay as they are. A tensor whose K is not a multiple of 256 also stays as it is.
 
 The trunk becomes HINT8, `I8-H256-B256F`, with block-major scales [K/256, N], or one scale per row when K is 256
-(`quantize_hint8_2d_from_rot`, `quantize_hint4l.py:237`). The experts become the HINT4L variant that
-`--expert-format` names, HINT4L-G16 by default (`quantize_hint4l.py:1939`). `--mixed-hint8-layers` keeps the experts
-of the named layers in HINT8. Each HINT4L tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales`
-(the selectors) and `<base>.scales` (F32) (`quantize_hint4l.py:1028`).
+(`quantize_hint8_2d_from_rot`). The experts become the HINT4L variant that `--expert-format` names, HINT4L-G16 by
+default. `--mixed-hint8-layers` keeps the experts of the named layers in HINT8. Each HINT4L tensor `<base>` is stored
+as `<base>.weight` (U8 codes), `<base>.mscales` (the selectors) and `<base>.scales` (F32).
 
-The pack's `config.json` gains a `hint4l_quant` object (`quantize_hint4l.py:1534`). It records the trunk and expert
-formats, `hadamard` 256, `block_size` 256, the rounding and its settings, and the tool's git commit. The tool also
-writes `hint4l_report.json`, which lists each tensor's format, size, SQNR and rounding, and the Hessian that each
-expert bank used.
+The pack's `config.json` gains a `hint4l_quant` object. It records the trunk and expert formats, `hadamard` 256,
+`block_size` 256, the rounding and its settings, and the tool's git commit. The tool also writes `hint4l_report.json`,
+which lists each tensor's format, size, SQNR and rounding, and the Hessian that each expert bank used.
 
 | `--expert-format` | Name | Bits per weight | Kernels on `main` |
 |---|---|---:|---|
@@ -51,73 +174,75 @@ expert bank used.
 | `hint4l-g16b` | G16 with a 2-bit bias per 16 weights | 4.500 | No |
 | `hint4l-g16-m6` | A G16 form with a table from `--lut-npy`; not a standard format | 4.500 | No |
 
-The bits per weight come from `target_bpw` (`quantize_hint4l.py:692`). The tool checks the `--lut-npy` table of
-`hint4l-g16-m8` against the sha256 in `hint_spec.py:34` and refuses any other table (`load_m8_lut`,
-`quantize_hint4l.py:131`).
+The bits per weight come from `target_bpw`. The tool checks the `--lut-npy` table of `hint4l-g16-m8` against the
+sha256 in `hint_spec.py` (`LUT_TABLE_SHA256`) and refuses any other table (`load_m8_lut`).
 
 ## Rounding
 
 The tool picks the codes, the selectors and the block scales of each 256-value block in one of three ways.
 
-Round to nearest (RTN) needs no calibration data. For each block it sets a start scale from the largest sub-block RMS.
-For each group it tries every table row, takes the nearest level for each value, and keeps the row with the smallest
-squared error. Then it refits the block scale by least squares (`pack_lut_b256f`, `formats/block_lut.py:209`). The
-default tries the start scales 0.90, 1.0 and 1.10 and runs two passes; `--fast` runs one pass at 1.0
-(`round_settings`, `quantize_hint4l.py:1145`).
-
-GPTQ is the default and the recommended rounding when Hessians are given (`--rounding gptq` with `--hessians`). It
-follows Frantar et al.: it rounds column by column and feeds each error forward through the Cholesky factor of the
-inverse Hessian, H = Σ xᵀx of the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py:647`).
-Our GPTQ differs from the paper's in six ways:
+GPTQ is the recipe's rounding (`--rounding gptq`, the default, with `--hessians`). It follows Frantar et al.: it
+rounds column by column and feeds each error forward through the Cholesky factor of the inverse Hessian, H = Σ xᵀx of
+the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py`). Our GPTQ differs from the
+paper's in six ways:
 
 - The grid is the HINT4L table (16 rows of 16 int8 levels, one selector per group, one f32 scale per 256 weights), not
   a uniform grid per group.
 - Each block scale is the best of a few multiples of the start scale by the Hessian-weighted error
-  (`_init_scales_h_weighted`, `formats/block_lut.py:378`). By default these are RTN's 0.90, 1.0 and 1.10; with
+  (`_init_scales_h_weighted`, `formats/block_lut.py`). By default these are RTN's 0.90, 1.0 and 1.10; with
   `--fast`, six multiples from 0.82 to 1.12. GPTQ uses min-max.
 - After the sweep, `--cd-iters` passes (2 by default) of coordinate descent pick codes again against the Hessian, and
-  each pass ends with a closed-form refit of the block scales (`_cd_refine_lut`, `formats/block_lut.py:492`).
+  each pass ends with a closed-form refit of the block scales (`_cd_refine_lut`, `formats/block_lut.py`).
 - The Hessians are the 256 × 256 diagonal blocks of the H256-rotated input, and each block is swept on its own
-  (`pack_lut_gptq_b256f`, `formats/block_lut.py:770`). The tool also accepts full K × K Hessians, for a linear, a
-  whole bank or each expert, and rounds them on the CPU (`pack_lut_gptq_full_k`, `formats/block_lut.py:827`).
+  (`pack_lut_gptq_b256f`, `formats/block_lut.py`). The tool also accepts full K × K Hessians, for a linear, a whole
+  bank or each expert, and rounds them on the CPU (`pack_lut_gptq_full_k`, `formats/block_lut.py`).
 - Act-order moves whole groups (16 columns for G16), in descending mean H diagonal inside each block. GPTQ sorts
   single columns.
 - Each routed expert has its own Hessian (see "Hessian files").
 
 HINT8 tensors (the trunk, and the experts with `--expert-format hint8`) also take GPTQ when `--hessians` has their
-Hessian, and RTN with a logged line when it does not (`--hint8-rounding rtn` keeps them all RTN). The grid is plain
-symmetric int8, -127..127, under the RTN block scales s = max(a/127, 1e-20), which GPTQ leaves unchanged. Each column
-rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the same sweep, damping and 16-column
-act-order as the HINT4L GPTQ (`gptq_hint8_rows`, `formats/block_lut.py`). With an identity Hessian the codes are
-exactly RTN's (`--oracle`, case 12). The marker's `hint8_rounding` records which HINT8 tensors took GPTQ and names the
-ones left at RTN.
+Hessian. The MTP head's tensors have no Hessian, and they round RTN with a logged line (`--rtn-without-hessian mtp`,
+the default). Any other tensor without a Hessian is refused by name. `--hint8-rounding rtn` keeps all HINT8 tensors
+RTN. The HINT8 grid is plain symmetric int8, -127..127, under the RTN block scales s = max(a/127, 1e-20), which GPTQ
+leaves unchanged. Each column rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the same
+sweep, damping and 16-column act-order as the HINT4L GPTQ (`gptq_hint8_rows`, `formats/block_lut.py`). With an
+identity Hessian the codes are exactly RTN's (`--oracle`, case 12). The marker's `hint8_rounding` records which HINT8
+tensors took GPTQ and names the ones left at RTN.
 
 The report checked this GPTQ against the authors' code. Set up alike in float64, the codes matched in every case but
 two known differences ([Appendix M.4](../../docs/paper/README.md#m4-gptq-against-the-authors-code)).
 
-YAQA (`--rounding yaqa --sketch <dir>`) is an opt-in research option. It rounds each expert against a
+Round to nearest (RTN, `--no-hessians`) is experimental and needs no calibration data. Without `--hessians` or
+`--no-hessians` the tool refuses to round. For each block RTN sets a start scale from the largest sub-block RMS. For
+each group it tries every table row, takes the nearest level for each value, and keeps the row with the smallest
+squared error. Then it refits the block scale by least squares (`pack_lut_b256f`, `formats/block_lut.py`). It tries
+the start scales 0.90, 1.0 and 1.10 and runs two passes; `--fast` runs one pass at 1.0 (`round_settings`).
+
+YAQA (`--rounding yaqa --sketch <dir>`) is an experimental research option. It rounds each expert against a
 Kronecker-factored sketch of the model's KL Hessian, H_O ⊗ H_I, with feedback along both the output and the input
-dimension (`pack_lut_yaqa`, `formats/yaqa.py:233`). With a diagonal H_O it runs GPTQ's code path, bit for bit.
+dimension (`pack_lut_yaqa`, `formats/yaqa.py`). With a diagonal H_O it runs GPTQ's code path, bit for bit.
 `--yaqa-mode paper`, which rounds as the official YAQA code does, needs a module that this directory does not include.
 `--rounding gptq --sketch <dir>` runs GPTQ on the sketch's own H1. On Qwen4-35B-A3B at 2,048 calibration sequences,
-YAQA in paper mode (run from that module) scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out Fisher-weighted error
-([Appendix M.5](../../docs/paper/README.md#m5-yaqa-against-its-paper-and-its-official-code)). The YAQA-B pack's KLD was
-0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 of the report).
+YAQA in paper mode (run from that module) scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out
+Fisher-weighted error ([Appendix M.5](../../docs/paper/README.md#m5-yaqa-against-its-paper-and-its-official-code)).
+The YAQA-B pack's KLD was 0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 of the report).
 
-`--gpu` runs the rotation, the HINT8 quantizer and the HINT4L rounders on MLX Metal (`formats/gpu_lut.py`,
-`formats/yaqa_gpu.py`). The GPU computes the HINT8 scales by the same rule as the CPU, a / 127 with correctly rounded
-division. Its rotation and its GPTQ and YAQA run in float32, so its codes can differ from the CPU's result.
+`--gpu` (on by default) runs the rotation, the HINT8 quantizer and the HINT4L rounders on MLX Metal
+(`formats/gpu_lut.py`, `formats/yaqa_gpu.py`). The GPU computes the HINT8 scales by the same rule as the CPU, a / 127
+with correctly rounded division. Its rotation and its GPTQ and YAQA run in float32, so its codes can differ from the
+CPU's result. `--no-gpu` runs everything on the CPU.
 
 ## Hessian files
 
-`--hessians` takes a directory of `.npy` files or one `.npz` file. The tool looks up each tensor's Hessian by its name,
-for example `layers.20.mlp.experts.down_proj.npy` (`_hessian_keys`, `quantize_hint4l.py:402`). Every Hessian is in
-the H256-rotated basis of the tensor's input. A trunk linear takes [K/256, 256, 256] or [K, K].
+`--hessians` takes a directory of `.npy` files or one `.npz` file. `collect_h1.py collect --out <dir>` writes the
+directory `<dir>/h1` and the record `<dir>/meta.json`. The quantizer refuses a Hessian directory without the
+collector's `meta.json`. The tool looks up each tensor's Hessian by its name, for example
+`layers.20.mlp.experts.down_proj.npy` (`_hessian_keys`). Every Hessian is in the H256-rotated basis of the tensor's
+input. A trunk linear takes [K/256, 256, 256] or [K, K].
 
 An expert bank [E, N, K] takes one Hessian per expert, [E, K/256, 256, 256], by default. It also needs
 `<bank>.tokens.npy`, each expert's routed-token count. When an expert falls back or `--expert-h-shrink` is on, it needs
-`<bank>.bank.npy` too, the Hessian of the whole bank. `resolve_bank_hessian` (`quantize_hint4l.py:471`) applies these
-rules:
+`<bank>.bank.npy` too, the Hessian of the whole bank. `resolve_bank_hessian` applies these rules:
 
 - An expert with fewer routed tokens than `--min-expert-tokens` (default K) takes the bank Hessian. The report counts
   each such fallback and names the expert.
@@ -126,32 +251,29 @@ rules:
 - `--expert-h-shrink` mixes each expert's Hessian with the bank's, a H_e + (1 − a) H_bank with a = n / (n + d), where n
   is the expert's token count and d the Hessian's block width. It is off by default.
 
-The calibration data is the collector's choice. HINT4L-GPTQ-RP used 2,048 RedPajama sequences of 2,048 tokens and one
-input-side Hessian per routed expert ([Appendix M.1](../../docs/paper/README.md#m1-the-packs)).
+HINT4L-GPTQ-RP used 2,048 RedPajama sequences of 2,048 tokens and one input-side Hessian per routed expert
+([Appendix M.1](../../docs/paper/README.md#m1-the-packs)). The standard recipe's calibration file is in "Standard
+recipe" above.
 
-## Per-layer allocation
+## Tests
 
-Every layer's routed experts take one real format, chosen per layer: HINT4M (4.25 bpw), HINT4L (4.375), HINT4XL
-(4.625) or HINT8 (8.125). The loader picks each layer's decoder from its tensors' dtypes, so each layer runs the
-uniform kernel of its format. The steps:
+Run every test on a box with the quantizer venv, never on a laptop.
 
-1. Build the four uniform packs (HINT4M, HINT4L, HINT4XL, HINT8) from the same Hessians.
-2. For each layer, build a single-layer pack: HINT4L with only that layer's experts in HINT8
-   (`splice_trunk.py layers`, a plan with one `H8` layer). Measure its KLD and the HINT4L pack's on each selection text.
-3. `alloc_sens.py measure` turns the runs into per-layer changes with paired standard errors. `alloc_sens.py layers`
-   scales them to the other formats (`--ratio`, from the uniform packs on the selection text) and solves the
-   multiple-choice knapsack at each budget. The output is a plan for `splice_trunk.py layers`.
-4. Build the planned pack with `splice_trunk.py layers` and check it with `layers-check`. Score it on the test texts.
-
-Selection text and test text stay apart. The sensitivities are measured on held-out calibration text (selection text).
-The final packs are scored on the test texts. `alloc_sens.py layers --measured` needs `--test-text-sha` and refuses a
-measurement taken on a test text.
+| Command | What it checks |
+|---|---|
+| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings |
+| `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
+| `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
+| `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
+| `tests/v1_check.py <pack>` | A pack against the HINT8/HINT4L standard; it needs a pack (the oracle runs it on a synthetic one) |
 
 ## Files
 
 | File | What it holds |
 |---|---|
-| `quantize_hint4l.py` | The command line, the tensor rules, the safetensors reader and writer, the Hessian policy and the self-check |
+| `quantize_hint4l.py` | The command line, the settings owner (`convert_settings`), the tensor rules, the safetensors reader and writer, the Hessian policy and the self-check |
+| `collect_h1.py` | Collects the GPTQ Hessians (H1) from a BF16 forward, oMLX's by default; `compare` diffs two H1 directories |
+| `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4L-M8 blocks and layouts, the M8 table hash and the source guard |
 | `formats/block_lut.py` | The HINT4L tables, RTN, GPTQ with coordinate descent, and the decoders |
 | `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4L rounders use |
@@ -159,13 +281,12 @@ measurement taken on a test text.
 | `formats/trellis.py` | Trellis-coded 4-bit prototypes that the package exports; the quantizer does not write them |
 | `formats/gpu_lut.py`, `formats/mlx_f32.py` | The MLX Metal kernels, and the MLX import that keeps float32 matmuls at full precision |
 | `formats/yaqa.py`, `formats/yaqa_gpu.py` | YAQA on the CPU and the GPU, and the reader of sketch directories |
-| `collect_h1.py` | Collects the GPTQ Hessians (H1) from a BF16 forward: its own or oMLX's (`--forward omlx`); `--counts-only` for routing counts, `--full-k-layers` for whole K x K expert Hessians, `--seq-start` for a range; `compare` diffs two H1 directories |
-| `calib_code.py` | Builds a code calibration file from the llm-test-infra code-ctx2 CPython stream |
 | `splice_trunk.py` | Builds packs from other packs byte for byte: the GPTQ trunk splice, the donor splice and the per-layer splice (`layers`), each with its check |
-| `alloc_sens.py` | Per-layer bit allocation: measures each layer's sensitivity from single-layer KLD runs and solves the per-layer knapsack |
+| `e2e_kld_scale_ft.py` | Experimental: end-to-end KLD fine-tuning of the expert outer scales, and the Qwen4 forward that `collect_h1.py --forward e2e` runs |
+| `tests/` | The tests in "Tests" above |
 
-The tools that collect Hessians and YAQA sketches are not in this directory. The code names the sketch collector
-`yaqa_sketch.py`. The format of a sketch directory is described in `formats/yaqa.py:638`.
+The YAQA sketch collector, `yaqa_sketch.py`, is not in this directory. The format of a sketch directory is described
+in `formats/yaqa.py` ("the sketch store").
 
 ## Sources and licenses
 
