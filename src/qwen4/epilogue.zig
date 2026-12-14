@@ -3994,7 +3994,7 @@ pub fn gdnVerifyTreeSoloLazyInplace(
     prev_pg: mlx.mlx_array, // [1, prev_TL, hv, 2] f32
     prev_conv_in: mlx.mlx_array, // [1, 3 + prev_TL, C] dt
     prev_path: mlx.mlx_array, // [17] i32: prev_path[0] = prev_L (0..16), prev_path[1+pt] = node idx
-    conv_w: mlx.mlx_array, // [C, 4, 1] or [4, C] dt
+    conv_w: mlx.mlx_array, // [C, 4, 1] or [C, 4] dt
     a_log: mlx.mlx_array, // [hv] dt
     dt_bias: mlx.mlx_array, // [hv] dt
     q_scale: mlx.mlx_array, // [1] or 0-d dt
@@ -4062,9 +4062,12 @@ pub fn gdnVerifyTreeSoloLazyInplace(
         if (mlx.mlx_array_dtype(tt) != .int32) return error.TurboNaxBadShape;
     }
     if (prev_state_dep_opt) |dep| {
-        if (mlx.mlx_array_size(dep) < 1 or mlx.mlx_array_dtype(dep) != .uint32) return error.TurboNaxBadShape;
+        if (mlx.mlx_array_ndim(dep) < 1 or mlx.mlx_array_size(dep) < 1 or mlx.mlx_array_dtype(dep) != .uint32) return error.TurboNaxBadShape;
     }
-    if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
+    const cw_sh = mlx.getShape(conv_w);
+    const cw_ok = (cw_sh.len == 2 and cw_sh[0] == c_dim and cw_sh[1] == 4) or
+        (cw_sh.len == 3 and cw_sh[0] == c_dim and cw_sh[1] == 4 and cw_sh[2] == 1);
+    if (!cw_ok) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return error.TurboNaxBadShape;
@@ -9681,6 +9684,8 @@ fn runSoloLazySequence(
             for (rd.accept_path, 0..) |node_i, pi| {
                 prev_path_vals[1 + pi] = node_i;
             }
+        } else {
+            @memset(&prev_path_vals, 0);
         }
 
         _ = mlx.mlx_array_free(ssm_a);
