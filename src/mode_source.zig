@@ -1,13 +1,17 @@
 //! MLX copies a custom kernel's source at each apply. At kernel creation,
-//! trim inactive members of these three known mode chains. Retain the common
-//! prologue and the final arm through EOF (including all enclosing directives).
+//! trim inactive members of these three known mode chains (default ON; opt out
+//! with `TNX_MODE_SOURCE=0`, verbose logging with `TNX_MODE_SOURCE=2`). Retain
+//! the common prologue and the final arm through EOF (including all enclosing directives).
 const std = @import("std");
 
 pub fn forKernel(src: [:0]const u8, header: [*:0]const u8, comptime key: []const u8, comptime last: []const u8) ?[:0]u8 {
-    const flag = std.c.getenv("TNX_MODE_SOURCE") orelse return null;
-    if (flag[0] != '1' and flag[0] != '2') return null;
+    var verbose = false;
+    if (std.c.getenv("TNX_MODE_SOURCE")) |flag| {
+        if (flag[0] == '0') return null;
+        verbose = (flag[0] == '2');
+    }
     const body = select(src, std.mem.span(header), key, last) orelse return null;
-    std.debug.print("[MODE_SOURCE] {s} {d} -> {d}\n", .{ key, src.len, body.len });
+    if (verbose) std.debug.print("[MODE_SOURCE] {s} {d} -> {d}\n", .{ key, src.len, body.len });
     return body;
 }
 
@@ -33,6 +37,7 @@ fn select(src: []const u8, hdr: []const u8, comptime key: []const u8, comptime l
         const i = std.mem.findPos(u8, src, begin, marker) orelse return null;
         break :blk i + marker.len;
     };
+    if (start > end) return null;
     const stop = std.mem.findPos(u8, src, start, next) orelse return null;
     if (stop > end) return null;
     return std.fmt.allocPrintSentinel(a, "{s}\n#if " ++ key ++ " == {s}\n{s}{s}", .{
@@ -42,8 +47,14 @@ fn select(src: []const u8, hdr: []const u8, comptime key: []const u8, comptime l
 
 test "mode source keeps common prelude nested conditionals and trailing cleanup" {
     const src = "pre\n#if K == 1\nbad\n#elif K == 2\n#if V\nok\n#endif\n#elif K == 3\nmore\n#endif\npost";
-    const chosen = select(src, "#define K 2\n", "K", "3") orelse return error.MissingMode;
-    defer std.heap.c_allocator.free(chosen);
-    try std.testing.expectEqualStrings("pre\n#if K == 2\n#if V\nok\n#endif\n#elif K == 3\nmore\n#endif\npost", chosen);
+    const chosen1 = select(src, "#define K 1\n", "K", "3") orelse return error.MissingMode;
+    defer std.heap.c_allocator.free(chosen1);
+    try std.testing.expectEqualStrings("pre\n#if K == 1\nbad\n#elif K == 3\nmore\n#endif\npost", chosen1);
+    const chosen2 = select(src, "#define K 2\n", "K", "3") orelse return error.MissingMode;
+    defer std.heap.c_allocator.free(chosen2);
+    try std.testing.expectEqualStrings("pre\n#if K == 2\n#if V\nok\n#endif\n#elif K == 3\nmore\n#endif\npost", chosen2);
+    const chosen3 = select(src, "#define K 3\n", "K", "3") orelse return error.MissingMode;
+    defer std.heap.c_allocator.free(chosen3);
+    try std.testing.expectEqualStrings("pre\n#if K == 3\nmore\n#endif\npost", chosen3);
     try std.testing.expect(select(src, "#define K 4\n", "K", "3") == null);
 }

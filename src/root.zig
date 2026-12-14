@@ -252,18 +252,37 @@ pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs:
     }
     const d = try dims(x, w);
     const kern = try kernelFor(kind, cfg);
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const split = cfg.split > 1;
-    const acc: mlx.mlx_dtype = if (kind == .int8) .int32 else .float32;
-    // Split-K: the GEMM's output is the [split * M, N] slice sums; `reduce` adds them and applies the epilogue.
-    const osh = [_]c_int{ d.m * cfg.split, d.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, if (split) acc else out));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const no_dead_tg = noDeadTgEnabled();
+    const cfg_key = GemmCfgKey{
+        .kind = kind,
+        .m = d.m,
+        .n = d.n,
+        .k = d.k,
+        .out_dt = out,
+        .cfg = cfg,
+        .no_dead_tg = no_dead_tg,
+    };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    const c = g_gemm_cfgs.get(cfg_key) orelse blk_gcfg: {
+        const mc = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(mc);
+            _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+        }
+        const acc: mlx.mlx_dtype = if (kind == .int8) .int32 else .float32;
+        // Split-K: the GEMM's output is the [split * M, N] slice sums; `reduce` adds them and applies the epilogue.
+        const osh = [_]c_int{ d.m * cfg.split, d.n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mc, &osh, osh.len, if (split) acc else out));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, @intCast(gemmThreadgroups(cfg, d.m, d.n, no_dead_tg) * cfg.split * cfg.nsg * 32), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, cfg.nsg * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "N", d.n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "K", d.k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "T", out));
+        try g_gemm_cfgs.put(std.heap.c_allocator, cfg_key, mc);
+        break :blk_gcfg mc;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const ins_buf = [4]mlx.mlx_array{ x, w, xs orelse x, ws orelse w };
     const ins: []const mlx.mlx_array = if (kind == .int8 and !split) ins_buf[0..4] else ins_buf[0..2];
     const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
@@ -278,19 +297,34 @@ pub fn gemmWith(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs:
     return reduce(kind, y, xs, ws, d.m, d.n, cfg.split, out, s);
 }
 
+fn getReduceCfg(m: c_int, n: c_int, split: c_int, out: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
+    const cfg_key = ReduceCfgKey{ .m = m, .n = n, .split = split, .out_dt = out };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    const c = g_reduce_cfgs.get(cfg_key) orelse blk_rcfg: {
+        const mc = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(mc);
+            _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+        }
+        const osh = [_]c_int{ m, n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mc, &osh, osh.len, out));
+        const total: i64 = @as(i64, m) * n; // refusal() bounds it
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, @intCast(@divTrunc(total + 255, 256) * 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "S", split));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "T", out));
+        try g_reduce_cfgs.put(std.heap.c_allocator, cfg_key, mc);
+        break :blk_rcfg mc;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+    return c;
+}
+
 /// The split-K pass (kernels/reduce.metal): y[m, n] = epilogue(sum over s of part[s * M + m, n]).
 fn reduce(kind: Kind, part: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, m: c_int, n: c_int, split: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const kern = try reduceKernel(kind);
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    const osh = [_]c_int{ m, n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
-    const total: i64 = @as(i64, m) * n; // refusal() bounds it
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(@divTrunc(total + 255, 256) * 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S", split));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const c = try getReduceCfg(m, n, split, out);
     const ins_buf = [3]mlx.mlx_array{ part, xs orelse part, ws orelse part };
     const ins: []const mlx.mlx_array = if (kind == .int8) ins_buf[0..3] else ins_buf[0..1];
     const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
@@ -303,7 +337,33 @@ fn reduce(kind: Kind, part: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_arra
     return y;
 }
 
+const GemmCfgKey = struct {
+    kind: Kind,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    out_dt: mlx.mlx_dtype,
+    cfg: Config,
+    no_dead_tg: bool,
+};
+const GemmBlockCfgKey = struct {
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    out_dt: mlx.mlx_dtype,
+    cfg: Config,
+    no_dead_tg: bool,
+};
+const ReduceCfgKey = struct {
+    m: c_int,
+    n: c_int,
+    split: c_int,
+    out_dt: mlx.mlx_dtype,
+};
 var g_kern_mu: std.c.pthread_mutex_t = .{};
+var g_gemm_cfgs: std.AutoHashMapUnmanaged(GemmCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gemm_blk_cfgs: std.AutoHashMapUnmanaged(GemmBlockCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_reduce_cfgs: std.AutoHashMapUnmanaged(ReduceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var reduce_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
 fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
@@ -500,22 +560,40 @@ pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws
         }
     }
     const kern = try kernelForImpl(.int8, cfg, final != null);
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
     const split = cfg.split > 1;
-    const osh = [_]c_int{ d.m * cfg.split, d.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, if (split) .float32 else out));
-    if (cfg.mode == 3) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(ceilDiv(d.n, 128) * 256), @intCast(ceilDiv(d.m, 64)), 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FB", cfg.fb));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, cfg.nsg * 32, 1, 1));
-    }
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", d.n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", d.k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const no_dead_tg = (cfg.mode != 3) and noDeadTgEnabled();
+    const cfg_key = GemmBlockCfgKey{
+        .m = d.m,
+        .n = d.n,
+        .k = d.k,
+        .out_dt = out,
+        .cfg = cfg,
+        .no_dead_tg = no_dead_tg,
+    };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    const c = g_gemm_blk_cfgs.get(cfg_key) orelse blk_bcfg: {
+        const mc = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(mc);
+            _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+        }
+        const osh = [_]c_int{ d.m * cfg.split, d.n };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mc, &osh, osh.len, if (split) .float32 else out));
+        if (cfg.mode == 3) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, @intCast(ceilDiv(d.n, 128) * 256), @intCast(ceilDiv(d.m, 64)), 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "FB", cfg.fb));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, @intCast(gemmThreadgroups(cfg, d.m, d.n, no_dead_tg) * cfg.split * cfg.nsg * 32), 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, cfg.nsg * 32, 1, 1));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "N", d.n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "K", d.k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "T", out));
+        try g_gemm_blk_cfgs.put(std.heap.c_allocator, cfg_key, mc);
+        break :blk_bcfg mc;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_kern_mu);
     const iv = mlx.mlx_vector_array_new_data(&ins, if (final != null) 10 else 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -589,16 +667,7 @@ fn reduceWrowKernel() !mlx.mlx_fast_metal_kernel {
 /// B/R's split-K pass (kernels/reduce.metal with WROW): y = T((sum over s of part[s * M + m, n]) * ws[n]).
 fn reduceWrow(part: mlx.mlx_array, ws: mlx.mlx_array, m: c_int, n: c_int, split: c_int, out: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const kern = try reduceWrowKernel();
-    const c = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-    const osh = [_]c_int{ m, n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out));
-    const total: i64 = @as(i64, m) * n;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(@divTrunc(total + 255, 256) * 256), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S", split));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out));
+    const c = try getReduceCfg(m, n, split, out);
     const ins = [2]mlx.mlx_array{ part, ws };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);

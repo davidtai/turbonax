@@ -428,10 +428,14 @@ pub fn setSmallMBlkMaxMOverride(max_m: ?c_int) void {
 ///     on `(2048, 4096)`, `(2048, 512)`, `(1024, 2048)` for 96..256 TGs at half the weight reads of `BN=32`):
 ///     double N-tiles on 2048/1024-wide shapes to hit >=128 TGs with `split=1` (zero reduce) or 2x smaller partials,
 ///     and lift `(9856, 2048)` at `M <= 64` from 77 to 154 TGs.
+///   - Mode `7` extends mode `6` across `M = 129..256`:
+///     - `(2048, 4096)`, `(2048, 512)`, `(1024, 2048)` switch to `BM=64, BN=64, NSG=4, swz=3, split=1` (matching
+///       `M = 257..512`, halving activation reads and doubling `CAP=32`).
+///     - `(12288, 2048)` and `(9856, 2048)` use `BM=64, BN=128, NSG=8, swz=3, two=true, split=1` (0% M-padding waste at `M=192`).
 /// Mode `0` returns `null` so default `block_rows` selection is untouched until A/B-verified.
 pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Format, m: c_int, n: c_int, k: c_int) ?Config {
-    if (mode < 1 or mode > 6) return null;
-    const mode6_max_m: c_int = if (mode == 6) smallMBlockMode6MaxM() else 512;
+    if (mode < 1 or mode > 7) return null;
+    const mode6_max_m: c_int = if (mode >= 6) smallMBlockMode6MaxM() else 512;
     if (m < 16 or (mode <= 4 and m > 128) or (mode <= 5 and m > 256) or m > mode6_max_m) return null;
     if (f.scale != .block or f.b != 256 or f.wrow) return null;
     const base: ?Config = if (n == 2048 and k == 4096) switch (mode) {
@@ -460,6 +464,14 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
             .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
         else
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        7 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 64, .nsg = 4, .swz = 0, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
         else => null,
     } else if ((n == 12288 or n == 9856) and k == 2048) switch (mode) {
         2 => if (m <= 64) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 } else null,
@@ -476,6 +488,17 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
             .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
         else if (m <= 128)
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            null,
+        7 => if (m <= 128)
+            (if (n == 9856)
+                .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+            else if (m <= 64)
+                .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
+            else
+                .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 })
+        else if (m <= 256)
+            .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = true, .split = 1 }
         else
             null,
         else => null,
@@ -502,6 +525,14 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
             .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
         else
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        7 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
         else => null,
     } else if (n == 2048 and k == 512) switch (mode) {
         3, 4 => if (m <= 64)
@@ -522,12 +553,20 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
             .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
         else
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
+        7 => if (m <= 32)
+            .{ .mode = 2, .bm = 32, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 64)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
+        else if (m <= 128)
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+        else
+            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 },
         else => null,
     } else if ((n == 2048 or n == 2560) and k == 2048) switch (mode) {
-        3, 4, 5, 6 => if (m <= 128) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 } else null,
+        3, 4, 5, 6, 7 => if (m <= 128) .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 } else null,
         else => null,
     } else if (n == 2048 and k == 6144) switch (mode) {
-        3, 4, 5, 6 => if (m <= 64)
+        3, 4, 5, 6, 7 => if (m <= 64)
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
         else if (m <= 128)
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 2 }
@@ -887,7 +926,7 @@ test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512
         const n_dim = sh[0];
         const k_dim = sh[1];
         for (ms) |m_val| {
-            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(7, fmt, m_val, n_dim, k_dim));
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(8, fmt, m_val, n_dim, k_dim));
             for ([_]u8{ 5, 6 }) |mode_v| {
                 const got = qwen4SmallMBlockConfig(mode_v, fmt, m_val, n_dim, k_dim);
                 const max_m_mode: c_int = if (mode_v == 6) 512 else 256;
@@ -1007,4 +1046,68 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension"
     try std.testing.expectEqual(@as(c_int, 1024), smallMBlockMode6MaxM());
     setSmallMBlkMaxMOverride(128);
     try std.testing.expectEqual(@as(c_int, 512), smallMBlockMode6MaxM());
+}
+
+test "turbonax tune: qwen4SmallMBlockConfig mode 7 M=129..256 dense tile fix" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    defer setSmallMBlkMaxMOverride(null);
+    setSmallMBlkMaxMOverride(512);
+
+    const shapes = [_][2]c_int{
+        .{ 2048, 4096 },
+        .{ 2048, 512 },
+        .{ 1024, 2048 },
+        .{ 12288, 2048 },
+        .{ 9856, 2048 },
+        .{ 2560, 2048 },
+        .{ 2048, 2048 },
+        .{ 2048, 6144 },
+    };
+    const ms = [_]c_int{ 15, 16, 32, 64, 128, 129, 192, 256, 257, 384, 512, 513 };
+    for (shapes) |sh| {
+        const n_dim = sh[0];
+        const k_dim = sh[1];
+        for (ms) |m_val| {
+            const got = qwen4SmallMBlockConfig(7, fmt, m_val, n_dim, k_dim);
+            if (m_val < 16 or m_val > 512) {
+                try std.testing.expectEqual(@as(?Config, null), got);
+                continue;
+            }
+            if (got) |cfg| {
+                try std.testing.expectEqual(@as(c_int, 2), cfg.mode);
+                try std.testing.expectEqual(@as(c_int, 1), cfg.fold);
+                try std.testing.expectEqual(@as(c_int, 256), cfg.fb);
+                try std.testing.expect(!cfg.wrow);
+                const cap = @divExact(cfg.bm * cfg.bn, 32 * cfg.nsg);
+                try std.testing.expect(cap >= 8 and cap <= 32);
+                try std.testing.expect(@rem(k_dim, cfg.split) == 0);
+                try std.testing.expect(@rem(@divExact(k_dim, cfg.split), cfg.fb) == 0);
+            }
+            if (m_val <= 128 or m_val >= 257) {
+                try std.testing.expectEqualDeep(qwen4SmallMBlockConfig(6, fmt, m_val, n_dim, k_dim), got);
+            }
+        }
+    }
+
+    // M in [129, 256]: (2048, 4096), (2048, 512), (1024, 2048) -> BM=64, BN=64, NSG=4, swz=3, split=1.
+    for ([_][2]c_int{ .{ 2048, 4096 }, .{ 2048, 512 }, .{ 1024, 2048 } }) |sh| {
+        for ([_]c_int{ 129, 192, 256 }) |m_mid| {
+            const c7 = qwen4SmallMBlockConfig(7, fmt, m_mid, sh[0], sh[1]).?;
+            try std.testing.expect(c7.bm == 64 and c7.bn == 64 and c7.nsg == 4 and c7.swz == 3 and !c7.two and c7.split == 1);
+            // Mode 6 stays untouched (BN=32).
+            const c6 = qwen4SmallMBlockConfig(6, fmt, m_mid, sh[0], sh[1]).?;
+            try std.testing.expect(c6.bn == 32);
+        }
+    }
+
+    // M in [129, 256]: (12288, 2048) and (9856, 2048) -> BM=64, BN=128, NSG=8, swz=3, two=true, split=1.
+    for ([_][2]c_int{ .{ 12288, 2048 }, .{ 9856, 2048 } }) |sh| {
+        for ([_]c_int{ 129, 192, 256 }) |m_mid| {
+            const c7 = qwen4SmallMBlockConfig(7, fmt, m_mid, sh[0], sh[1]).?;
+            try std.testing.expect(c7.bm == 64 and c7.bn == 128 and c7.nsg == 8 and c7.swz == 3 and c7.two and c7.split == 1);
+            try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, m_mid, sh[0], sh[1]));
+        }
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(7, fmt, 257, sh[0], sh[1]));
+    }
 }

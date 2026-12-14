@@ -174,6 +174,7 @@ var g_hc_l1_fast_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_l1_row_par_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bm_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_up_bn_env: std.atomic.Value(c_int) = .init(-1);
+var g_hc_smallm_m192_t64_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_down_bn_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l34_env: std.atomic.Value(c_int) = .init(-1);
 var g_hc_smallm_fuse_l12_env: std.atomic.Value(c_int) = .init(-1);
@@ -221,6 +222,7 @@ pub fn reloadHcEnv() void {
     g_hc_l1_row_par_env.store(-1, .monotonic);
     g_hc_smallm_up_bm_env.store(-1, .monotonic);
     g_hc_smallm_up_bn_env.store(-1, .monotonic);
+    g_hc_smallm_m192_t64_env.store(-1, .monotonic);
     g_hc_smallm_down_bn_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l34_env.store(-1, .monotonic);
     g_hc_smallm_fuse_l12_env.store(-1, .monotonic);
@@ -2683,8 +2685,8 @@ pub fn hcL1FastMode() c_int {
     return readCachedChoiceEnv(&g_hc_l1_fast_env, "TNX_HC_L1_FAST", null, &.{ 1, 2, 3, 4, 5, 6, 7 });
 }
 
-/// Opt-in `#1751` dual-die row-parallel HC L1 (`HC_MODE=18`) for `2 <= m_rows <= 8` (`TNX_HC_L1_ROW_PAR`, default `0` OFF):
-///   - `1`: adjacent weight-hot `BM=1, ROW_PAR=1`, `grid = (m_rows * nt, total_tgs, 1)` (injection TGs first -> 660-792 TGs @ M=5..6)
+/// Opt-in `#1751` dual-die row-parallel HC L1 (`HC_MODE=18`) for `2 <= m_rows <= 16` (`TNX_HC_L1_ROW_PAR`, default `0` OFF):
+///   - `1`: adjacent weight-hot `BM=1, ROW_PAR=1`, `grid = (m_rows * nt, total_tgs, 1)` (injection TGs first -> 660-2112 TGs @ M=5..16)
 ///   - `2`: token-hot `BM=1, ROW_PAR=0`, `grid = (total_tgs * nt, m_rows, 1)`
 ///   - 0-ULP bit-exact to `TNX_HC_L1_FAST=5`.
 pub fn hcL1RowParMode() c_int {
@@ -2745,7 +2747,7 @@ fn launchNormRotDownFastCore(
     const kern = try getNormRotDownFastKernel(with_write);
     const eps_bits: u32 = @bitCast(eps);
     const row_par_mode = hcL1RowParMode();
-    const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 8);
+    const use_row_par = (row_par_mode != 0 and m_rows >= 2 and m_rows <= 16);
     const row_par_x = use_row_par and (row_par_mode == 1);
     const row_par_idx: usize = if (!use_row_par) 0 else if (row_par_x) 1 else 2;
     const allow_flat = use_flat_cache and !cap_bm4;
@@ -2902,7 +2904,7 @@ pub fn hcNormRotDownWithCfg(
             6 => m_rows <= 8 or m_rows >= 33,
             7 => m_rows <= 16,
             else => l1_fast != 0,
-        }) or (l1_row_par != 0 and m_rows >= 2 and m_rows <= 8);
+        }) or (l1_row_par != 0 and m_rows >= 2 and m_rows <= 16);
         if (l1_ok) {
             const fast_nsg: c_int = if (l1_fast == 2) 4 else 8;
             const fast3 = l1_fast == 3;
@@ -3185,6 +3187,12 @@ pub fn hcSmallMUpBm() c_int {
 /// Opt-in `BN` for `hcUpMixPrefillFromHSmallM` (`TNX_HC_SMALLM_UP_BN`: `0` / `64` = default `64`, `32` -> BN=32/NSG=4, BM in {32, 64}).
 pub fn hcSmallMUpBn() c_int {
     return readCachedChoiceEnv(&g_hc_smallm_up_bn_env, "TNX_HC_SMALLM_UP_BN", null, &.{ 32, 64 });
+}
+
+/// Opt-in adaptive `UP_BM=64, UP_BN=64` when `m_rows >= 192` (`TNX_HC_SMALLM_M192_T64`: `0` = default OFF, `1` = ON):
+/// overrides `TNX_HC_SMALLM_UP_BN=32` / `TNX_HC_SMALLM_UP_BM=32` at `m_rows >= 192` for 2x fewer `up_w` DRAM reads.
+pub fn hcSmallMM192T64() c_int {
+    return readCachedChoiceEnv(&g_hc_smallm_m192_t64_env, "TNX_HC_SMALLM_M192_T64", null, &.{1});
 }
 
 /// Opt-in `BN` for `hcSmallMDownSplitK` (`TNX_HC_SMALLM_DOWN_BN`: `0` / `64` = default 64 TGs, `32` -> BN=32/NSG=4 for `m <= 256`, 128+ TGs).
@@ -3527,14 +3535,17 @@ pub fn hcUpMixPrefillFromHSmallM(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const use_bn32 = (hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
+    const m192_t64 = (hcSmallMM192T64() != 0 and m_rows >= 192 and @rem(hidden, 64) == 0);
+    const use_bn32 = (!m192_t64 and hcSmallMUpBn() == 32 and @rem(hidden, 32) == 0);
     if (m_rows < 1 or hc < 1 or hc > 8 or (if (use_bn32) (hidden < 32 or @rem(hidden, 32) != 0) else (hidden < 64 or @rem(hidden, 64) != 0))) {
         return error.TurboNaxBadShape;
     }
     const kern = try getUpMixPrefillFromHKernel();
     const up_bm_ovr = hcSmallMUpBm();
     const bn: c_int = if (use_bn32) 32 else 64;
-    const bm: c_int = if (use_bn32)
+    const bm: c_int = if (m192_t64)
+        64
+    else if (use_bn32)
         (if (up_bm_ovr >= 32) @min(up_bm_ovr, @as(c_int, 64)) else 32)
     else
         (if (up_bm_ovr > 0) @min(up_bm_ovr, smallMNaxBm(m_rows)) else smallMNaxBm(m_rows));

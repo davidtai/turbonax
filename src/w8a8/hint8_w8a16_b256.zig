@@ -21,12 +21,24 @@ pub const SOURCE = @embedFile("hint8_w8a16_b256.metal");
 pub const HEADER = @embedFile("../mpp.metal");
 pub const ROT_HEADER = HEADER ++ SIGN_LUT_HEADER;
 
-const SRC_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
-const SRC_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
-const SRC_M3_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
-const SRC_M3_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
-const SRC_ROT_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
-const SRC_ROT_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 16\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_M3_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 16\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_M3_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_M3_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_BM8_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 8\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_BM8_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_BM8_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_BM8_M3_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 8\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_BM8_M3_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_BM8_M3_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 1\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_ROT_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 16\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_ROT_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_ROT_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 16\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_ROT_BM8_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 8\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;
+const SRC_ROT_BM8_BN32_KS4: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 4\n" ++ SOURCE;
+const SRC_ROT_BM8_BN32_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define W8A16_ROT_X 1\n#define BM_TILE 8\n#define CB_PER_TG 1\n#define KS_PER_TG 2\n" ++ SOURCE;
 
 pub const max_m: c_int = 16;
 pub const pre_rot_max_m: c_int = 32;
@@ -35,12 +47,49 @@ pub const max_k: c_int = 65536;
 pub const fg_blk: c_int = 256;
 
 var g_b256_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-const W8a16B256CfgKey = struct { m_val: c_int, n_val: c_int, out_dt: mlx.mlx_dtype, bn_val: c_int, ks_val: c_int, has_splits: bool, sp0: c_int, sp1: c_int };
-const W8a16B256RotCfgKey = struct { m_val: c_int, n_val: c_int, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, max_m_val: c_int, bn_val: c_int, ks_val: c_int };
+var g_w8a16_bm8_env: std.atomic.Value(u8) = .init(255);
+const W8a16B256CfgKey = struct { m_val: c_int, n_val: c_int, out_dt: mlx.mlx_dtype, bm_val: c_int, bn_val: c_int, ks_val: c_int, has_splits: bool, sp0: c_int, sp1: c_int };
+const W8a16B256RotCfgKey = struct { m_val: c_int, n_val: c_int, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype, max_m_val: c_int, bm_val: c_int, bn_val: c_int, ks_val: c_int };
 var g_w8a16_b256_cfgs: std.AutoHashMapUnmanaged(W8a16B256CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_w8a16_rot_cfgs: std.AutoHashMapUnmanaged(W8a16B256RotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-var w8a16_b256_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
-var w8a16_rot_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+var w8a16_b256_kernels: [12]?mlx.mlx_fast_metal_kernel = @splat(null);
+var w8a16_rot_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
+
+/// Opt-in `BM_TILE=8` NAX W8A16 B256F mode (`TNX_W8A16_BM8=1`, default `0` OFF) for `M <= 8`.
+/// When enabled: `N >= 4096` uses `(BM=8, BN=64, KS=2, NSG=4)`; `N == 2048, K >= 2048` uses `(BM=8, BN=32, KS=2, NSG=2)`.
+pub fn w8a16Bm8Enabled() bool {
+    const cached = g_w8a16_bm8_env.load(.acquire);
+    if (cached != 255) return cached != 0;
+    var parsed: u8 = 0;
+    if (std.c.getenv("TNX_W8A16_BM8")) |ptr| {
+        const val = std.mem.span(ptr);
+        if (std.mem.eql(u8, val, "1")) {
+            parsed = 1;
+        } else if (std.mem.eql(u8, val, "0")) {
+            parsed = 0;
+        } else {
+            std.debug.panic("turbonax: refused: TNX_W8A16_BM8=\"{s}\" is not 0 or 1\n", .{val});
+        }
+    }
+    g_w8a16_bm8_env.store(parsed, .release);
+    return parsed != 0;
+}
+
+/// Test helper: clear once-cached `TNX_W8A16_BM8` flag.
+pub fn resetEnvCacheForTest() void {
+    g_w8a16_bm8_env.store(255, .release);
+}
+
+const BmPick = struct { bm: c_int, bn: c_int, ks: c_int };
+
+fn resolveBm8Pick(m_val: c_int, n_val: c_int, k_val: c_int, bn_val: c_int, ks_val: c_int) BmPick {
+    if (w8a16Bm8Enabled() and m_val <= 8) {
+        if (n_val >= 4096) return .{ .bm = 8, .bn = 64, .ks = 2 };
+        if (n_val == 2048 and k_val >= 2048) return .{ .bm = 8, .bn = 32, .ks = 2 };
+        return .{ .bm = 8, .bn = bn_val, .ks = ks_val };
+    }
+    return .{ .bm = 16, .bn = bn_val, .ks = ks_val };
+}
 
 fn newKernelWithHeader(
     kname: [*:0]const u8,
@@ -58,24 +107,47 @@ fn newKernelWithHeader(
     return kern;
 }
 
-fn getKernel(multi3: bool, bn_val: c_int, ks_val: c_int) !mlx.mlx_fast_metal_kernel {
+fn cfgSlotIdx(bn_val: c_int, ks_val: c_int) usize {
+    if (bn_val == 64 and ks_val == 2) return 0;
+    if (bn_val == 32 and ks_val == 4) return 1;
+    return 2; // (32, 2)
+}
+
+fn getKernel(multi3: bool, bm_val: c_int, bn_val: c_int, ks_val: c_int) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_b256_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_b256_mu);
-    const cfg_idx: usize = @intFromBool(bn_val == 32 and ks_val == 4);
-    const slot_idx: usize = (@as(usize, @intFromBool(multi3)) << 1) | cfg_idx;
+    const bm_idx: usize = @intFromBool(bm_val == 8);
+    const cfg_idx: usize = cfgSlotIdx(bn_val, ks_val);
+    const slot_idx: usize = ((bm_idx * 2) + @as(usize, @intFromBool(multi3))) * 3 + cfg_idx;
     const slot = &w8a16_b256_kernels[slot_idx];
     if (slot.*) |kern| return kern;
-    const names = [4][*:0]const u8{
+    const names = [12][*:0]const u8{
         "tnx_hint8_w8a16_b256_bn64_ks2",
         "tnx_hint8_w8a16_b256_bn32_ks4",
+        "tnx_hint8_w8a16_b256_bn32_ks2",
         "tnx_hint8_w8a16_b256_m3_bn64_ks2",
         "tnx_hint8_w8a16_b256_m3_bn32_ks4",
+        "tnx_hint8_w8a16_b256_m3_bn32_ks2",
+        "tnx_hint8_w8a16_b256_bm8_bn64_ks2",
+        "tnx_hint8_w8a16_b256_bm8_bn32_ks4",
+        "tnx_hint8_w8a16_b256_bm8_bn32_ks2",
+        "tnx_hint8_w8a16_b256_bm8_m3_bn64_ks2",
+        "tnx_hint8_w8a16_b256_bm8_m3_bn32_ks4",
+        "tnx_hint8_w8a16_b256_bm8_m3_bn32_ks2",
     };
-    const srcs = [4][*:0]const u8{
+    const srcs = [12][*:0]const u8{
         SRC_BN64_KS2,
         SRC_BN32_KS4,
+        SRC_BN32_KS2,
         SRC_M3_BN64_KS2,
         SRC_M3_BN32_KS4,
+        SRC_M3_BN32_KS2,
+        SRC_BM8_BN64_KS2,
+        SRC_BM8_BN32_KS4,
+        SRC_BM8_BN32_KS2,
+        SRC_BM8_M3_BN64_KS2,
+        SRC_BM8_M3_BN32_KS4,
+        SRC_BM8_M3_BN32_KS2,
     };
     const single_ins = [_][*:0]const u8{ "x_rot", "wq", "ws" };
     const multi3_ins = [_][*:0]const u8{ "x0", "x1", "x2", "wq", "ws" };
@@ -85,8 +157,12 @@ fn getKernel(multi3: bool, bn_val: c_int, ks_val: c_int) !mlx.mlx_fast_metal_ker
     return kern;
 }
 
+fn validBm(bm_val: c_int) bool {
+    return bm_val == 8 or bm_val == 16;
+}
+
 fn validCfg(bn_val: c_int, ks_val: c_int) bool {
-    return (bn_val == 64 and ks_val == 2) or (bn_val == 32 and ks_val == 4);
+    return (bn_val == 64 and ks_val == 2) or (bn_val == 32 and ks_val == 4) or (bn_val == 32 and ks_val == 2);
 }
 
 fn runW8a16B256(
@@ -94,16 +170,18 @@ fn runW8a16B256(
     m_val: c_int,
     n_val: c_int,
     out_dt: mlx.mlx_dtype,
+    bm_val: c_int,
     bn_val: c_int,
     ks_val: c_int,
     splits: ?[2]c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const kern = try getKernel(splits != null, bn_val, ks_val);
+    const kern = try getKernel(splits != null, bm_val, bn_val, ks_val);
     const key = W8a16B256CfgKey{
         .m_val = m_val,
         .n_val = n_val,
         .out_dt = out_dt,
+        .bm_val = bm_val,
         .bn_val = bn_val,
         .ks_val = ks_val,
         .has_splits = splits != null,
@@ -119,10 +197,12 @@ fn runW8a16B256(
         }
         const osh = [_]c_int{ m_val, n_val };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out_dt));
+        const cb_per_tg: c_int = @divExact(bn_val, 32);
+        const tg_threads: c_int = cb_per_tg * ks_val * 32;
         const grid_tgs = @divTrunc(n_val + bn_val - 1, bn_val);
-        const grid_y: c_int = @divTrunc(m_val + 15, 16);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, grid_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        const grid_y: c_int = @divTrunc(m_val + bm_val - 1, bm_val);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * tg_threads, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
         if (splits) |sp| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_SPLIT0", sp[0]));
@@ -143,22 +223,32 @@ fn runW8a16B256(
     return y_out;
 }
 
-fn getRotKernel(bn_val: c_int, ks_val: c_int) !mlx.mlx_fast_metal_kernel {
+fn getRotKernel(bm_val: c_int, bn_val: c_int, ks_val: c_int) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_b256_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_b256_mu);
-    const cfg_idx: usize = @intFromBool(bn_val == 32 and ks_val == 4);
-    const slot = &w8a16_rot_kernels[cfg_idx];
+    const bm_idx: usize = @intFromBool(bm_val == 8);
+    const cfg_idx: usize = cfgSlotIdx(bn_val, ks_val);
+    const slot_idx: usize = bm_idx * 3 + cfg_idx;
+    const slot = &w8a16_rot_kernels[slot_idx];
     if (slot.*) |kern| return kern;
-    const names = [2][*:0]const u8{
+    const names = [6][*:0]const u8{
         "tnx_hint8_w8a16_b256_rot_bn64_ks2",
         "tnx_hint8_w8a16_b256_rot_bn32_ks4",
+        "tnx_hint8_w8a16_b256_rot_bn32_ks2",
+        "tnx_hint8_w8a16_b256_rot_bm8_bn64_ks2",
+        "tnx_hint8_w8a16_b256_rot_bm8_bn32_ks4",
+        "tnx_hint8_w8a16_b256_rot_bm8_bn32_ks2",
     };
-    const srcs = [2][*:0]const u8{
+    const srcs = [6][*:0]const u8{
         SRC_ROT_BN64_KS2,
         SRC_ROT_BN32_KS4,
+        SRC_ROT_BN32_KS2,
+        SRC_ROT_BM8_BN64_KS2,
+        SRC_ROT_BM8_BN32_KS4,
+        SRC_ROT_BM8_BN32_KS2,
     };
     const ins = [_][*:0]const u8{ "x", "wq", "ws" };
-    const kern = try newKernelWithHeader(names[cfg_idx], &ins, &.{"y"}, srcs[cfg_idx], ROT_HEADER);
+    const kern = try newKernelWithHeader(names[slot_idx], &ins, &.{"y"}, srcs[slot_idx], ROT_HEADER);
     slot.* = kern;
     return kern;
 }
@@ -170,11 +260,12 @@ fn runW8a16B256Rot(
     m_val: c_int,
     n_val: c_int,
     out_dt: mlx.mlx_dtype,
+    bm_val: c_int,
     bn_val: c_int,
     ks_val: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const kern = try getRotKernel(bn_val, ks_val);
+    const kern = try getRotKernel(bm_val, bn_val, ks_val);
     const x_dt = mlx.mlx_array_dtype(x_in);
     const max_m_val: c_int = if (m_val <= 4) 4 else 8;
     const key = W8a16B256RotCfgKey{
@@ -183,6 +274,7 @@ fn runW8a16B256Rot(
         .x_dt = x_dt,
         .out_dt = out_dt,
         .max_m_val = max_m_val,
+        .bm_val = bm_val,
         .bn_val = bn_val,
         .ks_val = ks_val,
     };
@@ -195,10 +287,11 @@ fn runW8a16B256Rot(
         }
         const osh = [_]c_int{ m_val, n_val };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, osh.len, out_dt));
+        const cb_per_tg: c_int = @divExact(bn_val, 32);
+        const tg_threads: c_int = cb_per_tg * ks_val * 32;
         const grid_tgs = @divTrunc(n_val + bn_val - 1, bn_val);
-        const grid_y: c_int = @divTrunc(m_val + 15, 16);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * 128, grid_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_tgs * tg_threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "MAX_M", max_m_val));
@@ -263,9 +356,34 @@ pub fn refusal(x_in: mlx.mlx_array, wq_arr: mlx.mlx_array, ws_arr: mlx.mlx_array
     return null;
 }
 
+/// Hardware NAX W8A16 GEMV (`M = 1..32`) with explicit `(bm, bn, ks)` over pre-rotated `x_rot [M, K]` (`bfloat16`).
+/// Supported `bm`: `8` or `16`; supported `(bn, ks)`: `(64, 2)`, `(32, 4)`, or `(32, 2)`.
+pub fn gemvW8a16B256PreRotatedWithBm(
+    x_rot: mlx.mlx_array,
+    wq_arr: mlx.mlx_array,
+    ws_arr: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    bm_val: c_int,
+    bn_val: c_int,
+    ks_val: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!validBm(bm_val) or !validCfg(bn_val, ks_val)) {
+        std.debug.print("turbonax: gemvW8a16B256PreRotated refused: bm must be 8 or 16 and (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    if (refusalPreRotated(x_rot, wq_arr, ws_arr, out_dt)) |why| {
+        std.debug.print("turbonax: gemvW8a16B256PreRotated refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xsh = mlx.getShape(x_rot);
+    const wqsh = mlx.getShape(wq_arr);
+    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bm_val, bn_val, ks_val, null, st);
+}
+
 /// Hardware NAX W8A16 GEMV (`M = 1..32`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
 /// `wq [N, K]` (`int8`), and block-256 scales `ws [K / 256, N]` (`float32`).
-/// Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`. Caller frees the returned `[M, N]` array.
+/// Supported `(bn, ks)`: `(64, 2)`, `(32, 4)`, or `(32, 2)`. Respects `TNX_W8A16_BM8=1` when `M <= 8`.
 pub fn gemvW8a16B256PreRotatedWithOpts(
     x_rot: mlx.mlx_array,
     wq_arr: mlx.mlx_array,
@@ -276,7 +394,7 @@ pub fn gemvW8a16B256PreRotatedWithOpts(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!validCfg(bn_val, ks_val)) {
-        std.debug.print("turbonax: gemvW8a16B256PreRotated refused: (bn, ks) must be (64, 2) or (32, 4)\n", .{});
+        std.debug.print("turbonax: gemvW8a16B256PreRotated refused: (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
         return error.TurboNaxBadShape;
     }
     if (refusalPreRotated(x_rot, wq_arr, ws_arr, out_dt)) |why| {
@@ -285,7 +403,8 @@ pub fn gemvW8a16B256PreRotatedWithOpts(
     }
     const xsh = mlx.getShape(x_rot);
     const wqsh = mlx.getShape(wq_arr);
-    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bn_val, ks_val, null, st);
+    const pick = resolveBm8Pick(xsh[0], wqsh[0], xsh[1], bn_val, ks_val);
+    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, pick.bm, pick.bn, pick.ks, null, st);
 }
 
 /// Default-configured hardware NAX W8A16 GEMV (`M = 1..32`) over pre-rotated `x_rot [M, K]` (`bfloat16`),
@@ -304,7 +423,38 @@ pub fn gemvW8a16B256PreRotated(
     return gemvW8a16B256PreRotatedWithOpts(x_rot, wq_arr, ws_arr, out_dt, bn_pick, ks_pick, st);
 }
 
+/// Single-launch (for `M <= 8`) or rotated+NAX hardware W8A16 GEMV accepting unrotated `x_in [M, K]` (`bf16`/`f16`/`f32`)
+/// with explicit `(bm, bn, ks)`.
+pub fn gemvW8a16B256WithBm(
+    x_in: mlx.mlx_array,
+    wq_arr: mlx.mlx_array,
+    ws_arr: mlx.mlx_array,
+    out_dt: mlx.mlx_dtype,
+    bm_val: c_int,
+    bn_val: c_int,
+    ks_val: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!validBm(bm_val) or !validCfg(bn_val, ks_val)) {
+        std.debug.print("turbonax: gemvW8a16B256 refused: bm must be 8 or 16 and (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    if (refusal(x_in, wq_arr, ws_arr, out_dt)) |why| {
+        std.debug.print("turbonax: gemvW8a16B256 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xsh = mlx.getShape(x_in);
+    const wqsh = mlx.getShape(wq_arr);
+    if (xsh[0] <= rot_max_m) {
+        return runW8a16B256Rot(x_in, wq_arr, ws_arr, xsh[0], wqsh[0], out_dt, bm_val, bn_val, ks_val, st);
+    }
+    const x_rot = try hint8_gemv.rotateHint8XWithDtype(x_in, .bfloat16, st);
+    defer _ = mlx.mlx_array_free(x_rot);
+    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bm_val, bn_val, ks_val, null, st);
+}
+
 /// Single-launch (for `M <= 8`) or rotated+NAX hardware W8A16 GEMV accepting unrotated `x_in [M, K]` (`bf16`/`f16`/`f32`).
+/// Respects `TNX_W8A16_BM8=1` when `M <= 8`.
 pub fn gemvW8a16B256WithOpts(
     x_in: mlx.mlx_array,
     wq_arr: mlx.mlx_array,
@@ -315,7 +465,7 @@ pub fn gemvW8a16B256WithOpts(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!validCfg(bn_val, ks_val)) {
-        std.debug.print("turbonax: gemvW8a16B256 refused: (bn, ks) must be (64, 2) or (32, 4)\n", .{});
+        std.debug.print("turbonax: gemvW8a16B256 refused: (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
         return error.TurboNaxBadShape;
     }
     if (refusal(x_in, wq_arr, ws_arr, out_dt)) |why| {
@@ -324,12 +474,13 @@ pub fn gemvW8a16B256WithOpts(
     }
     const xsh = mlx.getShape(x_in);
     const wqsh = mlx.getShape(wq_arr);
+    const pick = resolveBm8Pick(xsh[0], wqsh[0], xsh[1], bn_val, ks_val);
     if (xsh[0] <= rot_max_m) {
-        return runW8a16B256Rot(x_in, wq_arr, ws_arr, xsh[0], wqsh[0], out_dt, bn_val, ks_val, st);
+        return runW8a16B256Rot(x_in, wq_arr, ws_arr, xsh[0], wqsh[0], out_dt, pick.bm, pick.bn, pick.ks, st);
     }
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x_in, .bfloat16, st);
     defer _ = mlx.mlx_array_free(x_rot);
-    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bn_val, ks_val, null, st);
+    return runW8a16B256(&.{ x_rot, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, pick.bm, pick.bn, pick.ks, null, st);
 }
 
 /// Convenience wrapper accepting unrotated `x_in [M, K]` (`bfloat16` or `float32`).
@@ -375,8 +526,37 @@ pub fn refusalPreRotatedMulti3(
     return null;
 }
 
+/// Multi-input hardware NAX W8A16 GEMV (`M = 1..32`, `I8-H256-B256F`) with explicit `(bm, bn, ks)`.
+pub fn gemvW8a16B256PreRotatedMulti3WithBm(
+    x0: mlx.mlx_array,
+    x1: mlx.mlx_array,
+    x2: mlx.mlx_array,
+    wq_arr: mlx.mlx_array,
+    ws_arr: mlx.mlx_array,
+    n_split0: c_int,
+    n_split1: c_int,
+    out_dt: mlx.mlx_dtype,
+    bm_val: c_int,
+    bn_val: c_int,
+    ks_val: c_int,
+    st: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (!validBm(bm_val) or !validCfg(bn_val, ks_val)) {
+        std.debug.print("turbonax: gemvW8a16B256PreRotatedMulti3 refused: bm must be 8 or 16 and (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
+        return error.TurboNaxBadShape;
+    }
+    if (refusalPreRotatedMulti3(x0, x1, x2, wq_arr, ws_arr, n_split0, n_split1, out_dt)) |why| {
+        std.debug.print("turbonax: gemvW8a16B256PreRotatedMulti3 refused: {s}\n", .{why});
+        return error.TurboNaxBadShape;
+    }
+    const xsh = mlx.getShape(x0);
+    const wqsh = mlx.getShape(wq_arr);
+    return runW8a16B256(&.{ x0, x1, x2, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bm_val, bn_val, ks_val, .{ n_split0, n_split1 }, st);
+}
+
 /// Multi-input hardware NAX W8A16 GEMV (`M = 1..32`, `I8-H256-B256F`) reading `x0` for `[0, n_split0)`,
-/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)` or `(32, 4)`.
+/// `x1` for `[n_split0, n_split1)`, and `x2` for `[n_split1, N)`. Supported `(bn, ks)`: `(64, 2)`, `(32, 4)`, or `(32, 2)`.
+/// Respects `TNX_W8A16_BM8=1` when `M <= 8`.
 pub fn gemvW8a16B256PreRotatedMulti3(
     x0: mlx.mlx_array,
     x1: mlx.mlx_array,
@@ -391,7 +571,7 @@ pub fn gemvW8a16B256PreRotatedMulti3(
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!validCfg(bn_val, ks_val)) {
-        std.debug.print("turbonax: gemvW8a16B256PreRotatedMulti3 refused: (bn, ks) must be (64, 2) or (32, 4)\n", .{});
+        std.debug.print("turbonax: gemvW8a16B256PreRotatedMulti3 refused: (bn, ks) must be (64, 2), (32, 4), or (32, 2)\n", .{});
         return error.TurboNaxBadShape;
     }
     if (refusalPreRotatedMulti3(x0, x1, x2, wq_arr, ws_arr, n_split0, n_split1, out_dt)) |why| {
@@ -400,7 +580,8 @@ pub fn gemvW8a16B256PreRotatedMulti3(
     }
     const xsh = mlx.getShape(x0);
     const wqsh = mlx.getShape(wq_arr);
-    return runW8a16B256(&.{ x0, x1, x2, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, bn_val, ks_val, .{ n_split0, n_split1 }, st);
+    const pick = resolveBm8Pick(xsh[0], wqsh[0], xsh[1], bn_val, ks_val);
+    return runW8a16B256(&.{ x0, x1, x2, wq_arr, ws_arr }, xsh[0], wqsh[0], out_dt, pick.bm, pick.bn, pick.ks, .{ n_split0, n_split1 }, st);
 }
 
 // ── Parity tests against `gemvHint8PreRotated`, `gemmI8Block`, and float64 oracle ──
@@ -781,15 +962,15 @@ fn checkLargeMExactSplitSuite(st: mlx.mlx_stream) !bool {
         try mlx.check(mlx.mlx_contiguous(&x_hi, x_hi_sl, false, st));
 
         for (cfgs) |cfg| {
-            const y_full = try gemvW8a16B256PreRotatedWithOpts(x_rot, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            const y_full = try gemvW8a16B256PreRotatedWithBm(x_rot, w_arr, ws_arr, .bfloat16, 16, cfg.bn, cfg.ks, st);
             defer _ = mlx.mlx_array_free(y_full);
             try mlx.check(mlx.mlx_array_eval(y_full));
 
-            const y_lo = try gemvW8a16B256PreRotatedWithOpts(x_lo, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            const y_lo = try gemvW8a16B256PreRotatedWithBm(x_lo, w_arr, ws_arr, .bfloat16, 16, cfg.bn, cfg.ks, st);
             defer _ = mlx.mlx_array_free(y_lo);
             try mlx.check(mlx.mlx_array_eval(y_lo));
 
-            const y_hi = try gemvW8a16B256PreRotatedWithOpts(x_hi, w_arr, ws_arr, .bfloat16, cfg.bn, cfg.ks, st);
+            const y_hi = try gemvW8a16B256PreRotatedWithBm(x_hi, w_arr, ws_arr, .bfloat16, 16, cfg.bn, cfg.ks, st);
             defer _ = mlx.mlx_array_free(y_hi);
             try mlx.check(mlx.mlx_array_eval(y_hi));
 
@@ -818,6 +999,96 @@ fn checkLargeMExactSplitSuite(st: mlx.mlx_stream) !bool {
     return all_ok;
 }
 
+fn checkBm8ParitySuite(st: mlx.mlx_stream) !bool {
+    const alloc = std.heap.c_allocator;
+    const fmt = bf64.Format{ .h = 256, .scale = .block, .b = 256 };
+    const cfgs = [_]struct { bn: c_int, ks: c_int }{
+        .{ .bn = 64, .ks = 2 },
+        .{ .bn = 32, .ks = 2 },
+        .{ .bn = 32, .ks = 4 },
+    };
+    const cases = [_]struct { m: usize, n: usize, k: usize }{
+        .{ .m = 1, .n = 64, .k = 512 },
+        .{ .m = 4, .n = 100, .k = 512 },
+        .{ .m = 5, .n = 2048, .k = 2048 },
+        .{ .m = 7, .n = 100, .k = 2048 },
+        .{ .m = 8, .n = 64, .k = 2048 },
+        .{ .m = 4, .n = 1, .k = 512 },
+    };
+    var all_ok = true;
+    for (cases, 0..) |cs, ci| {
+        const x_vals = try alloc.alloc(f32, cs.m * cs.k);
+        defer alloc.free(x_vals);
+        const w_vals = try alloc.alloc(f32, cs.n * cs.k);
+        defer alloc.free(w_vals);
+        fillNormalData(x_vals, 0xB800_0000 + ci * 17, true);
+        fillNormalData(w_vals, 0xB800_1000 + ci * 17, false);
+
+        var wq_host = try bf64.quantize(alloc, fmt, .w, w_vals, cs.n, cs.k, true);
+        defer wq_host.deinit(alloc);
+
+        const x_f32 = mlx.mlx_array_new_data(x_vals.ptr, &[_]c_int{ @intCast(cs.m), @intCast(cs.k) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_f32);
+        var x_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf16);
+        try mlx.check(mlx.mlx_astype(&x_bf16, x_f32, .bfloat16, st));
+
+        const x_rot = try hint8_gemv.rotateHint8(x_bf16, 256, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(x_rot);
+
+        const nb = @divExact(cs.k, 256);
+        const w_arr = arrays.array(.i8, std.mem.sliceAsBytes(wq_host.q), cs.n, cs.k);
+        defer _ = mlx.mlx_array_free(w_arr);
+        const ws_arr = mlx.mlx_array_new_data(wq_host.s.ptr, &[_]c_int{ @intCast(nb), @intCast(cs.n) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ws_arr);
+
+        const total = cs.m * cs.n;
+        const ref_v = try alloc.alloc(f64, total);
+        defer alloc.free(ref_v);
+        const pre_v = try alloc.alloc(f64, total);
+        defer alloc.free(pre_v);
+        const rot_v = try alloc.alloc(f64, total);
+        defer alloc.free(rot_v);
+
+        for (cfgs) |cfg| {
+            const y_ref = try gemvW8a16B256PreRotatedWithBm(x_rot, w_arr, ws_arr, .bfloat16, 16, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_ref);
+            try mlx.check(mlx.mlx_array_eval(y_ref));
+
+            const y_bm8 = try gemvW8a16B256PreRotatedWithBm(x_rot, w_arr, ws_arr, .bfloat16, 8, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_bm8);
+            try mlx.check(mlx.mlx_array_eval(y_bm8));
+
+            const y_rot8 = try gemvW8a16B256WithBm(x_bf16, w_arr, ws_arr, .bfloat16, 8, cfg.bn, cfg.ks, st);
+            defer _ = mlx.mlx_array_free(y_rot8);
+            try mlx.check(mlx.mlx_array_eval(y_rot8));
+
+            var max_pre: f64 = 0.0;
+            var max_rot: f64 = 0.0;
+            for (0..total) |idx| {
+                ref_v[idx] = arrays.outAt(y_ref, .bfloat16, idx);
+                pre_v[idx] = arrays.outAt(y_bm8, .bfloat16, idx);
+                rot_v[idx] = arrays.outAt(y_rot8, .bfloat16, idx);
+                const dp = @abs(pre_v[idx] - ref_v[idx]);
+                const dr = @abs(rot_v[idx] - pre_v[idx]);
+                if (dp > max_pre or std.math.isNan(dp)) max_pre = dp;
+                if (dr > max_rot or std.math.isNan(dr)) max_rot = dr;
+            }
+            const pre_l2 = computeRelL2(pre_v, ref_v);
+            const rot_l2 = computeRelL2(rot_v, pre_v);
+            const pass = !std.math.isNan(max_pre) and !std.math.isNan(max_rot) and pre_l2 <= 1e-4 and rot_l2 <= 1e-6;
+            if (!pass) {
+                std.debug.print(
+                    "hint8_w8a16_b256 BM=8 parity {d}x{d}x{d} bn={d} ks={d}: pre_l2={e:.3} rot_l2={e:.3} max_pre={e:.3} -> FAIL\n",
+                    .{ cs.m, cs.n, cs.k, cfg.bn, cfg.ks, pre_l2, rot_l2, max_pre },
+                );
+            }
+            all_ok = all_ok and pass;
+        }
+    }
+    return all_ok;
+}
+
 /// The GPU suite's entry point (`src/tests.zig`): `runParityTests` on the default GPU stream.
 pub fn suiteParity() !void {
     return runParityTests(mlx.gpuStream());
@@ -825,11 +1096,12 @@ pub fn suiteParity() !void {
 
 /// Runs parity checks comparing `hint8_w8a16_b256` against `gemvHint8PreRotated` and `gemmI8Block`
 /// across `M = 1, 4, 8, 16` and `K = 512, 2048, 4096` (`(bn, ks)` = `(64, 2)` and `(32, 4)`),
-/// plus exact `M = 20, 24, 32` (`N = 2048, K = 4096`) split-equivalence checks.
+/// plus exact `M = 20, 24, 32` (`N = 2048, K = 4096`) split-equivalence checks and `BM=8` parity.
 pub fn runParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     var ok = try checkRefusalsAndPlants(st);
     ok = (try checkLargeMExactSplitSuite(st)) and ok;
+    ok = (try checkBm8ParitySuite(st)) and ok;
     const cfgs = [_]struct { bn: c_int, ks: c_int }{
         .{ .bn = 64, .ks = 2 },
         .{ .bn = 32, .ks = 4 },

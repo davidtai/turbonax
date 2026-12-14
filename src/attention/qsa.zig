@@ -2,7 +2,7 @@
 //!   - `qsaScoreFused`: NAX 16x32x16 fused `sum_h max(0, dot(q_rope[0, h, q_row, :], pooled_k[0, blk, :]))` in f32
 //!   - `qsaSelectTopBlocks`: MSD radix top-k visible block selection (smaller index wins ties, sorted ascending, `0x7fffffff` padded)
 //!   - `qsaGatherSdpaPrefill`: sparse flash-attention prefill over selected blocks + per-query causal tail (NAX 16x32x32 + general fallback)
-//!   - `qsaGatherSdpaDecode`: split-KV sparse decode attention specialized for `S = 1` (and small `S <= 8`)
+//!   - `qsaGatherSdpaDecode`: split-KV sparse decode attention specialized for `S = 1` (and small `S <= 16`)
 //!   - `runParityTests`: parity suite comparing all four ops against dense reference math
 
 const std = @import("std");
@@ -472,11 +472,16 @@ const DecodeSource = struct {
     }
 };
 
-// Only the independent decode arms. Keep the header prologue and final
+// Only the independent decode arms (default ON; opt out with `TNX_QSA_DECODE_SOURCE=0`,
+// verbose logging with `TNX_QSA_DECODE_SOURCE=2`). Keep the header prologue and final
 // #endif in both strings, with the original defines and body unchanged.
 fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
-    const enabled = std.c.getenv("TNX_QSA_DECODE_SOURCE") orelse return null;
-    if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return null;
+    var verbose = false;
+    if (std.c.getenv("TNX_QSA_DECODE_SOURCE")) |enabled| {
+        const val = std.mem.span(enabled);
+        if (std.mem.eql(u8, val, "0")) return null;
+        verbose = std.mem.eql(u8, val, "2");
+    }
     const body = std.mem.span(src);
     const header = std.mem.span(hdr);
     if (!std.mem.endsWith(u8, body, QSA_METAL_SRC) or !std.mem.endsWith(u8, header, QSA_METAL_SRC)) return null;
@@ -490,7 +495,7 @@ fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
     const first = std.mem.find(u8, QSA_METAL_SRC, chain ++ "1\n") orelse return null;
     const number = std.fmt.parseInt(u8, id, 10) catch return null;
     switch (number) {
-        7, 8, 9, 10, 16, 18, 34, 35, 37, 38, 39, 40, 41, 42 => {},
+        7, 8, 9, 10, 15, 16, 17, 18, 19, 34, 35, 36, 37, 38, 39, 40, 41, 42 => {},
         else => return null,
     }
     var marker_buf: [48]u8 = undefined;
@@ -505,7 +510,7 @@ fn decodeSource(src: [*:0]const u8, hdr: [*:0]const u8) ?DecodeSource {
         alloc.free(h);
         return null;
     };
-    std.debug.print("[QSA_DECODE_SOURCE] k={s} body={d} header={d}\n", .{ id, b.len, h.len });
+    if (verbose) std.debug.print("[QSA_DECODE_SOURCE] k={s} body={d} header={d}\n", .{ id, b.len, h.len });
     return .{ .body = b, .header = h };
 }
 
@@ -5054,7 +5059,7 @@ pub fn qsaGatherSdpaDecode(
         mlx.mlx_array_dtype(k) == .bfloat16 and mlx.mlx_array_dtype(v) == .bfloat16 and
         mlx.mlx_array_dtype(blocks) == .int32;
 
-    if (!gpu_ok or seq_len > 8) {
+    if (!gpu_ok or seq_len > 16) {
         const k_sl = try sliceKvTo(k, kv, s);
         defer _ = mlx.mlx_array_free(k_sl);
         const v_sl = try sliceKvTo(v, kv, s);
@@ -5168,7 +5173,7 @@ pub fn qsaGatherSdpaDecode(
         }
     }
 
-    // Small-S (2 <= S <= 8, or S=1 fallback when gqa > 32 / ns > 4096) split-K path.
+    // Small-S (2 <= S <= 16, or S=1 fallback when gqa > 32 / ns > 4096) split-K path.
     const nsg: c_int = @divTrunc(gqa + 7, 8);
     const params_sm = makeI32Params(kv - seq_len, ratio, kv, kb, scale_bits, 0);
     defer _ = mlx.mlx_array_free(params_sm);
@@ -5328,7 +5333,7 @@ pub fn qsaGatherSdpaTreeExact(
     const tree_mode_u8: u8 = @intFromBool(anc_mask != null);
     const use_tree_dec = qsaTreeDecodeEnabled() and
         mlx.streamIsGpu(s) and
-        seq_len <= 8 and
+        seq_len <= 16 and
         gqa <= 32 and
         q_dt == .bfloat16 and
         mlx.mlx_array_dtype(new_k) == .bfloat16 and
