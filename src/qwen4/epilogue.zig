@@ -196,6 +196,23 @@ const GdnVerifyLazyI8CfgKey = struct {
     st: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
 };
+const GdnVerifyLazyI8Q8CfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    state_cap: c_int,
+    t_len: c_int,
+    qs: c_int,
+    k_dim: c_int,
+    eps_bits: u32,
+    in_is_q8: bool,
+    use_row_map: bool,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    nw_dt: mlx.mlx_dtype,
+};
 const GdnCommitBatchCfgKey = struct {
     hk: c_int,
     hv: c_int,
@@ -219,6 +236,7 @@ var g_gdn_verify_tree_cfgs: std.AutoHashMapUnmanaged(GdnVerifyTreeCfgKey, mlx.ml
 var g_gdn_verify_tree_norm_gate_rot_cfgs: std.AutoHashMapUnmanaged(GdnVerifyTreeNormGateRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_verify_1disp_cfgs: std.AutoHashMapUnmanaged(GdnVerify1DispCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_verify_lazy_i8_cfgs: std.AutoHashMapUnmanaged(GdnVerifyLazyI8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_gdn_verify_lazy_i8_q8_cfgs: std.AutoHashMapUnmanaged(GdnVerifyLazyI8Q8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_attn_prep_cfgs: std.AutoHashMapUnmanaged(AttnPrepCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_rms_norm_rot_cfgs: std.AutoHashMapUnmanaged(RmsNormRotCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_gdn_commit_batch_cfgs: std.AutoHashMapUnmanaged(GdnCommitBatchCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -236,12 +254,15 @@ var gdn_verify_tree_norm_gate_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_1disp_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_verify_lazy_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_q8_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_only_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_only_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const GdnCommitBatchOut = struct {
     next_conv: mlx.mlx_array, // [B, 3, C]
@@ -257,6 +278,28 @@ pub const GdnCommitBatchOut = struct {
 fn getGdnCommitBatchKernelMode(mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (mode == 5) {
+        if (gdn_commit_batch_from_in_only_q8_row_map_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8_row_map",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens", "row_map" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define ROW_MAP 1\n#define IN_Q8 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_row_map_kernel = k;
+        return k;
+    }
+    if (mode == 4) {
+        if (gdn_commit_batch_from_in_only_q8_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define IN_Q8 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_kernel = k;
+        return k;
+    }
     if (mode == 3) {
         if (gdn_commit_batch_from_in_only_row_map_kernel) |k| return k;
         const k = try buildKernel(
@@ -339,6 +382,60 @@ fn getGdnVerifyLazyI8Kernel(use_row_map: bool) !mlx.mlx_fast_metal_kernel {
         SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n",
     );
     gdn_verify_lazy_i8_kernel = k;
+    return k;
+}
+
+fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool) !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    const slot: usize = (@as(usize, @intFromBool(in_is_q8)) << 1) | @as(usize, @intFromBool(use_row_map));
+    if (gdn_verify_lazy_i8_q8_kernels[slot]) |k| return k;
+    const outs = [_][*:0]const u8{
+        "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_q", "committed_s",
+    };
+    const k = switch (slot) {
+        0 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 0\n#define OUT_Q8 1\n",
+        ),
+        1 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 0\n#define OUT_Q8 1\n",
+        ),
+        2 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
+        ),
+        else => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
+        ),
+    };
+    gdn_verify_lazy_i8_q8_kernels[slot] = k;
     return k;
 }
 
@@ -3119,6 +3216,358 @@ pub fn gdnVerifyTreeBatchLazyCommitI8RowMap(
     );
 }
 
+pub const GdnVerifyTreeLazyI8Q8Out = struct {
+    out_q: mlx.mlx_array, // [B * T, hv * dv] i8
+    out_s: mlx.mlx_array, // [hv / 2, B * T] f32
+    committed_q: mlx.mlx_array, // [state_cap, hv, dv, dk] i8
+    committed_s: mlx.mlx_array, // [state_cap, hv, dv, 4] f16
+    k: mlx.mlx_array, // [state_cap, T, hk, dk] f32
+    v: mlx.mlx_array, // [state_cap, T, hv, dv] f32
+    gb: mlx.mlx_array, // [state_cap, T, hv, 2] f32
+    conv_input: mlx.mlx_array, // [state_cap, 3 + T, C] bf16/f16
+
+    pub fn deinit(self: *GdnVerifyTreeLazyI8Q8Out) void {
+        if (self.out_q.ctx != null) _ = mlx.mlx_array_free(self.out_q);
+        if (self.out_s.ctx != null) _ = mlx.mlx_array_free(self.out_s);
+        if (self.committed_q.ctx != null) _ = mlx.mlx_array_free(self.committed_q);
+        if (self.committed_s.ctx != null) _ = mlx.mlx_array_free(self.committed_s);
+        if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+        if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
+        if (self.gb.ctx != null) _ = mlx.mlx_array_free(self.gb);
+        if (self.conv_input.ctx != null) _ = mlx.mlx_array_free(self.conv_input);
+        self.* = .{
+            .out_q = .{ .ctx = null },
+            .out_s = .{ .ctx = null },
+            .committed_q = .{ .ctx = null },
+            .committed_s = .{ .ctx = null },
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .gb = .{ .ctx = null },
+            .conv_input = .{ .ctx = null },
+        };
+    }
+};
+
+fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array, // [cap, hv, dv, dk] (bf16/f16/f32 when prev_ssm_scale_opt == null; i8 when non-null)
+    prev_ssm_scale_opt: ?mlx.mlx_array, // [cap, hv, dv, 4] f16 when in_is_q8 == true
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map_opt: ?mlx.mlx_array,
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (batch < 1 or batch > 256 or state_cap < batch or state_cap > 256 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
+    const use_row_map = row_map_opt != null;
+    const in_is_q8 = prev_ssm_scale_opt != null;
+    if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    const grp = @divExact(hv, hk);
+    if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
+
+    const total_t: c_int = batch * t_len;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) blk_j2: {
+        if (j_sh[0] != total_t or j_sh[1] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j2 j_sh[1];
+    } else if (j_sh.len == 3) blk_j3: {
+        if (j_sh[0] != 1 or j_sh[1] != total_t or j_sh[2] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j3 j_sh[2];
+    } else return error.TurboNaxBadShape;
+
+    if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
+
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2 or w_sh[0] < 1 or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
+    const k_dim: c_int = w_sh[0];
+    const x_sh = mlx.getShape(x_in);
+    if (x_sh.len == 2) {
+        if (x_sh[0] != total_t or x_sh[1] != k_dim) return error.TurboNaxBadShape;
+    } else if (x_sh.len == 3) {
+        if (x_sh[0] != 1 or x_sh[1] != total_t or x_sh[2] != k_dim) return error.TurboNaxBadShape;
+    } else return error.TurboNaxBadShape;
+
+    const ppk_sh = mlx.getShape(prev_pk);
+    if (ppk_sh.len != 4 or ppk_sh[0] != state_cap or ppk_sh[1] < 1 or ppk_sh[1] > 16 or ppk_sh[2] != hk or ppk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const prev_tl: c_int = ppk_sh[1];
+    const ppv_sh = mlx.getShape(prev_pv);
+    const ppg_sh = mlx.getShape(prev_pg);
+    const pci_sh = mlx.getShape(prev_conv_in);
+    const ppl_sh = mlx.getShape(prev_path_lens);
+    const pst_sh = mlx.getShape(prev_ssm_state);
+    if (ppv_sh.len != 4 or ppv_sh[0] != state_cap or ppv_sh[1] != prev_tl or ppv_sh[2] != hv or ppv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (ppg_sh.len != 4 or ppg_sh[0] != state_cap or ppg_sh[1] != prev_tl or ppg_sh[2] != hv or ppg_sh[3] != 2) return error.TurboNaxBadShape;
+    if (pci_sh.len != 3 or pci_sh[0] != state_cap or pci_sh[1] != 3 + prev_tl or pci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (ppl_sh.len != 1 or ppl_sh[0] != state_cap) return error.TurboNaxBadShape;
+    if (pst_sh.len != 4 or pst_sh[0] != state_cap or pst_sh[1] != hv or pst_sh[2] != dv or pst_sh[3] != dk) return error.TurboNaxBadShape;
+    if (prev_ssm_scale_opt) |ps_arr| {
+        const psc_sh = mlx.getShape(ps_arr);
+        if (psc_sh.len != 4 or psc_sh[0] != state_cap or psc_sh[1] != hv or psc_sh[2] != dv or psc_sh[3] != 4 or mlx.mlx_array_dtype(ps_arr) != .float16) {
+            return error.TurboNaxBadShape;
+        }
+    }
+    if (row_map_opt) |rm| {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(q_scale) != 1 or mlx.mlx_array_size(k_scale) != 1) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_size(norm_w) != @as(usize, @intCast(dv))) return error.TurboNaxBadShape;
+
+    const dt = mlx.mlx_array_dtype(j_all);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    for ([_]mlx.mlx_array{ x_in, w_ab, prev_conv_in, conv_w, a_log, dt_bias, q_scale, k_scale }) |arr| {
+        if (mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
+    }
+    const st_dt = mlx.mlx_array_dtype(prev_ssm_state);
+    if (in_is_q8) {
+        if (st_dt != .int8) return error.TurboNaxBadShape;
+    } else {
+        if (st_dt != .bfloat16 and st_dt != .float16 and st_dt != .float32) return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(prev_pk) != .float32 or mlx.mlx_array_dtype(prev_pv) != .float32 or mlx.mlx_array_dtype(prev_pg) != .float32) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(prev_path_lens) != .int32) return error.TurboNaxBadShape;
+    const nw_dt = mlx.mlx_array_dtype(norm_w);
+    if (!isValidFloatDt(nw_dt)) return error.TurboNaxBadShape;
+
+    var qs_sq = mlx.mlx_array{ .ctx = null };
+    defer if (qs_sq.ctx != null) {
+        _ = mlx.mlx_array_free(qs_sq);
+    };
+    var ks_sq = mlx.mlx_array{ .ctx = null };
+    defer if (ks_sq.ctx != null) {
+        _ = mlx.mlx_array_free(ks_sq);
+    };
+    const qs_0d = if (mlx.mlx_array_ndim(q_scale) == 0) q_scale else blk_qs: {
+        qs_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&qs_sq, q_scale, s));
+        break :blk_qs qs_sq;
+    };
+    const ks_0d = if (mlx.mlx_array_ndim(k_scale) == 0) k_scale else blk_ks: {
+        ks_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&ks_sq, k_scale, s));
+        break :blk_ks ks_sq;
+    };
+
+    const gt = gateDtype(dt, .float32);
+    const kern = try getGdnVerifyLazyI8Q8Kernel(in_is_q8, use_row_map);
+    const eps_bits: u32 = @bitCast(eps);
+    const key = GdnVerifyLazyI8Q8CfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = batch,
+        .state_cap = state_cap,
+        .t_len = t_len,
+        .qs = qs,
+        .k_dim = k_dim,
+        .eps_bits = eps_bits,
+        .in_is_q8 = in_is_q8,
+        .use_row_map = use_row_map,
+        .dt = dt,
+        .st = st_dt,
+        .nw_dt = nw_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_verify_lazy_i8_q8_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_t, hv * dv }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ @divExact(hv, 2), total_t }, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hk, dk }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, dv }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, t_len, hv, 2 }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, 3 + t_len, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, dk }, 4, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ state_cap, hv, dv, 4 }, 4, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        if (!in_is_q8) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", st_dt));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "GT", gt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "NT", nw_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+            .{ "TL", t_len },
+            .{ "QS", qs },
+            .{ "LINEAR", @as(c_int, 1) },
+            .{ "Z_OFF", c_dim },
+            .{ "Z_STRIDE", qs },
+            .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
+            .{ "K", k_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_verify_lazy_i8_q8_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    var ins_buf: [17]mlx.mlx_array = undefined;
+    var n_ins: usize = 0;
+    ins_buf[n_ins] = j_all; n_ins += 1;
+    ins_buf[n_ins] = x_in; n_ins += 1;
+    ins_buf[n_ins] = w_ab; n_ins += 1;
+    ins_buf[n_ins] = prev_ssm_state; n_ins += 1;
+    if (prev_ssm_scale_opt) |ps_arr| {
+        ins_buf[n_ins] = ps_arr; n_ins += 1;
+    }
+    ins_buf[n_ins] = prev_pk; n_ins += 1;
+    ins_buf[n_ins] = prev_pv; n_ins += 1;
+    ins_buf[n_ins] = prev_pg; n_ins += 1;
+    ins_buf[n_ins] = prev_conv_in; n_ins += 1;
+    ins_buf[n_ins] = prev_path_lens; n_ins += 1;
+    ins_buf[n_ins] = conv_w; n_ins += 1;
+    ins_buf[n_ins] = a_log; n_ins += 1;
+    ins_buf[n_ins] = dt_bias; n_ins += 1;
+    ins_buf[n_ins] = qs_0d; n_ins += 1;
+    ins_buf[n_ins] = ks_0d; n_ins += 1;
+    ins_buf[n_ins] = norm_w; n_ins += 1;
+    if (row_map_opt) |rm| {
+        ins_buf[n_ins] = rm; n_ins += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+
+    var out = GdnVerifyTreeLazyI8Q8Out{
+        .out_q = mlx.mlx_array_new(),
+        .out_s = mlx.mlx_array_new(),
+        .committed_q = mlx.mlx_array_new(),
+        .committed_s = mlx.mlx_array_new(),
+        .k = mlx.mlx_array_new(),
+        .v = mlx.mlx_array_new(),
+        .gb = mlx.mlx_array_new(),
+        .conv_input = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_s, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.k, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.v, ov, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.gb, ov, 4));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_input, ov, 5));
+    try mlx.check(mlx.mlx_vector_array_get(&out.committed_q, ov, 6));
+    try mlx.check(mlx.mlx_vector_array_get(&out.committed_s, ov, 7));
+    return out;
+}
+
+/// Opt-in INT8 SSM state fused lazy-commit + linear verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, dense `ROW_MAP == 0`).
+/// Supports both transitions:
+///   - Group entry (`prev_ssm_scale_opt == null`): reads BF16/FP16/FP32 `prev_ssm_state`, runs `prev_L` replay + `TL` verify in FP32, writes Q8 `(committed_q [B, hv, 128, 128] i8, committed_s [B, hv, 128, 4] f16)`.
+///   - Steady state (`prev_ssm_scale_opt != null`): reads Q8 `(prev_ssm_state i8, prev_ssm_scale f16)`, runs `prev_L` replay + `TL` verify in FP32, writes Q8 `(committed_q, committed_s)`.
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped fused lazy-commit + linear verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, `ROW_MAP == 1`).
+/// Supports both group entry (`prev_ssm_scale_opt == null`, BF16/FP16/FP32 -> Q8) and steady state (`prev_ssm_scale_opt != null`, Q8 -> Q8)
+/// over sparse `[state_cap, ...]` persistent state indexed by `row_map [B] i32`.
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8RowMap(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_lens: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        row_map, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
 /// Single-dispatch GDN verify with precomputed `a_in, b_in` (`FUSE_AB == 0`).
 pub fn gdnVerifyTreeStridedSingleDispatch(
     j_all: mlx.mlx_array,
@@ -3685,6 +4134,158 @@ pub fn gdnCommitBatchFromInOnlyRowMap(
     s: mlx.mlx_stream,
 ) !GdnCommitBatchOut {
     return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_lens, row_map, hk, hv, dk, dv, 3, s);
+}
+
+fn gdnCommitBatchQ8Impl(
+    state_in_q: mlx.mlx_array, // [cap, HV, 128, 128] i8
+    state_in_s: mlx.mlx_array, // [cap, HV, 128, 4] f16
+    pk: mlx.mlx_array, // [cap, TL, HK, 128] f32
+    pv: mlx.mlx_array, // [cap, TL, HV, 128] f32
+    pg: mlx.mlx_array, // [cap, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [cap, 3 + TL, C] bf16/f16
+    path_lens: mlx.mlx_array, // [cap] i32
+    row_map_opt: ?mlx.mlx_array, // [out_B] i32 when use_row_map
+    out_state_dt: mlx.mlx_dtype, // .bfloat16 / .float16 / .float32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0 or hk < 1 or @rem(hv, hk) != 0) return error.TurboNaxBadShape;
+    const dt = mlx.mlx_array_dtype(conv_in);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    if (out_state_dt != .float32 and out_state_dt != .bfloat16 and out_state_dt != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(state_in_q) != .int8 or mlx.mlx_array_dtype(state_in_s) != .float16) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(pk) != .float32 or mlx.mlx_array_dtype(pv) != .float32 or mlx.mlx_array_dtype(pg) != .float32) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
+
+    const pk_sh = mlx.getShape(pk);
+    if (pk_sh.len != 4 or pk_sh[0] < 1 or pk_sh[0] > 256 or pk_sh[1] < 1 or pk_sh[1] > 16 or pk_sh[2] != hk or pk_sh[3] != dk) {
+        return error.TurboNaxBadShape;
+    }
+    const state_cap = pk_sh[0];
+    const t_len = pk_sh[1];
+    const out_batch: c_int = if (row_map_opt) |rm| blk_rm: {
+        const rm_sh = mlx.getShape(rm);
+        if (rm_sh.len != 1 or rm_sh[0] < 1 or rm_sh[0] > state_cap or mlx.mlx_array_dtype(rm) != .int32) {
+            return error.TurboNaxBadShape;
+        }
+        break :blk_rm rm_sh[0];
+    } else state_cap;
+    const pv_sh = mlx.getShape(pv);
+    const pg_sh = mlx.getShape(pg);
+    if (pv_sh.len != 4 or pv_sh[0] != state_cap or pv_sh[1] != t_len or pv_sh[2] != hv or pv_sh[3] != dv) return error.TurboNaxBadShape;
+    if (pg_sh.len != 4 or pg_sh[0] != state_cap or pg_sh[1] != t_len or pg_sh[2] != hv or pg_sh[3] != 2) return error.TurboNaxBadShape;
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const sq_sh = mlx.getShape(state_in_q);
+    const ss_sh = mlx.getShape(state_in_s);
+    const ci_sh = mlx.getShape(conv_in);
+    const pl_sh = mlx.getShape(path_lens);
+    if (sq_sh.len != 4 or sq_sh[0] != state_cap or sq_sh[1] != hv or sq_sh[2] != dv or sq_sh[3] != dk) return error.TurboNaxBadShape;
+    if (ss_sh.len != 4 or ss_sh[0] != state_cap or ss_sh[1] != hv or ss_sh[2] != dv or ss_sh[3] != 4) return error.TurboNaxBadShape;
+    if (ci_sh.len != 3 or ci_sh[0] != state_cap or ci_sh[1] != 3 + t_len or ci_sh[2] != c_dim) return error.TurboNaxBadShape;
+    if (pl_sh.len != 1 or pl_sh[0] != state_cap) return error.TurboNaxBadShape;
+
+    const mode: u8 = if (row_map_opt != null) 5 else 4;
+    const kern = try getGdnCommitBatchKernelMode(mode);
+    const key = GdnCommitBatchCfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = out_batch,
+        .mode = mode,
+        .dt = dt,
+        .st = out_state_dt,
+    };
+    _ = std.c.pthread_mutex_lock(&g_epi_mu);
+    const cfg = g_gdn_commit_batch_cfgs.get(key) orelse blk_cfg: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ out_batch, hv, dv, dk }, 4, out_state_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 32 * @divExact(hv, 2), out_batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "StT", out_state_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        }
+        try g_gdn_commit_batch_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk_cfg c;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+
+    const ins7 = [_]mlx.mlx_array{ state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens };
+    const ins8 = [_]mlx.mlx_array{ state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map_opt orelse path_lens };
+    const ins_slice: []const mlx.mlx_array = if (row_map_opt != null) &ins8 else &ins7;
+    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = GdnCommitBatchOut{
+        .next_conv = mlx.mlx_array_new(),
+        .next_state = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_conv, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.next_state, ov, 1));
+    return out;
+}
+
+/// Opt-in INT8 SSM state flush/exit (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 0`):
+/// dequantizes `(state_in_q [B, HV, 128, 128] i8, state_in_s [B, HV, 128, 4] f16)`, replays `0..path_lens[b]-1` in FP32,
+/// and writes `(next_conv [B, 3, C], next_state [B, HV, 128, 128] out_state_dt)` for `cache_ops.set_state`.
+pub fn gdnCommitBatchFromInOnlyQ8(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_lens: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, null, out_state_dt, hk, hv, dk, dv, s);
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped flush/exit (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 1`):
+/// exports `out_B = row_map.len` live rows from sparse Q8 `[state_cap, ...]` buffers into dense `[out_B, ...]`
+/// `(next_conv, next_state of out_state_dt)` for `cache_ops.set_state`.
+pub fn gdnCommitBatchFromInOnlyQ8RowMap(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_lens: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map, out_state_dt, hk, hv, dk, dv, s);
 }
 
 /// Fused Q/K RMSNorm+RoPE + V transpose (+ optional k_raw extract) directly from `joined_qkvi` output `[1, S, J_STRIDE]` or `[S, J_STRIDE]`.
