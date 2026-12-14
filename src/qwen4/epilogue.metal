@@ -861,12 +861,13 @@ const uint row = threadgroup_position_in_grid.x;
 const uint tid = thread_position_in_threadgroup.x;
 const uint simd_lane = thread_index_in_simdgroup;
 const uint simd_group = simdgroup_index_in_threadgroup;
-const uint q_rows = uint(HQ) * uint(S);
-const uint k_rows = uint(HK) * uint(S);
-const uint v_rows = uint(HK) * uint(S);
+const uint S = uint(j_all_shape[j_all_ndim - 2]);
+const uint q_rows = uint(HQ) * S;
+const uint k_rows = uint(HK) * S;
+const uint v_rows = uint(HK) * S;
 
 #if TNX_WITH_IDX_Q
-constexpr uint kraw_rows = (TNX_WITH_KRAW != 0) ? uint(S) : 0u;
+const uint kraw_rows = (TNX_WITH_KRAW != 0) ? S : 0u;
 if (row >= q_rows + k_rows + v_rows + kraw_rows) {
   if (tid >= 32u) return;
   const uint lane = tid;

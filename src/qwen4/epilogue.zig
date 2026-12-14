@@ -5113,7 +5113,6 @@ fn attnPrepFromJoinedImpl(
         inline for (.{
             .{ "HQ", hq },
             .{ "HK", hk },
-            .{ "S", seq },
             .{ "RD", rd },
             .{ "J_STRIDE", j_stride },
             .{ "V_OFF", v_off },

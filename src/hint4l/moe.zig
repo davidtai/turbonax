@@ -6449,7 +6449,6 @@ fn moeRouteBmInvImpl(
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM", tile_bm));
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HOT_MIN_M", hot_min_m));
-                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NUM_BLOCKS", num_blocks));
                 try g_route_par_pass2_inv_cfgs.put(std.heap.c_allocator, key2, c);
                 break :blk_cfg2 c;
             };

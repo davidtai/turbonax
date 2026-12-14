@@ -13833,8 +13833,8 @@ if (ex1 < uint(E)) {
 
 #else
 
-static_assert(NUM_BLOCKS >= 1 && NUM_BLOCKS <= 32, "HINT4_MOE_MODE 39 requires 1 <= NUM_BLOCKS <= 32");
 const uint b = threadgroup_position_in_grid.x;
+const uint num_blocks = (total_pairs + 255u) >> 8;
 
 threadgroup uint exp_off[256];
 threadgroup uint w_pair[8];
@@ -13845,7 +13845,7 @@ threadgroup uint w_act[8];
 uint prev_b = 0u;
 uint count = 0u;
 if (tid < uint(E)) {
-  for (uint k = 0u; k < uint(NUM_BLOCKS); ++k) {
+  for (uint k = 0u; k < num_blocks; ++k) {
     const uint c_k = BLOCK_HIST[size_t(k) * 256u + size_t(tid)];
     if (k < b) prev_b += c_k;
     count += c_k;
