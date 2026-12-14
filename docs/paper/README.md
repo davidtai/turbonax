@@ -1,24 +1,36 @@
-# Int8 LLM inference on Apple M5 matrix units with the HINT8 and HINT4 formats
+# HINT8 and HINT4 on Apple M5 Ultra
 
-This research report on the prototype formats HINT8 (Hadamard int8) and HINT4 (Hadamard int4 with a lookup table), and
-on their kernels, is dated 2026-12-09. All dates and times are UTC. "We" are David Tai and collaborators at
-OpensourceWTF. The final build is CommunityServe plugin `inkling2_hint8` ccd23a9f with TurboNAX 48f8e17b on stock
-mlx-serve 3834a064. It served the HINT8 stack's Inkling sweep and concurrency results, and with our logits-dump commit
-8aab5325 added, its KLD. Appendix N lists every other build.
+**Weight storage, integer arithmetic and serving performance on Inkling 2 Mini and Qwen4-35B-A3B**
+
+David Tai and collaborators at OpensourceWTF · Updated December 13, 2026
+
+[Summary](#summary) · [Formats](#4-the-formats) · [Inkling 2 Mini](#5-results-on-inkling-2-mini) · [Qwen4](#6-results-on-qwen4-35b-a3b) · [Limitations](#7-what-is-still-open) · [Terms](#terms) · [References](#references)
 
 ## Summary
 
-In our measurements from 2026-11-28 to 2026-12-09, M5 Ultra matrix units ran int8 at twice the bf16 peak rate and 1.83
-times in an 8192³ GEMM; fp8 and fp4 gained nothing. HINT8, our int8 format, rotates both operands with a fixed Hadamard
-transform and keeps exact int32 sums, and HINT4 stores 4-bit codes that decode to its int8 values. At 16K prompt
-tokens, the HINT8 stack of Inkling 2 Mini prefilled 13,920 tok/s and decoded 235.8, against 7,370 and 244.2 for the
-release on our build of mlx-serve's builtin runner. These comparisons share the drafter model but cross its precision
-(8 against 4 bits), server builds and machines, and we have not split them between int8 and other changes (section 7).
-From 1K to 1M, the HINT8 stack's decode ranged from 13% lower to 34% higher, and most of its long-context gain comes
-from a newer server build and attention code. Our BF16 reference is the release on our build c959f2c9 of the builtin
-runner. Against it, the HINT8 stack's KLD was 0.003198, 1.21 times that of AFF8, the nearest 8-bit configuration on that
-build, which differs in more than trunk format. On Qwen4-35B-A3B, a HINT8 pack and a HINT4L pack (HINT4L experts, HINT8
-trunk) gave KLDs of 0.02463 and 0.03984, with no baseline Qwen4 pack scored beside them.
+An 8192³ matrix multiplication on M5 Ultra ran at 236.0 TOP/s with int8 operands and 128.9 TFLOP/s with
+bf16 operands. That 1.83× ratio measures the multiply itself. Serving a model also requires reading weights,
+preparing activations, choosing experts and maintaining attention and recurrent state. The cost of each step
+depends on how many rows share the same weights.
+
+We studied two ways to exploit this hardware. **HINT8** rotates inputs and weights into a common basis and
+represents them with signed 8-bit codes. **HINT4M, HINT4L and HINT4XL** store 4-bit indices and group selectors.
+Their lookup tables recover signed 8-bit values that the same integer matrix units can multiply.
+
+| Question | Observation | Scope |
+|---|---|---|
+| Did faster matrix multiplication translate into faster inference? | Inkling 2 Mini at 16K went from 7,370 to 13,920 prompt tokens/s. Greedy decode went from 244.2 to 235.8 tokens/s. | Two complete serving stacks with different builds, machines and draft precision. |
+| How much storage did the smaller experts save? | Qwen4 trunk and experts occupied 36.115 GB with HINT8 and 21.015 GB with HINT4L experts. The full shard totals were 78.842 and 63.365 GB. | Both packs stored the same 40.961 GB BF16 n-gram table. |
+| What happened to output distributions? | Mean Qwen4 KL divergence against the same BF16 reference was 0.02463 for HINT8 and 0.03984 for the HINT4L pack. | A December 8 teacher-forced evaluation. No equivalent HINT4M or HINT4XL result is available here. |
+| How did the later Qwen4 server scale? | At 64 concurrent requests, the default FP32 recurrent-state configuration delivered 1,846.0 aggregate output tokens/s. The optional BF16 state configuration delivered 2,038.7. | A later HINT4L serving sweep with DFlash2 and a 512-token workload. It did not compare weight formats. |
+
+The original measurement campaign ran November 28 through December 9. Sections 5 and 6 preserve its
+controls and raw tables. Section 6 also reports subsequent serving results from the linked engineering records.
+The original experiment timestamps are UTC. The appendices retain historical revision names and pack IDs
+so that the measurements can be traced to their builds. This revision reports existing runs.
+
+For implementation details, see the [format specifications](../README.md#the-formats),
+[kernel catalog](../kernels/README.md) and [mode reference](../kernels/modes.md).
 
 ## 1. Why int8 gained less than its peak rate before 2026
 
@@ -68,41 +80,57 @@ The fp4 ceiling is not an upper bound, because the fp4 GEMM exceeds it (Appendix
 
 </details>
 
-On M5, fp8 and fp4 gain no compute over bf16, so P6's point that fp8 matches int8's rate does not apply. The int8 rate
-helps prefill (the prompt pass), where thousands of rows share each weight. In single-stream decode, each weight serves
-at most 8 rows, so fewer bytes help there instead.
+In these two microbenchmarks, neither fp8 nor fp4 outperformed bf16. The int8 result is most relevant
+when many rows share a weight tile. During decode, even a large request batch can leave individual experts
+with only a few rows. The relevant quantity for a routed projection is the distribution of rows per expert.
 
 ## 3. The idea: rotate, then quantize each row or block once
 
-HINT8 multiplies both operands of a GEMM by the same fixed orthogonal transform along the summed axis K. The transform
-multiplies each position along K by a fixed sign, +1 or −1, chosen by a hash of its index. It then applies a
-Walsh-Hadamard transform to each block of h values, where h is 256 by default. The rotation keeps the dot product and
-spreads an outlier over its block. The matrix unit then multiplies int8 codes into int32 sums, and each row's f32
-scales apply once after each sum.
+For one activation row x and weight row w, apply the same orthogonal transform R along their shared feature
+axis. In real arithmetic, (xR)(wR)ᵀ = xwᵀ. We multiply each column by a fixed sign and apply a normalized
+Walsh–Hadamard transform to consecutive blocks, typically 256 elements each. This spreads a large coordinate
+across its block before rounding. The rotation preserves the dot product in exact arithmetic. Quantization
+and finite-precision transforms introduce error.
 
-Unlike QuaRot [Ashkboos2024], HINT8 rotates inside each GEMM's K axis, in those blocks, and folds nothing into the
-layers around it. HINT8 therefore rotates and quantizes each activation input at run time, and we have not measured that
-cost. Unlike SmoothQuant [Xiao2023], it moves no range from activations to weights. Unlike LLM.int8() [Dettmers2022], it
-keeps no fp16 outlier path, so in prefill the matrix unit multiplies every value as int8. Decode reads int8 or 4-bit
-weights against bf16 activations by default (Appendix D.5).
+The packer transforms weights offline. At inference, projections that share an input can reuse its transformed
+activation when their rotation, scale layout and precision agree. A small-batch kernel can keep the activation
+in floating point. An int8 kernel instead quantizes it and computes integer partials. For block scales, each
+partial uses that block's scale product before it joins the floating accumulator. Exact integer partials alone
+do not guarantee identical logits across different fold orders, activation dtypes or draft policies.
+
+This design operates within each projection. QuaRot rotates across layers [Ashkboos2024], SmoothQuant
+transfers range between activations and weights [Xiao2023], and LLM.int8() isolates outlier features on a
+higher-precision path [Dettmers2022]. Appendix D documents the transform, its implementation costs and
+the limits of the exactness tests.
 
 ## 4. The formats
 
-The linked pages give each format's exact numerics.
+Within a block, HINT4 uses a selector to choose one codebook row for a group of adjacent weights. Each
+weight's nibble then picks one of 16 signed values from that row. The decoded values share the block's
+floating scale. This lets a kernel unpack weights into integer tiles without multiplying by a separate floating
+scale for each small group.
 
-- [HINT8](../formats/hint8.md), named `I8-H256-B256F`, stores int8 codes with one f32 scale per 256-value block, at
-  8.125 bits per weight.
-- [HINT8-RF](../formats/hint8.md), named `I8-H<h>-RF`, has one f32 scale per row. The Inkling pack uses h = 256,
-  and h = 64 for the expert down projections.
-- [HINT4](../formats/hint4.md) is a family of 4-bit lookup-table formats. Its member HINT4L stores a 4-bit code per
-  weight, a 4-bit selector per 16 weights and one f32 scale per 256-value block, at 4.375 bits per weight. The
-  selector picks one of 16 table rows, and each row is a 16-level int8 codebook in units of the block scale.
+| Format | Layout ID | Selector | Bytes per 256 weights | Bits per weight |
+|---|---|---|---:|---:|
+| HINT8 | `I8-H256-B256F` | None | 256 codes + 4 scale = 260 | 8.125 |
+| HINT4M | `L4G32-H256-B256F` | 4 bits per 32 weights | 128 codes + 4 selectors + 4 scale = 136 | 4.250 |
+| HINT4L | `L4G16-H256-B256F` | 4 bits per 16 weights | 128 codes + 8 selectors + 4 scale = 140 | 4.375 |
+| HINT4XL | `L4G16M8-H256-B256F` | 8 bits per 16 weights | 128 codes + 16 selectors + 4 scale = 148 | 4.625 |
 
-HINT4's tables are fixed in the kernels. Each group's scale moves into its choice of table row, so a 256-value block
-needs one float multiply, and a decoded block is a HINT8 block. Prefill, and decode with the opt-in W8A8 GEMV, keep its
-sums exact in int32. The default decode GEMV multiplies the decoded weights by bf16 activations (W4A16). NF4, Q4_K and
-NVFP4 need a float multiply every 16 to 64 values [Dettmers2023; Kawrakow2023; NVIDIA-NVFP4-Blog]. QServe also
-dequantizes to int8, but it keeps per-group scales and narrows the int8 range to ±119 [Lin2025].
+The table counts tensor payloads for complete 256-weight blocks with f32 scales. It excludes alignment,
+shared lookup tables, unconverted tensors, runtime copies and KV state. HINT4M and HINT4L select among
+16 rows. HINT4XL has 256 rows. These are storage choices. Ranking their quality requires scoring all three
+with the same calibration and reference.
+
+**HINT8-RF** is the row-scaled HINT8 layout used in the Inkling study. One f32 scale covers a row of K
+weights, so its payload costs 8 + 32/K bits per weight. Its rotation width can differ from the scale width.
+The Inkling pack uses H256 and H64, including H64 on expert down projections. The reported 6.5 bits per
+weight is an average for a mixed pack.
+
+Throughout the paper, **HINT4** names the family. A Qwen4 result labeled **HINT4L** identifies the
+routed expert format. The trunk uses HINT8. Suffixes such as GPTQ-RP identify pack recipes. They are
+not additional HINT4 formats. The [HINT4 specification](../formats/hint4.md#names) maps legacy IDs to
+these names. The [HINT8 specification](../formats/hint8.md) defines the scales and rounding.
 
 ## 5. Results on Inkling 2 Mini
 
@@ -270,41 +298,139 @@ The earlier HINT8 build's decode text differs from the final build's.
 
 ## 6. Results on Qwen4-35B-A3B
 
-We quantized Qwen4-35B-A3B from BF16 into a HINT8 pack (78.8 GB) and a HINT4L pack (63.4 GB), which holds HINT4L
-experts and a HINT8 trunk. Both include a 41.0 GB BF16 n-gram (engram) table, an embedding table looked up by token
-n-grams, left unquantized. Without that table, the MTP head and the vision tower, the weights are 36.1 and 21.0 GB.
+### 6.1 Storage and quality
 
-HINT8 gave a KLD of 0.02463 ± 0.00059 against BF16, and HINT4L 0.03984 ± 0.00089 (Table 9).
+The December 8 comparison used two packs derived from the BF16 checkpoint. Both retain the same
+40.961 GB BF16 n-gram table. The HINT4L pack uses GPTQ for the routed experts and HINT8 for the trunk.
+Appendix M.1 breaks down the remaining tensors.
 
-<details>
-<summary>Table 9: Qwen4 KLD</summary>
+**Table 9.** Storage in decimal GB and teacher-forced quality against the BF16 plugin reference.
+The quality rows are the D2 arms of Table M2. The harness scored 294,876 positions in 36 WikiText-2
+windows of 8,192 tokens. Uncertainty is the standard error across windows.
 
-Table 9. KLD against BF16, measured by us on box 1, 2026-12-08, by the YAQA paper's method over 36 windows of 8,192
-tokens of Wikitext-2 (Appendix M). ± is the per-window SE.
+| Pack | Trunk and experts | All shards | Mean KLD ± SE | Same top token | PPL change |
+|---|---:|---:|---:|---:|---:|
+| HINT8 | 36.115 | 78.842 | 0.024627 ± 0.000593 | 93.703% | −0.0828% |
+| HINT4L experts, HINT8 trunk | 21.015 | 63.365 | 0.039835 ± 0.000891 | 92.110% | −0.0127% |
 
-| Pack | Mean KLD ± SE | Same top token | PPL change |
+The trunk-and-expert payload shrank by 15.100 GB, or 41.8%. Across all shards the reduction was 15.477 GB,
+or 19.6%. The fixed n-gram table accounts for much of that difference in percentages. The MTP heads also
+differ in size. These totals describe stored tensors. Peak serving memory additionally depends on cache
+capacity, temporary activations, resident copies and the drafter.
+
+The HINT4L pack had 0.015208 higher mean KLD and 1.593 percentage points lower top-token agreement.
+Those are differences between complete packs. They do not isolate the effect of selector width, calibration
+or rounding. The small negative perplexity changes do not establish a quality improvement. A distribution can
+assign slightly more probability to the observed tokens while moving farther from the reference distribution.
+
+The BF16 reference repeated byte for byte on all 36 windows. The harness did not require the same check
+for every pack arm. This study does not measure speculative acceptance, generated-code accuracy or the
+quality of the later serving builds. Use paired windows with identical reference logits for a new comparison.
+Changing reference precision starts a separate series. Do not subtract a BF16-to-FP32 discrepancy from a
+pack's KL score.
+
+### 6.2 Single-request performance
+
+The original December 9 sweep used CommunityServe `dbfae7dc`, TurboNAX `02655a3e` and DFlash2.
+At 16K, greedy generation averaged 19,400 prompt tokens/s and 281.9 decode tokens/s. Card sampling gave
+19,390 and 236.1 respectively. Both peaked at 90.6 GB including the n-gram table. The four greedy trials
+produced two texts. Appendix M.3 preserves that sweep and its limitations.
+
+Later serving work used a three-prompt 16K test on an 80-core M5 Ultra. The following comparisons come
+from [CommunityServe #117](https://github.com/CommunityServe/plugins/pull/117) and
+[TurboNAX #19](https://github.com/davidtai/turbonax/pull/19). The bundle changed hyper-connection
+parallelism, command-buffer limits, the small-M Q2 head and packed attention selection.
+
+**Table 9a.** Single-request decode tokens/s. Differences use the displayed rates.
+
+| 16K prompt | Control | Updated | Difference |
 |---|---:|---:|---:|
-| HINT8 | 0.02463 ± 0.00059 | 93.70% | −0.0828% |
-| HINT4L (HINT4L-GPTQ-RP) | 0.03984 ± 0.00089 | 92.11% | −0.0127% |
+| p01 | 260.3 | 271.3 | +11.0 |
+| p14 | 219.3 | 231.5 | +12.2 |
+| p21 | 290.2 | 295.2 | +5.0 |
+| Unweighted mean | 256.6 | 266.0 | +9.4 |
 
-</details>
+The mean gain was 3.7%. The spread between prompts was larger than the improvement on any one prompt.
+The report records matching greedy output for p01 (hash prefix `735a45b71bf7ddc2`). The bundle does
+not identify a separate effect for each switch. Comparing this mean to the earlier 281.9 tokens/s would mix
+different prompt sets and builds.
 
-No other 8-bit pack was scored by this method, so HINT8's 0.02463 cannot yet be split between the format and the model.
-We expected a lower KLD from an 8-bit format, with 93.70% same top token, but we have no 8-bit baseline on this method
-and have not traced the source. HINT4L adds 0.015 to it, so much of the KLD comes from the path that both packs share.
-Tables 7 and 9 use different methods, so their values do not compare.
+### 6.3 Concurrent requests and wall time
 
-A HINT4L sweep ran on box 2 on 2026-12-09, on a Qwen4 plugin build before its last one, with the pack's DFlash2 drafter.
-At 16K greedy it prefilled 19,400 tok/s and decoded 281.9 tok/s, at a peak of 90.6 GB that includes the n-gram table
-(Table M4). No other pack ran beside it, so these numbers show that the pack runs, not that it is faster.
+[CommunityServe #116](https://github.com/CommunityServe/plugins/pull/116) reports a separate 512-token
+concurrency sweep on an 80-core M5 Ultra with 512 GB of memory, using the HINT4L pack identified as
+`HINT4L-GPTQ-RP-T8G`, DFlash2 and [TurboNAX #18](https://github.com/davidtai/turbonax/pull/18).
+This serving record is distinct from the December 8 quality arms. B is concurrent requests. The FP32 and
+BF16 columns refer to GDN recurrent state precision. Both columns use HINT4L expert weights.
+
+**Table 9b.** Aggregate output tokens per second over wall time. A dash means no result was reported
+for that combination. The rates include startup of the requests and are distinct from steady decode.
+
+| B | FP32 state, default | BF16 state, opt-in |
+|---:|---:|---:|
+| 1 | 273.6 | — |
+| 16 | 958.1 | — |
+| 32 | 1,424.9 | — |
+| 64 | 1,846.0 | 2,038.7 |
+| 128 | 2,027.7 | 2,393.8 |
+| 256 | — | 2,848.6 |
+
+At B=256 the run generated 131,072 tokens in 46.01 seconds with a verification width of two.
+The reported 95th-percentile time to first token was 2.35 seconds. Steady decode reached 3,098 tokens/s.
+The 2,848.6 tokens/s figure includes more of the request lifetime and is the appropriate one for batch
+completion. The 256-request row has no matched FP32-state result in this record.
+
+At B=64 the same report gives a time-to-first-token change from 7.45 to 0.456 seconds with grouped
+prefill. It does not specify the percentile for that comparison. Treat it as a reported latency observation,
+separate from the B=256 percentile. The release combined batching, expert scheduling and wider dispatch
+limits. Repeatability within each state precision does not prove identical outputs between precisions.
+
+### 6.4 A matched kernel change
+
+A smaller experiment helps separate a kernel change from a format change.
+[TurboNAX #13](https://github.com/davidtai/turbonax/pull/13) combined the shared expert's down projection
+with the routed DET5 result while retaining the BF16 rounding point. The comparison held HINT4L weights
+fixed. Mean greedy prefill across three prompts moved from 19,361 to 19,478 tokens/s and decode from
+265.28 to 266.58 tokens/s.
+
+**Table 9c.** Elapsed seconds from first client submission to final completion for 16 lanes.
+The two follow-up pairs used the same cooldown and reversed execution order.
+
+| Comparison | Control | Fused | Time saved |
+|---|---:|---:|---:|
+| Initial | 27.205 | 27.077 | 128 ms |
+| Follow-up 1 | 27.20731 | 27.01709 | 190 ms |
+| Follow-up 2 | 27.16072 | 27.04467 | 116 ms |
+
+The follow-up runs had matching ordered outputs and 7,552 active decode tokens. Their mean saving was
+153 ms, about 0.56% of control wall time. Two pairs give limited evidence about run-to-run variation.
+The public PR reports the rounded savings. The extra digits above come from the paired timing records.
+This workload differs from Table 9b. Its wall times cannot be reconstructed from the 512-token sweep.
+
+### 6.5 What changed in the implementation
+
+Batched prefill lets a server process multiple prompts together. During decode, sorting by expert can let
+several rows reuse a weight tile. A wide batch does not guarantee that any one expert receives enough
+rows to fill a tile. In a top-8 layer with 256 experts, 16 tokens generate 128 assignments. Even if every
+assignment hits a different expert, half the experts receive no work. Measure the histogram before choosing
+the projection kernel.
+
+The newer [direct int8 path](../kernels/modes.md#following-one-direct-int8-call) decodes HINT4L weights
+inside the projections. It still materializes activated bf16 rows before rotation and quantization. It was
+an opt-in path in the [recorded preset](https://github.com/CommunityServe/plugins/blob/50a49b30d87da055e436ea8ce766fd8acd005ed8/plugins/qwen4_hint8/qwen4_hint4l.env).
+The table above cannot be attributed to this path. The subsequent [MODE 18 repair](https://github.com/davidtai/turbonax/pull/20)
+fixed a compilation failure. It supplied no new serving measurement.
 
 ## 7. What is still open
 
-Six main gaps remain. The KLD skips decode, and EvalPlus ran once on an earlier build. The gains are not split
-between int8 and the other changes, because the comparisons cross drafters, server builds and machines. The exact
-preset, the control on the same server build, has no KLD and no concurrency run in our records. The release on a newer
-build differs from our reference, and no baseline Qwen4 pack was measured. Only two models have results. Table 10 names
-what closes each gap.
+The strongest evidence here concerns storage, measured kernel rates and specific serving configurations.
+A controlled ranking of HINT4M, HINT4L and HINT4XL still needs a shared model, calibration corpus,
+reference, sampling policy, memory configuration and serving build. Compare client completion time as well
+as steady decode. Report the number of output tokens and accepted drafts per round. A different output
+length or acceptance rate can change elapsed time even if each kernel takes the same time.
+
+Table 10 summarizes the remaining gaps in the original model comparisons. The newer Qwen4 serving runs
+add concurrency data but do not supply a matched HINT8 versus HINT4L quality-and-speed study.
 
 <details>
 <summary>Table 10: the main gaps and what closes each</summary>
@@ -317,7 +443,7 @@ Table 10. The main gaps.
 | The gains are not split between int8 and other changes, and the comparisons cross drafters, server builds and machines. | Both stacks on one build, machine and drafter; A/Bs of each int8 path. |
 | The exact preset, the control on the same server build, has no KLD and no concurrency run in our records. | Both, with records kept. |
 | The release on a newer build differs from our reference by KLD 0.0022. | A KLD of each runner change. |
-| No other Qwen4 pack ran beside the HINT4L sweep or the KLD. | A baseline pack in both. |
+| The HINT4L serving sweep lacks a matched HINT8 run. | Run both packs under the same serving protocol. |
 | Only two models have results. | Runs on more models. |
 
 </details>
@@ -365,7 +491,9 @@ Table 10a. Smaller gaps and what closes each.
 | GPTQ, YAQA | Rounding methods that feed each weight's rounding error forward through a Hessian; YAQA adds an output-side factor. |
 | h | The rotation block size: the Walsh-Hadamard transform runs on blocks of h values along K. |
 | HINT4 | Our 4-bit weight format family: 4-bit codes that a table decodes to int8 values in HINT8's units (section 4). Its members are HINT4M, HINT4L and HINT4XL. |
-| HINT4L | The HINT4 member with a 4-bit selector per 16 weights, at 4.375 bits per weight. In the Qwen4 results, HINT4L also labels the Qwen4 pack we measured, HINT4L-GPTQ-RP: the round-to-nearest-trunk build of Qwen4-35B-A3B-HINT4L, with HINT4L experts by GPTQ on RedPajama calibration and a HINT8 trunk. |
+| HINT4M | Four selector bits per 32 weights, 16 codebook rows and 4.250 bits per weight with B256F scaling. |
+| HINT4L | Four selector bits per 16 weights, 16 codebook rows and 4.375 bits per weight. In Qwen4 pack labels this describes the routed experts. |
+| HINT8 | Hadamard int8. A B256F block occupies 8.125 bits per weight including its scale. |
 | HINT4XL | The HINT4 member with an 8-bit selector per 16 weights into a 256-row table, at 4.625 bits per weight (Appendix D.5). |
 | HINT8-RF | HINT8 with one f32 scale per row, `I8-H<h>-RF`. The published Inkling pack calls it HINT8v0. |
 | HINT8 · 6.5bpw, the HINT8 stack | Our Inkling configuration: the `hint8-rf` pack, converted offline and stored on disk, on the int8 preset of `inkling2_hint8`. |
@@ -807,21 +935,20 @@ MacBook M1 Pro CPU [Liu2025 Table 6].
 
 ### D.5 HINT4 layouts, run paths, earlier 4-bit work and the 128-value block form
 
-HINT4 stores each weight as a 4-bit code that a table turns into an int8 value in HINT8's units. In HINT4L, the
-form of our Qwen4-35B-A3B packs and the quantizer's default, a 4-bit selector per 16 weights picks one of 16 table rows
-[HK-QUANT:692-705,1940-1944] (see [HINT4](../formats/hint4.md)). A weight costs 4.375 bits, 54% of HINT8's 8.125
-(derived). Prefill decodes the codes into int8 tiles; decode reads the 4-bit codes [QW4-MOE:580-760]. The Inkling test
-case does not use HINT4, so section 5 tests only the HINT8 side of the design, in its row-scale form.
+The [format specification](../formats/hint4.md#names) defines HINT4M, HINT4L and HINT4XL. All use
+16 possible codes per weight. A group selector chooses the table row. Each group contains 32 weights in
+HINT4M or 16 in HINT4L and HINT4XL. HINT4XL widens the selector from four to eight bits.
+Historical source names such as `hint4l-g32` and `hint4l-g16-m8` correspond to HINT4M and HINT4XL.
+The public names leave the stored IDs intact.
 
-A HINT4L weight costs 4 + 4/16 + 32/256 = 4.375 bits, against 8.125 for HINT8 [HK-QUANT:692-705]. HINT4XL
-(`hint4l-g16-m8`) has a 256-row table and an 8-bit selector per 16 weights, for 4.625 bits [HK-QUANT:697-698; HK-LUT].
-Of the six Qwen4-35B-A3B HINT4 pack folders on our two boxes, five are HINT4L and one is HINT4XL (pack markers read
-2026-12-06). No per-group float scale multiply and no zero-point subtraction happen inside a 256-value
-block [PROTO-BLOCKLUT:1052-1087].
+For group size g and selector width s, a full B256F block costs 4 + s/g + 32/256 bits per weight.
+Thus HINT4L uses 4.375/8.125 = 53.85% of the HINT8 block payload. This ratio applies only to the
+converted tensors. Section 6.1 gives the measured pack sizes. Inkling 2 Mini uses no HINT4 weights.
 
 Every HINT4XL table value lies in [−127, 127] (we checked all 4,096 entries of `HINT4_LUT_G16_M8` in [HK-LUT]).
 
-The plugin runs HINT4 experts two ways [QW4-MOE:580-760]:
+The December 9 plugin evaluated HINT4 experts in two ways [QW4-MOE:580-760]. The thresholds below
+describe that historical build. For current variants see the [HINT4 kernel guide](../kernels/hint4-moe.md).
 
 - With more than 16 rows (prefill and large verify steps), the kernel decodes codes through the table into int8 tiles
   and runs the int8 matrix-unit GEMM on the same quantized activations as HINT8 [QW4-MOE:655-670]. From 4,096 rows (the
@@ -1860,9 +1987,9 @@ stays an opt-in research option. This conclusion rests on this one test at 2,048
 
 ## Appendix N. Builds and code references
 
-Table N1. The build behind each result. CommunityServe is `github.com/CommunityServe/plugins`, TurboNAX is
-`github.com/davidtai/turbonax` and mlx-serve is `github.com/ddalcu/mlx-serve`. Some commits may be on branches that are
-not public yet.
+Table N1 records the original study. The later serving results in sections 6.2–6.4 cite the individual
+pull requests beside their tables. They were produced on different revisions. Some historical reference
+commits and timing logs are private, so the report distinguishes published summaries from raw measurements.
 
 | Result | Builds |
 |---|---|
