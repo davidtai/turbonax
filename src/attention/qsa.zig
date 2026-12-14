@@ -2927,15 +2927,35 @@ pub fn qsaSelectTopBlocksBatch(
     const ssh = mlx.getShape(scores);
     const b_cnt: c_int = @intCast(lanes.len);
     const w_max = ssh[1];
-    const nb_max = ssh[2];
-    if (ssh[0] != b_cnt or w_max < 1 or nb_max < 1) return error.InvalidShape;
+    const nb_max_in = ssh[2];
+    if (ssh[0] != b_cnt or w_max < 1 or nb_max_in < 1) return error.InvalidShape;
     const sc_dt = mlx.mlx_array_dtype(scores);
     if (sc_dt != .float32 and sc_dt != .float16) return error.InvalidShape;
+
+    // MLX binds inputs with < 8 total elements in Metal `constant` address space,
+    // which conflicts with QSA_SELECT_BATCH's `const device vec<T, 4>*` vectorized loads.
+    // Pad axis 2 to 8 only in the degenerate `b_cnt * w_max * nb_max < 8` case.
+    var scores_pad: mlx.mlx_array = .{ .ctx = null };
+    defer if (scores_pad.ctx != null) {
+        _ = mlx.mlx_array_free(scores_pad);
+    };
+    const need_sc_pad: bool = (@as(i64, b_cnt) * @as(i64, w_max) * @as(i64, nb_max_in)) < 8;
+    const nb_max: c_int = if (need_sc_pad) 8 else nb_max_in;
+    if (need_sc_pad) {
+        const zpad = try emptyZeros(&[_]c_int{ b_cnt, w_max, nb_max - nb_max_in }, sc_dt, s);
+        defer _ = mlx.mlx_array_free(zpad);
+        const pair = [_]mlx.mlx_array{ scores, zpad };
+        const pv = mlx.mlx_vector_array_new_data(&pair, 2);
+        defer _ = mlx.mlx_vector_array_free(pv);
+        scores_pad = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&scores_pad, pv, 2, s));
+    }
+    const scores_use: mlx.mlx_array = if (need_sc_pad) scores_pad else scores;
 
     var max_lane_nb: c_int = 1;
     var meta_vals: [256 * 4]i32 = @splat(0);
     for (lanes, 0..) |l, i| {
-        if (l.n_q < 1 or l.n_q > w_max or l.nb < 1 or l.nb > nb_max) return error.InvalidShape;
+        if (l.n_q < 1 or l.n_q > w_max or l.nb < 1 or l.nb > nb_max_in) return error.InvalidShape;
         if (l.row_off < 0 or l.row_off + l.n_q > m_tot) return error.InvalidShape;
         max_lane_nb = @max(max_lane_nb, l.nb);
         meta_vals[i * 4 + 0] = l.row_off;
@@ -3022,7 +3042,7 @@ pub fn qsaSelectTopBlocksBatch(
     };
     _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
 
-    const ins = [_]mlx.mlx_array{ scores, params_arr, meta_arr };
+    const ins = [_]mlx.mlx_array{ scores_use, params_arr, meta_arr };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
