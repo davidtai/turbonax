@@ -24,9 +24,11 @@ Two Python environments run the steps:
     --src /path/to/Qwen4-35B-A3B --dst /path/to/pack --hessians /path/to/h1-out/h1 [--pack-name NAME]
 
 # 3. N-gram table (quantizer venv). First download OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL into
-#    /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL, in the same folder as the new pack.
+#    /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL, in the same folder as the new pack. assemble refuses a table whose
+#    ple_ngram_table.json has another sha256, before it writes anything.
 <quantizer-venv>/bin/python -I tools/quantize/quantize_ple_ngram.py assemble \
-    --pack /path/to/pack --table /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL --dst /path/to/pack-TL4XL
+    --pack /path/to/pack --table /path/to/Qwen4-35B-A3B-NGRAM-HINT4XL --dst /path/to/pack-TL4XL \
+    --expect-sha256 9b7ea42dedaa7b30a76674a8b96e6af682c6f7402ec679da470f0727c775e7df
 ```
 
 ### Inputs
@@ -266,7 +268,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 
 | Command | What it checks |
 |---|---|
-| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusals (no Hessians, `--workers` with `--gpu`); the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`, needs MLX Metal) |
+| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusals (no Hessians, `--workers` with `--gpu`); the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`, needs MLX Metal); `assemble --expect-sha256` on a tiny table (`ngram-sha`) |
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |

@@ -41,8 +41,10 @@ Subcommands (box only; CPU):
                                                    (hard links), their index, and ple_ngram_table.json (format, rows,
                                                    files); prints the manifest's sha256
     assemble --pack PACK --table TABLEDIR --dst NEW  NEW = PACK without the table: config.json names TABLEDIR's repo, its
-                                                   directory name and the manifest's sha256 (ple_ngram_table), and its
-                                                   format (ple_ngram_quant); the plugin finds the table next to NEW
+             [--expect-sha256 SHA]                 directory name and the manifest's sha256 (ple_ngram_table), and its
+                                                   format (ple_ngram_quant); the plugin finds the table next to NEW.
+                                                   --expect-sha256: a manifest with another sha256 is refused, and
+                                                   nothing is written
 """
 
 from __future__ import annotations
@@ -823,12 +825,19 @@ def cmd_assemble(args) -> int:
         raise SystemExit(f"STOP {dst} exists")
     if (args.artifact is None) == (args.table is None):
         raise SystemExit("STOP assemble takes one of --artifact (the table in the pack) and --table (the table beside it)")
+    expect = args.expect_sha256
+    if expect is not None and args.table is None:
+        raise SystemExit(f"STOP --expect-sha256 checks the {TABLE_MANIFEST} of --table; --artifact has no manifest")
     if args.table is not None:
         raw = (args.table / TABLE_MANIFEST).read_bytes()
+        got = hashlib.sha256(raw).hexdigest()
+        if expect is not None and got != expect.strip().lower():
+            raise SystemExit(f"STOP {args.table / TABLE_MANIFEST} sha256 {got}, --expect-sha256 {expect}: refused "
+                             f"(not the expected table); nothing written")
         manifest = json.loads(raw)
         marker = manifest["format"]
         art_idx = json.loads((args.table / "model.safetensors.index.json").read_text())["weight_map"]
-        ext = {"repo": manifest["repo"], "dir": args.table.name, "sha256": hashlib.sha256(raw).hexdigest()}
+        ext = {"repo": manifest["repo"], "dir": args.table.name, "sha256": got}
         art = None
     else:
         art = args.artifact
@@ -944,6 +953,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pack", type=Path, required=True)
     p.add_argument("--artifact", type=Path)
     p.add_argument("--table", type=Path)
+    p.add_argument("--expect-sha256", default=None,
+                   help=f"with --table: the sha256 the table's {TABLE_MANIFEST} must have; any other is refused before "
+                        "anything is written")
     p.add_argument("--dst", type=Path, required=True)
     p = sub.add_parser("table")
     p.add_argument("--artifact", type=Path, required=True)

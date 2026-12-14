@@ -25,6 +25,10 @@ through the tool's own owner, then compares them field by field to RECIPE below.
   ngram            quantize_ple_ngram.py convert with only --src and --out resolves to the published table's
                    settings (--gram balanced, --format hint4xl: L4G16M8-B128F on the g16-m8-v1 table, checked by
                    fmt_of against hint_spec's sha256); the recipe's assemble command parses with the table beside it
+                   and the published manifest's --expect-sha256
+  ngram-sha        assemble --table on a tiny pack and table (ngram_table): a wrong --expect-sha256 is refused and
+                   writes nothing; --expect-sha256 with --artifact (no manifest) is refused and writes nothing; the
+                   right sha256 assembles and records it in config.json's ple_ngram_table
 
 R0's argv below is copied from its records (collect.watchdog.json, build.watchdog.json; standard-recipe/r0-records),
 with the box paths replaced by placeholders. No placeholder path is read: the collect, quantize, hessians and ngram
@@ -172,7 +176,9 @@ R0_QUANTIZE = ["--src", SRC, "--dst", DST, "--trunk-format", "hint8", "--expert-
                "--rtn-without-hessian", "mtp", "--verify", "--hessians", HESSIANS, "--pack-name", "HINT4L-QA-R0"]
 
 BARE_NGRAM_CONVERT = ["convert", "--src", SRC, "--out", ARTIFACT]
-RECIPE_NGRAM_ASSEMBLE = ["assemble", "--pack", DST, "--table", TABLE, "--dst", DST + "-TL4XL"]
+TABLE_SHA256 = "9b7ea42dedaa7b30a76674a8b96e6af682c6f7402ec679da470f0727c775e7df"  # the published ple_ngram_table.json
+RECIPE_NGRAM_ASSEMBLE = ["assemble", "--pack", DST, "--table", TABLE, "--dst", DST + "-TL4XL",
+                         "--expect-sha256", TABLE_SHA256]
 
 
 def case(name, ok, detail):
@@ -419,10 +425,71 @@ def ngram():
     lut_ok = fmt.lut_sha256 == hint_spec.LUT_TABLE_SHA256
     asm = ap.parse_args(RECIPE_NGRAM_ASSEMBLE)
     asm_ok = (asm.cmd == "assemble" and asm.table == Path(TABLE) and asm.artifact is None
-              and asm.pack == Path(DST) and asm.dst == Path(DST + "-TL4XL"))
+              and asm.pack == Path(DST) and asm.dst == Path(DST + "-TL4XL") and asm.expect_sha256 == TABLE_SHA256)
     case("ngram", not bad and lut_ok and asm_ok,
          f"bare convert: {bad or 'the published table settings'}; table sha256 is {hint_spec.LUT_ID}'s {lut_ok}; "
-         f"assemble --table parses (no --artifact) {asm_ok}")
+         f"assemble --table parses (no --artifact) with the published manifest's --expect-sha256 {asm_ok}")
+
+
+def ngram_table(root):
+    """A tiny pack and n-gram table under root, in the forms assemble reads: the pack has one trunk tensor and one PLE
+    n-gram shard (in its own file), the table that shard as HINT4XL rows with its index and ple_ngram_table.json.
+    Returns (pack, table, the manifest's sha256, the n-gram tensor's name)."""
+    import hashlib
+    import json
+
+    import quantize_ple_ngram as qn
+
+    pack, table = root / "pack", root / "Qwen4-NGRAM-TEST"
+    pack.mkdir()
+    table.mkdir()
+    ng = "model.language_model.layers.2" + qn.SHARD_MARK + "0"
+    trunk = "model.language_model.layers.0.self_attn.q_proj.weight"
+    qn.write_safetensors(pack / "model-00001-of-00002.safetensors", [(trunk, "BF16", [2, 4], bytes(16))])
+    qn.write_safetensors(pack / "model-00002-of-00002.safetensors", [(ng, "BF16", [3, 128], bytes(3 * 128 * 2))])
+    (pack / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {}, "weight_map": {trunk: "model-00001-of-00002.safetensors", ng: "model-00002-of-00002.safetensors"}}))
+    (pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    tfile = "model-ple-ngram-hint4xl-00001-of-00001.safetensors"
+    qn.write_safetensors(table / tfile, [(ng, "U8", [3, 76], bytes(3 * 76))])
+    (table / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {ng: tfile}}))
+    manifest = {"repo": "test/ngram", "format": {"format": "L4G16M8-B128F", "row_bytes": 76}, "rows": 3, "shards": 1,
+                "files_sha256": {tfile: "0" * 64}, "total_size": 3 * 76}
+    raw = json.dumps(manifest, indent=1).encode()
+    (table / qn.TABLE_MANIFEST).write_bytes(raw)
+    return pack, table, hashlib.sha256(raw).hexdigest(), ng
+
+
+def ngram_sha():
+    import json
+    import tempfile
+
+    import quantize_ple_ngram as qn
+
+    def stop(argv):
+        try:
+            qn.main(argv)
+        except SystemExit as e:
+            return "--expect-sha256" in str(e), str(e)[:200]
+        return False, "no error"
+
+    with tempfile.TemporaryDirectory(prefix="standard_recipe_ngram_") as td:
+        root = Path(td)
+        pack, table, sha, ng = ngram_table(root)
+        wrong, right, art = root / "pack-wrong", root / "pack-right", root / "pack-artifact"
+        base = ["assemble", "--pack", str(pack), "--table", str(table)]
+        r1, m1 = stop(base + ["--dst", str(wrong), "--expect-sha256", "0" * 64])
+        nothing = not wrong.exists()
+        r2, m2 = stop(["assemble", "--pack", str(pack), "--artifact", str(table), "--dst", str(art),
+                       "--expect-sha256", sha])
+        nothing2 = not art.exists()
+        rc = qn.main(base + ["--dst", str(right), "--expect-sha256", sha])
+        ext = json.loads((right / "config.json").read_text()).get("ple_ngram_table") or {}
+        wm = json.loads((right / "model.safetensors.index.json").read_text())["weight_map"]
+        ok_right = rc == 0 and ext.get("sha256") == sha and ext.get("dir") == table.name and ng not in wm
+    case("ngram-sha", r1 and nothing and r2 and nothing2 and ok_right,
+         f"a wrong --expect-sha256 refused {r1} ({m1}), nothing written {nothing}; with --artifact refused {r2}, "
+         f"nothing written {nothing2}; the right sha256 assembles and records it {ok_right}")
 
 
 def workers():
@@ -439,7 +506,7 @@ def workers():
 
 
 CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "workers": workers, "build": build,
-         "rtn-record": rtn_record, "ngram": ngram}
+         "rtn-record": rtn_record, "ngram": ngram, "ngram-sha": ngram_sha}
 
 
 def main(a):
