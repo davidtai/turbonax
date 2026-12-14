@@ -4,6 +4,7 @@
 //!   3. `tnx_gdn_wy_par_pass2a/2b/2c`: exact `G = 8` segment-parallel scan (`DV_SPLIT = 2`) when `n_chunks >= 32 and n_chunks % 8 == 0`.
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const host = @import("../host.zig");
@@ -223,57 +224,27 @@ fn buildKernel(
 }
 
 fn wyPrepNaxEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_PREP_NAX")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-    }
-    return true;
+    return dispatch_env.flag("TNX_GDN_WY_PREP_NAX", true);
 }
 
 pub fn wyFastEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_FAST")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_FAST", false);
 }
 
 pub fn wyV3Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V3")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V3", false);
 }
 
 pub fn wyV4Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V4")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V4", false);
 }
 
 pub fn wyV5Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V5")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V5", false);
 }
 
 pub fn wyV6Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V6")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V6", false);
 }
 
 fn wyFastOrVariantEnabled() bool {
@@ -281,94 +252,44 @@ fn wyFastOrVariantEnabled() bool {
 }
 
 pub fn wyGqaPairEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_GQA_PAIR")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_GQA_PAIR", false);
 }
 
 pub fn wyDv8SmemEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_DV8_SMEM")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_DV8_SMEM", false);
 }
 
 pub fn wyV6Vconv4Enabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_V6_VCONV4")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_V6_VCONV4", false);
 }
 
 pub fn wyP1SmemQkEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_P1_SMEM_QK")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_P1_SMEM_QK", false);
 }
 
 pub fn wyP2RegUEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_P2_REG_U")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_P2_REG_U", false);
 }
 
 pub fn qkChunkEnabled() bool {
-    if (std.c.getenv("TNX_GDN_QK_CHUNK")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_QK_CHUNK", false);
 }
 
 pub fn wyTailEnabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_GDN_WY_TAIL")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("MLX_SERVE_QWEN4_GDN_WY_TAIL", false);
 }
 
 pub fn fuseNgqV2Enabled() bool {
-    if (std.c.getenv("TNX_GDN_FUSE_NGQ_V2")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_FUSE_NGQ_V2", false);
 }
 
 pub fn wyStep2NaxEnabled() bool {
-    if (std.c.getenv("TNX_GDN_WY_STEP2_NAX")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_WY_STEP2_NAX", false);
 }
 
 /// Decouples Pass 1 FP32 `a + dt_bias` + exact `exp`/`log` behind `TNX_GDN_P1_F32=1` (default `0`).
 fn wyP1F32Enabled() bool {
-    if (std.c.getenv("TNX_GDN_P1_F32")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_P1_F32", false);
 }
 
 /// Returns the GDN chunked state feedback split mode (`TNX_GDN_WY_H_SPLIT2`: 0=off, 1=H_hi+H_lo+exact_exp, 2=+vn_dec_hi+lo, 3=vn_dec_hi+lo+exact_exp).
@@ -383,12 +304,7 @@ pub fn wyHSplit2Mode() c_int {
 }
 
 fn parAnyEnabled() bool {
-    if (std.c.getenv("TNX_GDN_PAR_ANY")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_GDN_PAR_ANY", false);
 }
 
 fn getPrepKernelMode(fast: bool, v3: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
@@ -425,12 +341,6 @@ fn getPrepKernelMode(fast: bool, v3: bool, v5: bool, v6: bool) !mlx.mlx_fast_met
     );
     slot.* = k;
     return k;
-}
-
-fn getPrepKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getPrepKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), v5, v6);
 }
 
 fn getPrepPreworkKernelModeOpt(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, p1_smem_qk: bool, wy_hsplit2: bool) !mlx.mlx_fast_metal_kernel {
@@ -535,16 +445,6 @@ fn getPrepPreworkKernelModeOpt(fast: bool, v3: bool, v4: bool, v5: bool, v6: boo
     return k;
 }
 
-fn getPrepPreworkKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool) !mlx.mlx_fast_metal_kernel {
-    return getPrepPreworkKernelModeOpt(fast, v3, v4, v5, v6, wyP1SmemQkEnabled(), wyP1F32Enabled());
-}
-
-fn getPrepPreworkKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getPrepPreworkKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6);
-}
-
 fn getStateOutKernelModeOptSplit(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool, p2_reg_u: bool, h_split2: c_int) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
@@ -639,20 +539,6 @@ fn getStateOutKernelModeOptSplit(fast: bool, v3: bool, v4: bool, v5: bool, v6: b
     return k;
 }
 
-fn getStateOutKernelModeOpt(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool, p2_reg_u: bool) !mlx.mlx_fast_metal_kernel {
-    return getStateOutKernelModeOptSplit(fast, v3, v4, v5, v6, gqa_pair, dv8_smem, p2_reg_u, 0);
-}
-
-fn getStateOutKernelMode(fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool) !mlx.mlx_fast_metal_kernel {
-    return getStateOutKernelModeOpt(fast, v3, v4, v5, v6, gqa_pair, dv8_smem, false);
-}
-
-fn getStateOutKernel() !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getStateOutKernelMode(wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false, false);
-}
-
 fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
@@ -669,10 +555,6 @@ fn getStateOutQuantKernelMode(v2: bool) !mlx.mlx_fast_metal_kernel {
     );
     slot.* = k;
     return k;
-}
-
-fn getStateOutQuantKernel() !mlx.mlx_fast_metal_kernel {
-    return getStateOutQuantKernelMode(fuseNgqV2Enabled());
 }
 
 fn getParPass2aKernelMode(par_g2: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
@@ -700,10 +582,6 @@ fn getParPass2aKernelMode(par_g2: bool, v5: bool) !mlx.mlx_fast_metal_kernel {
     );
     slot.* = k;
     return k;
-}
-
-fn getParPass2aKernel() !mlx.mlx_fast_metal_kernel {
-    return getParPass2aKernelMode(false, wyV5Enabled() or wyV6Enabled());
 }
 
 fn getParPass2bKernel() !mlx.mlx_fast_metal_kernel {
@@ -855,16 +733,6 @@ fn getParPass2cKernelModeOpt(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, 
     return k;
 }
 
-fn getParPass2cKernelMode(tree_2b: bool, par_g2: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, gqa_pair: bool, dv8_smem: bool) !mlx.mlx_fast_metal_kernel {
-    return getParPass2cKernelModeOpt(tree_2b, par_g2, fast, v3, v4, v5, v6, gqa_pair, dv8_smem, false);
-}
-
-fn getParPass2cKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
-    const v5 = wyV5Enabled();
-    const v6 = wyV6Enabled();
-    return getParPass2cKernelMode(tree_2b, false, wyFastEnabled() or v5 or v6, wyV3Enabled(), wyV4Enabled(), v5, v6, false, false);
-}
-
 fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_chunk_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_chunk_mu);
@@ -911,10 +779,6 @@ fn getParPass2cQuantKernelMode(tree_2b: bool, par_g2: bool, v2: bool) !mlx.mlx_f
     );
     slot.* = k;
     return k;
-}
-
-fn getParPass2cQuantKernel(tree_2b: bool) !mlx.mlx_fast_metal_kernel {
-    return getParPass2cQuantKernelMode(tree_2b, false, fuseNgqV2Enabled());
 }
 
 fn getPrepConfig(key: PrepCfgKey) !mlx.mlx_fast_metal_kernel_config {
@@ -2643,15 +2507,6 @@ fn validatePreworkArgsMode(args: WyPreworkArgs, allow_tail: bool, st: mlx.mlx_st
         if (!((ssh.len == 1 and ssh[0] == 1) or (ssh.len == 4 and ssh[0] == batch and ssh[1] == args.hv and ssh[2] == 128 and ssh[3] == 128))) return null;
     }
     return .{ .batch = batch, .seq_len = seq_len, .in_dt = in_dt, .st_dt = st_dt };
-}
-
-fn validatePreworkArgs(args: WyPreworkArgs, st: mlx.mlx_stream) ?struct {
-    batch: c_int,
-    seq_len: c_int,
-    in_dt: mlx.mlx_dtype,
-    st_dt: mlx.mlx_dtype,
-} {
-    return validatePreworkArgsMode(args, wyTailEnabled(), st);
 }
 
 fn gdnChunkWyPreworkPrefillMode(args: WyPreworkArgs, allow_tail: bool, fast: bool, v3: bool, v4: bool, v5: bool, v6: bool, step2_nax: bool, dv_override: ?c_int, nsg_override: ?c_int, st: mlx.mlx_stream) !?WyPreworkOut {

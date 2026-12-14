@@ -22,12 +22,11 @@ At prefill width, Stage 1 is one cooperative NAX GEMM over the sorted tiles. Its
 256-block with the signed Hadamard transform and quantizes it with the `F` rule. It writes int8 activations [pairs,
 inter] and block scales [inter/256, pairs] (`coopGemmStage1SwigluQuantB256`). Stage 2 multiplies those codes by the down
 weights on the matrix units, multiplies each row by its routing score, and adds it into the token's output row in [M,
-H]. By default this add uses f32 atomics, whose order changes between runs, so below M 512 the default output can change
-from run to run. At M 512 or more (the default of `TNX_MOE_S2_SORTED_MIN_M`) the host takes a sorted path that adds in a
-fixed order, but only when its other conditions hold. Each token must have exactly `topk` pairs, H must be a multiple of
-4, the Stage-2 tile must be the default and `TNX_MOE_S2_DIRECT` must be off (`useS2NoAtomic`,
-`src/w8a8/hint8_moe_fused.zig:936`). Otherwise the output stays run-dependent at any M. [det-i32.md](../det-i32.md)
-describes the fixed-point `DET_I32` modes and the other deterministic Stage-2 paths. A `WithShared` form adds the shared
+H]. The library defaults to fixed-point mode 2 (`stage2DetMode` in `src/w8a8/hint8_moe_fused.zig`).
+A preset can override it. Explicit mode 0 makes slot scatter or sorted reduction available. With neither forced,
+automatic sorting requires M at least `TNX_MOE_S2_SORTED_MIN_M` (default 512), exactly M × topk pairs, positive topk,
+H a positive multiple of four, matching tiles and direct mode off. The remaining float-atomic path can vary across runs.
+See [det-i32.md](../det-i32.md) for the accumulator arithmetic. A `WithShared` form adds the shared
 expert's output times the sigmoid of its gate in the same kernel.
 
 At decode width (M 1 to 8, or 1 to 16 with the shared expert; `hint8_moe_fused.zig:4239` and `:4255`),

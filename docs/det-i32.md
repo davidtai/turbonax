@@ -1,7 +1,8 @@
 # DET_I32: deterministic MoE Stage-2 sums in fixed point
 
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a (the last DET_I32 change is 5016085). "We" are the TurboNAX
-maintainers. This page describes code on `main`. All DET_I32 modes are off by default.
+maintainers. The algorithm descriptions, capacities and measurements below refer to that historical revision.
+The switch table gives the defaults inherited from d6fb559 and the selector names after refactoring.
 
 ## Summary
 
@@ -86,9 +87,9 @@ also has this SIMD-group test inside its own add macro.
 
 | Variable | Read at | Values | Default |
 |---|---|---|---|
-| `TNX_MOE_S2_DET_I32` | `hint8_moe_fused.zig:3609` | 0 (off), 1, 2, 4, 5; any other nonzero value is refused by name | 0 |
-| `TNX_MOE_S2_DET5_ROWCHECK` | `hint8_moe_fused.zig:285` | `1` or `true` turns it on, for modes 2 and 5 | off |
-| `TNX_HINT4L_MOE_S2_DET_I32` | `src/hint4l/moe.zig:381` | `2` turns on mode 2; any other value leaves it off | off |
+| `TNX_MOE_S2_DET_I32` | `stage2DetMode` | 0 (off), 1, 2, 4, 5. Other parsed integers are refused. Parse errors select the default. | 2 |
+| `TNX_MOE_S2_DET5_ROWCHECK` | `det5RowcheckEnabled` | `1` or `true` turns it on, for modes 2 and 5 | off |
+| `TNX_HINT4L_MOE_S2_DET_I32` | `hint4lDetI32Mode` | 0 (off), 2 or 5. Other values select the default. | 2 |
 
 The host refuses a DET_I32 call that the kernel cannot take, with an error and a message. It never falls back to the
 f32 atomics (`hint8_moe_fused.zig:3621`).

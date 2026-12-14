@@ -6,6 +6,7 @@
 //!   - `coopGemmHint4lStage2ScatterB256`: prefill BM=64 BN=128 NAX Stage-2 + weighted atomic scatter-reduce
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("../w8a8/w8a8_block_f64.zig");
@@ -911,28 +912,13 @@ fn getDummyOneArr() mlx.mlx_array {
 fn h4lS1FastMode() u8 {
     const cached = g_h4l_s1_fast_atomic.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
-    var val: u8 = 0;
-    if (std.c.getenv("TNX_H4L_S1_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "3")) val = 3 else if (std.mem.eql(u8, sp, "4")) val = 4 else if (std.mem.eql(u8, sp, "5")) val = 5;
-    }
+    const val: u8 = dispatch_env.mode("TNX_H4L_S1_FAST", "012345", 0);
     g_h4l_s1_fast_atomic.store(@intCast(val), .monotonic);
     return val;
 }
 
 fn h4lS2FastMode() u8 {
-    if (std.c.getenv("TNX_H4L_S2_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "3")) return 3;
-        if (std.mem.eql(u8, sp, "4")) return 4;
-        if (std.mem.eql(u8, sp, "5")) return 5;
-        if (std.mem.eql(u8, sp, "6")) return 6;
-        if (std.mem.eql(u8, sp, "7")) return 7;
-        if (std.mem.eql(u8, sp, "8")) return 8;
-    }
-    return 0;
+    return dispatch_env.mode("TNX_H4L_S2_FAST", "012345678", 0);
 }
 
 var g_h4l_grp_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
@@ -940,11 +926,7 @@ var g_h4l_grp_s2_iters_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(
 fn h4lGrpS2Iters() c_int {
     const cached = g_h4l_grp_s2_iters_atomic.load(.monotonic);
     if (cached >= 0) return cached;
-    var val: i8 = 1;
-    if (std.c.getenv("TNX_H4L_GRP_S2_ITERS")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "4")) val = 4;
-    }
+    const val: i8 = @intCast(dispatch_env.mode("TNX_H4L_GRP_S2_ITERS", "124", 1));
     g_h4l_grp_s2_iters_atomic.store(val, .monotonic);
     return val;
 }
@@ -952,11 +934,7 @@ fn h4lGrpS2Iters() c_int {
 fn h4lGrpFastMode() u8 {
     const cached = g_h4l_grp_fast_atomic.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
-    var val: u8 = 0;
-    if (std.c.getenv("TNX_H4L_GRP_FAST")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "3")) val = 3;
-    }
+    const val: u8 = dispatch_env.mode("TNX_H4L_GRP_FAST", "0123", 0);
     g_h4l_grp_fast_atomic.store(@intCast(val), .monotonic);
     return val;
 }
@@ -976,15 +954,7 @@ fn h4lS1ReuseEnabled() bool {
 fn h4lS2ReuseMode() u8 {
     const cached = g_h4l_s2_reuse_atomic.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
-    var val: i32 = 0;
-    if (std.c.getenv("TNX_H4L_S2_REUSE")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) {
-            val = 1;
-        } else if (std.mem.eql(u8, sp, "2")) {
-            val = 2;
-        }
-    }
+    const val: i32 = dispatch_env.mode("TNX_H4L_S2_REUSE", "012", 0);
     g_h4l_s2_reuse_atomic.store(val, .monotonic);
     return @intCast(val);
 }
@@ -1008,12 +978,8 @@ pub fn h4lM17RegLutEnabled() bool {
 fn h4lM17RegLutS2Iters() c_int {
     const cached = g_h4l_m17_reglut_s2_iters_atomic.load(.monotonic);
     if (cached >= 0) return cached;
-    var val: i8 = 2;
     const raw_opt = std.c.getenv("TNX_H4L_M17_REGLUT_S2_ITERS") orelse std.c.getenv("TNX_H4L_GRP_S2_ITERS");
-    if (raw_opt) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) val = 1 else if (std.mem.eql(u8, sp, "2")) val = 2 else if (std.mem.eql(u8, sp, "4")) val = 4;
-    }
+    const val: i8 = if (raw_opt) |raw| @intCast(dispatch_env.parseMode(std.mem.span(raw), "124", 2)) else 2;
     g_h4l_m17_reglut_s2_iters_atomic.store(val, .monotonic);
     return val;
 }
@@ -1041,13 +1007,7 @@ fn h4lUnpackMode() u8 {
         const sp3 = std.mem.trim(u8, std.mem.span(raw_v3), " \t\r\n");
         if (std.mem.eql(u8, sp3, "1") or std.mem.eql(u8, sp3, "true")) return 3;
     }
-    if (std.c.getenv("TNX_H4L_UNPACK_V")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-        if (std.mem.eql(u8, sp, "3")) return 3;
-    }
-    return 0;
+    return dispatch_env.mode("TNX_H4L_UNPACK_V", "0123", 0);
 }
 
 fn h4lUnpackV3TgStage() bool {
@@ -1100,13 +1060,7 @@ fn resolveH4lS2FastMode(mode: u8, m_rows: c_int, with_shared2: bool, inline_act_
 }
 
 fn hint4lDetI32Mode() u8 {
-    if (std.c.getenv("TNX_HINT4L_MOE_S2_DET_I32")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return 0;
-        if (std.mem.eql(u8, sp, "5")) return 5;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-    }
-    return 2;
+    return dispatch_env.mode("TNX_HINT4L_MOE_S2_DET_I32", "025", 2);
 }
 
 fn hint4lDetI32Enabled() bool {
@@ -1114,13 +1068,7 @@ fn hint4lDetI32Enabled() bool {
 }
 
 fn h4lPairS1Mode() u8 {
-    if (std.c.getenv("TNX_H4L_PAIR_S1_MODE")) |raw| {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, sp, "0")) return 0;
-        if (std.mem.eql(u8, sp, "1")) return 1;
-        if (std.mem.eql(u8, sp, "2")) return 2;
-    }
-    return 1;
+    return dispatch_env.mode("TNX_H4L_PAIR_S1_MODE", "012", 1);
 }
 
 fn lutIdx(n_lut: u32) usize {

@@ -6,6 +6,7 @@
 //!   - `moeGemvStage2WeightedSum`: decode M=1..8 Stage-2 across `topk` experts + weighted sum -> `[M, K]`
 
 const std = @import("std");
+const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64.zig");
@@ -350,12 +351,7 @@ fn getSlotReduceKernel(with_shared: bool) !mlx.mlx_fast_metal_kernel {
 }
 
 fn det5RowcheckEnabled() bool {
-    if (std.c.getenv("TNX_MOE_S2_DET5_ROWCHECK")) |raw| {
-        const s = std.mem.span(raw);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
-    }
-    return false;
+    return dispatch_env.flag("TNX_MOE_S2_DET5_ROWCHECK", false);
 }
 
 fn getStage2DetI32Kernel(det_mode: u8) !mlx.mlx_fast_metal_kernel {
@@ -1065,10 +1061,7 @@ fn parseEnvInt(name: [*:0]const u8, default_val: c_int) c_int {
     return default_val;
 }
 
-fn resolvePairFlag(env_name: [*:0]const u8, total_pairs: c_int, min_pairs_env: [*:0]const u8) c_int {
-    _ = total_pairs;
-    _ = min_pairs_env;
-    const raw = parseEnvInt(env_name, -1);
+fn resolvePairFlag(raw: c_int) c_int {
     return if (raw == 2) 2 else 1;
 }
 
@@ -1215,10 +1208,12 @@ fn s2NoAtomicExplicit() ?bool {
     return null;
 }
 
-fn useS2NoAtomic(m_rows: c_int, total_pairs: c_int, topk: c_int, k_dim: c_int) bool {
-    if (m_rows * topk != total_pairs or topk < 1 or k_dim < 4 or @rem(k_dim, 4) != 0) return false;
-    if (s2NoAtomicExplicit()) |explicit_v| return explicit_v;
-    return m_rows >= parseEnvInt("TNX_MOE_S2_SORTED_MIN_M", 512);
+fn stage2DetTopKLimit(det: c_int) c_int {
+    return switch (det) {
+        1 => 8,
+        2, 4, 5 => 15,
+        else => 0,
+    };
 }
 
 fn getSwigluQuantKernel() !mlx.mlx_fast_metal_kernel {
@@ -2796,9 +2791,14 @@ fn finalizeDetI32Sparse(
     );
 }
 
+// Keep dispatch, deferred finalization and parity checks on the same default.
+fn stage2DetMode() c_int {
+    return parseEnvInt("TNX_MOE_S2_DET_I32", 2);
+}
+
 /// Returns true when `TNX_MOE_S2_DET_I32 == 5` (compact-log deterministic Stage-2 accumulator).
 pub fn isDet5Active() bool {
-    return parseEnvInt("TNX_MOE_S2_DET_I32", 2) == 5;
+    return stage2DetMode() == 5;
 }
 
 /// Intermediate Stage-2 outputs for deferred `DET_I32=5` finalization inside `HC_MODE=15`.
@@ -4073,7 +4073,7 @@ fn coopGemmStage1SwigluQuantB256BmOpts(
                 const s1_pair_raw = parseEnvInt("TNX_MOE_S1_PAIR", -1);
                 const s1_p_pair: c_int = if (!p_persist and bm_p == 64 and ((bn_p == 64 and (nsg_p == 4 or nsg_p == 8)) or (bn_p == 128 and nsg_p == 16))) blk_s1p: {
                     if (bn_p == 64 and nsg_p == 4 and s1_pair_raw == 1) break :blk_s1p 2;
-                    break :blk_s1p resolvePairFlag("TNX_MOE_S1_PAIR", total_pairs, "TNX_MOE_S1_PAIR_MIN_PAIRS");
+                    break :blk_s1p resolvePairFlag(s1_pair_raw);
                 } else 1;
                 const t_batch: c_int = if (((p_persist and !p_coalesce and tbatch_raw == 2) or s1_p_pair == 2) and bm_p == 64 and ((bn_p == 64 and (nsg_p == 4 or nsg_p == 8)) or (bn_p == 128 and nsg_p == 16))) 2 else 1;
                 const p_overlap = (parseEnvInt("TNX_MOE_S1_P_OVERLAP", 0) != 0);
@@ -4346,7 +4346,7 @@ fn coopGemmStage1SwigluQuantB256BmOpts(
         }
 
         const kern_pre = try getStage1PreKernel(split_w);
-        const s1_pair: c_int = if (bm_tile == 64 and !persist_s1) resolvePairFlag("TNX_MOE_S1_PAIR", total_pairs, "TNX_MOE_S1_PAIR_MIN_PAIRS") else 1;
+        const s1_pair: c_int = if (bm_tile == 64 and !persist_s1) resolvePairFlag(parseEnvInt("TNX_MOE_S1_PAIR", -1)) else 1;
         const bm_sub: c_int = if (bm_tile == 128) 128 else if (bm_tile == 32) 32 else if (s1_pair == 2) 64 else blk_bm: {
             const bm_sub_raw = parseEnvInt("TNX_MOE_S1_BM", bm_tile);
             break :blk_bm if (bm_sub_raw == 32) 32 else 64;
@@ -5025,34 +5025,37 @@ fn coopGemmStage2ScatterB256BmImpl(
     } else bm_tile;
 
     // DET2 has dense high/low accumulators; DET5's bounded overflow log is opt-in.
-    const det_i32_raw = parseEnvInt("TNX_MOE_S2_DET_I32", 2);
+    const det_i32_raw = stage2DetMode();
     const det_i32_mode = det_i32_raw != 0;
     const det_i32_det5 = det_i32_raw == 5;
     const det_i32_sparse = det_i32_raw == 4;
-    const det_i32_dual = det_i32_raw == 2;
-    const det_mode_u8: u8 = if (det_i32_det5) 5 else if (det_i32_sparse) 4 else if (det_i32_dual) 2 else if (det_i32_mode) 1 else 0;
-    if (opts.det5_defer_out != null and det_mode_u8 != 5) return error.TurboNaxBadShape;
-    const slot_scatter_mode = !det_i32_mode and (parseEnvInt("TNX_MOE_S2_SLOT_SCATTER", 0) == 1);
-    const use_slot_scatter = slot_scatter_mode and (m_rows * topk == total_pairs) and (topk >= 1) and (k_dim >= 4) and (@rem(k_dim, 4) == 0);
+    if (opts.det5_defer_out != null and !det_i32_det5) return error.TurboNaxBadShape;
+    const slot_scatter_mode = !det_i32_mode and parseEnvInt("TNX_MOE_S2_SLOT_SCATTER", 0) == 1;
+    const pairs_ok = @as(i64, m_rows) * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0;
+    const scatter_ok = pairs_ok and inter >= 256 and @rem(inter, 256) == 0;
+    const use_slot_scatter = slot_scatter_mode and pairs_ok;
     const no_atomic_explicit = s2NoAtomicExplicit();
-    const allow_no_atomic = if (det_i32_mode or use_slot_scatter) false else if (no_atomic_explicit) |ev| ev else (useS2NoAtomic(m_rows, total_pairs, topk, k_dim) and !s2_direct and bm_s2 == bm_tile);
-    const s2_sorted_bm_ok = if (no_atomic_explicit == true) true else (bm_s2 == bm_tile);
-    // Explicit zero-atomic Stage-2 (TNX_MOE_S2_DET_I32=1/2/4/5, TNX_MOE_S2_SLOT_SCATTER=1, TNX_MOE_S2_NO_ATOMIC=1, or TNX_MOE_S2_SORTED=1)
-    // never falls back to the float-atomic scatter: a call it cannot take is refused.
-    const det_valid = (det_i32_raw == 1 or det_i32_raw == 2 or det_i32_raw == 4 or det_i32_raw == 5) and (m_rows * topk == total_pairs) and (topk >= 1) and ((det_i32_raw == 1 and topk <= 8) or ((det_i32_raw == 2 or det_i32_raw == 4 or det_i32_raw == 5) and topk <= 15)) and (k_dim >= 4) and (@rem(k_dim, 4) == 0) and (inter >= 256) and (@rem(inter, 256) == 0) and (!(det_i32_sparse or det_i32_det5) or @as(i64, m_rows) * @as(i64, k_dim) <= 0x7FFFFFFE);
+
+    // Explicit deterministic requests must never fall through to float atomics.
+    const det_valid = scatter_ok and topk <= stage2DetTopKLimit(det_i32_raw) and
+        (!(det_i32_sparse or det_i32_det5) or @as(i64, m_rows) * @as(i64, k_dim) <= 0x7FFFFFFE);
     if (det_i32_mode and !det_valid) {
         std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: invalid TNX_MOE_S2_DET_I32={d} config (M {d}, topk {d}, pairs {d}, K {d}, inter {d})\n", .{ det_i32_raw, m_rows, topk, total_pairs, k_dim, inter });
         return error.TurboNaxSlotScatterRefused;
     }
-    if (slot_scatter_mode and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and inter >= 256 and @rem(inter, 256) == 0)) {
+    if (slot_scatter_mode and !scatter_ok) {
         std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: deterministic scatter needs M x topk == total_pairs, K % 4 == 0, inter % 256 == 0 (M {d}, topk {d}, pairs {d}, K {d}, inter {d})\n", .{ m_rows, topk, total_pairs, k_dim, inter });
         return error.TurboNaxSlotScatterRefused;
     }
-    if (!det_i32_mode and no_atomic_explicit == true and !(m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0)) {
+    if (!det_i32_mode and no_atomic_explicit == true and !pairs_ok) {
         std.debug.print("turbonax: hint8_moe_fused Stage 2 refused: deterministic scatter needs M x topk == total_pairs and K a multiple of 4 (M {d}, topk {d}, pairs {d}, K {d})\n", .{ m_rows, topk, total_pairs, k_dim });
         return error.TurboNaxSortedScatterRefused;
     }
-    if (!det_i32_mode and !use_slot_scatter and allow_no_atomic and m_rows * topk == total_pairs and topk >= 1 and k_dim >= 4 and @rem(k_dim, 4) == 0 and s2_sorted_bm_ok) {
+    // Narrow only after rejecting unrecognized nonzero modes.
+    const det_mode_u8: u8 = @intCast(det_i32_raw);
+    const use_sorted = !det_i32_mode and !use_slot_scatter and pairs_ok and
+        (no_atomic_explicit orelse (!s2_direct and bm_s2 == bm_tile and m_rows >= parseEnvInt("TNX_MOE_S2_SORTED_MIN_M", 512)));
+    if (use_sorted) {
         const k_s2 = try getStage2SortedKernel();
         const k_inv = try getInvOrdKernel();
         const k_red = if (with_shared) try getScatterRedSharedKernel() else try getScatterRedKernel();
@@ -5297,7 +5300,7 @@ fn coopGemmStage2ScatterB256BmImpl(
         const s2_pair: c_int = if (opts.force_pair_n) |fpn|
             (if (fpn == 2) 2 else 1)
         else if (bm_tile == 64 and !persist_s2 and bm_s2 == 64)
-            resolvePairFlag("TNX_MOE_S2_PAIR", total_pairs, "TNX_MOE_S2_PAIR_MIN_PAIRS")
+            resolvePairFlag(parseEnvInt("TNX_MOE_S2_PAIR", -1))
         else
             1;
         const use_ptiles_s2 = !persist_s2 and (s2_pair == 2 or (bm_s2 == 128 and bm_tile == 64));
@@ -8200,13 +8203,13 @@ pub fn prewarmPrefillPsos(st: mlx.mlx_stream) !void {
     const y_add = try moeAddSharedGate(y_s2_bm64, sh_down, gate_1d, m_small, k_dim, .bfloat16, st);
     defer _ = mlx.mlx_array_free(y_add);
 
-    const det_i32_pre = parseEnvInt("TNX_MOE_S2_DET_I32", 2);
-    const pre_pair: c_int = if (parseEnvInt("TNX_MOE_S2_PAIR", -1) == 2) 2 else 1;
+    const det_i32_pre = stage2DetMode();
+    const pre_pair: c_int = resolvePairFlag(parseEnvInt("TNX_MOE_S2_PAIR", -1));
     var y_s2_bm64_sh: mlx.mlx_array = .{ .ctx = null };
     defer if (y_s2_bm64_sh.ctx != null) {
         _ = mlx.mlx_array_free(y_s2_bm64_sh);
     };
-    if (det_i32_pre == 1 or det_i32_pre == 2 or det_i32_pre == 4 or det_i32_pre == 5) {
+    if (stage2DetTopKLimit(det_i32_pre) != 0) {
         y_s2_bm64_sh = try coopGemmStage2ScatterB256BmImpl(
             qa_m20.q,
             w_dn,
@@ -9001,7 +9004,7 @@ fn checkPrefillParityBm(m_rows: usize, n_exp: usize, k_dim: usize, inter: usize,
             "hint8_moe_fused prefill M={d} BM={d} K={d} inter={d} out={d}: fused_l2={e:.3} cos={d:.6} swq_l2={e:.3} swq_bad=({d},{d}) fused_bad=({d},{d}) -> FAIL\n",
             .{ m_rows, bm_tile, k_dim, inter, @backingInt(out_dt), fused_l2, fused_cos, swq_l2, swq_q_bad, swq_s_bad, fused_q_bad, fused_s_bad },
         );
-        std.debug.print("  DET_I32={d} topk={d} max_overflow_records={d} nonfinite(fused,swq,ref)=({d},{d},{d})\n", .{ parseEnvInt("TNX_MOE_S2_DET_I32", 2), topk, total_pairs * k_dim, nonfinite[0], nonfinite[1], nonfinite[2] });
+        std.debug.print("  DET_I32={d} topk={d} max_overflow_records={d} nonfinite(fused,swq,ref)=({d},{d},{d})\n", .{ stage2DetMode(), topk, total_pairs * k_dim, nonfinite[0], nonfinite[1], nonfinite[2] });
         for ([_][]const f64{ fused_v, swq_v, ref_v }, [_][]const u8{ "fused", "swq", "ref" }, 0..) |values, label, side| {
             const idx = first_nonfinite[side];
             if (idx < n_out) std.debug.print("  {s}: first_nonfinite row={d} col={d} value={d}\n", .{ label, idx / k_dim, idx % k_dim, values[idx] });
@@ -15041,7 +15044,7 @@ pub fn runDirectScatterDet5Regression(s: mlx.mlx_stream) !void {
                 if (setenv("TNX_MOE_S2_DET_I32", if (explicit_det2) "2" else "5", 1) != 0) return error.SetEnvFailed;
             }
             try std.testing.expectEqual(arm != 0, s2DirectScatterEnabled());
-            try std.testing.expectEqual(expected_det, parseEnvInt("TNX_MOE_S2_DET_I32", 2));
+            try std.testing.expectEqual(expected_det, stage2DetMode());
             const y = try coopGemmStage2ScatterB256Bm(act_q, w_dn, act_s, ws_dn, rt.tiles, rt.count, rt.order, scores, total_pairs, rt.max_tiles, @intCast(tc.n_out), inter, m_rows, topk, .float32, 64, s);
             defer _ = mlx.mlx_array_free(y);
             try evalSlice(&[_]mlx.mlx_array{y});
