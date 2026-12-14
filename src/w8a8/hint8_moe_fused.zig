@@ -5073,7 +5073,7 @@ fn coopGemmStage2ScatterB256BmImpl(
     else if (!persist_s2) blk_s2bm: {
         if (s2_bm_env == 32) break :blk_s2bm 32;
         if (s2_bm_env == 64 and bm_tile >= 64) break :blk_s2bm if (s2_bm_min_pairs > 0 and total_pairs < s2_bm_min_pairs) 32 else 64;
-        if (s2_bm_env == 128 and bm_tile >= 64) break :blk_s2bm if (s2_bm_min_pairs > 0 and total_pairs < s2_bm_min_pairs) 32 else 128;
+        if (s2_bm_env == 128 and bm_tile >= 64) break :blk_s2bm if (s2_bm_min_pairs > 0 and total_pairs < s2_bm_min_pairs) (if (total_pairs >= 4096) @as(c_int, 64) else @as(c_int, 32)) else 128;
         break :blk_s2bm bm_tile;
     } else bm_tile;
 

@@ -17539,6 +17539,10 @@ if (tix == 0x7fffffff && dep_tok != 0) pml[0] = float(dep_tok);
 
 #elif QSA_KERNEL == 41
 
+#ifndef PATH_PACK
+#define PATH_PACK 0
+#endif
+
 // Single-launch batched in-place KV pool append for ALL B <= 256 lanes with DEP sync token output.
 // Mutates `kv_pool [cap, 2, hkv, kv_cap, 256]` bf16 directly from `k_acc`/`v_acc` (`[1, hkv, M_src, 256]` or `[M_src, hkv, 256]`).
 // Grid: (32 * max(max_acc_len, 1), 2 * hkv, B), TG: (32, 1, 1).
@@ -17560,12 +17564,23 @@ if (t == 0 && kv_h == 0 && b == 0 && lane == 0u) {
 }
 if (b >= B || t >= max_acc_len || kv_h >= 2 * hkv) return;
 
+#if PATH_PACK
+const int pack = acc_lens[b];
+const int acc_len = metal::min(int(uint(pack) & 7u), 4);
+if (t >= acc_len) return;
+
+const int slot_row = slot_rows[b];
+const int dst_pos = dst_offsets[b] + t;
+const int node_t = int((uint(pack) >> (4u + 2u * uint(t))) & 3u);
+const int src_row = acc_src_offsets[b] + node_t;
+#else
 const int acc_len = acc_lens[b];
 if (t >= acc_len) return;
 
 const int slot_row = slot_rows[b];
 const int dst_pos = dst_offsets[b] + t;
 const int src_row = acc_src_offsets[b] + t;
+#endif
 if (slot_row < 0 || slot_row >= pool_cap) return;
 if (dst_pos < 0 || dst_pos >= kv_cap) return;
 if (src_row < 0 || src_row >= M_src) return;
@@ -17591,6 +17606,10 @@ if (((reinterpret_cast<ulong>(src_ptr) | reinterpret_cast<ulong>(dst_ptr)) & 15u
 
 #elif QSA_KERNEL == 42
 
+#ifndef PATH_PACK
+#define PATH_PACK 0
+#endif
+
 // Single-launch batched in-place QSA raw_tail [cap, 3, 128] + pooled_k [cap, max_nb, 128] commit (ratio=4, D=128)
 // for ALL B <= 256 lanes with DEP sync token output. Exact 0-ULP match with QSA_KERNEL == 36.
 // Grid: (32, B, 1), TG: (32, 1, 1) (1 simdgroup per lane; loads old_tail[0..2] into registers before overwriting).
@@ -17611,13 +17630,26 @@ if (b == 0 && lane == 0u) {
 if (b >= B) return;
 
 const int slot_row = slot_rows[b];
+#if PATH_PACK
+const int pack = acc_lens[b];
+const int acc_len = metal::min(int(uint(pack) & 7u), 4);
+#else
 const int acc_len = acc_lens[b];
+#endif
 const int src_off = acc_src_offsets[b];
 const int old_tail_len = old_tail_lens[b];
 const int dst_blk0 = dst_blk_offsets[b];
 if (slot_row < 0 || slot_row >= pool_cap) return;
 if (acc_len <= 0 || old_tail_len < 0 || old_tail_len >= 4) return;
+#if PATH_PACK
+if (src_off < 0) return;
+for (int j_chk = 0; j_chk < acc_len; ++j_chk) {
+  const int node_chk = int((uint(pack) >> (4u + 2u * uint(j_chk))) & 3u);
+  if (src_off + node_chk >= M_tot) return;
+}
+#else
 if (src_off < 0 || src_off + acc_len > M_tot) return;
+#endif
 
 device bfloat* tail_slot = (device bfloat*)raw_tail_pool + (size_t)slot_row * 3ul * 128ul;
 device bfloat* pool_slot = (device bfloat*)pooled_k_pool + (size_t)slot_row * (size_t)max_nb * 128ul;
@@ -17664,7 +17696,12 @@ for (int blk_i = 0; blk_i < n_new_blks; ++blk_i) {
       acc2 += float(ot2[r]);
       acc3 += float(ot3[r]);
     } else {
+#if PATH_PACK
+      const int node_p = int((uint(pack) >> (4u + 2u * uint(r - old_tail_len))) & 3u);
+      const device bfloat* rp = raw_k_all + (size_t)(src_off + node_p) * 128ul;
+#else
       const device bfloat* rp = raw_k_all + (size_t)(src_off + (r - old_tail_len)) * 128ul;
+#endif
       acc0 += float(rp[lane]);
       acc1 += float(rp[lane + 32u]);
       acc2 += float(rp[lane + 64u]);
@@ -17713,7 +17750,12 @@ for (int tr = 0; tr < 3; ++tr) {
       tp[lane + 64u] = ot2[r];
       tp[lane + 96u] = ot3[r];
     } else {
+#if PATH_PACK
+      const int node_p = int((uint(pack) >> (4u + 2u * uint(r - old_tail_len))) & 3u);
+      const device bfloat* rp = raw_k_all + (size_t)(src_off + node_p) * 128ul;
+#else
       const device bfloat* rp = raw_k_all + (size_t)(src_off + (r - old_tail_len)) * 128ul;
+#endif
       tp[lane] = rp[lane];
       tp[lane + 32u] = rp[lane + 32u];
       tp[lane + 64u] = rp[lane + 64u];

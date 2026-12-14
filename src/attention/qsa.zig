@@ -70,7 +70,9 @@ const QSA_SRC_TREE_DEC_POOLED_MULTIQ: [*:0]const u8 = "#define QSA_KERNEL 40\n#d
 const QSA_SRC_TREE_DEC_POOLED_MULTIQ_F1: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n#define K40_FAST_MODE 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_TREE_DEC_POOLED_MULTIQ_F2: [*:0]const u8 = "#define QSA_KERNEL 40\n#define K40_MULTIQ 1\n#define K40_FAST_MODE 2\n" ++ QSA_METAL_SRC;
 const QSA_SRC_KV_POOL_APPEND_BATCH: [*:0]const u8 = "#define QSA_KERNEL 41\n" ++ QSA_METAL_SRC;
+const QSA_SRC_KV_POOL_APPEND_BATCH_PATHPACK: [*:0]const u8 = "#define QSA_KERNEL 41\n#define PATH_PACK 1\n" ++ QSA_METAL_SRC;
 const QSA_SRC_POOL_COMMIT_TAILS_BLOCKS: [*:0]const u8 = "#define QSA_KERNEL 42\n" ++ QSA_METAL_SRC;
+const QSA_SRC_POOL_COMMIT_TAILS_BLOCKS_PATHPACK: [*:0]const u8 = "#define QSA_KERNEL 42\n#define PATH_PACK 1\n" ++ QSA_METAL_SRC;
 
 const QSA_HEAD_DIM: c_int = 256;
 const QSA_IDX_HEADS: c_int = 4;
@@ -145,7 +147,9 @@ var g_kern_tree_dec_pooled_multiq: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled_multiq_f1: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_tree_dec_pooled_multiq_f2: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_kv_pool_append_batch: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_kv_pool_append_batch_pathpack: ?mlx.mlx_fast_metal_kernel = null;
 var g_kern_pool_commit_tails_blocks: ?mlx.mlx_fast_metal_kernel = null;
+var g_kern_pool_commit_tails_blocks_pathpack: ?mlx.mlx_fast_metal_kernel = null;
 var g_dummy_blocks: mlx.mlx_array = .{ .ctx = null };
 var g_dummy_pos: mlx.mlx_array = .{ .ctx = null };
 var g_dummy_tail: mlx.mlx_array = .{ .ctx = null };
@@ -417,8 +421,8 @@ const TailCommitBatchCfgKey = struct { k_cnt: c_int, total_blk_rows: c_int, grid
 const RingAppendSlotsCfgKey = struct { k_cnt: c_int, step_s: c_int, ring_rows: c_int, dim: c_int, dtype: mlx.mlx_dtype };
 const TreeDecPooledCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, m_tot: c_int, ns: c_int, ch: c_int, dtype: mlx.mlx_dtype };
 const TreeDecPooledMultiQCfgKey = struct { hq: c_int, hkv: c_int, gqa: c_int, n_act: c_int, m_tot: c_int, ns: c_int, max_w: c_int, dtype: mlx.mlx_dtype };
-const KvPoolAppendBatchCfgKey = struct { b_cnt: c_int, hkv: c_int, max_acc_len: c_int, dtype: mlx.mlx_dtype };
-const PoolCommitTailsBlocksCfgKey = struct { b_cnt: c_int, knorm_dt: mlx.mlx_dtype };
+const KvPoolAppendBatchCfgKey = struct { b_cnt: c_int, hkv: c_int, max_acc_len: c_int, dtype: mlx.mlx_dtype, path_pack: bool };
+const PoolCommitTailsBlocksCfgKey = struct { b_cnt: c_int, knorm_dt: mlx.mlx_dtype, path_pack: bool };
 
 var g_cfg_score = CfgCache(ScoreCfgKey, 1){};
 var g_cfg_score_i8 = CfgCache(ScoreI8CfgKey, 1){};
@@ -6891,12 +6895,7 @@ fn qsaGatherSdpaTreePooledWithOpts(
     return out_arr;
 }
 
-/// Single-launch batched in-place KV pool append for ALL `B = 1..256` lanes (`QSA_KERNEL == 41`).
-/// Mutates `kv_pool [cap, 2, hkv, kv_cap, 256]` bf16 (contiguous, dim 1: `0 = K`, `1 = V`) in-place
-/// from `k_acc`/`v_acc` (`[1, hkv, M_src, 256]` or `[M_src, hkv, 256]` bf16) using `slot_rows [B]`,
-/// `dst_offsets [B]`, `acc_src_offsets [B]`, `acc_lens [B]` (all `int32`), and optional `dep_in [1] int32`.
-/// Returns `dep_out [1] int32` sync token so Round `r+1`'s `qsaGatherSdpaTreePooled` orders strictly after this write!
-pub fn qsaKvPoolAppendBatch(
+fn qsaKvPoolAppendBatchImpl(
     kv_pool: mlx.mlx_array,
     k_acc: mlx.mlx_array,
     v_acc: mlx.mlx_array,
@@ -6907,6 +6906,7 @@ pub fn qsaKvPoolAppendBatch(
     dep_in: ?mlx.mlx_array,
     batch: c_int,
     max_acc_len: c_int,
+    path_pack: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
@@ -7021,18 +7021,18 @@ pub fn qsaKvPoolAppendBatch(
     _ = std.c.pthread_mutex_lock(&g_qsa_mu);
     const dep_arr: mlx.mlx_array = dep_in orelse getDummyDep();
     const kern = compileMetalKernel(
-        &g_kern_kv_pool_append_batch,
-        "tnx_qsa_kv_pool_append_batch",
+        if (path_pack) &g_kern_kv_pool_append_batch_pathpack else &g_kern_kv_pool_append_batch,
+        if (path_pack) "tnx_qsa_kv_pool_append_batch_pathpack" else "tnx_qsa_kv_pool_append_batch",
         &.{ "kv_pool", "k_acc", "v_acc", "slot_rows", "dst_offsets", "acc_src_offsets", "acc_lens", "params", "dep_in" },
         &.{"dep_out"},
-        QSA_SRC_KV_POOL_APPEND_BATCH,
+        if (path_pack) QSA_SRC_KV_POOL_APPEND_BATCH_PATHPACK else QSA_SRC_KV_POOL_APPEND_BATCH,
         QSA_HDR_STD,
         false,
     ) catch |err_k| {
         _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
         return err_k;
     };
-    const cfg_key = KvPoolAppendBatchCfgKey{ .b_cnt = batch, .hkv = hkv, .max_acc_len = grid_t, .dtype = dt };
+    const cfg_key = KvPoolAppendBatchCfgKey{ .b_cnt = batch, .hkv = hkv, .max_acc_len = grid_t, .dtype = dt, .path_pack = path_pack };
     const cfgs = g_cfg_kv_pool_append_batch.get(cfg_key) orelse blk_cfg: {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         errdefer {
@@ -7062,12 +7062,46 @@ pub fn qsaKvPoolAppendBatch(
     return dep_out;
 }
 
-/// Single-launch batched in-place QSA `raw_tail_pool [cap, 3, 128]` + `pooled_k_pool [cap, max_nb, 128]` commit
-/// (`ratio = 4`, `D = 128`, `QSA_KERNEL == 42`) for ALL `B = 1..256` lanes. Exact 0-ULP match with `qsaPoolNormRopeQuant`.
-/// Mutates `raw_tail_pool` and `pooled_k_pool` in-place from `raw_k_all` (`[1, M_tot, 128]` or `[M_tot, 128]` bf16),
-/// `idx_k_norm [128]`, and per-lane `[B] int32` arrays `slot_rows, acc_src_offsets, acc_lens, old_tail_lens, dst_blk_offsets`.
-/// Returns `dep_out [1] int32` sync token!
-pub fn qsaPoolCommitTailsAndBlocks(
+/// Single-launch batched in-place KV pool append for ALL `B = 1..256` lanes (`QSA_KERNEL == 41`).
+/// Mutates `kv_pool [cap, 2, hkv, kv_cap, 256]` bf16 (contiguous, dim 1: `0 = K`, `1 = V`) in-place
+/// from `k_acc`/`v_acc` (`[1, hkv, M_src, 256]` or `[M_src, hkv, 256]` bf16) using `slot_rows [B]`,
+/// `dst_offsets [B]`, `acc_src_offsets [B]`, `acc_lens [B]` (all `int32`), and optional `dep_in [1] int32`.
+/// Returns `dep_out [1] int32` sync token so Round `r+1`'s `qsaGatherSdpaTreePooled` orders strictly after this write!
+pub fn qsaKvPoolAppendBatch(
+    kv_pool: mlx.mlx_array,
+    k_acc: mlx.mlx_array,
+    v_acc: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    dst_offsets: mlx.mlx_array,
+    acc_src_offsets: mlx.mlx_array,
+    acc_lens: mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    batch: c_int,
+    max_acc_len: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaKvPoolAppendBatchImpl(kv_pool, k_acc, v_acc, slot_rows, dst_offsets, acc_src_offsets, acc_lens, dep_in, batch, max_acc_len, false, s);
+}
+
+/// Single-launch batched in-place KV pool append with packed fork paths (`QSA_KERNEL == 41`, `PATH_PACK == 1`).
+/// `acc_packs [B] int32` carries `L | (n0 << 4) | (n1 << 6) | (n2 << 8) | (n3 << 10)` (`L in 0..4`, `n_j in 0..3`).
+pub fn qsaKvPoolAppendBatchPathPack(
+    kv_pool: mlx.mlx_array,
+    k_acc: mlx.mlx_array,
+    v_acc: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    dst_offsets: mlx.mlx_array,
+    acc_src_offsets: mlx.mlx_array,
+    acc_packs: mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    batch: c_int,
+    max_acc_len: c_int,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaKvPoolAppendBatchImpl(kv_pool, k_acc, v_acc, slot_rows, dst_offsets, acc_src_offsets, acc_packs, dep_in, batch, max_acc_len, true, s);
+}
+
+fn qsaPoolCommitTailsAndBlocksImpl(
     raw_tail_pool: mlx.mlx_array,
     pooled_k_pool: mlx.mlx_array,
     raw_k_all: mlx.mlx_array,
@@ -7082,6 +7116,7 @@ pub fn qsaPoolCommitTailsAndBlocks(
     rope_dims: c_int,
     rope_theta: f32,
     eps: f32,
+    path_pack: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return error.InvalidArgument;
@@ -7199,18 +7234,18 @@ pub fn qsaPoolCommitTailsAndBlocks(
     _ = std.c.pthread_mutex_lock(&g_qsa_mu);
     const dep_arr: mlx.mlx_array = dep_in orelse getDummyDep();
     const kern = compileMetalKernel(
-        &g_kern_pool_commit_tails_blocks,
-        "tnx_qsa_pool_commit_tails_blocks",
+        if (path_pack) &g_kern_pool_commit_tails_blocks_pathpack else &g_kern_pool_commit_tails_blocks,
+        if (path_pack) "tnx_qsa_pool_commit_tails_blocks_pathpack" else "tnx_qsa_pool_commit_tails_blocks",
         &.{ "raw_tail_pool", "pooled_k_pool", "raw_k_all", "knorm", "slot_rows", "acc_src_offsets", "acc_lens", "old_tail_lens", "dst_blk_offsets", "params", "dep_in" },
         &.{"dep_out"},
-        QSA_SRC_POOL_COMMIT_TAILS_BLOCKS,
+        if (path_pack) QSA_SRC_POOL_COMMIT_TAILS_BLOCKS_PATHPACK else QSA_SRC_POOL_COMMIT_TAILS_BLOCKS,
         QSA_HDR_STD,
         false,
     ) catch |err_k| {
         _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
         return err_k;
     };
-    const cfg_key = PoolCommitTailsBlocksCfgKey{ .b_cnt = batch, .knorm_dt = knorm_dt };
+    const cfg_key = PoolCommitTailsBlocksCfgKey{ .b_cnt = batch, .knorm_dt = knorm_dt, .path_pack = path_pack };
     const cfgs = g_cfg_pool_commit_tails_blocks.get(cfg_key) orelse blk_cfg: {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         errdefer {
@@ -7238,6 +7273,61 @@ pub fn qsaPoolCommitTailsAndBlocks(
     errdefer _ = mlx.mlx_array_free(dep_out);
     try mlx.check(mlx.mlx_vector_array_get(&dep_out, out_vec, 0));
     return dep_out;
+}
+
+/// Single-launch batched in-place QSA `raw_tail_pool [cap, 3, 128]` + `pooled_k_pool [cap, max_nb, 128]` commit
+/// (`ratio = 4`, `D = 128`, `QSA_KERNEL == 42`) for ALL `B = 1..256` lanes. Exact 0-ULP match with `qsaPoolNormRopeQuant`.
+/// Mutates `raw_tail_pool` and `pooled_k_pool` in-place from `raw_k_all` (`[1, M_tot, 128]` or `[M_tot, 128]` bf16),
+/// `idx_k_norm [128]`, and per-lane `[B] int32` arrays `slot_rows, acc_src_offsets, acc_lens, old_tail_lens, dst_blk_offsets`.
+/// Returns `dep_out [1] int32` sync token!
+pub fn qsaPoolCommitTailsAndBlocks(
+    raw_tail_pool: mlx.mlx_array,
+    pooled_k_pool: mlx.mlx_array,
+    raw_k_all: mlx.mlx_array,
+    idx_k_norm: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    acc_src_offsets: mlx.mlx_array,
+    acc_lens: mlx.mlx_array,
+    old_tail_lens: mlx.mlx_array,
+    dst_blk_offsets: mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    batch: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaPoolCommitTailsAndBlocksImpl(
+        raw_tail_pool, pooled_k_pool, raw_k_all, idx_k_norm,
+        slot_rows, acc_src_offsets, acc_lens, old_tail_lens, dst_blk_offsets, dep_in,
+        batch, rope_dims, rope_theta, eps, false, s,
+    );
+}
+
+/// Single-launch batched in-place QSA `raw_tail_pool` + `pooled_k_pool` commit with packed fork paths
+/// (`QSA_KERNEL == 42`, `PATH_PACK == 1`). `acc_packs [B] int32` carries `L | (n0 << 4) | (n1 << 6) | (n2 << 8) | (n3 << 10)`.
+pub fn qsaPoolCommitTailsAndBlocksPathPack(
+    raw_tail_pool: mlx.mlx_array,
+    pooled_k_pool: mlx.mlx_array,
+    raw_k_all: mlx.mlx_array,
+    idx_k_norm: mlx.mlx_array,
+    slot_rows: mlx.mlx_array,
+    acc_src_offsets: mlx.mlx_array,
+    acc_packs: mlx.mlx_array,
+    old_tail_lens: mlx.mlx_array,
+    dst_blk_offsets: mlx.mlx_array,
+    dep_in: ?mlx.mlx_array,
+    batch: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    return qsaPoolCommitTailsAndBlocksImpl(
+        raw_tail_pool, pooled_k_pool, raw_k_all, idx_k_norm,
+        slot_rows, acc_src_offsets, acc_packs, old_tail_lens, dst_blk_offsets, dep_in,
+        batch, rope_dims, rope_theta, eps, true, s,
+    );
 }
 
 // ── Parity Tests ──────────────────────────────────────────────────────────────

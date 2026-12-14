@@ -192,6 +192,7 @@ const GdnVerifyLazyI8CfgKey = struct {
     k_dim: c_int,
     eps_bits: u32,
     use_row_map: bool,
+    use_fork_tree: bool,
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
@@ -213,6 +214,7 @@ const GdnVerifyLazyI8Q8CfgKey = struct {
     eps_bits: u32,
     in_is_q8: bool,
     use_row_map: bool,
+    use_fork_tree: bool,
     dt: mlx.mlx_dtype,
     st: mlx.mlx_dtype,
     nw_dt: mlx.mlx_dtype,
@@ -263,7 +265,9 @@ var gdn_verify_tree_norm_gate_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_1disp_kernels: [16]?mlx.mlx_fast_metal_kernel = @splat(null);
 var gdn_verify_lazy_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_verify_lazy_i8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var gdn_verify_lazy_i8_q8_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+var gdn_verify_lazy_i8_fork_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_fork_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_verify_lazy_i8_q8_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var attn_prep_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 var rms_norm_rot_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -272,6 +276,10 @@ var gdn_commit_batch_from_in_only_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_only_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_only_q8_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_commit_batch_from_in_only_q8_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_pathpack_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_pathpack_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_pathpack_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gdn_commit_batch_from_in_only_q8_pathpack_row_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub const GdnCommitBatchOut = struct {
     next_conv: mlx.mlx_array, // [B, 3, C]
@@ -287,6 +295,50 @@ pub const GdnCommitBatchOut = struct {
 fn getGdnCommitBatchKernelMode(mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (mode == 9) {
+        if (gdn_commit_batch_from_in_only_q8_pathpack_row_map_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8_pathpack_row_map",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens", "row_map" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define ROW_MAP 1\n#define IN_Q8 1\n#define PATH_PACK 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_pathpack_row_map_kernel = k;
+        return k;
+    }
+    if (mode == 8) {
+        if (gdn_commit_batch_from_in_only_q8_pathpack_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_q8_pathpack",
+            &.{ "state_root_q", "state_root_s", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define IN_Q8 1\n#define PATH_PACK 1\n",
+        );
+        gdn_commit_batch_from_in_only_q8_pathpack_kernel = k;
+        return k;
+    }
+    if (mode == 7) {
+        if (gdn_commit_batch_from_in_only_pathpack_row_map_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_pathpack_row_map",
+            &.{ "state_root", "pk", "pv", "pg", "conv_in", "path_lens", "row_map" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define ROW_MAP 1\n#define PATH_PACK 1\n",
+        );
+        gdn_commit_batch_from_in_only_pathpack_row_map_kernel = k;
+        return k;
+    }
+    if (mode == 6) {
+        if (gdn_commit_batch_from_in_only_pathpack_kernel) |k| return k;
+        const k = try buildKernel(
+            "tnx_gdn_commit_batch_from_in_only_pathpack",
+            &.{ "state_root", "pk", "pv", "pg", "conv_in", "path_lens" },
+            &.{ "next_conv", "next_state" },
+            "#define EPI_MODE 14\n#define FROM_IN 2\n#define PATH_PACK 1\n",
+        );
+        gdn_commit_batch_from_in_only_pathpack_kernel = k;
+        return k;
+    }
     if (mode == 5) {
         if (gdn_commit_batch_from_in_only_q8_row_map_kernel) |k| return k;
         const k = try buildKernel(
@@ -353,9 +405,47 @@ fn getGdnCommitBatchKernelMode(mode: u8) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGdnVerifyLazyI8Kernel(use_row_map: bool) !mlx.mlx_fast_metal_kernel {
+fn getGdnVerifyLazyI8Kernel(use_row_map: bool, use_fork_tree: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
+    if (use_fork_tree) {
+        if (use_row_map) {
+            if (gdn_verify_lazy_i8_fork_row_map_kernel) |k| return k;
+            const ins_fk_rm = [_][*:0]const u8{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map", "lane_modes",
+            };
+            const outs_fk_rm = [_][*:0]const u8{
+                "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_state",
+            };
+            const k = try buildKernel(
+                "tnx_gdn_verify_1disp_lazy_commit_i8_fork_row_map",
+                &ins_fk_rm,
+                &outs_fk_rm,
+                SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
+            );
+            gdn_verify_lazy_i8_fork_row_map_kernel = k;
+            return k;
+        }
+        if (gdn_verify_lazy_i8_fork_kernel) |k| return k;
+        const ins_fk = [_][*:0]const u8{
+            "qkv", "x_in", "w_ab", "state_in",
+            "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+            "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "lane_modes",
+        };
+        const outs_fk = [_][*:0]const u8{
+            "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_state",
+        };
+        const k = try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_fork",
+            &ins_fk,
+            &outs_fk,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
+        );
+        gdn_verify_lazy_i8_fork_kernel = k;
+        return k;
+    }
     if (use_row_map) {
         if (gdn_verify_lazy_i8_row_map_kernel) |k| return k;
         const ins_rm = [_][*:0]const u8{
@@ -394,10 +484,10 @@ fn getGdnVerifyLazyI8Kernel(use_row_map: bool) !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool) !mlx.mlx_fast_metal_kernel {
+fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool, use_fork_tree: bool) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_epi_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_epi_mu);
-    const slot: usize = (@as(usize, @intFromBool(in_is_q8)) << 1) | @as(usize, @intFromBool(use_row_map));
+    const slot: usize = (@as(usize, @intFromBool(use_fork_tree)) << 2) | (@as(usize, @intFromBool(in_is_q8)) << 1) | @as(usize, @intFromBool(use_row_map));
     if (gdn_verify_lazy_i8_q8_kernels[slot]) |k| return k;
     const outs = [_][*:0]const u8{
         "out_q", "out_s", "pk", "pv", "pg", "conv_in", "committed_q", "committed_s",
@@ -433,7 +523,7 @@ fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool) !mlx.mlx_fast_m
             &outs,
             SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
         ),
-        else => try buildKernel(
+        3 => try buildKernel(
             "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady_row_map",
             &.{
                 "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
@@ -442,6 +532,46 @@ fn getGdnVerifyLazyI8Q8Kernel(in_is_q8: bool, use_row_map: bool) !mlx.mlx_fast_m
             },
             &outs,
             SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 1\n#define OUT_Q8 1\n",
+        ),
+        4 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter_fork",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 0\n#define OUT_Q8 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
+        ),
+        5 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_enter_fork_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 0\n#define OUT_Q8 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
+        ),
+        6 => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady_fork",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define IN_Q8 1\n#define OUT_Q8 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
+        ),
+        else => try buildKernel(
+            "tnx_gdn_verify_1disp_lazy_commit_i8_q8_steady_fork_row_map",
+            &.{
+                "qkv", "x_in", "w_ab", "state_in_q", "state_in_s",
+                "prev_pk", "prev_pv", "prev_pg", "prev_conv_in", "prev_path_lens",
+                "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "norm_w", "row_map", "lane_modes",
+            },
+            &outs,
+            SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 0\n#define OUT_I8 1\n#define LAZY_COMMIT 1\n#define ROW_MAP 1\n#define IN_Q8 1\n#define OUT_Q8 1\n#define FORK_TREE 1\n#define PATH_PACK 1\n",
         ),
     };
     gdn_verify_lazy_i8_q8_kernels[slot] = k;
@@ -2979,6 +3109,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     k_scale: mlx.mlx_array,
     norm_w: mlx.mlx_array,
     row_map_opt: ?mlx.mlx_array, // optional [B] i32 when ROW_MAP=1
+    lane_modes_opt: ?mlx.mlx_array, // optional [B] i32 when FORK_TREE=1 (PATH_PACK=1)
     state_cap: c_int, // cap >= B (equals B when row_map_opt == null)
     eps: f32,
     hk: c_int,
@@ -2992,6 +3123,8 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
     if (batch < 1 or batch > 256 or state_cap < batch or state_cap > 256 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     const use_row_map = row_map_opt != null;
+    const use_fork_tree = lane_modes_opt != null;
+    if (use_fork_tree and t_len > 4) return error.TurboNaxBadShape;
     if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
@@ -3039,6 +3172,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
         const rm_sh = mlx.getShape(rm);
         if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
     }
+    if (lane_modes_opt) |lm| {
+        const lm_sh = mlx.getShape(lm);
+        if (lm_sh.len != 1 or lm_sh[0] != batch or mlx.mlx_array_dtype(lm) != .int32) return error.TurboNaxBadShape;
+    }
     if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
@@ -3084,7 +3221,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     };
 
     const gt = gateDtype(dt, st_dt);
-    const kern = try getGdnVerifyLazyI8Kernel(use_row_map);
+    const kern = try getGdnVerifyLazyI8Kernel(use_row_map, use_fork_tree);
     const eps_bits: u32 = @bitCast(eps);
     const key = GdnVerifyLazyI8CfgKey{
         .hk = hk,
@@ -3098,6 +3235,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
         .k_dim = k_dim,
         .eps_bits = eps_bits,
         .use_row_map = use_row_map,
+        .use_fork_tree = use_fork_tree,
         .dt = dt,
         .st = st_dt,
         .nw_dt = nw_dt,
@@ -3151,18 +3289,30 @@ fn gdnVerifyTreeBatchLazyCommitI8Impl(
     };
     _ = std.c.pthread_mutex_unlock(&g_epi_mu);
 
-    const ins15 = [_]mlx.mlx_array{
-        j_all, x_in, w_ab, prev_ssm_state,
-        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
-        conv_w, a_log, dt_bias, qs_0d, ks_0d, norm_w,
-    };
-    const ins16 = [_]mlx.mlx_array{
-        j_all, x_in, w_ab, prev_ssm_state,
-        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
-        conv_w, a_log, dt_bias, qs_0d, ks_0d, norm_w, row_map_opt orelse prev_path_lens,
-    };
-    const ins_slice: []const mlx.mlx_array = if (use_row_map) &ins16 else &ins15;
-    const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
+    var ins_buf: [17]mlx.mlx_array = undefined;
+    var n_ins: usize = 0;
+    ins_buf[n_ins] = j_all; n_ins += 1;
+    ins_buf[n_ins] = x_in; n_ins += 1;
+    ins_buf[n_ins] = w_ab; n_ins += 1;
+    ins_buf[n_ins] = prev_ssm_state; n_ins += 1;
+    ins_buf[n_ins] = prev_pk; n_ins += 1;
+    ins_buf[n_ins] = prev_pv; n_ins += 1;
+    ins_buf[n_ins] = prev_pg; n_ins += 1;
+    ins_buf[n_ins] = prev_conv_in; n_ins += 1;
+    ins_buf[n_ins] = prev_path_lens; n_ins += 1;
+    ins_buf[n_ins] = conv_w; n_ins += 1;
+    ins_buf[n_ins] = a_log; n_ins += 1;
+    ins_buf[n_ins] = dt_bias; n_ins += 1;
+    ins_buf[n_ins] = qs_0d; n_ins += 1;
+    ins_buf[n_ins] = ks_0d; n_ins += 1;
+    ins_buf[n_ins] = norm_w; n_ins += 1;
+    if (row_map_opt) |rm| {
+        ins_buf[n_ins] = rm; n_ins += 1;
+    }
+    if (lane_modes_opt) |lm| {
+        ins_buf[n_ins] = lm; n_ins += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -3217,7 +3367,7 @@ pub fn gdnVerifyTreeBatchLazyCommitI8(
         j_all, x_in, w_ab, prev_ssm_state,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
         conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
-        null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+        null, null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
     );
 }
 
@@ -3255,7 +3405,80 @@ pub fn gdnVerifyTreeBatchLazyCommitI8RowMap(
         j_all, x_in, w_ab, prev_ssm_state,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
         conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
-        row_map, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+        row_map, null, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Fused lazy-commit + fixed-stride `W<=4` depth-1 fork-tree GDN verify (`EPI_MODE == 11`, `LAZY_COMMIT == 1`, `FORK_TREE == 1`, `PATH_PACK == 1`).
+/// `prev_path_packs [B] i32` carries packed accepted paths (`L | n0<<4 | n1<<6 | n2<<8 | n3<<10`); `lane_modes [B] i32` carries per-lane mode (`0=LINEAR, 1=FORK2, 2=FORK3`).
+pub fn gdnVerifyTreeBatchLazyCommitI8Fork(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    prev_ssm_state: mlx.mlx_array, // [B, hv, dv, dk]
+    prev_pk: mlx.mlx_array, // [B, prev_TL, hk, dk]
+    prev_pv: mlx.mlx_array, // [B, prev_TL, hv, dv]
+    prev_pg: mlx.mlx_array, // [B, prev_TL, hv, 2] f32
+    prev_conv_in: mlx.mlx_array, // [B, 3 + prev_TL, C] bf16/f16
+    prev_path_packs: mlx.mlx_array, // [B] i32
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    lane_modes: mlx.mlx_array, // [B] i32
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Impl(
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_packs,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        null, lane_modes, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Sparse row-mapped fused lazy-commit + fixed-stride `W<=4` depth-1 fork-tree GDN verify (`EPI_MODE == 11`, `LAZY_COMMIT == 1`, `ROW_MAP == 1`, `FORK_TREE == 1`, `PATH_PACK == 1`).
+pub fn gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
+    j_all: mlx.mlx_array, // [1, B * T, qkv_stride] or [B * T, qkv_stride]
+    x_in: mlx.mlx_array, // [1, B * T, K] or [B * T, K]
+    w_ab: mlx.mlx_array, // [K, 2 * hv]
+    prev_ssm_state: mlx.mlx_array, // [state_cap, hv, dv, dk]
+    prev_pk: mlx.mlx_array, // [state_cap, prev_TL, hk, dk]
+    prev_pv: mlx.mlx_array, // [state_cap, prev_TL, hv, dv]
+    prev_pg: mlx.mlx_array, // [state_cap, prev_TL, hv, 2] f32
+    prev_conv_in: mlx.mlx_array, // [state_cap, 3 + prev_TL, C] bf16/f16
+    prev_path_packs: mlx.mlx_array, // [state_cap] i32
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map: mlx.mlx_array, // [B] i32
+    lane_modes: mlx.mlx_array, // [B] i32
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Impl(
+        j_all, x_in, w_ab, prev_ssm_state,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_packs,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        row_map, lane_modes, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
     );
 }
 
@@ -3309,6 +3532,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     k_scale: mlx.mlx_array,
     norm_w: mlx.mlx_array,
     row_map_opt: ?mlx.mlx_array,
+    lane_modes_opt: ?mlx.mlx_array,
     state_cap: c_int,
     eps: f32,
     hk: c_int,
@@ -3322,7 +3546,9 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
     if (batch < 1 or batch > 256 or state_cap < batch or state_cap > 256 or t_len < 1 or t_len > 16) return error.TurboNaxBadShape;
     const use_row_map = row_map_opt != null;
+    const use_fork_tree = lane_modes_opt != null;
     const in_is_q8 = prev_ssm_scale_opt != null;
+    if (use_fork_tree and t_len > 4) return error.TurboNaxBadShape;
     if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
     if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
     const grp = @divExact(hv, hk);
@@ -3376,6 +3602,10 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
         const rm_sh = mlx.getShape(rm);
         if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
     }
+    if (lane_modes_opt) |lm| {
+        const lm_sh = mlx.getShape(lm);
+        if (lm_sh.len != 1 or lm_sh[0] != batch or mlx.mlx_array_dtype(lm) != .int32) return error.TurboNaxBadShape;
+    }
     if (mlx.mlx_array_size(conv_w) != @as(usize, @intCast(4 * c_dim))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(a_log) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(dt_bias) != @as(usize, @intCast(hv))) return error.TurboNaxBadShape;
@@ -3425,7 +3655,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     };
 
     const gt = gateDtype(dt, .float32);
-    const kern = try getGdnVerifyLazyI8Q8Kernel(in_is_q8, use_row_map);
+    const kern = try getGdnVerifyLazyI8Q8Kernel(in_is_q8, use_row_map, use_fork_tree);
     const eps_bits: u32 = @bitCast(eps);
     const key = GdnVerifyLazyI8Q8CfgKey{
         .hk = hk,
@@ -3440,6 +3670,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
         .eps_bits = eps_bits,
         .in_is_q8 = in_is_q8,
         .use_row_map = use_row_map,
+        .use_fork_tree = use_fork_tree,
         .dt = dt,
         .st = st_dt,
         .nw_dt = nw_dt,
@@ -3496,7 +3727,7 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     };
     _ = std.c.pthread_mutex_unlock(&g_epi_mu);
 
-    var ins_buf: [17]mlx.mlx_array = undefined;
+    var ins_buf: [18]mlx.mlx_array = undefined;
     var n_ins: usize = 0;
     ins_buf[n_ins] = j_all; n_ins += 1;
     ins_buf[n_ins] = x_in; n_ins += 1;
@@ -3518,6 +3749,9 @@ fn gdnVerifyTreeBatchLazyCommitI8Q8Impl(
     ins_buf[n_ins] = norm_w; n_ins += 1;
     if (row_map_opt) |rm| {
         ins_buf[n_ins] = rm; n_ins += 1;
+    }
+    if (lane_modes_opt) |lm| {
+        ins_buf[n_ins] = lm; n_ins += 1;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins_buf, n_ins);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -3581,7 +3815,7 @@ pub fn gdnVerifyTreeBatchLazyCommitI8Q8(
         j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
         conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
-        null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+        null, null, batch, eps, hk, hv, dk, dv, batch, t_len, s,
     );
 }
 
@@ -3620,7 +3854,81 @@ pub fn gdnVerifyTreeBatchLazyCommitI8Q8RowMap(
         j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
         prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_lens,
         conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
-        row_map, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+        row_map, null, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Opt-in INT8 SSM state fused lazy-commit + fixed-stride `W<=4` depth-1 fork-tree verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, `FORK_TREE == 1`, `PATH_PACK == 1`).
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8Fork(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_packs: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    lane_modes: mlx.mlx_array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_packs,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        null, lane_modes, batch, eps, hk, hv, dk, dv, batch, t_len, s,
+    );
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped fused lazy-commit + fixed-stride `W<=4` depth-1 fork-tree verify (`EPI_MODE == 11`, `OUT_Q8 == 1`, `ROW_MAP == 1`, `FORK_TREE == 1`, `PATH_PACK == 1`).
+pub fn gdnVerifyTreeBatchLazyCommitI8Q8ForkRowMap(
+    j_all: mlx.mlx_array,
+    x_in: mlx.mlx_array,
+    w_ab: mlx.mlx_array,
+    prev_ssm_state: mlx.mlx_array,
+    prev_ssm_scale_opt: ?mlx.mlx_array,
+    prev_pk: mlx.mlx_array,
+    prev_pv: mlx.mlx_array,
+    prev_pg: mlx.mlx_array,
+    prev_conv_in: mlx.mlx_array,
+    prev_path_packs: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    a_log: mlx.mlx_array,
+    dt_bias: mlx.mlx_array,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    norm_w: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    lane_modes: mlx.mlx_array,
+    state_cap: c_int,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    t_len: c_int,
+    s: mlx.mlx_stream,
+) !GdnVerifyTreeLazyI8Q8Out {
+    return gdnVerifyTreeBatchLazyCommitI8Q8Impl(
+        j_all, x_in, w_ab, prev_ssm_state, prev_ssm_scale_opt,
+        prev_pk, prev_pv, prev_pg, prev_conv_in, prev_path_packs,
+        conv_w, a_log, dt_bias, q_scale, k_scale, norm_w,
+        row_map, lane_modes, state_cap, eps, hk, hv, dk, dv, batch, t_len, s,
     );
 }
 
@@ -4013,14 +4321,16 @@ fn gdnCommitBatchImpl(
     s: mlx.mlx_stream,
 ) !GdnCommitBatchOut {
     if (!mlx.streamIsGpu(s)) return error.TurboNaxBadShape;
-    if (mode > 3) return error.TurboNaxBadShape;
-    if ((mode == 3) != (row_map_opt != null)) return error.TurboNaxBadShape;
+    if (mode > 3 and mode != 6 and mode != 7) return error.TurboNaxBadShape;
+    const is_row_map = (mode == 3 or mode == 7);
+    if (is_row_map != (row_map_opt != null)) return error.TurboNaxBadShape;
+    const has_state_final = (mode < 2);
     if (dk != 128 or dv != 128 or hv < 2 or @rem(hv, 2) != 0 or hk < 1 or @rem(hv, hk) != 0) return error.TurboNaxBadShape;
     const dt = mlx.mlx_array_dtype(conv_in);
     const st_dt = mlx.mlx_array_dtype(state_init);
     if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
     if (st_dt != .float32 and st_dt != .bfloat16 and st_dt != .float16) return error.TurboNaxBadShape;
-    if (mode < 2) {
+    if (has_state_final) {
         const sf = state_final_opt orelse return error.TurboNaxBadShape;
         if (mlx.mlx_array_dtype(sf) != st_dt) return error.TurboNaxBadShape;
     }
@@ -4051,7 +4361,7 @@ fn gdnCommitBatchImpl(
     const ci_sh = mlx.getShape(conv_in);
     const pl_sh = mlx.getShape(path_lens);
     if (sr_sh.len != 4 or sr_sh[0] != state_cap or sr_sh[1] != hv or sr_sh[2] != dv or sr_sh[3] != dk) return error.TurboNaxBadShape;
-    if (mode < 2) {
+    if (has_state_final) {
         const sf_sh = mlx.getShape(state_final_opt.?);
         if (sf_sh.len != 4 or sf_sh[0] != state_cap or sf_sh[1] != hv or sf_sh[2] != dv or sf_sh[3] != dk) return error.TurboNaxBadShape;
     }
@@ -4101,7 +4411,7 @@ fn gdnCommitBatchImpl(
     const ins7 = [_]mlx.mlx_array{ state_init, state_final_opt orelse state_init, pk, pv, pg, conv_in, path_lens };
     const ins6 = [_]mlx.mlx_array{ state_init, pk, pv, pg, conv_in, path_lens };
     const ins7_rm = [_]mlx.mlx_array{ state_init, pk, pv, pg, conv_in, path_lens, row_map_opt orelse path_lens };
-    const ins_slice: []const mlx.mlx_array = if (mode == 3) &ins7_rm else if (mode == 2) &ins6 else &ins7;
+    const ins_slice: []const mlx.mlx_array = if (is_row_map) &ins7_rm else if (!has_state_final) &ins6 else &ins7;
     const iv = mlx.mlx_vector_array_new_data(ins_slice.ptr, ins_slice.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -4195,6 +4505,41 @@ pub fn gdnCommitBatchFromInOnlyRowMap(
     return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_lens, row_map, hk, hv, dk, dv, 3, s);
 }
 
+/// Single-dispatch batched GDN commit with packed fork paths (`EPI_MODE == 14`, `FROM_IN == 2`, `PATH_PACK == 1`).
+pub fn gdnCommitBatchFromInOnlyPathPack(
+    state_in: mlx.mlx_array, // [B, HV, 128, 128]
+    pk: mlx.mlx_array, // [B, TL, HK, 128]
+    pv: mlx.mlx_array, // [B, TL, HV, 128]
+    pg: mlx.mlx_array, // [B, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [B, 3 + TL, C] bf16/f16
+    path_packs: mlx.mlx_array, // [B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_packs, null, hk, hv, dk, dv, 6, s);
+}
+
+/// Sparse row-mapped batched GDN commit/export with packed fork paths (`EPI_MODE == 14`, `FROM_IN == 2`, `ROW_MAP == 1`, `PATH_PACK == 1`).
+pub fn gdnCommitBatchFromInOnlyPathPackRowMap(
+    state_in: mlx.mlx_array, // [state_cap, HV, 128, 128]
+    pk: mlx.mlx_array, // [state_cap, TL, HK, 128]
+    pv: mlx.mlx_array, // [state_cap, TL, HV, 128]
+    pg: mlx.mlx_array, // [state_cap, TL, HV, 2] f32
+    conv_in: mlx.mlx_array, // [state_cap, 3 + TL, C] bf16/f16
+    path_packs: mlx.mlx_array, // [state_cap] i32
+    row_map: mlx.mlx_array, // [out_B] i32
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchImpl(state_in, null, pk, pv, pg, conv_in, path_packs, row_map, hk, hv, dk, dv, 7, s);
+}
+
 fn gdnCommitBatchQ8Impl(
     state_in_q: mlx.mlx_array, // [cap, HV, 128, 128] i8
     state_in_s: mlx.mlx_array, // [cap, HV, 128, 4] f16
@@ -4205,6 +4550,7 @@ fn gdnCommitBatchQ8Impl(
     path_lens: mlx.mlx_array, // [cap] i32
     row_map_opt: ?mlx.mlx_array, // [out_B] i32 when use_row_map
     out_state_dt: mlx.mlx_dtype, // .bfloat16 / .float16 / .float32
+    path_pack: bool,
     hk: c_int,
     hv: c_int,
     dk: c_int,
@@ -4248,7 +4594,7 @@ fn gdnCommitBatchQ8Impl(
     if (ci_sh.len != 3 or ci_sh[0] != state_cap or ci_sh[1] != 3 + t_len or ci_sh[2] != c_dim) return error.TurboNaxBadShape;
     if (pl_sh.len != 1 or pl_sh[0] != state_cap) return error.TurboNaxBadShape;
 
-    const mode: u8 = if (row_map_opt != null) 5 else 4;
+    const mode: u8 = if (path_pack) (if (row_map_opt != null) @as(u8, 9) else @as(u8, 8)) else (if (row_map_opt != null) @as(u8, 5) else @as(u8, 4));
     const kern = try getGdnCommitBatchKernelMode(mode);
     const key = GdnCommitBatchCfgKey{
         .hk = hk,
@@ -4325,7 +4671,7 @@ pub fn gdnCommitBatchFromInOnlyQ8(
     dv: c_int,
     s: mlx.mlx_stream,
 ) !GdnCommitBatchOut {
-    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, null, out_state_dt, hk, hv, dk, dv, s);
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, null, out_state_dt, false, hk, hv, dk, dv, s);
 }
 
 /// Opt-in INT8 SSM state sparse row-mapped flush/exit (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 1`):
@@ -4347,7 +4693,46 @@ pub fn gdnCommitBatchFromInOnlyQ8RowMap(
     dv: c_int,
     s: mlx.mlx_stream,
 ) !GdnCommitBatchOut {
-    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map, out_state_dt, hk, hv, dk, dv, s);
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_lens, row_map, out_state_dt, false, hk, hv, dk, dv, s);
+}
+
+/// Opt-in INT8 SSM state flush/exit with packed fork paths (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 0`, `PATH_PACK == 1`).
+pub fn gdnCommitBatchFromInOnlyQ8PathPack(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_packs: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_packs, null, out_state_dt, true, hk, hv, dk, dv, s);
+}
+
+/// Opt-in INT8 SSM state sparse row-mapped flush/exit with packed fork paths (`EPI_MODE == 14`, `FROM_IN == 2`, `IN_Q8 == 1`, `ROW_MAP == 1`, `PATH_PACK == 1`).
+pub fn gdnCommitBatchFromInOnlyQ8PathPackRowMap(
+    state_in_q: mlx.mlx_array,
+    state_in_s: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    pg: mlx.mlx_array,
+    conv_in: mlx.mlx_array,
+    path_packs: mlx.mlx_array,
+    row_map: mlx.mlx_array,
+    out_state_dt: mlx.mlx_dtype,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    s: mlx.mlx_stream,
+) !GdnCommitBatchOut {
+    return gdnCommitBatchQ8Impl(state_in_q, state_in_s, pk, pv, pg, conv_in, path_packs, row_map, out_state_dt, true, hk, hv, dk, dv, s);
 }
 
 /// Fused Q/K RMSNorm+RoPE + V transpose (+ optional k_raw extract) directly from `joined_qkvi` output `[1, S, J_STRIDE]` or `[S, J_STRIDE]`.
