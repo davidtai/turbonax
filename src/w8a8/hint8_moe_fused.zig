@@ -2382,9 +2382,9 @@ fn moeSumTopKWithSharedImpl(
             _ = std.c.pthread_mutex_unlock(&g_fused_mu);
         }
         const osh = [_]c_int{ m_rows, k_out };
-        const c4_tot = @divExact(k_out, 4);
-        const tg_x = @min(@as(c_int, 256), c4_tot);
-        const grid_x = @divTrunc(c4_tot + tg_x - 1, tg_x) * tg_x;
+        const c_tot = if (@rem(k_out, 8) == 0) @divExact(k_out, 8) else @divExact(k_out, 4);
+        const tg_x = @min(@as(c_int, 256), c_tot);
+        const grid_x = @divTrunc(c_tot + tg_x - 1, tg_x) * tg_x;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &osh, 2, out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid_x, m_rows, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, 1, 1));

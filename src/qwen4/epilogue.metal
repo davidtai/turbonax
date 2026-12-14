@@ -1722,9 +1722,28 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
 #endif
 #if LAZY_COMMIT
 if constexpr (TG_SG == 8) {
-  // 256-thread (8-SG) fused Phase A + Phase D slice loop:
-  // Uniform barrier ensures q/k/v/g/b SMEM are complete before streaming DV_SLICE rows per slice,
-  // halving register pressure (st[DV_SLICE][4]) for 3-4+ concurrent TGs/core with 0-ULP bit-exactness.
+  // 256-thread (8-SG) fused Phase A + Phase D slice loop with sl+1 software prefetch:
+  // Issue slice-0 state_in loads before the TG barrier to hide cold DRAM latency behind
+  // conv1d/ab synchronization, then prefetch slice sl+1 before the TL recurrence of slice sl
+  // (zero extra SMEM, minimal live regs, 0-ULP bit-exact across IN_Q8/OUT_Q8/FORK_TREE/DV_SLICE).
+#if IN_Q8
+  char4 pf_q[DV_SLICE];
+  half pf_s[DV_SLICE];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < DV_SLICE; ++r) {
+    const size_t q_base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+    const size_t s_base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 4u + size_t(lane >> 3);
+    pf_q[r] = *(const device char4*)(state_in_q_b + q_base);
+    pf_s[r] = state_in_s_b[s_base];
+  }
+#else
+  vec<StT, 4> pf_st[DV_SLICE];
+#pragma clang loop unroll(full)
+  for (int r = 0; r < DV_SLICE; ++r) {
+    const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+    pf_st[r] = *(const device vec<StT, 4>*)(state_in_b + base);
+  }
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint kh_slot = (GRP == 1) ? h_local : 0u;
   const uint hk_idx = hv_idx / uint(GRP);
@@ -1738,10 +1757,8 @@ if constexpr (TG_SG == 8) {
 #if IN_Q8
 #pragma clang loop unroll(full)
     for (int r = 0; r < DV_SLICE; ++r) {
-      const size_t q_base = (size_t(hv_idx) * 128u + size_t(sl_dv_base + uint(r))) * 128u + size_t(lane) * 4u;
-      const size_t s_base = (size_t(hv_idx) * 128u + size_t(sl_dv_base + uint(r))) * 4u + size_t(lane >> 3);
-      const char4 q4 = *(const device char4*)(state_in_q_b + q_base);
-      const float sc_in = float(state_in_s_b[s_base]);
+      const char4 q4 = pf_q[r];
+      const float sc_in = float(pf_s[r]);
       st[r][0] = float(q4[0]) * sc_in;
       st[r][1] = float(q4[1]) * sc_in;
       st[r][2] = float(q4[2]) * sc_in;
@@ -1750,8 +1767,7 @@ if constexpr (TG_SG == 8) {
 #else
 #pragma clang loop unroll(full)
     for (int r = 0; r < DV_SLICE; ++r) {
-      const size_t base = (size_t(hv_idx) * 128u + size_t(sl_dv_base + uint(r))) * 128u + size_t(lane) * 4u;
-      const vec<StT, 4> st_init = *(const device vec<StT, 4>*)(state_in_b + base);
+      const vec<StT, 4> st_init = pf_st[r];
       st[r][0] = float(st_init[0]);
       st[r][1] = float(st_init[1]);
       st[r][2] = float(st_init[2]);
@@ -1846,6 +1862,27 @@ if constexpr (TG_SG == 8) {
       for (int i = 0; i < 4; ++i) st[r][i] = float(st_c[i]);
     }
 #endif
+
+    // Prefetch slice sl+1 state_in BEFORE running the TL recurrence of slice sl
+    // so DRAM latency overlaps with TL iterations of SMEM-resident recurrence ALU.
+    if (sl + 1 < N_DV_SLICES) {
+      const uint nxt_dv_base = sl_dv_base + uint(DV_SLICE);
+#if IN_Q8
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_SLICE; ++r) {
+        const size_t q_base = (size_t(hv_idx) * 128u + size_t(nxt_dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+        const size_t s_base = (size_t(hv_idx) * 128u + size_t(nxt_dv_base + uint(r))) * 4u + size_t(lane >> 3);
+        pf_q[r] = *(const device char4*)(state_in_q_b + q_base);
+        pf_s[r] = state_in_s_b[s_base];
+      }
+#else
+#pragma clang loop unroll(full)
+      for (int r = 0; r < DV_SLICE; ++r) {
+        const size_t base = (size_t(hv_idx) * 128u + size_t(nxt_dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+        pf_st[r] = *(const device vec<StT, 4>*)(state_in_b + base);
+      }
+#endif
+    }
 
     for (int t = 0; t < TL; ++t) {
 #if FORK_TREE

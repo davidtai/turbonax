@@ -113,7 +113,7 @@ const BmaxH8CfgKey = struct { m: c_int, b_blk: c_int, vocab: c_int, num_tgs: c_i
 const BmaxQ4CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4CfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4ReduceCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int };
-const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, wide_reg_w: bool, wide_nax: bool = false, wide_nax_smallm: bool = false, wide_nax_m128: bool = false, wide_nax_m128_bn64: bool = false, wide_nax_i8: bool = false, max_tiles: u8 = 0, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, wide_reg_w: bool, wide_nax: bool = false, wide_nax_smallm: bool = false, wide_nax_m128: bool = false, wide_nax_m128_bn64: bool = false, wide_nax_i8: bool = false, wide_nax_i8_m128: bool = false, max_tiles: u8 = 0, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const RotQ2I8CfgKey = struct { m: c_int, k: c_int, h_blk: c_int, invb: u32, out_dt: mlx.mlx_dtype };
 const Top32RerankCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, is_row: bool, need_lse: bool, return_topk: bool = false, rerank_k: u8 = 32, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Q2FastReduceCfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int };
@@ -153,6 +153,7 @@ var q2_top32_wide_nax_smallm_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(nul
 var q2_top32_wide_nax_m128_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_nax_m128_bn64_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_nax_i8_kernels: [9]?mlx.mlx_fast_metal_kernel = @splat(null);
+var q2_top32_wide_nax_i8_m128_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rot_q2_i8_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_fast_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q2_top32_rerank_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -161,6 +162,7 @@ var g_q2_wide_nax_smallm_state: std.atomic.Value(u8) = .init(255);
 var g_q2_wide_nax_m128_state: std.atomic.Value(u8) = .init(255);
 var g_q2_wide_nax_m128_bn64_state: std.atomic.Value(u8) = .init(255);
 var g_q2_wide_nax_i8_state: std.atomic.Value(u8) = .init(255);
+var g_q2_wide_nax_i8_m128_state: std.atomic.Value(u8) = .init(255);
 var g_q2_pass2_greedy_k_state: std.atomic.Value(u8) = .init(255);
 
 /// Runtime toggle for opt-in NAX Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX=1`, cached atomic, default OFF).
@@ -264,7 +266,7 @@ pub fn setQ2WideNaxSmallMOverride(mode: ?u8) void {
 /// Effective max rows per Q2-G64 Pass-1 call: `q2_max_m` (`1024`) when NAX Q2 Pass-1 is enabled, else `128`
 /// (preserving 2-pass `WIDE_REG_W` chunking when NAX Q2 is disabled instead of `TM=8` fallback).
 pub fn q2MaxM() c_int {
-    return if (q2WideNaxM128Bn64Enabled() or q2WideNaxM128Enabled() or q2WideNaxEnabled() or q2WideNaxI8Enabled()) q2_max_m else 128;
+    return if (q2WideNaxM128Bn64Enabled() or q2WideNaxM128Enabled() or q2WideNaxEnabled() or q2WideNaxI8Enabled() or q2WideNaxI8M128Enabled()) q2_max_m else 128;
 }
 
 /// Runtime toggle for opt-in W2A8 INT8-NAX Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX_I8=1`, cached atomic, default OFF).
@@ -283,6 +285,25 @@ pub fn q2WideNaxI8Enabled() bool {
 /// Explicit override for W2A8 parity/benchmark harnesses (`null` restores env-driven cache).
 pub fn setQ2WideNaxI8Override(enable: ?bool) void {
     g_q2_wide_nax_i8_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
+}
+
+/// Runtime toggle for opt-in W2A8 INT8-NAX BM=128 BN=64 (`BN_SG=16`, `NSG=4`, 5.25 KB SMEM) Q2-G64 Pass 1
+/// for `M > 64` (`TNX_Q2_WIDE_NAX_I8_M128=1`, cached atomic, default OFF): 236 TOP/s INT8 NAX + 2x fewer Q2 reads.
+pub fn q2WideNaxI8M128Enabled() bool {
+    const cur = g_q2_wide_nax_i8_m128_state.load(.acquire);
+    if (cur != 255) return cur != 0;
+    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_I8_M128");
+    const on: u8 = if (raw) |p| blk: {
+        const s = std.mem.sliceTo(p, 0);
+        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
+    } else 0;
+    g_q2_wide_nax_i8_m128_state.store(on, .release);
+    return on != 0;
+}
+
+/// Explicit override for W2A8 BM=128 BN=64 parity/benchmark harnesses (`null` restores env-driven cache).
+pub fn setQ2WideNaxI8M128Override(enable: ?bool) void {
+    g_q2_wide_nax_i8_m128_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
 }
 var swiglu_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var narrow_blk_maj_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -873,6 +894,40 @@ fn q2Top32WideNaxI8Kernel(need_lse: bool, top_k_p1_is_1: bool, max_tiles: u8) !m
         std.heap.c_allocator,
         "{s}\n#define Q2_WIDE_NAX_I8 1\n#define MAX_TILES {d}\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n",
         .{ HEADER, max_tiles, @intFromBool(need_lse), @intFromBool(eff_k1) },
+        0,
+    );
+    defer std.heap.c_allocator.free(hdr);
+    const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
+    const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
+    const kern = try newKernelWithHeader(
+        kname.ptr,
+        &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" },
+        if (need_lse) &outs_lse else &outs_nolse,
+        SRC_STEP15,
+        hdr.ptr,
+    );
+    slot.* = kern;
+    return kern;
+}
+
+fn q2Top32WideNaxI8M128Kernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fast_metal_kernel {
+    const eff_k1 = !need_lse and top_k_p1_is_1;
+    const slot_idx: usize = if (need_lse) 2 else @as(usize, @intFromBool(eff_k1));
+    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
+    const slot = &q2_top32_wide_nax_i8_m128_kernels[slot_idx];
+    if (slot.*) |kern| return kern;
+    const kname = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "tnx_q2_g64_nax_i8_m128_lse{d}_k1{d}",
+        .{ @intFromBool(need_lse), @intFromBool(eff_k1) },
+        0,
+    );
+    defer std.heap.c_allocator.free(kname);
+    const hdr = try std.fmt.allocPrintSentinel(
+        std.heap.c_allocator,
+        "{s}\n#define Q2_WIDE_NAX_I8_M128 1\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n",
+        .{ HEADER, @intFromBool(need_lse), @intFromBool(eff_k1) },
         0,
     );
     defer std.heap.c_allocator.free(hdr);
@@ -1827,21 +1882,24 @@ fn q2Pass1ScanImpl(
     const smallm_nax_mode = q2WideNaxSmallMMode();
     const x_in_dt = mlx.mlx_array_dtype(x);
     const x_rot_ok = (x_in_dt == .bfloat16 or x_in_dt == .float16 or x_in_dt == .float32);
-    const want_wide_nax_i8 = is_wide and q2WideNaxI8Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
+    const want_wide_nax_i8_m128 = (m > 64) and q2WideNaxI8M128Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
+    const want_wide_nax_i8 = is_wide and !want_wide_nax_i8_m128 and q2WideNaxI8Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
     const want_smallm_nax64 = (!is_wide) and (m >= 4) and (smallm_nax_mode == 1) and (@rem(k, 64) == 0) and nax_avail;
-    const want_m128_bn64 = (m > 64) and !want_wide_nax_i8 and q2WideNaxM128Bn64Enabled() and (@rem(k, 64) == 0) and nax_avail;
-    const bn_cand: c_int = if (want_smallm_nax64 or want_m128_bn64) 64 else 128;
+    const want_m128_bn64 = (m > 64) and !want_wide_nax_i8_m128 and !want_wide_nax_i8 and q2WideNaxM128Bn64Enabled() and (@rem(k, 64) == 0) and nax_avail;
+    const bn_cand: c_int = if (want_smallm_nax64 or want_m128_bn64 or want_wide_nax_i8_m128) 64 else 128;
     const num_tgs_cand = @divTrunc(vocab + bn_cand - 1, bn_cand);
     const top_k_p1_cand: c_int = top_k_p1_in orelse if (num_tgs_cand >= 8) 4 else 32;
+    const use_wide_nax_i8_m128 = want_wide_nax_i8_m128 and (top_k_p1_cand <= 16);
     const use_smallm_nax64_pre = want_smallm_nax64 and (top_k_p1_cand <= 16);
     const use_m128_bn64_pre = want_m128_bn64 and (top_k_p1_cand <= 16);
-    const bn: c_int = if (use_smallm_nax64_pre or use_m128_bn64_pre) 64 else 128;
+    const bn: c_int = if (use_smallm_nax64_pre or use_m128_bn64_pre or use_wide_nax_i8_m128) 64 else 128;
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
     const top_k_p1: c_int = top_k_p1_in orelse if (num_tgs >= 8) 4 else 32;
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
     const top_k_p1_is_1 = (top_k_p1 == 1 and !need_lse);
     const use_wide_nax_i8 = want_wide_nax_i8 and (top_k_p1 <= 16);
+    const uses_nax_i8 = use_wide_nax_i8_m128 or use_wide_nax_i8;
 
     var xq_i8_opt: ?mlx.mlx_array = null;
     defer if (xq_i8_opt) |arr| {
@@ -1852,7 +1910,7 @@ fn q2Pass1ScanImpl(
         _ = mlx.mlx_array_free(arr);
     };
 
-    const x_rot = if (use_wide_nax_i8) blk_rot_i8: {
+    const x_rot = if (uses_nax_i8) blk_rot_i8: {
         const f = bf64.Format.hint8(@intCast(k)) orelse return error.TurboNaxBadShape;
         const rq = try rotateHint8WithQ2G64Quant(x, @intCast(f.h), .float16, s);
         xq_i8_opt = rq.xq;
@@ -1879,15 +1937,17 @@ fn q2Pass1ScanImpl(
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
     const use_wide_nax_smallm = use_smallm_nax64_pre and (xrot_dt == .float16);
     const use_wide_nax_m128_bn64 = use_m128_bn64_pre and (xrot_dt == .float16);
-    const use_wide_nax_m128 = (m > 64) and !use_wide_nax_i8 and !use_wide_nax_m128_bn64 and q2WideNaxM128Enabled() and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
-    const use_wide_nax = ((is_wide and q2WideNaxEnabled()) or ((!is_wide) and (m >= 4) and (smallm_nax_mode == 2))) and !use_wide_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
-    const uses_nax_p1 = use_wide_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax_m128 or use_wide_nax or use_wide_nax_smallm;
+    const use_wide_nax_m128 = (m > 64) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and q2WideNaxM128Enabled() and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
+    const use_wide_nax = ((is_wide and q2WideNaxEnabled()) or ((!is_wide) and (m >= 4) and (smallm_nax_mode == 2))) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
+    const uses_nax_p1 = uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax_m128 or use_wide_nax or use_wide_nax_smallm;
     const wide_reg_w = is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8;
     const wide_cap: c_int = if (m <= 80) 80 else 128;
     const max_tiles_i8: u8 = if (use_wide_nax_i8) (if (m <= 32) 2 else if (m <= 48) 3 else 4) else 0;
-    const tg_threads: c_int = if (use_wide_nax_m128) 256 else if (use_wide_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm) 128 else 256;
+    const tg_threads: c_int = if (use_wide_nax_m128) 256 else if (uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm) 128 else 256;
 
-    const kern1 = if (use_wide_nax_i8)
+    const kern1 = if (use_wide_nax_i8_m128)
+        try q2Top32WideNaxI8M128Kernel(need_lse, top_k_p1_is_1)
+    else if (use_wide_nax_i8)
         try q2Top32WideNaxI8Kernel(need_lse, top_k_p1_is_1, max_tiles_i8)
     else if (use_wide_nax_m128_bn64)
         try q2Top32WideNaxM128Bn64Kernel(need_lse, top_k_p1_is_1)
@@ -1916,6 +1976,7 @@ fn q2Pass1ScanImpl(
         .wide_nax_m128 = use_wide_nax_m128,
         .wide_nax_m128_bn64 = use_wide_nax_m128_bn64,
         .wide_nax_i8 = use_wide_nax_i8,
+        .wide_nax_i8_m128 = use_wide_nax_i8_m128,
         .max_tiles = max_tiles_i8,
         .cap_bits = cap_bits,
         .inv_cap_bits = inv_cap_bits,
@@ -1951,7 +2012,7 @@ fn q2Pass1ScanImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOP_K_P1", top_k_p1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SOFTCAP_BITS", @bitCast(cap_bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SOFTCAP_BITS", @bitCast(inv_cap_bits)));
-        if (!use_wide_nax_i8) {
+        if (!uses_nax_i8) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", xrot_dt));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out_dt));
@@ -1961,7 +2022,7 @@ fn q2Pass1ScanImpl(
     _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
     const ins1_i8 = [_]mlx.mlx_array{ xq_i8_opt orelse x_rot, xs_sum_opt orelse x_rot, q2_w, q2_s, q2_b, mask_arr };
     const ins1_f16 = [_]mlx.mlx_array{ x_rot, q2_w, q2_s, q2_b, mask_arr };
-    const iv1 = if (use_wide_nax_i8)
+    const iv1 = if (uses_nax_i8)
         mlx.mlx_vector_array_new_data(&ins1_i8, ins1_i8.len)
     else
         mlx.mlx_vector_array_new_data(&ins1_f16, ins1_f16.len);
@@ -3142,6 +3203,7 @@ pub fn runBugfixQ2StageXParity(s: mlx.mlx_stream) !void {
     setQ2WideNaxM128Override(false);
     setQ2WideNaxM128Bn64Override(false);
     setQ2WideNaxI8Override(false);
+    setQ2WideNaxI8M128Override(false);
     setQ2WideNaxSmallMOverride(0);
     setQ2Pass2GreedyKOverride(32);
     defer {
@@ -3149,6 +3211,7 @@ pub fn runBugfixQ2StageXParity(s: mlx.mlx_stream) !void {
         setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
         setQ2WideNaxI8Override(null);
+        setQ2WideNaxI8M128Override(null);
         setQ2WideNaxSmallMOverride(null);
         setQ2Pass2GreedyKOverride(null);
     }
@@ -3381,11 +3444,13 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
         setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
         setQ2WideNaxI8Override(null);
+        setQ2WideNaxI8M128Override(null);
         setQ2Pass2GreedyKOverride(null);
     }
     setQ2WideNaxM128Override(false);
     setQ2WideNaxM128Bn64Override(false);
     setQ2WideNaxI8Override(false);
+    setQ2WideNaxI8M128Override(false);
     setQ2Pass2GreedyKOverride(32);
 
     const vocab: c_int = 248320;
@@ -3723,10 +3788,12 @@ pub fn runWave8CQ2W2A8Parity(st: mlx.mlx_stream) !void {
         setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
         setQ2WideNaxI8Override(null);
+        setQ2WideNaxI8M128Override(null);
         setQ2Pass2GreedyKOverride(null);
     }
     setQ2WideNaxM128Override(false);
     setQ2WideNaxM128Bn64Override(false);
+    setQ2WideNaxI8M128Override(false);
     setQ2Pass2GreedyKOverride(32);
 
     const vocab: c_int = 248320;
@@ -4097,9 +4164,11 @@ pub fn runWave10Q2WstatParity(st: mlx.mlx_stream) !void {
         setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
         setQ2WideNaxI8Override(null);
+        setQ2WideNaxI8M128Override(null);
         setQ2Pass2GreedyKOverride(null);
     }
     setQ2WideNaxM128Bn64Override(false);
+    setQ2WideNaxI8M128Override(false);
     setQ2Pass2GreedyKOverride(32);
 
     const vocab: c_int = 248320;

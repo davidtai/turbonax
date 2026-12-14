@@ -9786,12 +9786,15 @@ if (int(lane_23) < hc_n_23) {
 #elif HC_MODE == 24
 
 // Wave 9A (3-launch HC): Fused Launch 3 + Launch 4 (`HC_MODE == 23` prologue + `HC_MODE == 6` FROM_H=1 NAX up-mix).
-// Reduces down_part [SK, M, 256] f32 -> SiLU + SplitMix64 + FWHT256 + INT8-RF quant directly into SMEM
+// Reduces down_part [SK, M, 256] f32 (or f16 when PART_F16 != 0) -> SiLU + SplitMix64 + FWHT256 + INT8-RF quant directly into SMEM
 // (act_q_t [BM, 272] int8, act_s_t [BM] f32), optionally reduces inj_part [HC, M, HC] -> inj [1, M, HC, 1] bf16
 // on tg_x == 0 (1 TG per M-tile, zero atomics, zero overlap), then runs exact HC_MODE == 6 FROM_H=1 NAX up-mix -> mixed.
 // Grid: ((HIDDEN / BN) * NT, (M + BM - 1) / BM, 1), TG: (NT, 1, 1). Zero M-templated PSOs; M read dynamically from down_part_shape[1].
 #ifndef HC_WITH_INJ_PART
 #define HC_WITH_INJ_PART 0
+#endif
+#ifndef PART_F16
+#define PART_F16 0
 #endif
 
 using namespace mpp::tensor_ops;
@@ -9881,6 +9884,16 @@ threadgroup bfloat* nw_t_24 = (threadgroup bfloat*)(ir_t_24 + HC * BM);
         float4 e0 = float4(0.0f), e1 = float4(0.0f);
 #pragma clang loop unroll(full)
         for (int k_i = 0; k_i < 4; ++k_i) {
+#if PART_F16 != 0
+          const uint4 u0 = *(const device uint4*)(down_part + size_t(k_i * 4 + 0) * m_stride_24 + base_24);
+          const uint4 u1 = *(const device uint4*)(down_part + size_t(k_i * 4 + 1) * m_stride_24 + base_24);
+          const uint4 u2 = *(const device uint4*)(down_part + size_t(k_i * 4 + 2) * m_stride_24 + base_24);
+          const uint4 u3 = *(const device uint4*)(down_part + size_t(k_i * 4 + 3) * m_stride_24 + base_24);
+          a0 += float4(as_type<half4>(u0.xy)); a1 += float4(as_type<half4>(u0.zw));
+          b0 += float4(as_type<half4>(u1.xy)); b1 += float4(as_type<half4>(u1.zw));
+          c0 += float4(as_type<half4>(u2.xy)); c1 += float4(as_type<half4>(u2.zw));
+          e0 += float4(as_type<half4>(u3.xy)); e1 += float4(as_type<half4>(u3.zw));
+#else
           const device float4* p0 = (const device float4*)(down_part + size_t(k_i * 4 + 0) * m_stride_24 + base_24);
           const device float4* p1 = (const device float4*)(down_part + size_t(k_i * 4 + 1) * m_stride_24 + base_24);
           const device float4* p2 = (const device float4*)(down_part + size_t(k_i * 4 + 2) * m_stride_24 + base_24);
@@ -9889,10 +9902,29 @@ threadgroup bfloat* nw_t_24 = (threadgroup bfloat*)(ir_t_24 + HC * BM);
           b0 += p1[0]; b1 += p1[1];
           c0 += p2[0]; c1 += p2[1];
           e0 += p3[0]; e1 += p3[1];
+#endif
         }
         d0_v = (a0 + b0) + (c0 + e0);
         d1_v = (a1 + b1) + (c1 + e1);
       } else if (sk_cnt_24 == 8) {
+#if PART_F16 != 0
+        const uint4 u0 = *(const device uint4*)(down_part + 0u * m_stride_24 + base_24);
+        const uint4 u1 = *(const device uint4*)(down_part + 1u * m_stride_24 + base_24);
+        const uint4 u2 = *(const device uint4*)(down_part + 2u * m_stride_24 + base_24);
+        const uint4 u3 = *(const device uint4*)(down_part + 3u * m_stride_24 + base_24);
+        const uint4 u4 = *(const device uint4*)(down_part + 4u * m_stride_24 + base_24);
+        const uint4 u5 = *(const device uint4*)(down_part + 5u * m_stride_24 + base_24);
+        const uint4 u6 = *(const device uint4*)(down_part + 6u * m_stride_24 + base_24);
+        const uint4 u7 = *(const device uint4*)(down_part + 7u * m_stride_24 + base_24);
+        d0_v = ((float4(as_type<half4>(u0.xy)) + float4(as_type<half4>(u1.xy))) +
+                (float4(as_type<half4>(u2.xy)) + float4(as_type<half4>(u3.xy)))) +
+               ((float4(as_type<half4>(u4.xy)) + float4(as_type<half4>(u5.xy))) +
+                (float4(as_type<half4>(u6.xy)) + float4(as_type<half4>(u7.xy))));
+        d1_v = ((float4(as_type<half4>(u0.zw)) + float4(as_type<half4>(u1.zw))) +
+                (float4(as_type<half4>(u2.zw)) + float4(as_type<half4>(u3.zw)))) +
+               ((float4(as_type<half4>(u4.zw)) + float4(as_type<half4>(u5.zw))) +
+                (float4(as_type<half4>(u6.zw)) + float4(as_type<half4>(u7.zw))));
+#else
         const device float4* p0 = (const device float4*)(down_part + 0u * m_stride_24 + base_24);
         const device float4* p1 = (const device float4*)(down_part + 1u * m_stride_24 + base_24);
         const device float4* p2 = (const device float4*)(down_part + 2u * m_stride_24 + base_24);
@@ -9903,18 +9935,36 @@ threadgroup bfloat* nw_t_24 = (threadgroup bfloat*)(ir_t_24 + HC * BM);
         const device float4* p7 = (const device float4*)(down_part + 7u * m_stride_24 + base_24);
         d0_v = ((p0[0] + p1[0]) + (p2[0] + p3[0])) + ((p4[0] + p5[0]) + (p6[0] + p7[0]));
         d1_v = ((p0[1] + p1[1]) + (p2[1] + p3[1])) + ((p4[1] + p5[1]) + (p6[1] + p7[1]));
+#endif
       } else if (sk_cnt_24 == 4) {
+#if PART_F16 != 0
+        const uint4 u0 = *(const device uint4*)(down_part + 0u * m_stride_24 + base_24);
+        const uint4 u1 = *(const device uint4*)(down_part + 1u * m_stride_24 + base_24);
+        const uint4 u2 = *(const device uint4*)(down_part + 2u * m_stride_24 + base_24);
+        const uint4 u3 = *(const device uint4*)(down_part + 3u * m_stride_24 + base_24);
+        d0_v = ((float4(as_type<half4>(u0.xy)) + float4(as_type<half4>(u1.xy))) +
+                float4(as_type<half4>(u2.xy))) + float4(as_type<half4>(u3.xy));
+        d1_v = ((float4(as_type<half4>(u0.zw)) + float4(as_type<half4>(u1.zw))) +
+                float4(as_type<half4>(u2.zw))) + float4(as_type<half4>(u3.zw));
+#else
         const device float4* p0 = (const device float4*)(down_part + 0u * m_stride_24 + base_24);
         const device float4* p1 = (const device float4*)(down_part + 1u * m_stride_24 + base_24);
         const device float4* p2 = (const device float4*)(down_part + 2u * m_stride_24 + base_24);
         const device float4* p3 = (const device float4*)(down_part + 3u * m_stride_24 + base_24);
         d0_v = ((p0[0] + p1[0]) + p2[0]) + p3[0];
         d1_v = ((p0[1] + p1[1]) + p2[1]) + p3[1];
+#endif
       } else {
         for (int sk_i = 0; sk_i < sk_cnt_24; ++sk_i) {
+#if PART_F16 != 0
+          const uint4 u = *(const device uint4*)(down_part + size_t(sk_i) * m_stride_24 + base_24);
+          d0_v += float4(as_type<half4>(u.xy));
+          d1_v += float4(as_type<half4>(u.zw));
+#else
           const device float4* dp = (const device float4*)(down_part + size_t(sk_i) * m_stride_24 + base_24);
           d0_v += dp[0];
           d1_v += dp[1];
+#endif
         }
       }
 

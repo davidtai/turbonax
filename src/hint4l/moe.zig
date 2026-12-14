@@ -1092,9 +1092,9 @@ const TwoPassS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_
 var g_2pass_s1_cfgs: std.AutoHashMapUnmanaged(TwoPassS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const TwoPassS2CfgKey = struct { m_rows: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, topk: c_int, max_msteps: c_int, simt_max_cnt: c_int, sc_dt: mlx.mlx_dtype };
 var g_2pass_s2_cfgs: std.AutoHashMapUnmanaged(TwoPassS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const RegDirectS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8 };
+const RegDirectS1CfgKey = struct { total_pairs: c_int, max_tiles: c_int, inter: c_int, k_dim: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8, bn_sg: c_int, w_pref: u8 };
 var g_regdirect_s1_cfgs: std.AutoHashMapUnmanaged(RegDirectS1CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-const RegDirectS2CfgKey = struct { total_pairs: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
+const RegDirectS2CfgKey = struct { total_pairs: c_int, max_tiles: c_int, k_dim: c_int, inter: c_int, tile_bm: c_int, nsg: c_int, grid_swap: u8, bn_sg: c_int, w_pref: u8, sc_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 var g_regdirect_s2_cfgs: std.AutoHashMapUnmanaged(RegDirectS2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_det2_zero_init_cfgs: std.AutoHashMapUnmanaged(Det2ZeroInitCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 const SelfGrpS1CfgKey = struct { m_rows: c_int, n: c_int, k: c_int, topk: c_int, x_dt: mlx.mlx_dtype, ind_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
@@ -1196,6 +1196,8 @@ var g_h4l_regdir_bm32_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-
 var g_h4l_regdir_s1_nsg_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_regdir_s2_nsg_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_h4l_regdir_grid_swap_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_regdir_bn16_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
+var g_h4l_regdir_wpref_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var g_dummy_one_arr: mlx.mlx_array = .{ .ctx = null };
 
 fn getDummyOneArr() mlx.mlx_array {
@@ -1414,12 +1416,40 @@ pub fn h4lRegDirGridSwapEnabled() bool {
     return val != 0;
 }
 
-/// Invalidates cached RegDirect v2 env vars so in-process parity/benchmark sweeps see updated `setenv`/`unsetenv` values.
+/// Wave 19B opt-in `TNX_H4L_REGDIR_BN16=1` (default `0`): use `BN_SG_T=16` (`matmul2d(16, 16, 32)`) in RegDirect S1/S2 for zero-spill `BM=32`.
+pub fn h4lRegDirBn16Enabled() bool {
+    const cached = g_h4l_regdir_bn16_atomic.load(.acquire);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_H4L_REGDIR_BN16")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) val = 1;
+    }
+    g_h4l_regdir_bn16_atomic.store(val, .release);
+    return val != 0;
+}
+
+/// Wave 19B opt-in `TNX_H4L_REGDIR_WPREF=1` (default `0`): software-prefetch next `(g, h)` `W_Q`/`W_M` before the 4 `s`-step MMAs in RegDirect S1/S2.
+pub fn h4lRegDirWPrefEnabled() bool {
+    const cached = g_h4l_regdir_wpref_atomic.load(.acquire);
+    if (cached >= 0) return cached != 0;
+    var val: i8 = 0;
+    if (std.c.getenv("TNX_H4L_REGDIR_WPREF")) |raw| {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) val = 1;
+    }
+    g_h4l_regdir_wpref_atomic.store(val, .release);
+    return val != 0;
+}
+
+/// Invalidates cached RegDirect v2/v3 env vars so in-process parity/benchmark sweeps see updated `setenv`/`unsetenv` values.
 pub fn reloadHint4lMoeEnv() void {
     g_h4l_regdir_bm32_atomic.store(-1, .release);
     g_h4l_regdir_s1_nsg_atomic.store(-1, .release);
     g_h4l_regdir_s2_nsg_atomic.store(-1, .release);
     g_h4l_regdir_grid_swap_atomic.store(-1, .release);
+    g_h4l_regdir_bn16_atomic.store(-1, .release);
+    g_h4l_regdir_wpref_atomic.store(-1, .release);
 }
 
 fn h4lUnpackMode() u8 {
@@ -1446,7 +1476,7 @@ fn unpackV3ShufEnabled() bool {
     return false;
 }
 
-fn h4lUnpackV4() u8 {
+pub fn h4lUnpackV4() u8 {
     if (std.c.getenv("TNX_H4L_UNPACK_V4")) |raw| {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         const v = std.fmt.parseInt(u8, sp, 10) catch return 0;
@@ -5830,7 +5860,9 @@ pub fn moeRegDirectH4lStage1Swiglu(
 ) !mlx.mlx_array {
     const nsg: c_int = h4lRegDirS1Nsg();
     const grid_swap: u8 = if (h4lRegDirGridSwapEnabled()) 1 else 0;
-    const inter_tg: c_int = nsg * 16;
+    const bn_sg: c_int = if (h4lRegDirBn16Enabled()) 16 else 32;
+    const w_pref: u8 = if (h4lRegDirWPrefEnabled()) 1 else 0;
+    const inter_tg: c_int = nsg * @divExact(bn_sg, 2);
     const tg_threads: c_int = nsg * 32;
     if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
         inter < inter_tg or @rem(inter, inter_tg) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
@@ -5866,6 +5898,8 @@ pub fn moeRegDirectH4lStage1Swiglu(
         .tile_bm = route.tile_bm,
         .nsg = nsg,
         .grid_swap = grid_swap,
+        .bn_sg = bn_sg,
+        .w_pref = w_pref,
     };
     var kern: mlx.mlx_fast_metal_kernel = undefined;
     var kcfg: mlx.mlx_fast_metal_kernel_config = undefined;
@@ -5886,6 +5920,8 @@ pub fn moeRegDirectH4lStage1Swiglu(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INTER", inter));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM_T", route.tile_bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN_SG_T", bn_sg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "W_PREF_T", @as(c_int, w_pref)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG_T", nsg));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GRID_SWAP_T", @as(c_int, grid_swap)));
             try g_regdirect_s1_cfgs.put(std.heap.c_allocator, key, c);
@@ -5925,7 +5961,9 @@ pub fn moeRegDirectH4lStage2Sorted(
 ) !mlx.mlx_array {
     const nsg: c_int = h4lRegDirS2Nsg();
     const grid_swap: u8 = if (h4lRegDirGridSwapEnabled()) 1 else 0;
-    const bn_tg: c_int = nsg * 32;
+    const bn_sg: c_int = if (h4lRegDirBn16Enabled()) 16 else 32;
+    const w_pref: u8 = if (h4lRegDirWPrefEnabled()) 1 else 0;
+    const bn_tg: c_int = nsg * bn_sg;
     const tg_threads: c_int = nsg * 32;
     if (total_pairs < 1 or route.max_tiles < 1 or (route.tile_bm != 16 and route.tile_bm != 32) or
         inter < 256 or @rem(inter, 256) != 0 or k_dim < bn_tg or @rem(k_dim, bn_tg) != 0)
@@ -5966,6 +6004,8 @@ pub fn moeRegDirectH4lStage2Sorted(
         .tile_bm = route.tile_bm,
         .nsg = nsg,
         .grid_swap = grid_swap,
+        .bn_sg = bn_sg,
+        .w_pref = w_pref,
         .sc_dt = sc_dt,
         .out_dt = out_dt,
     };
@@ -5988,6 +6028,8 @@ pub fn moeRegDirectH4lStage2Sorted(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K_IN", inter));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N_OUT", k_dim));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TILE_BM_T", route.tile_bm));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BN_SG_T", bn_sg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "W_PREF_T", @as(c_int, w_pref)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG_T", nsg));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GRID_SWAP_T", @as(c_int, grid_swap)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
