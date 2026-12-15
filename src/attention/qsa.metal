@@ -37,6 +37,7 @@
 //   - QSA_KERNEL == 40 (tnx_qsa_tree_dec_pooled): single-launch pooled GroupKvPool sparse+dense verify attention (B<=256, hd=256)
 //   - QSA_KERNEL == 41 (tnx_qsa_kv_pool_append_batch): single-launch batched in-place KV pool append with DEP sync token (B<=256, hd=256)
 //   - QSA_KERNEL == 42 (tnx_qsa_pool_commit_tails_blocks): single-launch batched in-place raw_tail + pooled_k block commit with DEP sync token (B<=256, hd=128)
+//   - QSA_KERNEL == 43 (tnx_qsa_score_dec_pooled): single-launch pooled GroupKvPool QSA block score + on-the-fly extra blocks (B<=256, hd=128)
 
 #if !defined(QSA_KERNEL) && (defined(QSA_HEADER_NAX) || defined(QSA_HEADER_STD))
 
@@ -512,8 +513,35 @@ const auto sc = scores + (ulong)row * (ulong)nb;
 device int* outp = ids + (ulong)row * (ulong)KTOP;
 #endif
 if (vb <= KTOP) {
+#if QSA_SELECT_BATCH != 0
+  uint run_cnt = 0u;
+  uint iter_vb = 0u;
+  for (uint base = 0u; base < vb; base += TGN, ++iter_vb) {
+    const uint buf = iter_vb & 1u;
+    const uint i = base + tid;
+    const uint ok_i = (i < vb && (float(sc[i]) > -INFINITY)) ? 1u : 0u;
+    const uint pg = metal::simd_prefix_exclusive_sum(ok_i);
+    const uint sg_g = metal::simd_sum(ok_i);
+    if (lane == 0u) sgs[buf][sg] = sg_g;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    uint off_g = 0u;
+    uint tot_g = 0u;
+    {
+      const uint a = (lane < NSIMD) ? sgs[buf][lane] : 0u;
+      const uint pa = metal::simd_prefix_exclusive_sum(a);
+      off_g = metal::simd_shuffle(pa, sg);
+      tot_g = metal::simd_sum(a);
+    }
+    const uint pos = run_cnt + off_g + pg;
+    if (ok_i != 0u && pos < KTOP) outp[pos] = int(i);
+    run_cnt += tot_g;
+  }
+  for (uint i = run_cnt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+  return;
+#else
   for (uint i = tid; i < KTOP; i += TGN) outp[i] = (i < vb) ? int(i) : SENTINEL;
   return;
+#endif
 }
 #define SEL_LO 0u
 #define SEL_HI vb
@@ -786,7 +814,14 @@ if (vb <= TGN * ITEMS_PER_THR) {
       }
     }
 
-    const OrdT thresh_ord = OrdT(T_thresh);
+    OrdT thresh_ord = OrdT(T_thresh);
+#if QSA_SELECT_BATCH != 0
+    const OrdT neg_inf_ord = to_ord(static_cast<T>(-INFINITY));
+    if (thresh_ord <= neg_inf_ord) {
+      thresh_ord = neg_inf_ord;
+      need_eq = 0u;
+    }
+#endif
     uint gt_mask = 0u;
     uint eq_mask = 0u;
     if (thr_active) {
@@ -805,6 +840,7 @@ if (vb <= TGN * ITEMS_PER_THR) {
     const uint2 scan = tnx_qsa_scan_packed(tg, te, lane, sg, NSIMD, sgs[0]);
     uint gb = scan.x & 0xffffu;
     uint eb = scan.x >> 16;
+    const uint tot_gt = scan.y & 0xffffu;
 #else
     const uint pg = metal::simd_prefix_exclusive_sum(tg);
     const uint pe = metal::simd_prefix_exclusive_sum(te);
@@ -818,6 +854,7 @@ if (vb <= TGN * ITEMS_PER_THR) {
     const uint pb = metal::simd_prefix_exclusive_sum(b);
     uint gb = metal::simd_shuffle(pa, sg) + pg;
     uint eb = metal::simd_shuffle(pb, sg) + pe;
+    const uint tot_gt = metal::simd_sum(a);
 #endif
     uint sel_mask = gt_mask | ((eb < need_eq) ? eq_mask : 0u);
     while (sel_mask != 0u) {
@@ -836,6 +873,13 @@ if (vb <= TGN * ITEMS_PER_THR) {
         eb += 1u;
       }
     }
+#if QSA_SELECT_BATCH != 0
+    if (need_eq == 0u) {
+      for (uint i = tot_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+    }
+#else
+    (void)tot_gt;
+#endif
   } else {
   uint u_cache[ITEMS_PER_THR];
   #pragma clang loop unroll(full)
@@ -957,6 +1001,13 @@ if (vb <= TGN * ITEMS_PER_THR) {
       break;
     }
   }
+#if QSA_SELECT_BATCH != 0
+  const uint neg_inf_ord = tnx_qsa_ord_val<T>(static_cast<T>(-INFINITY));
+  if (T_thresh <= neg_inf_ord) {
+    T_thresh = neg_inf_ord;
+    need_eq = 0u;
+  }
+#endif
 
   uint gtf[V4_PASSES];
   uint eq_f[V4_PASSES];
@@ -1048,6 +1099,11 @@ if (vb <= TGN * ITEMS_PER_THR) {
     run_eq += tot_e;
     if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
   }
+#if QSA_SELECT_BATCH != 0
+  if (need_eq == 0u) {
+    for (uint i = run_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+  }
+#endif
   }
 } else {
 #endif
@@ -1188,6 +1244,13 @@ for (uint lv = 0u; lv < NLEV; ++lv) {
     break;
   }
 }
+#if (QSA_KERNEL == 2) && (QSA_SELECT_BATCH != 0)
+const uint neg_inf_ord = tnx_qsa_ord_val<T>(static_cast<T>(-INFINITY));
+if (T_thresh <= neg_inf_ord) {
+  T_thresh = neg_inf_ord;
+  need_eq = 0u;
+}
+#endif
 
 uint run_gt = 0u;
 uint run_eq = 0u;
@@ -1314,6 +1377,11 @@ for (uint base = SEL_LO; base < SEL_HI; base += TGN * 4u, ++iter_s) {
   run_eq += tot_e;
   if (run_gt + metal::min(run_eq, need_eq) >= KTOP) break;
 }
+#if (QSA_KERNEL == 2) && (QSA_SELECT_BATCH != 0)
+if (need_eq == 0u) {
+  for (uint i = run_gt + tid; i < KTOP; i += TGN) outp[i] = SENTINEL;
+}
+#endif
 
 #if QSA_KERNEL == 2
 }
@@ -15148,13 +15216,13 @@ for (uint half_r = 0u; half_r < 2u; ++half_r) {
 
 // Batched TG-shared S<=8 / Tree split-KV sparse+dense (`KB==0`) verify attention partials across up to 12 lanes (`NO_STRIDES=1`, 31 Metal buffers, anc packed in metab)
 // or up to 5 lanes (`NO_STRIDES=0` strided KV fallback, 28 Metal buffers; Metal limits compute encoders to 31 buffers).
-// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, metab, tk0..tk11, tv0..tv11 (29 inputs + 2 outputs = 31 buffers).
+// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, metab, tk0..tk9, tv0..tv9 (25 inputs + 2 outputs + 3 MLX *_strides = 30 <= 31 Metal limit).
 // Inputs (NO_STRIDES=0): qb, nkb, nvb, blkb, ancb, metab, hk0..hk4, hv0..hv4 (16 inputs + 2 outputs + 10 *_strides = 28 buffers).
 // Grid: (NS * GQA * 32, Hk, M_chunk), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 10 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 const int hk_id = int(threadgroup_position_in_grid.y);
 const int s_glob = int(threadgroup_position_in_grid.z);
@@ -15224,9 +15292,7 @@ switch (b_id) {
   case 6: hk_ptr = tk6; hv_ptr = tv6; break;
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
-  case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
-  default: hk_ptr = tk11; hv_ptr = tv11; break;
+  default: hk_ptr = tk9; hv_ptr = tv9; break;
 }
 #else
 const device T* hk_ptr = hk0;
@@ -15807,7 +15873,7 @@ static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
 constexpr int B_CAP_TREE = 1;
 constexpr int META_LANE_STRIDE = 12;
 #else
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 10 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 #endif
 #if (K37_FAST_MODE != 0) || (K37_ALLOW_W8 != 0)
@@ -15895,9 +15961,7 @@ switch (b_id) {
   case 6: hk_ptr = tk6; hv_ptr = tv6; break;
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
-  case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
-  default: hk_ptr = tk11; hv_ptr = tv11; break;
+  default: hk_ptr = tk9; hv_ptr = tv9; break;
 }
 #else
 const device T* hk_ptr = hk0;
@@ -16669,6 +16733,7 @@ const int kv_cap = metab[7];
 const int q_is_3d = metab[8];
 const int nkv_is_3d = metab[9];
 const int hq_p = metab[10];
+const int NS = metal::max(metab[11], 1);
 const int dep_tok = dep_in[0];
 
 const long M_tot_l = long(M_tot);
@@ -17805,6 +17870,172 @@ for (int tr = 0; tr < 3; ++tr) {
     tp[lane + 32u] = bfloat(0);
     tp[lane + 64u] = bfloat(0);
     tp[lane + 96u] = bfloat(0);
+  }
+}
+
+#elif QSA_KERNEL == 43
+
+// Single-launch pooled GroupKvPool QSA decode block score + on-the-fly extra-block pooling for ALL B <= 256 lanes.
+// Reads pooled_k_pool [pool_cap, nb_cap, 128] bf16 and raw_tail_pool [pool_cap, tail_cap, 128] bf16 via slot_rows [B],
+// with dep_in [1] int32 sync token ordering reads strictly after in-place QSA_KERNEL == 42 commits.
+// Exact 0-ULP match with QSA_KERNEL == 35 (`qsaScoreDecodeWithExtraBatch`).
+// Inputs (10 + 1 output = 11 Metal buffers):
+//   q_bat ([1, 4, M_TOT, 128] or [M_TOT, 4, 128] bf16), kraw_bat ([1, M_TOT, 128] or [M_TOT, 128] bf16),
+//   pooled_k_pool, raw_tail_pool, knorm_b, gids_b, vflags_b, slot_rows, meta_b, dep_in -> out_bat [B, W_MAX, NB_MAX] f32.
+// Grid: ((n_hist_tgs_max + n_extra_max) * 256, 1, B), TG: (256, 1, 1).
+static_assert(ROWS >= 1 && ROWS <= 16, "ROWS must be 1..16");
+const uint b = threadgroup_position_in_grid.z;
+const int dep_tok = dep_in[0];
+if (thread_position_in_threadgroup.x == 0x7fffffffu && dep_tok != 0) out_bat[0] = float(dep_tok);
+const int M_TOT = meta_b[0];
+const int n_lanes = meta_b[1];
+if (b >= uint(n_lanes)) return;
+const int W_MAX = meta_b[2];
+const int NB_MAX = meta_b[3];
+const int ratio = meta_b[4];
+const int rope_dims = meta_b[5];
+const uint n_hist_tgs_max = uint(meta_b[6]);
+const float rope_theta = as_type<float>(meta_b[7]);
+const float eps = as_type<float>(meta_b[8]);
+const int pool_cap = meta_b[9];
+const int nb_cap = meta_b[10];
+const int tail_cap = meta_b[11];
+const int q_is_3d = meta_b[12];
+
+const int m_base = 16 + int(b) * 8;
+const int row_off_b = meta_b[m_base + 0];
+const int n_q_b = meta_b[m_base + 1];
+const int nb_hist_b = meta_b[m_base + 2];
+const int n_extra_b = meta_b[m_base + 3];
+const int n_htail_b = meta_b[m_base + 4];
+const int abs_blk0_b = meta_b[m_base + 5];
+const int gids_off_b = meta_b[m_base + 6];
+const int vflags_off_b = meta_b[m_base + 7];
+if (n_q_b <= 0) return;
+
+const int slot_row = slot_rows[b];
+if (slot_row < 0 || slot_row >= pool_cap) return;
+
+const uint n_hist_tgs_b = (nb_hist_b > 0) ? ((uint(nb_hist_b) + 15u) / 16u) : 0u;
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tg_x = threadgroup_position_in_grid.x;
+
+if (tg_x < n_hist_tgs_max) {
+  if (tg_x >= n_hist_tgs_b) return;
+  const uint half_sg = lane >> 4;
+  const uint lk = lane & 15u;
+  const uint blk = tg_x * 16u + sgid * 2u + half_sg;
+  if (blk >= uint(nb_hist_b)) return;
+
+  const device bfloat* pool_b = pooled_k_pool + (ulong)slot_row * (ulong)nb_cap * 128ul;
+
+  float pk[8];
+  const device bfloat* p_ptr = pool_b + (ulong)blk * 128ul + (ulong)(lk * 8u);
+  if ((reinterpret_cast<ulong>(p_ptr) & 15ul) == 0ul) {
+    tnx_unpack8_f32(*(const device uint4*)p_ptr, pk);
+  } else {
+    #pragma clang loop unroll(full)
+    for (int d = 0; d < 8; ++d) pk[d] = float(p_ptr[d]);
+  }
+
+  for (int r = 0; r < ROWS; ++r) {
+    if (r >= n_q_b) break;
+    float sum_r = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int h = 0; h < 4; ++h) {
+      const ulong q_row_off = (q_is_3d != 0)
+          ? ((ulong)(row_off_b + r) * 4ul + (ulong)h) * 128ul
+          : ((ulong)h * (ulong)M_TOT + (ulong)(row_off_b + r)) * 128ul;
+      const device bfloat* q_ptr = q_bat + q_row_off + (ulong)lk * 8ul;
+      float qf[8];
+      if ((reinterpret_cast<ulong>(q_ptr) & 15ul) == 0ul) {
+        tnx_unpack8_f32(*(const device uint4*)q_ptr, qf);
+      } else {
+        #pragma clang loop unroll(full)
+        for (int d = 0; d < 8; ++d) qf[d] = float(q_ptr[d]);
+      }
+      float d0 = qf[0] * pk[0], d1 = qf[1] * pk[1];
+      d0 = metal::fma(qf[2], pk[2], d0); d1 = metal::fma(qf[3], pk[3], d1);
+      d0 = metal::fma(qf[4], pk[4], d0); d1 = metal::fma(qf[5], pk[5], d1);
+      d0 = metal::fma(qf[6], pk[6], d0); d1 = metal::fma(qf[7], pk[7], d1);
+      float d = d0 + d1;
+      d += simd_shuffle_xor(d, ushort(1));
+      d += simd_shuffle_xor(d, ushort(2));
+      d += simd_shuffle_xor(d, ushort(4));
+      d += simd_shuffle_xor(d, ushort(8));
+      sum_r += metal::max(d, 0.0f);
+    }
+    if (lk == 0u) out_bat[((ulong)b * (ulong)W_MAX + (ulong)r) * (ulong)NB_MAX + (ulong)blk] = sum_r;
+  }
+} else {
+  const int b_idx = int(tg_x - n_hist_tgs_max);
+  if (b_idx >= n_extra_b) return;
+  const device bfloat* tail_slot = raw_tail_pool + (size_t)slot_row * (size_t)tail_cap * 128ul;
+  for (int r = int(sgid); r < n_q_b; r += 8) {
+    const int vis_idx = b_idx * n_q_b + r;
+    const ulong out_idx = ((ulong)b * (ulong)W_MAX + (ulong)r) * (ulong)NB_MAX + (ulong)(nb_hist_b + b_idx);
+    if (vflags_b[vflags_off_b + vis_idx] == 0) {
+      if (lane == 0u) out_bat[out_idx] = -INFINITY;
+      continue;
+    }
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    const int g_base = gids_off_b + vis_idx * ratio;
+    for (int j = 0; j < ratio; ++j) {
+      const int rid = gids_b[g_base + j];
+      const device bfloat* src = (rid < n_htail_b)
+          ? (tail_slot + size_t(rid) * 128u)
+          : (kraw_bat + (size_t(row_off_b) + size_t(rid - n_htail_b)) * 128u);
+      acc0 += float(src[lane]);
+      acc1 += float(src[lane + 32u]);
+      acc2 += float(src[lane + 64u]);
+      acc3 += float(src[lane + 96u]);
+    }
+
+    const float inv_r = 1.0f / float(ratio);
+    float v0 = float(bfloat(acc0 * inv_r));
+    float v1 = float(bfloat(acc1 * inv_r));
+    float v2 = float(bfloat(acc2 * inv_r));
+    float v3 = float(bfloat(acc3 * inv_r));
+
+    const float ss = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+    const float inv_rms = metal::rsqrt(ss * (1.0f / 128.0f) + eps);
+    v0 = float(bfloat((v0 * inv_rms) * float(knorm_b[lane])));
+    v1 = float(bfloat((v1 * inv_rms) * float(knorm_b[lane + 32u])));
+    v2 = float(bfloat((v2 * inv_rms) * float(knorm_b[lane + 64u])));
+    v3 = float(bfloat((v3 * inv_rms) * float(knorm_b[lane + 96u])));
+
+    if (rope_dims == 64) {
+      const float pos = float(abs_blk0_b + b_idx * ratio);
+      const float inv_freq = metal::pow(rope_theta, -float(2u * lane) / 64.0f);
+      const float ang = pos * inv_freq;
+      const float cs = metal::cos(ang);
+      const float sn = metal::sin(ang);
+      const float r0 = v0 * cs - v1 * sn;
+      const float r1 = v0 * sn + v1 * cs;
+      v0 = r0;
+      v1 = r1;
+    }
+
+    float total = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int h = 0; h < 4; ++h) {
+      const size_t q_off = (q_is_3d != 0)
+          ? (size_t(row_off_b + r) * 4u + size_t(h)) * 128u
+          : (size_t(h) * size_t(M_TOT) + size_t(row_off_b + r)) * 128u;
+      const float q0 = float(q_bat[q_off + lane]);
+      const float q1 = float(q_bat[q_off + lane + 32u]);
+      const float q2 = float(q_bat[q_off + lane + 64u]);
+      const float q3 = float(q_bat[q_off + lane + 96u]);
+      const float dh = simd_sum(metal::fma(q0, v0, metal::fma(q1, v1, metal::fma(q2, v2, q3 * v3))));
+      total += metal::max(0.0f, dh);
+    }
+
+    if (lane == 0u) out_bat[out_idx] = total;
   }
 }
 

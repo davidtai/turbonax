@@ -53,6 +53,11 @@
        : (3 + min(int((uint(prev_pack_) >> (4u + 2u * uint((prev_l_) + (r_) - 3))) & 3u),   \
                   (prev_tl_) - 1)))
 
+#define TNX_SOLO_PREV_CONV_ROW(r_, prev_l_, prev_path_, prev_tl_)                           \
+  ((((prev_l_) + (r_)) < 3)                                                                 \
+       ? ((prev_l_) + (r_))                                                                 \
+       : (3 + clamp((prev_path_)[1 + (prev_l_) + (r_) - 3], 0, (prev_tl_) - 1)))
+
 #if EPI_MODE == 1
 
 // Grid: ((HV / 2) * 32, M_ROWS, 1), TG: (32, 1, 1).
@@ -856,12 +861,13 @@ const uint row = threadgroup_position_in_grid.x;
 const uint tid = thread_position_in_threadgroup.x;
 const uint simd_lane = thread_index_in_simdgroup;
 const uint simd_group = simdgroup_index_in_threadgroup;
-const uint q_rows = uint(HQ) * uint(S);
-const uint k_rows = uint(HK) * uint(S);
-const uint v_rows = uint(HK) * uint(S);
+const uint S = uint(j_all_shape[j_all_ndim - 2]);
+const uint q_rows = uint(HQ) * S;
+const uint k_rows = uint(HK) * S;
+const uint v_rows = uint(HK) * S;
 
 #if TNX_WITH_IDX_Q
-constexpr uint kraw_rows = (TNX_WITH_KRAW != 0) ? uint(S) : 0u;
+const uint kraw_rows = (TNX_WITH_KRAW != 0) ? S : 0u;
 if (row >= q_rows + k_rows + v_rows + kraw_rows) {
   if (tid >= 32u) return;
   const uint lane = tid;
@@ -1259,9 +1265,32 @@ if (sgid < uint(TL)) {
 #ifndef EPI11_V2
 #define EPI11_V2 0
 #endif
+#ifndef INPLACE_STATE
+#define INPLACE_STATE 0
+#endif
+#ifndef SOLO_LAZY
+#define SOLO_LAZY 0
+#endif
+#ifndef SOLO_LAZY_FUSED
+#define SOLO_LAZY_FUSED 0
+#endif
+#if SOLO_LAZY
+static_assert(LAZY_COMMIT == 1 && EPI11_V2 == 1 && INPLACE_STATE == 1 && FUSE_AB == 1 && OUT_I8 == 0 && STATE_OUT == 0, "SOLO_LAZY requires LAZY_COMMIT=1, EPI11_V2=1, INPLACE_STATE=1, FUSE_AB=1, OUT_I8=0, STATE_OUT=0");
+static_assert(!ROW_MAP && !FORK_TREE && !PATH_PACK && !IN_Q8 && !OUT_Q8, "SOLO_LAZY is mutually exclusive with ROW_MAP/FORK_TREE/PATH_PACK/Q8");
+static_assert(N_DV_BLK == 1 || N_DV_BLK == 2 || N_DV_BLK == 4 || N_DV_BLK == 8, "SOLO_LAZY N_DV_BLK must be 1, 2, 4, or 8");
+static_assert((128 % (N_DV_BLK * (TG_SG / 2))) == 0, "SOLO_LAZY 128 must be divisible by N_DV_BLK * (TG_SG / 2)");
+static_assert(((128 / (N_DV_BLK * (TG_SG / 2))) % DV_SLICE) == 0, "SOLO_LAZY rows/SG must be divisible by DV_SLICE");
+#endif
+#if SOLO_LAZY_FUSED
+static_assert(SOLO_LAZY == 1 && N_DV_BLK == 1, "SOLO_LAZY_FUSED requires SOLO_LAZY=1 and N_DV_BLK=1");
+#endif
 #if LAZY_COMMIT
+#if SOLO_LAZY
+static_assert(FUSE_AB == 1 && OUT_I8 == 0 && STATE_OUT == 0, "SOLO_LAZY requires FUSE_AB=1, OUT_I8=0, STATE_OUT=0");
+#else
 static_assert(LINEAR == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "LAZY_COMMIT requires LINEAR=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
-static_assert(TG_SG == 32 || TG_SG == 8, "TG_SG must be 32 or 8");
+#endif
+static_assert(TG_SG == 32 || TG_SG == 16 || TG_SG == 8, "TG_SG must be 32, 16, or 8");
 static_assert(TG_SG == 32 ? (DV_SLICE == 8) : (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "invalid DV_SLICE for TG_SG");
 using GDN_PREV_PT = PrevPT;
 using GDN_OUT_PT = OutPT;
@@ -1270,10 +1299,13 @@ constexpr int TG_SG = 32;
 using GDN_OUT_PT = float;
 #endif
 #if EPI11_V2
-static_assert(LAZY_COMMIT == 1 && FUSE_AB == 1 && OUT_I8 == 1 && STATE_OUT == 0, "EPI11_V2 requires LAZY_COMMIT=1, FUSE_AB=1, OUT_I8=1, STATE_OUT=0");
+static_assert(LAZY_COMMIT == 1 && FUSE_AB == 1 && (OUT_I8 == 1 || SOLO_LAZY == 1) && STATE_OUT == 0, "EPI11_V2 requires LAZY_COMMIT=1, FUSE_AB=1, (OUT_I8=1 or SOLO_LAZY=1), STATE_OUT=0");
 static_assert(!IN_Q8 && !OUT_Q8, "EPI11_V2 requires non-Q8 state");
-static_assert(TG_SG == 8 && (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "EPI11_V2 requires TG_SG=8 and DV_SLICE in {2,4,8}");
+static_assert((TG_SG == 8 || TG_SG == 16) && (DV_SLICE == 2 || DV_SLICE == 4 || DV_SLICE == 8), "EPI11_V2 requires TG_SG in {8,16} and DV_SLICE in {2,4,8}");
 static_assert(sizeof(StT) == 2 && sizeof(T) == 2, "EPI11_V2 requires 16-bit StT and T");
+#endif
+#if INPLACE_STATE
+static_assert(EPI11_V2 == 1 && LAZY_COMMIT == 1 && !IN_Q8 && !OUT_Q8, "INPLACE_STATE requires EPI11_V2=1, LAZY_COMMIT=1, non-Q8");
 #endif
 #if ROW_MAP
 static_assert(LAZY_COMMIT == 1, "ROW_MAP requires LAZY_COMMIT=1");
@@ -1302,10 +1334,26 @@ constexpr int JOBS_PER_T = (GRP == 1) ? 6 : 4;
 const uint lane = thread_index_in_simdgroup;
 const uint sgid = simdgroup_index_in_threadgroup;
 const int blk = int(threadgroup_position_in_grid.y);
+#if SOLO_LAZY
+const uint dv_blk = threadgroup_position_in_grid.z;
+const uint b_idx = 0u;
+#else
 const uint b_idx = threadgroup_position_in_grid.z;
+#endif
+#if INPLACE_STATE
+#if SOLO_LAZY
+if (dv_blk == 0u && blk == 0 && sgid == 0u && lane == 0u) {
+  state_sync[0] = state_dep[0] + 1u;
+}
+#else
+if (b_idx == 0u && blk == 0 && sgid == 0u && lane == 0u) {
+  state_sync[0] = state_dep[0] + 1u;
+}
+#endif
+#endif
 #if ROW_MAP
 const uint s_row = uint(row_map[b_idx]);
-#if IN_Q8 || OUT_Q8
+#if IN_Q8 || OUT_Q8 || INPLACE_STATE
 if (s_row >= uint(prev_pk_shape[0])) return;
 #endif
 #else
@@ -1313,9 +1361,15 @@ const uint s_row = b_idx;
 #endif
 const uint hv0 = uint(blk) * 2u;
 const uint hv1 = hv0 + 1u;
-const uint h_local = (TG_SG == 8) ? (sgid >> 2) : (sgid >> 4);
+const uint h_local = (TG_SG == 8) ? (sgid >> 2) : ((TG_SG == 16) ? (sgid >> 3) : (sgid >> 4));
 const uint hv_idx = hv0 + h_local;
-const uint dv_base = (TG_SG == 8) ? ((sgid & 3u) * 32u) : ((sgid & 15u) * 8u);
+#if SOLO_LAZY
+constexpr uint DV_PER_TG = 128u / uint(N_DV_BLK);
+constexpr uint DV_PER_SG = DV_PER_TG / uint(TG_SG / 2);
+const uint dv_base = dv_blk * DV_PER_TG + (sgid & uint(TG_SG / 2 - 1)) * DV_PER_SG;
+#else
+const uint dv_base = (TG_SG == 8) ? ((sgid & 3u) * 32u) : ((TG_SG == 16) ? ((sgid & 7u) * 16u) : ((sgid & 15u) * 8u));
+#endif
 
 const device T* qkv_b = qkv + size_t(b_idx) * size_t(TL) * size_t(QS);
 #if FUSE_AB
@@ -1330,7 +1384,10 @@ const int raw_lane_mode = lane_modes[b_idx];
 const int lane_mode = (raw_lane_mode == 1 || raw_lane_mode == 2) ? raw_lane_mode : 0;
 #endif
 const int prev_tl = int(prev_pk_shape[1]);
-#if PATH_PACK
+#if SOLO_LAZY
+const int prev_L = clamp(prev_path[0], 0, min(prev_tl, 16));
+const device T* prev_conv_slot = prev_conv_in + size_t(s_row) * size_t(3 + prev_tl) * size_t(C);
+#elif PATH_PACK
 const int prev_pack = prev_path_lens[s_row];
 const int prev_L = clamp(int(uint(prev_pack) & 7u), 0, min(prev_tl, 4));
 const device T* prev_conv_slot = prev_conv_in + size_t(s_row) * size_t(3 + prev_tl) * size_t(C);
@@ -1344,6 +1401,8 @@ const device float* prev_pg_b = prev_pg + size_t(s_row) * size_t(prev_tl) * size
 #if OUT_Q8
 device int8_t* committed_q_b = committed_q + size_t(s_row) * size_t(HV) * 128u * 128u;
 device half* committed_s_b = committed_s + size_t(s_row) * size_t(HV) * 128u * 4u;
+#elif INPLACE_STATE
+device StT* committed_state_b = (device StT*)(state_in + size_t(s_row) * size_t(HV) * 128u * 128u);
 #else
 device StT* committed_state_b = committed_state + size_t(s_row) * size_t(HV) * 128u * 128u;
 #endif
@@ -1356,6 +1415,7 @@ const device half* state_in_s_b = state_in_s + size_t(s_row) * size_t(HV) * 128u
 #else
 const device StT* state_in_b = state_in + size_t(s_row) * size_t(HV) * 128u * 128u;
 #endif
+#if !SOLO_LAZY || SOLO_LAZY_FUSED
 #if LAZY_COMMIT
 const device T* z_buf_b = qkv_b;
 #else
@@ -1364,11 +1424,19 @@ const device T* z_buf_b = z_buf + size_t(b_idx) * size_t(TL) * size_t(Z_STRIDE);
 #if OUT_I8 == 0
 device ROT_T* x_rot_b = x_rot + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
 #endif
+#endif
 #if STATE_OUT != 1
+#if SOLO_LAZY
+device GDN_OUT_PT* pk_b = pk;
+device GDN_OUT_PT* pv_b = pv;
+device float* pg_b = pg;
+device T* conv_in_b = conv_in;
+#else
 device GDN_OUT_PT* pk_b = pk + size_t(s_row) * size_t(TL) * size_t(HK * 128);
 device GDN_OUT_PT* pv_b = pv + size_t(s_row) * size_t(TL) * size_t(HV * 128);
 device float* pg_b = pg + size_t(s_row) * size_t(TL) * size_t(HV * 2);
 device T* conv_in_b = conv_in + size_t(s_row) * size_t(3 + TL) * size_t(C);
+#endif
 #endif
 #if STATE_OUT != 0
 device T* conv_out_b = conv_out + size_t(b_idx) * size_t(3) * size_t(C);
@@ -1384,17 +1452,22 @@ threadgroup T v_smem[TL][256] __attribute__((aligned(16)));
 threadgroup float g_smem[TL][2];
 threadgroup float b_smem[TL][2];
 #if EPI11_V2
+#if SOLO_LAZY
+constexpr int PREV_STAGE_MAX = (KH_BLK == 1) ? 8 : 4;
+#else
 constexpr int PREV_STAGE_MAX = (PATH_PACK != 0) ? 4 : ((KH_BLK == 1) ? 6 : 4);
+#endif
 threadgroup GDN_PREV_PT prev_k_smem[PREV_STAGE_MAX][KH_BLK * 128] __attribute__((aligned(16)));
 threadgroup float prev_g_smem[PREV_STAGE_MAX][2];
 threadgroup float prev_b_smem[PREV_STAGE_MAX][2];
 #endif
 #if FUSE_AB
-#if EPI11_V2
+#if EPI11_V2 && (!SOLO_LAZY || SOLO_LAZY_FUSED)
 constexpr int N_K_SG = (TL <= 6) ? 8 : ((TL <= 8) ? 4 : 2);
 constexpr int RED_AB_N = (TL <= 6) ? (TL * 8) : 32;
 threadgroup float red_ab[RED_AB_N][4];
-if constexpr (TG_SG == 8 && TL <= 6) {
+if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 6) {
+  if (sgid < 8u) {
   // Pair-lane contiguous-k w_ab scan (Wave 21B EPI11_V2):
   //   j = lane >> 1 (0..15) scans 16 strictly contiguous k rows per load instruction;
   //   is_b = lane & 1 (0=a, 1=b) pairs wa and wb on the SAME 128B cache line!
@@ -1477,11 +1550,13 @@ if constexpr (TG_SG == 8 && TL <= 6) {
       red_ab[vsg][3] = s1;
     }
   }
+  }
 } else
 #else
 threadgroup float red_ab[32][4];
 constexpr int N_K_SG = (TL <= 4) ? 8 : ((TL <= 8) ? 4 : 2);
-if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
+if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 4 && (K % 8) == 0) {
+  if (sgid < 8u) {
   // All 8 SGs active (k_sg == sgid): reuse w_ab across t = 0..TL-1 while preserving exact per-t FMA order (0-ULP).
   float acc_a0[TL], acc_b0[TL], acc_a1[TL], acc_b1[TL];
 #pragma clang loop unroll(full)
@@ -1536,6 +1611,7 @@ if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
       red_ab[vsg][2] = sa1;
       red_ab[vsg][3] = sb1;
     }
+  }
   }
 } else
 #endif
@@ -1599,6 +1675,12 @@ if constexpr (TG_SG == 8 && TL <= 4 && (K % 8) == 0) {
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+#if SOLO_LAZY
+static_assert(
+    sizeof(q_smem) + sizeof(k_smem) + sizeof(v_smem) + sizeof(g_smem) + sizeof(b_smem) +
+    sizeof(prev_k_smem) + sizeof(prev_g_smem) + sizeof(prev_b_smem) + sizeof(red_ab) <= 32768u,
+    "SOLO_LAZY SMEM must fit in 32 KB");
+#endif
 #endif
 
 for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
@@ -1627,14 +1709,20 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
 #endif
 #pragma clang loop unroll(full)
   for (int tap = 0; tap < 4; ++tap) {
-#if FORK_TREE
+#if SOLO_LAZY
+    const int w = (LINEAR != 0) ? (t + tap) : parents[TL + t * 4 + tap];
+#elif FORK_TREE
     const int w = (is_fork_child && tap < 3) ? (1 + tap) : (t + tap);
 #elif LAZY_COMMIT
     const int w = t + tap;
 #else
     const int w = (LINEAR != 0) ? (t + tap) : parents[TL + t * 4 + tap];
 #endif
-#if PATH_PACK
+#if SOLO_LAZY
+    tap_v[tap] = (w < 3)
+        ? *(const device vec<T, 4>*)(prev_conv_slot + size_t(TNX_SOLO_PREV_CONV_ROW(max(w, 0), prev_L, prev_path, prev_tl)) * size_t(C) + ch_base)
+        : *(const device vec<T, 4>*)(qkv_b + size_t(min(w - 3, TL - 1)) * size_t(QS) + ch_base);
+#elif PATH_PACK
     tap_v[tap] = (w < 3)
         ? *(const device vec<T, 4>*)(prev_conv_slot + size_t(TNX_PREV_CONV_ROW(w, prev_L, prev_pack, prev_tl)) * size_t(C) + ch_base)
         : *(const device vec<T, 4>*)(qkv_b + size_t(w - 3) * size_t(QS) + ch_base);
@@ -1656,10 +1744,18 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
   }
 #endif
 #if STATE_OUT != 1
+#if SOLO_LAZY
+  if (dv_blk == 0u && (comp == 2 || write_hk)) {
+#else
   if (comp == 2 || write_hk) {
+#endif
     *(device vec<T, 4>*)(conv_in_b + size_t(3 + t) * size_t(C) + ch_base) = cur_qkv;
     for (int r = t; r < 3; r += TL) {
-#if PATH_PACK
+#if SOLO_LAZY
+      const int cr = TNX_SOLO_PREV_CONV_ROW(r, prev_L, prev_path, prev_tl);
+      *(device vec<T, 4>*)(conv_in_b + size_t(r) * size_t(C) + ch_base) =
+          *(const device vec<T, 4>*)(prev_conv_slot + size_t(cr) * size_t(C) + ch_base);
+#elif PATH_PACK
       const int cr = TNX_PREV_CONV_ROW(r, prev_L, prev_pack, prev_tl);
       *(device vec<T, 4>*)(conv_in_b + size_t(r) * size_t(C) + ch_base) =
           *(const device vec<T, 4>*)(prev_conv_slot + size_t(cr) * size_t(C) + ch_base);
@@ -1699,7 +1795,11 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
     threadgroup T* sm = ((comp == 0) ? q_smem[t] : k_smem[t]) + size_t(slot) * 128u;
     *(threadgroup vec<T, 4>*)(sm + lane * 4u) = qkv_v;
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u && comp == 1 && write_hk) {
+#else
     if (comp == 1 && write_hk) {
+#endif
       *(device vec<GDN_OUT_PT, 4>*)(pk_b + (size_t(t) * size_t(HK) + h_head) * 128u + lane * 4u) =
           vec<GDN_OUT_PT, 4>(GDN_OUT_PT(qkv_v[0]), GDN_OUT_PT(qkv_v[1]), GDN_OUT_PT(qkv_v[2]), GDN_OUT_PT(qkv_v[3]));
     }
@@ -1708,8 +1808,15 @@ for (int job = int(sgid); job < TL * JOBS_PER_T; job += TG_SG) {
     threadgroup T* vm = v_smem[t] + size_t(slot) * 128u;
     *(threadgroup vec<T, 4>*)(vm + lane * 4u) = vec<T, 4>(act[0], act[1], act[2], act[3]);
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u) {
+      *(device vec<GDN_OUT_PT, 4>*)(pv_b + (size_t(t) * size_t(HV) + h_head) * 128u + lane * 4u) =
+          vec<GDN_OUT_PT, 4>(GDN_OUT_PT(act[0]), GDN_OUT_PT(act[1]), GDN_OUT_PT(act[2]), GDN_OUT_PT(act[3]));
+    }
+#else
     *(device vec<GDN_OUT_PT, 4>*)(pv_b + (size_t(t) * size_t(HV) + h_head) * 128u + lane * 4u) =
         vec<GDN_OUT_PT, 4>(GDN_OUT_PT(act[0]), GDN_OUT_PT(act[1]), GDN_OUT_PT(act[2]), GDN_OUT_PT(act[3]));
+#endif
 #endif
   }
 }
@@ -1752,8 +1859,15 @@ if (lane == 0u) {
     g_smem[t_ab][h_loc] = gf;
     b_smem[t_ab][h_loc] = bf;
 #if STATE_OUT != 1
+#if SOLO_LAZY
+    if (dv_blk == 0u) {
+      pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u] = gf;
+      pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
+    }
+#else
     pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u] = gf;
     pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
+#endif
 #endif
   }
 }
@@ -1827,7 +1941,7 @@ if constexpr (LINEAR == 0 && sizeof(StT) == 4 && STATE_OUT == 0) {
 } else {
 #endif
 #if LAZY_COMMIT
-if constexpr (TG_SG == 8) {
+if constexpr (TG_SG == 8 || TG_SG == 16) {
 #if EPI11_V2
   // Wave 21B EPI11_V2 high-bandwidth BF16/F16 SSM path:
   //   1) Stage prev_pk & prev_pg ONCE into SMEM before the pre-recurrence barrier (0 extra barriers,
@@ -1838,7 +1952,11 @@ if constexpr (TG_SG == 8) {
   const uint sub_half = lane >> 4;
   const uint sub_lane = lane & 15u;
   constexpr int DV_H = DV_SLICE / 2;
-  constexpr int N_DV_SLICES = 32 / DV_SLICE;
+#if SOLO_LAZY
+  constexpr int N_DV_SLICES = int(DV_PER_SG) / DV_SLICE;
+#else
+  constexpr int N_DV_SLICES = (TG_SG == 16 ? 16 : 32) / DV_SLICE;
+#endif
 
   const int prev_stage_n = min(prev_L, PREV_STAGE_MAX);
   if (prev_stage_n > 0) {
@@ -1846,7 +1964,9 @@ if constexpr (TG_SG == 8) {
       const int pt = job / KH_BLK;
       const uint kh_s = uint(job % KH_BLK);
       const uint hk_s = (GRP == 1) ? (hv0 + kh_s) : (hv0 / uint(GRP));
-#if PATH_PACK
+#if SOLO_LAZY
+      const int pnode = clamp(prev_path[1 + pt], 0, prev_tl - 1);
+#elif PATH_PACK
       const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
 #else
       const int pnode = pt;
@@ -1860,7 +1980,9 @@ if constexpr (TG_SG == 8) {
         const int pt = idx >> 1;
         const uint h_loc = uint(idx & 1);
         const uint h_g = hv0 + h_loc;
-#if PATH_PACK
+#if SOLO_LAZY
+        const int pnode = clamp(prev_path[1 + pt], 0, prev_tl - 1);
+#elif PATH_PACK
         const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
 #else
         const int pnode = pt;
@@ -1883,12 +2005,18 @@ if constexpr (TG_SG == 8) {
 
   const uint kh_slot = (GRP == 1) ? h_local : 0u;
   const uint hk_idx = hv_idx / uint(GRP);
+#if SOLO_LAZY
+  if constexpr (LINEAR != 0) (void)parents;
+#endif
 
   for (int sl = 0; sl < N_DV_SLICES; ++sl) {
     const uint sl_dv_base = dv_base + uint(sl * DV_SLICE);
     float st[DV_H][8];
 #if FORK_TREE
     uint4 st_root[DV_H];
+#endif
+#if SOLO_LAZY
+    uint4 kept[(LINEAR == 0) ? TL : 1][DV_H];
 #endif
 #pragma clang loop unroll(full)
     for (int r = 0; r < DV_H; ++r) {
@@ -1905,7 +2033,9 @@ if constexpr (TG_SG == 8) {
     }
 
     for (int pt = 0; pt < prev_L; ++pt) {
-#if PATH_PACK
+#if SOLO_LAZY
+      const int pnode = clamp(prev_path[1 + pt], 0, prev_tl - 1);
+#elif PATH_PACK
       const int pnode = min(int((uint(prev_pack) >> (4u + 2u * uint(pt))) & 3u), prev_tl - 1);
 #else
       const int pnode = pt;
@@ -1942,18 +2072,23 @@ if constexpr (TG_SG == 8) {
         vt[0] = float(pv_ptr[sub_half]);
       }
       float kv_mem[DV_H];
+      {
+#if SOLO_LAZY
+#pragma clang fp reassociate(off)
+#endif
 #pragma clang loop unroll(full)
-      for (int r = 0; r < DV_H; ++r) {
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
+        for (int r = 0; r < DV_H; ++r) {
+          float acc0 = 0.0f;
+          float acc1 = 0.0f;
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) {
-          st[r][i] = st[r][i] * g;
-          acc0 += st[r][i] * kk[i];
-          st[r][4 + i] = st[r][4 + i] * g;
-          acc1 += st[r][4 + i] * kk[4 + i];
+          for (int i = 0; i < 4; ++i) {
+            st[r][i] = st[r][i] * g;
+            acc0 += st[r][i] * kk[i];
+            st[r][4 + i] = st[r][4 + i] * g;
+            acc1 += st[r][4 + i] * kk[4 + i];
+          }
+          kv_mem[r] = acc0 + acc1;
         }
-        kv_mem[r] = acc0 + acc1;
       }
 #pragma clang loop unroll(full)
       for (int r = 0; r < DV_H; ++r) {
@@ -1984,16 +2119,22 @@ if constexpr (TG_SG == 8) {
       }
     }
 
-    // Store committed_state via 128-bit uint4 (512B contiguous across all 32 lanes)
+    // Store committed_state via 128-bit uint4 (512B contiguous across all 32 lanes).
+    // When INPLACE_STATE=1 and prev_L==0, state_in is unchanged -> skip DRAM write completely (0-ULP).
+#if INPLACE_STATE
+    if (prev_L > 0)
+#endif
+    {
 #pragma clang loop unroll(full)
-    for (int r = 0; r < DV_H; ++r) {
-      const uint dv_r = sl_dv_base + uint(r * 2) + sub_half;
-      const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
-      const vec<StT, 4> sc0 = vec<StT, 4>(
-          static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
-      const vec<StT, 4> sc1 = vec<StT, 4>(
-          static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
-      *(device uint4*)(committed_state_b + base) = uint4(as_type<uint2>(sc0), as_type<uint2>(sc1));
+      for (int r = 0; r < DV_H; ++r) {
+        const uint dv_r = sl_dv_base + uint(r * 2) + sub_half;
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_r)) * 128u + size_t(sub_lane) * 8u;
+        const vec<StT, 4> sc0 = vec<StT, 4>(
+            static_cast<StT>(st[r][0]), static_cast<StT>(st[r][1]), static_cast<StT>(st[r][2]), static_cast<StT>(st[r][3]));
+        const vec<StT, 4> sc1 = vec<StT, 4>(
+            static_cast<StT>(st[r][4]), static_cast<StT>(st[r][5]), static_cast<StT>(st[r][6]), static_cast<StT>(st[r][7]));
+        *(device uint4*)(committed_state_b + base) = uint4(as_type<uint2>(sc0), as_type<uint2>(sc1));
+      }
     }
 
     // Prefetch slice sl+1 state_in via 128-bit uint4 BEFORE running the TL recurrence of slice sl
@@ -2025,6 +2166,28 @@ if constexpr (TG_SG == 8) {
         }
       }
 #endif
+#if SOLO_LAZY
+      if constexpr (LINEAR == 0) {
+        const int p = parents[t];
+        if (t > 0 && p != t - 1) {
+          const int ps = clamp(p, 0, TL - 1);
+#pragma clang loop unroll(full)
+          for (int r = 0; r < DV_H; ++r) {
+            const uint4 kp = kept[ps][r];
+            const vec<StT, 4> sr0 = as_type<vec<StT, 4>>(kp.xy);
+            const vec<StT, 4> sr1 = as_type<vec<StT, 4>>(kp.zw);
+            st[r][0] = float(sr0[0]);
+            st[r][1] = float(sr0[1]);
+            st[r][2] = float(sr0[2]);
+            st[r][3] = float(sr0[3]);
+            st[r][4] = float(sr1[0]);
+            st[r][5] = float(sr1[1]);
+            st[r][6] = float(sr1[2]);
+            st[r][7] = float(sr1[3]);
+          }
+        }
+      }
+#endif
       const float g = g_smem[t][h_local];
       const float beta = b_smem[t][h_local];
       float vt[DV_H];
@@ -2050,18 +2213,23 @@ if constexpr (TG_SG == 8) {
             float(k1[0]), float(k1[1]), float(k1[2]), float(k1[3]),
         };
         float kv_mem[DV_H];
+        {
+#if SOLO_LAZY
+#pragma clang fp reassociate(off)
+#endif
 #pragma clang loop unroll(full)
-        for (int r = 0; r < DV_H; ++r) {
-          float acc0 = 0.0f;
-          float acc1 = 0.0f;
+          for (int r = 0; r < DV_H; ++r) {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
 #pragma clang loop unroll(full)
-          for (int i = 0; i < 4; ++i) {
-            st[r][i] = st[r][i] * g;
-            acc0 += st[r][i] * kk[i];
-            st[r][4 + i] = st[r][4 + i] * g;
-            acc1 += st[r][4 + i] * kk[4 + i];
+            for (int i = 0; i < 4; ++i) {
+              st[r][i] = st[r][i] * g;
+              acc0 += st[r][i] * kk[i];
+              st[r][4 + i] = st[r][4 + i] * g;
+              acc1 += st[r][4 + i] * kk[4 + i];
+            }
+            kv_mem[r] = acc0 + acc1;
           }
-          kv_mem[r] = acc0 + acc1;
         }
 #pragma clang loop unroll(full)
         for (int r = 0; r < DV_H; ++r) {
@@ -2090,16 +2258,21 @@ if constexpr (TG_SG == 8) {
             float(q1[0]), float(q1[1]), float(q1[2]), float(q1[3]),
         };
         float out_v[DV_H];
+        {
+#if SOLO_LAZY
+#pragma clang fp reassociate(off)
+#endif
 #pragma clang loop unroll(full)
-        for (int r = 0; r < DV_H; ++r) {
-          float acc0 = 0.0f;
-          float acc1 = 0.0f;
+          for (int r = 0; r < DV_H; ++r) {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
 #pragma clang loop unroll(full)
-          for (int i = 0; i < 4; ++i) {
-            acc0 += st[r][i] * qq[i];
-            acc1 += st[r][4 + i] * qq[4 + i];
+            for (int i = 0; i < 4; ++i) {
+              acc0 += st[r][i] * qq[i];
+              acc1 += st[r][4 + i] * qq[4 + i];
+            }
+            out_v[r] = acc0 + acc1;
           }
-          out_v[r] = acc0 + acc1;
         }
 #pragma clang loop unroll(full)
         for (int r = 0; r < DV_H; ++r) {
@@ -2111,7 +2284,11 @@ if constexpr (TG_SG == 8) {
         if (sub_lane == 0u) {
 #pragma clang loop unroll(full)
           for (int r = 0; r < DV_H; ++r) {
+#if SOLO_LAZY && !SOLO_LAZY_FUSED
+            y_out[(size_t(t) * size_t(HV) + size_t(hv_idx)) * 128u + size_t(sl_dv_base + uint(r * 2) + sub_half)] = static_cast<T>(out_v[r]);
+#else
             v_smem[t][h_local * 128u + sl_dv_base + uint(r * 2) + sub_half] = static_cast<T>(out_v[r]);
+#endif
           }
         }
 #pragma clang loop unroll(full)
@@ -2131,6 +2308,13 @@ if constexpr (TG_SG == 8) {
 #if FORK_TREE
           if (t == 0 && lane_mode != 0) {
             st_root[r] = uint4(as_type<uint2>(sr0), as_type<uint2>(sr1));
+          }
+#endif
+#if SOLO_LAZY
+          if constexpr (LINEAR == 0) {
+            if (parents[5 * TL + t] != 0) {
+              kept[t][r] = uint4(as_type<uint2>(sr0), as_type<uint2>(sr1));
+            }
           }
 #endif
         }
@@ -2163,7 +2347,7 @@ if constexpr (TG_SG == 8) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint kh_slot = (GRP == 1) ? h_local : 0u;
   const uint hk_idx = hv_idx / uint(GRP);
-  constexpr int N_DV_SLICES = 32 / DV_SLICE;
+  constexpr int N_DV_SLICES = (TG_SG == 16 ? 16 : 32) / DV_SLICE;
   for (int sl = 0; sl < N_DV_SLICES; ++sl) {
     const uint sl_dv_base = dv_base + uint(sl * DV_SLICE);
     float st[DV_SLICE][4];
@@ -2593,6 +2777,7 @@ if constexpr (TG_SG == 8) {
   #endif
 }
 
+#if !SOLO_LAZY || SOLO_LAZY_FUSED
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int m = int(sgid); m < TL; m += TG_SG) {
   const uint half_sg = lane >> 4;
@@ -2667,6 +2852,7 @@ for (int m = int(sgid); m < TL; m += TG_SG) {
   *(device vec<ROT_T, 4>*)(x_rot_b + out_off + 4u) = vec<ROT_T, 4>(ROT_T(v[4]), ROT_T(v[5]), ROT_T(v[6]), ROT_T(v[7]));
 #endif
 }
+#endif
 
 #elif EPI_MODE == 12
 
@@ -3087,3 +3273,4 @@ const int L_safe = clamp(path_lens[b_idx], 1, TL);
 #undef TNX_SPLITMIX_SIGN
 #undef TNX_FWHT256
 #undef TNX_PREV_CONV_ROW
+#undef TNX_SOLO_PREV_CONV_ROW

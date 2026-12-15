@@ -86,6 +86,9 @@ test "gpu-nax: quantizeI8: HINT8 and every benchmark arm's quantizer (H<h> rotat
 test "gpu-nax: hint8_gemv" {
     try nax.suite.gemvHint8Correctness();
 }
+test "gpu-nax: hint8_gemv: Wave 31B TNX_H8_GEMV_FAST=5 0-ULP parity and repeat determinism" {
+    try nax.hint8_gemv.suiteGemvFast5Parity();
+}
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }
@@ -123,14 +126,26 @@ test "gpu-nax: hint8_moe_fused: Stage1 SwiGLU+quant, Stage2 scatter, decode Stag
 test "gpu-nax: hint4l: unpack, decode GEMV, Stage2 wsum, prefill coop NAX & scatter parity (G16 & G32)" {
     try nax.hint4l.moe.suiteParity();
 }
+test "gpu-nax: hint4l: RegDirect Stage-1 fused rotQuant256 (MODE 40) 0-ULP parity and repeat determinism" {
+    try nax.hint4l.moe.suiteRegDirectS1FuseRqParity();
+}
 test "gpu-nax: qwen4/hc: fused HC norm+rot+write, inject, and SiLU+up+mix parity" {
     try nax.qwen4.hc.suiteParity();
+}
+test "gpu-nax: qwen4/hc: Wave 31B B=1 L2_NSG4 + L1_BM2 0-ULP parity and repeat determinism" {
+    try nax.qwen4.hc.suiteWave31HcB1Parity();
 }
 test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) repeats byte-identically at 256 and 8192 rows" {
     try nax.qwen4.ple.suiteRepeat();
 }
 test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) matches unfused MLX reference within bound" {
     try nax.qwen4.ple.suiteParity();
+}
+test "gpu-nax: qwen4/epilogue: Wave 28C solo lazy-commit in-place GDN parity" {
+    try nax.qwen4.epilogue.suiteWave28SoloLazyParity();
+}
+test "gpu-nax: qwen4/q4_gemv: row-invariant Q4-G64 GEMV 0-ULP parity across M=1..16" {
+    try nax.qwen4.q4_gemv.suiteParity();
 }
 test "gpu-nax: qsa: QSA score, select, prefill NAX SDPA, decode split-KV parity" {
     try nax.qsa.suiteParity();

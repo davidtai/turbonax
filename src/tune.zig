@@ -412,6 +412,33 @@ pub fn setSmallMBlkMaxMOverride(max_m: ?c_int) void {
 
 var g_b64_dense_qkv_bm256_env: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1=BM256x64 NSG8, 2=BM256x64 NSG16(CAP32), 3=BM256x128 NSG16
 var g_b64_dense_out_split2_env: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1=BM128x64 s2, 2=BM256x64 s2, 3=BM256x64 s4, 4=BM256x32 s2
+var g_w28_tune_fix_env: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1=on
+
+/// Opt-in Wave 28B dense tile cliff fixes (`TNX_W28_TUNE_FIX=0|1`, default `0` = off):
+///   - Extends `b64DenseOverrideConfig` upper bound from `M <= 256` to `M <= 320` (fixes `W=5, M=320` `out_proj`/`o_proj` cliff).
+///   - For `mode=6` `out_proj`/`o_proj` (`N=2048, K=4096`) at `65 <= M <= 159`: uses `BM=64, BN=32, NSG=4, split=2`
+///     (256 TGs = 3.2 waves on 80 cores vs 128 TGs / 1.6 waves at `split=1`).
+///   - For `mode=6` GDN `in_proj_qkvz` (`N=12288, K=2048`) at `65 <= M <= 128`: returns `null` so it falls through to
+///     `block_rows` (`BM=128, BN=64, NSG=8, swz=3, split=1` -> `TM=1`, 1x weight reads instead of `BM=64` 2x reads).
+pub fn w28TuneFixEnabled() bool {
+    const cached = g_w28_tune_fix_env.load(.acquire);
+    if (cached != 255) return cached != 0;
+    const val: u8 = if (builtin.link_libc) blk: {
+        if (std.c.getenv("TNX_W28_TUNE_FIX")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+            if (std.mem.eql(u8, sp, "1") or std.mem.eql(u8, sp, "true")) break :blk 1;
+        }
+        break :blk 0;
+    } else 0;
+    g_w28_tune_fix_env.store(val, .release);
+    return val != 0;
+}
+
+/// Explicit override for `w28TuneFixEnabled` (tests & benchmarks; `null` restores env-driven cache).
+pub fn setW28TuneFixOverride(enabled: ?bool) void {
+    const v: u8 = if (enabled) |e| (if (e) 1 else 0) else 255;
+    g_w28_tune_fix_env.store(v, .release);
+}
 
 /// Opt-in B=64 `M in [160..256]` QKV (`K == 2048, N >= 8192`) block-fold tile override (`TNX_B64_DENSE_QKV_BM256`, default `0` = off):
 ///   - `1`: `BM=256, BN=64, NSG=8, swz=3, split=1` (`CAP=64`, 10 KB SMEM, 192/154 TGs, 2x weight reuse vs `BM=128`)
@@ -462,9 +489,11 @@ pub fn setB64DenseOutSplit2Override(mode: ?u8) void {
     g_b64_dense_out_split2_env.store(v, .release);
 }
 
-/// Granular env-gated (default OFF) B=64 `M in [160..256]` block-fold (`mode=2`) tile overrides for Qwen4 dense projections.
+/// Granular env-gated (default OFF) B=64 `M in [160..256]` (or `[160..320]` with `TNX_W28_TUNE_FIX=1`)
+/// block-fold (`mode=2`) tile overrides for Qwen4 dense projections.
 pub fn b64DenseOverrideConfig(m: c_int, n: c_int, k: c_int) ?Config {
-    if (m < 160 or m > 256) return null;
+    const max_m: c_int = if (w28TuneFixEnabled()) 320 else 256;
+    if (m < 160 or m > max_m) return null;
     if (k == 2048 and (n == 12288 or n == 9856)) {
         return switch (b64DenseQkvBm256Mode()) {
             1 => .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3, .two = false, .split = 1 },
@@ -538,6 +567,8 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
             .{ .mode = 2, .bm = 32, .bn = 64, .nsg = 4, .swz = 0, .two = false, .split = 4 }
         else if (m <= 64)
             .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 4 }
+        else if (m <= 159 and w28TuneFixEnabled())
+            .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }
         else if (m <= 256)
             .{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 1 }
         else
@@ -565,7 +596,10 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Fo
         else if (m <= 64)
             .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .two = false, .split = 1 }
         else if (m <= 128)
-            .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 }
+            (if (mode == 6 and w28TuneFixEnabled())
+                null
+            else
+                .{ .mode = 2, .bm = 64, .bn = 64, .nsg = 4, .swz = 3, .two = false, .split = 1 })
         else
             null,
         7 => if (m <= 128)
@@ -994,8 +1028,10 @@ test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setB64DenseQkvBm256Override(null);
     defer setB64DenseOutSplit2Override(null);
+    defer setW28TuneFixOverride(null);
     setB64DenseQkvBm256Override(0);
     setB64DenseOutSplit2Override(0);
+    setW28TuneFixOverride(false);
     const shapes = [_][2]c_int{
         .{ 2048, 512 },
         .{ 1024, 2048 },
@@ -1139,9 +1175,11 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 7 M=129..256 dense tile fix" {
     defer setSmallMBlkMaxMOverride(null);
     defer setB64DenseQkvBm256Override(null);
     defer setB64DenseOutSplit2Override(null);
+    defer setW28TuneFixOverride(null);
     setSmallMBlkMaxMOverride(512);
     setB64DenseQkvBm256Override(0);
     setB64DenseOutSplit2Override(0);
+    setW28TuneFixOverride(false);
 
     const shapes = [_][2]c_int{
         .{ 2048, 4096 },
@@ -1207,7 +1245,9 @@ test "turbonax tune: Wave 20 B=64 M=160..256 granular dense env gates (QKV BM256
     defer setB64DenseQkvBm256Override(null);
     defer setB64DenseOutSplit2Override(null);
     defer setSmallMBlkMaxMOverride(null);
+    defer setW28TuneFixOverride(null);
     setSmallMBlkMaxMOverride(512);
+    setW28TuneFixOverride(false);
 
     // Default OFF (0): no overrides anywhere.
     setB64DenseQkvBm256Override(0);
@@ -1279,4 +1319,68 @@ test "turbonax tune: Wave 20 B=64 M=160..256 granular dense env gates (QKV BM256
         }
         try std.testing.expectEqual(@as(?Config, null), b64DenseOverrideConfig(256, 12288, 2048));
     }
+}
+
+test "turbonax tune: Wave 28B TNX_W28_TUNE_FIX dense tile cliff fixes" {
+    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const fmt = F{ .h = 256, .scale = .block, .b = 256 };
+    defer setW28TuneFixOverride(null);
+    defer setB64DenseQkvBm256Override(null);
+    defer setB64DenseOutSplit2Override(null);
+    defer setSmallMBlkMaxMOverride(null);
+    setSmallMBlkMaxMOverride(512);
+    setB64DenseQkvBm256Override(0);
+
+    // Default OFF: M=257..320 returns null from b64DenseOverrideConfig; mode=6 out_proj 65..159 stays split=1;
+    // mode=6 (12288, 2048) 65..128 stays BM=64.
+    setW28TuneFixOverride(false);
+    setB64DenseOutSplit2Override(1);
+    try std.testing.expectEqual(@as(?Config, null), b64DenseOverrideConfig(257, 2048, 4096));
+    try std.testing.expectEqual(@as(?Config, null), b64DenseOverrideConfig(320, 2048, 4096));
+    const op6_off = qwen4SmallMBlockConfig(6, fmt, 128, 2048, 4096).?;
+    try std.testing.expect(op6_off.bm == 64 and op6_off.bn == 32 and op6_off.nsg == 4 and op6_off.split == 1);
+    const gdn6_off = qwen4SmallMBlockConfig(6, fmt, 128, 12288, 2048).?;
+    try std.testing.expect(gdn6_off.bm == 64 and gdn6_off.bn == 64 and gdn6_off.nsg == 4 and gdn6_off.split == 1);
+
+    // Enabled ON:
+    // (a) b64DenseOverrideConfig extends to M <= 320 (W=5, B=64 -> BM=128, BN=64, NSG=8, split=2).
+    setW28TuneFixOverride(true);
+    try std.testing.expectEqual(@as(?Config, null), b64DenseOverrideConfig(159, 2048, 4096));
+    try std.testing.expectEqual(@as(?Config, null), b64DenseOverrideConfig(321, 2048, 4096));
+    for ([_]c_int{ 160, 256, 257, 320 }) |m_out| {
+        const c_pick = pick(&block_rows, "applegpu_g17d", .int8, m_out, 2048, 4096);
+        const c_m6 = qwen4SmallMBlockConfig(6, fmt, m_out, 2048, 4096).?;
+        try std.testing.expectEqual(c_pick.bm, c_m6.bm);
+        try std.testing.expectEqual(c_pick.bn, c_m6.bn);
+        try std.testing.expectEqual(c_pick.nsg, c_m6.nsg);
+        try std.testing.expectEqual(c_pick.split, c_m6.split);
+        try std.testing.expect(c_m6.bm == 128 and c_m6.bn == 64 and c_m6.nsg == 8 and c_m6.split == 2);
+    }
+
+    // (a2) mode=6 out_proj (2048, 4096) at 65 <= M <= 159 uses BM=64, BN=32, NSG=4, split=2 (256 TGs = 3.2 waves).
+    for ([_]c_int{ 65, 76, 96, 124, 128, 159 }) |m_mid| {
+        const c_op = qwen4SmallMBlockConfig(6, fmt, m_mid, 2048, 4096).?;
+        try std.testing.expect(c_op.bm == 64 and c_op.bn == 32 and c_op.nsg == 4 and c_op.swz == 3 and !c_op.two and c_op.split == 2);
+        const cap = @divExact(c_op.bm * c_op.bn, 32 * c_op.nsg);
+        try std.testing.expect(cap >= 8 and cap <= 32);
+        try std.testing.expect(@rem(@as(c_int, 4096), c_op.split) == 0);
+        try std.testing.expect(@rem(@divExact(@as(c_int, 4096), c_op.split), c_op.fb) == 0);
+        // mode=5 stays untouched (split=1).
+        const c_op5 = qwen4SmallMBlockConfig(5, fmt, m_mid, 2048, 4096).?;
+        try std.testing.expect(c_op5.bm == 64 and c_op5.bn == 32 and c_op5.nsg == 4 and c_op5.split == 1);
+    }
+
+    // (b) mode=6 GDN in_proj_qkvz (12288, 2048) at 65 <= M <= 128 returns null -> falls through to block_rows BM=128.
+    for ([_]c_int{ 65, 76, 96, 124, 128 }) |m_gdn| {
+        try std.testing.expectEqual(@as(?Config, null), qwen4SmallMBlockConfig(6, fmt, m_gdn, 12288, 2048));
+        const c_br = pick(&block_rows, "applegpu_g17d", .int8, m_gdn, 12288, 2048);
+        try std.testing.expect(c_br.bm == 128 and c_br.bn == 64 and c_br.nsg == 8 and c_br.swz == 3 and !c_br.two and c_br.split == 1);
+        // mode=5 stays untouched; M <= 64 and (9856, 2048) stay untouched.
+        const c_gdn5 = qwen4SmallMBlockConfig(5, fmt, m_gdn, 12288, 2048).?;
+        try std.testing.expect(c_gdn5.bm == 64 and c_gdn5.bn == 64 and c_gdn5.nsg == 4 and c_gdn5.split == 1);
+        const c_qk = qwen4SmallMBlockConfig(6, fmt, m_gdn, 9856, 2048).?;
+        try std.testing.expect(c_qk.bm == 64 and c_qk.bn == 64 and c_qk.nsg == 4 and c_qk.split == 1);
+    }
+    const c_gdn64 = qwen4SmallMBlockConfig(6, fmt, 64, 12288, 2048).?;
+    try std.testing.expect(c_gdn64.bm == 64 and c_gdn64.bn == 128 and c_gdn64.nsg == 8 and c_gdn64.split == 1);
 }

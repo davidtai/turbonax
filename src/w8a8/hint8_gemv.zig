@@ -28,7 +28,7 @@ var g_gemv_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_gemv_fast_mode_atomic: std.atomic.Value(i8) = std.atomic.Value(i8).init(-1);
 var rot_kernels: [3]?mlx.mlx_fast_metal_kernel = .{ null, null, null };
 var gemv_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
-var gemv_fast_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
+var gemv_fast_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_gemm_kernels: [36]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_gemm_m3_kernels: [36]?mlx.mlx_fast_metal_kernel = @splat(null);
 var narrow_quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
@@ -209,18 +209,35 @@ fn gemvKernel(multi3: bool, is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel
     return kern;
 }
 
+/// Clears cached `TNX_H8_GEMV_FAST` env mode so unit tests calling `setenv` take effect immediately.
+pub fn reloadGemvFastEnv() void {
+    g_gemv_fast_mode_atomic.store(-1, .monotonic);
+}
+
 fn envGemvFastMode() u8 {
     const cached = g_gemv_fast_mode_atomic.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
     const val: u8 = if (std.c.getenv("TNX_H8_GEMV_FAST")) |raw| blk_m: {
         const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
-        break :blk_m if (parsed >= 1 and parsed <= 4) parsed else 0;
+        break :blk_m if (parsed >= 1 and parsed <= 5) parsed else 0;
     } else 0;
     g_gemv_fast_mode_atomic.store(@intCast(val), .monotonic);
     return val;
 }
 
-fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int) u8 {
+fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int, k: c_int, from_env: bool) u8 {
+    if (raw_mode == 0) return 0;
+    if (raw_mode == 5) {
+        if (n >= 65536) {
+            if (from_env and k < 2048) return 0;
+            return if (m <= 6) 1 else 0;
+        }
+        if (m >= 2 and m <= 8 and n >= 512 and k >= 512 and @rem(k, 256) == 0) return 5;
+        if (from_env and (n < 2048 or k < 2048)) return 0;
+        if (m == 1) return 3;
+        return 0;
+    }
+    if (from_env and (m < 1 or m > 8 or n < 2048 or k < 2048)) return 0;
     if (raw_mode != 4) return raw_mode;
     if (n >= 65536 and m <= 6) return 1;
     if (m == 1 and n < 65536) return 3;
@@ -228,19 +245,26 @@ fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int) u8 {
 }
 
 fn gemvFastKernel(is_row: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
-    if (fast_mode < 1 or fast_mode > 3) return error.TurboNaxBadShape;
+    const mode_idx: usize = switch (fast_mode) {
+        1 => 0,
+        2 => 1,
+        3 => 2,
+        5 => 3,
+        else => return error.TurboNaxBadShape,
+    };
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const mode_idx: usize = @intCast(fast_mode - 1);
-    const slot_idx: usize = (@as(usize, @intFromBool(is_row)) * 3) + mode_idx;
+    const slot_idx: usize = (@as(usize, @intFromBool(is_row)) * 4) + mode_idx;
     if (gemv_fast_kernels[slot_idx]) |kern| return kern;
-    const names = [6][*:0]const u8{
+    const names = [8][*:0]const u8{
         "tnx_hint8_gemv_blk_fast1",
         "tnx_hint8_gemv_blk_fast2",
         "tnx_hint8_gemv_blk_fast3",
+        "tnx_hint8_gemv_blk_fast5",
         "tnx_hint8_gemv_row_fast1",
         "tnx_hint8_gemv_row_fast2",
         "tnx_hint8_gemv_row_fast3",
+        "tnx_hint8_gemv_row_fast5",
     };
     const nsg_v: c_int = switch (fast_mode) {
         2 => 8,
@@ -251,11 +275,12 @@ fn gemvFastKernel(is_row: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
         else => 1,
     };
     const pair_v: c_int = if (fast_mode == 3) 1 else 0;
-    var def_buf: [192]u8 = undefined;
+    const smem_x_v: c_int = if (fast_mode == 5) 1 else 0;
+    var def_buf: [224]u8 = undefined;
     const defs = std.fmt.bufPrint(
         &def_buf,
-        "#define HINT8_STEP 2\n#define IS_ROW_MODE {d}\n#define GEMV_NSG {d}\n#define GEMV_RPT {d}\n#define GEMV_PAIR {d}\n",
-        .{ @intFromBool(is_row), nsg_v, rpt_v, pair_v },
+        "#define HINT8_STEP 2\n#define IS_ROW_MODE {d}\n#define GEMV_NSG {d}\n#define GEMV_RPT {d}\n#define GEMV_PAIR {d}\n#define GEMV_SMEM_X {d}\n",
+        .{ @intFromBool(is_row), nsg_v, rpt_v, pair_v, smem_x_v },
     ) catch unreachable;
     const kern = try newKernelWithDefines(names[slot_idx], &.{ "x_rot", "wq", "ws" }, &.{"y"}, defs, SOURCE, "");
     gemv_fast_kernels[slot_idx] = kern;
@@ -535,15 +560,16 @@ fn runGemvCommonWithFastMode(
 ) !mlx.mlx_array {
     const f = bf64.Format.hint8(@intCast(k)).?;
     const b_blk = resolveRowBBlk(f, m, k, is_row);
+    const from_env = (fast_mode_override == null);
     const raw_fast_mode: u8 = if (fast_mode_override) |ov|
-        (if (!multi3 and ov >= 1 and ov <= 4) ov else 0)
+        (if (!multi3 and ov >= 1 and ov <= 5) ov else 0)
     else blk_fm: {
-        if (multi3 or m < 1 or m > 8 or n < 2048 or k < 2048) break :blk_fm 0;
+        if (multi3 or m < 1 or m > 8) break :blk_fm 0;
         break :blk_fm envGemvFastMode();
     };
-    const fast_mode: u8 = resolveGemvFastMode(raw_fast_mode, m, n);
+    const fast_mode: u8 = resolveGemvFastMode(raw_fast_mode, m, n, k, from_env);
     const eff_nsg: c_int = switch (fast_mode) {
-        1, 3 => 4,
+        1, 3, 5 => 4,
         2 => 8,
         else => nsg,
     };
@@ -616,9 +642,9 @@ fn runGemvCommon(
 
 /// Native HINT8 decode GEMV consuming pre-rotated `x_rot [M, K]` (bf16 or f32) with explicit `fast_mode`
 /// (`0` = default `NSG`, `1` = `ROWS_SG=4, NSG=4`, `2` = `ROWS_SG=4, NSG=8`, `3` = `ROWS_SG=2, NSG=4` paired prefetch,
-/// `4` = auto-scoped).
+/// `4` = auto-scoped, `5` = `GEMV_SMEM_X` 2-block prefetch + cooperative threadgroup `x_smem` for `2<=M<=8, N>=512, K>=512`).
 pub fn gemvHint8PreRotatedWithFastMode(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int, fast_mode: u8, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (fast_mode > 4) return error.TurboNaxBadShape;
+    if (fast_mode > 5) return error.TurboNaxBadShape;
     if (refusalPreRotatedNsg(x_rot, wq, ws, out, nsg)) |why| {
         std.debug.print("turbonax: gemvHint8PreRotated refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
@@ -1119,6 +1145,156 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
     ok = (try benchFastGemvShape(2048, 4096, .bfloat16, &ms_all, true, 0xF202, s)) and ok;
     ok = (try benchFastGemvShape(248320, 2048, .float32, &ms_all, true, 0xF203, s)) and ok;
     std.debug.print("gpu-nax hint8_gemv: TNX_H8_GEMV_FAST=1,2,3,4 parity & bench -> {s}\n", .{
+        if (ok) "ok" else "FAIL",
+    });
+    if (!ok) return error.ParityTestFailed;
+}
+
+const GemvTestEnvC = struct {
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+};
+
+fn checkFast5ShapeCase(
+    m_cnt: usize,
+    n_cnt: usize,
+    k_cnt: usize,
+    x_dt: mlx.mlx_dtype,
+    out_dt: mlx.mlx_dtype,
+    is_row: bool,
+    seed: u64,
+    s: mlx.mlx_stream,
+) !bool {
+    const alloc = std.heap.c_allocator;
+    const nb = k_cnt / 256;
+    const wq_buf = try alloc.alloc(i8, n_cnt * k_cnt);
+    defer alloc.free(wq_buf);
+    const ws_len: usize = if (is_row) n_cnt else nb * n_cnt;
+    const ws_buf = try alloc.alloc(f32, ws_len);
+    defer alloc.free(ws_buf);
+    const x_buf = try alloc.alloc(f32, m_cnt * k_cnt);
+    defer alloc.free(x_buf);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    prng.fill(std.mem.sliceAsBytes(wq_buf));
+    const rng = prng.random();
+    for (ws_buf) |*wv| wv.* = 0.004 + 0.012 * rng.float(f32);
+    for (x_buf) |*xv| xv.* = rng.floatNorm(f32) * 0.5;
+
+    const wq_arr = mlx.mlx_array_new_data(wq_buf.ptr, &[_]c_int{ @intCast(n_cnt), @intCast(k_cnt) }, 2, .int8);
+    defer _ = mlx.mlx_array_free(wq_arr);
+    const ws_row_sh = [_]c_int{@intCast(n_cnt)};
+    const ws_blk_sh = [_]c_int{ @intCast(nb), @intCast(n_cnt) };
+    const ws_arr = if (is_row)
+        mlx.mlx_array_new_data(ws_buf.ptr, &ws_row_sh, 1, .float32)
+    else
+        mlx.mlx_array_new_data(ws_buf.ptr, &ws_blk_sh, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_arr);
+
+    const x_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_cnt), @intCast(k_cnt) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_f32);
+    const x_rot = try rotateHint8XWithDtype(x_f32, x_dt, s);
+    defer _ = mlx.mlx_array_free(x_rot);
+
+    const ev_in = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ x_rot, wq_arr, ws_arr }, 3);
+    defer _ = mlx.mlx_vector_array_free(ev_in);
+    try mlx.check(mlx.mlx_eval(ev_in));
+
+    const y_ref = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, 0, s);
+    defer _ = mlx.mlx_array_free(y_ref);
+    const y_f5_a = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, 5, s);
+    defer _ = mlx.mlx_array_free(y_f5_a);
+    const y_f5_b = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, 5, s);
+    defer _ = mlx.mlx_array_free(y_f5_b);
+    const y_env = try gemvHint8PreRotated(x_rot, wq_arr, ws_arr, out_dt, s);
+    defer _ = mlx.mlx_array_free(y_env);
+
+    const ev_out = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ y_ref, y_f5_a, y_f5_b, y_env }, 4);
+    defer _ = mlx.mlx_vector_array_free(ev_out);
+    try mlx.check(mlx.mlx_eval(ev_out));
+
+    const count = m_cnt * n_cnt;
+    const st_a = try compareGemvOutputs(y_ref, y_f5_a, out_dt, count);
+    const st_rep = try compareGemvOutputs(y_f5_a, y_f5_b, out_dt, count);
+    const st_env = try compareGemvOutputs(y_ref, y_env, out_dt, count);
+    if (st_a.bit_diffs != 0 or st_a.max_abs != 0.0 or st_rep.bit_diffs != 0 or st_env.bit_diffs != 0) {
+        std.debug.print("[hint8_gemv] FAST5 PARITY FAIL M={d} {d}x{d} x_dt={d} out_dt={d} row={}: a_bits={d} max={e:.3} rep_bits={d} env_bits={d}\n", .{
+            m_cnt, n_cnt, k_cnt, @intFromEnum(x_dt), @intFromEnum(out_dt), is_row, st_a.bit_diffs, st_a.max_abs, st_rep.bit_diffs, st_env.bit_diffs,
+        });
+        return false;
+    }
+    return true;
+}
+
+/// Wave 31B 0-ULP parity & repeat determinism suite for `TNX_H8_GEMV_FAST=5` (`GEMV_SMEM_X`):
+/// tests `M in {1, 2, 6, 7, 8}` x `(N, K) in {(2048, 4096), (12288, 2048), (9856, 2048), (1024, 2048), (2048, 512), (2051, 2048)}`
+/// (including odd-N partial-TG barriers, bf16/f32 x_rot, block/row scales, and fallback dispatch rules).
+pub fn suiteGemvFast5Parity() !void {
+    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+
+    // Verify dispatch routing and fallback rules for fast_mode=5 vs fast_mode=4.
+    try std.testing.expectEqual(@as(u8, 5), resolveGemvFastMode(5, 6, 12288, 2048, true));
+    try std.testing.expectEqual(@as(u8, 5), resolveGemvFastMode(5, 8, 2048, 4096, true));
+    try std.testing.expectEqual(@as(u8, 5), resolveGemvFastMode(5, 7, 1024, 2048, true));
+    try std.testing.expectEqual(@as(u8, 5), resolveGemvFastMode(5, 6, 2048, 512, true));
+    try std.testing.expectEqual(@as(u8, 5), resolveGemvFastMode(5, 2, 2051, 2048, true));
+    try std.testing.expectEqual(@as(u8, 3), resolveGemvFastMode(5, 1, 12288, 2048, true));
+    try std.testing.expectEqual(@as(u8, 0), resolveGemvFastMode(5, 1, 1024, 2048, true));
+    try std.testing.expectEqual(@as(u8, 1), resolveGemvFastMode(5, 6, 248320, 2048, true));
+    try std.testing.expectEqual(@as(u8, 0), resolveGemvFastMode(5, 7, 248320, 2048, true));
+    try std.testing.expectEqual(@as(u8, 0), resolveGemvFastMode(5, 6, 256, 2048, true));
+    try std.testing.expectEqual(@as(u8, 0), resolveGemvFastMode(5, 6, 2048, 384, true));
+
+    const prev_env: ?[]u8 = if (std.c.getenv("TNX_H8_GEMV_FAST")) |raw_v| blk_sv: {
+        const sp = std.mem.span(raw_v);
+        const dup = try alloc.alloc(u8, sp.len + 1);
+        @memcpy(dup[0..sp.len], sp);
+        dup[sp.len] = 0;
+        break :blk_sv dup;
+    } else null;
+    defer {
+        if (prev_env) |p| {
+            _ = GemvTestEnvC.setenv("TNX_H8_GEMV_FAST", @ptrCast(p.ptr), 1);
+            alloc.free(p);
+        } else {
+            _ = GemvTestEnvC.unsetenv("TNX_H8_GEMV_FAST");
+        }
+        reloadGemvFastEnv();
+    }
+
+    _ = GemvTestEnvC.setenv("TNX_H8_GEMV_FAST", "5", 1);
+    reloadGemvFastEnv();
+
+    const Shape = struct { n: usize, k: usize };
+    const shapes = [_]Shape{
+        .{ .n = 2048, .k = 4096 },
+        .{ .n = 12288, .k = 2048 },
+        .{ .n = 9856, .k = 2048 },
+        .{ .n = 1024, .k = 2048 },
+        .{ .n = 2048, .k = 512 },
+        .{ .n = 2051, .k = 2048 },
+    };
+    const ms_f5 = [_]usize{ 1, 2, 6, 7, 8 };
+
+    var ok = true;
+    var case_seed: u64 = 0x31B0;
+    for (shapes) |sh| {
+        for (ms_f5) |m_val| {
+            ok = (try checkFast5ShapeCase(m_val, sh.n, sh.k, .bfloat16, .bfloat16, false, case_seed, s)) and ok;
+            case_seed += 17;
+        }
+    }
+    // Also exercise f32 x_rot, f32 output, and row-scaled (B_BLK=128 at M>=4, B_BLK=256 at M<4) on odd-N tail.
+    for ([_]usize{ 2, 7, 8 }) |m_edge| {
+        ok = (try checkFast5ShapeCase(m_edge, 2051, 2048, .float32, .float32, false, case_seed, s)) and ok;
+        case_seed += 17;
+        ok = (try checkFast5ShapeCase(m_edge, 2051, 2048, .bfloat16, .bfloat16, true, case_seed, s)) and ok;
+        case_seed += 17;
+    }
+
+    std.debug.print("gpu-nax hint8_gemv: Wave 31B TNX_H8_GEMV_FAST=5 0-ULP parity & determinism -> {s}\n", .{
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;

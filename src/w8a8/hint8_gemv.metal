@@ -94,6 +94,9 @@ for (int r = 0; r < RR; r += 2) {
 #ifndef GEMV_PAIR
 #define GEMV_PAIR 0
 #endif
+#ifndef GEMV_SMEM_X
+#define GEMV_SMEM_X 0
+#endif
 constexpr int NSG = GEMV_NSG;
 constexpr int RPT = GEMV_RPT;
 constexpr int LPR = B_BLK / 16;
@@ -113,9 +116,205 @@ const int row_in_sg = int(lane) / LPR;
 const int lk = int(lane) & (LPR - 1);
 const int n_tg = int(threadgroup_position_in_grid.x) * BN;
 
-#if HINT8_STEP == 2 && (GEMV_RPT > 1 || GEMV_PAIR != 0)
+#if HINT8_STEP == 2 && (GEMV_RPT > 1 || GEMV_PAIR != 0 || GEMV_SMEM_X != 0)
 const int nb = K / B_BLK;
-#if GEMV_PAIR != 0
+#if GEMV_SMEM_X != 0
+// Paired 2-block lookahead (b, b+1) prefetching b+2, b+3 with cooperative ping-pong threadgroup x_smem.
+// Preserves exact fast_mode=0 LPR, dot(), fma(), and simd_shuffle_xor order (0-ULP bit-exact).
+static_assert(NSG == 4 && RPT == 1, "GEMV_SMEM_X requires NSG==4, RPT==1");
+static_assert(BM >= 1 && BM <= 8, "GEMV_SMEM_X requires BM 1..8");
+const int n_row = n_tg + int(sgi) * BASE_ROWS_SG + row_in_sg;
+const bool live_n = n_row < N;
+const int n_safe = min(n_row, N - 1);
+const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
+
+threadgroup XT x_smem[2 * BM * B_BLK] __attribute__((aligned(16)));
+
+#define TNX_H8_GEMV_LOAD_X_SMEM(slot_, blk_idx_)                                                    \
+  do {                                                                                              \
+    const size_t blk_off_ = size_t(blk_idx_) * size_t(B_BLK);                                       \
+    threadgroup XT* dst_base_ = x_smem + (slot_) * (BM * B_BLK);                                    \
+    for (int m_l_ = int(sgi); m_l_ < BM; m_l_ += NSG) {                                             \
+      const device XT* src_ = x_rot + size_t(m_l_) * size_t(K) + blk_off_;                          \
+      threadgroup XT* dst_ = dst_base_ + m_l_ * B_BLK;                                              \
+      if constexpr (B_BLK == 256) {                                                                 \
+        if constexpr (sizeof(XT) == 2) {                                                            \
+          *(threadgroup uint4*)(dst_ + int(lane) * 8) = *(const device uint4*)(src_ + int(lane) * 8); \
+        } else {                                                                                    \
+          const device uint4* s4_ = (const device uint4*)src_ + lane * 2u;                          \
+          threadgroup uint4* d4_ = (threadgroup uint4*)dst_ + lane * 2u;                            \
+          d4_[0] = s4_[0];                                                                          \
+          d4_[1] = s4_[1];                                                                          \
+        }                                                                                           \
+      } else if constexpr (B_BLK == 128) {                                                          \
+        if constexpr (sizeof(XT) == 2) {                                                            \
+          *(threadgroup uint2*)(dst_ + int(lane) * 4) = *(const device uint2*)(src_ + int(lane) * 4); \
+        } else {                                                                                    \
+          *(threadgroup uint4*)(dst_ + int(lane) * 4) = *(const device uint4*)(src_ + int(lane) * 4); \
+        }                                                                                           \
+      } else {                                                                                      \
+        if constexpr (sizeof(XT) == 2) {                                                            \
+          *(threadgroup uint*)(dst_ + int(lane) * 2) = *(const device uint*)(src_ + int(lane) * 2); \
+        } else {                                                                                    \
+          *(threadgroup uint2*)(dst_ + int(lane) * 2) = *(const device uint2*)(src_ + int(lane) * 2); \
+        }                                                                                           \
+      }                                                                                             \
+    }                                                                                               \
+  } while (0)
+
+float acc[BM];
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+if (nb > 0) {
+  uint4 w4_c0 = *(const device uint4*)(w_row + lk * 16);
+#if IS_ROW_MODE == 0
+  float ws_c0 = float(ws[size_t(n_safe)]);
+#endif
+  uint4 w4_c1 = uint4(0);
+#if IS_ROW_MODE == 0
+  float ws_c1 = 0.0f;
+#endif
+  if (1 < nb) {
+    w4_c1 = *(const device uint4*)(w_row + B_BLK + lk * 16);
+#if IS_ROW_MODE == 0
+    ws_c1 = float(ws[size_t(N) + size_t(n_safe)]);
+#endif
+  }
+
+  TNX_H8_GEMV_LOAD_X_SMEM(0, 0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int b = 0; b < nb; b += 2) {
+    uint4 w4_n0 = uint4(0);
+    uint4 w4_n1 = uint4(0);
+#if IS_ROW_MODE == 0
+    float ws_n0 = 0.0f;
+    float ws_n1 = 0.0f;
+#endif
+    if (b + 2 < nb) {
+      const int k_n0 = (b + 2) * B_BLK + lk * 16;
+      w4_n0 = *(const device uint4*)(w_row + k_n0);
+#if IS_ROW_MODE == 0
+      ws_n0 = float(ws[size_t(b + 2) * size_t(N) + size_t(n_safe)]);
+#endif
+    }
+    if (b + 3 < nb) {
+      const int k_n1 = (b + 3) * B_BLK + lk * 16;
+      w4_n1 = *(const device uint4*)(w_row + k_n1);
+#if IS_ROW_MODE == 0
+      ws_n1 = float(ws[size_t(b + 3) * size_t(N) + size_t(n_safe)]);
+#endif
+    }
+    if (b + 1 < nb) {
+      TNX_H8_GEMV_LOAD_X_SMEM(1, b + 1);
+    }
+    {
+      const float4 w0 = float4(as_type<char4>(w4_c0.x));
+      const float4 w1 = float4(as_type<char4>(w4_c0.y));
+      const float4 w2 = float4(as_type<char4>(w4_c0.z));
+      const float4 w3 = float4(as_type<char4>(w4_c0.w));
+#pragma clang loop unroll(full)
+      for (int m = 0; m < BM; ++m) {
+        const threadgroup XT* ptr = x_smem + m * B_BLK + lk * 16;
+        float4 x0_f, x1_f, x2_f, x3_f;
+        if constexpr (sizeof(XT) == 2) {
+          const threadgroup uint4* xu = (const threadgroup uint4*)ptr;
+          const uint4 u0 = xu[0];
+          const uint4 u1 = xu[1];
+          x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+          x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+          x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+          x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+        } else {
+          const threadgroup vec<XT, 4>* xp = (const threadgroup vec<XT, 4>*)ptr;
+          x0_f = float4(xp[0]);
+          x1_f = float4(xp[1]);
+          x2_f = float4(xp[2]);
+          x3_f = float4(xp[3]);
+        }
+        const float d = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
+#if IS_ROW_MODE != 0
+        acc[m] += d;
+#else
+        acc[m] = fma(d, ws_c0, acc[m]);
+#endif
+      }
+    }
+    if (b + 1 < nb) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (b + 2 < nb) {
+        TNX_H8_GEMV_LOAD_X_SMEM(0, b + 2);
+      }
+      {
+        const float4 w0 = float4(as_type<char4>(w4_c1.x));
+        const float4 w1 = float4(as_type<char4>(w4_c1.y));
+        const float4 w2 = float4(as_type<char4>(w4_c1.z));
+        const float4 w3 = float4(as_type<char4>(w4_c1.w));
+#pragma clang loop unroll(full)
+        for (int m = 0; m < BM; ++m) {
+          const threadgroup XT* ptr = x_smem + (BM * B_BLK) + m * B_BLK + lk * 16;
+          float4 x0_f, x1_f, x2_f, x3_f;
+          if constexpr (sizeof(XT) == 2) {
+            const threadgroup uint4* xu = (const threadgroup uint4*)ptr;
+            const uint4 u0 = xu[0];
+            const uint4 u1 = xu[1];
+            x0_f = float4(as_type<vec<XT, 4>>(u0.xy));
+            x1_f = float4(as_type<vec<XT, 4>>(u0.zw));
+            x2_f = float4(as_type<vec<XT, 4>>(u1.xy));
+            x3_f = float4(as_type<vec<XT, 4>>(u1.zw));
+          } else {
+            const threadgroup vec<XT, 4>* xp = (const threadgroup vec<XT, 4>*)ptr;
+            x0_f = float4(xp[0]);
+            x1_f = float4(xp[1]);
+            x2_f = float4(xp[2]);
+            x3_f = float4(xp[3]);
+          }
+          const float d = dot(x0_f, w0) + dot(x1_f, w1) + dot(x2_f, w2) + dot(x3_f, w3);
+#if IS_ROW_MODE != 0
+          acc[m] += d;
+#else
+          acc[m] = fma(d, ws_c1, acc[m]);
+#endif
+        }
+      }
+      if (b + 2 < nb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    w4_c0 = w4_n0;
+    w4_c1 = w4_n1;
+#if IS_ROW_MODE == 0
+    ws_c0 = ws_n0;
+    ws_c1 = ws_n1;
+#endif
+  }
+}
+
+#undef TNX_H8_GEMV_LOAD_X_SMEM
+
+#pragma clang loop unroll(full)
+for (int m = 0; m < BM; ++m) {
+#pragma clang loop unroll(full)
+  for (ushort off = 1; off < ushort(LPR); off <<= 1) {
+    acc[m] += simd_shuffle_xor(acc[m], off);
+  }
+}
+
+if (lk == 0 && live_n) {
+#if IS_ROW_MODE != 0
+  const float w_scale = float(ws[n_row]);
+#endif
+#pragma clang loop unroll(full)
+  for (int m = 0; m < BM; ++m) {
+#if IS_ROW_MODE != 0
+    y[size_t(m) * size_t(N) + size_t(n_row)] = TY(acc[m] * w_scale);
+#else
+    y[size_t(m) * size_t(N) + size_t(n_row)] = TY(acc[m]);
+#endif
+  }
+}
+#elif GEMV_PAIR != 0
 // Paired 2-block lookahead (b, b+1) prefetching b+2, b+3 with 1 row/thread (0-ULP b=0..nb-1 order).
 const int n_row = n_tg + int(sgi) * BASE_ROWS_SG + row_in_sg;
 const bool live_n = n_row < N;

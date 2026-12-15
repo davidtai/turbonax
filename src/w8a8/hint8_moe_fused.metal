@@ -318,10 +318,114 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 8u) {
 // Vectorized topk reduction + fused shared sigmoid-gated add:
 // OUT[tok, col] = T(sum_{k=0..TOPK-1} Y_PAIRS[row_idx, col] + SHARED[tok, col] * sigmoid(GATE[tok])).
 // When USE_INV_PAIR != 0, row_idx = INV_PAIR[tok * TOPK + k] (for coalesced y2_sorted).
-// Grid: (ceil((K_OUT / 4) / tg_x) * tg_x, M_ROWS, 1), TG: (min(256, K_OUT / 4), 1, 1).
+// Default (`SUM_TOPK_VEC8 == 0`): 4 elems/thread (`vec<IN_T, 4>`).
+// Fast (`SUM_TOPK_VEC8 != 0`, `TNX_SUM_TOPK_V4=1`): 8 elems/thread (`uint4` = 16B for bf16/f16) +
+// `simd_broadcast` preloaded `rows[8]` (zero SMEM, zero TG barrier), covering `K_OUT = 2048` in 1 TG/token.
 #ifndef USE_INV_PAIR
 #define USE_INV_PAIR 0
 #endif
+#ifndef SUM_TOPK_VEC8
+#define SUM_TOPK_VEC8 0
+#endif
+#if SUM_TOPK_VEC8 != 0
+static_assert((K_OUT % 8) == 0, "K_OUT must be divisible by 8");
+static_assert(TOPK >= 1 && TOPK <= 8, "SUM_TOPK_VEC8 requires 1 <= TOPK <= 8");
+static_assert(sizeof(IN_T) == 2, "SUM_TOPK_VEC8 requires 16-bit IN_T (bf16/f16)");
+const uint c8 = thread_position_in_grid.x;
+const uint tok = thread_position_in_grid.y;
+if (tok >= uint(SHARED_shape[0])) return;
+
+const uint lane = thread_index_in_simdgroup;
+const float sg_lane0 = (lane == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[tok])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#if USE_INV_PAIR != 0
+// Preload all TOPK row indices once per SIMD group (zero SMEM, zero TG barrier).
+// Host rounds tg_x up to a multiple of 32 so all 32 lanes in each SIMD group are active here.
+const uint pair_base = tok * uint(TOPK);
+const uint r_lane = (lane < uint(TOPK)) ? INV_PAIR[pair_base + lane] : 0u;
+uint rows[8];
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  rows[k] = simd_broadcast(r_lane, ushort(k));
+}
+#endif
+const size_t col8 = size_t(c8) * 8u;
+if (col8 >= size_t(K_OUT)) return;
+
+// Issue all TOPK 16B gather loads up front to overlap memory latency.
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & 15ul) == 0ul;
+uint4 raw[8];
+#if USE_INV_PAIR != 0
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  const device IN_T* yp_ptr = Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8;
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
+}
+#else
+const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col8;
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  const device IN_T* yp_ptr = Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT);
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
+}
+#endif
+
+const size_t tok_off = size_t(tok) * size_t(K_OUT) + col8;
+const device SH_T* sh_ptr = SHARED + tok_off;
+float4 sh0, sh1;
+if ((reinterpret_cast<ulong>(sh_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(SH_T) == 2) {
+    const uint4 sh_raw = *(const device uint4*)(sh_ptr);
+    sh0 = float4(as_type<vec<SH_T, 4>>(sh_raw.xy));
+    sh1 = float4(as_type<vec<SH_T, 4>>(sh_raw.zw));
+  } else {
+    sh0 = float4(*(const device vec<SH_T, 4>*)(sh_ptr));
+    sh1 = float4(*(const device vec<SH_T, 4>*)(sh_ptr + 4u));
+  }
+} else {
+  sh0 = float4(float(sh_ptr[0]), float(sh_ptr[1]), float(sh_ptr[2]), float(sh_ptr[3]));
+  sh1 = float4(float(sh_ptr[4]), float(sh_ptr[5]), float(sh_ptr[6]), float(sh_ptr[7]));
+}
+
+// Accumulate in exact k = 0..TOPK-1 order -> guaranteed 0-ULP bit-exact with scalar/vec4 MODE 43.
+float4 acc0 = float4(0.0f);
+float4 acc1 = float4(0.0f);
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang loop unroll(full)
+  for (int k = 0; k < TOPK; ++k) {
+    acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
+    acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+  }
+}
+
+const vec<T, 4> o0 = vec<T, 4>(metal::fma(sh0, float4(sg), acc0));
+const vec<T, 4> o1 = vec<T, 4>(metal::fma(sh1, float4(sg), acc1));
+device T* out_ptr = OUT + tok_off;
+if ((reinterpret_cast<ulong>(out_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(T) == 2) {
+    *(device uint4*)(out_ptr) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+  } else {
+    *(device vec<T, 4>*)(out_ptr) = o0;
+    *(device vec<T, 4>*)(out_ptr + 4u) = o1;
+  }
+} else {
+  out_ptr[0] = o0[0]; out_ptr[1] = o0[1]; out_ptr[2] = o0[2]; out_ptr[3] = o0[3];
+  out_ptr[4] = o1[0]; out_ptr[5] = o1[1]; out_ptr[6] = o1[2]; out_ptr[7] = o1[3];
+}
+#else
 static_assert((K_OUT % 4) == 0, "K_OUT must be divisible by 4");
 const uint c4 = thread_position_in_grid.x;
 const uint tok = thread_position_in_grid.y;
@@ -333,20 +437,51 @@ if (c4 * 4u >= uint(K_OUT)) return;
 
 float4 acc = float4(0.0f);
 const size_t col4 = size_t(c4) * 4u;
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & (sizeof(vec<IN_T, 4>) - 1ul)) == 0ul;
 #if USE_INV_PAIR != 0
 const uint pair_base = tok * uint(TOPK);
-for (int k = 0; k < TOPK; ++k) {
-  const uint row_idx = INV_PAIR[pair_base + uint(k)];
-  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4));
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    const uint row_idx = INV_PAIR[pair_base + uint(k)];
+    const device IN_T* yp_ptr = Y_PAIRS + size_t(row_idx) * size_t(K_OUT) + col4;
+    if (yp_aligned) {
+      acc += float4(*(const device vec<IN_T, 4>*)(yp_ptr));
+    } else {
+      acc += float4(float(yp_ptr[0]), float(yp_ptr[1]), float(yp_ptr[2]), float(yp_ptr[3]));
+    }
+  }
 }
 #else
 const size_t tok_pair_base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col4;
-for (int k = 0; k < TOPK; ++k) {
-  acc += float4(*(const device vec<IN_T, 4>*)(Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT)));
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    const device IN_T* yp_ptr = Y_PAIRS + tok_pair_base + size_t(k) * size_t(K_OUT);
+    if (yp_aligned) {
+      acc += float4(*(const device vec<IN_T, 4>*)(yp_ptr));
+    } else {
+      acc += float4(float(yp_ptr[0]), float(yp_ptr[1]), float(yp_ptr[2]), float(yp_ptr[3]));
+    }
+  }
 }
 #endif
-const float4 sh = float4(*(const device vec<SH_T, 4>*)(SHARED + size_t(tok) * size_t(K_OUT) + col4));
-*(device vec<T, 4>*)(OUT + size_t(tok) * size_t(K_OUT) + col4) = vec<T, 4>(metal::fma(sh, float4(sg), acc));
+const size_t tok_off = size_t(tok) * size_t(K_OUT) + col4;
+const device SH_T* sh_ptr = SHARED + tok_off;
+const float4 sh = ((reinterpret_cast<ulong>(sh_ptr) & (sizeof(vec<SH_T, 4>) - 1ul)) == 0ul)
+    ? float4(*(const device vec<SH_T, 4>*)(sh_ptr))
+    : float4(float(sh_ptr[0]), float(sh_ptr[1]), float(sh_ptr[2]), float(sh_ptr[3]));
+const vec<T, 4> out_v = vec<T, 4>(metal::fma(sh, float4(sg), acc));
+device T* out_ptr = OUT + tok_off;
+if ((reinterpret_cast<ulong>(out_ptr) & (sizeof(vec<T, 4>) - 1ul)) == 0ul) {
+  *(device vec<T, 4>*)(out_ptr) = out_v;
+} else {
+  out_ptr[0] = out_v[0];
+  out_ptr[1] = out_v[1];
+  out_ptr[2] = out_v[2];
+  out_ptr[3] = out_v[3];
+}
+#endif
 
 #endif
 
@@ -3293,10 +3428,92 @@ for (uint p0 = p_lo; p0 < p_hi; p0 += 4u) {
 
 // Deterministic topk reduction: Y_PAIRS [M * TOPK, K_OUT] -> OUT [M, K_OUT].
 // When USE_INV_PAIR != 0, reads coalesced sorted Y_PAIRS at row INV_PAIR[tok * TOPK + k].
-// Grid: (((K_OUT + 255) / 256) * 256, M, 1), TG: (256, 1, 1).
+// Default (`SUM_TOPK_VEC8 == 0`): 1 elem/thread, Grid: (((K_OUT + 255) / 256) * 256, M, 1), TG: (256, 1, 1).
+// Fast (`SUM_TOPK_VEC8 != 0`, `TNX_SUM_TOPK_V4=1`): 8 elems/thread (`uint4` = 16B for bf16/f16) +
+// `simd_broadcast` preloaded `rows[8]` (zero SMEM, zero TG barrier), covering `K_OUT = 2048` in 1 TG/token.
 #ifndef USE_INV_PAIR
 #define USE_INV_PAIR 0
 #endif
+#ifndef SUM_TOPK_VEC8
+#define SUM_TOPK_VEC8 0
+#endif
+#if SUM_TOPK_VEC8 != 0
+static_assert((K_OUT % 8) == 0, "K_OUT must be divisible by 8");
+static_assert(TOPK >= 1 && TOPK <= 8, "SUM_TOPK_VEC8 requires 1 <= TOPK <= 8");
+static_assert(sizeof(IN_T) == 2, "SUM_TOPK_VEC8 requires 16-bit IN_T (bf16/f16)");
+const uint c8 = thread_position_in_grid.x;
+const uint tok = thread_position_in_grid.y;
+const uint m_rows = uint(Y_PAIRS_shape[0]) / uint(TOPK);
+if (tok >= m_rows) return;
+
+#if USE_INV_PAIR != 0
+const uint lane = thread_index_in_simdgroup;
+const uint pair_base = tok * uint(TOPK);
+const uint r_lane = (lane < uint(TOPK)) ? INV_PAIR[pair_base + lane] : 0u;
+uint rows[8];
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  rows[k] = simd_broadcast(r_lane, ushort(k));
+}
+#endif
+const size_t col8 = size_t(c8) * 8u;
+if (col8 >= size_t(K_OUT)) return;
+
+const bool yp_aligned = (reinterpret_cast<ulong>(Y_PAIRS) & 15ul) == 0ul;
+uint4 raw[8];
+#if USE_INV_PAIR != 0
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  const device IN_T* yp_ptr = Y_PAIRS + size_t(rows[k]) * size_t(K_OUT) + col8;
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
+}
+#else
+const size_t base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + col8;
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+  const device IN_T* yp_ptr = Y_PAIRS + base + size_t(k) * size_t(K_OUT);
+  if (yp_aligned) {
+    raw[k] = *(const device uint4*)(yp_ptr);
+  } else {
+    const vec<IN_T, 4> y0 = vec<IN_T, 4>(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+    const vec<IN_T, 4> y1 = vec<IN_T, 4>(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+    raw[k] = uint4(as_type<uint2>(y0), as_type<uint2>(y1));
+  }
+}
+#endif
+
+float4 acc0 = float4(0.0f);
+float4 acc1 = float4(0.0f);
+{
+  #pragma clang fp reassociate(off)
+  #pragma clang loop unroll(full)
+  for (int k = 0; k < TOPK; ++k) {
+    acc0 += float4(as_type<vec<IN_T, 4>>(raw[k].xy));
+    acc1 += float4(as_type<vec<IN_T, 4>>(raw[k].zw));
+  }
+}
+
+const vec<T, 4> o0 = vec<T, 4>(acc0);
+const vec<T, 4> o1 = vec<T, 4>(acc1);
+device T* out_ptr = OUT + size_t(tok) * size_t(K_OUT) + col8;
+if ((reinterpret_cast<ulong>(out_ptr) & 15ul) == 0ul) {
+  if constexpr (sizeof(T) == 2) {
+    *(device uint4*)(out_ptr) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+  } else {
+    *(device vec<T, 4>*)(out_ptr) = o0;
+    *(device vec<T, 4>*)(out_ptr + 4u) = o1;
+  }
+} else {
+  out_ptr[0] = o0[0]; out_ptr[1] = o0[1]; out_ptr[2] = o0[2]; out_ptr[3] = o0[3];
+  out_ptr[4] = o1[0]; out_ptr[5] = o1[1]; out_ptr[6] = o1[2]; out_ptr[7] = o1[3];
+}
+#else
 const int col = int(thread_position_in_grid.x);
 const int tok = int(thread_position_in_grid.y);
 const int m_rows = int(Y_PAIRS_shape[0]) / TOPK;
@@ -3305,17 +3522,24 @@ if (col >= K_OUT || tok >= m_rows) return;
 float acc = 0.0f;
 #if USE_INV_PAIR != 0
 const uint pair_base = uint(tok) * uint(TOPK);
-for (int k = 0; k < TOPK; ++k) {
-  const uint row_idx = INV_PAIR[pair_base + uint(k)];
-  acc += float(Y_PAIRS[size_t(row_idx) * size_t(K_OUT) + size_t(col)]);
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    const uint row_idx = INV_PAIR[pair_base + uint(k)];
+    acc += float(Y_PAIRS[size_t(row_idx) * size_t(K_OUT) + size_t(col)]);
+  }
 }
 #else
 const size_t base = size_t(tok) * size_t(TOPK) * size_t(K_OUT) + size_t(col);
-for (int k = 0; k < TOPK; ++k) {
-  acc += float(Y_PAIRS[base + size_t(k) * size_t(K_OUT)]);
+{
+  #pragma clang fp reassociate(off)
+  for (int k = 0; k < TOPK; ++k) {
+    acc += float(Y_PAIRS[base + size_t(k) * size_t(K_OUT)]);
+  }
 }
 #endif
 OUT[size_t(tok) * size_t(K_OUT) + size_t(col)] = T(acc);
+#endif
 
 #elif FUSED_MOE_MODE == 14
 

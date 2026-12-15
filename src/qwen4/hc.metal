@@ -8692,12 +8692,15 @@ constexpr int N_PAIRS = NB_STREAM / 2;
 constexpr int MAX_C = (NB_STREAM + NSG - 1) / NSG;
 constexpr int N_RG = N_DOWN / NSG;
 static_assert(FAST3 == 0 || N_RG >= 8, "HC_MODE 18 FAST3 requires N_DOWN / NSG >= 8");
-static_assert(ROW_PAR == 0 || BM == 1, "HC_MODE 18 ROW_PAR requires BM == 1");
+static_assert(ROW_PAR == 0 || BM == 1 || BM == 2, "HC_MODE 18 ROW_PAR requires BM == 1 or 2");
 
-// Dual-die row-parallel layout (#1751, ROW_PAR != 0): grid.x = M rows (fastest-varying to keep
+// Dual-die row-parallel layout (#1751, ROW_PAR != 0): grid.x = ceil(M/BM) row groups (fastest-varying to keep
 // each down_q weight tile hot across all M tokens), grid.y = total_tgs with injection TGs first.
 const int tg_x = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
-const int m_base = (ROW_PAR != 0) ? int(threadgroup_position_in_grid.x) : (int(threadgroup_position_in_grid.y) * BM);
+const int m_base = (ROW_PAR != 0) ? (int(threadgroup_position_in_grid.x) * BM) : (int(threadgroup_position_in_grid.y) * BM);
+size_t h_elems_18 = 1u;
+for (int d_i = 0; d_i < int(h_in_ndim); ++d_i) h_elems_18 *= size_t(h_in_shape[d_i]);
+const int m_tot = int(h_elems_18 / size_t(HC * HIDDEN));
 const uint sgid = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sgid * 32u + lane;
@@ -8768,8 +8771,11 @@ if (is_down) {
   }
 
   float out_dp[BM];
+#pragma clang loop unroll(full)
+  for (int bm_i = 0; bm_i < BM; ++bm_i) out_dp[bm_i] = 0.0f;
   for (int bm_i = 0; bm_i < BM; ++bm_i) {
     const int m_idx = m_base + bm_i;
+    if (m_idx >= m_tot) break;
     const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
 #if HC_WITH_WRITE != 0
     const size_t out_off = size_t(m_idx) * size_t(HIDDEN);
@@ -8943,7 +8949,10 @@ if (is_down) {
   if (lane == 0u) {
 #pragma clang loop unroll(full)
     for (int bm_i = 0; bm_i < BM; ++bm_i) {
-      down_part[(size_t(m_base + bm_i) * size_t(HC) + size_t(s_idx)) * size_t(N_DOWN) + size_t(n)] = out_dp[bm_i];
+      const int m_idx = m_base + bm_i;
+      if (m_idx < m_tot) {
+        down_part[(size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(N_DOWN) + size_t(n)] = out_dp[bm_i];
+      }
     }
   }
 } else {
@@ -8970,6 +8979,7 @@ if (is_down) {
 
   for (int bm_i = 0; bm_i < BM; ++bm_i) {
     const int m_idx = m_base + bm_i;
+    if (m_idx >= m_tot) break;
     const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
 #if HC_WITH_WRITE != 0
     const size_t out_off = size_t(m_idx) * size_t(HIDDEN);
@@ -9420,7 +9430,7 @@ if (tid_21 < uint(HC)) {
 
 #elif HC_MODE == 22
 
-// Small-M NAX down GEMM (B256F) tiled over N (BN=64 -> 4 N-tiles, 64 TGs; or BN=32 -> 8 N-tiles, 128 TGs) x SPLIT_K (16 or 4):
+// Small-M NAX down GEMM (B256F) tiled over N (BN=64 -> 4 N-tiles; BN=32 -> 8 N-tiles; BN=16 -> 16 N-tiles) x SPLIT_K (16, 8, or 4):
 //   xq [M, K] int8, xs [K/256, M] f32 @ down_q [256, K] int8, down_s [K/256, 256] f32
 //   -> down_part [SPLIT_K, M, 256] f32 (or f16 when PART_F16 != 0).
 // BM in {32, 64, 128} so grid_y == 1 for all M <= 128 (W_down read ONCE, ZERO M-templated PSOs).
@@ -9431,7 +9441,7 @@ if (tid_21 < uint(HC)) {
 using namespace mpp::tensor_ops;
 static_assert(K >= 256 && (K % 256) == 0, "HC_MODE 22 requires K multiple of 256");
 static_assert(BM == 32 || BM == 64 || BM == 128, "HC_MODE 22 requires BM in {32, 64, 128}");
-static_assert(BN == 32 || BN == 64, "HC_MODE 22 requires BN in {32, 64}");
+static_assert(BN == 16 || BN == 32 || BN == 64, "HC_MODE 22 requires BN in {16, 32, 64}");
 static_assert(NSG == 4 || NSG == 8, "HC_MODE 22 requires NSG in {4, 8}");
 static_assert(SPLIT_K >= 1 && SPLIT_K <= (K / 256), "HC_MODE 22 SPLIT_K out of range");
 
@@ -9800,7 +9810,7 @@ if (int(lane_23) < hc_n_23) {
 using namespace mpp::tensor_ops;
 static_assert(HC >= 1 && HC <= 8, "HC_MODE 24 requires HC in 1..8");
 static_assert(BM == 16 || BM == 32 || BM == 64, "HC_MODE 24 requires BM in {16, 32, 64}");
-static_assert(BN == 64, "HC_MODE 24 requires BN == 64");
+static_assert(BN == 64 || BN == 128, "HC_MODE 24 requires BN in {64, 128}");
 static_assert(NSG == 4, "HC_MODE 24 requires NSG == 4");
 static_assert(HIDDEN >= BN && (HIDDEN % BN) == 0, "HC_MODE 24 requires HIDDEN multiple of BN");
 
@@ -10069,7 +10079,7 @@ float mix_acc_24[CAP_24];
 #pragma clang loop unroll(full)
 for (short i_ = 0; i_ < CAP_24; ++i_) mix_acc_24[i_] = 0.0f;
 
-if constexpr (BM == 64 && CAP_24 <= 32) {
+if constexpr ((BM == 32 || BM == 64) && CAP_24 <= 32) {
   if (m_live_24 == BM) {
     auto hT_0_24 = op_m_24.template get_destination_cooperative_tensor<a_tensor_24, decltype(sW0_24), bfloat>();
     auto hT_1_24 = op_m_24.template get_destination_cooperative_tensor<a_tensor_24, decltype(sW0_24), bfloat>();
