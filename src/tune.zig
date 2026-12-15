@@ -288,10 +288,10 @@ pub const rows = [_]Row{
     // Qwen4-35B-A3B hyper-connection up projection (RF, K 256).
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
-    // DeepSeek-V4.1-Flash's HINT8-RF trunk (CommunityServe nvfp4_ds41 NVFP4_DS41_PF_INT8=5) at 1,024 to 16,384 rows: the
-    // TUNE rows of llm-test-infra 4a4800a7's `race: int8` (2026-12-15, M5 Ultra 512 GB, macOS 27.2, eigen-mac512-2, ticket
-    // 1728: 40 candidates against the w8a8 tile, at least 20 untimed runs and 200 ms, median of 11). The winners run at
-    // 86-103% of the 236 TOP/s int8 floor (the square defaults: 60-98%). RF sums are exact in int32: any tile, the same bits.
+    // DeepSeek-V4.1-Flash's HINT8-RF trunk (CommunityServe nvfp4_ds41) at 1,024 to 16,384 rows, from a tile race on the M5
+    // Ultra 512 GB (macOS 27.2.1), 2026-12-15 (UTC): 40 candidates against the w8a8 tile, at least 20 untimed runs and 200
+    // ms, median of 11; its log is not in this repository. The winners run at 85-103% of the 8192³ square rate (236.0
+    // TOP/s; the square defaults these shapes took: 61-99%). RF sums are exact in int32: any tile, the same bits.
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // wq_b
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // wq_b
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // wq_b

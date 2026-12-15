@@ -252,7 +252,8 @@ pub fn w8a8MatchesGemmI8() !void {
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var ok = true;
-    const shapes = [_][3]usize{ .{ 300, 192, 1280 }, .{ 129, 256, 5120 }, .{ 1500, 64, 2304 }, .{ 8200, 128, 8192 } };
+    // The last runs through a tuned row (DeepSeek-V4.1's wq_a+wkv, N 1,792, K 5,120, from 2,048 rows).
+    const shapes = [_][3]usize{ .{ 300, 192, 1280 }, .{ 129, 256, 5120 }, .{ 1500, 64, 2304 }, .{ 8200, 128, 8192 }, .{ 2048, 1792, 5120 } };
     for (shapes, 0..) |sh, si| {
         var o = try Ops.init(.int8, sh[0], sh[1], sh[2], 600 + si, false);
         defer o.deinit();
