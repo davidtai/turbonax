@@ -93,8 +93,8 @@ against float64, or against the kernel they replace.
 
 The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer
 [`tools/quantize/quantize_hint4l.py`](../tools/quantize/quantize_hint4l.py) writes the Qwen4 packs. In those packs this weight is
-`I8-H256-B256F`, with block-major scales [K/256, N] (`quantize_hint8_2d_from_rot`,
-`tools/quantize/quantize_hint4l.py:237-247`).
+`I8-H256-B256F`, with block-major scales [K/256, N] (`quantize_hint8_2d_from_rot` in
+`tools/quantize/quantize_hint4l.py`).
 
 1. At prefill width, `attnGateMulQuantPrefill` applies the output gate to the attention output, rotates it with `H256`,
    and quantizes it. It writes x as `I8-H256-B256F`: int8 [M, K] and block-major scales [K/256, M].
@@ -105,8 +105,8 @@ The output projection of a Qwen4 full-attention layer shows each format by name.
 4. `gemvHint8PreRotated` reads the same int8 weight and its block-major scales, and multiplies them by `x_rot` in f32.
 
 The MoE layers need expert banks in `I8-H256-B256F` or HINT4, with row-major scales. The same quantizer writes these
-banks (`tools/quantize/quantize_hint4l.py:250-258` for HINT8 and `tools/quantize/formats/block_lut.py:903-1027` for
-HINT4). Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters write
+banks (`quantize_hint8_moe_from_rot` in `tools/quantize/quantize_hint4l.py` for HINT8 and `pack_lut_moe` in
+`tools/quantize/formats/block_lut.py` for HINT4). Some models ship in NVFP4, MXFP8 or 8-bit affine form instead. For them, the retrofit converters write
 `I8-H<h>-RF`, at load time or into a `hint8-rf` pack, and both paths hold the same bits. `convertBank` writes only
 `I8-H<h>-RF` banks [E, N, K] with row scales [E, N]. No MoE kernel in TurboNAX reads such banks, so the consumer runs
 them with its own expert kernels.

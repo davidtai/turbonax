@@ -133,6 +133,13 @@ def quantize_hint8_rows(rot: np.ndarray, b: int) -> Tuple[np.ndarray, np.ndarray
 # ── layouts ──
 
 
+def stored_weight_key(tensor_name: str) -> str:
+    """The key a quantized tensor's codes are stored under: a linear `<x>.weight` keeps its name; a stacked expert bank,
+    named `<bank>` in the source (no `.weight`), is stored as `<bank>.weight`. The one owner: quantize_hint4l.py names its
+    output by it, and its hint8_rounding record names source tensors, so every reader maps a record name through it."""
+    return tensor_name if tensor_name.endswith(".weight") else f"{tensor_name}.weight"
+
+
 @dataclass
 class Packed:
     """One quantized tensor's stored parts: (key, safetensors dtype, shape, bytes)."""

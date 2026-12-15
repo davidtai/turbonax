@@ -46,8 +46,8 @@ instead of 16.
 The code keeps its own names, and it uses `hint4l` for the whole HINT4 family, for example in `src/hint4l/` and
 `quantize_hint4l.py`. The kernels name the layouts `L4G16`, `L4G16-M8` and `L4G32` (`src/hint4l/hint4l.zig:1`,
 `src/root.zig:67`). The quantizer's `--expert-format` takes `hint4l-g16`, `hint4l-g16-m8` and `hint4l-g32`
-(`tools/quantize/quantize_hint4l.py:1944-1946`). The quantizer's spec module calls HINT4XL `hint4l-m8` and gives its
-full layout name `L4G16M8-H256-B256F` (`tools/quantize/hint_spec.py:43`, `:185-202`).
+(`build_parser` in `tools/quantize/quantize_hint4l.py`). The quantizer's spec module calls HINT4XL `hint4l-m8` and
+gives its full layout name `L4G16M8-H256-B256F` (`FORMATS` and `layout_hint4l` in `tools/quantize/hint_spec.py`).
 
 ## Decoding
 
@@ -110,8 +110,10 @@ rotated activation (`moe.zig:1003`).
 
 The quantizer [`tools/quantize/quantize_hint4l.py`](../../tools/quantize/quantize_hint4l.py) makes the Qwen4 packs. This
 section cites the quantizer's files by their path inside `tools/quantize/`. It writes the trunk linears as `HINT8` and
-the MoE experts as HINT4L by default (`quantize_hint4l.py:1939-1950`), and it rounds with GPTQ by default
-(`quantize_hint4l.py:1978-1980`). The Qwen4 pack Qwen4-35B-A3B-HINT4L is such a pack. Its `hint4l_quant` marker has
+the MoE experts as HINT4L by default (`build_parser`), and it rounds with GPTQ on the Hessians that `collect_h1.py`
+collects (`--hessians`). It refuses to round without them unless `--no-hessians` asks for RTN (`convert_settings`).
+The tool's defaults are the standard HINT4L recipe ([tools/quantize/README.md](../../tools/quantize/README.md#standard-recipe)).
+The Qwen4 pack Qwen4-35B-A3B-HINT4L is such a pack. Its `hint4l_quant` marker has
 `"trunk_format": "hint8"`, `"expert_format": "hint4l-g16"`, `"hadamard": 256` and `"block_size": 256`, and its experts
 were rounded with GPTQ. These values come from the pack's `config.json`, and the pack is not in this repository.
 
@@ -119,44 +121,47 @@ were rounded with GPTQ. These values come from the pack's `config.json`, and the
 <summary>Quantizer details</summary>
 
 The trunk linears that `quantize_hint4l.py` writes as `HINT8` are attention, the dense MLP, the shared expert,
-hyper-connections, the per-layer embedding and the LM head (`TRUNK_2D_SUFFIXES`, `quantize_hint4l.py:83-119`).
+hyper-connections, the per-layer embedding and the LM head (`TRUNK_2D_SUFFIXES` in `quantize_hint4l.py`).
 
 The quantizer rotates each weight row with `H256`, exactly as [hint8.md](hint8.md#rotation-hh) defines it
-(`rotated_f32`, `quantize_hint4l.py:1123`; `rotate_h256_f32`, `formats/block_lut.py:25`). Then it picks the codes, the
-selectors and the block scales. It can round in three ways, which are round to nearest (RTN), GPTQ and YAQA. GPTQ is the
-default. YAQA is an opt-in research option.
+(`rotated_f32` in `quantize_hint4l.py`; `rotate_h256_f32` in `formats/block_lut.py`). Then it picks the codes, the
+selectors and the block scales. It can round in three ways, which are GPTQ, round to nearest (RTN) and YAQA. GPTQ is the
+default. RTN (`--no-hessians`) is experimental, and YAQA is an opt-in research option.
 
-`--expert-format` picks another HINT4 variant, and `--mixed-hint8-layers` keeps the experts of named layers in HINT8
-(`quantize_hint4l.py:1968`). The pack's `config.json` gains a `hint4l_quant` object (`quantize_hint4l.py:1534-1548`). It
-records the trunk and expert formats, `hadamard` 256, `block_size` 256, the rounding settings and the tool's commit.
-Each converted tensor `<base>` is stored as `<base>.weight` (U8 codes), `<base>.mscales` (the selectors) and
-`<base>.scales` (F32) (`quantize_hint4l.py:1028-1057`). The quantizer writes 2-D (linear) HINT4 tensors with
-block-major selectors and scales, [K/256, N] (`quantize_hint4l.py:584-585`). No kernel on `main` reads a 2-D HINT4
-tensor. The quantizer requires the HINT4XL table's sha256 above for the table it calls `g16-m8-v1` (`load_m8_lut`,
-`quantize_hint4l.py:131-141`).
+`--expert-format` picks another HINT4 variant, and `--mixed-hint8-layers` keeps the experts of named layers in HINT8.
+The pack's `config.json` gains a `hint4l_quant` object (`convert`). It records the trunk and expert formats, `hadamard`
+256, `block_size` 256, the rounding settings and the tool's commit. Each converted tensor `<base>` is stored as
+`<base>.weight` (U8 codes), `<base>.mscales` (the selectors) and `<base>.scales` (F32) (`_convert_one_shard`). The
+quantizer writes 2-D (linear) HINT4 tensors with block-major selectors and scales, [K/256, N]
+(`_quantize_2d_hint4l_chunked`). No kernel on `main` reads a 2-D HINT4 tensor. The quantizer requires the HINT4XL
+table's sha256 above for the table it calls `g16-m8-v1` (`load_m8_lut`).
 
-RTN is the rule without calibration data. For each 256-block it sets a start scale from the largest sub-block RMS. For
-each group it tries every table row, takes the nearest level for each value, and keeps the row with the smallest squared
-error. Then it refits the block scale by least squares, `s = Σ b·q / Σ q²`, with the floor `1e-20` (`pack_lut_b256f`,
-`formats/block_lut.py:209-375`). The default settings try the start scales 0.90, 1.0 and 1.10 and run two passes;
-`--fast` runs one pass at 1.0 (`round_settings`, `quantize_hint4l.py:1145-1151`).
+RTN needs no calibration data, and the tool runs it only when `--no-hessians` asks for it. For each 256-block it sets
+a start scale from the largest sub-block RMS. For each group it tries every table row, takes the nearest level for each
+value, and keeps the row with the smallest squared error. Then it refits the block scale by least squares,
+`s = Σ b·q / Σ q²`, with the floor `1e-20` (`pack_lut_b256f` in `formats/block_lut.py`). The default settings try the
+start scales 0.90, 1.0 and 1.10 and run two passes; `--fast` runs one pass at 1.0 (`round_settings`).
 
 `--rounding gptq` is the default. It runs GPTQ when `--hessians <dir>` gives collected Hessians, or when a YAQA sketch
-gives them with `--sketch <dir>`. Without either, it rounds by RTN. GPTQ feeds each column's rounding error forward
-through the Cholesky factor of the inverse Hessian. With `--hessians`, it uses the 256 × 256 diagonal blocks of the
-rotated Hessian by default (`pack_lut_gptq_b256f`, `formats/block_lut.py:770-824`). It also accepts a full K × K
-Hessian, which it rounds on the CPU (`pack_lut_gptq_full_k`, `formats/block_lut.py:827-900`). With `--sketch`, it rounds
-each expert on the sketch's own H1, which the sketch keeps as a full K × K matrix by default. It picks each block scale
-from a few multiples of the start scale (`_init_scales_h_weighted`, `formats/block_lut.py:378-431`). It runs two
-coordinate-descent passes with a closed-form scale refit after the sweep (`_cd_refine_lut`,
-`formats/block_lut.py:492-602`).
+gives them with `--sketch <dir>`. Without either, the tool refuses to round unless `--no-hessians` asks for RTN
+(`convert_settings`). It also refuses a `--hessians` directory without the collector's `meta.json` (`hessian_source`),
+a tensor whose Hessian is not in it, and a Hessian block that has no Cholesky factor at any damping. The MTP head's
+tensors, which have no Hessian because the collector's forward has no MTP head, round RTN, and the report names them
+(`--rtn-without-hessian mtp`, the default; `tensor_hessian`). GPTQ feeds each column's rounding error forward through
+the Cholesky factor of the inverse Hessian. With `--hessians`, it uses the 256 × 256 diagonal blocks of the rotated
+Hessian by default (`pack_lut_gptq_b256f`). It also accepts a full K × K Hessian, which it rounds on the CPU
+(`pack_lut_gptq_full_k`). With `--sketch`, it rounds each expert on the sketch's own H1, which the sketch keeps as a
+full K × K matrix by default. It picks each block scale from a few multiples of the start scale
+(`_init_scales_h_weighted`). It runs two coordinate-descent passes with a closed-form scale refit after the sweep
+(`_cd_refine_lut`). These functions are in `formats/block_lut.py`. With `--gpu`, which is on by default, the rotation
+and the HINT4 rounding run on MLX Metal (`formats/gpu_lut.py`); `--no-gpu` runs them on the CPU.
 
 Each routed expert is rounded on its own Hessian by default. An expert with too few routed tokens takes the bank
 Hessian, and the report counts each such fallback. A Hessian shared by all experts needs `--shared-bank-hessian`
-(`resolve_bank_hessian`, `quantize_hint4l.py:471-547`).
+(`resolve_bank_hessian` in `quantize_hint4l.py`).
 
 YAQA (`--rounding yaqa --sketch <dir>`) rounds each expert against a Kronecker-factored sketch of the model's KL Hessian
-(Tseng, Sun and De Sa, "Model-Preserving Adaptive Rounding", arXiv 2505.22988; `pack_lut_yaqa`, `formats/yaqa.py:233`).
+(Tseng, Sun and De Sa, "Model-Preserving Adaptive Rounding", arXiv 2505.22988; `pack_lut_yaqa` in `formats/yaqa.py`).
 
 </details>
 
@@ -164,5 +169,5 @@ YAQA (`--rounding yaqa --sketch <dir>`) rounds each expert against a Kronecker-f
 
 | Gap | What closes it |
 |---|---|
-| The quantizer's spec module gives HINT4XL a 128-value block when 256 does not divide K (`L4G16M8-H128-B128F`, `tools/quantize/hint_spec.py:70-77`). The kernels on `main` take only 256-value blocks. | A kernel for the 128-value block, or a spec rule that refuses it. |
+| The quantizer's spec module gives HINT4XL a 128-value block when 256 does not divide K (`L4G16M8-H128-B128F`, `hint4l_block` in `tools/quantize/hint_spec.py`). The kernels on `main` take only 256-value blocks. | A kernel for the 128-value block, or a spec rule that refuses it. |
 | `main` has no kernel for 2-D (linear) HINT4 tensors. | Linear HINT4 kernels, or a statement that HINT4 is for expert banks only. |

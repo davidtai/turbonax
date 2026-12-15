@@ -163,7 +163,7 @@ def check(
     # The tensors the record names as RTN keep the whole of rule 4.
     hr = mk.get("hint8_rounding") if isinstance(mk.get("hint8_rounding"), dict) else None
     gptq_hint8 = hr is not None and hr.get("rounding") in ("gptq", "gptq+rtn")
-    rtn_named = set(hr.get("rtn_tensors", [])) if hr else set()
+    rtn_named = {spec.stored_weight_key(n) for n in hr.get("rtn_tensors", [])} if hr else set()  # source names -> stored keys
     n_gptq_seen = 0
     for f in ("block_size", "hadamard"):
         if mk.get(f) != 256:

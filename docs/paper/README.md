@@ -1954,8 +1954,8 @@ size, the reference matches us bit for bit.
 
 By default the GPTQ scale search tries the RTN pass's three multiples of each 256-block's scale (0.90, 1.0 and 1.10),
 as the measured HINT4L pack did. When the RTN pass uses one multiple (`--fast`), GPTQ tries six, 0.82 to 1.12
-(`tools/quantize/quantize_hint4l.py:568`). On expert 171's down projection in layer 20, six multiples lowered the
-layer error from 0.118499 to 0.116810, by 1.4%.
+(`gptq_alphas` in `tools/quantize/quantize_hint4l.py` and `tools/quantize/formats/block_lut.py`). On expert 171's
+down projection in layer 20, six multiples lowered the layer error from 0.118499 to 0.116810, by 1.4%.
 
 Each routed expert now gets its own Hessian by default, from its own routed tokens. A shared bank Hessian is an opt-in
 that the pack report records. On the same expert, the token-weighted bank Hessian cost +0.002% layer error (0.116813
