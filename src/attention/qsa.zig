@@ -6252,7 +6252,7 @@ fn qsaGatherSdpaTreeBatchWithOpts(
         }
     }
 
-    const b_cap: usize = if (can_no_strides) 12 else 5;
+    const b_cap: usize = if (can_no_strides) 10 else 5;
     const meta_lane_stride: usize = if (can_no_strides) 20 else 12;
     const n_chunks_plan: usize = (lanes.len + b_cap - 1) / b_cap;
     const chunk_step: usize = if (balanced_chunks) (lanes.len + n_chunks_plan - 1) / n_chunks_plan else b_cap;
@@ -6375,8 +6375,8 @@ fn qsaGatherSdpaTreeBatchWithOpts(
         const use_w8_kern = use_multiq and (k37_fm == 0) and (max_w_chunk > 5);
         const ns_in_names = [_][*:0]const u8{
             "qb", "nkb", "nvb", "blkb", "metab",
-            "tk0", "tk1", "tk2", "tk3", "tk4", "tk5", "tk6", "tk7", "tk8", "tk9", "tk10", "tk11",
-            "tv0", "tv1", "tv2", "tv3", "tv4", "tv5", "tv6", "tv7", "tv8", "tv9", "tv10", "tv11",
+            "tk0", "tk1", "tk2", "tk3", "tk4", "tk5", "tk6", "tk7", "tk8", "tk9",
+            "tv0", "tv1", "tv2", "tv3", "tv4", "tv5", "tv6", "tv7", "tv8", "tv9",
         };
         const parts_kern = if (use_multiq) (if (can_no_strides) switch (k37_fm) {
             1 => compileMetalKernel(

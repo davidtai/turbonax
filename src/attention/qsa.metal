@@ -15216,13 +15216,13 @@ for (uint half_r = 0u; half_r < 2u; ++half_r) {
 
 // Batched TG-shared S<=8 / Tree split-KV sparse+dense (`KB==0`) verify attention partials across up to 12 lanes (`NO_STRIDES=1`, 31 Metal buffers, anc packed in metab)
 // or up to 5 lanes (`NO_STRIDES=0` strided KV fallback, 28 Metal buffers; Metal limits compute encoders to 31 buffers).
-// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, metab, tk0..tk11, tv0..tv11 (29 inputs + 2 outputs = 31 buffers).
+// Inputs (NO_STRIDES=1): qb, nkb, nvb, blkb, metab, tk0..tk9, tv0..tv9 (25 inputs + 2 outputs + 3 MLX *_strides = 30 <= 31 Metal limit).
 // Inputs (NO_STRIDES=0): qb, nkb, nvb, blkb, ancb, metab, hk0..hk4, hv0..hv4 (16 inputs + 2 outputs + 10 *_strides = 28 buffers).
 // Grid: (NS * GQA * 32, Hk, M_chunk), TG: (GQA * 32, 1, 1) -> writes pacc/pml in tnx_qsa_small_s_merge layout.
 #ifndef QSA_TREE_BATCH_NO_STRIDES
 #define QSA_TREE_BATCH_NO_STRIDES 0
 #endif
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 10 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 const int hk_id = int(threadgroup_position_in_grid.y);
 const int s_glob = int(threadgroup_position_in_grid.z);
@@ -15292,9 +15292,7 @@ switch (b_id) {
   case 6: hk_ptr = tk6; hv_ptr = tv6; break;
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
-  case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
-  default: hk_ptr = tk11; hv_ptr = tv11; break;
+  default: hk_ptr = tk9; hv_ptr = tv9; break;
 }
 #else
 const device T* hk_ptr = hk0;
@@ -15875,7 +15873,7 @@ static_assert(GQA == 8, "QSA_KERNEL 37 requires GQA == 8");
 constexpr int B_CAP_TREE = 1;
 constexpr int META_LANE_STRIDE = 12;
 #else
-constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 12 : 5;
+constexpr int B_CAP_TREE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 10 : 5;
 constexpr int META_LANE_STRIDE = (QSA_TREE_BATCH_NO_STRIDES != 0) ? 20 : 12;
 #endif
 #if (K37_FAST_MODE != 0) || (K37_ALLOW_W8 != 0)
@@ -15963,9 +15961,7 @@ switch (b_id) {
   case 6: hk_ptr = tk6; hv_ptr = tv6; break;
   case 7: hk_ptr = tk7; hv_ptr = tv7; break;
   case 8: hk_ptr = tk8; hv_ptr = tv8; break;
-  case 9: hk_ptr = tk9; hv_ptr = tv9; break;
-  case 10: hk_ptr = tk10; hv_ptr = tv10; break;
-  default: hk_ptr = tk11; hv_ptr = tv11; break;
+  default: hk_ptr = tk9; hv_ptr = tv9; break;
 }
 #else
 const device T* hk_ptr = hk0;
