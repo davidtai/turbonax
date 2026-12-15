@@ -1,0 +1,26 @@
+# Compiles TurboNAX's GPU suite (src/tests.zig) over the mlx-serve plugin kit pinned in build.zig.zon, at the head of
+# each pull request. Compile only: no binary, no MLX, no GPU. The suite's GPU run is a box ticket (README "Tests").
+name: suite-check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  suite-check:
+    runs-on: macos-26
+    env:
+      ZIG_VERSION: 0.17.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Zig ${{ env.ZIG_VERSION }}
+        run: |
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+          tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-aarch64-macos-$ZIG_VERSION" >> "$GITHUB_PATH"
+      - run: test "$(zig version)" = "$ZIG_VERSION"
+      - run: zig build suite-check -Dsuite --summary all

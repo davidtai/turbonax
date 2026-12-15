@@ -7,14 +7,16 @@
 //!
 //! Imports from the consumer's `sdk`: `mlx` (mlx-serve's `mlx/ffi.zig`), `mlx_device.naxAvailable()`, `log`
 //! (`info`/`warn`) and `nax_host`: `fp4_scale_header` (the one fp4/fp8 scale decode every fp4 kernel of the consumer
-//! reads), `sigmoidTable` (the paired kernel's bf16 sigmoid table) and, for the tests, `clampedSwiGLU`
-//! and `fusedSwiGLU` (the unfused references), and `slow_tests` (whether the tests that need tens of GB run).
-//! `suite` at the bottom holds this file's correctness tests as functions.
+//! reads) and `sigmoidTable` (the paired kernel's bf16 sigmoid table). `suite` at the bottom holds this file's
+//! correctness tests as functions; their SwiGLU references are `swiglu_ref.zig`, and the tests that need tens of GB
+//! run when the module's `build_options.slow_tests` is set (TurboNAX's `-Dslow-tests`, build.zig `suiteModule`).
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const log = sdk.log;
 const nax_host = sdk.nax_host;
+const build_options = @import("build_options");
+const swiglu_ref = @import("swiglu_ref.zig");
 
 /// A Metal file beside this one, its bytes typed like a string literal so `++` composes them.
 inline fn kernelSource(comptime name: []const u8) @TypeOf(@embedFile(name)) {
@@ -1126,7 +1128,7 @@ fn randomBank(experts: c_int, n: c_int, k: c_int, bits: u32, group: u32, mx: boo
 fn caseMatchesStock() !void {
     try requireNax();
     // Real Flash Next / MiMo bank shapes peak past 40 GB of Metal memory: `-Dslow-tests` only.
-    if (!nax_host.slow_tests) return error.SkipZigTest;
+    if (!build_options.slow_tests) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const cases = [_]struct { rows: c_int, experts: c_int, n: c_int, k: c_int, bits: u32, group: u32 }{
         .{ .rows = 81920, .experts = 512, .n = 640, .k = 2560, .bits = 4, .group = 64 },
@@ -1148,7 +1150,7 @@ fn caseMatchesStock() !void {
 fn caseMatchesStockFp4() !void {
     try requireNax();
     // Real Flash Next / MiMo bank shapes peak past 40 GB of Metal memory: `-Dslow-tests` only.
-    if (!nax_host.slow_tests) return error.SkipZigTest;
+    if (!build_options.slow_tests) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // 65536 rows = an 8192-token top-8 chunk, past the 32768-row offset the stock kernel once overflowed.
     const cases = [_]struct { rows: c_int, experts: c_int, n: c_int, k: c_int, group: u32 }{
@@ -1259,7 +1261,7 @@ fn caseRowMapAndPaired() !void {
         // A swiglu_limit of 1 clamps these magnitudes: the epilogue equals the clamp ops on the split gathers.
         const clamped = (try sortedGateUp(x, row_map, gw, gs, gb, uw, us, ub, ids, sigtab, 1, case.bits, case.group, case.mx, true, s)) orelse return error.KernelDeclinedTestShape;
         defer _ = mlx.mlx_array_free(clamped);
-        const clamp_ref = try nax_host.clampedSwiGLU(s, plain_g, plain_u, 1.0);
+        const clamp_ref = try swiglu_ref.clampedSwiGLU(s, plain_g, plain_u, 1.0);
         defer _ = mlx.mlx_array_free(clamp_ref);
         try expectBitEqual(clamp_ref, clamped, s);
     }
@@ -1317,7 +1319,8 @@ fn caseFusedGateUpBank() !void {
 
 /// The paired kernel with per-expert scales against the split path it replaces (`sortedDown`'s arm without it): the two
 /// mapped gathers, each times its expert's scale (`take` -> multiply, `scaleExperts`), then MLX's SwiGLU chain and the
-/// served `fusedSwiGLU` (unclamped: the gate's scale alone, then both), or `clampedSwiGLU` under a limit (both scales).
+/// served `fusedSwiGLU` (`swiglu_ref`; unclamped: the gate's scale alone, then both), or `clampedSwiGLU` under a
+/// limit (both scales).
 fn scaledPairCase(tokens: c_int, experts: c_int, top_k: c_int, n: c_int, k: c_int, group: u32, mx: bool, s: mlx.mlx_stream) !void {
     errdefer dropOwnLatch();
     const alloc = std.testing.allocator;
@@ -1391,14 +1394,14 @@ fn scaledPairCase(tokens: c_int, experts: c_int, top_k: c_int, n: c_int, k: c_in
         try mlx.check(mlx.mlx_multiply(&act, scaled[0], sig, s));
         try mlx.check(mlx.mlx_multiply(&ref, act, u, s));
         try expectBitEqual(ref, fused, s);
-        const served = (try nax_host.fusedSwiGLU(s, scaled[0], u)) orelse return error.FusedSwiGLUDeclined;
+        const served = (try swiglu_ref.fusedSwiGLU(s, scaled[0], u)) orelse return error.FusedSwiGLUDeclined;
         defer _ = mlx.mlx_array_free(served);
         try expectBitEqual(served, fused, s);
     }
     // A swiglu_limit of 1 after both scales: the clamp ops on the scaled gathers.
     const clamped = (try sortedGateUpScaled(x, row_map, gate.w, gate.sc, bias, up.w, up.sc, bias, ids, sigtab, 1, .{ .gate = esc[0], .up = esc[1] }, 4, group, mx, true, s)) orelse return error.KernelDeclinedTestShape;
     defer _ = mlx.mlx_array_free(clamped);
-    const clamp_ref = try nax_host.clampedSwiGLU(s, scaled[0], scaled[1], 1.0);
+    const clamp_ref = try swiglu_ref.clampedSwiGLU(s, scaled[0], scaled[1], 1.0);
     defer _ = mlx.mlx_array_free(clamp_ref);
     try expectBitEqual(clamp_ref, clamped, s);
     // Without scales the scaled entry is `sortedGateUp`.
@@ -1533,7 +1536,7 @@ fn caseEveryFp4Code() !void {
             defer _ = mlx.mlx_array_free(ref);
             if (limit > 0) {
                 _ = mlx.mlx_array_free(ref);
-                ref = try nax_host.clampedSwiGLU(s, scaled[0], scaled[1], 1.0);
+                ref = try swiglu_ref.clampedSwiGLU(s, scaled[0], scaled[1], 1.0);
             } else {
                 var sig = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(sig);

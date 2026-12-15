@@ -124,7 +124,7 @@ not check their output (`hint8_moe_fused.zig`).
 
 The following are not tested in this repository. Mode 1 and mode 4 have no output test. No test compares outputs
 across batch sizes or machines. The mode-5 test is a `test` block inside `hint8_moe_fused.zig`, and `src/tests.zig`
-does not call it, so a consumer's test binary built with `testModule` does not run it.
+does not call it, so the suite binary (`zig build suite`) does not run it.
 
 ## Cautions
 

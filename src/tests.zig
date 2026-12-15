@@ -1,16 +1,10 @@
-//! TurboNAX's test root (`testModule` in build.zig): the MLX-free tests and, by name, the GPU correctness tests. Each
-//! GPU test's name starts `gpu-nax:`; each one needs a NAX GPU and MLX linked, and skips elsewhere. A consumer that
-//! runs them from its own test binary names the same functions (`turbonax.suite`) in its own tests.
+//! TurboNAX's GPU test root (`zig build suite`, build.zig `suiteModule`): the GPU correctness tests, by name, over the
+//! module `turbonax` (src/root.zig, the one TurboNAX the kit's module is built over). Each GPU test's name starts
+//! `gpu-nax:`; each one needs a NAX GPU and MLX linked, and skips elsewhere. `zig build test` runs the MLX-free tests.
+//! A consumer that runs them from its own test binary names the same functions (`turbonax.suite`) in its own tests.
 
 const std = @import("std");
-const nax = @import("root.zig");
-
-test {
-    _ = @import("tune.zig");
-    _ = @import("host.zig");
-    _ = @import("digests.zig");
-    _ = @import("w8a8/w8a8_block_f64.zig"); // its test: the formats against their formulas (MLX-free)
-}
+const nax = @import("turbonax");
 
 test "gpu-nax: gemm int8 correct" {
     try nax.suite.correctness(.int8);
