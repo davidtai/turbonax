@@ -43,23 +43,13 @@ under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 ## Using it
 
 TurboNAX is one Zig module, `turbonax`, with its root at `src/root.zig`. Besides `std`, it imports one module that the
-consumer supplies, `sdk`. The `sdk` module must have these members.
+consumer supplies, `sdk`. The `sdk` that TurboNAX is tested against is the module of the mlx-serve plugin kit pinned
+in `build.zig.zon` as `mlx_serve_kit`: what that kit's `src/kit.zig` exports (`mlx`, `mlx_device`, `log`, `nax_host`,
+`blocks`, `system`) is the contract, and `zig build suite-check -Dsuite` compiles every use of it. A change that uses
+a new `sdk` member moves that pin, in the same change, to a kit that has the member.
 
-| member | used by |
-|---|---|
-| `sdk.mlx`: the mlx-c bindings, as mlx-serve's `mlx/ffi.zig` declares them, with `check` and `getShape` | every module |
-| `sdk.mlx_device.naxAvailable()` | every module |
-| `sdk.log` (`info`, `warn`, `debug`) | `root`, `gather`, `nax_attention`, `int8_attn`, `lane_qmm` |
-| `sdk.nax_host.fp4_scale_header`, `sigmoidTable`, and for the tests `clampedSwiGLU`, `fusedSwiGLU`, `slow_tests` | `gather` |
-| `sdk.nax_host.steel` | `mlx_gemm`, `lane_qmm` |
-| `sdk.nax_host.lane_int8_owners` | `lane_qmm` |
-| `sdk.nax_host.rht` | `qmm_int8` |
-| `sdk.nax_host.w8a8` | `int8_attn` |
-| `sdk.nax_host.row_attn` | `lane_attn` |
-| `sdk.nax_host.Scope`, `NaxCliState`, `nax_attention_cli`, `verifyQmmNaxAvailable` | `nax_attention` |
-
-This repository does not ship an `sdk` module. The consumer passes one that has these members; mlx-serve defines
-`nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash in `build.zig.zon`.
+This repository does not ship an `sdk` module. The consumer passes one with the members TurboNAX uses; mlx-serve
+defines `nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash in `build.zig.zon`.
 
 ```zig
 .turbonax = .{
@@ -225,11 +215,18 @@ references, the kernel digests, the `hint8-rf` pack (`src/pack/`), the int8 form
 the HINT8 GEMV's float64 reference (`hint8_gemv_f64`). The digest test checks `src/digests.txt`, the sha256 of every
 .metal file under `src/`. It fails when a kernel text changes without its line, or when a .metal file has no line.
 
-The GPU tests need a NAX GPU and MLX linked into the test binary. A consumer builds them over its own `sdk` with
-`testModule` in `build.zig`, then links MLX (`libmlx`, `libmlxc`) and Metal. Zig runs only the tests of a binary's
-root module, so a consumer can also call the functions of `turbonax.suite` from its own tests. Each GPU test's name
-starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel page under
-[docs/kernels/](docs/kernels/) names the tests of its family and the entry points that have none.
+The GPU tests need a NAX GPU and MLX linked into the test binary. `zig build suite -Dsuite -Dmlx-lib=<dir>` builds
+them over the pinned kit (`src/tests.zig` over the `turbonax` module, and the kit's module made by the kit's own
+`kitModule` over this tree) and runs them. `<dir>` holds `libmlx` and `libmlxc`. The step refuses an MLX build whose
+stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc` or `patch`. `-Dslow-tests` adds the
+tests that need tens of GB of Metal memory, and `-Dsuite-filter=<text>` keeps only the tests whose names hold <text>.
+`zig build suite-check -Dsuite` compiles the suite without MLX, and CI runs it on each pull request. A consumer's
+build gets the same graph from `suiteModule` in `build.zig`.
+
+Zig runs only the tests of a binary's root module, so a consumer can also call the functions of `turbonax.suite` from
+its own tests. The gathers' slow tests then read `slow_tests` from a `build_options` module that the consumer gives
+`turbonax`. Each GPU test's name starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel page
+under [docs/kernels/](docs/kernels/) names the tests of its family and the entry points that have none.
 
 Type any @min/@max result before arithmetic: a comptime bound narrows it.
 

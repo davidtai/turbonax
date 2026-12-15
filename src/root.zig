@@ -21,9 +21,9 @@
 //!
 //! Imports: `sdk`, from the consumer: `sdk.mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares
 //! them, with `check` and `getShape`) and `sdk.mlx_device.naxAvailable()`; `gather` also reads `sdk.log` and
-//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, MLX's steel headers, and for the tests
-//! its SwiGLU references; mlx-serve's `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the
-//! kit's root module as `sdk`.
+//! `sdk.nax_host` (the consumer's fp4/fp8 scale decode, its bf16 sigmoid table, MLX's steel headers; mlx-serve's
+//! `src/sdk/nax_host.zig`). mlx-serve's plugin kit root has all of them, so a plugin passes the kit's root module as
+//! `sdk`. The kit this repository is tested against is pinned in build.zig.zon (`mlx_serve_kit`, build.zig `suite`).
 
 const std = @import("std");
 const sdk = @import("sdk");
