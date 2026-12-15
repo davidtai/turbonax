@@ -33,6 +33,42 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/w8a8/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
         step.dependOn(&b.addRunArtifact(t).step);
     }
+
+    // Standalone Quicksilver dynamic kernel plugin (`zig build quicksilver-plugin` -> `zig-out/lib/libturbonax_qs.{dylib,so}`).
+    // Zero MLX link dependency: implements `QS_PLUGIN_ABI_VERSION = 1` (`qs_plugin_init`, `qs_plugin_shutdown`).
+    const qs_plugin_mod = b.createModule(.{
+        .root_source_file = b.path("src/quicksilver_plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qs_plugin_lib = b.addLibrary(.{
+        .name = "turbonax_qs",
+        .linkage = .dynamic,
+        .root_module = qs_plugin_mod,
+    });
+    const qs_plugin_step = b.step(
+        "quicksilver-plugin",
+        "Build the standalone Quicksilver dynamic plugin (zig-out/lib/libturbonax_qs.{dylib,so}, zero MLX dependency)",
+    );
+    qs_plugin_step.dependOn(&b.addInstallArtifact(qs_plugin_lib, .{}).step);
+
+    const qs_plugin_test = b.addTest(.{
+        .name = "quicksilver-plugin-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/quicksilver_plugin.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_qs_plugin_test = b.addRunArtifact(qs_plugin_test);
+    const qs_plugin_test_step = b.step(
+        "quicksilver-plugin-test",
+        "Run headless unit tests for the standalone Quicksilver dynamic plugin",
+    );
+    qs_plugin_test_step.dependOn(&run_qs_plugin_test.step);
+    step.dependOn(&run_qs_plugin_test.step);
 }
 
 /// The test root module (src/tests.zig) over the consumer's `sdk`, for a consumer's build.zig:

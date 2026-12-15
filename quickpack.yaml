@@ -1,0 +1,39 @@
+# Quickpack (`qpk`) manifest for TurboNAX — Quicksilver Dynamic Kernel Extension.
+# Tracking Epic: davidtai/turbonax#27
+
+package:
+  name: "turbonax"
+  version: "0.2.0"
+  description: "Apple Silicon Metal 4.0 NAX HINT8 / HINT4L / GDN / HC Custom Quant Extension for Quicksilver"
+
+runtime:
+  quicksilver: "main"
+  repo: "https://github.com/quicksilver-ai/quicksilver"
+
+entrypoints:
+  default:
+    library: "zig-out/lib/libturbonax_qs.dylib"
+    symbol: "qs_plugin_init"
+    shutdown_symbol: "qs_plugin_shutdown"
+    build: "zig build quicksilver-plugin -Doptimize=ReleaseFast"
+  metal:
+    library: "zig-out/lib/libturbonax_qs.dylib"
+    symbol: "qs_plugin_init_metal"
+    shutdown_symbol: "qs_plugin_shutdown_metal"
+    build: "zig build quicksilver-plugin -Doptimize=ReleaseFast"
+  cpu:
+    library: "zig-out/lib/libturbonax_qs.dylib"
+    symbol: "qs_plugin_init_cpu"
+    shutdown_symbol: "qs_plugin_shutdown_cpu"
+    build: "zig build quicksilver-plugin -Doptimize=ReleaseFast"
+
+scripts:
+  build: "zig build quicksilver-plugin -Doptimize=ReleaseFast"
+  test: "zig build test"
+
+backends:
+  quickmetal: "backend:metal"
+
+kernels: {}
+
+weights: {}
