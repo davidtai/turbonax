@@ -115,6 +115,7 @@ config `router_small_m`, outside the table.
 | `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) |
 | `rows` | 102 | Inkling 2 Mini, as above | a tile race on the M5 Ultra for the 2 rows at N 6,552 and 6,592, K 2,304, M ≥ 16,384 (no log in this repository); no run log for the other 100 |
 | `rows` | 2 | Qwen4-35B-A3B's hyper-connection up projection (`hc_up`, N 8,192, K 256) | no run log in this repository |
+| `rows` | 25 | DeepSeek-V4.1-Flash's five HINT8-RF trunk projections (CommunityServe `nvfp4_ds41`'s `NVFP4_DS41_PF_INT8=5`) at 1,024 to 16,384 rows, int8 | llm-test-infra 4a4800a7's `race: int8`, M5 Ultra, 2026-12-15 (UTC); its log is not in this repository |
 | `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) |
 | `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) |
 | `block_rows` | 50 | fold tiles for Inkling 2 (16), its vision encoder (12), DFlash2 (8) and Qwen4-35B-A3B (12), and 2 generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
