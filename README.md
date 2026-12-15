@@ -219,8 +219,9 @@ The GPU tests need a NAX GPU and MLX linked into the test binary. `zig build sui
 them over the pinned kit (`src/tests.zig` over the `turbonax` module, and the kit's module made by the kit's own
 `kitModule` over this tree) and runs them. `<dir>` holds `libmlx` and `libmlxc`. The step refuses an MLX build whose
 stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc` or `patch`. `-Dslow-tests` adds the
-tests that need tens of GB of Metal memory. `zig build suite-check -Dsuite` compiles the suite without MLX, and CI
-runs it on each pull request. A consumer's build gets the same graph from `suiteModule` in `build.zig`.
+tests that need tens of GB of Metal memory, and `-Dsuite-filter=<text>` keeps only the tests whose names hold <text>.
+`zig build suite-check -Dsuite` compiles the suite without MLX, and CI runs it on each pull request. A consumer's
+build gets the same graph from `suiteModule` in `build.zig`.
 
 Zig runs only the tests of a binary's root module, so a consumer can also call the functions of `turbonax.suite` from
 its own tests. The gathers' slow tests then read `slow_tests` from a `build_options` module that the consumer gives

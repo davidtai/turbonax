@@ -18,7 +18,8 @@
 //!     zig build suite -Dsuite -Dmlx-lib=<dir>          run it on a NAX GPU, linking libmlx and libmlxc from <dir>
 //!
 //! `suite` refuses an MLX build whose stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc`
-//! or `patch`. A change that uses a new `sdk` member moves the pin, in the same change, to a kit that has it.
+//! or `patch`. `-Dsuite-filter=<text>` keeps only the tests whose names hold <text> (both steps). A change that uses a
+//! new `sdk` member moves the pin, in the same change, to a kit that has it.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -49,6 +50,8 @@ pub fn build(b: *std.Build) void {
         .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
     };
     const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
+    const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
+    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
     if (!fetch) {
         const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
         suite_step.dependOn(&fail.step);
@@ -57,7 +60,7 @@ pub fn build(b: *std.Build) void {
     }
     // Never installed or run, so the compile emits no binary and links nothing.
     const check_root = suiteOf(b, b, opts) orelse return;
-    check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root }).step);
+    check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
 
     const lib = mlx_lib orelse {
         suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
@@ -74,7 +77,7 @@ pub fn build(b: *std.Build) void {
     root.linkSystemLibrary("mlxc", .{});
     root.linkSystemLibrary("mlx", .{});
     for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
-    const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root }));
+    const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
     run.has_side_effects = true;
     suite_step.dependOn(&run.step);
 }
