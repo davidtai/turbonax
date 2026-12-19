@@ -639,31 +639,54 @@ if (tg_x == 0) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  // Canonical 8-SG x 32-lane x 8 a/b K-reduction order (0-ULP identical to EPI_MODE 6 FUSE_AB and EPI_MODE 11 !EPI11_V2).
   const int col0 = (tg_x - 1) * 16;
-  const uint half_sg = lane >> 4;
-  const uint col = lane & 15u;
-  const uint slot_k = sgid * 2u + half_sg;
-  constexpr int K_CHUNK = K / (NSG * 2);
-  static_assert((K_CHUNK % 4) == 0, "K_CHUNK");
-  const int k_start = int(slot_k) * K_CHUNK;
-  const int k_end = k_start + K_CHUNK;
   const int w_stride = 2 * HV;
-  const device bfloat* w_col = W_AB + size_t(col0 + int(col));
-  float acc = 0.0f;
-  for (int k = k_start; k < k_end; k += 4) {
-    acc = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), acc);
-    acc = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), acc);
-    acc = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), acc);
-    acc = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), acc);
+  float acc[16];
+#pragma clang loop unroll(full)
+  for (int c = 0; c < 16; ++c) acc[c] = 0.0f;
+  for (uint k = (sgid * 32u + lane) * 8u; k < uint(K); k += 8u * 256u) {
+    float xv[8];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) xv[r] = float(x_tg[k + uint(r)]);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) {
+      const device bfloat* wr = W_AB + size_t(k + uint(r)) * size_t(w_stride) + size_t(col0);
+      const vec<bfloat, 4> w0 = *(const device vec<bfloat, 4>*)(wr + 0);
+      const vec<bfloat, 4> w1 = *(const device vec<bfloat, 4>*)(wr + 4);
+      const vec<bfloat, 4> w2 = *(const device vec<bfloat, 4>*)(wr + 8);
+      const vec<bfloat, 4> w3 = *(const device vec<bfloat, 4>*)(wr + 12);
+      const float xvr = xv[r];
+      acc[0]  = metal::fma(xvr, float(w0[0]), acc[0]);
+      acc[1]  = metal::fma(xvr, float(w0[1]), acc[1]);
+      acc[2]  = metal::fma(xvr, float(w0[2]), acc[2]);
+      acc[3]  = metal::fma(xvr, float(w0[3]), acc[3]);
+      acc[4]  = metal::fma(xvr, float(w1[0]), acc[4]);
+      acc[5]  = metal::fma(xvr, float(w1[1]), acc[5]);
+      acc[6]  = metal::fma(xvr, float(w1[2]), acc[6]);
+      acc[7]  = metal::fma(xvr, float(w1[3]), acc[7]);
+      acc[8]  = metal::fma(xvr, float(w2[0]), acc[8]);
+      acc[9]  = metal::fma(xvr, float(w2[1]), acc[9]);
+      acc[10] = metal::fma(xvr, float(w2[2]), acc[10]);
+      acc[11] = metal::fma(xvr, float(w2[3]), acc[11]);
+      acc[12] = metal::fma(xvr, float(w3[0]), acc[12]);
+      acc[13] = metal::fma(xvr, float(w3[1]), acc[13]);
+      acc[14] = metal::fma(xvr, float(w3[2]), acc[14]);
+      acc[15] = metal::fma(xvr, float(w3[3]), acc[15]);
+    }
   }
-  red_ab[int(slot_k) * 16 + int(col)] = acc;
+#pragma clang loop unroll(full)
+  for (int c = 0; c < 16; ++c) {
+    const float s_ab = simd_sum(acc[c]);
+    if (lane == 0u) red_ab[int(sgid) * 16 + c] = s_ab;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sgid == 0u && lane < 16u) {
     float sum = 0.0f;
 #pragma clang loop unroll(full)
-    for (int g = 0; g < NSG * 2; ++g) sum += red_ab[g * 16 + int(col)];
-    const int gcol = col0 + int(col);
+    for (int g = 0; g < NSG; ++g) sum += red_ab[g * 16 + int(lane)];
+    const int gcol = col0 + int(lane);
     if (gcol < HV) {
       A_OUT[size_t(m) * size_t(HV) + size_t(gcol)] = bfloat(sum);
     } else {
@@ -715,41 +738,52 @@ if (comp < 2) {
 } else {
   for (int i = 0; i < 4; ++i) pv[(size_t(t) * size_t(HV) + h) * size_t(DV) + lane * 4u + uint(i)] = float(act[i]);
 #if FUSE_AB
-  float acc_a = 0.0f;
-  float acc_b = 0.0f;
+  // Canonical 8-SG x 32-lane x 8 a/b K-reduction order (0-ULP identical to EPI_MODE 5 and EPI_MODE 11 !EPI11_V2).
+  float tot_a = 0.0f;
+  float tot_b = 0.0f;
   const device T* xr = x_in + size_t(t) * size_t(K);
   const device T* wa = w_ab + size_t(h);
   const size_t w_str = size_t(2 * HV);
   if constexpr ((K % 8) == 0) {
-    for (uint k = lane * 8u; k < uint(K); k += 256u) {
-      const uint4 xu = *(const device uint4*)(xr + k);
-      const vec<T, 4> x0 = as_type<vec<T, 4>>(xu.xy);
-      const vec<T, 4> x1 = as_type<vec<T, 4>>(xu.zw);
+    for (uint ks = 0u; ks < 8u; ++ks) {
+      float acc_a = 0.0f;
+      float acc_b = 0.0f;
+      for (uint k = (ks * 32u + lane) * 8u; k < uint(K); k += 8u * 256u) {
+        const uint4 xu = *(const device uint4*)(xr + k);
+        const vec<T, 4> x0 = as_type<vec<T, 4>>(xu.xy);
+        const vec<T, 4> x1 = as_type<vec<T, 4>>(xu.zw);
 #pragma clang loop unroll(full)
-      for (int r = 0; r < 4; ++r) {
-        const float xv0 = float(x0[r]);
-        const size_t wr0 = size_t(k + uint(r)) * w_str;
-        acc_a = metal::fma(xv0, float(wa[wr0]), acc_a);
-        acc_b = metal::fma(xv0, float(wa[wr0 + size_t(HV)]), acc_b);
-      }
+        for (int r = 0; r < 4; ++r) {
+          const float xv0 = float(x0[r]);
+          const size_t wr0 = size_t(k + uint(r)) * w_str;
+          acc_a = metal::fma(xv0, float(wa[wr0]), acc_a);
+          acc_b = metal::fma(xv0, float(wa[wr0 + size_t(HV)]), acc_b);
+        }
 #pragma clang loop unroll(full)
-      for (int r = 0; r < 4; ++r) {
-        const float xv1 = float(x1[r]);
-        const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
-        acc_a = metal::fma(xv1, float(wa[wr1]), acc_a);
-        acc_b = metal::fma(xv1, float(wa[wr1 + size_t(HV)]), acc_b);
+        for (int r = 0; r < 4; ++r) {
+          const float xv1 = float(x1[r]);
+          const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
+          acc_a = metal::fma(xv1, float(wa[wr1]), acc_a);
+          acc_b = metal::fma(xv1, float(wa[wr1 + size_t(HV)]), acc_b);
+        }
       }
+      tot_a += simd_sum(acc_a);
+      tot_b += simd_sum(acc_b);
     }
   } else {
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
     for (uint k = lane; k < uint(K); k += 32u) {
       const float xv = float(xr[k]);
       const size_t wr = size_t(k) * w_str;
       acc_a = metal::fma(xv, float(wa[wr]), acc_a);
       acc_b = metal::fma(xv, float(wa[wr + size_t(HV)]), acc_b);
     }
+    tot_a = simd_sum(acc_a);
+    tot_b = simd_sum(acc_b);
   }
-  const T av = T(simd_sum(acc_a));
-  const T bv = T(simd_sum(acc_b));
+  const T av = T(tot_a);
+  const T bv = T(tot_b);
 #endif
   if (lane == 0u) {
     const float ea = metal::precise::exp(float(A_log[h]));
@@ -1553,8 +1587,14 @@ if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 6) {
   }
 } else
 #else
+#if !EPI11_V2
+// Unified canonical 8-SG x 32-lane x 8 a/b K-reduction order across all TL (0-ULP vs EPI_MODE 5 & 6).
+constexpr int N_K_SG = 8;
+threadgroup float red_ab[TL * 8][4];
+#else
 threadgroup float red_ab[32][4];
 constexpr int N_K_SG = (TL <= 4) ? 8 : ((TL <= 8) ? 4 : 2);
+#endif
 if constexpr ((TG_SG == 8 || TG_SG == 16) && TL <= 4 && (K % 8) == 0) {
   if (sgid < 8u) {
   // All 8 SGs active (k_sg == sgid): reuse w_ab across t = 0..TL-1 while preserving exact per-t FMA order (0-ULP).
