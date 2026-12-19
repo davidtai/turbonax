@@ -7869,6 +7869,67 @@ fn checkGdnVerifyTreeFusedAbParity(
             std.debug.print("gpu-nax epilogue gdnVerifyTreeStridedSingleDispatch T={d} linear={}: cos={d:.7} -> FAIL\n", .{ t_len, is_linear, a1cos });
             return error.ParityTestFailed;
         }
+        // Canonical 8-SG x 32-lane a/b K-reduction order: EPI_MODE 5 (gdnRotAndAb) + EPI_MODE 11 (!FUSE_AB)
+        // must match EPI_MODE 11 (FUSE_AB) and EPI_MODE 6 (FUSE_AB) bit-for-bit (0-ULP) on gb and x_rot!
+        if (@rem(k_dim, 256) == 0 and k_dim <= 4096 and @rem(hv, 8) == 0) {
+            var x_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_2d);
+            try mlx.check(mlx.mlx_reshape(&x_2d, x_arr, &[_]c_int{ t_len, k_dim }, 2, st));
+            var rab = try gdnRotAndAb(x_2d, w_arr, t_len, k_dim, hv, .bfloat16, st);
+            defer rab.deinit();
+            var out_1d_rab = try gdnVerifyTreeStridedSingleDispatch(
+                j_arr,
+                rab.a_out,
+                rab.b_out,
+                hv,
+                0,
+                0,
+                cs_arr,
+                ssm_arr,
+                cw_arr,
+                alog_arr,
+                dtb_arr,
+                qs_arr,
+                ks_arr,
+                tab_arr,
+                nw_arr,
+                1e-6,
+                hk,
+                hv,
+                dk,
+                dv,
+                t_len,
+                is_linear,
+                .bfloat16,
+                st,
+            );
+            defer out_1d_rab.deinit();
+            const gb_n = t_u * @as(usize, @intCast(hv)) * 2;
+            const gb_1d = try alloc.alloc(f32, gb_n);
+            defer alloc.free(gb_1d);
+            const gb_rab = try alloc.alloc(f32, gb_n);
+            defer alloc.free(gb_rab);
+            const gb_f6 = try alloc.alloc(f32, gb_n);
+            defer alloc.free(gb_f6);
+            try evalArrayF32(out_1d.gb, gb_n, gb_1d, st);
+            try evalArrayF32(out_1d_rab.gb, gb_n, gb_rab, st);
+            try evalArrayF32(out_fused.gb, gb_n, gb_f6, st);
+            for (gb_1d, gb_rab, gb_f6, 0..) |v11, v5, v6, idx| {
+                if (@as(u32, @bitCast(v11)) != @as(u32, @bitCast(v5)) or @as(u32, @bitCast(v11)) != @as(u32, @bitCast(v6))) {
+                    std.debug.print("canonical a/b 0-ULP mismatch T={d} idx={d}: epi11={d} epi5={d} epi6={d}\n", .{ t_len, idx, v11, v5, v6 });
+                    return error.ParityTestFailed;
+                }
+            }
+            const xr_rab = try alloc.alloc(f32, xr_len);
+            defer alloc.free(xr_rab);
+            try evalArrayF32(out_1d_rab.x_rot, xr_len, xr_rab, st);
+            for (xr_1d, xr_rab, 0..) |v11, v5, idx| {
+                if (@as(u32, @bitCast(v11)) != @as(u32, @bitCast(v5))) {
+                    std.debug.print("canonical a/b x_rot 0-ULP mismatch T={d} idx={d}: epi11={d} epi5={d}\n", .{ t_len, idx, v11, v5 });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
         if (is_linear) {
             var out_dec = try gdnDecodeSingleDispatch(
                 j_arr,
