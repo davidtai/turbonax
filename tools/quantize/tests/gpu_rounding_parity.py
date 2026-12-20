@@ -4,6 +4,7 @@ case, the same for both sides). Box only.
 
     gpu_rounding_parity.py cpu --data D --out O [--cases a,b,..]   the numpy references -> O/cpu/<case>.npz (CPU only)
     gpu_rounding_parity.py gpu --data D --out O [--cases a,b,..]   the GPU rounders, compared with O/cpu -> O/gpu/report.json
+    gpu_rounding_parity.py time --data D --out O [--cases a,b,..]  the GPU rounders only: their seconds, no comparison
 
 D holds nemochonk/tensors.safetensors + nemochonk/h1/<site>.npy (H256-rotated input Hessians, f32) and
 qwen4/ple.safetensors (the PLE projections and n-gram table rows). Both sides round the same rotated weights
@@ -263,7 +264,7 @@ def metrics(data: Data, name: str, r: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("cpu", "gpu"))
+    ap.add_argument("mode", choices=("cpu", "gpu", "time"))
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cases", default=",".join(CASES))
@@ -289,6 +290,11 @@ def main() -> int:
 
     if not is_gpu_available():
         raise SystemExit("no MLX Metal GPU")
+    if a.mode == "time":
+        for n in names:
+            g = run_gpu(data, n)
+            print(f"time {n}: gpu {g['seconds']:.2f} s (factor alone {g['factor_seconds']:.2f} s)", flush=True)
+        return 0
     (a.out / "gpu").mkdir(parents=True, exist_ok=True)
     rows, bad = [], []
     for n in names:

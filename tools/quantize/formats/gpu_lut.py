@@ -444,10 +444,13 @@ def _get_ldlq_sweep_kernel(write_err: bool):
         }}
         uint lut_off = best_m * 16u;
 
+        // GROUP_SIZE is a multiple of W_PER_LANE, so j % W_PER_LANE == j_loc % W_PER_LANE: a constant once the loop
+        // unrolls, which keeps w[] in registers (a runtime index spills it to the stack)
+        _Pragma("clang loop unroll(full)")
         for (uint j_loc = 0; j_loc < GROUP_SIZE; ++j_loc) {{
             uint j = c0 + j_loc;
             uint owner_lane = j / W_PER_LANE;
-            uint u_loc = j % W_PER_LANE;
+            uint u_loc = j_loc % W_PER_LANE;
             float err = 0.0f;
             if (lane == owner_lane) {{
                 float w_col = w[u_loc];
@@ -625,10 +628,11 @@ def _get_cd_kernel(write_dw: bool):
                     w_hat[u] = lut_f[lut_off + uint(cand_idx[u])] * sg;
                 }}
             }}
+            _Pragma("clang loop unroll(full)")
             for (uint j_loc = 0; j_loc < GROUP_SIZE; ++j_loc) {{
                 uint j_abs = c0 + j_loc;
                 uint olane = j_abs / W_PER_LANE;
-                uint u_loc = j_abs % W_PER_LANE;
+                uint u_loc = j_loc % W_PER_LANE;
                 float dq = (lane == olane) ? (w_hat[u_loc] - w_init[u_loc]) : 0.0f;
                 dq = simd_broadcast(dq, olane);
                 if (dq != 0.0f) {{
@@ -641,10 +645,11 @@ def _get_cd_kernel(write_dw: bool):
         }}
 
         uint sb_lut_off = new_m * 16u;
+        _Pragma("clang loop unroll(full)")
         for (uint j_loc = 0; j_loc < GROUP_SIZE; ++j_loc) {{
             uint j_abs = c0 + j_loc;
             uint olane = j_abs / W_PER_LANE;
-            uint u_loc = j_abs % W_PER_LANE;
+            uint u_loc = j_loc % W_PER_LANE;
             float dq = 0.0f;
             if (lane == olane) {{
                 float w_old = w_hat[u_loc];
