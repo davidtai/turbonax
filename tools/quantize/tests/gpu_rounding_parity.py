@@ -205,6 +205,8 @@ def run_gpu(data: Data, name: str) -> dict:
     t0 = time.time()
     if kind == "ngram":
         fac = gl.gpu_gptq_factors(np.asarray(x["gram"])[None], 16, 128, 0.01, True, 1)
+    elif kind == "hint8":
+        fac = {"r": gl.hint8_gptq_plan_gpu(x["H"], W.shape[-1], 0.01, True)[0][1]}
     else:
         fac = gl.gpu_gptq_factors(x["H"], 16, 256, 0.01, True, W.shape[-1] // 256)
     mx.eval(fac["r"])
