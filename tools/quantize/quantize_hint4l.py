@@ -24,6 +24,7 @@ Defaults (the standard HINT4L recipe, README.md "Standard recipe"; convert_setti
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -55,6 +56,8 @@ from formats.common import eval_metrics, rotate_h256
 from formats.yaqa import SketchStore
 import hint_spec
 from formats.gpu_lut import RoundForm, YaqaFactors, is_gpu_available, rotate_h256_gpu, round_tensor
+from formats.job_memory import admit, read_file, read_npy, read_range, tensor_bill
+from formats.job_memory import read_safetensors_header as read_safetensors_header_nocache
 
 MAX_I8 = np.float32(127.0)
 SCALE_FLOOR = np.float32(1e-20)
@@ -183,10 +186,7 @@ def classify_tensor(
 
 
 def read_safetensors_header(path: Path) -> Tuple[Dict[str, Any], int]:
-    with path.open("rb") as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
-        hdr = json.loads(f.read(hlen))
-    return hdr, 8 + hlen
+    return read_safetensors_header_nocache(path)
 
 
 def write_safetensors(path: Path, entries: List[Tuple[str, str, List[int], bytes | memoryview]]) -> None:
@@ -392,10 +392,7 @@ def _lookup_hessian_file(
             for ext in (".npy", ".npz"):
                 p = hessians_path / f"{key}{suffix}{ext}"
                 if p.exists():
-                    loaded = np.load(p)
-                    if isinstance(loaded, np.lib.npyio.NpzFile):
-                        return loaded["H"] if "H" in loaded else loaded[list(loaded.keys())[0]]
-                    return loaded
+                    return read_npy(p)  # no page cache (formats/job_memory)
     return None
 
 
@@ -639,7 +636,7 @@ def _convert_one_shard(
     excludes = [re.compile(p) for p in exclude_pats] if exclude_pats else None
     npz_cache: Optional[Dict[str, np.ndarray]] = None
     if hessians_path is not None and hessians_path.is_file() and hessians_path.suffix == ".npz":
-        loaded = np.load(hessians_path)
+        loaded = np.load(io.BytesIO(read_file(hessians_path)))
         npz_cache = {k: loaded[k] for k in loaded.files}
 
     out_fname = dst_file.name
@@ -663,172 +660,170 @@ def _convert_one_shard(
     out_entries: List[Tuple[str, str, List[int], bytes | memoryview]] = []
     consumed_scales: set[str] = set()
 
-    with src_file.open("rb") as fp:
-        mm = np.memmap(fp, dtype=np.uint8, mode="r")
-        for k in keys:
-            if k in consumed_scales:
-                continue
-            meta = hdr[k]
-            dt, sh = meta["dtype"], meta["shape"]
-            o0, o1 = meta["data_offsets"]
-            raw = memoryview(mm)[base + o0 : base + o1]
-            kind = classify_tensor(k, sh, include_vision, includes, excludes)
+    # every source tensor read with no page cache (formats/job_memory.read_range)
+    for k in keys:
+        if k in consumed_scales:
+            continue
+        meta = hdr[k]
+        dt, sh = meta["dtype"], meta["shape"]
+        o0, o1 = meta["data_offsets"]
+        raw = read_range(src_file, base + o0, o1 - o0)
+        kind = classify_tensor(k, sh, include_vision, includes, excludes)
 
-            if kind is None:
-                out_entries.append((k, dt, sh, raw))
-                shard_wm[k] = out_fname
-                shard_counts["skipped"] += 1
-                continue
+        if kind is None:
+            out_entries.append((k, dt, sh, raw))
+            shard_wm[k] = out_fname
+            shard_counts["skipped"] += 1
+            continue
 
-            fmt = expert_format if kind.startswith("expert") else trunk_format
-            if kind.startswith("expert") and mixed_hint8_layers:
-                li_val = _layer_idx_of(k)
-                if li_val is not None and li_val in mixed_hint8_layers:
-                    fmt = "hint8"
-            if fmt == "raw":
-                out_entries.append((k, dt, sh, raw))
-                shard_wm[k] = out_fname
-                shard_counts["skipped"] += 1
-                continue
+        fmt = expert_format if kind.startswith("expert") else trunk_format
+        if kind.startswith("expert") and mixed_hint8_layers:
+            li_val = _layer_idx_of(k)
+            if li_val is not None and li_val in mixed_hint8_layers:
+                fmt = "hint8"
+        if fmt == "raw":
+            out_entries.append((k, dt, sh, raw))
+            shard_wm[k] = out_fname
+            shard_counts["skipped"] += 1
+            continue
 
-            bname = base_name_of(k)
-            scale_key = f"{bname}.scales"
-            if dt not in ("BF16", "F16", "F32"):
-                # Every arm is made from the 16-bit checkpoint: an already-quantized
-                # input (HINT8 I8 + scales, or any other integer form) is refused by name, never re-quantized.
-                raise RuntimeError(f"{k} is {dt}: the source is already quantized; quantize from the 16-bit checkpoint")
-            else:
-                rot_f32 = rotated_f32(raw, dt, sh)
+        bname = base_name_of(k)
+        scale_key = f"{bname}.scales"
+        if dt not in ("BF16", "F16", "F32"):
+            # Every arm is made from the 16-bit checkpoint: an already-quantized
+            # input (HINT8 I8 + scales, or any other integer form) is refused by name, never re-quantized.
+            raise RuntimeError(f"{k} is {dt}: the source is already quantized; quantize from the 16-bit checkpoint")
+        else:
+            rot_f32 = rotated_f32(raw, dt, sh)
 
-            stacked = kind == "expert_3d"
-            if fmt == "hint8":
-                h_blocks, h_rec = None, None
-                if hessians_path is not None and hint8_rounding == "gptq":
-                    h_blocks, h_rec = tensor_hessian(
-                        hessians_path, npz_cache, k, kind, sh, shared_bank_hessian=shared_bank_hessian,
-                        min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
-                        rtn_without_hessian=rtn_without_hessian)
-                q, sc = round_tensor(rot_f32, h_blocks, RoundForm("hint8", stacked=stacked, damp=gptq_damp))
-                w_key = hint_spec.stored_weight_key(k)
-                s_key = w_key[: -len(".weight")] + ".scales"
-                out_entries.append((w_key, "I8", list(q.shape), q.tobytes()))
-                out_entries.append((s_key, "F32", list(sc.shape), sc.tobytes()))
-                shard_wm[w_key] = out_fname
-                shard_wm[s_key] = out_fname
-                sqnr, rel_l2, worst_row = _eval_hint8_chunked(rot_f32, q, sc, chunk_rows)
-                shard_counts["trunk_hint8"] += 1
-                out_bytes = q.nbytes + sc.nbytes
-                use_yaqa = False
-            else:
-                # the expert-bank policy: each expert's own H by default (resolve_bank_hessian, in tensor_hessian)
+        stacked = kind == "expert_3d"
+        if fmt == "hint8":
+            h_blocks, h_rec = None, None
+            if hessians_path is not None and hint8_rounding == "gptq":
                 h_blocks, h_rec = tensor_hessian(
                     hessians_path, npz_cache, k, kind, sh, shared_bank_hessian=shared_bank_hessian,
                     min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
                     rtn_without_hessian=rtn_without_hessian)
-                mbi = None
-                biases = None
-                use_yaqa = False
-                if fmt == "hint4l-g16b":
-                    group_size, lut, biases, m_dtype_str = 16, HINT4_LUT_G16B, HINT4_G16B_BIASES, "U64"
-                    codes, msc, mbi, sc, q_enc = round_tensor(rot_f32, h_blocks, RoundForm(
-                        "hint4-g16b", stacked=stacked, lut=lut, passes=passes, alphas=alphas, bf16_outer=bf16_scales,
-                        damp=gptq_damp, cd_iters=cd_iters))
-                else:
-                    group_size, lut, m_dtype_str = hint4l_group_lut(fmt, lut_npy)
-                    bank = (k if kind == "expert_3d" else bname) if kind.startswith("expert") else None
-                    use_yaqa = sketch is not None
-                    if use_yaqa and "mtp." in k and not sketch.has(bank):
-                        # The sketch covers the model's layers, not the MTP head; GPTQ gives the head no Hessian
-                        # either (load_hessian_for's mtp guard), so it takes the same no-Hessian path here.
-                        use_yaqa = False
-                        print(f"  [yaqa] {k}: the MTP head has no sketch factors; rounded as with GPTQ and no Hessian", flush=True)
-                    if use_yaqa:
-                        if not kind.startswith("expert"):
-                            raise ValueError(f"{k}: YAQA sketches cover the expert tensors only (trunk {fmt} refused)")
-                        sketch.check_bank(bank, sh[0] if kind == "expert_3d" else None, sh[-2], sh[-1])
-                        if getattr(sketch, "precomputed", None) is not None:
-                            # the grouped chain's saved codes (yaqa_sketch.py group rounded this bank with
-                            # yaqa_round_bank and checked its unpack round trip there): no q_enc to re-check here
-                            codes, msc, sc = sketch.precomputed(bank)
-                            q_enc = None
-                            print(f"  [yaqa] {k} {sh}: the saved codes of {sketch.root} ({sketch.use})", flush=True)
-                        else:
-                            codes, msc, sc, q_enc = yaqa_round_bank(
-                                rot_f32, sketch, bank, k, kind, group_size, lut, gptq_damp, yaqa_damp_out,
-                                bf16_scales, alphas, cd_iters, yaqa_row_block)
+            q, sc = round_tensor(rot_f32, h_blocks, RoundForm("hint8", stacked=stacked, damp=gptq_damp))
+            w_key = hint_spec.stored_weight_key(k)
+            s_key = w_key[: -len(".weight")] + ".scales"
+            out_entries.append((w_key, "I8", list(q.shape), q.tobytes()))
+            out_entries.append((s_key, "F32", list(sc.shape), sc.tobytes()))
+            shard_wm[w_key] = out_fname
+            shard_wm[s_key] = out_fname
+            sqnr, rel_l2, worst_row = _eval_hint8_chunked(rot_f32, q, sc, chunk_rows)
+            shard_counts["trunk_hint8"] += 1
+            out_bytes = q.nbytes + sc.nbytes
+            use_yaqa = False
+        else:
+            # the expert-bank policy: each expert's own H by default (resolve_bank_hessian, in tensor_hessian)
+            h_blocks, h_rec = tensor_hessian(
+                hessians_path, npz_cache, k, kind, sh, shared_bank_hessian=shared_bank_hessian,
+                min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
+                rtn_without_hessian=rtn_without_hessian)
+            mbi = None
+            biases = None
+            use_yaqa = False
+            if fmt == "hint4l-g16b":
+                group_size, lut, biases, m_dtype_str = 16, HINT4_LUT_G16B, HINT4_G16B_BIASES, "U64"
+                codes, msc, mbi, sc, q_enc = round_tensor(rot_f32, h_blocks, RoundForm(
+                    "hint4-g16b", stacked=stacked, lut=lut, passes=passes, alphas=alphas, bf16_outer=bf16_scales,
+                    damp=gptq_damp, cd_iters=cd_iters))
+            else:
+                group_size, lut, m_dtype_str = hint4l_group_lut(fmt, lut_npy)
+                bank = (k if kind == "expert_3d" else bname) if kind.startswith("expert") else None
+                use_yaqa = sketch is not None
+                if use_yaqa and "mtp." in k and not sketch.has(bank):
+                    # The sketch covers the model's layers, not the MTP head; GPTQ gives the head no Hessian
+                    # either (load_hessian_for's mtp guard), so it takes the same no-Hessian path here.
+                    use_yaqa = False
+                    print(f"  [yaqa] {k}: the MTP head has no sketch factors; rounded as with GPTQ and no Hessian", flush=True)
+                if use_yaqa:
+                    if not kind.startswith("expert"):
+                        raise ValueError(f"{k}: YAQA sketches cover the expert tensors only (trunk {fmt} refused)")
+                    sketch.check_bank(bank, sh[0] if kind == "expert_3d" else None, sh[-2], sh[-1])
+                    if getattr(sketch, "precomputed", None) is not None:
+                        # the grouped chain's saved codes (yaqa_sketch.py group rounded this bank with
+                        # yaqa_round_bank and checked its unpack round trip there): no q_enc to re-check here
+                        codes, msc, sc = sketch.precomputed(bank)
+                        q_enc = None
+                        print(f"  [yaqa] {k} {sh}: the saved codes of {sketch.root} ({sketch.use})", flush=True)
                     else:
-                        codes, msc, sc, q_enc = round_tensor(rot_f32, h_blocks, RoundForm(
-                            "hint4", stacked=stacked, group_size=group_size, lut=lut, passes=passes, alphas=alphas,
-                            bf16_outer=bf16_scales, damp=gptq_damp, cd_iters=cd_iters))
-
-                sqnr, rel_l2, worst_row = _verify_and_eval_hint4l(
-                    rot_f32,
-                    codes,
-                    msc,
-                    sc,
-                    q_enc,
-                    group_size,
-                    lut,
-                    kind == "expert_3d",
-                    verify,
-                    chunk_rows,
-                    k,
-                    mbi=mbi,
-                    biases=biases,
-                )
-
-                w_key = hint_spec.stored_weight_key(k)
-                stem = w_key[: -len(".weight")]
-                s_key = f"{stem}.scales"
-                if emit_as_hint8:
-                    q_emit = np.ascontiguousarray(q_enc, dtype=np.int8)
-                    sc_emit = (
-                        np.ascontiguousarray(sc.reshape(-1), dtype=np.float32)
-                        if (kind != "expert_3d" and sh[-1] == 256)
-                        else np.ascontiguousarray(sc, dtype=np.float32)
-                    )
-                    out_entries.append((w_key, "I8", list(q_emit.shape), q_emit.tobytes()))
-                    out_entries.append((s_key, "F32", list(sc_emit.shape), sc_emit.tobytes()))
-                    shard_wm[w_key] = out_fname
-                    shard_wm[s_key] = out_fname
-                    shard_counts["trunk_hint8"] += 1
-                    out_bytes = q_emit.nbytes + sc_emit.nbytes
+                        codes, msc, sc, q_enc = yaqa_round_bank(
+                            rot_f32, sketch, bank, k, kind, group_size, lut, gptq_damp, yaqa_damp_out,
+                            bf16_scales, alphas, cd_iters, yaqa_row_block)
                 else:
-                    m_key = f"{stem}.mscales"
-                    out_entries.append((w_key, "U8", list(codes.shape), codes.tobytes()))
-                    out_entries.append((m_key, m_dtype_str, list(msc.shape), msc.tobytes()))
-                    shard_wm[w_key] = out_fname
-                    shard_wm[m_key] = out_fname
-                    out_bytes = codes.nbytes + msc.nbytes + sc.nbytes
-                    if mbi is not None:
-                        b_key = f"{stem}.mbiases"
-                        out_entries.append((b_key, "U32", list(mbi.shape), mbi.tobytes()))
-                        shard_wm[b_key] = out_fname
-                        out_bytes += mbi.nbytes
-                    out_entries.append((s_key, "F32", list(sc.shape), sc.tobytes()))
-                    shard_wm[s_key] = out_fname
-                    shard_counts["expert_hint4l" if kind.startswith("expert") else "trunk_hint4l"] += 1
+                    codes, msc, sc, q_enc = round_tensor(rot_f32, h_blocks, RoundForm(
+                        "hint4", stacked=stacked, group_size=group_size, lut=lut, passes=passes, alphas=alphas,
+                        bf16_outer=bf16_scales, damp=gptq_damp, cd_iters=cd_iters))
 
-            shard_report_tensors.append(
-                {
-                    "name": k,
-                    "kind": kind,
-                    "format": fmt,
-                    "shape": sh,
-                    "src_bytes": o1 - o0,
-                    "dst_bytes": out_bytes,
-                    "sqnr_db": round(sqnr, 3),
-                    "rel_l2": round(rel_l2, 6),
-                    "worst_row_rel_l2": round(worst_row, 6),
-                    "gptq": bool(h_blocks is not None and not use_yaqa),
-                    "hessian": h_rec if not use_yaqa else None,
-                    "rounding": (
-                        ("yaqa" if sketch.use == "yaqa" else "gptq") if (fmt.startswith("hint4l") and use_yaqa)
-                        else ("gptq" if h_blocks is not None else "rtn")
-                    ),
-                }
+            sqnr, rel_l2, worst_row = _verify_and_eval_hint4l(
+                rot_f32,
+                codes,
+                msc,
+                sc,
+                q_enc,
+                group_size,
+                lut,
+                kind == "expert_3d",
+                verify,
+                chunk_rows,
+                k,
+                mbi=mbi,
+                biases=biases,
             )
-        del mm
+
+            w_key = hint_spec.stored_weight_key(k)
+            stem = w_key[: -len(".weight")]
+            s_key = f"{stem}.scales"
+            if emit_as_hint8:
+                q_emit = np.ascontiguousarray(q_enc, dtype=np.int8)
+                sc_emit = (
+                    np.ascontiguousarray(sc.reshape(-1), dtype=np.float32)
+                    if (kind != "expert_3d" and sh[-1] == 256)
+                    else np.ascontiguousarray(sc, dtype=np.float32)
+                )
+                out_entries.append((w_key, "I8", list(q_emit.shape), q_emit.tobytes()))
+                out_entries.append((s_key, "F32", list(sc_emit.shape), sc_emit.tobytes()))
+                shard_wm[w_key] = out_fname
+                shard_wm[s_key] = out_fname
+                shard_counts["trunk_hint8"] += 1
+                out_bytes = q_emit.nbytes + sc_emit.nbytes
+            else:
+                m_key = f"{stem}.mscales"
+                out_entries.append((w_key, "U8", list(codes.shape), codes.tobytes()))
+                out_entries.append((m_key, m_dtype_str, list(msc.shape), msc.tobytes()))
+                shard_wm[w_key] = out_fname
+                shard_wm[m_key] = out_fname
+                out_bytes = codes.nbytes + msc.nbytes + sc.nbytes
+                if mbi is not None:
+                    b_key = f"{stem}.mbiases"
+                    out_entries.append((b_key, "U32", list(mbi.shape), mbi.tobytes()))
+                    shard_wm[b_key] = out_fname
+                    out_bytes += mbi.nbytes
+                out_entries.append((s_key, "F32", list(sc.shape), sc.tobytes()))
+                shard_wm[s_key] = out_fname
+                shard_counts["expert_hint4l" if kind.startswith("expert") else "trunk_hint4l"] += 1
+
+        shard_report_tensors.append(
+            {
+                "name": k,
+                "kind": kind,
+                "format": fmt,
+                "shape": sh,
+                "src_bytes": o1 - o0,
+                "dst_bytes": out_bytes,
+                "sqnr_db": round(sqnr, 3),
+                "rel_l2": round(rel_l2, 6),
+                "worst_row_rel_l2": round(worst_row, 6),
+                "gptq": bool(h_blocks is not None and not use_yaqa),
+                "hessian": h_rec if not use_yaqa else None,
+                "rounding": (
+                    ("yaqa" if sketch.use == "yaqa" else "gptq") if (fmt.startswith("hint4l") and use_yaqa)
+                    else ("gptq" if h_blocks is not None else "rtn")
+                ),
+            }
+        )
 
     write_safetensors(dst_file, out_entries)
     dsz = dst_file.stat().st_size
@@ -958,11 +953,7 @@ def read_rotated(src_root: Path, wm: Dict[str, str], k: str) -> np.ndarray:
     o0, o1 = meta["data_offsets"]
     if meta["dtype"] not in ("BF16", "F16", "F32"):
         raise RuntimeError(f"{k} is {meta['dtype']}: quantize from the 16-bit checkpoint")
-    with (src_root / wm[k]).open("rb") as fp:
-        mm = np.memmap(fp, dtype=np.uint8, mode="r")
-        out = rotated_f32(memoryview(mm)[base + o0 : base + o1], meta["dtype"], meta["shape"])
-        del mm
-    return out
+    return rotated_f32(read_range(src_root / wm[k], base + o0, o1 - o0), meta["dtype"], meta["shape"])
 
 
 def with_parser_defaults(args: argparse.Namespace) -> argparse.Namespace:
@@ -1147,6 +1138,7 @@ def save_group_codes(src: Path, store: Any, shapes: Dict[str, Tuple[int, int, in
             raise FileExistsError(f"{dst / (b + '.npz')}: never overwritten")
         t1 = time.perf_counter()
         store.check_bank(b, E_, N_, K_)
+        admit(tensor_bill((E_, N_, K_), K_, E_), f"yaqa group {gname} {b}")
         rot = read_rotated(src_root, wm, b)
         codes, msc, sc, q_enc = yaqa_round_bank(rot, store, b, b, "expert_3d", group_size, lut, gptq_damp,
                                                 qa.yaqa_damp_out, qa.bf16_scales, alphas, cd_iters, qa.yaqa_row_block)
@@ -1169,6 +1161,27 @@ def save_group_codes(src: Path, store: Any, shapes: Dict[str, Tuple[int, int, in
                      "gpu": True}},
         indent=1, default=str) + "\n")
     return saved
+
+
+def convert_peak_bytes(src_root: Path, shards: List[str], by_file: Dict[str, List[str]], st: Dict[str, Any]) -> int:
+    """convert's declared peak (formats/job_memory, the admission): the largest rounded tensor's working set
+    (tensor_bill: a full K x K Hessian assumed whenever the run has a Hessian source, per expert for a bank, as many
+    experts at once as pack_lut_moe_gpu rounds), plus the largest source shard (a shard's tensors are held until it is
+    written)."""
+    includes = [re.compile(p) for p in st["include"]] if st["include"] else None
+    excludes = [re.compile(p) for p in st["exclude"]] if st["exclude"] else None
+    has_h = st["hessians"] is not None or st["sketch_use"] is not None
+    peak = 0
+    for fname in shards:
+        hdr, _ = read_safetensors_header(src_root / fname)
+        for k in by_file[fname]:
+            sh = hdr[k]["shape"]
+            kind = classify_tensor(k, sh, st["include_vision"], includes, excludes)
+            if kind is None:
+                continue
+            at_once = min(sh[0], max(1, 32768 // max(sh[-2], 1))) if kind == "expert_3d" else 1
+            peak = max(peak, tensor_bill(sh, sh[-1] if has_h else None, at_once))
+    return peak + max((os.path.getsize(src_root / f) for f in shards), default=0)
 
 
 def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None) -> Dict[str, Any]:
@@ -1243,7 +1256,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         }
     npz_cache: Optional[Dict[str, np.ndarray]] = None
     if hessians is not None and hessians.is_file() and hessians.suffix == ".npz":
-        loaded = np.load(hessians)
+        loaded = np.load(io.BytesIO(read_file(hessians)))
         npz_cache = {k: loaded[k] for k in loaded.files}
 
     if st["dry_run"]:
@@ -1287,6 +1300,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
 
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
+    admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
     dst.mkdir(parents=True, exist_ok=True)
 
     new_wm: Dict[str, str] = {}

@@ -13,6 +13,10 @@ loops, as behaviour tests on the real code paths. Box only (MLX Metal), never on
               tensor.
   nocache     read_range (aligned and unaligned ranges), read_npy and sha256_file return the file's bytes and leave none
               of its pages in the page cache (mincore), on a file written with F_NOCACHE so it starts with none.
+  builders    convert (quantize_hint4l.py), splice_trunk.py build and quantize_ple_ngram.py convert on tiny fixtures
+              whose sources (safetensors shards, Hessians, the base pack) start with no cached pages: none of them is
+              in the page cache afterwards; and convert with 1 GiB available is refused by name before its --dst
+              exists.
   admit       admit refuses by name a declared peak that does not fit (peak + ADMIT_MARGIN > available, one byte over
               the edge) and a peak no box holds; at the edge it admits and sets MLX's memory limit to the peak.
 
@@ -237,6 +241,61 @@ def nocache(_rows):
     case("nocache", ok, f"resident pages before (file, npy) {before}, after {after}; bytes equal {out}")
 
 
+def builders(_rows):
+    import formats.job_memory as jm
+    import quantize_hint4l as qh
+    import quantize_ple_ngram as qp
+    import splice_trunk as sp
+    from tests import standard_recipe_test as srt
+    from tests.round_tensor_test import ngram_source
+
+    def renew(paths):
+        """Each file rewritten through F_NOCACHE (a new inode), so it starts with no cached pages."""
+        for f in paths:
+            tmp = f.with_name(f.name + ".nocache")
+            write_nocache(tmp, f.read_bytes())
+            os.replace(tmp, f)
+
+    def cached(paths):
+        return {f.name: resident_pages(f) for f in paths if resident_pages(f)}
+
+    res = {}
+    with tempfile.TemporaryDirectory(prefix="jm_builders_") as td:
+        root = Path(td)
+        src, h1 = srt.recipe_inputs(root)
+        srcs = sorted(src.glob("*.safetensors")) + sorted(h1.glob("*.np[yz]"))
+        renew(srcs)
+        res["convert sources cached before"] = cached(srcs)
+        res["convert rc"] = qh.main(["--src", str(src), "--dst", str(root / "pack"), "--hessians", str(h1)])
+        res["convert sources cached after"] = cached(srcs)
+        res["base rc"] = qh.main(["--src", str(src), "--dst", str(root / "base"), "--no-hessians",
+                                  "--expert-format", "raw"])
+        base = sorted((root / "base").glob("*.safetensors"))
+        renew(base + srcs)
+        res["splice rc"] = sp.main(["build", "--base", str(root / "base"), "--src", str(src), "--hessians", str(h1),
+                                    "--dst", str(root / "spliced")])
+        res["splice sources cached after"] = cached(base + srcs)
+        (root / "ng").mkdir()
+        nsrc, _ = ngram_source(root / "ng")
+        nfiles = sorted(nsrc.glob("*.safetensors"))
+        renew(nfiles)
+        res["ngram rc"] = qp.main(["convert", "--src", str(nsrc), "--out", str(root / "art"), "--format", "hint4l"])
+        res["ngram sources cached after"] = cached(nfiles)
+        jm.available_bytes = lambda: 1 << 30
+        try:
+            qh.main(["--src", str(src), "--dst", str(root / "refused"), "--hessians", str(h1)])
+            res["convert at 1 GiB refused"] = "not refused"
+        except MemoryError as e:
+            res["convert at 1 GiB refused"] = "Refused" in str(e) and str(e).startswith("convert")
+        res["refused dst absent"] = not (root / "refused").exists()
+    ok = res["convert sources cached before"] == {} and all(
+        res[k] == 0 for k in ("convert rc", "base rc", "splice rc", "ngram rc")) and all(
+        res[k] == {} for k in ("convert sources cached after", "splice sources cached after",
+                               "ngram sources cached after")) and res["convert at 1 GiB refused"] is True and \
+        res["refused dst absent"]
+    case("builders", ok, str(res))
+
+
 def admit(_rows):
     from formats.job_memory import ADMIT_MARGIN, admit as admit_job
     from formats.mlx_f32 import mx
@@ -255,7 +314,8 @@ def admit(_rows):
     case("admit", all(res.values()), str(res))
 
 
-CASES = {"head-sweep": head_sweep, "head": head, "cache": cache, "nocache": nocache, "admit": admit}
+CASES = {"head-sweep": head_sweep, "head": head, "cache": cache, "nocache": nocache, "builders": builders,
+         "admit": admit}
 
 
 def main(argv):

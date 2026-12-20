@@ -66,6 +66,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_tables  # noqa: E402
 from formats.common import bf16_round  # noqa: E402
 from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
+from formats.job_memory import admit, read_range, read_safetensors_header, sha256_file, tensor_bill  # noqa: E402
 
 ROW = 128
 GROUP = 16
@@ -162,9 +163,7 @@ def fmt_of(key: str) -> Fmt:
 
 
 def read_header(path: Path) -> Tuple[Dict, int]:
-    with path.open("rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        return json.loads(f.read(n)), 8 + n
+    return read_safetensors_header(path)  # no page cache (formats/job_memory)
 
 
 def write_safetensors(path: Path, entries: List[Tuple[str, str, List[int], bytes]]) -> None:
@@ -257,13 +256,10 @@ class Source:
         self.shard_rows = np.array(rows, dtype=np.int64)
         self.first = np.concatenate([[0], np.cumsum(self.shard_rows)]).astype(np.int64)
         self.rows = int(self.first[-1])
-        self._mm: Dict[int, np.ndarray] = {}
-
     def shard(self, i: int) -> np.ndarray:
-        if i not in self._mm:
-            self._mm[i] = np.memmap(self.src / self.files[i], dtype=np.uint16, mode="r", offset=self.offs[i],
-                                    shape=(int(self.shard_rows[i]), ROW))
-        return self._mm[i]
+        """Shard i's BF16 bits [rows, 128], read whole with no page cache (formats/job_memory); not kept."""
+        n = int(self.shard_rows[i])
+        return np.frombuffer(read_range(self.src / self.files[i], self.offs[i], n * ROW * 2), dtype=np.uint16).reshape(n, ROW)
 
     def gather(self, row_ids: np.ndarray) -> np.ndarray:
         """BF16 bits [N, 128] of the given global row ids."""
@@ -279,9 +275,7 @@ class Source:
         hdr, base = read_header(self.src / fname)
         t = hdr[name]
         o0, o1 = t["data_offsets"]
-        with (self.src / fname).open("rb") as f:
-            f.seek(base + o0)
-            raw = f.read(o1 - o0)
+        raw = read_range(self.src / fname, base + o0, o1 - o0)
         dt = {"BF16": np.uint16, "F32": np.float32, "I64": np.int64, "I32": np.int32}[t["dtype"]]
         a = np.frombuffer(raw, dtype=dt).reshape(t["shape"])
         return bf16_bits_to_f32(a) if t["dtype"] == "BF16" else a.copy()
@@ -580,6 +574,7 @@ def _layout(src: Source, fmt: Fmt) -> Tuple[Dict[str, str], Dict[str, List[Tuple
 
 def cmd_convert(args) -> int:
     src = Source(args.src)
+    admit(tensor_bill((CHUNK, ROW), ROW) + 3 * int(src.shard_rows.max()) * ROW * 2, f"ple n-gram convert {args.out}")
     cfg = json.loads((args.src / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
     n_heads = (int(tc["ngram_size"]) - 1) * int(tc["heads_per_ngram"])
@@ -617,11 +612,7 @@ def cmd_convert(args) -> int:
     all_stats = {i: json.loads((work / f"shard_{i:04d}.done").read_text()) for i in range(n_sh)}
     file_sha: Dict[str, str] = {}
     for fname in files:
-        h = hashlib.sha256()
-        with (out / fname).open("rb") as f:
-            for blk in iter(lambda: f.read(1 << 24), b""):
-                h.update(blk)
-        file_sha[fname] = h.hexdigest()
+        file_sha[fname] = sha256_file(out / fname)
         print(f"[convert] {fname} sha256 {file_sha[fname][:16]}", flush=True)
     obj_q = sum(s["obj_q"] for s in all_stats.values())
     obj_w = sum(s["obj_w"] for s in all_stats.values())
