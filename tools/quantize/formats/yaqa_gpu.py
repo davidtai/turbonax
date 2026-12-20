@@ -8,10 +8,11 @@ The steps are the CPU rounder's (`pack_lut_yaqa`), with the GPU pieces of gpu_lu
   the whole bank is that GPTQ (`pack_lut_moe_gpu`).
 - Output side: `yaqa.output_factor`'s step per expert on the GPU (`_output_factor_gpu`: order, damping, the reversed
   Cholesky factor Cu and its inverse, H_rr and inv(H_rr) per row block); the row blocks then run for all experts at
-  once: target W_r + Cu_rr^-T Cu[:r, r]^T D_:r (batched matmuls), sweep, D_r = W_r - W_hat_r.
+  once: target W_r + Cu_rr^-T Cu[:r, r]^T D_:r (batched matmuls, as Cu[:, r]^T D while D's rows from r on are still
+  zero), sweep, D_r = W_r - W_hat_r.
 - Refinement: per row block, the shifted target W_r + H_rr^-1 sum_{a != r} H_ra D_a, one CD round (or the scale
   refit alone) on the GPU, kept per expert only where the two-sided loss falls. The off-block sum comes from one
-  function, offblock_coupling, in residual form on both routes: the exact H_O's two off-block slabs, or with H_O in
+  function, offblock_coupling, in residual form on both routes: the exact H_O's rows r against D with rows r zeroed, or with H_O in
   the store's form (rank-r eigenpairs and a flat tail) Up_r (lam - tail) (U^T D - Up_r^T D_r), with U^T D kept up to
   date (E N r K per round instead of E N^2 K).
 
@@ -50,7 +51,7 @@ def offblock_coupling(D, r0: int, r1: int, matmul, H=None, lowrank=None):
     """THE output-side shift's residual, the one function both GPU routes use: for rows
     r0:r1 of every expert, sum_{a != r} H_ra D_a, in residual form, never as (H D)_r - H_rr D_r (two large terms
     whose f32 difference inv(H_rr) amplifies).
-    Exact route, H [E, N, N] (ordered, damped): H[:, r, :r0] D[:, :r0] + H[:, r, r1:] D[:, r1:].
+    Exact route, H [E, N, N] (ordered, damped): H[:, r, :] times D with rows r0:r1 zeroed.
     Rank route, lowrank = (Up [E, N, r], coef [E, r, 1], UtD [E, r, K]) with H = Up coef Up^T + s I: the s I part has
     no off-block term, and the rest is Up_r coef (U^T D - Up_r^T D_r), a difference in the r coefficients only.
     D [E, N, K]; matmul = mx.matmul or np.matmul (so the CPU tests run the same function)."""
@@ -58,16 +59,14 @@ def offblock_coupling(D, r0: int, r1: int, matmul, H=None, lowrank=None):
         Up, coef, UtD = lowrank
         Upr = Up[:, r0:r1]
         return matmul(Upr, coef * (UtD - matmul(Upr.transpose(0, 2, 1), D[:, r0:r1])))
-    N = H.shape[-1]
-    out = None
-    if r0 > 0:
-        out = matmul(H[:, r0:r1, :r0], D[:, :r0])
-    if r1 < N:
-        t = matmul(H[:, r0:r1, r1:], D[:, r1:])
-        out = t if out is None else out + t
-    if out is None:  # one block: nothing off it
-        out = 0.0 * D[:, r0:r1]
-    return out
+    # D with rows r0:r1 zeroed: H[:, r] times it is the off-block sum term by term (the zeroed rows add exact zeros),
+    # and every buffer is [E, N, K] or [E, g, K] whatever r0 is (two slabs that grow and shrink block by block left
+    # MLX's cache a new size each time: the m2 panic's pattern, job_memory)
+    keep = np.ones((1, D.shape[1], 1), dtype=np.float32)
+    keep[:, r0:r1] = 0.0
+    if not isinstance(D, np.ndarray):
+        keep = mx.array(keep)
+    return matmul(H[:, r0:r1, :], D * keep)
 
 
 def _deq(q, sc, E: int, g: int, K: int):
@@ -205,8 +204,10 @@ def pack_lut_moe_yaqa_gpu(
         g = r1 - r0
         T = W[:, r0:r1]
         if r0 > 0:
-            T = T + mx.matmul(Minv_t[bi], mx.matmul(Cu[:, :r0, r0:r1].transpose(0, 2, 1), D[:, :r0]))
-        tick("sweep: feedback matmuls", [T], 2.0 * E * g * r0 * K + 2.0 * E * g * g * K if r0 > 0 else 0.0)
+            # D's rows r0.. are still zero here, so all of Cu's column block against all of D is the sum over the
+            # rows before r0, in buffers of one size for every block (no slab that grows with r0: job_memory)
+            T = T + mx.matmul(Minv_t[bi], mx.matmul(Cu[:, :, r0:r1].transpose(0, 2, 1), D))
+        tick("sweep: feedback matmuls", [T], 2.0 * E * g * N * K + 2.0 * E * g * g * K if r0 > 0 else 0.0)
         sc, idx, m, q = gpu_gptq_sweep(T.reshape(E * g, K), fac, lut_i8, group_size, 256, alphas, bf16_outer)
         D[:, r0:r1] = W[:, r0:r1] - _deq(q, sc, E, g, K)
         mx.eval(D, sc, idx, m, q)

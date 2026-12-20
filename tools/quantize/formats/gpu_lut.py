@@ -8,6 +8,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from .mlx_f32 import check_f32_matmul, mx  # MLX with MLX_ENABLE_TF32=0: f32 matmuls are f32, not TF32
+from .job_memory import after_tensor, configure_mlx
 
 from .block_lm16 import LM16_SIGMA_SCALE
 from .block_lut import (
@@ -293,44 +294,62 @@ def finish_gram_gpu(sums: list, ntok: int, K: int):
 HINT8_GPTQ_GPU_ROWS = 1 << 18  # rows per GPU pass of gptq_hint8_rows_gpu (the head: 262,144 x 5,632 f32 = 5.9 GB)
 
 
-def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk: int = HINT8_GPTQ_CHUNK):
-    """block_lut._ldlq_int8_sweep on MLX Metal, transposed: Wp [n, rows] f32 holds the targets in processing order (row
-    p of Wp is processing position p), R [n, n] the float64 factor (cast to f32 here), blk [n] each position's 256-block,
-    s_t / inv_t [K // 256, rows] the F scales and their inverses. Each position rounds as the F quantizer does,
+HINT8_SWEEP_OUTER = 256  # positions per outer block of the HINT8 sweep (its buffers are this size, whatever n is)
+
+
+def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk: int = HINT8_GPTQ_CHUNK,
+                          outer: int = HINT8_SWEEP_OUTER):
+    """The reference's _ldlq_int8_sweep on MLX Metal, transposed: Wp [n, rows] f32 holds the targets in processing
+    order (row p of Wp is processing position p), R [n, n] the factor (f32), blk [n] each position's 256-block, s_t /
+    inv_t [K // 256, rows] the F scales and their inverses. Each position rounds as the F quantizer does,
     q = clip(rint(f32(w) x inv[block]), -127, 127), and err = (w - q x s) / R[p, p] goes to the rest of its chunk position
-    by position and to the later chunks in one f32 matmul (addmm, MLX_ENABLE_TF32=0). Returns the codes [n, rows] int8
-    in processing order (an MLX array)."""
+    by position, to the later chunks of its outer block in one f32 matmul each (addmm, MLX_ENABLE_TF32=0), and to each
+    later outer block when that block starts (left-looking: one [outer, rows] update per earlier block). Every buffer
+    is [outer, rows] or smaller and the same sizes recur in every outer block, so MLX's cache reuses them: a shrinking
+    buffer per chunk (the form before) left a new size each time and held about 965 GiB of freed buffers on a
+    262,144-row head (the m2 panic, 2026-12-20). Returns the codes [n, rows] int8 in processing order (an MLX array)."""
     n = Wp.shape[0]
     Rf = R.astype(mx.float32) if isinstance(R, mx.array) else mx.array(np.asarray(R, dtype=np.float32))
     lo, hi = mx.array(-127.0, dtype=mx.float32), mx.array(127.0, dtype=mx.float32)
     later = mx.array(np.triu(np.ones((chunk, chunk), dtype=np.float32), 1))  # later[j, i] = 1 for i > j
-    rem = Wp
+    done = []  # (o0, o1, the errors [o1 - o0, rows]) of the outer blocks already rounded
     q_chunks = []
-    for c0 in range(0, n, chunk):
-        c1 = min(n, c0 + chunk)
-        m = c1 - c0
-        cur = rem[:m]
-        rest = rem[m:]
-        qs, errs = [], []
-        for j in range(m):
-            p = c0 + j
-            b = int(blk[p])
-            w = cur[j]
-            qf = mx.clip(mx.round(w * inv_t[b]), lo, hi)
-            qs.append(qf.astype(mx.int8))
-            e = (w - qf * s_t[b]) / Rf[p, p]
-            errs.append(e)
-            if j + 1 < m:
-                # positions j+1.. of the chunk take e x R[p, p+1:c1]; the mask keeps positions <= j exactly as they are
-                coef = Rf[p, c0:c1] * later[j, :m]
-                cur = cur - coef[:, None] * e[None, :]
-        q_chunks.append(mx.stack(qs))
-        if c1 < n:
-            rest = mx.addmm(rest, mx.transpose(Rf[c0:c1, c1:]), mx.stack(errs), alpha=-1.0, beta=1.0)
-            mx.eval(rest, q_chunks[-1])
-        else:
-            mx.eval(q_chunks[-1])
-        rem = rest
+    for o0 in range(0, n, outer):
+        o1 = min(n, o0 + outer)
+        rem = Wp[o0:o1]
+        for p0, p1, e_blk in done:
+            rem = mx.addmm(rem, mx.transpose(Rf[p0:p1, o0:o1]), e_blk, alpha=-1.0, beta=1.0)
+        mx.eval(rem)
+        block_errs = []
+        for c0 in range(o0, o1, chunk):
+            c1 = min(o1, c0 + chunk)
+            m = c1 - c0
+            cur = rem[:m]
+            rest = rem[m:]
+            qs, errs = [], []
+            for j in range(m):
+                p = c0 + j
+                b = int(blk[p])
+                w = cur[j]
+                qf = mx.clip(mx.round(w * inv_t[b]), lo, hi)
+                qs.append(qf.astype(mx.int8))
+                e = (w - qf * s_t[b]) / Rf[p, p]
+                errs.append(e)
+                if j + 1 < m:
+                    # positions j+1.. of the chunk take e x R[p, p+1:c1]; the mask keeps positions <= j as they are
+                    coef = Rf[p, c0:c1] * later[j, :m]
+                    cur = cur - coef[:, None] * e[None, :]
+            e_c = mx.stack(errs)
+            q_chunks.append(mx.stack(qs))
+            block_errs.append(e_c)
+            if c1 < o1:
+                rest = mx.addmm(rest, mx.transpose(Rf[c0:c1, c1:o1]), e_c, alpha=-1.0, beta=1.0)
+                mx.eval(rest, q_chunks[-1], e_c)
+            else:
+                mx.eval(q_chunks[-1], e_c)
+            rem = rest
+        done.append((o0, o1, mx.concatenate(block_errs, axis=0)))
+        mx.eval(done[-1][2])
     return mx.concatenate(q_chunks, axis=0)
 
 
@@ -1386,14 +1405,20 @@ def gpu_gptq_sweep(
         )
     else:
         R = fac["r"]
-        T = wp.reshape(E, rpe, K)
+        W3 = wp.reshape(E, rpe, K)
         kern = _get_ldlq_sweep_kernel(True)
         prm = _kernel_params(rows, 1, rpe, n_blk)
-        parts = []
+        parts, errs = [], []
         for c in range(n_blk):
             c0, c1 = c * outer_blk, (c + 1) * outer_blk
+            # GPTQ's lazy batch, left-looking: chunk c's targets take each earlier chunk's errors through R in one
+            # f32 matmul each, every buffer [rows, 256] (a shrinking trailing buffer per chunk left MLX's cache a new
+            # size each time: the m2 panic's pattern)
+            t_c = W3[:, :, c0:c1]
+            for j, e_j in enumerate(errs):
+                t_c = t_c - mx.matmul(e_j, R[:, j * outer_blk:(j + 1) * outer_blk, c0:c1])
             idx_c, m_c, q_c, err_c = kern(
-                inputs=[T[:, :, :outer_blk].reshape(rows, outer_blk), scales_mx, R[:, c0:c1, c0:c1],
+                inputs=[t_c.reshape(rows, outer_blk), scales_mx, R[:, c0:c1, c0:c1],
                         fac["obs_w"][:, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub], lut_f_mx, lut_i8_mx, prm],
                 template=tmpl,
                 output_shapes=[(rows, outer_blk), (rows, n_sub), (rows, outer_blk), (rows, outer_blk)],
@@ -1401,10 +1426,8 @@ def gpu_gptq_sweep(
                 grid=(32, grid_y, E),
                 threadgroup=(32, 8, 1),
             )
-            if c1 < K:
-                # GPTQ's lazy batch: the chunk's errors reach every later column in one f32 matmul
-                T = T[:, :, outer_blk:] - mx.matmul(err_c.reshape(E, rpe, outer_blk), R[:, c0:c1, c1:])
-            mx.eval(T, idx_c, m_c, q_c)
+            errs.append(err_c.reshape(E, rpe, outer_blk))
+            mx.eval(idx_c, m_c, q_c, err_c)
             parts.append((idx_c, m_c, q_c))
         idx_p = mx.concatenate([p[0] for p in parts], axis=1)
         m_p = mx.concatenate([p[1] for p in parts], axis=1)
@@ -1431,14 +1454,17 @@ def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, group_siz
             threadgroup=(32, 8, 1),
         )
     Hp = fac["hp"]
-    Rr = rp.reshape(E, rpe, K)
+    R3 = rp.reshape(E, rpe, K)
     kern = _get_cd_kernel(True)
     prm = _kernel_params(rows, 1, rpe, n_blk)
-    parts = []
+    parts, dws = [], []
     for c in range(n_blk):
         c0, c1 = c * ob, (c + 1) * ob
+        r_c = R3[:, :, c0:c1]  # left-looking: each earlier chunk's change of W_hat through H, fixed [rows, 256] buffers
+        for j, dw_j in enumerate(dws):
+            r_c = r_c - mx.matmul(dw_j, Hp[:, j * ob:(j + 1) * ob, c0:c1])
         idx_c, m_c, q_c, dw_c = kern(
-            inputs=[idx_p[:, c0:c1], m_p[:, c * n_sub:(c + 1) * n_sub], q_p[:, c0:c1], Rr[:, :, :ob].reshape(rows, ob),
+            inputs=[idx_p[:, c0:c1], m_p[:, c * n_sub:(c + 1) * n_sub], q_p[:, c0:c1], r_c.reshape(rows, ob),
                     scales_mx, Hp[:, c0:c1, c0:c1], fac["grp_blk"][:, c * n_sub:(c + 1) * n_sub], lut_f_mx, lut_i8_mx, prm],
             template=tmpl,
             output_shapes=[(rows, ob), (rows, n_sub), (rows, ob), (rows, ob)],
@@ -1446,9 +1472,8 @@ def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, group_siz
             grid=(32, grid_y, E),
             threadgroup=(32, 8, 1),
         )
-        if c1 < K:
-            Rr = Rr[:, :, ob:] - mx.matmul(dw_c.reshape(E, rpe, ob), Hp[:, c0:c1, c1:])
-        mx.eval(Rr, idx_c, m_c, q_c)
+        dws.append(dw_c.reshape(E, rpe, ob))
+        mx.eval(idx_c, m_c, q_c, dw_c)
         parts.append((idx_c, m_c, q_c))
     return tuple(mx.concatenate([p[i] for p in parts], axis=1) for i in range(3))
 
@@ -2083,4 +2108,8 @@ def round_tensor(rot: np.ndarray, h, form: RoundForm):
                                   f"{'banks' if form.stacked else '2-D tensors'} with {hf} Hessians. Refused: nothing "
                                   "rounds on the CPU")
     _require_gpu()
-    return fn(rot, h, form)
+    configure_mlx()
+    try:
+        return fn(rot, h, form)
+    finally:
+        after_tensor()  # MLX's freed buffers back after every tensor (job_memory, the memory owner)
