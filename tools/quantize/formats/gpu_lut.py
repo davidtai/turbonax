@@ -570,7 +570,7 @@ def _get_cd_kernel(write_dw: bool):
         {dw_save}
     }}
 
-    threadgroup float sh_dw[8][32];
+    threadgroup float sh_dw[8][OUTER_BLK];  // per table slot, its candidate's change of W_hat over the group
     threadgroup float sh_r[8][32];
 
     for (uint sb = 0; sb < N_SUB; ++sb) {{
@@ -588,53 +588,73 @@ def _get_cd_kernel(write_dw: bool):
         }}
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
+        // The table-row check on all 32 lanes: lane = table slot x LANES_PER_SB + segment computes the loss change of
+        // its table for its segment of the group (the group's values shuffled from lane owner_start + seg), summed as
+        // the group's own lanes would; then the rows are scanned in order with the threshold rule, so the choice is the
+        // one a scan on the group's lanes alone makes.
+        constexpr uint TPP = 32 / LANES_PER_SB;
+        uint seg = lane % LANES_PER_SB;
+        uint tslot = lane / LANES_PER_SB;
+        uint src_lane = owner_start + seg;
+        float g_init[W_PER_LANE];
+        float g_r[W_PER_LANE];
+        float g_hd[W_PER_LANE];
+        for (uint u = 0; u < W_PER_LANE; ++u) {{
+            g_init[u] = simd_shuffle(in_sb ? w_init[u] : 0.0f, src_lane);
+            g_r[u] = simd_shuffle(r_vec[u], src_lane);
+            g_hd[u] = simd_shuffle(h_diag_l[u], src_lane);
+        }}
+        float gsg = simd_shuffle(sg, owner_start);
+        float ginv = simd_shuffle(inv_sg, owner_start);
         uchar orig_m = simd_broadcast(cur_sb_m, owner_start);
         uint best_m_local = orig_m;
         float best_dl = 0.0f;
         uchar cand_idx[W_PER_LANE];
-        uchar cand_m_idx[W_PER_LANE];
         for (uint u = 0; u < W_PER_LANE; ++u) cand_idx[u] = c_idx[u];
+        uint my_seg = lane - owner_start;  // meaningful on the group's lanes
 
-        for (uint m = 0; m < N_LUT; ++m) {{
-            uint lut_off = m * 16u;
-            if (in_sb) {{
-                uint local_off = (lane - owner_start) * W_PER_LANE;
-                for (uint u = 0; u < W_PER_LANE; ++u) {{
-                    float wt_n = (w_init[u] + r_vec[u] / h_diag_l[u]) * inv_sg;
-                    int bc = 0;
-                    float bd = metal::abs(wt_n - lut_f[lut_off]);
-                    for (int cc = 1; cc < 16; ++cc) {{
-                        float d = metal::abs(wt_n - lut_f[lut_off + cc]);
-                        if (d < bd) {{ bd = d; bc = cc; }}
-                    }}
-                    cand_m_idx[u] = uchar(bc);
-                    float w_m = lut_f[lut_off + bc] * sg;
-                    sh_dw[sg_id][local_off + u] = w_m - w_init[u];
+        for (uint m0 = 0; m0 < N_LUT; m0 += TPP) {{
+            uint m = m0 + tslot;
+            uchar cand_m_idx[W_PER_LANE];
+            uint lut_off = (m < N_LUT ? m : 0u) * 16u;
+            for (uint u = 0; u < W_PER_LANE; ++u) {{
+                float wt_n = (g_init[u] + g_r[u] / g_hd[u]) * ginv;
+                int bc = 0;
+                float bd = metal::abs(wt_n - lut_f[lut_off]);
+                for (int cc = 1; cc < 16; ++cc) {{
+                    float d = metal::abs(wt_n - lut_f[lut_off + cc]);
+                    if (d < bd) {{ bd = d; bc = cc; }}
                 }}
+                cand_m_idx[u] = uchar(bc);
+                float w_m = lut_f[lut_off + bc] * gsg;
+                sh_dw[sg_id][tslot * GROUP_SIZE + seg * W_PER_LANE + u] = w_m - g_init[u];
             }}
             simdgroup_barrier(mem_flags::mem_threadgroup);
             float dl_lane = 0.0f;
-            if (in_sb) {{
-                uint local_off = (lane - owner_start) * W_PER_LANE;
-                for (uint u = 0; u < W_PER_LANE; ++u) {{
-                    uint j_loc = local_off + u;
-                    uint j_abs = c0 + j_loc;
-                    float hc_dw = 0.0f;
-                    uint h_col_base = h_base_2d + j_abs * OUTER_BLK + c0;
-                    for (uint k = 0; k < GROUP_SIZE; ++k) {{
-                        hc_dw += sh_dw[sg_id][k] * H_work[h_col_base + k];
-                    }}
-                    float dw_u = sh_dw[sg_id][j_loc];
-                    dl_lane += dw_u * hc_dw - 2.0f * sh_r[sg_id][j_loc] * dw_u;
+            for (uint u = 0; u < W_PER_LANE; ++u) {{
+                uint j_loc = seg * W_PER_LANE + u;
+                uint j_abs = c0 + j_loc;
+                float hc_dw = 0.0f;
+                uint h_col_base = h_base_2d + j_abs * OUTER_BLK + c0;
+                for (uint k = 0; k < GROUP_SIZE; ++k) {{
+                    hc_dw += sh_dw[sg_id][tslot * GROUP_SIZE + k] * H_work[h_col_base + k];
                 }}
+                float dw_u = sh_dw[sg_id][tslot * GROUP_SIZE + j_loc];
+                dl_lane += dw_u * hc_dw - 2.0f * sh_r[sg_id][j_loc] * dw_u;
             }}
             if (LANES_PER_SB >= 2) dl_lane += simd_shuffle_xor(dl_lane, 1);
             if (LANES_PER_SB >= 4) dl_lane += simd_shuffle_xor(dl_lane, 2);
             if (LANES_PER_SB >= 8) dl_lane += simd_shuffle_xor(dl_lane, 4);
-            if (in_sb && dl_lane < best_dl - 1e-12f) {{
-                best_dl = dl_lane;
-                best_m_local = m;
-                for (uint u = 0; u < W_PER_LANE; ++u) cand_idx[u] = cand_m_idx[u];
+            for (uint t = 0; t < TPP; ++t) {{
+                float dl_t = simd_shuffle(dl_lane, t * LANES_PER_SB);
+                if (m0 + t < N_LUT && dl_t < best_dl - 1e-12f) {{
+                    best_dl = dl_t;
+                    best_m_local = m0 + t;
+                    for (uint u = 0; u < W_PER_LANE; ++u) {{
+                        uchar ci = uchar(simd_shuffle(uint(cand_m_idx[u]), t * LANES_PER_SB + (in_sb ? my_seg : 0u)));
+                        if (in_sb) cand_idx[u] = ci;
+                    }}
+                }}
             }}
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }}
