@@ -266,7 +266,14 @@ def gptq_hint8_rows_gpu(
             cols = np.asarray(cols)
             Wp = mx.contiguous(mx.transpose(mx.take(Wm, mx.array(cols.astype(np.int32)), axis=1)))
             qp = _hint8_gptq_sweep_gpu(Wp, R, cols // 256, s_t, inv_t)
-            q[r0:r1, cols] = np.array(mx.transpose(qp))
+            lo = int(cols.min())
+            if np.array_equal(np.sort(cols), np.arange(lo, lo + cols.size)):
+                # back to the original column order on the GPU (cols covers columns lo .. lo + n - 1)
+                back = mx.take(qp, mx.array(np.argsort(cols).astype(np.int32)), axis=0)
+                q[r0:r1, lo:lo + cols.size] = np.array(mx.contiguous(mx.transpose(back)))
+                del back
+            else:
+                q[r0:r1, cols] = np.array(mx.contiguous(mx.transpose(qp)))
             del Wp, qp
         del Wm, s_t, inv_t
         mx.clear_cache()
