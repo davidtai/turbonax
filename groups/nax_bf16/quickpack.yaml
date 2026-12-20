@@ -1,0 +1,14 @@
+package:
+  name: turbonax-nax-bf16
+  version: 0.2.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Generic Standard BF16 NAX composable kernel group (dense BM=64, narrow BM=16 decode, MoE grouped-GEMM + scatter, swappable BF16/MLX-affine/FP8-Block128/GGUF/MXFP4 loaders)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal

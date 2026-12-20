@@ -1,0 +1,25 @@
+package:
+  name: turbonax
+  version: 0.2.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "TurboNAX v2 — Composable Apple Metal 4.0 NAX kernel groups and DAG fusions over Quicksilver (zero MLX, CBC memory ready)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build test
+  gpu-test: zig build gpu-test
+  gpu-bench: zig build gpu-bench
+
+dependencies:
+  quicksilver:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    version: "^0.1.0"

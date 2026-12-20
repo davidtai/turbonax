@@ -1,0 +1,14 @@
+package:
+  name: turbonax-qwen4
+  version: 0.2.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Qwen4 model-specific composable kernel group with mirrored shared/, bf16/, and int8/ splits (GDN chunked recurrence, 4-stream hyper-connections, per-layer embedding, H256/LM-head epilogues)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal

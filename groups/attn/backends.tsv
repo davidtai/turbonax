@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for `packages/groups/attn/` (Metal 4.0 NAX).
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/bf16/nax_attention.qkh.hpp	metal	precise
+kernels/bf16/lane_attn.qkh.hpp	metal	precise
+kernels/bf16/qsa.qkh.hpp	metal	precise
+kernels/int8/nax_attention_q8.qkh.hpp	metal	precise
+kernels/int8/int8_attn.qkh.hpp	metal	precise

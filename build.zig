@@ -1,159 +1,312 @@
-//! TurboNAX as a package. Its module (src/root.zig) imports `std` and one module the consumer supplies,
-//! `sdk`: a namespace with `mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares them, with `check`
-//! and `getShape`) and `mlx_device` (`naxAvailable()`). mlx-serve's plugin kit root has both. The package
-//! exports no module (it would have no `sdk`); the consumer creates it over its own:
+// SPDX-License-Identifier: Apache-2.0
+//! TurboNAX v2 — Pure Quicksilver Composable Kernel Groups & Zero-Overhead DAG Fusions.
 //!
-//!     const dep = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
-//!     const nax = b.createModule(.{ .root_source_file = dep.path("src/root.zig"), .target = target, .optimize = optimize,
-//!         .imports = &.{.{ .name = "sdk", .module = kit_root }} });
-//!     consumer.addImport("turbonax", nax);
+//! Zero MLX dependency. Zero `mlx_serve_kit`. Built directly on Quicksilver's runtime,
+//! CBC `op_contract`, `quickformats`, and `quickgroup_fusion` DAG compiler.
 //!
-//! `zig build test` runs the MLX-free tests (src/tune.zig, src/host.zig, src/digests.zig, src/pack/ by
-//! src/pack_test.zig, src/w8a8/w8a8_block_f64.zig, src/w8a8/hint8_gemv_f64.zig), which need no `sdk`.
+//! Organized generic-first with strict Standard BF16 vs. Fast 8-bit separation:
+//! - `turbonax_nax_bf16` (`groups/nax_bf16/`): 27 Standard BF16 NAX composable graphs
+//! - `turbonax_nax_int8` (`groups/nax_int8/`): 26 Fast 8-bit NAX composable graphs
+//! - `turbonax_attn` (`groups/attn/`): 17 generic attention graphs (13 BF16 + 4 INT8)
+//! - `turbonax_qwen4` (`groups/qwen4/`): 7 Qwen4 model graphs (`shared/bf16/int8`)
+//! - `turbonax_ds41` (`groups/ds41/`): 8 DS4.1 model graphs (`shared/bf16/int8`)
 //!
-//! The GPU suite (src/tests.zig, every test named `gpu-nax: ...`) builds over the mlx-serve plugin kit pinned in
-//! build.zig.zon (`mlx_serve_kit`, lazy: only `-Dsuite` fetches it), whose own `kitModule` makes the graph:
-//!
-//!     zig build suite-check -Dsuite                   compile the suite, no binary, no MLX (the PR gate)
-//!     zig build suite -Dsuite -Dmlx-lib=<dir>          run it on a NAX GPU, linking libmlx and libmlxc from <dir>
-//!
-//! `suite` refuses an MLX build whose stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc`
-//! or `patch`. `-Dsuite-filter=<text>` keeps only the tests whose names hold <text> (both steps). A change that uses a
-//! new `sdk` member moves the pin, in the same change, to a kit that has it.
+//! Steps:
+//! - `zig build test`: host unit tests (all 85 comptime DAGs, CBC contracts, 4 f64 oracles, pack, tune)
+//! - `zig build gpu-test`: live Apple10 M5 Max GPU `f64` parity tests (`-Dfilter=<text>`)
+//! - `zig build gpu-bench`: warmed-up paired interleaved A/B GPU speed tests (`-Dfilter=<text>`)
+
 const std = @import("std");
+
+const all_kernel_units = [_][]const u8{
+    // Generic Standard BF16 NAX
+    "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_formats_loaders.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_fp8_block128_loader.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp",
+    // Generic Fast 8-bit NAX
+    "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_mxfp4_loader.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_q80_loader.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
+    // Generic Attention (BF16 vs. INT8)
+    "groups/attn/kernels/bf16/nax_attention.qkh.hpp",
+    "groups/attn/kernels/bf16/lane_attn.qkh.hpp",
+    "groups/attn/kernels/bf16/qsa.qkh.hpp",
+    "groups/attn/kernels/int8/nax_attention_q8.qkh.hpp",
+    "groups/attn/kernels/int8/int8_attn.qkh.hpp",
+    // Model-Specific: Qwen4 (shared / bf16 / int8)
+    "groups/qwen4/kernels/shared/gdn_chunk.qkh.hpp",
+    "groups/qwen4/kernels/shared/hc.qkh.hpp",
+    "groups/qwen4/kernels/shared/ple.qkh.hpp",
+    "groups/qwen4/kernels/bf16/qwen4_bf16_epilogues.qkh.hpp",
+    "groups/qwen4/kernels/int8/qwen4_int8_epilogues.qkh.hpp",
+    // Model-Specific: DS4.1 (shared / bf16 / int8)
+    "groups/ds41/kernels/shared/sinkhorn_hc4.qkh.hpp",
+    "groups/ds41/kernels/shared/engram.qkh.hpp",
+    "groups/ds41/kernels/shared/dsa_index.qkh.hpp",
+    "groups/ds41/kernels/bf16/ds41_bf16_mla.qkh.hpp",
+    "groups/ds41/kernels/int8/ds41_int8_hooks.qkh.hpp",
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, dispatch flags, the kernel digests, the hint8-rf pack, the int8 formats' oracle, the HINT8 GEMV's float64 reference)");
-    for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
-        // The pack's files go through libc's stdio.
-        const libc = std.mem.eql(u8, name, "pack_test");
-        const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
-        const run = b.addRunArtifact(t);
-        // The digests test walks src/ from the package root; the pack writer's test writes under .zig-cache/ there.
-        run.setCwd(b.path("."));
-        step.dependOn(&run.step);
-    }
-    // The int8 formats' host oracle and the HINT8 GEMV's float64 reference: MLX-free, their synthetic float64 tests.
-    for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64" }) |name| {
-        const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/w8a8/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
-        step.dependOn(&b.addRunArtifact(t).step);
-    }
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "Pass through to Quicksilver's AOT Metal shader precompiler (default: false for JIT/fast local dev, true on CI with Metal toolchain)",
+    ) orelse false;
+    const only = b.option([]const u8, "filter", "Run only tests whose names contain this text");
+    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
 
-    const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
-    const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
-    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite steps") orelse false;
-    const opts: SuiteOptions = .{
+    const qs_dep = b.dependency("quicksilver", .{
         .target = target,
         .optimize = optimize,
-        .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
-    };
-    const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
-    const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
-    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
-    if (!fetch) {
-        const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
-        suite_step.dependOn(&fail.step);
-        check_step.dependOn(&fail.step);
-        return;
-    }
-    // Never installed or run, so the compile emits no binary and links nothing.
-    const check_root = suiteOf(b, b, opts) orelse return;
-    check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
-
-    const lib = mlx_lib orelse {
-        suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
-        return;
-    };
-    const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
-    if (mlxStampRefusal(b, kit, lib)) |why| {
-        suite_step.dependOn(&b.addFail(why).step);
-        return;
-    }
-    const root = suiteOf(b, b, opts) orelse return;
-    root.addLibraryPath(.{ .cwd_relative = lib });
-    root.addRPath(.{ .cwd_relative = lib });
-    root.linkSystemLibrary("mlxc", .{});
-    root.linkSystemLibrary("mlx", .{});
-    for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
-    const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
-    run.has_side_effects = true;
-    suite_step.dependOn(&run.step);
-}
-
-pub const SuiteOptions = struct {
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    /// The tests that need tens of GB of Metal memory run (gather.zig's real bank shapes).
-    slow_tests: bool = false,
-};
-
-/// The GPU suite's root module (src/tests.zig) over the kit TurboNAX pins, for a consumer's build.zig (the races):
-///
-///     const nax_build = @import("turbonax");
-///     const dep = b.dependency("turbonax", .{});
-///     const root = nax_build.suiteModule(b, dep, .{ .target = target, .optimize = optimize }) orelse return;
-///
-/// then link MLX (libmlx, libmlxc) and Metal to `root`. `root.import_table.get("turbonax")` is TurboNAX's module and its
-/// `sdk` import the kit's. Null until the kit is fetched: `zig build` then fetches it and configures again.
-pub fn suiteModule(b: *std.Build, turbonax_dep: *std.Build.Dependency, opts: SuiteOptions) ?*std.Build.Module {
-    return suiteOf(b, turbonax_dep.builder, opts);
-}
-
-/// `owner` is TurboNAX's own builder: the kit is its dependency, resolved through this build.zig (`@This()`).
-fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Module {
-    const kit_build = owner.lazyImport(@This(), "mlx_serve_kit") orelse return null;
-    const kit = owner.dependencyLazy("mlx_serve_kit", .{}) catch return null;
-    const options = b.addOptions();
-    options.addOption(bool, "slow_tests", opts.slow_tests);
-    const nax = b.createModule(.{
-        .root_source_file = owner.path("src/root.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
+        .@"precompile-metal" = precompile_metal,
     });
-    // The kit's module over this TurboNAX: `nax` imports it as `sdk`, and the kit compiles no TurboNAX of its own.
-    _ = kit_build.kitModule(b, kit, opts.target, opts.optimize, nax);
-    return b.createModule(.{
-        .root_source_file = owner.path("src/tests.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "turbonax", .module = nax }},
-    });
-}
+    const qs_mod = qs_dep.module("quicksilver");
+    const fusion_mod = qs_dep.module("quickgroup_fusion");
 
-/// Why the MLX build at `lib` cannot run the suite over `kit`, or null: the stamp `scripts/build-mlx.sh` writes
-/// (`<lib>/../.version`, "mlx=<sha> mlxc=<sha> patch=<sha> target=<v>") must equal the kit's `mlx.version` in `mlx`,
-/// `mlxc` and `patch`. A mismatched libmlx links cleanly and then fails at run time.
-fn mlxStampRefusal(b: *std.Build, kit: *std.Build.Dependency, lib: []const u8) ?[]const u8 {
-    const lib_stamp_path = b.pathJoin(&.{ lib, "..", ".version" });
-    b.dependOnFileContents(.{ .cwd_relative = lib_stamp_path });
-    b.dependOnFileContents(kit.path("mlx.version"));
-    const io = b.graph.io;
-    const kit_stamp_path = kit.builder.root.joinString(b.allocator, "mlx.version") catch @panic("OOM");
-    const kit_stamp = std.Io.Dir.cwd().readFileAlloc(io, kit_stamp_path, b.allocator, .limited(4096)) catch |e|
-        return b.fmt("cannot read the kit's MLX stamp {s}: {t}", .{ kit_stamp_path, e });
-    const lib_stamp = std.Io.Dir.cwd().readFileAlloc(io, lib_stamp_path, b.allocator, .limited(4096)) catch |e|
-        return b.fmt("-Dmlx-lib={s}: cannot read its MLX build stamp {s}: {t}", .{ lib, lib_stamp_path, e });
-    for ([_][]const u8{ "mlx", "mlxc", "patch" }) |key| {
-        const want = stampField(kit_stamp, key) orelse "(none)";
-        const have = stampField(lib_stamp, key) orelse "(none)";
-        if (!std.mem.eql(u8, want, have) or std.mem.eql(u8, want, "(none)"))
-            return b.fmt("-Dmlx-lib={s} is MLX build {s}={s}, the kit pins {s}={s} ({s} against the kit's {s})", .{
-                lib, key, have, key, want, lib_stamp_path, kit_stamp_path,
+    // Host graph-catalog modules for the build-time DAG -> Metal 4.0 shader generator (85 shaders).
+    const host_target = b.graph.host;
+    const qs_host_dep = b.dependency("quicksilver", .{
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .@"precompile-metal" = false,
+    });
+    const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+
+    const mkHostGraphs = struct {
+        fn make(builder: *std.Build, path: []const u8, ht: std.Build.ResolvedTarget, fm: *std.Build.Module) *std.Build.Module {
+            return builder.createModule(.{
+                .root_source_file = builder.path(path),
+                .target = ht,
+                .optimize = .ReleaseFast,
+                .imports = &.{.{ .name = "quickgroup_fusion", .module = fm }},
             });
-    }
-    return null;
-}
+        }
+    }.make;
 
-fn stampField(stamp: []const u8, key: []const u8) ?[]const u8 {
-    var it = std.mem.tokenizeAny(u8, stamp, " \t\r\n");
-    while (it.next()) |kv| {
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
-        if (std.mem.eql(u8, kv[0..eq], key)) return kv[eq + 1 ..];
+    const fusion_gen_exe = b.addExecutable(.{
+        .name = "turbonax-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_fusion_gen.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+                .{ .name = "nax_bf16_graphs", .module = mkHostGraphs(b, "groups/nax_bf16/src/graphs.zig", host_target, fusion_host_mod) },
+                .{ .name = "nax_int8_graphs", .module = mkHostGraphs(b, "groups/nax_int8/src/graphs.zig", host_target, fusion_host_mod) },
+                .{ .name = "attn_graphs", .module = mkHostGraphs(b, "groups/attn/src/graphs.zig", host_target, fusion_host_mod) },
+                .{ .name = "qwen4_graphs", .module = mkHostGraphs(b, "groups/qwen4/src/graphs.zig", host_target, fusion_host_mod) },
+                .{ .name = "ds41_graphs", .module = mkHostGraphs(b, "groups/ds41/src/graphs.zig", host_target, fusion_host_mod) },
+            },
+        }),
+    });
+
+    const gen_cmd = b.addRunArtifact(fusion_gen_exe);
+    gen_cmd.setName("turbonax-fusion-gen");
+    const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
+    gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    for (all_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
+
+    const fusion_gen_mod = b.createModule(.{
+        .root_source_file = gen_out_dir.path(b, "turbonax_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+        },
+    });
+
+    const group_imports = [_]std.Build.Module.Import{
+        .{ .name = "quicksilver", .module = qs_mod },
+        .{ .name = "quickgroup_fusion", .module = fusion_mod },
+        .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+    };
+
+    const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
+        .root_source_file = b.path("groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &group_imports,
+    });
+    const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
+        .root_source_file = b.path("groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &group_imports,
+    });
+    const attn_mod = b.addModule("turbonax_attn", .{
+        .root_source_file = b.path("groups/attn/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &group_imports,
+    });
+    const qwen4_mod = b.addModule("turbonax_qwen4", .{
+        .root_source_file = b.path("groups/qwen4/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &group_imports,
+    });
+    const ds41_mod = b.addModule("turbonax_ds41", .{
+        .root_source_file = b.path("groups/ds41/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &group_imports,
+    });
+
+    const turbonax_mod = b.addModule("turbonax", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
+            .{ .name = "turbonax_qwen4", .module = qwen4_mod },
+            .{ .name = "turbonax_ds41", .module = ds41_mod },
+        },
+    });
+
+    // Host test step (0 Metal device calls — safe on headless CI).
+    const test_step = b.step("test", "Run TurboNAX v2 host unit tests (all 85 comptime DAGs, CBC contracts, 4 f64 oracles, pack, tune)");
+
+    const group_tests = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "turbonax-nax-bf16-test", .path = "groups/nax_bf16/src/root.zig" },
+        .{ .name = "turbonax-nax-int8-test", .path = "groups/nax_int8/src/root.zig" },
+        .{ .name = "turbonax-attn-test", .path = "groups/attn/src/root.zig" },
+        .{ .name = "turbonax-qwen4-test", .path = "groups/qwen4/src/root.zig" },
+        .{ .name = "turbonax-ds41-test", .path = "groups/ds41/src/root.zig" },
+    };
+    for (group_tests) |gt| {
+        const t = b.addTest(.{
+            .name = gt.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(gt.path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &group_imports,
+            }),
+            .filters = filters,
+        });
+        test_step.dependOn(&b.addRunArtifact(t).step);
     }
-    return null;
+
+    const root_host_tests = b.addTest(.{
+        .name = "turbonax-root-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_fusion", .module = fusion_mod },
+                .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+                .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+                .{ .name = "turbonax_attn", .module = attn_mod },
+                .{ .name = "turbonax_qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_ds41", .module = ds41_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_root_tests = b.addRunArtifact(root_host_tests);
+    run_root_tests.setCwd(b.path("."));
+    test_step.dependOn(&run_root_tests.step);
+
+    for ([_][]const u8{ "tune", "host", "dispatch_env", "pack_test" }) |name| {
+        const libc = std.mem.eql(u8, name, "pack_test");
+        const t = b.addTest(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = libc,
+            }),
+            .filters = filters,
+        });
+        const run = b.addRunArtifact(t);
+        run.setCwd(b.path("."));
+        test_step.dependOn(&run.step);
+    }
+
+    for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64", "nax_attention_f64", "lane_attn_f64" }) |name| {
+        const t = b.addTest(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/oracles/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .filters = filters,
+        });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    // Live Apple10 M5 Max GPU f64 parity test suite.
+    const gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_parity_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
+            .{ .name = "turbonax_qwen4", .module = qwen4_mod },
+            .{ .name = "turbonax_ds41", .module = ds41_mod },
+        },
+    });
+    const gpu_tests = b.addTest(.{
+        .name = "turbonax-gpu-parity",
+        .root_module = gpu_test_mod,
+        .filters = filters,
+    });
+    const run_gpu_tests = b.addRunArtifact(gpu_tests);
+    run_gpu_tests.has_side_effects = true;
+    b.step("gpu-test", "Run live Apple10 M5 Max GPU f64 parity tests across all composable TurboNAX v2 DAG fusions").dependOn(&run_gpu_tests.step);
+
+    // Warmed-up paired interleaved A/B GPU speed benchmark suite (kept outside CI gates).
+    const gpu_bench_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_speed_bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
+            .{ .name = "turbonax_qwen4", .module = qwen4_mod },
+            .{ .name = "turbonax_ds41", .module = ds41_mod },
+        },
+    });
+    const gpu_bench = b.addTest(.{
+        .name = "turbonax-gpu-bench",
+        .root_module = gpu_bench_mod,
+        .filters = filters,
+    });
+    const run_gpu_bench = b.addRunArtifact(gpu_bench);
+    run_gpu_bench.has_side_effects = true;
+    b.step("gpu-bench", "Run warmed-up paired interleaved A/B GPU speed benchmarks for TurboNAX v2 fusions").dependOn(&run_gpu_bench.step);
 }

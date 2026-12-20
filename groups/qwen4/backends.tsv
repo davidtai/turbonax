@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for `groups/qwen4/` (Metal 4.0 NAX).
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/shared/gdn_chunk.qkh.hpp	metal	precise
+kernels/shared/hc.qkh.hpp	metal	precise
+kernels/shared/ple.qkh.hpp	metal	precise
+kernels/bf16/qwen4_bf16_epilogues.qkh.hpp	metal	precise
+kernels/int8/qwen4_int8_epilogues.qkh.hpp	metal	precise

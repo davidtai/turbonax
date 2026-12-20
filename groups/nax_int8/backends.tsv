@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for `packages/groups/nax_int8/`.
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/nax_int8_matmul_core.qkh.hpp	metal	precise
+kernels/nax_int8_k_fold_hooks.qkh.hpp	metal	precise
+kernels/nax_int8_hint_loaders.qkh.hpp	metal	precise
+kernels/nax_int8_mxfp4_loader.qkh.hpp	metal	precise
+kernels/nax_int8_moe_core.qkh.hpp	metal	precise
+kernels/nax_int8_gemv_core.qkh.hpp	metal	precise
+kernels/nax_int8_q80_loader.qkh.hpp	metal	precise
+kernels/nax_int8_epilogues.qkh.hpp	metal,cuda,hip,rdna4_hsa	precise

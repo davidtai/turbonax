@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for `packages/groups/nax_bf16/`.
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/nax_bf16_matmul_core.qkh.hpp	metal	precise
+kernels/nax_bf16_mlx_affine_loaders.qkh.hpp	metal	precise
+kernels/nax_bf16_epilogues.qkh.hpp	metal	precise
+kernels/nax_bf16_formats_loaders.qkh.hpp	metal	precise
+kernels/nax_bf16_fp8_block128_loader.qkh.hpp	metal	precise
+kernels/nax_bf16_narrow_core.qkh.hpp	metal	precise
+kernels/nax_bf16_moe_core.qkh.hpp	metal	precise

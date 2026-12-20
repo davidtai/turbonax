@@ -1,0 +1,14 @@
+package:
+  name: turbonax-nax-int8
+  version: 0.2.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Generic Fast 8-bit NAX composable kernel group (dense/narrow INT8 NAX, Wave-31B 0-ULP decode GEMV, MoE grouped-GEMM + scatter, swappable Int8B256/HINT8/HINT4L/HINT4M/Q8_0/lossless MXFP4->INT8 loaders)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal

@@ -1,0 +1,14 @@
+package:
+  name: turbonax-attn
+  version: 0.2.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Generic Attention and KV composable kernel group with mirrored bf16/ and int8/ splits (NAX prefill attention, lane decode attention, QSA sparse attention, packed QKV, INT8 attention)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal

@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `turbonax-nax-int8` — Generic Fast 8-bit Apple Metal 4.0 NAX composable kernel group.
+//!
+//! Covers:
+//! - Dense & narrow INT8 NAX (`Int8B256`, `Int8RowScale`, `Hint8Packed`, `Hint4lG16`,
+//!   `Hint4mG32`, `GgufQ80`, lossless FTZ-safe `Mxfp4Int8` FG=32, + Residual/Bias epilogues)
+//! - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`NaxInt8GemvCore`) across all 5 formats
+//! - Composable MoE Grouped-GEMM (`NaxInt8MoeCore`) + weighted atomic f32 scatter-add across all 5 formats.
+//! All dispatches are CBC `op_contract` validated with zero hidden GPU allocations.
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+
+pub const graphs = @import("graphs.zig");
+pub const dispatch = @import("dispatch.zig");
+
+pub const NaxInt8GemmParams = graphs.NaxInt8GemmParams;
+pub const NaxInt8MoeParams = graphs.NaxInt8MoeParams;
+
+test "turbonax-nax-int8: all 26 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 26), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxInt8GemmParams));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(NaxInt8MoeParams));
+    inline for (graphs.GRAPHS) |entry| {
+        const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
+        try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 11);
+    }
+}
+
+test {
+    _ = dispatch;
+}

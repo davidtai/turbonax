@@ -1,5 +1,6 @@
-# Compiles TurboNAX's GPU suite (src/tests.zig) over the mlx-serve plugin kit pinned in build.zig.zon, at the head of
-# each pull request. Compile only: no binary, no MLX, no GPU. The suite's GPU run is a box ticket (README "Tests").
+# Compiles TurboNAX v2 (pure Quicksilver, zero MLX): validates all 85 quickgroup_fusion
+# DAG graphs across all 5 kernel groups, emits all 85 Metal 4.0 shaders via
+# turbonax-fusion-gen, and runs all host unit tests and f64 oracles.
 name: suite-check
 
 on:
@@ -26,4 +27,4 @@ jobs:
           tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-aarch64-macos-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
-      - run: zig build suite-check -Dsuite --summary all
+      - run: zig build test --summary all

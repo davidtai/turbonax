@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for `groups/ds41/` (Metal 4.0 NAX).
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/shared/sinkhorn_hc4.qkh.hpp	metal	precise
+kernels/shared/engram.qkh.hpp	metal	precise
+kernels/shared/dsa_index.qkh.hpp	metal	precise
+kernels/bf16/ds41_bf16_mla.qkh.hpp	metal	precise
+kernels/int8/ds41_int8_hooks.qkh.hpp	metal	precise
