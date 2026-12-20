@@ -37,6 +37,7 @@ ADMIT_MARGIN = 16 << 30  # the margin over a job's declared working set (the OS,
 PAGE = mmap.PAGESIZE
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)  # Darwin's fcntl command; Python exposes it on macOS
 HASH_CHUNK = 64 << 20
+READ_PIECE = 1 << 30  # bytes per read: whole pages, under Darwin's 2 GiB limit for one read
 
 _CONFIGURED = [False]
 
@@ -69,25 +70,27 @@ def _open_nocache(path) -> int:
 
 def read_range(path, offset: int, nbytes: int) -> memoryview:
     """nbytes of path from offset, read with no page cache: the covering whole pages into a page-aligned anonymous
-    buffer through an F_NOCACHE fd. Returns a memoryview of exactly the asked bytes (it keeps the buffer alive)."""
+    buffer through an F_NOCACHE fd, in reads of at most READ_PIECE bytes (Darwin refuses one read above 2 GiB with
+    EINVAL), each continuing where the last one ended until the range is complete. Returns a memoryview of exactly
+    the asked bytes (it keeps the buffer alive); raises EOFError naming the file when it ends before the range."""
     if nbytes <= 0:
         return memoryview(b"")
     a0 = (offset // PAGE) * PAGE
     a1 = -(-(offset + nbytes) // PAGE) * PAGE
+    need = (offset + nbytes) - a0
     buf = mmap.mmap(-1, a1 - a0)
     fd = _open_nocache(path)
     try:
-        got, pos, view = 0, a0, memoryview(buf)
-        while got < (offset + nbytes) - a0:
-            n = os.preadv(fd, [view[got:]], pos)
+        got, view = 0, memoryview(buf)
+        while got < need:
+            n = os.preadv(fd, [view[got:got + min(READ_PIECE, (a1 - a0) - got)]], a0 + got)
             if n <= 0:
                 break
             got += n
-            pos += n
     finally:
         os.close(fd)
-    if got < (offset + nbytes) - a0:
-        raise EOFError(f"{path}: {nbytes} bytes at {offset} run past the end of the file")
+    if got < need:
+        raise EOFError(f"{path}: {nbytes} bytes at {offset} run past the end of the file ({got - (offset - a0)} read)")
     return memoryview(buf)[offset - a0: offset - a0 + nbytes]
 
 
