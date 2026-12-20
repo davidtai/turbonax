@@ -48,6 +48,8 @@ CASES = {
     "full-k8192": ("full", "layers.12.attention.wo"),
     "full-k22528": ("full", "layers.1.ffn.ffn.w2"),
     "blocks-k8192": ("blocks", "layers.12.attention.wo"),
+    "hint8-full-k5632": ("hint8", "layers.0.attention.wq"),
+    "hint8-full-k8192": ("hint8", "layers.12.attention.wo"),
     "bank-full-k5632": ("bank", ["layers.0.attention.wq", "layers.0.attention.wk", "layers.0.attention.wv",
                                  "layers.0.attention.wo_gate"]),
     "yaqa-full-k1536": ("yaqa", ("layers.12.routed_expert_up_proj", "layers.12.routed_expert_up_proj",
@@ -110,7 +112,7 @@ def blocks_of(H: np.ndarray) -> np.ndarray:
 
 def case_inputs(data: Data, name: str):
     kind, spec = CASES[name]
-    if kind in ("full", "blocks"):
+    if kind in ("full", "blocks", "hint8"):
         W = rotate_h256_f32(data.nc(spec + ".weight"))
         H = data.h(spec)
         return {"W": W, "H": H if kind == "full" else blocks_of(H), "H_proxy": H}
@@ -158,7 +160,12 @@ def run_cpu(data: Data, name: str) -> dict:
     x = case_inputs(data, name)
     lut = default_lut_for_group(16)
     t0 = time.time()
-    if kind == "full":
+    if kind == "hint8":
+        from tests.reference.rounders import quantize_hint8_gptq_from_rot
+
+        q, sc = quantize_hint8_gptq_from_rot(x["W"], x["H"].astype(np.float64), False, 0.01, True)
+        out = {"q": q, "sc": sc.T}
+    elif kind == "full":
         c, m, s, q = pack_lut_gptq_full_k(x["W"], x["H"].astype(np.float64), 16, lut, 0.01, False, True, ALPHAS, CD_ITERS)
         out = {"q": q, "sc": s.T, "m": m}
     elif kind == "blocks":
@@ -205,7 +212,10 @@ def run_gpu(data: Data, name: str) -> dict:
     del fac
     mx.clear_cache()
     t0 = time.time()
-    if kind in ("full", "blocks"):
+    if kind == "hint8":
+        q, sc = gl.round_tensor(W, x["H"], gl.RoundForm("hint8", damp=0.01))
+        out = {"q": q, "sc": sc.T}
+    elif kind in ("full", "blocks"):
         c, m, s, q = gl.pack_lut_gptq_b256f_gpu(W, x["H"], 16, lut, 0.01, False, True, ALPHAS, CD_ITERS)
         out = {"q": q, "sc": s.T, "m": m}
     elif kind == "bank":
@@ -309,7 +319,7 @@ def main() -> int:
             sel_match = None
         else:
             match = float(np.mean(ref["q"] == g["q"]))
-            sel_match = float(np.mean(ref["m"] == g["m"]))
+            sel_match = float(np.mean(ref["m"] == g["m"])) if "m" in ref else None
         ratio = mg["proxy"] / mc["proxy"]
         ok = bool(ratio <= PROXY_BOUND)
         if not ok:
