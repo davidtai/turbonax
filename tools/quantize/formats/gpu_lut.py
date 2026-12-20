@@ -191,6 +191,107 @@ def quantize_hint8_from_rot_gpu(rot_f32: np.ndarray, is_3d: bool) -> Tuple[np.nd
     return q_all, np.ascontiguousarray(s_all.T, dtype=np.float32)
 
 
+def _chol_inv_lower_gpu(A):
+    """C^-1 for a symmetric positive definite A [n, n] (MLX f32 on the GPU), C the lower Cholesky factor (A = C C^T):
+    blocked and recursive, every step an MLX matmul or elementwise op (MLX's linalg.cholesky / inv run on the CPU stream
+    only). Split A = [[A11, .], [A21, A22]]: C21 = A21 C11^-T, S = A22 - C21 C21^T = C22 C22^T, and
+    (C^-1)21 = -C22^-1 C21 C11^-1, so only the inverses recurse. A non-positive pivot gives NaN or inf, which the
+    caller's retry sees."""
+    n = A.shape[0]
+    if n == 1:
+        return 1.0 / mx.sqrt(A)
+    n1 = n // 2
+    c11i = _chol_inv_lower_gpu(A[:n1, :n1])
+    c21 = A[n1:, :n1] @ mx.transpose(c11i)
+    c22i = _chol_inv_lower_gpu(A[n1:, n1:] - c21 @ mx.transpose(c21))
+    c21i = -(c22i @ (c21 @ c11i))
+    z = mx.zeros((n1, n - n1), dtype=A.dtype)
+    Ci = mx.concatenate([mx.concatenate([c11i, z], axis=1), mx.concatenate([c21i, c22i], axis=1)], axis=0)
+    if n >= 1024:
+        mx.eval(Ci)
+    return Ci
+
+
+def ldlq_factor_gpu(H_p, d_mean: float, damp: float, where: str = "a Hessian block"):
+    """block_lut._ldlq_factor on the GPU, in f32: the upper Cholesky factor R of H_p^-1 (H_p^-1 = R^T R) of an ordered,
+    damped Hessian H_p (MLX f32 [n, n]), with the same retries (max(damp, 1e-6) x 10^attempt x d_mean more damping when a
+    factor is not finite) and the same refusal (block_lut.GptqFactorError). With J the reversal, J H_p J = C C^T (C
+    lower) gives H_p = V V^T with V = J C J upper, so R = V^-1 = J C^-1 J: one Cholesky and one triangular inverse."""
+    from .block_lut import GPTQ_FACTOR_ATTEMPTS, GptqFactorError
+
+    n = H_p.shape[0]
+    rev = mx.array(np.arange(n - 1, -1, -1, dtype=np.int32))
+    cur_damp = 0.0
+    for _attempt in range(GPTQ_FACTOR_ATTEMPTS):
+        H_try = H_p if cur_damp == 0.0 else H_p + mx.eye(n, dtype=mx.float32) * np.float32(cur_damp * d_mean)
+        ci = _chol_inv_lower_gpu(mx.take(mx.take(H_try, rev, axis=0), rev, axis=1))
+        R = mx.take(mx.take(ci, rev, axis=0), rev, axis=1)
+        ok = mx.all(mx.isfinite(R))
+        mx.eval(R, ok)
+        if bool(ok.item()):
+            return R
+        cur_damp = max(damp, 1e-6) * (10.0 ** (_attempt + 1))
+    raise GptqFactorError(
+        f"{where}: no Cholesky factor of H^-1 after {GPTQ_FACTOR_ATTEMPTS} dampings on the GPU (mean diagonal "
+        f"{d_mean:.3e}); the Hessian is not positive definite. Refused: the block would round without GPTQ")
+
+
+def hint8_gptq_plan_gpu(H, K: int, damp: float, actorder: bool) -> list:
+    """block_lut.hint8_gptq_plan with the factor on the GPU (ldlq_factor_gpu, f32): the same symmetrization, damping
+    (damp x mean diagonal) and act-order permutation. The order (a stable sort of the K damped diagonal values, as the
+    CPU's mergesort) is taken on the CPU from the same values, so both paths order ties alike. H: a numpy array or an
+    MLX array, full [K, K] or 256-block-diagonal [K // 256, 256, 256]. Returns [(cols, R)], R an MLX f32 array."""
+    _require_gpu()
+    n_blk = K // 256
+    shape = tuple(H.shape)
+    if shape == (K, K):
+        blocks = [(0, H)]
+    elif shape == (n_blk, 256, 256):
+        blocks = [(b * 256, H[b]) for b in range(n_blk)]
+    else:
+        raise ValueError(f"HINT8 GPTQ: H shape {shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
+    plan = []
+    for off, Hb in blocks:
+        Hm = mx.array(np.asarray(Hb, dtype=np.float32)) if isinstance(Hb, np.ndarray) else Hb.astype(mx.float32)
+        Hm = 0.5 * (Hm + mx.transpose(Hm))
+        diag = np.array(mx.diagonal(Hm), dtype=np.float64)  # exact: the f32 diagonal, widened
+        d_mean = max(float(np.mean(diag)), 1e-12)
+        n = Hm.shape[0]
+        Hm = Hm + mx.eye(n, dtype=mx.float32) * np.float32(damp * d_mean)
+        if actorder:
+            order = np.argsort(-(diag + damp * d_mean), kind="mergesort")
+        else:
+            order = np.arange(n)
+        oi = mx.array(order.astype(np.int32))
+        Hp = mx.take(mx.take(Hm, oi, axis=0), oi, axis=1)
+        R = ldlq_factor_gpu(Hp, d_mean, damp, where=f"Hessian block at column {off}")
+        plan.append((off + order, R))
+    return plan
+
+
+def finish_gram_gpu(sums: list, ntok: int, K: int):
+    """A Hessian site's H1 from raw x^T x sums on the GPU, in f32 (finish_h1.py's step; MLX_ENABLE_TF32=0): the parts
+    added as a pairwise tree, divided by the token count, then the H256 rotation of the Gram,
+    B (S H S) B^T (S = splitmix64 signs, B = blockdiag(H256_MAT)) as two batched matmuls, symmetrized.
+    sums: f32 [K, K] arrays (numpy or MLX). Returns an MLX f32 [K, K]."""
+    from .common import H256_MAT, splitmix64_signs
+
+    _require_gpu()
+    parts = [mx.array(np.asarray(x, dtype=np.float32)) if isinstance(x, np.ndarray) else x for x in sums]
+    while len(parts) > 1:  # pairwise: ((p0 + p1) + (p2 + p3)) + ...
+        parts = [parts[i] + parts[i + 1] if i + 1 < len(parts) else parts[i] for i in range(0, len(parts), 2)]
+    H = parts[0] / np.float32(ntok)
+    s = mx.array(splitmix64_signs(K).astype(np.float32))
+    nb = K // 256
+    Bt = mx.array(np.ascontiguousarray(H256_MAT.T, dtype=np.float32))
+    Hs = H * s[:, None] * s[None, :]
+    R1 = (Hs.reshape(K, nb, 256) @ Bt).reshape(K, K)                       # (S H S) B^T
+    R2 = (mx.transpose(R1).reshape(K, nb, 256) @ Bt).reshape(K, K)         # (B (S H S) B^T)^T
+    out = 0.5 * (R2 + mx.transpose(R2))
+    mx.eval(out)
+    return out
+
+
 HINT8_GPTQ_GPU_ROWS = 1 << 18  # rows per GPU pass of gptq_hint8_rows_gpu (the head: 262,144 x 5,632 f32 = 5.9 GB)
 
 
@@ -202,7 +303,7 @@ def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk:
     by position and to the later chunks in one f32 matmul (addmm, MLX_ENABLE_TF32=0). Returns the codes [n, rows] int8
     in processing order (an MLX array)."""
     n = Wp.shape[0]
-    Rf = mx.array(np.asarray(R, dtype=np.float32))
+    Rf = R.astype(mx.float32) if isinstance(R, mx.array) else mx.array(np.asarray(R, dtype=np.float32))
     lo, hi = mx.array(-127.0, dtype=mx.float32), mx.array(127.0, dtype=mx.float32)
     later = mx.array(np.triu(np.ones((chunk, chunk), dtype=np.float32), 1))  # later[j, i] = 1 for i > j
     rem = Wp
@@ -243,18 +344,19 @@ def gptq_hint8_rows_gpu(
     plan: Optional[list] = None,
     chunk_rows: int = HINT8_GPTQ_GPU_ROWS,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """block_lut.gptq_hint8_rows with the sweep on the GPU: the same scales (hint8_scales, a / 127 correctly rounded,
-    on the CPU), the same Hessian step (hint8_gptq_plan: symmetrize, damp x mean diagonal, act-order one column at a
-    time, the upper Cholesky factor of H^-1 in float64 on the CPU; MLX's linalg runs on the CPU stream only), the same
-    lazy batch (HINT8_GPTQ_CHUNK). The sweep (the O(rows x K^2) feedback) runs in float32 on MLX Metal
-    (_hint8_gptq_sweep_gpu), where the CPU sweep runs in float64, so codes can differ by rounding. `plan` (a
-    hint8_gptq_plan result for this H) lets a caller reuse one factor for every tensor that reads the same H.
+    """block_lut.gptq_hint8_rows on the GPU: the same scales (hint8_scales, a / 127 correctly rounded, on the CPU),
+    the same Hessian step (symmetrize, damp x mean diagonal, act-order one column at a time) with the upper Cholesky
+    factor of H^-1 formed on the GPU in f32 (hint8_gptq_plan_gpu: a blocked Cholesky and triangular inverse from MLX
+    matmuls), the same lazy batch (HINT8_GPTQ_CHUNK). The sweep (the O(rows x K^2) feedback) runs in float32 on MLX
+    Metal (_hint8_gptq_sweep_gpu), where the CPU runs in float64, so codes can differ by rounding. `plan` (a
+    hint8_gptq_plan_gpu or hint8_gptq_plan result for this H) lets a caller reuse one factor for every tensor that reads
+    the same H.
     Returns (q int8 [rows, K], s f32 [rows, K // 256]), gptq_hint8_rows's layout."""
     _require_gpu()
     rows, K = W_rot.shape
     s, inv = hint8_scales(W_rot)
     if plan is None:
-        plan = hint8_gptq_plan(H, K, damp, actorder)
+        plan = hint8_gptq_plan_gpu(H, K, damp, actorder)
     q = np.empty((rows, K), dtype=np.int8)
     step = max(int(chunk_rows), 256)
     for r0 in range(0, rows, step):

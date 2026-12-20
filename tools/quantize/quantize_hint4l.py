@@ -265,9 +265,9 @@ def quantize_hint8_gptq_from_rot(rot_f32: np.ndarray, h: np.ndarray, is_3d: bool
                                  plan: Optional[list] = None) -> Tuple[np.ndarray, np.ndarray]:
     """HINT8 by GPTQ (formats/block_lut.py gptq_hint8_rows / gptq_hint8_moe) in the RTN quantizers' output layout:
     2D scales [K // 256, N] (or [N] when K = 256), 3D [E, N, K // 256]. The codes stay plain int8 under the RTN scales.
-    use_gpu: a 2D tensor's sweep runs on MLX Metal in float32 (formats/gpu_lut.py gptq_hint8_rows_gpu; the same scales,
-    factor and lazy batch, the factor on the CPU in float64), full K x K or 256-block H alike; stacked experts stay on
-    the CPU. plan: a hint8_gptq_plan result for h, reused across tensors that read the same H (GPU path)."""
+    use_gpu: a 2D tensor runs on MLX Metal in float32 (formats/gpu_lut.py gptq_hint8_rows_gpu: the same scales,
+    damping, act-order and lazy batch; the factor and the sweep on the GPU), full K x K or 256-block H alike; stacked
+    experts stay on the CPU. plan: a hint8_gptq_plan_gpu result for h, reused across tensors that read the same H."""
     if is_3d:
         return gptq_hint8_moe(rot_f32, h, damp=damp, actorder=actorder)
     if use_gpu:
@@ -1227,7 +1227,7 @@ def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Pat
 # on the CPU in float64, with --gpu or not, and the marker had no such field.
 HINT8_GPTQ_SWEEP_CPU = "cpu: float64 sweep (block_lut.gptq_hint8_rows)"
 HINT8_GPTQ_SWEEP_GPU = ("gpu: float32 sweep on MLX Metal (gpu_lut.gptq_hint8_rows_gpu; stacked experts on the cpu), "
-                        "the factor of H^-1 in float64 on the cpu")
+                        "the factor of H^-1 on the gpu in float32 (gpu_lut.hint8_gptq_plan_gpu)")
 
 
 def _tool_commit() -> str:

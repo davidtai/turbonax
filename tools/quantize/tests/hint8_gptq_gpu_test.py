@@ -10,6 +10,13 @@ through its GPU queue, never on the laptop.
              (the GPU sweep is float32, the CPU's float64: op order only)
   blocks     the same on a 256-block-diagonal H [4, 256, 256]
   marker     hint8_rounding_summary names where the sweep ran (gptq_sweep), cpu and gpu apart
+  factor     the GPU factor (hint8_gptq_plan_gpu, f32 blocked Cholesky + triangular inverse) against the CPU's
+             (hint8_gptq_plan, float64): the same act-order columns, R within 1e-4 relative (Frobenius); an indefinite
+             H is refused by name (GptqFactorError), never factored
+  gram       finish_gram_gpu (pairwise f32 sum of the parts, then B (S H S) B^T as GPU matmuls) against collect_h1.py
+             rotate_gram_full on the float64 sum: max |difference| / max |H| <= 1e-5
+
+The full and blocks cases run the default GPU path: factor and sweep both on the GPU.
 
 Exit 0: every case passed; 1: a case failed."""
 import sys
@@ -21,8 +28,8 @@ sys.dont_write_bytecode = True
 
 import numpy as np  # noqa: E402
 
-from formats.block_lut import gptq_hint8_rows  # noqa: E402
-from formats.gpu_lut import gptq_hint8_rows_gpu  # noqa: E402
+from formats.block_lut import GptqFactorError, gptq_hint8_rows, hint8_gptq_plan  # noqa: E402
+from formats.gpu_lut import finish_gram_gpu, gptq_hint8_rows_gpu, hint8_gptq_plan_gpu  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
 
 
@@ -94,7 +101,45 @@ def case_marker() -> bool:
     return ok
 
 
-CASES = {"identity": case_identity, "full": case_full, "blocks": case_blocks, "marker": case_marker}
+def case_factor() -> bool:
+    _w, h = _planted(8, 1024, 4)
+    (c_cpu, r_cpu), = hint8_gptq_plan(h, 1024, 0.01, True)
+    (c_gpu, r_gpu), = hint8_gptq_plan_gpu(h, 1024, 0.01, True)
+    r_gpu = np.array(r_gpu, dtype=np.float64)
+    rel = float(np.linalg.norm(r_gpu - r_cpu) / np.linalg.norm(r_cpu))
+    same_cols = bool(np.array_equal(c_cpu, c_gpu))
+    upper = bool(np.all(np.tril(r_gpu, -1) == 0.0))
+    try:
+        hint8_gptq_plan_gpu(-np.eye(256) - 0.5, 256, 0.01, True)
+        refused = False
+    except GptqFactorError:
+        refused = True
+    ok = same_cols and rel <= 1e-4 and upper and refused
+    print(f"factor: same columns {same_cols}, R rel err {rel:.3e}, upper {upper}, indefinite refused {refused}: "
+          f"{'ok' if ok else 'FAIL'}")
+    return ok
+
+
+def case_gram() -> bool:
+    import collect_h1
+
+    rng = np.random.default_rng(5)
+    k = 1024
+    parts = []
+    for _ in range(6):
+        x = rng.standard_normal((512, k)).astype(np.float32)
+        x[:, :16] *= 30.0
+        parts.append((x.T @ x).astype(np.float32))
+    ref = collect_h1.rotate_gram_full(sum(p.astype(np.float64) for p in parts) / 3072.0)
+    got = np.array(finish_gram_gpu(parts, 3072, k), dtype=np.float64)
+    err = float(np.max(np.abs(got - ref)) / np.max(np.abs(ref)))
+    ok = err <= 1e-5
+    print(f"gram: max |gpu - cpu f64| / max |H| {err:.3e}: {'ok' if ok else 'FAIL'}")
+    return ok
+
+
+CASES = {"identity": case_identity, "full": case_full, "blocks": case_blocks, "marker": case_marker,
+         "factor": case_factor, "gram": case_gram}
 
 if __name__ == "__main__":
     names = sys.argv[1:] or list(CASES)
