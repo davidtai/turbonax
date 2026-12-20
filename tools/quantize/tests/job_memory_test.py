@@ -16,6 +16,10 @@ loops, as behaviour tests on the real code paths. Box only (MLX Metal), never on
               page of the file to the page cache (mincore, before and after), on a file written through F_NOCACHE.
               Writing an F_NOCACHE file whose length is not a whole number of pages leaves at most its last page
               cached (the partial page goes through the cache), so the file may start with that one page and no other.
+  large       read_range of a range above 2 GiB (Darwin refuses one read that large): a 2.5 GiB sparse file with marked
+              pages at the start, on each side of the 1 GiB and 2 GiB boundaries and at the end, written through
+              F_NOCACHE; the whole file and an unaligned range over it read back byte-exact (the holes as zeros), and
+              no page of the file is cached afterwards.
   builders    convert (quantize_hint4l.py), splice_trunk.py build and quantize_ple_ngram.py convert on tiny fixtures
               whose sources (safetensors shards, Hessians, the base pack) are rewritten through F_NOCACHE: no build
               adds a page of any source to the page cache; and convert with 1 GiB available is refused by name before its --dst
@@ -258,6 +262,48 @@ def nocache(_rows):
                         f"after the reads {[sorted(x) for x in after]}; bytes equal {out}")
 
 
+def large(_rows):
+    from formats.job_memory import read_range
+
+    G = 1 << 30
+    size = 5 * G // 2
+    pg = mmap.PAGESIZE
+    marks = [0, G - pg, G, 2 * G - pg, 2 * G, size - pg]
+    rng = np.random.default_rng(13)
+    pages = {o: rng.integers(1, 256, pg, dtype=np.uint8).tobytes() for o in marks}
+    res = {}
+    with tempfile.TemporaryDirectory(prefix="jm_large_") as td:
+        f = Path(td) / "sparse.bin"
+        fd = os.open(str(f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            fcntl.fcntl(fd, 48, 1)  # F_NOCACHE
+            os.ftruncate(fd, size)  # sparse: the holes read as zeros
+            buf = mmap.mmap(-1, pg)
+            for o, data in pages.items():
+                buf[:] = data
+                os.pwrite(fd, buf, o)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        before = resident_pages(f)
+        hole = 3 * G // 2
+        whole = read_range(f, 0, size)
+        res["whole: marked pages"] = all(bytes(whole[o:o + pg]) == d for o, d in pages.items())
+        res["whole: a hole is zeros"] = bytes(whole[hole:hole + pg]) == bytes(pg)
+        res["whole: length"] = len(whole) == size
+        del whole
+        off = 12345
+        part = read_range(f, off, size - off - 777)
+        res["unaligned: marked pages"] = all(
+            bytes(part[max(o - off, 0):o - off + pg]) == d[max(off - o, 0):] for o, d in pages.items() if o != size - pg)
+        res["unaligned: last bytes"] = bytes(part[-(pg - 777):]) == pages[size - pg][:pg - 777]
+        res["unaligned: length"] = len(part) == size - off - 777
+        del part
+        after = resident_pages(f)
+    ok = not before and all(res.values()) and not after
+    case("large", ok, f"{size / G:.1f} GiB file: cached pages before {len(before)}, after {len(after)}; {res}")
+
+
 def builders(_rows):
     import formats.job_memory as jm
     import quantize_hint4l as qh
@@ -342,8 +388,8 @@ def admit(_rows):
     case("admit", all(res.values()), str(res))
 
 
-CASES = {"head-sweep": head_sweep, "head": head, "cache": cache, "nocache": nocache, "builders": builders,
-         "admit": admit}
+CASES = {"head-sweep": head_sweep, "head": head, "cache": cache, "nocache": nocache, "large": large,
+         "builders": builders, "admit": admit}
 
 
 def main(argv):
