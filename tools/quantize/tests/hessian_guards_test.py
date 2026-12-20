@@ -75,11 +75,11 @@ def factor_cpu():
 
 
 def factor_gpu():
-    from formats.gpu_lut import _prepare_chol_factors
+    from formats.gpu_lut import gpu_gptq_factors
 
-    ok, msg = refused(lambda: _prepare_chol_factors(bad_blocks(), 16, 256, 0.01, True, workers=1))
-    good = _prepare_chol_factors(bad_blocks()[:1], 16, 256, 0.01, True, workers=1)
-    case("factor-gpu", ok and np.all(np.isfinite(good[1])), msg)
+    ok, msg = refused(lambda: gpu_gptq_factors(bad_blocks(), 16, 256, 0.01, True, 2))
+    good = gpu_gptq_factors(bad_blocks()[:1], 16, 256, 0.01, True, 1)
+    case("factor-gpu", ok and bool(np.all(np.isfinite(np.array(good["r"])))), msg)
 
 
 def missing_h():
