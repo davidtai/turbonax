@@ -845,6 +845,21 @@ def _ldlq_int8_sweep(Wg: np.ndarray, L_chol: np.ndarray, cols: np.ndarray, s: np
             Wg[:, c1:] -= err @ L_chol[c0:c1, c1:]
 
 
+def hint8_gptq_plan(H: np.ndarray, K: int, damp: float, actorder: bool) -> list:
+    """HINT8 GPTQ's Hessian step, the one owner for the CPU sweep (gptq_hint8_rows) and the GPU sweep
+    (gpu_lut.gptq_hint8_rows_gpu): a list of (cols, R), cols the original column of each processing position and R the
+    upper Cholesky factor of the ordered, damped H^-1 (float64, on the CPU). Full H [K, K] gives one entry over all K
+    columns; 256-block-diagonal H [K // 256, 256, 256] gives one entry per block."""
+    n_blk = K // 256
+    if H.shape == (K, K):
+        _H, _sbo, col_perm, L_chol, _obs, _hd = _gptq_prepare_full(H, damp, actorder, 1)
+        return [(np.asarray(col_perm), L_chol)]
+    if H.shape == (n_blk, 256, 256):
+        _H, _hd, factors = _gptq_prepare_blocks(H, damp, actorder, 1)
+        return [(b * 256 + np.asarray(f[1]), f[2]) for b, f in enumerate(factors)]
+    raise ValueError(f"HINT8 GPTQ: H shape {H.shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
+
+
 def gptq_hint8_rows(
     W_rot: np.ndarray,
     H: np.ndarray,
@@ -861,18 +876,10 @@ def gptq_hint8_rows(
     Returns (q int8 [rows, K], s f32 [rows, K // 256]). With H = I there is no feedback and q is exactly the RTN code
     (quantize_hint4l.py --oracle checks it)."""
     rows, K = W_rot.shape
-    n_blk = K // 256
     s, inv = hint8_scales(W_rot)
     q = np.empty((rows, K), dtype=np.int8)
     step = max(int(chunk_rows), 256)
-    if H.shape == (K, K):
-        _H, _sbo, col_perm, L_chol, _obs, _hd = _gptq_prepare_full(H, damp, actorder, 1)
-        plan = [(np.asarray(col_perm), L_chol)]
-    elif H.shape == (n_blk, 256, 256):
-        _H, _hd, factors = _gptq_prepare_blocks(H, damp, actorder, 1)
-        plan = [(b * 256 + np.asarray(f[1]), f[2]) for b, f in enumerate(factors)]
-    else:
-        raise ValueError(f"HINT8 GPTQ: H shape {H.shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
+    plan = hint8_gptq_plan(H, K, damp, actorder)
     for r0 in range(0, rows, step):
         r1 = min(rows, r0 + step)
         for cols, L in plan:
