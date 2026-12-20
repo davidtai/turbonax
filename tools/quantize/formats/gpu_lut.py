@@ -410,35 +410,58 @@ def _get_ldlq_sweep_kernel(write_err: bool):
     for (uint sb_p = 0; sb_p < N_SUB; ++sb_p) {{
         uint c0 = sb_p * GROUP_SIZE;
         uint owner_start = sb_p * LANES_PER_SB;
-        bool in_sb = (lane_sb == sb_p);
 
-        uchar best_m_local = 0;
+        // The table-row search on all 32 lanes: lane = table slot x LANES_PER_SB + segment, each lane holding the
+        // group's segment `seg` (the columns of lane owner_start + seg). Each table's error is summed as the group's
+        // own lanes would (a segment, then the xor tree over segments) and the least error wins, ties to the lower
+        // row: the same choice as a scan of the rows in order on the group's lanes alone.
+        constexpr uint TPP = 32 / LANES_PER_SB;
+        uint seg = lane % LANES_PER_SB;
+        uint tslot = lane / LANES_PER_SB;
+        float gw[W_PER_LANE];
+        float gow[W_PER_LANE];
+        for (uint u = 0; u < W_PER_LANE; ++u) {{
+            gw[u] = simd_shuffle(w[u], owner_start + seg);
+            gow[u] = simd_shuffle(ow[u], owner_start + seg);
+        }}
+        float gsg = simd_shuffle(sg, owner_start);
+        float ginv = simd_shuffle(inv_sg, owner_start);
         float best_e = INFINITY;
-        for (uint m = 0; m < N_LUT; ++m) {{
+        uint best_m = 0xFFFFu;
+        for (uint m0 = 0; m0 < N_LUT; m0 += TPP) {{
+            uint m = m0 + tslot;
             float e_lane = 0.0f;
-            if (in_sb) {{
+            if (m < N_LUT) {{
                 uint lut_off = m * 16u;
                 for (uint u = 0; u < W_PER_LANE; ++u) {{
-                    float wn = w[u] * inv_sg;
+                    float wn = gw[u] * ginv;
                     int bc = 0;
                     float bd = metal::abs(wn - lut_f[lut_off]);
                     for (int cc = 1; cc < 16; ++cc) {{
                         float d = metal::abs(wn - lut_f[lut_off + cc]);
                         if (d < bd) {{ bd = d; bc = cc; }}
                     }}
-                    float diff = w[u] - lut_f[lut_off + bc] * sg;
-                    e_lane += diff * diff * ow[u];
+                    float diff = gw[u] - lut_f[lut_off + bc] * gsg;
+                    e_lane += diff * diff * gow[u];
                 }}
             }}
             if (LANES_PER_SB >= 2) e_lane += simd_shuffle_xor(e_lane, 1);
             if (LANES_PER_SB >= 4) e_lane += simd_shuffle_xor(e_lane, 2);
             if (LANES_PER_SB >= 8) e_lane += simd_shuffle_xor(e_lane, 4);
-            if (in_sb && e_lane < best_e) {{
+            if (m < N_LUT && e_lane < best_e) {{
                 best_e = e_lane;
-                best_m_local = uchar(m);
+                best_m = m;
             }}
         }}
-        uint best_m = simd_broadcast(uint(best_m_local), owner_start);
+        for (uint off = LANES_PER_SB; off < 32u; off <<= 1) {{
+            float oe = simd_shuffle_xor(best_e, off);
+            uint om = simd_shuffle_xor(best_m, off);
+            if (oe < best_e || (oe == best_e && om < best_m)) {{
+                best_e = oe;
+                best_m = om;
+            }}
+        }}
+        if (best_m == 0xFFFFu) best_m = 0u;
         if (lane == owner_start) {{
             out_m[row * (n_chunk * N_SUB) + c * N_SUB + sb_p] = uchar(best_m);
         }}
@@ -1216,11 +1239,12 @@ def _cd_pass(rp, idx_p, m_p, q_p, scales_mx, fac, lut_f_mx, lut_i8_mx, group_siz
     return tuple(mx.concatenate([p[i] for p in parts], axis=1) for i in range(3))
 
 
-def _refit(fac, w_mx, q_mx, prev_scales_mx, bf16_outer: bool):
+def _refit(fac, w_mx, q_mx, prev_scales_mx, bf16_outer: bool, wh=None):
     """The H-optimal outer scales for fixed codes (block_lut._refit_outer_scales_h), clamped to [0.5, 2] x the
     previous scale, the previous scale kept where the fit is not usable. 256-block H: one scalar fit per (row, block).
     Full H: per row, the coupled n_blk x n_blk system A s = b with A[g, g2] = q_g H[g, g2] q_g2 and b_g = q_g (W H)_g
-    (+ 1e-8 x its mean diagonal), solved on the GPU."""
+    (+ 1e-8 x its mean diagonal), solved on the GPU. wh: W H (column order) when the caller has it (it does not
+    change between the refits of one refinement)."""
     rows, K = w_mx.shape
     E, ob, n_blk = fac["e_cnt"], fac["outer_blk"], fac["n_blk"]
     rpe = rows // E
@@ -1237,7 +1261,7 @@ def _refit(fac, w_mx, q_mx, prev_scales_mx, bf16_outer: bool):
         out = mx.where(valid, mx.clip(raw, prev_scales_mx * 0.5, prev_scales_mx * 2.0), prev_scales_mx)
     else:
         Q3 = qf.reshape(E, rpe, K)
-        WH = gpu_hmul(fac, w_mx).reshape(E, rpe, n_blk, ob)
+        WH = (gpu_hmul(fac, w_mx) if wh is None else wh).reshape(E, rpe, n_blk, ob)
         bvec = mx.sum(Q3.reshape(E, rpe, n_blk, ob) * WH, axis=-1)
         del WH
         Hp, ginv = fac["hp"], fac["ginv"]
@@ -1273,15 +1297,16 @@ def gpu_gptq_refine(
     n_lut = int(lut_i8.shape[0])
     lut_f_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.float32))
     lut_i8_mx = mx.array(np.ascontiguousarray(lut_i8, dtype=np.int8))
+    wh = gpu_hmul(fac, w_mx) if fac["form"] == "full" else None
     for _ in range(cd_iters):
         w_hat = (q_mx.astype(mx.float32).reshape(rows, n_blk, outer_blk) * scales_mx[..., None]).reshape(rows, K)
         rp = _hmul_p(fac, _cols(w_mx - w_hat, fac))
         idx_p, m_p, q_p = _cd_pass(rp, _cols(idx_mx, fac), _grps(m_mx, fac), _cols(q_mx, fac), scales_mx, fac,
                                    lut_f_mx, lut_i8_mx, group_size, n_lut)
         idx_mx, m_mx, q_mx = _cols(idx_p, fac, True), _grps(m_p, fac, True), _cols(q_p, fac, True)
-        scales_mx = _refit(fac, w_mx, q_mx, scales_mx, bf16_outer)
+        scales_mx = _refit(fac, w_mx, q_mx, scales_mx, bf16_outer, wh)
     if cd_iters == 0:
-        scales_mx = _refit(fac, w_mx, q_mx, scales_mx, bf16_outer)
+        scales_mx = _refit(fac, w_mx, q_mx, scales_mx, bf16_outer, wh)
     return scales_mx, idx_mx, m_mx, q_mx
 
 
