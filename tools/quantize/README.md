@@ -237,7 +237,10 @@ The YAQA-B pack's KLD was 0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 o
 `--gpu` (on by default) runs the rotation, the HINT8 quantizer and the HINT4 rounders on MLX Metal
 (`formats/gpu_lut.py`, `formats/yaqa_gpu.py`). The GPU computes the HINT8 scales by the same rule as the CPU, a / 127
 with correctly rounded division. Its rotation and its GPTQ and YAQA run in float32, so its codes can differ from the
-CPU's result. `--no-gpu` runs everything on the CPU.
+CPU's result. HINT8 GPTQ of a 2D tensor also runs on the GPU (`gptq_hint8_rows_gpu`), with a full K x K or a 256-block
+H: the factor of H^-1 is formed once per Hessian on the CPU in float64 (MLX's linalg has no GPU form) and the sweep runs
+in float32 matmuls on the GPU; stacked experts stay on the CPU. The pack marker's `hint8_rounding.gptq_sweep` says which
+ran; `tests/hint8_gptq_gpu_test.py` compares the two. `--no-gpu` runs everything on the CPU.
 
 ## Hessian files
 

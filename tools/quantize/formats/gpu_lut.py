@@ -14,9 +14,12 @@ from .block_lm16 import LM16_SIGMA_SCALE
 from .block_lut import (
     HINT4_G16B_BIASES,
     HINT4_LUT_G16B,
+    HINT8_GPTQ_CHUNK,
     _get_g16b_tables,
     _ldlq_factor,
     default_lut_for_group,
+    hint8_gptq_plan,
+    hint8_scales,
 )
 
 
@@ -186,6 +189,88 @@ def quantize_hint8_from_rot_gpu(rot_f32: np.ndarray, is_3d: bool) -> Tuple[np.nd
     if K == 256:
         return q_all, np.ascontiguousarray(s_all.reshape(total_rows), dtype=np.float32)
     return q_all, np.ascontiguousarray(s_all.T, dtype=np.float32)
+
+
+HINT8_GPTQ_GPU_ROWS = 1 << 18  # rows per GPU pass of gptq_hint8_rows_gpu (the head: 262,144 x 5,632 f32 = 5.9 GB)
+
+
+def _hint8_gptq_sweep_gpu(Wp, R: np.ndarray, blk: np.ndarray, s_t, inv_t, chunk: int = HINT8_GPTQ_CHUNK):
+    """block_lut._ldlq_int8_sweep on MLX Metal, transposed: Wp [n, rows] f32 holds the targets in processing order (row
+    p of Wp is processing position p), R [n, n] the float64 factor (cast to f32 here), blk [n] each position's 256-block,
+    s_t / inv_t [K // 256, rows] the F scales and their inverses. Each position rounds as the F quantizer does,
+    q = clip(rint(f32(w) x inv[block]), -127, 127), and err = (w - q x s) / R[p, p] goes to the rest of its chunk position
+    by position and to the later chunks in one f32 matmul (addmm, MLX_ENABLE_TF32=0). Returns the codes [n, rows] int8
+    in processing order (an MLX array)."""
+    n = Wp.shape[0]
+    Rf = mx.array(np.asarray(R, dtype=np.float32))
+    lo, hi = mx.array(-127.0, dtype=mx.float32), mx.array(127.0, dtype=mx.float32)
+    later = mx.array(np.triu(np.ones((chunk, chunk), dtype=np.float32), 1))  # later[j, i] = 1 for i > j
+    rem = Wp
+    q_chunks = []
+    for c0 in range(0, n, chunk):
+        c1 = min(n, c0 + chunk)
+        m = c1 - c0
+        cur = rem[:m]
+        rest = rem[m:]
+        qs, errs = [], []
+        for j in range(m):
+            p = c0 + j
+            b = int(blk[p])
+            w = cur[j]
+            qf = mx.clip(mx.round(w * inv_t[b]), lo, hi)
+            qs.append(qf.astype(mx.int8))
+            e = (w - qf * s_t[b]) / Rf[p, p]
+            errs.append(e)
+            if j + 1 < m:
+                # positions j+1.. of the chunk take e x R[p, p+1:c1]; the mask keeps positions <= j exactly as they are
+                coef = Rf[p, c0:c1] * later[j, :m]
+                cur = cur - coef[:, None] * e[None, :]
+        q_chunks.append(mx.stack(qs))
+        if c1 < n:
+            rest = mx.addmm(rest, mx.transpose(Rf[c0:c1, c1:]), mx.stack(errs), alpha=-1.0, beta=1.0)
+            mx.eval(rest, q_chunks[-1])
+        else:
+            mx.eval(q_chunks[-1])
+        rem = rest
+    return mx.concatenate(q_chunks, axis=0)
+
+
+def gptq_hint8_rows_gpu(
+    W_rot: np.ndarray,
+    H: np.ndarray,
+    damp: float = 0.01,
+    actorder: bool = True,
+    plan: Optional[list] = None,
+    chunk_rows: int = HINT8_GPTQ_GPU_ROWS,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """block_lut.gptq_hint8_rows with the sweep on the GPU: the same scales (hint8_scales, a / 127 correctly rounded,
+    on the CPU), the same Hessian step (hint8_gptq_plan: symmetrize, damp x mean diagonal, act-order one column at a
+    time, the upper Cholesky factor of H^-1 in float64 on the CPU; MLX's linalg runs on the CPU stream only), the same
+    lazy batch (HINT8_GPTQ_CHUNK). The sweep (the O(rows x K^2) feedback) runs in float32 on MLX Metal
+    (_hint8_gptq_sweep_gpu), where the CPU sweep runs in float64, so codes can differ by rounding. `plan` (a
+    hint8_gptq_plan result for this H) lets a caller reuse one factor for every tensor that reads the same H.
+    Returns (q int8 [rows, K], s f32 [rows, K // 256]), gptq_hint8_rows's layout."""
+    _require_gpu()
+    rows, K = W_rot.shape
+    s, inv = hint8_scales(W_rot)
+    if plan is None:
+        plan = hint8_gptq_plan(H, K, damp, actorder)
+    q = np.empty((rows, K), dtype=np.int8)
+    step = max(int(chunk_rows), 256)
+    for r0 in range(0, rows, step):
+        r1 = min(rows, r0 + step)
+        Wm = mx.array(np.ascontiguousarray(W_rot[r0:r1], dtype=np.float32))
+        s_t = mx.contiguous(mx.transpose(mx.array(s[r0:r1])))
+        inv_t = mx.contiguous(mx.transpose(mx.array(inv[r0:r1])))
+        for cols, R in plan:
+            cols = np.asarray(cols)
+            Wp = mx.contiguous(mx.transpose(mx.take(Wm, mx.array(cols.astype(np.int32)), axis=1)))
+            qp = _hint8_gptq_sweep_gpu(Wp, R, cols // 256, s_t, inv_t)
+            q[r0:r1, cols] = np.array(mx.transpose(qp))
+            del Wp, qp
+        del Wm, s_t, inv_t
+        mx.clear_cache()
+    return q, s
 
 
 def _get_init_scales_kernel(return_assign: bool):

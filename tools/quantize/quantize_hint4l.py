@@ -71,6 +71,7 @@ from formats.gpu_lut import (
     pack_lut_g16b_b256f_gpu,
     pack_lut_gptq_b256f_gpu,
     pack_lut_gptq_g16b_b256f_gpu,
+    gptq_hint8_rows_gpu,
     pack_lut_moe_g16b_gpu,
     pack_lut_moe_gpu,
     quantize_hint8_from_rot_gpu,
@@ -260,12 +261,19 @@ def quantize_hint8_moe_from_rot(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.nda
 
 
 def quantize_hint8_gptq_from_rot(rot_f32: np.ndarray, h: np.ndarray, is_3d: bool, damp: float,
-                                 actorder: bool) -> Tuple[np.ndarray, np.ndarray]:
+                                 actorder: bool, use_gpu: bool = False,
+                                 plan: Optional[list] = None) -> Tuple[np.ndarray, np.ndarray]:
     """HINT8 by GPTQ (formats/block_lut.py gptq_hint8_rows / gptq_hint8_moe) in the RTN quantizers' output layout:
-    2D scales [K // 256, N] (or [N] when K = 256), 3D [E, N, K // 256]. The codes stay plain int8 under the RTN scales."""
+    2D scales [K // 256, N] (or [N] when K = 256), 3D [E, N, K // 256]. The codes stay plain int8 under the RTN scales.
+    use_gpu: a 2D tensor's sweep runs on MLX Metal in float32 (formats/gpu_lut.py gptq_hint8_rows_gpu; the same scales,
+    factor and lazy batch, the factor on the CPU in float64), full K x K or 256-block H alike; stacked experts stay on
+    the CPU. plan: a hint8_gptq_plan result for h, reused across tensors that read the same H (GPU path)."""
     if is_3d:
         return gptq_hint8_moe(rot_f32, h, damp=damp, actorder=actorder)
-    q, s = gptq_hint8_rows(rot_f32, h, damp=damp, actorder=actorder)
+    if use_gpu:
+        q, s = gptq_hint8_rows_gpu(rot_f32, h, damp=damp, actorder=actorder, plan=plan)
+    else:
+        q, s = gptq_hint8_rows(rot_f32, h, damp=damp, actorder=actorder)
     if rot_f32.shape[-1] == 256:
         return q, np.ascontiguousarray(s.reshape(-1), dtype=np.float32)
     return q, np.ascontiguousarray(s.T, dtype=np.float32)
@@ -882,7 +890,8 @@ def _convert_one_shard(
                         min_expert_tokens=min_expert_tokens, expert_h_shrink=expert_h_shrink,
                         rtn_without_hessian=rtn_without_hessian)
                 if h_blocks is not None:
-                    q, sc = quantize_hint8_gptq_from_rot(rot_f32, h_blocks, kind == "expert_3d", gptq_damp, actorder)
+                    q, sc = quantize_hint8_gptq_from_rot(rot_f32, h_blocks, kind == "expert_3d", gptq_damp, actorder,
+                                                         use_gpu=use_gpu)
                 elif use_gpu:
                     q, sc = quantize_hint8_from_rot_gpu(rot_f32, kind == "expert_3d")
                 elif kind == "expert_3d":
@@ -1192,7 +1201,8 @@ def hessian_source(hessians: Optional[Path]) -> Optional[Dict[str, Any]]:
             "split": m.get("split"), "files_hashed": "files" in m}
 
 
-def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Path], mode: str) -> Dict[str, Any]:
+def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Path], mode: str,
+                           gpu: bool = False) -> Dict[str, Any]:
     """The pack marker's record of how the HINT8 tensors were rounded: "gptq" when every HINT8 tensor took GPTQ,
     "rtn" when none did, "gptq+rtn" otherwise; the tensors left at RTN (no Hessian) are named by their source names
     (a stacked bank without `.weight`; hint_spec.stored_weight_key gives the stored key)."""
@@ -1209,7 +1219,15 @@ def hint8_rounding_summary(tensors: List[Dict[str, Any]], hessians: Optional[Pat
         "rtn_tensors": r,
         "grid": "symmetric int8 -127..127 under the F scales (s = max(a / 127, 1e-20)); GPTQ act-order one column at a time "
                 "(descending H diagonal) with lazy batches of 16 columns",
+        "gptq_sweep": HINT8_GPTQ_SWEEP_GPU if gpu else HINT8_GPTQ_SWEEP_CPU,
     }
+
+
+# Where HINT8 GPTQ ran (hint8_rounding_summary's gptq_sweep): before quantize/hint8-gptq-gpu every HINT8 GPTQ sweep ran
+# on the CPU in float64, with --gpu or not, and the marker had no such field.
+HINT8_GPTQ_SWEEP_CPU = "cpu: float64 sweep (block_lut.gptq_hint8_rows)"
+HINT8_GPTQ_SWEEP_GPU = ("gpu: float32 sweep on MLX Metal (gpu_lut.gptq_hint8_rows_gpu; stacked experts on the cpu), "
+                        "the factor of H^-1 in float64 on the cpu")
 
 
 def _tool_commit() -> str:
@@ -1791,7 +1809,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "tool_commit": _tool_commit(),
             "counts": counts,
             "rounding": st["rounding_record"],
-            "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
+            "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding, gpu=use_gpu),
         }
         if st["pack_name"]:
             cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
@@ -1825,7 +1843,7 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
         "tool_commit": _tool_commit(),
         "counts": counts,
         "rounding": st["rounding_record"],
-        "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
+        "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding, gpu=use_gpu),
         "sketch_rounding": yaqa_info,
         "hessian_policy": hessian_policy_summary(
             report_tensors, hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink, rtn_without_hessian),
