@@ -853,12 +853,14 @@ def gpu_ldlq_factor(Hp, d_mean, damp: float, where: str = "a Hessian block"):
 
 
 def _desc_order(m):
-    """Descending order of m [Z, G] with ties in index order (numpy's mergesort of -m), as [Z, G] indices."""
+    """Descending order of m [Z, G] (f32) with ties in index order (numpy's mergesort of -m), as [Z, G] indices: one
+    argsort of the 64-bit key (order-preserving bits of -m) << 32 | index, so equal values keep their index order."""
     G = m.shape[-1]
-    idx = mx.arange(G)
-    before = (m[:, None, :] > m[:, :, None]) | ((m[:, None, :] == m[:, :, None]) & (idx[None, None, :] < idx[None, :, None]))
-    rank = mx.sum(before.astype(mx.int32), axis=2)
-    return mx.argsort(rank, axis=1).astype(mx.uint32)
+    u = (-m).view(mx.uint32)
+    neg = (u >> 31) == 1
+    key = mx.where(neg, mx.bitwise_invert(u), u | mx.array(0x80000000, dtype=mx.uint32)).astype(mx.uint64)
+    comp = (key << 32) | mx.arange(G, dtype=mx.uint64)[None, :]
+    return mx.argsort(comp, axis=1).astype(mx.uint32)
 
 
 def _take_cols(x, idx):

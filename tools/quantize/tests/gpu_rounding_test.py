@@ -2,6 +2,7 @@
 """The GPU rounding path's own checks (box only: MLX Metal). Planted inputs, seconds each:
 
   factor      gpu_gptq_prepare against block_lut's float64 step (_gptq_prepare_full): the same act-order, and R close
+  ties        act-order with tied group means keeps numpy's mergesort order, for 16-column groups and single columns
   pad         gpu_chol_inv on an n that is not a multiple of 32 (the identity padding) against numpy
   refuse      a matrix with no Cholesky factor at any damping raises GptqFactorError by name
   identity    H = I: the full-K chunked path and the 256-block path give the same codes and selectors (the chunk
@@ -51,6 +52,20 @@ def factor() -> None:
     rel = float(np.max(np.abs(R_g - R_c)) / np.max(np.abs(R_c)))
     ok = np.array_equal(perm_g, perm_c) and rel < 1e-4
     case("factor", ok, f"act-order equal {np.array_equal(perm_g, perm_c)}; max |R_gpu - R_f64| / max |R| = {rel:.2e}")
+
+
+def ties() -> None:
+    rng = np.random.default_rng(5)
+    ok_all, msgs = True, []
+    for g in (16, 1):
+        d = rng.choice([1.0, 2.0, 3.0], size=512)  # few distinct values: many exact ties
+        H = np.diag(np.repeat(d[: 512 // g], g) if g > 1 else d)
+        _Hd, _sbo, perm_c, _R, _o, _h = bl._gptq_prepare_full(H, 0.01, True, g)
+        p = gl.gpu_gptq_prepare(mx.array(H.astype(np.float32))[None], 0.01, True, g)
+        same = np.array_equal(np.array(p["perm"][0]), perm_c)
+        ok_all = ok_all and same
+        msgs.append(f"group {g}: {'equal' if same else 'DIFFERS'}")
+    case("ties", ok_all, "; ".join(msgs))
 
 
 def pad() -> None:
@@ -104,7 +119,7 @@ def main() -> int:
     if not gl.is_gpu_available():
         print("no MLX Metal GPU")
         return 1
-    for f in (factor, pad, refuse, identity, planted):
+    for f in (factor, ties, pad, refuse, identity, planted):
         f()
     print(f"{sum(RESULTS)}/{len(RESULTS)} passed")
     return 0 if all(RESULTS) else 1
