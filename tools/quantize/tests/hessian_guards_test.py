@@ -4,7 +4,7 @@ path at its boundary. Every case was red on 3d2c6fd (the audited tree) and is gr
 
   factor-cpu     a Hessian block with no Cholesky factor at any damping is refused by name on the CPU path
                  (_gptq_prepare_blocks), never rounded with an identity factor; a positive definite block still factors
-  factor-gpu     the same on the GPU path's factor preparation (_prepare_chol_factors; needs MLX)
+  factor-gpu     the same on the GPU path's factor preparation (gpu_lut.gpu_gptq_factors; needs MLX)
   missing-h      with --hessians given, a trunk or expert tensor whose Hessian is not there is refused by name (HINT4L
                  and HINT8 alike, through tensor_hessian, the one owner); an MTP head tensor is rounded RTN only under
                  --rtn-without-hessian mtp, and recorded; without --hessians (an RTN build) nothing is refused
@@ -67,7 +67,7 @@ def bad_blocks():
 
 
 def factor_cpu():
-    from formats.block_lut import _gptq_prepare_blocks
+    from tests.reference.rounders import _gptq_prepare_blocks
 
     ok, msg = refused(lambda: _gptq_prepare_blocks(bad_blocks(), 0.01, True, 16))
     good = _gptq_prepare_blocks(bad_blocks()[:1], 0.01, True, 16)
@@ -75,11 +75,11 @@ def factor_cpu():
 
 
 def factor_gpu():
-    from formats.gpu_lut import _prepare_chol_factors
+    from formats.gpu_lut import gpu_gptq_factors
 
-    ok, msg = refused(lambda: _prepare_chol_factors(bad_blocks(), 16, 256, 0.01, True, workers=1))
-    good = _prepare_chol_factors(bad_blocks()[:1], 16, 256, 0.01, True, workers=1)
-    case("factor-gpu", ok and np.all(np.isfinite(good[1])), msg)
+    ok, msg = refused(lambda: gpu_gptq_factors(bad_blocks(), 16, 256, 0.01, True, 2))
+    good = gpu_gptq_factors(bad_blocks()[:1], 16, 256, 0.01, True, 1)
+    case("factor-gpu", ok and bool(np.all(np.isfinite(np.array(good["r"])))), msg)
 
 
 def missing_h():
@@ -150,7 +150,7 @@ def forward():
 def ref_gptq_int8(W, H, damp):
     """Textbook GPTQ onto the HINT8 grid: symmetrize, damp, per-column act-order, R = chol(H^-1)^T, one column at a
     time with the full update (no lazy batch)."""
-    from formats.block_lut import hint8_scales
+    from tests.reference.rounders import hint8_scales
 
     s, inv = hint8_scales(W.astype(np.float32))
     H = 0.5 * (H + H.T)
@@ -170,7 +170,7 @@ def ref_gptq_int8(W, H, damp):
 
 
 def hint8_actorder():
-    from formats.block_lut import gptq_hint8_rows
+    from tests.reference.rounders import gptq_hint8_rows
 
     rng = np.random.default_rng(5)
     W = rng.standard_normal((12, 512)).astype(np.float32)
@@ -205,7 +205,7 @@ def sweep_only_cpu():
     import argparse
 
     import quantize_hint4l as qh
-    from formats import block_lut as bl
+    from tests.reference import rounders as bl
 
     W, H, Hb = planted_wh()
     al = (0.90, 1.0, 1.10)

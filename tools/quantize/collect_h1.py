@@ -901,7 +901,7 @@ def compare(args: argparse.Namespace) -> int:
 
 def selftest(args: argparse.Namespace) -> int:
     """The rotation of a Gram against the Gram of rotated inputs (float64), and Sums against NumPy, on random data."""
-    from formats.block_lut import rotate_h256_f32
+    from tests.reference.rounders import rotate_h256_f32  # the f32 CPU rotation, the reference
 
     rng = np.random.default_rng(7)
     for K in (256, 512, 2048):

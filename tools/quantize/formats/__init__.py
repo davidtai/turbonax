@@ -1,4 +1,5 @@
-"""4-bit-to-int8 quantization prototypes built on HINT8 (H256 + B256F)."""
+"""4-bit-to-int8 quantization formats built on HINT8 (H256 + B256F): tables, pack and unpack. Rounding that
+writes a pack runs on the GPU (gpu_lut.round_tensor); the numpy rounders are tests/reference."""
 
 from .common import (
     E2M1,
@@ -7,7 +8,6 @@ from .common import (
     eval_metrics,
     make_test_suite,
     quant_affine4_g64,
-    quant_hint8_b256f,
     quant_mxfp4,
     quant_nvfp4,
     rotate_h256,
@@ -18,10 +18,6 @@ from .block_lut import (
     HINT4_LUT_G16,
     HINT4_LUT_G32,
     baseline_lut,
-    pack_lut_b256f,
-    pack_lut_gptq_b256f,
-    pack_lut_moe,
-    rotate_h256_f32,
     unpack_lut_moe,
     unpack_lut_to_int8,
 )
@@ -50,17 +46,12 @@ __all__ = [
     "eval_metrics",
     "make_test_suite",
     "pack_lm16_b256f",
-    "pack_lut_b256f",
-    "pack_lut_gptq_b256f",
-    "pack_lut_moe",
     "pack_trellis_open256",
     "pack_trellis_tb256",
     "quant_affine4_g64",
-    "quant_hint8_b256f",
     "quant_mxfp4",
     "quant_nvfp4",
     "rotate_h256",
-    "rotate_h256_f32",
     "splitmix64_signs",
     "unpack_lm16_to_int8",
     "unpack_lut_moe",
