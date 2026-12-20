@@ -61,12 +61,13 @@ Python, takes the parser's default, and `convert` reads its settings from `conve
 | After the sweep | 2 rounds of coordinate descent, each followed by the H-weighted outer-scale refit (`--cd-iters` 2) |
 | Expert Hessians | one Hessian per expert; an expert with fewer routed tokens than K takes the bank Hessian; no shrink; no shared bank Hessian |
 | Tensors without a Hessian | the MTP head's tensors round RTN (`--rtn-without-hessian mtp`); any other such tensor is refused |
-| Compute | Metal GPU (`--gpu`), one shard at a time (`--workers 1`; more than 1 with `--gpu` is refused, so give `--no-gpu` for parallel CPU workers); every tensor's unpack round trip checked (`--verify`) |
+| Compute | Metal GPU only, one shard at a time; every tensor's unpack round trip checked (`--verify`) |
 | N-gram table format | `hint4xl` (`L4G16M8-B128F`), `--gram balanced` |
 
 R0's recorded commands also gave `--batch 1 --forward omlx`, `--trunk-format hint8 --expert-format hint4l-g16 --gpu
---rtn-without-hessian mtp --verify` explicitly. `tests/standard_recipe_test.py` checks that those commands and the
-commands above resolve to the same settings. Its `build` case runs the bare quantize command end to end on a small
+--rtn-without-hessian mtp --verify` explicitly. `--gpu` no longer exists: the GPU is the only path, and the parser
+refuses the flag. `tests/standard_recipe_test.py` checks that those commands, without `--gpu`, and the commands above
+resolve to the same settings. Its `build` case runs the bare quantize command end to end on a small
 synthetic checkpoint and checks that the pack records R0's recipe fields.
 
 ### Time and memory
@@ -141,8 +142,8 @@ including the round-to-nearest build of Qwen4-35B-A3B-HINT4L, which the [researc
 measures as HINT4L-GPTQ-RP. The tool refuses a source that is already quantized, so every pack starts from the 16-bit
 checkpoint.
 
-The quantizer needs Python 3.9 or later and NumPy. Its default `--gpu` also needs MLX on an Apple silicon Mac; give
-`--no-gpu` to run on the CPU. Run it from any directory; it finds its `formats` package next to itself.
+The quantizer needs Python 3.9 or later, NumPy, and MLX on an Apple silicon Mac: every rounding runs on the GPU. Run
+it from any directory; it finds its `formats` package next to itself.
 
 ```bash
 # Print the plan (each tensor's format and the estimated size) without writing; needs no Hessians
@@ -151,7 +152,7 @@ python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dry-run
 # Experimental: round to nearest, with no calibration data
 python3 tools/quantize/quantize_hint4l.py --src /path/to/model --dst /path/to/model-hint4l-rtn --no-hessians
 
-# The self-contained check: synthetic checkpoints, round trips and GPTQ gains (the GPU cases need MLX)
+# The self-contained check: synthetic checkpoints, round trips and GPTQ gains
 python3 tools/quantize/quantize_hint4l.py --oracle
 ```
 
@@ -184,23 +185,26 @@ sha256 in `hint_spec.py` (`LUT_TABLE_SHA256`) and refuses any other table (`load
 
 ## Rounding
 
-The tool picks the codes, the selectors and the block scales of each 256-value block in one of three ways.
+The tool picks the codes, the selectors and the block scales of each 256-value block in one of three ways. All three
+run on the GPU through one entry point, `round_tensor` (`formats/gpu_lut.py`); see "Where the rounding runs" below.
+The functions named in this section are the numpy float64 reference rounders in `tests/reference/`, which the GPU
+code follows step for step.
 
 GPTQ is the recipe's rounding (`--rounding gptq`, the default, with `--hessians`). It follows Frantar et al.: it
 rounds column by column and feeds each error forward through the Cholesky factor of the inverse Hessian, H = Σ xᵀx of
-the layer's input on calibration tokens (`_ldlq_lut_sweep`, `formats/block_lut.py`). Our GPTQ differs from the
+the layer's input on calibration tokens (`_ldlq_lut_sweep`). Our GPTQ differs from the
 paper's in six ways:
 
 - The grid is a HINT4 table, not a uniform grid per group. The table has 16 rows of 16 int8 levels for HINT4M and
   HINT4L, and 256 rows for HINT4XL. Each group has one selector, and each 256 weights have one f32 scale.
 - Each block scale is the best of a few multiples of the start scale by the Hessian-weighted error
-  (`_init_scales_h_weighted`, `formats/block_lut.py`). By default these are RTN's 0.90, 1.0 and 1.10; with
+  (`_init_scales_h_weighted`). By default these are RTN's 0.90, 1.0 and 1.10; with
   `--fast`, six multiples from 0.82 to 1.12. GPTQ uses min-max.
 - After the sweep, `--cd-iters` passes (2 by default) of coordinate descent pick codes again against the Hessian, and
-  each pass ends with a closed-form refit of the block scales (`_cd_refine_lut`, `formats/block_lut.py`).
+  each pass ends with a closed-form refit of the block scales (`_cd_refine_lut`).
 - The Hessians are the 256 × 256 diagonal blocks of the H256-rotated input, and each block is swept on its own
-  (`pack_lut_gptq_b256f`, `formats/block_lut.py`). The tool also accepts full K × K Hessians, for a linear, a whole
-  bank or each expert, and rounds them on the CPU (`pack_lut_gptq_full_k`, `formats/block_lut.py`).
+  (`pack_lut_gptq_b256f`). The tool also accepts full K × K Hessians, for a linear, a whole bank or each expert
+  (`pack_lut_gptq_full_k`): act-order then runs over all K columns.
 - Act-order moves whole groups (16 columns for HINT4L), in descending mean H diagonal inside each block. GPTQ sorts
   single columns.
 - Each routed expert has its own Hessian (see "Hessian files").
@@ -212,7 +216,7 @@ RTN. The HINT8 grid is plain symmetric int8, -127..127, under the RTN block scal
 leaves unchanged. Each column rounds as RTN does, rint(f32(w) × 1/s), and the error feeds forward through the
 Cholesky factor, with the same damping as the HINT4 GPTQ. HINT8 has no selector groups, so act-order moves single
 columns, as in the GPTQ paper, and the error reaches later columns in lazy batches of 16 (`gptq_hint8_rows`,
-`_ldlq_int8_sweep`, `formats/block_lut.py`). With an identity Hessian the codes are exactly RTN's (`--oracle`, case
+`_ldlq_int8_sweep`). With an identity Hessian the codes are exactly RTN's (`--oracle`, case
 12). The marker's `hint8_rounding` records which HINT8
 tensors took GPTQ and names the ones left at RTN.
 
@@ -222,26 +226,36 @@ two known differences ([Appendix M.4](../../docs/paper/README.md#m4-gptq-against
 Round to nearest (RTN, `--no-hessians`) is experimental and needs no calibration data. Without `--hessians` or
 `--no-hessians` the tool refuses to round. For each block RTN sets a start scale from the largest sub-block RMS. For
 each group it tries every table row, takes the nearest level for each value, and keeps the row with the smallest
-squared error. Then it refits the block scale by least squares (`pack_lut_b256f`, `formats/block_lut.py`). It tries
+squared error. Then it refits the block scale by least squares (`pack_lut_b256f`). It tries
 the start scales 0.90, 1.0 and 1.10 and runs two passes; `--fast` runs one pass at 1.0 (`round_settings`).
 
 YAQA (`--rounding yaqa --sketch <dir>`) is an experimental research option. It rounds each expert against a
 Kronecker-factored sketch of the model's KL Hessian, H_O ⊗ H_I, with feedback along both the output and the input
-dimension (`pack_lut_yaqa`, `formats/yaqa.py`). With a diagonal H_O it runs GPTQ's code path, bit for bit.
-`--yaqa-mode paper`, which rounds as the official YAQA code does, needs a module that this directory does not include.
+dimension (`pack_lut_yaqa`). With a diagonal H_O it runs GPTQ's code path, bit for bit. The input factor may be
+256-blocks or full K × K. Paper mode (`--yaqa-mode paper`, the official code's form) is not in this tool.
 `--rounding gptq --sketch <dir>` runs GPTQ on the sketch's own H1. On Qwen4-35B-A3B at 2,048 calibration sequences,
-YAQA in paper mode (run from that module) scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out
+YAQA in paper mode (run from another branch) scored 19.3% ± 7.2% worse than GPTQ with the full H1 on a held-out
 Fisher-weighted error ([Appendix M.5](../../docs/paper/README.md#m5-yaqa-against-its-paper-and-its-official-code)).
 The YAQA-B pack's KLD was 0.04103 against 0.03911 for HINT4L-GPTQ-RP (Table M3 of the report).
 
-`--gpu` (on by default) runs the rotation, the HINT8 quantizer and the HINT4 rounders on MLX Metal
-(`formats/gpu_lut.py`, `formats/yaqa_gpu.py`). The GPU computes the HINT8 scales by the same rule as the CPU, a / 127
-with correctly rounded division. Its rotation and its GPTQ and YAQA run in float32, so its codes can differ from the
-CPU's result. HINT8 GPTQ of a 2D tensor also runs on the GPU (`gptq_hint8_rows_gpu`), with a full K x K or a 256-block
-H: the factor of H^-1 (a blocked Cholesky and triangular inverse from MLX matmuls, since MLX's linalg runs only on the
-CPU stream) and the sweep both run in float32 on the GPU; stacked experts stay on the CPU. `finish_gram_gpu` adds raw
-x^T x parts and rotates the Gram into the H256 basis on the GPU. The pack marker's `hint8_rounding.gptq_sweep` says which
-ran; `tests/hint8_gptq_gpu_test.py` compares the two. `--no-gpu` runs everything on the CPU.
+### Where the rounding runs
+
+Every rounding that writes a pack runs on the GPU (MLX Metal), through one entry point, `round_tensor` in
+`formats/gpu_lut.py`. It is a table from the format, the tensor's rows (a 2-D tensor or a stacked bank) and the
+Hessian's form (none, 256-blocks or full K × K, shared or per expert, or YAQA factors) to a GPU rounder. It checks the
+Hessian's shape against the tensor, and it refuses a form that the table does not have, by name. There is no CPU path
+and no switch for one: `--gpu`, `--no-gpu`, `--workers` and `--no-actorder` are gone, and the parsers refuse them. The
+H256 rotation, the HINT8 scales (a / 127, correctly rounded, equal bit for bit to the float64 reference for every
+finite a), GPTQ's Hessian step (damping, act-order and the factor of H^-1, a recursive Cholesky and triangular inverse
+from MLX f32 matmuls), the sweeps, coordinate descent and the scale refits all run there, in float32. Full K × K
+Hessians sweep in chunks of 256 columns, and each chunk's error reaches the later columns in one matmul.
+
+The numpy float64 rounders are in `tests/reference/`, for the checks only: `tests/gpu_rounding_parity.py` compares
+the GPU with them on real tensors, and `--oracle` and the tests use them. No pack builder loads them
+(`tests/round_tensor_test.py`). The GPU's codes can differ from the float64 reference's where the feedback order
+rounds differently; the parity check bounds the GPU's Hessian-weighted error at 1.01 times the reference's.
+`finish_gram_gpu` adds raw x^T x parts and rotates the Gram into the H256 basis on the GPU. A box job that builds a
+pack runs `require_round_tensor.sh <turbonax tree>` in its preflight: it refuses a checkout older than `round_tensor`.
 
 ## Hessian files
 
@@ -272,7 +286,10 @@ Run every test on a box with the quantizer venv, never on a laptop.
 
 | Command | What it checks |
 |---|---|
-| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusals (no Hessians, `--workers` with `--gpu`); the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`, needs MLX Metal); `assemble --expect-sha256` on a tiny table (`ngram-sha`) |
+| `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusal of a run with no Hessians; the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`); `assemble --expect-sha256` on a tiny table (`ngram-sha`) |
+| `tests/round_tensor_test.py` | Every builder (convert, `splice_trunk.py build`, the n-gram `convert`) rounds each tensor through `round_tensor` and loads no reference rounder; the parsers refuse the removed flags; `round_tensor`'s refusals by name; the HINT8 scale rule bit for bit over every finite f32; `require_round_tensor.sh` |
+| `tests/gpu_rounding_test.py`, `tests/hint8_gptq_gpu_test.py` | The GPU factor, act-order ties, padding, refusal; HINT4 and HINT8 GPTQ on planted Hessians against the reference |
+| `tests/gpu_rounding_parity.py` | The GPU rounders against the float64 reference on real tensors and real Hessians (codes, proxy, SQNR, seconds); needs data, see its header |
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
@@ -286,15 +303,16 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `collect_h1.py` | Collects the GPTQ Hessians (H1) from a BF16 forward, oMLX's by default; `compare` diffs two H1 directories |
 | `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
-| `formats/block_lut.py` | The HINT4 tables, RTN, GPTQ with coordinate descent, and the decoders |
+| `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack |
 | `formats/block_lm16.py` | A 16-level Lloyd-Max codebook whose scale constant the HINT4 rounders use |
-| `formats/common.py` | The H256 rotation in float64, the HINT8 quantizer, baseline 4-bit formats and the error metrics |
+| `formats/common.py` | The H256 rotation in float64, baseline 4-bit formats and the error metrics |
 | `formats/trellis.py` | Trellis-coded 4-bit prototypes that the package exports; the quantizer does not write them |
-| `formats/gpu_lut.py`, `formats/mlx_f32.py` | The MLX Metal kernels, and the MLX import that keeps float32 matmuls at full precision |
-| `formats/yaqa.py`, `formats/yaqa_gpu.py` | YAQA on the CPU and the GPU, and the reader of sketch directories |
+| `formats/gpu_lut.py`, `formats/mlx_f32.py` | `round_tensor` and the MLX Metal kernels behind it, and the MLX import that keeps float32 matmuls at full precision |
+| `formats/yaqa.py`, `formats/yaqa_gpu.py` | YAQA's math and the reader of sketch directories; YAQA on the GPU |
 | `splice_trunk.py` | Builds packs from other packs byte for byte: the GPTQ trunk splice, the donor splice and the per-layer splice (`layers`), each with its check |
 | `e2e_kld_scale_ft.py` | Experimental: end-to-end KLD fine-tuning of the expert outer scales, and the Qwen4 forward that `collect_h1.py --forward e2e` runs |
-| `tests/` | The tests in "Tests" above |
+| `tests/` | The tests in "Tests" above; `tests/reference/` holds the numpy float64 reference rounders |
+| `require_round_tensor.sh` | A box job's preflight: refuses a TurboNAX checkout older than `round_tensor` |
 
 The YAQA sketch collector, `yaqa_sketch.py`, is not in this directory. The format of a sketch directory is described
 in `formats/yaqa.py` ("the sketch store").

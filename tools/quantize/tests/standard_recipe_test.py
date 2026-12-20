@@ -12,15 +12,14 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    command line (every other field from build_parser()'s defaults, the one owner)
   hessians         leaving out --hessians without --no-hessians is refused by name, by convert_settings and by the
                    command line (main), before any file is read; --no-hessians gives an RTN build; --no-hessians with
-                   --hessians is refused; --dry-run needs no Hessians; --no-gpu and --no-verify turn their defaults off
-  workers          --workers above 1 with --gpu (the default) is refused by name, by convert_settings and by main,
-                   before any file is read (it used to be forced to 1 with a printed line); --no-gpu keeps the workers
+                   --hessians is refused; --dry-run needs no Hessians; --no-verify turns its default off
   build            the real convert, end to end, through main with the bare recipe command line (--src --dst
                    --hessians) on the oracle's synthetic checkpoint plus an MTP head, with a collector-form H1 dir
                    (recipe_inputs): the pack's hint4l_quant marker, its report's hessian_policy and every quantized
                    tensor's record equal R0's recipe fields (R0_MARKER, R0_HESSIAN_POLICY, R0_TENSOR_CLASSES; no path,
-                   sha256 or count). Needs MLX Metal (the recipe's --gpu): on a box without it the case fails and says so
-  rtn-record       a --no-hessians build (CPU) on the oracle checkpoint records no rtn_without_hessian_rule in its
+                   sha256 or count). Needs MLX Metal (every rounding runs on the GPU): on a box without it the case
+                   fails and says so
+  rtn-record       a --no-hessians build on the oracle checkpoint records no rtn_without_hessian_rule in its
                    hessian_policy (the rule applies to --hessians builds only; the build case checks it is "mtp" there)
   ngram            quantize_ple_ngram.py convert with only --src and --out resolves to the published table's
                    settings (--gram balanced, --format hint4xl: L4G16M8-B128F on the g16-m8-v1 table, checked by
@@ -31,7 +30,8 @@ through the tool's own owner, then compares them field by field to RECIPE below.
                    right sha256 assembles and records it in config.json's ple_ngram_table
 
 R0's argv below is copied from its records (collect.watchdog.json, build.watchdog.json; standard-recipe/r0-records),
-with the box paths replaced by placeholders. No placeholder path is read: the collect, quantize, hessians, workers and
+with the box paths replaced by placeholders and R0's --gpu left out (the flag is gone: the GPU is the only path; the
+parser refuses it, tests/round_tensor_test.py). No placeholder path is read: the collect, quantize, hessians and
 ngram checks stop before the file system. The ngram case reads the repository's own table, src/hint4l/lut_g16_m8_v1.npy
 (fmt_of); the build, rtn-record and ngram-sha cases write and read only their own temporary directories.
 
@@ -88,11 +88,9 @@ RECIPE = {
         "actorder": True,
         "cd_iters": 2,
         "post_sweep": "2 rounds of coordinate descent, each followed by the H-weighted outer-scale refit",
-        "workers": 1,
         "mixed_hint8_layers": set(),
         "emit_as_hint8": False,
         "bf16_scales": False,
-        "gpu": True,
         "verify": True,
         "lut_npy": None,
         "rounding": "gptq",
@@ -105,7 +103,6 @@ RECIPE = {
         "sketch_truncated_ok": False,
         "yaqa_row_block": 64,
         "yaqa_damp_out": None,
-        "yaqa_paper": None,
         "shared_bank_hessian": False,
         "min_expert_tokens": None,  # K, the projection's input width
         "expert_h_shrink": False,
@@ -172,7 +169,7 @@ R0_COLLECT = ["collect", "--model", SRC, "--tokens", TOKENS, "--out", H1_OUT, "-
               "--cache-limit-gib", "16", "--mem-limit-gib", "240"]
 
 BARE_QUANTIZE = ["--src", SRC, "--dst", DST, "--hessians", HESSIANS]
-R0_QUANTIZE = ["--src", SRC, "--dst", DST, "--trunk-format", "hint8", "--expert-format", "hint4l-g16", "--gpu",
+R0_QUANTIZE = ["--src", SRC, "--dst", DST, "--trunk-format", "hint8", "--expert-format", "hint4l-g16",
                "--rtn-without-hessian", "mtp", "--verify", "--hessians", HESSIANS, "--pack-name", "HINT4L-QA-R0"]
 
 BARE_NGRAM_CONVERT = ["convert", "--src", SRC, "--out", ARTIFACT]
@@ -257,12 +254,12 @@ def hessians():
     r3, m3 = refusal(lambda: qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--no-hessians"])), "--no-hessians")
     dry = qh.convert_settings(ap.parse_args(["--src", SRC, "--dry-run"]))
     dry_ok = dry["hessians"] is None and not dry["no_hessians"]
-    off = qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--no-gpu", "--no-verify"]))
-    off_ok = off["gpu"] is False and off["verify"] is False
+    off = qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--no-verify"]))
+    off_ok = off["verify"] is False
     case("hessians", r1 and r2 and rtn_ok and r3 and dry_ok and off_ok,
          f"no --hessians refused by convert_settings {r1} ({m1}); by main {r2} ({m2}); --no-hessians is an RTN build "
-         f"{rtn_ok}; --no-hessians with --hessians refused {r3} ({m3}); --dry-run needs none {dry_ok}; --no-gpu and "
-         f"--no-verify turn them off {off_ok}")
+         f"{rtn_ok}; --no-hessians with --hessians refused {r3} ({m3}); --dry-run needs none {dry_ok}; --no-verify "
+         f"turns it off {off_ok}")
 
 
 RECIPE_QUANTIZED = (  # the tensors the recipe quantizes in recipe_inputs' checkpoint
@@ -342,8 +339,8 @@ def build():
     import quantize_hint4l as qh
 
     if not qh.is_gpu_available():
-        case("build", False, "MLX Metal is not available on this box: the recipe rounds on the GPU (--gpu, on by "
-             "default), so its build cannot run here. Run this case on a box with MLX on Apple silicon")
+        case("build", False, "MLX Metal is not available on this box: every rounding runs on the GPU, so the "
+             "build cannot run here. Run this case on a box with MLX on Apple silicon")
         return
     with tempfile.TemporaryDirectory(prefix="standard_recipe_build_") as td:
         root = Path(td)
@@ -405,7 +402,7 @@ def rtn_record():
         src.mkdir()
         qh.oracle_checkpoint(src, np.random.default_rng(2026))
         dst = root / "pack"
-        rc = qh.main(["--src", str(src), "--dst", str(dst), "--no-hessians", "--no-gpu"])  # CPU: runs on any box
+        rc = qh.main(["--src", str(src), "--dst", str(dst), "--no-hessians"])
         hp = json.loads((dst / "hint4l_report.json").read_text())["hessian_policy"]
     ok = rc == 0 and "rtn_without_hessian_rule" not in hp and hp.get("rtn_without_hessian") == [] and hp.get("hessians") is None
     case("rtn-record", ok,
@@ -492,20 +489,7 @@ def ngram_sha():
          f"nothing written {nothing2}; the right sha256 assembles and records it {ok_right}")
 
 
-def workers():
-    import quantize_hint4l as qh
-
-    ap = qh.build_parser()
-    r1, m1 = refusal(lambda: qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--workers", "4"])), "--workers", "--gpu")
-    r2, m2 = refusal(lambda: qh.main(BARE_QUANTIZE + ["--workers", "4"]), "--workers", "--gpu")
-    cpu = qh.convert_settings(ap.parse_args(BARE_QUANTIZE + ["--no-gpu", "--workers", "4"]))
-    cpu_ok = cpu["workers"] == 4 and cpu["gpu"] is False
-    case("workers", r1 and r2 and cpu_ok,
-         f"--workers 4 with the default --gpu refused by convert_settings {r1} ({m1}); by main {r2} ({m2}); "
-         f"--no-gpu --workers 4 keeps 4 CPU workers {cpu_ok}")
-
-
-CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "workers": workers, "build": build,
+CASES = {"collect": collect, "quantize": quantize, "hessians": hessians, "build": build,
          "rtn-record": rtn_record, "ngram": ngram, "ngram-sha": ngram_sha}
 
 

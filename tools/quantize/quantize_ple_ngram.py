@@ -29,7 +29,7 @@ Two Grams (--gram): `raw` is W_h^T W_h of the joined [key; value] projection, so
 alike (for isotropic rows E|W e|^2 is proportional to |W|_F^2). The key is RMS-normed before the gate and the value
 is used as it is, so neither output's raw scale is the right weight; the proxy picks between the two.
 
-Subcommands (box only; CPU):
+Subcommands (box only; the rounding on the GPU, formats/gpu_lut.round_tensor):
     selftest                                       round trip of each row format; GPTQ beats RTN on its objective
     proxy    --src BF16 --calib X.npy --seqs a:b   held-out output error of RTN vs GPTQ on calibration n-grams, per
              [--gram G] [--formats hint4l,hint4xl] format (and HINT4XL against HINT4L when both run)
@@ -63,15 +63,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from formats.block_lm16 import LM16_SIGMA_SCALE  # noqa: E402
-from formats.block_lut import (  # noqa: E402
-    HINT4_LUT_G16,
-    _get_sym_pos_tables,
-    _gptq_prepare_full,
-    _ldlq_lut_sweep,
-    nearest_level_tables,
-)
+from formats.block_lut import HINT4_LUT_G16, _get_sym_pos_tables, nearest_level_tables  # noqa: E402
 from formats.common import bf16_round  # noqa: E402
+from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
 
 ROW = 128
 GROUP = 16
@@ -216,109 +210,14 @@ def bf16_bits_to_f32(u16: np.ndarray) -> np.ndarray:
 # Rounding
 
 
-def _assign(b: np.ndarray, h: np.ndarray, scale: np.ndarray, fmt: Fmt):
-    """Nearest level per value and the h-weighted best table row per group, then the h-weighted least-squares scale.
-    b [R, 8, 16] f32, h [1, 8, 16] f32, scale [R, 1, 1] f32 -> (q levels f32 [R, 8, 16], sel u8 [R, 8], s [R, 1, 1])."""
-    bn = b / scale
-    best_e = np.full(b.shape[:2], np.inf, dtype=np.float32)
-    best_m = np.zeros(b.shape[:2], dtype=np.uint8)
-    if fmt.sym:
-        a = np.abs(bn)
-        key = np.clip(np.ceil(a * np.float32(2.0)) - np.float32(1.0), 0, 255).astype(np.uint8)
-        for m in range(fmt.lut.shape[0]):
-            d = a - fmt.pos_q[m][key]
-            e = np.einsum("rgk,rgk->rg", d * h, d)
-            better = e < best_e
-            best_e = np.where(better, e, best_e)
-            best_m = np.where(better, np.uint8(m), best_m)
-        qpos = fmt.pos_q[best_m[:, :, None], key]
-        q = np.where(bn <= 0, -qpos, qpos).astype(np.float32)
-    else:
-        kbin = np.clip(np.floor((bn + np.float32(128.0)) * np.float32(2.0)), 0, 511).astype(np.intp)
-        for m in range(fmt.lut.shape[0]):
-            d = bn - fmt.near_q32[m][kbin]
-            e = np.einsum("rgk,rgk->rg", d * h, d)
-            better = e < best_e
-            best_e = np.where(better, e, best_e)
-            best_m = np.where(better, np.uint8(m), best_m)
-        q = fmt.near_q32[best_m[:, :, None].astype(np.intp), kbin]
-    num = np.sum(h * b * q, axis=(1, 2), dtype=np.float64)
-    den = np.maximum(np.sum(h * q * q, axis=(1, 2), dtype=np.float64), 1e-20)
-    s = np.maximum(num / den, 1e-20).astype(np.float32).reshape(-1, 1, 1)
-    return q, best_m, s
-
-
-def _start_scale(b: np.ndarray) -> np.ndarray:
-    rms = np.sqrt(np.mean(b * b, axis=2))
-    return (np.maximum(np.max(rms, axis=1), np.float32(1e-20)) * np.float32(LM16_SIGMA_SCALE)).reshape(-1, 1, 1)
-
-
-def _scale_search(b: np.ndarray, h: np.ndarray, alphas, fmt: Fmt) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Two assign passes per start multiple; keep each row's least h-weighted error. Returns (q, sel, s)."""
-    s0 = _start_scale(b)
-    best = None
-    for alpha in alphas:
-        q, m, s = _assign(b, h, s0 * np.float32(alpha), fmt)
-        q, m, s = _assign(b, h, s, fmt)
-        err = np.sum(h * (b - q * s) ** 2, axis=(1, 2), dtype=np.float64)
-        if best is None:
-            best = [q, m, s, err]
-        else:
-            w = err < best[3]
-            best[0] = np.where(w[:, None, None], q, best[0])
-            best[1] = np.where(w[:, None], m, best[1])
-            best[2] = np.where(w[:, None, None], s, best[2])
-            best[3] = np.where(w, err, best[3])
-    return best[0], best[1], best[2]
-
-
-def rtn_rows(w: np.ndarray, fmt: Fmt) -> np.ndarray:
-    """Round to nearest (quantize_hint4l.py's RTN settings on one 128-value block): decoded bf16 bits [R, 128]."""
-    r = w.shape[0]
-    b = np.asarray(w, dtype=np.float32).reshape(r, NGRP, GROUP)
-    q, _m, s = _scale_search(b, np.ones((1, NGRP, GROUP), np.float32), RTN_ALPHAS, fmt)
-    v = (s.reshape(r, 1).astype(np.float32) * q.reshape(r, ROW)).astype(np.float32)
-    return (bf16_round(v).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-
-
-class HeadFactor:
-    """GPTQ's step on G_h: symmetrise, damp, order 16-value groups by mean diagonal (act-order), factor."""
-
-    def __init__(self, gram: np.ndarray):
-        self.G = np.asarray(gram, dtype=np.float64)
-        self.H, self.sb_order, self.col_perm, self.L, self.obs_w, self.h_diag = _gptq_prepare_full(
-            self.G, DAMP, True, GROUP)
-
-
-def gptq_rows(w: np.ndarray, f: HeadFactor, fmt: Fmt) -> np.ndarray:
-    """GPTQ/LDLQ on one head's rows w [R, 128] -> packed rows [R, 72] u8.
-
-    Start scale: the diag(H)-weighted search of pack_lut_gptq_b256f. Sweep: the shared _ldlq_lut_sweep with one
-    128-value block per row. Then the closed-form scale s = q^T H w / q^T H q, kept where it lowers d^T H d."""
-    r = w.shape[0]
-    w64 = np.asarray(w, dtype=np.float64)
-    b = w64.astype(np.float32).reshape(r, NGRP, GROUP)
-    _q, _m, s0 = _scale_search(b, f.h_diag.astype(np.float32).reshape(1, NGRP, GROUP), fmt.alphas, fmt)
-    scales = s0.reshape(r, 1).astype(np.float64)
-    all_idx = np.empty((r, 1, NGRP, GROUP), dtype=np.uint8)
-    all_m = np.empty((r, 1, NGRP), dtype=np.uint8)
-    all_q = np.empty((r, 1, NGRP, GROUP), dtype=np.int8)
-    wg = np.array(w64[:, f.col_perm], dtype=np.float64, copy=True)
-    _ldlq_lut_sweep(wg, f.L, f.obs_w, f.sb_order, scales, fmt.lut, fmt.lut_f, GROUP, all_idx, all_m, all_q, block_size=ROW,
-                    near_q=None if fmt.sym else fmt.near_q)
-    q = all_q.reshape(r, ROW).astype(np.float64)
-    qh = q @ f.H
-    qhw = np.einsum("rk,rk->r", qh, w64)
-    qhq = np.maximum(np.einsum("rk,rk->r", qh, q), 1e-20)
-    s_old = scales[:, 0]
-    s_fit = qhw / qhq
-
-    def obj(s):
-        return s * s * qhq - 2.0 * s * qhw  # d^T H d minus the constant w^T H w
-
-    use = (s_fit > 1e-20) & np.isfinite(s_fit) & (obj(s_fit) < obj(s_old))
-    s_new = np.where(use, s_fit, s_old).astype(np.float32)
-    return fmt.pack(all_idx.reshape(r, ROW), all_m.reshape(r, NGRP), s_new)
+def gptq_rows_gpu(w: np.ndarray, gram: np.ndarray, fmt: Fmt) -> np.ndarray:
+    """GPTQ/LDLQ on one head's rows w [R, 128] under its Gram, on the GPU (round_tensor, form hint4-b128f) -> packed rows
+    [R, row_bytes] u8. Start scale: the diag(H)-weighted search (2 passes per alpha of fmt.alphas); sweep: act-order
+    LDLQ with one 128-value block per row; then the closed-form scale s = q^T H w / q^T H q, kept where it lowers
+    d^T H d (H damped by DAMP x mean diagonal). The numpy reference: tests/reference/ngram_ref.py gptq_rows."""
+    idx, sel, sc = round_tensor(np.ascontiguousarray(w, dtype=np.float32), np.asarray(gram),
+                                RoundForm("hint4-b128f", lut=fmt.lut, alphas=tuple(fmt.alphas), damp=DAMP))
+    return fmt.pack(idx, sel, sc)
 
 
 def row_objective(w: np.ndarray, v: np.ndarray, gram: np.ndarray) -> np.ndarray:
@@ -448,6 +347,8 @@ def ngram_rows(tokens: np.ndarray, mult: np.ndarray, vocab: np.ndarray, offs: np
 
 
 def cmd_selftest(_args) -> int:
+    from tests.reference.ngram_ref import rtn_rows  # RTN, the comparison arm (a check, not the table's rounder)
+
     ok = True
     for key in FORMAT_KEYS:
         fmt = fmt_of(key)
@@ -475,7 +376,7 @@ def cmd_selftest(_args) -> int:
         wproj = rng.standard_normal((640, ROW)) @ (np.eye(ROW) + 0.6 * rng.standard_normal((ROW, ROW)) / np.sqrt(ROW))
         gram = wproj.T @ wproj
         rows = rng.laplace(size=(2048, ROW)) * 0.02
-        v_g = bf16_bits_to_f32(fmt.decode_bf16(gptq_rows(rows, HeadFactor(gram), fmt)))
+        v_g = bf16_bits_to_f32(fmt.decode_bf16(gptq_rows_gpu(rows, gram, fmt)))
         v_r = bf16_bits_to_f32(rtn_rows(rows, fmt))
         o_g = row_objective(rows, v_g, gram).mean()
         o_r = row_objective(rows, v_r, gram).mean()
@@ -492,18 +393,19 @@ def cmd_selftest(_args) -> int:
 
 
 def _proxy_head(args):
-    """One head's rows: RTN and GPTQ for each format on one Gram. Returns ({arm: bf16 bits}, {fmt: (obj gptq, obj rtn,
-    w^T G w)}, {fmt: GPTQ seconds})."""
+    """One head's rows: RTN (the reference, tests/reference/ngram_ref.py) and GPTQ (the GPU, as convert rounds) for each
+    format on one Gram. Returns ({arm: bf16 bits}, {fmt: (obj gptq, obj rtn, w^T G w)}, {fmt: GPTQ seconds})."""
+    from tests.reference.ngram_ref import rtn_rows
+
     w_bits, gram, keys = args
     w = bf16_bits_to_f32(w_bits)
-    f = HeadFactor(gram)
     bits, obj, secs = {}, {}, {}
     wgw = np.einsum("rk,rk->r", w.astype(np.float64) @ gram, w.astype(np.float64)).sum()
     for key in keys:
         fmt = fmt_of(key)
         bits["rtn-" + key] = rtn_rows(w, fmt)
         t0 = time.time()
-        bits["gptq-" + key] = fmt.decode_bf16(gptq_rows(w, f, fmt))
+        bits["gptq-" + key] = fmt.decode_bf16(gptq_rows_gpu(w, gram, fmt))
         secs[key] = time.time() - t0
         obj[key] = (row_objective(w, bf16_bits_to_f32(bits["gptq-" + key]), gram).sum(),
                     row_objective(w, bf16_bits_to_f32(bits["rtn-" + key]), gram).sum(), wgw)
@@ -511,8 +413,6 @@ def _proxy_head(args):
 
 
 def cmd_proxy(args) -> int:
-    from concurrent.futures import ProcessPoolExecutor
-
     keys = tuple(args.formats.split(","))
     for k in keys:
         fmt_of(k)
@@ -541,8 +441,7 @@ def cmd_proxy(args) -> int:
         jobs.append((src.gather(u), grams[hh], keys))
     n_u = sum(j[0].shape[0] for j in jobs)
     print(f"[proxy] unique rows {n_u}", flush=True)
-    with ProcessPoolExecutor(max_workers=min(n_heads, args.workers)) as ex:
-        res = list(ex.map(_proxy_head, jobs))
+    res = [_proxy_head(j) for j in jobs]
     arms = [p + k for k in keys for p in ("rtn-", "gptq-")]
     n_tok = rows.shape[0]
     emb = {k: np.empty((n_tok, n_heads * ROW), dtype=np.float32) for k in ["bf16"] + arms}
@@ -591,7 +490,7 @@ def cmd_proxy(args) -> int:
     out = {"calib": str(args.calib), "seqs": args.seqs, "tokens": int(n_tok), "unique_rows": int(n_u), "gram": args.gram,
            "formats": {k: fmt_of(k).marker() for k in keys}, "held_out_rel_sq_error": rel,
            "row_objective_rel": {k: {"gptq": objs[k][0] / objs[k][2], "rtn": objs[k][1] / objs[k][2]} for k in keys},
-           "gptq_rows_per_s_one_process": {k: n_u / max(secs[k], 1e-9) for k in keys}, "tool_commit": tool_commit()}
+           "gptq_rows_per_s": {k: n_u / max(secs[k], 1e-9) for k in keys}, "tool_commit": tool_commit()}
     print("[proxy] relative squared error on held-out lookups (sum |err|^2 / sum |ref|^2):")
     print(f"  {'metric':<20}" + "".join(f"{arm:>16}" for arm in arms))
     for m in metrics:
@@ -601,8 +500,8 @@ def cmd_proxy(args) -> int:
         print(f"  {k}: GPTQ/RTN key {rel['gptq-' + k]['key'] / rel['rtn-' + k]['key']:.3f} value "
               f"{rel['gptq-' + k]['value'] / rel['rtn-' + k]['value']:.3f} keynorm "
               f"{rel['gptq-' + k]['keynorm'] / rel['rtn-' + k]['keynorm']:.3f} emb {rel['gptq-' + k]['emb'] / rel['rtn-' + k]['emb']:.3f}; "
-              f"row dGd GPTQ {o['gptq']:.4e} RTN {o['rtn']:.4e}; GPTQ {out['gptq_rows_per_s_one_process'][k]:.0f} rows/s "
-              f"per process, full table {src.rows} rows ~ {src.rows / out['gptq_rows_per_s_one_process'][k] / 3600:.1f} process-hours")
+              f"row dGd GPTQ {o['gptq']:.4e} RTN {o['rtn']:.4e}; GPTQ {out['gptq_rows_per_s'][k]:.0f} rows/s "
+              f"on the GPU, full table {src.rows} rows ~ {src.rows / out['gptq_rows_per_s'][k] / 3600:.2f} hours")
     if set(keys) >= {"hint4l", "hint4xl"}:
         # HINT4XL against HINT4L (both GPTQ on this Gram). "Clearly lower" (the coordinator for David 2026-12-12: "if
         # HINT4XL's error isn't clearly lower than HINT4L's, stop"): key, value and normed key each at most 0.95 of HINT4L's.
@@ -621,21 +520,10 @@ def cmd_proxy(args) -> int:
 # convert
 
 
-_W: Dict = {}
-
-
-def _worker_init(src_path: str, grams: List[np.ndarray], offsets: np.ndarray, fmt_key: str):
-    _W["fmt"] = fmt_of(fmt_key)
-    _W["src"] = Source(Path(src_path))
-    _W["f"] = [HeadFactor(g) for g in grams]
-    _W["grams"] = grams
-    _W["offsets"] = offsets
-
-
-def _convert_shard(args):
-    """Round shard i and write its rows in place into its (preallocated) artifact file; a .done file marks it."""
-    i, dst_file, data_off, work = args
-    src, facs, grams, offsets, fmt = _W["src"], _W["f"], _W["grams"], _W["offsets"], _W["fmt"]
+def _convert_shard(i: int, dst_file: str, data_off: int, work: str, src: "Source", grams: List[np.ndarray],
+                   offsets: np.ndarray, fmt: Fmt):
+    """Round shard i on the GPU and write its rows in place into its (preallocated) artifact file; a .done file marks
+    it (a restart skips it)."""
     done = Path(work) / f"shard_{i:04d}.done"
     if done.exists():
         return i, None
@@ -648,12 +536,12 @@ def _convert_shard(args):
     for c0 in range(0, n, CHUNK):
         c1 = min(n, c0 + CHUNK)
         ids = np.arange(first + c0, first + c1, dtype=np.int64)
-        head = np.clip(np.searchsorted(offsets, ids, side="right") - 1, 0, len(facs) - 1)
+        head = np.clip(np.searchsorted(offsets, ids, side="right") - 1, 0, len(grams) - 1)
         for hh in np.unique(head):
             m = np.nonzero(head == hh)[0]
             r0, r1 = c0 + int(m[0]), c0 + int(m[-1]) + 1
             w = bf16_bits_to_f32(np.asarray(sh[r0:r1]))
-            packed = gptq_rows(w, facs[hh], fmt)
+            packed = gptq_rows_gpu(w, grams[hh], fmt)
             out[r0:r1] = packed
             v = bf16_bits_to_f32(fmt.decode_bf16(packed))
             obj_q += float(row_objective(w, v, grams[hh]).sum())
@@ -691,10 +579,6 @@ def _layout(src: Source, fmt: Fmt) -> Tuple[Dict[str, str], Dict[str, List[Tuple
 
 
 def cmd_convert(args) -> int:
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-    os.environ["OMP_NUM_THREADS"] = "1"
-    from concurrent.futures import ProcessPoolExecutor
-
     src = Source(args.src)
     cfg = json.loads((args.src / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
@@ -721,16 +605,15 @@ def cmd_convert(args) -> int:
     tasks.sort()
     n_sh = len(src.names)
     print(f"[convert] {src.rows} rows in {n_sh} shards, {n_heads} heads, format {fmt.key} ({fmt.name}, {fmt.row_bytes} B), "
-          f"gram {args.gram}, {args.workers} workers -> {out}", flush=True)
+          f"gram {args.gram}, on the GPU -> {out}", flush=True)
     stats: Dict[int, Dict] = {}
     t0 = time.time()
-    with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init,
-                             initargs=(str(args.src), grams, hp["offsets"], fmt.key)) as ex:
-        for i, st in ex.map(_convert_shard, tasks):
-            if st is not None:
-                stats[i] = st
-                print(f"[convert] shard {i} {st['seconds']:.0f} s, objective rel {st['obj_q'] / max(st['obj_w'], 1e-30):.4e}"
-                      f" ({len(stats)} done, {time.time() - t0:.0f} s)", flush=True)
+    for task in tasks:
+        i, st = _convert_shard(*task, src, grams, hp["offsets"], fmt)
+        if st is not None:
+            stats[i] = st
+            print(f"[convert] shard {i} {st['seconds']:.0f} s, objective rel {st['obj_q'] / max(st['obj_w'], 1e-30):.4e}"
+                  f" ({len(stats)} done, {time.time() - t0:.0f} s)", flush=True)
     all_stats = {i: json.loads((work / f"shard_{i:04d}.done").read_text()) for i in range(n_sh)}
     file_sha: Dict[str, str] = {}
     for fname in files:
@@ -938,13 +821,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calib", type=Path, required=True)
     p.add_argument("--seqs", default="2016:2048")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--workers", type=int, default=16)
     p.add_argument("--gram", choices=GRAMS, default="balanced")
     p.add_argument("--formats", default="hint4l,hint4xl")
     p = sub.add_parser("convert")
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--workers", type=int, default=24)
     p.add_argument("--gram", choices=GRAMS, default="balanced",
                    help="default balanced, the published table's (OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL)")
     p.add_argument("--format", choices=FORMAT_KEYS, default="hint4xl",

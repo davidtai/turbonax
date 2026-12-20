@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The GPU rounding path's own checks (box only: MLX Metal). Planted inputs, seconds each:
 
-  factor      gpu_gptq_prepare against block_lut's float64 step (_gptq_prepare_full): the same act-order, and R close
+  factor      gpu_gptq_prepare against the reference's float64 step (_gptq_prepare_full): the same act-order, and R close
   ties        act-order with tied group means keeps numpy's mergesort order, for 16-column groups and single columns
   pad         gpu_chol_inv on an n that is not a multiple of 32 (the identity padding) against numpy
   refuse      a matrix with no Cholesky factor at any damping raises GptqFactorError by name
@@ -20,6 +20,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from formats import block_lut as bl  # noqa: E402
+from tests.reference import rounders as ref  # noqa: E402
 from formats import gpu_lut as gl  # noqa: E402
 from formats.mlx_f32 import mx  # noqa: E402
 
@@ -45,7 +46,7 @@ def proxy(W, q, sc_bm, H):
 
 def factor() -> None:
     H = planted_h(512)
-    _Hd, _sbo, perm_c, R_c, obs_c, hd_c = bl._gptq_prepare_full(H, 0.01, True, 16)
+    _Hd, _sbo, perm_c, R_c, obs_c, hd_c = ref._gptq_prepare_full(H, 0.01, True, 16)
     p = gl.gpu_gptq_prepare(mx.array(H.astype(np.float32))[None], 0.01, True, 16)
     perm_g = np.array(p["perm"][0])
     R_g = np.array(p["r"][0]).astype(np.float64)
@@ -60,7 +61,7 @@ def ties() -> None:
     for g in (16, 1):
         d = rng.choice([1.0, 2.0, 3.0], size=512)  # few distinct values: many exact ties
         H = np.diag(np.repeat(d[: 512 // g], g) if g > 1 else d)
-        _Hd, _sbo, perm_c, _R, _o, _h = bl._gptq_prepare_full(H, 0.01, True, g)
+        _Hd, _sbo, perm_c, _R, _o, _h = ref._gptq_prepare_full(H, 0.01, True, g)
         p = gl.gpu_gptq_prepare(mx.array(H.astype(np.float32))[None], 0.01, True, g)
         same = np.array_equal(np.array(p["perm"][0]), perm_c)
         ok_all = ok_all and same
@@ -106,9 +107,9 @@ def planted() -> None:
     W = (rng.standard_normal((256, K)) * 0.02).astype(np.float32)
     lut = bl.default_lut_for_group(16)
     al = (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)
-    c_c, m_c, s_c, q_c = bl.pack_lut_gptq_full_k(W, H, 16, lut, 0.01, False, True, al, 2)
+    c_c, m_c, s_c, q_c = ref.pack_lut_gptq_full_k(W, H, 16, lut, 0.01, False, True, al, 2)
     c_g, m_g, s_g, q_g = gl.pack_lut_gptq_b256f_gpu(W, H, 16, lut, 0.01, False, True, al, 2)
-    _c, _m, s_r, q_r = bl.pack_lut_b256f(W, 16, lut, passes=2, alphas=(0.9, 1.0, 1.1))
+    _c, _m, s_r, q_r = ref.pack_lut_b256f(W, 16, lut, passes=2, alphas=(0.9, 1.0, 1.1))
     pc, pg, pr = proxy(W, q_c, s_c, H), proxy(W, q_g, s_g, H), proxy(W, q_r, s_r, H)
     ok = pg <= pc * 1.01 and pg < pr
     case("planted", ok, f"proxy f64 {pc:.5e}, gpu {pg:.5e} (x{pg / pc:.4f}), rtn {pr:.5e}; codes match "

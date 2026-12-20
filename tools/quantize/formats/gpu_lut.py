@@ -2,6 +2,7 @@
 scale refit, bitpack), for 256-block and full K x K Hessians."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -17,8 +18,6 @@ from .block_lut import (
     GptqFactorError,
     _get_g16b_tables,
     default_lut_for_group,
-    hint8_gptq_plan,
-    hint8_scales,
 )
 
 
@@ -144,8 +143,75 @@ def rotate_h256_gpu(w_f32: np.ndarray) -> np.ndarray:
     return out.reshape(orig_shape)
 
 
+HINT8_SCALE_FLOOR = np.float32(1e-20)
+
+
+def _get_hint8_scale_kernel():
+    """The F quantizer's scales from block maxima a (docs/formats/hint8.md): s = max(a / 127, f32(1e-20)) and
+    inv = 1 / s, each one a correctly rounded f32 division. Metal's division is not correctly rounded, so each quotient
+    is corrected: one Newton step from x / y, then of q and its two neighbours the one whose exact residual
+    fma(-c, y, x) is least (|x - c y| / y is c's distance to x / y; a quotient by 127, or 1 / s, is never a tie).
+    Bit-equal to numpy's correctly rounded f32 division for every finite a >= 0 (tests/round_tensor_test.py scales)."""
+    key = ("hint8_scale",)
+    if key in _KERNEL_CACHE:
+        return _KERNEL_CACHE[key]
+    header = """
+    inline float cr_div(float x, float y) {
+        float q = x / y;
+        if (q == 0.0f) return 0.0f;
+        q = metal::fma(metal::fma(-q, y, x), 1.0f / y, q);
+        float best = q;
+        float rb = metal::abs(metal::fma(-q, y, x));
+        float lo = as_type<float>(as_type<uint>(q) - 1u);
+        float hi = as_type<float>(as_type<uint>(q) + 1u);
+        float rl = metal::abs(metal::fma(-lo, y, x));
+        float rh = metal::abs(metal::fma(-hi, y, x));
+        if (rl < rb) { best = lo; rb = rl; }
+        if (rh < rb) { best = hi; rb = rh; }
+        return best;
+    }
+    """
+    src = """
+    uint i = thread_position_in_grid.x;
+    if (i >= n_in[0]) return;
+    float sc = metal::max(cr_div(a[i], 127.0f), 1e-20f);
+    s_out[i] = sc;
+    inv_out[i] = cr_div(1.0f, sc);
+    """
+    kern = mx.fast.metal_kernel(name="hint8_scale", input_names=["a", "n_in"], output_names=["s_out", "inv_out"],
+                                source=src, header=header)
+    _KERNEL_CACHE[key] = kern
+    return kern
+
+
+def hint8_scale_of_amax(amax):
+    """(s, inv) for block maxima amax (an f32 MLX array of any shape): the one owner of HINT8's scale rule."""
+    shp = amax.shape
+    flat = mx.contiguous(amax.reshape(-1).astype(mx.float32))
+    n = int(flat.shape[0])
+    s_, inv_ = _get_hint8_scale_kernel()(
+        inputs=[flat, mx.array(np.array([n], dtype=np.uint32))],
+        output_shapes=[(n,), (n,)], output_dtypes=[mx.float32, mx.float32],
+        grid=(((n + 255) // 256) * 256, 1, 1), threadgroup=(256, 1, 1),
+    )
+    return s_.reshape(shp), inv_.reshape(shp)
+
+
+def hint8_scales_gpu(rot_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The F quantizer's block scales of H256-rotated weights [..., K] on the GPU: (s, inv) f32 [..., K // 256], a the
+    block's max |w| (exact), the scale rule hint8_scale_of_amax's."""
+    _require_gpu()
+    k = rot_f32.shape[-1]
+    blk = mx.array(np.ascontiguousarray(rot_f32, dtype=np.float32)).reshape(*rot_f32.shape[:-1], k // 256, 256)
+    s_, inv_ = hint8_scale_of_amax(mx.max(mx.abs(blk), axis=-1))
+    mx.eval(s_, inv_)
+    return np.array(s_), np.array(inv_)
+
+
 def quantize_hint8_from_rot_gpu(rot_f32: np.ndarray, is_3d: bool) -> Tuple[np.ndarray, np.ndarray]:
-    """GPU HINT8 quantization on already-H256-rotated 2D [N,K] or 3D [E,N,K] weights."""
+    """HINT8 by RTN (the F quantizer) on already-H256-rotated 2D [N, K] or 3D [E, N, K] weights, all on the GPU: the
+    scales (hint8_scale_of_amax), then the codes rint(f32(v x inv)) clipped to [-127, 127] (one f32 multiply, round
+    half to even). Returns the RTN layouts: 2D scales [K // 256, N] ([N] when K = 256), 3D [E, N, K // 256]."""
     _require_gpu()
     orig_shape = rot_f32.shape
     K = orig_shape[-1]
@@ -161,25 +227,16 @@ def quantize_hint8_from_rot_gpu(rot_f32: np.ndarray, is_3d: bool) -> Tuple[np.nd
     chunk = max(1, min(total_rows, (131072 // max(n_blk, 1)) or 1))
     max_i8 = mx.array(127.0, dtype=mx.float32)
     min_i8 = mx.array(-127.0, dtype=mx.float32)
-    # The F quantizer (docs/formats/hint8.md): s = max(a / 127, floor) and inv = 1 / s, each one correctly rounded f32
-    # division. They run on the CPU in numpy (a is exact: a max of absolute values), not as a x f32(1/127) on the GPU.
-    # The codes rint(f32(v x inv)) run on the GPU: one f32 multiply, then round half to even.
-    s_floor = np.float32(1e-20)
-
     for r0 in range(0, total_rows, chunk):
         r1 = min(total_rows, r0 + chunk)
         rn = r1 - r0
         blk = mx.array(r2d[r0:r1].reshape(rn, n_blk, 256))
-        amax = mx.max(mx.abs(blk), axis=-1)
-        mx.eval(amax)
-        s_np = np.maximum(np.array(amax, copy=False) / np.float32(127.0), s_floor).astype(np.float32)
-        inv_np = (np.float32(1.0) / s_np).astype(np.float32)
-        inv_s = mx.array(inv_np)[..., None]
-        q = mx.clip(mx.round(blk * inv_s), min_i8, max_i8).astype(mx.int8).reshape(rn, K)
-        mx.eval(q)
+        s_mx, inv_mx = hint8_scale_of_amax(mx.max(mx.abs(blk), axis=-1))
+        q = mx.clip(mx.round(blk * inv_mx[..., None]), min_i8, max_i8).astype(mx.int8).reshape(rn, K)
+        mx.eval(q, s_mx)
         q_all[r0:r1] = np.array(q, copy=False)
-        s_all[r0:r1] = s_np
-        del blk, q, amax, inv_s
+        s_all[r0:r1] = np.array(s_mx, copy=False)
+        del blk, q, s_mx, inv_mx
     mx.clear_cache()
 
     if is_3d:
@@ -190,82 +247,24 @@ def quantize_hint8_from_rot_gpu(rot_f32: np.ndarray, is_3d: bool) -> Tuple[np.nd
     return q_all, np.ascontiguousarray(s_all.T, dtype=np.float32)
 
 
-def _chol_inv_lower_gpu(A):
-    """C^-1 for a symmetric positive definite A [n, n] (MLX f32 on the GPU), C the lower Cholesky factor (A = C C^T):
-    blocked and recursive, every step an MLX matmul or elementwise op (MLX's linalg.cholesky / inv run on the CPU stream
-    only). Split A = [[A11, .], [A21, A22]]: C21 = A21 C11^-T, S = A22 - C21 C21^T = C22 C22^T, and
-    (C^-1)21 = -C22^-1 C21 C11^-1, so only the inverses recurse. A non-positive pivot gives NaN or inf, which the
-    caller's retry sees."""
-    n = A.shape[0]
-    if n == 1:
-        return 1.0 / mx.sqrt(A)
-    n1 = n // 2
-    c11i = _chol_inv_lower_gpu(A[:n1, :n1])
-    c21 = A[n1:, :n1] @ mx.transpose(c11i)
-    c22i = _chol_inv_lower_gpu(A[n1:, n1:] - c21 @ mx.transpose(c21))
-    c21i = -(c22i @ (c21 @ c11i))
-    z = mx.zeros((n1, n - n1), dtype=A.dtype)
-    Ci = mx.concatenate([mx.concatenate([c11i, z], axis=1), mx.concatenate([c21i, c22i], axis=1)], axis=0)
-    if n >= 1024:
-        mx.eval(Ci)
-    return Ci
-
-
-def ldlq_factor_gpu(H_p, d_mean: float, damp: float, where: str = "a Hessian block"):
-    """block_lut._ldlq_factor on the GPU, in f32: the upper Cholesky factor R of H_p^-1 (H_p^-1 = R^T R) of an ordered,
-    damped Hessian H_p (MLX f32 [n, n]), with the same retries (max(damp, 1e-6) x 10^attempt x d_mean more damping when a
-    factor is not finite) and the same refusal (block_lut.GptqFactorError). With J the reversal, J H_p J = C C^T (C
-    lower) gives H_p = V V^T with V = J C J upper, so R = V^-1 = J C^-1 J: one Cholesky and one triangular inverse."""
-    from .block_lut import GPTQ_FACTOR_ATTEMPTS, GptqFactorError
-
-    n = H_p.shape[0]
-    rev = mx.array(np.arange(n - 1, -1, -1, dtype=np.int32))
-    cur_damp = 0.0
-    for _attempt in range(GPTQ_FACTOR_ATTEMPTS):
-        H_try = H_p if cur_damp == 0.0 else H_p + mx.eye(n, dtype=mx.float32) * np.float32(cur_damp * d_mean)
-        ci = _chol_inv_lower_gpu(mx.take(mx.take(H_try, rev, axis=0), rev, axis=1))
-        R = mx.take(mx.take(ci, rev, axis=0), rev, axis=1)
-        ok = mx.all(mx.isfinite(R))
-        mx.eval(R, ok)
-        if bool(ok.item()):
-            return R
-        cur_damp = max(damp, 1e-6) * (10.0 ** (_attempt + 1))
-    raise GptqFactorError(
-        f"{where}: no Cholesky factor of H^-1 after {GPTQ_FACTOR_ATTEMPTS} dampings on the GPU (mean diagonal "
-        f"{d_mean:.3e}); the Hessian is not positive definite. Refused: the block would round without GPTQ")
-
-
 def hint8_gptq_plan_gpu(H, K: int, damp: float, actorder: bool) -> list:
-    """block_lut.hint8_gptq_plan with the factor on the GPU (ldlq_factor_gpu, f32): the same symmetrization, damping
-    (damp x mean diagonal) and act-order permutation. The order (a stable sort of the K damped diagonal values, as the
-    CPU's mergesort) is taken on the CPU from the same values, so both paths order ties alike. H: a numpy array or an
-    MLX array, full [K, K] or 256-block-diagonal [K // 256, 256, 256]. Returns [(cols, R)], R an MLX f32 array."""
+    """HINT8 GPTQ's Hessian step on the GPU: gpu_gptq_prepare (the one factor owner) with one-column groups, as a plan
+    for _hint8_gptq_sweep_gpu: [(cols, R)], cols the original column of each processing position (numpy) and R the
+    upper factor of the ordered, damped H^-1 (MLX f32). H: numpy or MLX, full [K, K] (one entry) or 256-block-diagonal
+    [K // 256, 256, 256] (one entry per block, each factored and ordered on its own)."""
     _require_gpu()
     n_blk = K // 256
     shape = tuple(H.shape)
     if shape == (K, K):
-        blocks = [(0, H)]
+        Hz, n = H, K
     elif shape == (n_blk, 256, 256):
-        blocks = [(b * 256, H[b]) for b in range(n_blk)]
+        Hz, n = H, 256
     else:
         raise ValueError(f"HINT8 GPTQ: H shape {shape}, want ({K}, {K}) or ({n_blk}, 256, 256)")
-    plan = []
-    for off, Hb in blocks:
-        Hm = mx.array(np.asarray(Hb, dtype=np.float32)) if isinstance(Hb, np.ndarray) else Hb.astype(mx.float32)
-        Hm = 0.5 * (Hm + mx.transpose(Hm))
-        diag = np.array(mx.diagonal(Hm), dtype=np.float64)  # exact: the f32 diagonal, widened
-        d_mean = max(float(np.mean(diag)), 1e-12)
-        n = Hm.shape[0]
-        Hm = Hm + mx.eye(n, dtype=mx.float32) * np.float32(damp * d_mean)
-        if actorder:
-            order = np.argsort(-(diag + damp * d_mean), kind="mergesort")
-        else:
-            order = np.arange(n)
-        oi = mx.array(order.astype(np.int32))
-        Hp = mx.take(mx.take(Hm, oi, axis=0), oi, axis=1)
-        R = ldlq_factor_gpu(Hp, d_mean, damp, where=f"Hessian block at column {off}")
-        plan.append((off + order, R))
-    return plan
+    Hm = (Hz.astype(mx.float32) if isinstance(Hz, mx.array) else mx.array(np.asarray(Hz, dtype=np.float32))).reshape(-1, n, n)
+    p = gpu_gptq_prepare(Hm, damp, actorder, 1, where="a HINT8 Hessian")
+    perm = np.array(p["perm"]).astype(np.int64)
+    return [(b * n + perm[b], p["r"][b]) for b in range(perm.shape[0])]
 
 
 def finish_gram_gpu(sums: list, ntok: int, K: int):
@@ -343,17 +342,16 @@ def gptq_hint8_rows_gpu(
     plan: Optional[list] = None,
     chunk_rows: int = HINT8_GPTQ_GPU_ROWS,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """block_lut.gptq_hint8_rows on the GPU: the same scales (hint8_scales, a / 127 correctly rounded, on the CPU),
-    the same Hessian step (symmetrize, damp x mean diagonal, act-order one column at a time) with the upper Cholesky
-    factor of H^-1 formed on the GPU in f32 (hint8_gptq_plan_gpu: a blocked Cholesky and triangular inverse from MLX
-    matmuls), the same lazy batch (HINT8_GPTQ_CHUNK). The sweep (the O(rows x K^2) feedback) runs in float32 on MLX
-    Metal (_hint8_gptq_sweep_gpu), where the CPU runs in float64, so codes can differ by rounding. `plan` (a
-    hint8_gptq_plan_gpu or hint8_gptq_plan result for this H) lets a caller reuse one factor for every tensor that reads
-    the same H.
+    """HINT8 GPTQ on the GPU (the reference: tests/reference/rounders.py gptq_hint8_rows): the F scales
+    (hint8_scales_gpu, a / 127 correctly rounded), the Hessian step (hint8_gptq_plan_gpu: symmetrize, damp x mean
+    diagonal, act-order one column at a time, the factor of gpu_gptq_prepare), the lazy batch (HINT8_GPTQ_CHUNK). The
+    sweep (the O(rows x K^2) feedback) runs in float32 on MLX Metal (_hint8_gptq_sweep_gpu), where the reference runs
+    in float64, so codes can differ by rounding. `plan` (a hint8_gptq_plan_gpu result for this H) lets a caller reuse
+    one factor for every tensor that reads the same H.
     Returns (q int8 [rows, K], s f32 [rows, K // 256]), gptq_hint8_rows's layout."""
     _require_gpu()
     rows, K = W_rot.shape
-    s, inv = hint8_scales(W_rot)
+    s, inv = hint8_scales_gpu(W_rot)
     if plan is None:
         plan = hint8_gptq_plan_gpu(H, K, damp, actorder)
     q = np.empty((rows, K), dtype=np.int8)
@@ -1891,3 +1889,198 @@ def gptq_rows_b128f_gpu(
     out = (np.array(idx, copy=True), np.array(m, copy=True), np.array(s_new, copy=True).astype(np.float32))
     mx.clear_cache()
     return out
+
+
+# ── round_tensor: the one entry point every pack builder rounds through ──
+#
+# A dispatch table from (format, rows, Hessian form) to a GPU rounder. A key the table lacks is refused by name, and
+# the Hessian's shape is checked against the tensor before anything runs, so no form can reach a CPU rounder or a
+# wrong reshape. The numpy rounders live in tests/reference, for the checks only.
+
+
+@dataclass(frozen=True, eq=False)
+class RoundForm:
+    """How one tensor rounds (the Hessian's form comes from h itself, see hessian_form).
+
+    fmt: "hint8" (I8-H256-B256F, the F quantizer), "hint4" (HINT4L/M/XL and L4G8: a 16-level table per group),
+    "hint4-g16b" (L4G16B), or "hint4-b128f" (the PLE n-gram table's 128-value rows: rows [R, 128], h the head's Gram).
+    stacked: rows are an expert bank [E, N, K] (else [N, K]). The rest are the rounder's settings, as convert resolves
+    them (round_settings): act-order is the standard and the only form (actorder False is refused)."""
+    fmt: str
+    stacked: bool = False
+    group_size: int = 16
+    lut: Optional[np.ndarray] = None
+    passes: int = 2
+    alphas: Tuple[float, ...] = (0.90, 1.0, 1.10)
+    bf16_outer: bool = False
+    damp: float = 0.01
+    actorder: bool = True
+    cd_iters: Optional[int] = 2
+    row_block: int = 64
+    damp_out: Optional[float] = None
+
+
+@dataclass(frozen=True, eq=False)
+class YaqaFactors:
+    """A bank's YAQA factors (formats/yaqa.SketchStore.bank_factors): H_in per expert, 256-block [E, K/256, 256, 256]
+    or full [E, K, K]; H_out [E, N, N], or H_out_lowrank (U [E, N, r], lam [E, r], tail [E])."""
+    H_in: np.ndarray
+    H_out: Optional[np.ndarray] = None
+    H_out_lowrank: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+
+
+def hessian_form(shape: Tuple[int, ...], h, stacked: bool) -> str:
+    """The form of h for a tensor of `shape`: "none", "blocks" / "full" (one H for every row), "blocks-per-expert" /
+    "full-per-expert" (a bank, one H per expert), "yaqa-blocks" / "yaqa-full" (YaqaFactors). Any other shape is
+    refused, naming it."""
+    K = int(shape[-1])
+    nb = K // 256
+    if h is None:
+        return "none"
+    if isinstance(h, YaqaFactors):
+        if not stacked:
+            raise ValueError(f"YAQA factors for a 2-D tensor {list(shape)}: the sketches cover stacked banks. Refused")
+        E, N = int(shape[0]), int(shape[1])
+        hi = tuple(np.shape(h.H_in))
+        if hi not in ((E, nb, 256, 256), (E, K, K)):
+            raise ValueError(f"YAQA H_in shape {list(hi)} does not fit the bank {list(shape)}: want [{E}, {nb}, 256, 256] "
+                             f"or [{E}, {K}, {K}]. Refused")
+        if h.H_out is not None and tuple(np.shape(h.H_out)) != (E, N, N):
+            raise ValueError(f"YAQA H_out shape {list(np.shape(h.H_out))} does not fit the bank {list(shape)}. Refused")
+        return "yaqa-blocks" if len(hi) == 4 else "yaqa-full"
+    sh = tuple(np.shape(h))
+    if nb >= 1 and sh == (nb, 256, 256):
+        return "blocks"
+    if sh == (K, K):
+        return "full"
+    if stacked and sh == (int(shape[0]), nb, 256, 256):
+        return "blocks-per-expert"
+    if stacked and sh == (int(shape[0]), K, K):
+        return "full-per-expert"
+    raise ValueError(f"Hessian shape {list(sh)} fits no form of a {'bank' if stacked else 'tensor'} {list(shape)}: "
+                     f"want [{nb}, 256, 256] or [{K}, {K}]" + (f", or per expert [{shape[0]}, {nb}, 256, 256] or "
+                                                               f"[{shape[0]}, {K}, {K}]" if stacked else "") + ". Refused")
+
+
+def _hint8_layout(q: np.ndarray, s_rows: np.ndarray, stacked: bool, shape) -> Tuple[np.ndarray, np.ndarray]:
+    """HINT8 codes and per-row scales [rows, K // 256] in the RTN quantizers' layouts."""
+    K = int(shape[-1])
+    if stacked:
+        E, N = int(shape[0]), int(shape[1])
+        return q.reshape(E, N, K), np.ascontiguousarray(s_rows.reshape(E, N, K // 256), dtype=np.float32)
+    if K == 256:
+        return q, np.ascontiguousarray(s_rows.reshape(-1), dtype=np.float32)
+    return q, np.ascontiguousarray(s_rows.T, dtype=np.float32)
+
+
+def _r_hint8_rtn(rot, h, form):
+    return quantize_hint8_from_rot_gpu(rot, form.stacked)
+
+
+def _r_hint8_gptq(rot, h, form):
+    K = rot.shape[-1]
+    if form.stacked and hessian_form(rot.shape, h, True).endswith("per-expert"):
+        E, N, _ = rot.shape
+        q = np.empty((E, N, K), dtype=np.int8)
+        s = np.empty((E, N, K // 256), dtype=np.float32)
+        for e in range(E):
+            q[e], s[e] = gptq_hint8_rows_gpu(rot[e], h[e], damp=form.damp, actorder=form.actorder)
+        return q, s
+    q, s = gptq_hint8_rows_gpu(rot.reshape(-1, K), h, damp=form.damp, actorder=form.actorder)
+    return _hint8_layout(q.reshape(rot.shape), s, form.stacked, rot.shape)
+
+
+def _hint4_lut(form) -> np.ndarray:
+    return default_lut_for_group(form.group_size) if form.lut is None else np.asarray(form.lut, dtype=np.int8)
+
+
+def _gptq_alphas(form) -> Tuple[float, ...]:
+    return form.alphas if len(form.alphas) > 1 else (0.82, 0.88, 0.94, 1.00, 1.06, 1.12)
+
+
+def _r_hint4_2d(rot, h, form):
+    if h is None:
+        return pack_lut_b256f_gpu(rot, group_size=form.group_size, lut=_hint4_lut(form), passes=form.passes,
+                                  bf16_outer=form.bf16_outer, alphas=form.alphas)
+    return pack_lut_gptq_b256f_gpu(rot, h, group_size=form.group_size, lut=_hint4_lut(form), damp=form.damp,
+                                   bf16_outer=form.bf16_outer, actorder=form.actorder, alphas=_gptq_alphas(form),
+                                   cd_iters=form.cd_iters)
+
+
+def _r_hint4_bank(rot, h, form):
+    return pack_lut_moe_gpu(rot, group_size=form.group_size, lut=_hint4_lut(form), passes=form.passes,
+                            alphas=form.alphas, bf16_outer=form.bf16_outer, H_blocks=h, damp=form.damp,
+                            actorder=form.actorder, cd_iters=form.cd_iters)
+
+
+def _r_hint4_yaqa(rot, h, form):
+    from .yaqa_gpu import pack_lut_moe_yaqa_gpu  # imports this module
+
+    if form.cd_iters is None:
+        raise NotImplementedError("YAQA has no sweep-only form (--sweep-only): refused")
+    return pack_lut_moe_yaqa_gpu(rot, h.H_in, h.H_out, H_out_lowrank=h.H_out_lowrank, group_size=form.group_size,
+                                 lut=_hint4_lut(form), damp=form.damp, damp_out=form.damp_out,
+                                 bf16_outer=form.bf16_outer, actorder=form.actorder, alphas=_gptq_alphas(form),
+                                 cd_iters=form.cd_iters, row_block=form.row_block)
+
+
+def _g16b_tables(form):
+    return (HINT4_LUT_G16B if form.lut is None else np.asarray(form.lut, dtype=np.int8)), HINT4_G16B_BIASES
+
+
+def _r_g16b_2d(rot, h, form):
+    lut, biases = _g16b_tables(form)
+    if h is None:
+        return pack_lut_g16b_b256f_gpu(rot, lut=lut, biases=biases, passes=form.passes, bf16_outer=form.bf16_outer,
+                                       alphas=form.alphas)
+    return pack_lut_gptq_g16b_b256f_gpu(rot, h, lut=lut, biases=biases, damp=form.damp, bf16_outer=form.bf16_outer,
+                                        actorder=form.actorder, alphas=_gptq_alphas(form), cd_iters=form.cd_iters)
+
+
+def _r_g16b_bank(rot, h, form):
+    lut, biases = _g16b_tables(form)
+    return pack_lut_moe_g16b_gpu(rot, lut=lut, biases=biases, passes=form.passes, alphas=form.alphas,
+                                 bf16_outer=form.bf16_outer, H_blocks=h, damp=form.damp, actorder=form.actorder,
+                                 cd_iters=form.cd_iters)
+
+
+def _r_b128f_rows(rot, h, form):
+    return gptq_rows_b128f_gpu(rot, h, _hint4_lut(form), form.alphas, form.damp)
+
+
+_ROUNDERS = {
+    **{("hint8", st, hf): _r_hint8_rtn for st in (False, True) for hf in ("none",)},
+    **{("hint8", False, hf): _r_hint8_gptq for hf in ("blocks", "full")},
+    **{("hint8", True, hf): _r_hint8_gptq for hf in ("blocks", "full", "blocks-per-expert", "full-per-expert")},
+    **{("hint4", False, hf): _r_hint4_2d for hf in ("none", "blocks", "full")},
+    **{("hint4", True, hf): _r_hint4_bank for hf in ("none", "blocks", "full", "blocks-per-expert", "full-per-expert")},
+    **{("hint4", True, hf): _r_hint4_yaqa for hf in ("yaqa-blocks", "yaqa-full")},
+    **{("hint4-g16b", False, hf): _r_g16b_2d for hf in ("none", "blocks")},
+    **{("hint4-g16b", True, hf): _r_g16b_bank for hf in ("none", "blocks", "blocks-per-expert")},
+    ("hint4-b128f", False, "full"): _r_b128f_rows,
+}
+
+
+def round_tensor(rot: np.ndarray, h, form: RoundForm):
+    """Round one H256-rotated tensor (rows [N, K], or a bank [E, N, K] with form.stacked) on the GPU, the one entry
+    point of every pack builder. h: None (RTN), a Hessian (numpy: 256-block or full, shared or per expert) or
+    YaqaFactors. Returns the rounder's outputs: hint8 (q int8, scales) in the RTN layouts; hint4 (codes, mscales,
+    scales, q_enc); hint4-g16b (codes, mscales, mbiases, scales, q_enc); hint4-b128f (code indices, table rows,
+    scales). A form the table lacks, a Hessian shape that fits no form, and act-order off are refused by name."""
+    if not isinstance(form, RoundForm):
+        raise TypeError(f"round_tensor: form is a RoundForm, got {type(form).__name__}")
+    shape = tuple(np.shape(rot))
+    if len(shape) != (3 if form.stacked else 2):
+        raise ValueError(f"round_tensor: a {'bank' if form.stacked else '2-D tensor'} has "
+                         f"{3 if form.stacked else 2} axes, got {list(shape)}. Refused")
+    if not form.actorder:
+        raise NotImplementedError("round_tensor: rounding without act-order (--no-actorder) is not a form; the standard "
+                                  "rounds in act-order. Refused")
+    hf = hessian_form(shape, h, form.stacked)
+    fn = _ROUNDERS.get((form.fmt, form.stacked, hf))
+    if fn is None:
+        raise NotImplementedError(f"round_tensor: no GPU rounder for {form.fmt} "
+                                  f"{'banks' if form.stacked else '2-D tensors'} with {hf} Hessians. Refused: nothing "
+                                  "rounds on the CPU")
+    _require_gpu()
+    return fn(rot, h, form)

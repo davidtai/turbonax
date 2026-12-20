@@ -27,8 +27,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from formats.block_lut import (  # noqa: E402
-    default_lut_for_group,
+from formats.block_lut import default_lut_for_group  # noqa: E402
+from tests.reference.rounders import (  # noqa: E402
     pack_lut_gptq_b256f,
     pack_lut_gptq_full_k,
     pack_lut_moe,
@@ -168,7 +168,7 @@ def run_cpu(data: Data, name: str) -> dict:
         c, m, s, q = pack_lut_moe(x["W"], 16, lut, alphas=ALPHAS, H_blocks=x["H"].astype(np.float64), cd_iters=CD_ITERS)
         out = {"q": q, "sc": s, "m": m}
     elif kind == "yaqa":
-        from formats.yaqa import pack_lut_moe_yaqa
+        from tests.reference.yaqa_ref import pack_lut_moe_yaqa
 
         Hin, Hout = x["H"].astype(np.float64), x["H_out"].astype(np.float64)
         c, m, s, q = pack_lut_moe_yaqa(x["W"], lambda e: (Hin[e], Hout[e]), group_size=16, lut=lut, alphas=ALPHAS,
@@ -178,7 +178,9 @@ def run_cpu(data: Data, name: str) -> dict:
         import quantize_ple_ngram as qp
 
         fmt = qp.fmt_of(x["fmt"])
-        packed = qp.gptq_rows(x["W"], qp.HeadFactor(x["gram"]), fmt)
+        from tests.reference.ngram_ref import HeadFactor, gptq_rows
+
+        packed = gptq_rows(x["W"], HeadFactor(x["gram"]), fmt)
         out = {"packed": packed}
     out["seconds"] = time.time() - t0
     return out

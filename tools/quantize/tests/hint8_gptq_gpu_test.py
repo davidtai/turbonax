@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """hint8_gptq_gpu_test.py [case ...]: behaviour tests of HINT8 GPTQ on the GPU (formats/gpu_lut.py gptq_hint8_rows_gpu)
-against the CPU rounder (formats/block_lut.py gptq_hint8_rows), on the real code paths. Needs MLX Metal: run on a box,
+against the numpy reference (tests/reference/rounders.py gptq_hint8_rows), on the real code paths. Needs MLX Metal: run on a box,
 through its GPU queue, never on the laptop.
 
   identity   H = I (full and 256-block form): GPTQ has no feedback, so the GPU codes equal the RTN codes
@@ -9,8 +9,8 @@ through its GPU queue, never on the laptop.
              CPU's on >= 99% of entries; the GPU's Hessian-weighted output error tr(E H E^T) is within 1% of the CPU's
              (the GPU sweep is float32, the CPU's float64: op order only)
   blocks     the same on a 256-block-diagonal H [4, 256, 256]
-  marker     hint8_rounding_summary names where the sweep ran (gptq_sweep), cpu and gpu apart
-  factor     the GPU factor (hint8_gptq_plan_gpu, f32 blocked Cholesky + triangular inverse) against the CPU's
+  marker     hint8_rounding_summary names where the sweep ran (gptq_sweep): the GPU, the only place
+  factor     the GPU factor (hint8_gptq_plan_gpu over gpu_gptq_prepare, f32) against the reference's
              (hint8_gptq_plan, float64): the same act-order columns, R within 1e-4 relative (Frobenius); an indefinite
              H is refused by name (GptqFactorError), never factored
   gram       finish_gram_gpu (pairwise f32 sum of the parts, then B (S H S) B^T as GPU matmuls) against collect_h1.py
@@ -28,9 +28,10 @@ sys.dont_write_bytecode = True
 
 import numpy as np  # noqa: E402
 
-from formats.block_lut import GptqFactorError, gptq_hint8_rows, hint8_gptq_plan  # noqa: E402
+from formats.block_lut import GptqFactorError  # noqa: E402
 from formats.gpu_lut import finish_gram_gpu, gptq_hint8_rows_gpu, hint8_gptq_plan_gpu  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
+from tests.reference.rounders import gptq_hint8_rows, hint8_gptq_plan, quantize_hint8_2d_from_rot  # noqa: E402
 
 
 def _planted(rows: int, k: int, seed: int):
@@ -54,7 +55,7 @@ def _blocks(h, k):
 
 def case_identity() -> bool:
     w, _ = _planted(64, 1024, 1)
-    q_rtn, s_rtn = qh.quantize_hint8_2d_from_rot(w)
+    q_rtn, s_rtn = quantize_hint8_2d_from_rot(w)
     ok = True
     for name, h in (("full", np.eye(1024)), ("blocks", np.stack([np.eye(256)] * 4))):
         q, s = gptq_hint8_rows_gpu(w, h, damp=0.01, actorder=True)
@@ -70,7 +71,7 @@ def _compare(name: str, w, h_arg, h_full) -> bool:
     q_g, s_g = gptq_hint8_rows_gpu(w, h_arg, damp=0.01, actorder=True)
     match = float(np.mean(q_c == q_g))
     p_c, p_g = _proxy(w, q_c, s_c, h_full), _proxy(w, q_g, s_g, h_full)
-    q_r, s_r = qh.quantize_hint8_2d_from_rot(w)
+    q_r, s_r = quantize_hint8_2d_from_rot(w)
     p_r = _proxy(w, q_r, s_r.T, h_full)
     ok = bool(np.array_equal(s_c, s_g)) and match >= 0.99 and p_g <= p_c * 1.01 and p_g < p_r
     print(f"{name}: scales equal {np.array_equal(s_c, s_g)}, codes match {match:.5f}, proxy cpu {p_c:.6e} gpu {p_g:.6e} "
@@ -94,10 +95,9 @@ def case_blocks() -> bool:
 
 def case_marker() -> bool:
     t = [{"name": "a.weight", "format": "hint8", "rounding": "gptq"}]
-    cpu = qh.hint8_rounding_summary(t, None, "gptq")["gptq_sweep"]
-    gpu = qh.hint8_rounding_summary(t, None, "gptq", gpu=True)["gptq_sweep"]
-    ok = cpu.startswith("cpu") and gpu.startswith("gpu")
-    print(f"marker: cpu {cpu!r}, gpu {gpu!r}: {'ok' if ok else 'FAIL'}")
+    gpu = qh.hint8_rounding_summary(t, None, "gptq")["gptq_sweep"]
+    ok = gpu.startswith("gpu")
+    print(f"marker: {gpu!r}: {'ok' if ok else 'FAIL'}")
     return ok
 
 
