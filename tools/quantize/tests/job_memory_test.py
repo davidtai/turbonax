@@ -9,20 +9,26 @@ loops, as behaviour tests on the real code paths. Box only (MLX Metal), never on
   head        the same tensor through round_tensor (the owner's path: the cache capped, emptied after the tensor):
               within BOUND, and MLX's cache is empty when round_tensor returns.
   cache       five tensors of different shapes and forms through round_tensor: MLX's cache limit is MLX_CACHE_LIMIT,
-              the sampled cache never passes it (plus one buffer of the largest tensor), and it is empty after each
-              tensor.
-  nocache     read_range (aligned and unaligned ranges), read_npy and sha256_file return the file's bytes and leave none
-              of its pages in the page cache (mincore), on a file written with F_NOCACHE so it starts with none.
+              the sampled cache never passes it (plus one buffer of the largest tensor), and it is empty when each
+              round_tensor returns (checked while the caller still holds the outputs: an output can share an MLX
+              buffer, which goes to the cache, within the cap, when the caller drops it).
+  nocache     read_range (aligned and unaligned ranges), read_npy and sha256_file return the file's bytes and add no
+              page of the file to the page cache (mincore, before and after), on a file written through F_NOCACHE.
+              Writing an F_NOCACHE file whose length is not a whole number of pages leaves at most its last page
+              cached (the partial page goes through the cache), so the file may start with that one page and no other.
   builders    convert (quantize_hint4l.py), splice_trunk.py build and quantize_ple_ngram.py convert on tiny fixtures
-              whose sources (safetensors shards, Hessians, the base pack) start with no cached pages: none of them is
-              in the page cache afterwards; and convert with 1 GiB available is refused by name before its --dst
+              whose sources (safetensors shards, Hessians, the base pack) are rewritten through F_NOCACHE: no build
+              adds a page of any source to the page cache; and convert with 1 GiB available is refused by name before its --dst
               exists.
   admit       admit refuses by name a declared peak that does not fit (peak + ADMIT_MARGIN > available, one byte over
               the edge) and a peak no box holds; at the edge it admits and sets MLX's memory limit to the peak.
 
-BOUND = 6 x the tensor's f32 bytes + 6 x the K x K f32 Hessian (24 rows K + 24 K^2 bytes; 33.7 GiB for the head): the
-weights, their processing-order copy, the errors and the codes, with room. The sweep before the fix needed about
-965 GiB of cached buffers for the head; the sampler stops a run at BOUND (MLX's memory limit is set to 1.5 x BOUND as a
+BOUND = 8 x the tensor's f32 bytes + 24 x the K x K f32 Hessian (32 rows K + 96 K^2 bytes; 46.8 GiB for the head,
+5.6 GiB at 16,384 rows), the call's working set: the weights' GPU copy for the scales and its |w|, the GPU copy, the
+column gather, the processing-order copy, the errors, and the codes with their reorderings (a quarter each); the
+Hessian's GPU copy, its symmetrized, damped and ordered copies, the flipped copy for the reversed factor, the recursive
+inverse's quadrants at each level (cached between siblings), and R. job_memory.tensor_bill states the same working
+set. The sweep before the fix needed about 965 GiB of cached buffers for the head; the sampler stops a run at BOUND (MLX's memory limit is set to 1.5 x BOUND as a
 backstop), so a failing run never runs away.
 
 Each case runs in its own process. Exit 0: every case passed."""
@@ -104,7 +110,7 @@ def head_inputs(rows: int, K: int = HEAD_K):
 
 
 def bound_bytes(rows: int, K: int = HEAD_K) -> int:
-    return 24 * rows * K + 24 * K * K
+    return 32 * rows * K + 96 * K * K
 
 
 def head_case(name: str, rows: int, via_round_tensor: bool):
@@ -170,9 +176,11 @@ def cache(_rows):
     rows_out, ok = [], True
     with Sampler() as s:
         for label, w, h, form in tensors:
-            gl.round_tensor(w * np.float32(0.02), h, form)
-            after = mx.get_cache_memory()
-            rows_out.append(f"{label}: cache after {after} B")
+            out = gl.round_tensor(w * np.float32(0.02), h, form)
+            after = mx.get_cache_memory()  # the outputs still held
+            del out
+            dropped = mx.get_cache_memory()
+            rows_out.append(f"{label}: cache at return {after} B, after the outputs are dropped {dropped} B")
             ok &= after == 0
     limit = mx.set_cache_limit(MLX_CACHE_LIMIT)  # returns the limit in force
     ok &= limit == MLX_CACHE_LIMIT and s.peak_cache <= MLX_CACHE_LIMIT + largest
@@ -184,8 +192,8 @@ _LIBC = ctypes.CDLL(None, use_errno=True)
 _LIBC.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
 
 
-def resident_pages(path) -> int:
-    """Pages of path in the page cache (mincore on a private mapping, which faults nothing in)."""
+def resident_pages(path) -> frozenset:
+    """The indices of path's pages in the page cache (mincore on a private mapping, which faults nothing in)."""
     n = os.path.getsize(path)
     fd = os.open(str(path), os.O_RDONLY)
     try:
@@ -198,7 +206,7 @@ def resident_pages(path) -> int:
         mm.close()
     finally:
         os.close(fd)
-    return sum(1 for b in vec.raw if b & 1)
+    return frozenset(i for i, b in enumerate(vec.raw) if b & 1)
 
 
 def write_nocache(path, data: bytes):
@@ -229,6 +237,11 @@ def nocache(_rows):
         p, q = Path(td) / "src.bin", Path(td) / "a.npy"
         write_nocache(p, data)
         write_nocache(q, npy.getvalue())
+        # a file of whole pages, written the same way: none cached shows that mincore itself faults nothing in and
+        # that only a partial last page stays
+        wp = Path(td) / "whole-pages.bin"
+        write_nocache(wp, data[:16 * mmap.PAGESIZE])
+        whole = resident_pages(wp)
         before = (resident_pages(p), resident_pages(q))
         n = len(data)
         out["unaligned"] = bytes(read_range(p, 12345, 1 << 20)) == data[12345:12345 + (1 << 20)]
@@ -236,9 +249,13 @@ def nocache(_rows):
         out["whole"] = bytes(read_range(p, 0, n)) == data
         out["npy"] = np.array_equal(read_npy(q), arr)
         out["sha256"] = sha256_file(p) == hashlib.sha256(data).hexdigest()
+        last = tuple((f.stat().st_size - 1) // mmap.PAGESIZE for f in (p, q))
         after = (resident_pages(p), resident_pages(q))
-    ok = before == (0, 0) and all(out.values()) and after == (0, 0)
-    case("nocache", ok, f"resident pages before (file, npy) {before}, after {after}; bytes equal {out}")
+    ok = not whole and all(b0 <= {l} for b0, l in zip(before, last)) and all(out.values()) and \
+        all(a0 <= b0 for a0, b0 in zip(after, before))
+    case("nocache", ok, f"whole-page file cached pages {sorted(whole)}; "
+                        f"cached page indices before (file, npy) {[sorted(x) for x in before]} (last pages {last}), "
+                        f"after the reads {[sorted(x) for x in after]}; bytes equal {out}")
 
 
 def builders(_rows):
@@ -250,14 +267,23 @@ def builders(_rows):
     from tests.round_tensor_test import ngram_source
 
     def renew(paths):
-        """Each file rewritten through F_NOCACHE (a new inode), so it starts with no cached pages."""
+        """Each file rewritten through F_NOCACHE (a new inode), so it starts with at most its last page cached."""
         for f in paths:
             tmp = f.with_name(f.name + ".nocache")
             write_nocache(tmp, f.read_bytes())
             os.replace(tmp, f)
 
     def cached(paths):
-        return {f.name: resident_pages(f) for f in paths if resident_pages(f)}
+        return {f.name: resident_pages(f) for f in paths}
+
+    def added(before, after):
+        """Pages a build added to the cache, per source file."""
+        return {k: sorted(after[k] - before.get(k, frozenset())) for k in after if after[k] - before.get(k, frozenset())}
+
+    def tail_only(paths):
+        """Files with a cached page other than their last (the F_NOCACHE write's partial page)."""
+        return {f.name: sorted(resident_pages(f)) for f in paths
+                if not resident_pages(f) <= {(f.stat().st_size - 1) // mmap.PAGESIZE}}
 
     res = {}
     with tempfile.TemporaryDirectory(prefix="jm_builders_") as td:
@@ -265,22 +291,25 @@ def builders(_rows):
         src, h1 = srt.recipe_inputs(root)
         srcs = sorted(src.glob("*.safetensors")) + sorted(h1.glob("*.np[yz]"))
         renew(srcs)
-        res["convert sources cached before"] = cached(srcs)
+        before = cached(srcs)
+        res["sources cached beyond the last page"] = tail_only(srcs)
         res["convert rc"] = qh.main(["--src", str(src), "--dst", str(root / "pack"), "--hessians", str(h1)])
-        res["convert sources cached after"] = cached(srcs)
+        res["convert added"] = added(before, cached(srcs))
         res["base rc"] = qh.main(["--src", str(src), "--dst", str(root / "base"), "--no-hessians",
                                   "--expert-format", "raw"])
         base = sorted((root / "base").glob("*.safetensors"))
         renew(base + srcs)
+        before = cached(base + srcs)
         res["splice rc"] = sp.main(["build", "--base", str(root / "base"), "--src", str(src), "--hessians", str(h1),
                                     "--dst", str(root / "spliced")])
-        res["splice sources cached after"] = cached(base + srcs)
+        res["splice added"] = added(before, cached(base + srcs))
         (root / "ng").mkdir()
         nsrc, _ = ngram_source(root / "ng")
         nfiles = sorted(nsrc.glob("*.safetensors"))
         renew(nfiles)
+        before = cached(nfiles)
         res["ngram rc"] = qp.main(["convert", "--src", str(nsrc), "--out", str(root / "art"), "--format", "hint4l"])
-        res["ngram sources cached after"] = cached(nfiles)
+        res["ngram added"] = added(before, cached(nfiles))
         jm.available_bytes = lambda: 1 << 30
         try:
             qh.main(["--src", str(src), "--dst", str(root / "refused"), "--hessians", str(h1)])
@@ -288,11 +317,10 @@ def builders(_rows):
         except MemoryError as e:
             res["convert at 1 GiB refused"] = "Refused" in str(e) and str(e).startswith("convert")
         res["refused dst absent"] = not (root / "refused").exists()
-    ok = res["convert sources cached before"] == {} and all(
+    ok = res["sources cached beyond the last page"] == {} and all(
         res[k] == 0 for k in ("convert rc", "base rc", "splice rc", "ngram rc")) and all(
-        res[k] == {} for k in ("convert sources cached after", "splice sources cached after",
-                               "ngram sources cached after")) and res["convert at 1 GiB refused"] is True and \
-        res["refused dst absent"]
+        res[k] == {} for k in ("convert added", "splice added", "ngram added")) and \
+        res["convert at 1 GiB refused"] is True and res["refused dst absent"]
     case("builders", ok, str(res))
 
 

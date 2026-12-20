@@ -150,14 +150,15 @@ def available_bytes() -> int:
 
 
 def tensor_bill(shape: Sequence[int], hessian_k: Optional[int] = None, experts_at_once: int = 1) -> int:
-    """One tensor's GPU working set, an upper estimate: its f32 weights eight times over (the source copy, the
-    rotation, the processing-order copy, the trailing updates, the outputs) and, when it rounds with a Hessian, a full
-    K x K f32 factor six times over (H, its symmetrized, damped and ordered copies, R, the recursion's temporaries) per
-    expert rounded at once, and MLX's cache."""
+    """One tensor's GPU working set, an upper estimate: its f32 weights eight times over (the scale pass's copy and its
+    |w|, the GPU copy, the column gather, the processing-order copy, the errors, the codes with their reorderings) and,
+    when it rounds with a Hessian, the K x K f32 Hessian 24 times over (its GPU copy, the symmetrized, damped and
+    ordered copies, the flipped copy for the reversed factor, the recursive inverse's quadrants at each level, R) per
+    expert rounded at once, and MLX's cache. tests/job_memory_test.py holds the head's HINT8 GPTQ to this bound."""
     n = int(np.prod(shape))
     bill = 32 * n + MLX_CACHE_LIMIT
     if hessian_k is not None:
-        bill += 24 * int(hessian_k) ** 2 * max(1, int(experts_at_once))
+        bill += 96 * int(hessian_k) ** 2 * max(1, int(experts_at_once))
     return bill
 
 
