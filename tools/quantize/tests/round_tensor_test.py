@@ -55,7 +55,8 @@ def spy_round_tensor():
     real = gl.round_tensor
 
     def spy(rot, h, form):
-        calls.append({"shape": list(np.shape(rot)), "fmt": form.fmt, "h": None if h is None else type(h).__name__})
+        hf = "none" if h is None else (type(h).__name__ if not isinstance(h, np.ndarray) else f"H{list(h.shape)}")
+        calls.append({"shape": list(np.shape(rot)), "fmt": form.fmt, "h": hf})
         return real(rot, h, form)
 
     gl.round_tensor = spy
@@ -280,10 +281,11 @@ def ancestry():
             subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", repo, str(c)], check=True)
             subprocess.run(["git", "-C", str(c), "checkout", "-q", "--detach", sha], check=True)
             r = subprocess.run(["/bin/sh", str(script), str(c)], capture_output=True, text=True)
-            res[name] = (r.returncode, (r.stdout + r.stderr).strip()[:160])
+            res[name] = (r.returncode, (r.stdout + r.stderr).strip())
     old_rc, old_msg = res["origin/main 25b193e"]
-    new_rc, _ = res["this commit"]
-    ok = old_rc != 0 and "round_tensor" in old_msg and new_rc == 0
+    new_rc, new_msg = res["this commit"]
+    ok = old_rc != 0 and old_msg.startswith("REFUSED") and "round_tensor" in old_msg and new_rc == 0 and \
+        new_msg.startswith("ROUND_TENSOR_OK")
     case("ancestry", ok, str(res))
 
 
