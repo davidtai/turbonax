@@ -1874,6 +1874,7 @@ pub fn encodeQsaTreeDecodeBatch(
         .pacc = bufs.pacc.facts(),
         .pml = bufs.pml.facts(),
     });
+    @setEvalBranchQuota(20_000);
     const v = try op_contract.validate(&QSA_TREE_DECODE_BATCH_CONTRACT, .metal, &facts, opts);
     const compiled = try compileAndValidatePipeline(dev, cache, .qsa_tree_decode_batch_bf16, false, .{
         .required_tg_threads = SIMD_WIDTH,

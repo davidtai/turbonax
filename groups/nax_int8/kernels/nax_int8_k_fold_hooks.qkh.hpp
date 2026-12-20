@@ -411,16 +411,32 @@ struct B256fScaleFold {
 
     template <typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE float load_scale_prod(
-        QS_CONST_REF(Bindings), QS_PARAM_REF(Params), int, int, size_t, size_t
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int m_row,
+        int n_col,
+        size_t g_abs,
+        size_t
     ) {
-        return 0.0f;
+        const int M = (int)p.qs__op_m_dim;
+        const int N = (int)p.qs__op_n_dim;
+        const float xsv = (m_row < M) ? b.qs__op_x_s[g_abs * (size_t)M + (size_t)m_row] : 0.0f;
+        const float wsv = b.qs__op_w_s[g_abs * (size_t)N + (size_t)metal::min(n_col, N - 1)];
+        return xsv * wsv;
     }
 
     template <typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE float fold_direct(
-        float acc, float, QS_CONST_REF(Bindings), QS_PARAM_REF(Params), int, int, size_t, size_t
+        float acc,
+        float c_val,
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int m_row,
+        int n_col,
+        size_t g_abs,
+        size_t nb_total
     ) {
-        return acc;
+        return metal::fma(c_val, load_scale_prod(b, p, m_row, n_col, g_abs, nb_total), acc);
     }
 #endif
 };

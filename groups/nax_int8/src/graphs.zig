@@ -981,7 +981,7 @@ fn makeMoeGraph(
     };
 }
 
-const TILE_DIRECT_64x128: c.MatmulTileConfig = .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
+const TILE_DIRECT_64x64: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 8, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
 const TILE_TGP_64x64_FG256: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
 const TILE_TGP_64x64_FG32: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
 const TILE_NARROW_16x64: c.MatmulTileConfig = .{ .bm = 16, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 };
@@ -989,15 +989,15 @@ const TILE_NARROW_16x32: c.MatmulTileConfig = .{ .bm = 16, .bn = 32, .fg = 256, 
 
 // ── Dense + Narrow Graphs (11) ───────────────────────────────────────────────
 
-pub const graph_nax_int8_gemm_i8_b256f_bf16 = makeDenseGraph("nax_int8_gemm_i8_b256f_bf16", TILE_DIRECT_64x128, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
-pub const graph_nax_int8_gemm_i8_br_bf16 = makeDenseGraph("nax_int8_gemm_i8_br_bf16", TILE_DIRECT_64x128, &node_int8_tile_weight_loader, &node_br_scale_fold, &node_nax_row_scale_store_bf16);
+pub const graph_nax_int8_gemm_i8_b256f_bf16 = makeDenseGraph("nax_int8_gemm_i8_b256f_bf16", TILE_DIRECT_64x64, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
+pub const graph_nax_int8_gemm_i8_br_bf16 = makeDenseGraph("nax_int8_gemm_i8_br_bf16", TILE_DIRECT_64x64, &node_int8_tile_weight_loader, &node_br_scale_fold, &node_nax_row_scale_store_bf16);
 pub const graph_nax_int8_gemm_hint4l_g16_bf16 = makeDenseGraph("nax_int8_gemm_hint4l_g16_bf16", TILE_TGP_64x64_FG256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemm_hint4m_g32_bf16 = makeDenseGraph("nax_int8_gemm_hint4m_g32_bf16", TILE_TGP_64x64_FG256, &node_hint4m_g32_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemm_hint8_packed_bf16 = makeDenseGraph("nax_int8_gemm_hint8_packed_bf16", TILE_TGP_64x64_FG256, &node_hint8_packed_tgp_weight_loader, &node_hint8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemm_q8_0_bf16 = makeDenseGraph("nax_int8_gemm_q8_0_bf16", TILE_TGP_64x64_FG32, &node_gguf_q8_0_int8_tgp_weight_loader, &node_gguf_q8_0_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemm_mxfp4_bf16 = makeDenseGraph("nax_int8_gemm_mxfp4_bf16", TILE_TGP_64x64_FG32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemm_hint4l_g16_residual_bf16 = makeDenseGraph("nax_int8_gemm_hint4l_g16_residual_bf16", TILE_TGP_64x64_FG256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_residual_add_store_bf16);
-pub const graph_nax_int8_gemm_b256f_bias_bf16 = makeDenseGraph("nax_int8_gemm_b256f_bias_bf16", TILE_DIRECT_64x128, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_bias_add_store_bf16);
+pub const graph_nax_int8_gemm_b256f_bias_bf16 = makeDenseGraph("nax_int8_gemm_b256f_bias_bf16", TILE_DIRECT_64x64, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_bias_add_store_bf16);
 pub const graph_nax_int8_narrow_m16_bn64_bf16 = makeDenseGraph("nax_int8_narrow_m16_bn64_bf16", TILE_NARROW_16x64, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_narrow_m16_bn32_bf16 = makeDenseGraph("nax_int8_narrow_m16_bn32_bf16", TILE_NARROW_16x32, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 

@@ -426,7 +426,7 @@ fn encodeMatmulCommon(
     const tn = ceilDiv(v.dims.n, tc_bn);
     const grid: [3]u32 = if (is_gemv)
         .{ tn, 1, 1 }
-    else if (tc_swz > 0)
+    else if (tc_swz > 0 or tc_bm == 16)
         .{ tm * tn, 1, 1 }
     else
         .{ tn, tm, 1 };

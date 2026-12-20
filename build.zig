@@ -260,46 +260,94 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
-    // Live Apple10 M5 Max GPU f64 parity test suite.
-    const gpu_test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/gpu_parity_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "turbonax", .module = turbonax_mod },
-            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
-            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
-            .{ .name = "turbonax_attn", .module = attn_mod },
-            .{ .name = "turbonax_qwen4", .module = qwen4_mod },
-            .{ .name = "turbonax_ds41", .module = ds41_mod },
-        },
-    });
-    const gpu_tests = b.addTest(.{
-        .name = "turbonax-gpu-parity",
-        .root_module = gpu_test_mod,
+    // Metal 4.0 AIR zero-overhead proof tool (dag == direct + mutant caught).
+    const air_check_unit_tests = b.addTest(.{
+        .name = "turbonax-air-check-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_air_check.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
         .filters = filters,
     });
-    const run_gpu_tests = b.addRunArtifact(gpu_tests);
-    run_gpu_tests.has_side_effects = true;
-    b.step("gpu-test", "Run live Apple10 M5 Max GPU f64 parity tests across all composable TurboNAX v2 DAG fusions").dependOn(&run_gpu_tests.step);
+    test_step.dependOn(&b.addRunArtifact(air_check_unit_tests).step);
 
-    // Warmed-up paired interleaved A/B GPU speed benchmark suite (kept outside CI gates).
+    const air_check_exe = b.addExecutable(.{
+        .name = "turbonax-air-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_air_check.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const run_air_check = b.addRunArtifact(air_check_exe);
+    run_air_check.setName("turbonax-air-check");
+    run_air_check.addDirectoryArg(gen_out_dir);
+    _ = run_air_check.addOutputFileArg("turbonax_air_check.ok");
+    const air_check_step = b.step("air-check", "Prove byte-for-byte Metal 4.0 AIR zero-overhead (dag == direct + mutant caught) for TurboNAX v2");
+    air_check_step.dependOn(&run_air_check.step);
+    test_step.dependOn(&run_air_check.step);
+
+    const gpu_imports = [_]std.Build.Module.Import{
+        .{ .name = "quicksilver", .module = qs_mod },
+        .{ .name = "turbonax", .module = turbonax_mod },
+        .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        .{ .name = "turbonax_attn", .module = attn_mod },
+        .{ .name = "turbonax_qwen4", .module = qwen4_mod },
+        .{ .name = "turbonax_ds41", .module = ds41_mod },
+    };
+
+    // Live Apple10 M5 Max GPU f64 parity test suite (100% coverage across all 85/85 graphs).
+    const gpu_test_step = b.step("gpu-test", "Run live Apple10 M5 Max GPU f64 parity tests across all 85/85 composable TurboNAX v2 DAG fusions");
+    const gpu_parity_suites = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "turbonax-gpu-parity", .path = "tests/gpu_parity_tests.zig" },
+        .{ .name = "turbonax-gpu-parity-extra", .path = "tests/gpu_parity_extra_tests.zig" },
+        .{ .name = "turbonax-gpu-parity-100pct", .path = "tests/gpu_parity_100pct_variants.zig" },
+    };
+    for (gpu_parity_suites) |suite| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(suite.path),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &gpu_imports,
+        });
+        const t = b.addTest(.{
+            .name = suite.name,
+            .root_module = mod,
+            .filters = filters,
+        });
+        const run = b.addRunArtifact(t);
+        run.has_side_effects = true;
+        gpu_test_step.dependOn(&run.step);
+    }
+
+    // Fail-closed 2.x KGDAG vs 1.x hand-written Metal equivalence + paired A/B/B/A no-regression gate.
+    const gpu_ab_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_v1_vs_v2_ab_gate.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &gpu_imports,
+    });
+    const gpu_ab_gate = b.addTest(.{
+        .name = "turbonax-gpu-v1-vs-v2-ab-gate",
+        .root_module = gpu_ab_gate_mod,
+        .filters = filters,
+    });
+    const run_gpu_ab_gate = b.addRunArtifact(gpu_ab_gate);
+    run_gpu_ab_gate.has_side_effects = true;
+    const gpu_ab_gate_step = b.step("gpu-ab-gate", "Run live 2.x KGDAG vs 1.x hand-written equivalence + fail-closed paired A/B/B/A no-regression gate");
+    gpu_ab_gate_step.dependOn(&run_gpu_ab_gate.step);
+
+    // Warmed-up paired interleaved A/B GPU speed benchmark suite (includes fail-closed v1 vs v2 A/B gate).
     const gpu_bench_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_speed_bench.zig"),
         .target = target,
         .optimize = .ReleaseFast,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "turbonax", .module = turbonax_mod },
-            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
-            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
-            .{ .name = "turbonax_attn", .module = attn_mod },
-            .{ .name = "turbonax_qwen4", .module = qwen4_mod },
-            .{ .name = "turbonax_ds41", .module = ds41_mod },
-        },
+        .imports = &gpu_imports,
     });
     const gpu_bench = b.addTest(.{
         .name = "turbonax-gpu-bench",
@@ -308,5 +356,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_gpu_bench = b.addRunArtifact(gpu_bench);
     run_gpu_bench.has_side_effects = true;
-    b.step("gpu-bench", "Run warmed-up paired interleaved A/B GPU speed benchmarks for TurboNAX v2 fusions").dependOn(&run_gpu_bench.step);
+    const gpu_bench_step = b.step("gpu-bench", "Run warmed-up paired interleaved A/B GPU speed benchmarks + v1 vs v2 regression gate");
+    gpu_bench_step.dependOn(&run_gpu_bench.step);
+    gpu_bench_step.dependOn(&run_gpu_ab_gate.step);
 }

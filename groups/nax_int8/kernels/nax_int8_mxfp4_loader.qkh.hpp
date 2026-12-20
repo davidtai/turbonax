@@ -14,10 +14,78 @@
 
 namespace qs_hooks {
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+/// Loads 8 contiguous packed MXFP4 bytes starting at arbitrary byte offset `off` from an
+/// 8-byte-aligned device buffer `base_u8` of length `total_bytes`, using 1 aligned 64-bit load
+/// when `(off & 7) == 0` and 2 aligned 64-bit loads + funnel shift otherwise (strictly in-bounds
+/// at the final tensor block).
+static QS_DEVICE QS_FORCEINLINE ulong qs_mxfp4_load_u64(
+    const device qs_u8* base_u8,
+    size_t off,
+    size_t total_bytes
+) {
+    const device ulong* base_u64 = reinterpret_cast<const device ulong*>(base_u8);
+    const size_t q_idx = off >> 3ul;
+    const uint rem = (uint)(off & 7ul);
+    const ulong q0 = base_u64[q_idx];
+    if (rem == 0u) {
+        return q0;
+    }
+    ulong q1 = 0ul;
+    if (((q_idx + 2ul) << 3ul) <= total_bytes) {
+        q1 = base_u64[q_idx + 1ul];
+    } else {
+        const size_t tail_off = (q_idx + 1ul) << 3ul;
+        for (uint i = 0u; i < rem; ++i) {
+            q1 |= ((ulong)base_u8[tail_off + (size_t)i]) << (i << 3u);
+        }
+    }
+    const uint sh = rem << 3u;
+    return (q0 >> sh) | (q1 << (64u - sh));
+}
+
+/// Decodes 8 packed MXFP4 bytes (16 low-first E2M1 nibbles) into 16 exact `2 * E2M1` int8 values
+/// packed as `uint4` using 8 lookups into the 512B constant-cache `qs_mxfp4_byte_to_i8x2[256]` LUT.
+static QS_DEVICE QS_FORCEINLINE uint4 qs_mxfp4_unpack_u64_to_i8x16(ulong packed8) {
+    const uint2 u = as_type<uint2>(packed8);
+    const uchar4 v0 = as_type<uchar4>(u.x);
+    const uchar4 v1 = as_type<uchar4>(u.y);
+    const ushort p0 = qs_mxfp4_byte_to_i8x2[v0.x];
+    const ushort p1 = qs_mxfp4_byte_to_i8x2[v0.y];
+    const ushort p2 = qs_mxfp4_byte_to_i8x2[v0.z];
+    const ushort p3 = qs_mxfp4_byte_to_i8x2[v0.w];
+    const ushort p4 = qs_mxfp4_byte_to_i8x2[v1.x];
+    const ushort p5 = qs_mxfp4_byte_to_i8x2[v1.y];
+    const ushort p6 = qs_mxfp4_byte_to_i8x2[v1.z];
+    const ushort p7 = qs_mxfp4_byte_to_i8x2[v1.w];
+    return uint4(
+        as_type<uint>(ushort2(p0, p1)),
+        as_type<uint>(ushort2(p2, p3)),
+        as_type<uint>(ushort2(p4, p5)),
+        as_type<uint>(ushort2(p6, p7))
+    );
+}
+
+/// Branchless FTZ-safe E8M0 scale decoder encoding `4 * (0.5 * 2^(e8m0 - 127)) = 2^(e8m0 - 126)`,
+/// paired with `sx = x_scale * 0.25f` (or `d * 0.25f` in GEMV) so `fold_elem` executes a single
+/// branchless `fma(c_val * sxb[r], swb[n], acc)` with zero subnormal flush-to-zero loss:
+/// - `e8m0 == 0`      -> `2^-126` (normal; `0.25 * 2^-126 = 0.5 * 2^-127`, exact)
+/// - `e8m0 == 1`      -> `2^-125` (normal; `0.25 * 2^-125 = 0.5 * 2^-126`, exact)
+/// - `e8m0 in 2..253` -> `2^(e8m0 - 126)` (normal, exact)
+/// - `e8m0 == 254`    -> `FLT_MAX = (1 - 2^-24) * 2^+128` (finite, 0*FLT_MAX == 0, 0-ULP in BF16)
+/// - `e8m0 == 255`    -> `qNaN` (`0x7fc00000u`)
+static QS_DEVICE QS_FORCEINLINE float qs_mxfp4_e8m0_to_sw_x4(qs_u8 e8m0) {
+    const uint bits = (e8m0 == 255u) ? 0x7fc00000u
+                    : (e8m0 == 254u) ? 0x7f7fffffu
+                    : (((uint)e8m0 + 1u) << 23u);
+    return as_type<float>(bits);
+}
+#endif
+
 /// Swappable in-TGP weight loader for 17-byte OCP MXFP4 blocks (`[N, K/32] * 17` bytes:
 /// bytes 0..15 = 32 E2M1 nibbles, low nibble first; byte 16 = E8M0 exponent).
-/// Maps each nibble to exact `2 * E2M1` in `int8_t` via `qs_mxfp4_e2m1_x2_i8[16]` directly into
-/// padded double-buffered threadgroup memory, paired with `Mxfp4Int8InlineScaleFold`.
+/// Maps each packed byte to 2 exact `2 * E2M1` values in `int8_t` via `qs_mxfp4_byte_to_i8x2[256]`
+/// directly into padded double-buffered threadgroup memory, paired with `Mxfp4Int8InlineScaleFold`.
 struct Mxfp4Int8TgpWeightLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
@@ -50,6 +118,7 @@ struct Mxfp4Int8TgpWeightLoader {
         constexpr qs_u32 CHUNKS_PER_ROW = BK / 16u;
         constexpr qs_u32 TOTAL_CHUNKS = BN * CHUNKS_PER_ROW;
         const size_t nb_total = (size_t)K >> 5u;
+        const size_t total_bytes = (size_t)N * nb_total * 17ul;
         const size_t k_blk = k_offset >> 5u;
         const size_t k_in_blk_bytes = (k_offset & 31ul) >> 1u;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
@@ -63,40 +132,9 @@ struct Mxfp4Int8TgpWeightLoader {
             );
             if (n_global < N) {
                 const size_t blk_idx = (size_t)n_global * nb_total + k_blk;
-                const device qs_u8* src = base_u8 + blk_idx * 17ul + k_in_blk_bytes + (size_t)k_ch * 8u;
-                const qs_u8 b0 = src[0];
-                const qs_u8 b1 = src[1];
-                const qs_u8 b2 = src[2];
-                const qs_u8 b3 = src[3];
-                const qs_u8 b4 = src[4];
-                const qs_u8 b5 = src[5];
-                const qs_u8 b6 = src[6];
-                const qs_u8 b7 = src[7];
-                const char4 q0(
-                    qs_mxfp4_e2m1_x2_i8[b0 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b0 >> 4u],
-                    qs_mxfp4_e2m1_x2_i8[b1 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b1 >> 4u]
-                );
-                const char4 q1(
-                    qs_mxfp4_e2m1_x2_i8[b2 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b2 >> 4u],
-                    qs_mxfp4_e2m1_x2_i8[b3 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b3 >> 4u]
-                );
-                const char4 q2(
-                    qs_mxfp4_e2m1_x2_i8[b4 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b4 >> 4u],
-                    qs_mxfp4_e2m1_x2_i8[b5 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b5 >> 4u]
-                );
-                const char4 q3(
-                    qs_mxfp4_e2m1_x2_i8[b6 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b6 >> 4u],
-                    qs_mxfp4_e2m1_x2_i8[b7 & 0xFu],
-                    qs_mxfp4_e2m1_x2_i8[b7 >> 4u]
-                );
-                *dst = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+                const size_t off = blk_idx * 17ul + k_in_blk_bytes + (size_t)k_ch * 8u;
+                const ulong packed8 = qs_mxfp4_load_u64(base_u8, off, total_bytes);
+                *dst = qs_mxfp4_unpack_u64_to_i8x16(packed8);
             } else {
                 *dst = uint4(0u);
             }
@@ -109,26 +147,16 @@ struct Mxfp4Int8TgpWeightLoader {
         int n_safe,
         int blk_idx,
         int lk,
-        int /*N*/,
+        int N,
         int K
     ) {
         const size_t nb_total = (size_t)K >> 5u;
+        const size_t total_bytes = (size_t)N * nb_total * 17ul;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * nb_total + (size_t)blk_idx;
-        const device qs_u8* src = base_u8 + blk * 17ul + (size_t)lk * 8u;
-        const qs_u8 b0 = src[0];
-        const qs_u8 b1 = src[1];
-        const qs_u8 b2 = src[2];
-        const qs_u8 b3 = src[3];
-        const qs_u8 b4 = src[4];
-        const qs_u8 b5 = src[5];
-        const qs_u8 b6 = src[6];
-        const qs_u8 b7 = src[7];
-        const char4 q0(qs_mxfp4_e2m1_x2_i8[b0 & 0xFu], qs_mxfp4_e2m1_x2_i8[b0 >> 4u], qs_mxfp4_e2m1_x2_i8[b1 & 0xFu], qs_mxfp4_e2m1_x2_i8[b1 >> 4u]);
-        const char4 q1(qs_mxfp4_e2m1_x2_i8[b2 & 0xFu], qs_mxfp4_e2m1_x2_i8[b2 >> 4u], qs_mxfp4_e2m1_x2_i8[b3 & 0xFu], qs_mxfp4_e2m1_x2_i8[b3 >> 4u]);
-        const char4 q2(qs_mxfp4_e2m1_x2_i8[b4 & 0xFu], qs_mxfp4_e2m1_x2_i8[b4 >> 4u], qs_mxfp4_e2m1_x2_i8[b5 & 0xFu], qs_mxfp4_e2m1_x2_i8[b5 >> 4u]);
-        const char4 q3(qs_mxfp4_e2m1_x2_i8[b6 & 0xFu], qs_mxfp4_e2m1_x2_i8[b6 >> 4u], qs_mxfp4_e2m1_x2_i8[b7 & 0xFu], qs_mxfp4_e2m1_x2_i8[b7 >> 4u]);
-        return uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+        const size_t off = blk * 17ul + (size_t)lk * 8u;
+        const ulong packed8 = qs_mxfp4_load_u64(base_u8, off, total_bytes);
+        return qs_mxfp4_unpack_u64_to_i8x16(packed8);
     }
 
     template <typename Bindings>
@@ -141,22 +169,17 @@ struct Mxfp4Int8TgpWeightLoader {
     ) {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * (size_t)nb + (size_t)blk_idx;
-        const qs_u8 e8m0 = base_u8[blk * 17ul + 16ul];
-        if (e8m0 == 255u) return as_type<float>(0x7fc00000u);
-        if (e8m0 == 0u) return -1.0f;
-        if (e8m0 == 1u) return -2.0f;
-        return as_type<float>(((uint)(e8m0 - 1u)) << 23u);
+        return qs_mxfp4_e8m0_to_sw_x4(base_u8[blk * 17ul + 16ul]);
     }
 #endif
 };
 
 /// Companion K-block scale fold for `Mxfp4Int8TgpWeightLoader`: stages row-major per-32-element
-/// activation scales `x_scale [M, K/32]` and extracts inline E8M0 weight scale bytes from byte 16
-/// of each 17-byte OCP MXFP4 block in `w_packed [(n * (K/32) + g) * 17 + 16]`.
-/// Encodes `0.5 * 2^(e8m0 - 127)` for `e8m0 in 2..254` as a normal positive float32; marks
-/// `e8m0 == 0` (-1.0f) and `e8m0 == 1` (-2.0f) with negative sentinels (impossible for positive
-/// E8M0 scales) so `fold_elem` applies `(c_val * 0.25f) * sxb * 2^-126` / `(c_val * 0.5f) * sxb * 2^-126`
-/// using normal float32 arithmetic with zero subnormal flush-to-zero loss; `e8m0 == 255` -> NaN.
+/// activation scales `x_scale [M, K/32]` pre-multiplied by `0.25f` and extracts inline E8M0 weight
+/// scale bytes from byte 16 of each 17-byte OCP MXFP4 block as `2^(e8m0 - 126)` (all normal for
+/// `e8m0 in 0..253`, finite `FLT_MAX` for `254`, `qNaN` for `255`). This eliminates all branches
+/// and sentinels from the 32x-unrolled inner `fold_elem` loop while preserving exact FTZ-safe
+/// `0.5 * 2^(e8m0 - 127)` math for `e8m0 in {0, 1}` via `fma(c_val * sxb[r], swb[n], acc)`.
 struct Mxfp4Int8InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
@@ -182,29 +205,61 @@ struct Mxfp4Int8InlineScaleFold {
         int m0,
         int n0
     ) {
-        const qs_u32 total_m = (qs_u32)cnt * BM;
-        for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
-            const qs_u32 blk = idx / BM;
-            const qs_u32 r = idx % BM;
-            const int rr = metal::min(m0 + (int)r, M - 1);
-            sx[idx] = b.qs__op_x_scale[(size_t)rr * nb_total + (kb0 + (size_t)(g0 + (int)blk))];
-        }
+        const size_t g_base = kb0 + (size_t)g0;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
-        const qs_u32 total_n = (qs_u32)cnt * BN;
-        for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
-            const qs_u32 blk = idx / BN;
-            const qs_u32 col = idx % BN;
-            const int cc = metal::min(n0 + (int)col, N - 1);
-            const size_t blk_idx = (size_t)cc * nb_total + (kb0 + (size_t)(g0 + (int)blk));
-            const qs_u8 e8m0 = base_u8[blk_idx * 17ul + 16ul];
-            if (e8m0 == 255u) {
-                sw[idx] = as_type<float>(0x7fc00000u);
-            } else if (e8m0 == 0u) {
-                sw[idx] = -1.0f;
-            } else if (e8m0 == 1u) {
-                sw[idx] = -2.0f;
+
+        if (cnt == (int)SG_B) {
+            if constexpr (SG_B == 4u) {
+                constexpr qs_u32 PAIRS_M = BM * 2u;
+                for (qs_u32 idx = (qs_u32)tid; idx < PAIRS_M; idx += NT) {
+                    const qs_u32 r = idx >> 1u;
+                    const qs_u32 blk0 = (idx & 1u) << 1u;
+                    const int rr = metal::min(m0 + (int)r, M - 1);
+                    const size_t x_off = (size_t)rr * nb_total + g_base + (size_t)blk0;
+                    float2 v;
+                    if ((x_off & 1ul) == 0ul) {
+                        v = (*reinterpret_cast<const device float2*>(b.qs__op_x_scale + x_off)) * 0.25f;
+                    } else {
+                        v = float2(b.qs__op_x_scale[x_off], b.qs__op_x_scale[x_off + 1ul]) * 0.25f;
+                    }
+                    sx[(size_t)blk0 * (size_t)BM + (size_t)r] = v.x;
+                    sx[(size_t)(blk0 + 1u) * (size_t)BM + (size_t)r] = v.y;
+                }
             } else {
-                sw[idx] = as_type<float>(((uint)(e8m0 - 1u)) << 23u);
+                constexpr qs_u32 TOTAL_M = SG_B * BM;
+                for (qs_u32 idx = (qs_u32)tid; idx < TOTAL_M; idx += NT) {
+                    const qs_u32 r = idx / SG_B;
+                    const qs_u32 blk = idx % SG_B;
+                    const int rr = metal::min(m0 + (int)r, M - 1);
+                    sx[(size_t)blk * (size_t)BM + (size_t)r] =
+                        b.qs__op_x_scale[(size_t)rr * nb_total + g_base + (size_t)blk] * 0.25f;
+                }
+            }
+
+            constexpr qs_u32 TOTAL_N = SG_B * BN;
+            for (qs_u32 idx = (qs_u32)tid; idx < TOTAL_N; idx += NT) {
+                const qs_u32 col = idx / SG_B;
+                const qs_u32 blk = idx % SG_B;
+                const int cc = metal::min(n0 + (int)col, N - 1);
+                const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
+                sw[(size_t)blk * (size_t)BN + (size_t)col] =
+                    qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+            }
+        } else {
+            const qs_u32 total_m = (qs_u32)cnt * BM;
+            for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
+                const qs_u32 blk = idx / BM;
+                const qs_u32 r = idx % BM;
+                const int rr = metal::min(m0 + (int)r, M - 1);
+                sx[idx] = b.qs__op_x_scale[(size_t)rr * nb_total + g_base + (size_t)blk] * 0.25f;
+            }
+            const qs_u32 total_n = (qs_u32)cnt * BN;
+            for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
+                const qs_u32 blk = idx / BN;
+                const qs_u32 col = idx % BN;
+                const int cc = metal::min(n0 + (int)col, N - 1);
+                const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
+                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         }
     }
@@ -232,42 +287,50 @@ struct Mxfp4Int8InlineScaleFold {
         int cnt
     ) {
         (void)num_tokens;
-        const qs_u32 total_m = (qs_u32)cnt * BM;
-        for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
-            const qs_u32 blk = idx / BM;
-            const qs_u32 r = idx % BM;
-            const int r_safe = ((int)r < tile_m_len) ? (int)r : (tile_m_len - 1);
-            const qs_u32 src_tok = b.qs__op_token_indices[row_start + m_tile_off + r_safe];
-            sx[idx] = b.qs__op_x_scale[(size_t)src_tok * nb_total + (size_t)(g0 + (int)blk)];
-        }
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const int expert_n_base = expert * N;
-        const qs_u32 total_n = (qs_u32)cnt * BN;
-        for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
-            const qs_u32 blk = idx / BN;
-            const qs_u32 col = idx % BN;
-            const int cc = metal::min(n0_local + (int)col, N - 1);
-            const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
-            const qs_u8 e8m0 = base_u8[blk_idx * 17ul + 16ul];
-            if (e8m0 == 255u) {
-                sw[idx] = as_type<float>(0x7fc00000u);
-            } else if (e8m0 == 0u) {
-                sw[idx] = -1.0f;
-            } else if (e8m0 == 1u) {
-                sw[idx] = -2.0f;
-            } else {
-                sw[idx] = as_type<float>(((uint)(e8m0 - 1u)) << 23u);
+
+        if (cnt == (int)SG_B) {
+            constexpr qs_u32 TOTAL_M = SG_B * BM;
+            for (qs_u32 idx = (qs_u32)tid; idx < TOTAL_M; idx += NT) {
+                const qs_u32 r = idx / SG_B;
+                const qs_u32 blk = idx % SG_B;
+                const int r_safe = ((int)r < tile_m_len) ? (int)r : (tile_m_len - 1);
+                const qs_u32 src_tok = b.qs__op_token_indices[row_start + m_tile_off + r_safe];
+                sx[(size_t)blk * (size_t)BM + (size_t)r] =
+                    b.qs__op_x_scale[(size_t)src_tok * nb_total + (size_t)(g0 + (int)blk)] * 0.25f;
+            }
+            constexpr qs_u32 TOTAL_N = SG_B * BN;
+            for (qs_u32 idx = (qs_u32)tid; idx < TOTAL_N; idx += NT) {
+                const qs_u32 col = idx / SG_B;
+                const qs_u32 blk = idx % SG_B;
+                const int cc = metal::min(n0_local + (int)col, N - 1);
+                const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
+                sw[(size_t)blk * (size_t)BN + (size_t)col] =
+                    qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+            }
+        } else {
+            const qs_u32 total_m = (qs_u32)cnt * BM;
+            for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
+                const qs_u32 blk = idx / BM;
+                const qs_u32 r = idx % BM;
+                const int r_safe = ((int)r < tile_m_len) ? (int)r : (tile_m_len - 1);
+                const qs_u32 src_tok = b.qs__op_token_indices[row_start + m_tile_off + r_safe];
+                sx[idx] = b.qs__op_x_scale[(size_t)src_tok * nb_total + (size_t)(g0 + (int)blk)] * 0.25f;
+            }
+            const qs_u32 total_n = (qs_u32)cnt * BN;
+            for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
+                const qs_u32 blk = idx / BN;
+                const qs_u32 col = idx % BN;
+                const int cc = metal::min(n0_local + (int)col, N - 1);
+                const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
+                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         }
     }
 
     static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float w_s) {
-        if (w_s < 0.0f) {
-            const float half_shift = (w_s == -1.0f) ? 0.25f : 0.5f;
-            const float min_normal = as_type<float>(0x00800000u);
-            return metal::fma(d * half_shift, min_normal, acc);
-        }
-        return metal::fma(d, w_s, acc);
+        return metal::fma(d * 0.25f, w_s, acc);
     }
 
     static QS_DEVICE QS_FORCEINLINE float fold_elem(
@@ -278,13 +341,7 @@ struct Mxfp4Int8InlineScaleFold {
         int r,
         int n
     ) {
-        const float w_s = swb[n];
-        if (w_s < 0.0f) {
-            const float half_shift = (w_s == -1.0f) ? 0.25f : 0.5f;
-            const float min_normal = as_type<float>(0x00800000u);
-            return metal::fma((c_val * half_shift) * sxb[r], min_normal, acc);
-        }
-        return metal::fma(c_val, sxb[r] * w_s, acc);
+        return metal::fma(c_val * sxb[r], swb[n], acc);
     }
 
     template <typename Bindings, typename Params>
@@ -315,12 +372,7 @@ struct Mxfp4GemvScaleFold {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float w_s) {
-        if (w_s < 0.0f) {
-            const float half_shift = (w_s == -1.0f) ? 0.25f : 0.5f;
-            const float min_normal = as_type<float>(0x00800000u);
-            return metal::fma(d * half_shift, min_normal, acc);
-        }
-        return metal::fma(d, w_s, acc);
+        return metal::fma(d * 0.25f, w_s, acc);
     }
 #endif
 };
