@@ -26,6 +26,7 @@ const AUDITED_KERNEL_UNITS = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_hint4l_unpack_core.qkh.hpp",
     // Generic Attention (BF16 + INT8)
     "groups/attn/kernels/bf16/nax_attention.qkh.hpp",
     "groups/attn/kernels/bf16/lane_attn.qkh.hpp",
@@ -197,4 +198,37 @@ test "nax_int8_luts: qs_hint4_lut_g16_m8[4096] matches verbatim v1 SHA-256 bit-f
     var mut_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(raw_copy), &mut_digest, .{});
     try testing.expect(!std.mem.eql(u8, &digest, &mut_digest));
+}
+
+test "nax_int8_luts: qs_hint4_lut_g16[256] and qs_hint4_lut_g32[256] are symmetric, monotonic, and match v1 endpoints" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const bytes = try cwd.readFileAlloc(io, "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp", testing.allocator, .limited(2 * 1024 * 1024));
+    defer testing.allocator.free(bytes);
+
+    const g16 = try parseI8Array(testing.allocator, bytes, "qs_hint4_lut_g16[256]");
+    defer testing.allocator.free(g16);
+    try testing.expectEqual(@as(usize, 256), g16.len);
+    try testing.expectEqual(@as(i8, -36), g16[0]);
+    try testing.expectEqual(@as(i8, 36), g16[15]);
+    try testing.expectEqual(@as(i8, -127), g16[240]);
+    try testing.expectEqual(@as(i8, 127), g16[255]);
+    for (0..16) |row| {
+        for (0..8) |col| {
+            try testing.expectEqual(-g16[row * 16 + col], g16[row * 16 + (15 - col)]);
+        }
+    }
+
+    const g32 = try parseI8Array(testing.allocator, bytes, "qs_hint4_lut_g32[256]");
+    defer testing.allocator.free(g32);
+    try testing.expectEqual(@as(usize, 256), g32.len);
+    try testing.expectEqual(@as(i8, -56), g32[0]);
+    try testing.expectEqual(@as(i8, 56), g32[15]);
+    try testing.expectEqual(@as(i8, -127), g32[240]);
+    try testing.expectEqual(@as(i8, 127), g32[255]);
+    for (0..16) |row| {
+        for (0..8) |col| {
+            try testing.expectEqual(-g32[row * 16 + col], g32[row * 16 + (15 - col)]);
+        }
+    }
 }

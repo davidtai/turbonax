@@ -43,6 +43,7 @@ const V1_QWEN4_SRC = @embedFile("v1_baselines/v1_qwen4_gdn_hc_ple.metal");
 const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
+const V1_HINT4L_UNPACK_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
 
 const V1_NAX_BF16_NT_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_nax_bf16_nt",
@@ -1233,6 +1234,163 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
             std.debug.print("[v2-vs-v1 eq] nax_bf16 sigtab_swiglu_joined (rows={d}, F={d}): bit_mismatches={d}\n", .{ rows, f_dim, bad });
             try std.testing.expectEqual(@as(usize, 0), bad);
+        }
+    }
+
+    // 8) MOE-19 SPLIT2 HINT4L G16-M8 -> INT8 Unpack (`Hint4lUnpackV43Core`) 0-ULP GPU parity
+    {
+        // Load & SHA-256 verify the verbatim 4096-entry LUT_M8 for the v1 baseline shader.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        const lut_src = try cwd.readFileAlloc(io, "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp", std.testing.allocator, .limited(2 * 1024 * 1024));
+        defer std.testing.allocator.free(lut_src);
+        const start_decl = std.mem.indexOf(u8, lut_src, "qs_hint4_lut_g16_m8[4096]").?;
+        const after_endif = std.mem.indexOfPos(u8, lut_src, start_decl, "#endif").?;
+        const end_arr = std.mem.indexOfPos(u8, lut_src, after_endif, "};").?;
+        const lut_t = try arena.allocTensor(&.{4096}, .int8);
+        const lut_s = lut_t.hostSlice(i8).?;
+        var lut_idx: usize = 0;
+        var it_lut = std.mem.tokenizeAny(u8, lut_src[after_endif + "#endif".len .. end_arr], " \t\r\n,");
+        while (it_lut.next()) |tok| {
+            lut_s[lut_idx] = try std.fmt.parseInt(i8, tok, 10);
+            lut_idx += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4096), lut_idx);
+
+        const pso_v1_u = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_hint4l_g16_m8_unpack_i8",
+            .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
+            .math_mode = .fast,
+        });
+        const V1UnpackParams = extern struct { total_rows: u32, k_dim: u32, row_off: u32 };
+
+        // Cover full aligned+tail (row_off=0) AND SPLIT2 non-zero row slice (row_off=14 out of 33 rows)
+        inline for (.{
+            .{ @as(u32, 33), @as(u32, 33), @as(u32, 512), @as(u32, 0) },
+            .{ @as(u32, 33), @as(u32, 19), @as(u32, 768), @as(u32, 14) },
+        }) |cfg| {
+            const src_rows = cfg[0];
+            const out_rows = cfg[1];
+            const k_dim = cfg[2];
+            const row_off = cfg[3];
+
+            const w_pack = try arena.allocTensor(&.{ @as(i32, @intCast(src_rows)), @as(i32, @intCast(k_dim / 2)) }, .uint8);
+            const m_scales = try arena.allocTensor(&.{ @as(i32, @intCast(src_rows)), @as(i32, @intCast(k_dim / 16)) }, .uint8);
+            const q_v1 = try arena.allocTensor(&.{ @as(i32, @intCast(out_rows)), @as(i32, @intCast(k_dim)) }, .int8);
+            const q_v2 = try arena.allocTensor(&.{ @as(i32, @intCast(out_rows)), @as(i32, @intCast(k_dim)) }, .int8);
+
+            var prng = std.Random.DefaultPrng.init(0x4834_0001 + row_off);
+            const rng = prng.random();
+            for (w_pack.hostSlice(u8).?) |*b| b.* = rng.int(u8);
+            for (m_scales.hostSlice(u8).?) |*b| b.* = rng.int(u8);
+            @memset(q_v1.hostSlice(i8).?, 0x55);
+            @memset(q_v2.hostSlice(i8).?, -0x55);
+
+            const total_chunks16: u32 = out_rows * (k_dim / 16);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1UnpackParams{ .total_rows = out_rows, .k_dim = k_dim, .row_off = row_off };
+            enc.setPipeline(pso_v1_u);
+            try enc.setTensorReadOnly(w_pack, 0);
+            try enc.setTensorReadOnly(m_scales, 1);
+            try enc.setTensorReadOnly(lut_t, 2);
+            try enc.setTensor(q_v1, 3);
+            try enc.setValue(V1UnpackParams, &pv1, 4);
+            try enc.dispatchThreadgroups(.{ ceilDiv(total_chunks16, 2048), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try int8.hint4l_unpack.encodeUnpackG16M8(ctx.dev, &ctx.pipelines, &enc, .{
+                .w_pack = w_pack,
+                .m_scales = m_scales,
+                .q_out = q_v2,
+                .row_off = row_off,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const s1 = q_v1.hostSlice(i8).?;
+            const s2 = q_v2.hostSlice(i8).?;
+            var bad: usize = 0;
+            for (s1, s2) |a, b| {
+                if (a != b) bad += 1;
+            }
+            std.debug.print("[v2-vs-v1 eq] nax_int8 hint4l_g16_m8_unpack (src={d}, out={d}, K={d}, row_off={d}): byte_mismatches={d}\n", .{ src_rows, out_rows, k_dim, row_off, bad });
+            try std.testing.expectEqual(@as(usize, 0), bad);
+
+            // Red-first SPLIT2 proof: row_off=14 output MUST differ from row_off=0 slice on same w_pack.
+            if (row_off > 0) {
+                const q_zero = try arena.allocTensor(&.{ @as(i32, @intCast(out_rows)), @as(i32, @intCast(k_dim)) }, .int8);
+                var cb0 = try ctx.beginCommandBuffer(true);
+                var enc0 = try cb0.beginCompute();
+                _ = try int8.hint4l_unpack.encodeUnpackG16M8(ctx.dev, &ctx.pipelines, &enc0, .{
+                    .w_pack = w_pack,
+                    .m_scales = m_scales,
+                    .q_out = q_zero,
+                    .row_off = 0,
+                });
+                enc0.end();
+                _ = try cb0.commitAndWait();
+                try std.testing.expect(!std.mem.eql(i8, s2, q_zero.hostSlice(i8).?));
+            }
+        }
+    }
+
+    // 9) EPI-01 `attnGateMulRot` BF16 & F16 on Unified `Fwht256BlockCore` (0-ULP vs verbatim EPI_MODE==2)
+    {
+        const pso_v1_bf16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_epi01_attn_gate_mul_rot_bf16",
+            .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const pso_v1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_epi01_attn_gate_mul_rot_f16",
+            .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const V1Epi01Params = extern struct { h_cnt: u32, m_rows: u32, q_stride: u32 };
+
+        inline for (.{ .{ .bfloat16, "bf16", pso_v1_bf16 }, .{ .float16, "f16", pso_v1_f16 } }) |dt_cfg| {
+            const out_dt: qs.types.DType = dt_cfg[0];
+            const dt_name = dt_cfg[1];
+            const pso_v1_e = dt_cfg[2];
+
+            // M=1 (decode), M=7 (partial 4-SG TG tail), M=16 (multi-TG), non-tight q_stride = H*512 + 128
+            inline for (.{ .{ @as(u32, 16), @as(u32, 1) }, .{ @as(u32, 16), @as(u32, 7) }, .{ @as(u32, 16), @as(u32, 16) } }) |sh| {
+                const H = sh[0];
+                const M = sh[1];
+                const q_stride: u32 = H * 512 + 128;
+
+                const attn_t = try arena.allocTensor(&.{ @as(i32, @intCast(H)), @as(i32, @intCast(M)), 256 }, .bfloat16);
+                const qproj_t = try arena.allocTensor(&.{ @as(i32, @intCast(M)), @as(i32, @intCast(q_stride)) }, .bfloat16);
+                const y_v1 = try arena.allocTensor(&.{ @as(i32, @intCast(M)), @as(i32, @intCast(H * 256)) }, out_dt);
+                const y_v2 = try arena.allocTensor(&.{ @as(i32, @intCast(M)), @as(i32, @intCast(H * 256)) }, out_dt);
+
+                fillRandomBf16(attn_t.hostSlice(u16).?, 0xE910_0001 + M, 2.0);
+                fillRandomBf16(qproj_t.hostSlice(u16).?, 0xE910_0101 + M, 3.0);
+                @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+                @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const pv1 = V1Epi01Params{ .h_cnt = H, .m_rows = M, .q_stride = q_stride };
+                enc.setPipeline(pso_v1_e);
+                try enc.setTensorReadOnly(attn_t, 0);
+                try enc.setTensorReadOnly(qproj_t, 1);
+                try enc.setTensor(y_v1, 2);
+                try enc.setValue(V1Epi01Params, &pv1, 3);
+                try enc.dispatchThreadgroups(.{ H, M, 1 }, .{ 32, 1, 1 });
+
+                _ = try qwen4.int8.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
+                    .attn_out = attn_t,
+                    .q_proj = qproj_t,
+                    .x_rot_out = y_v2,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+                std.debug.print("[v2-vs-v1 eq] qwen4 epi01_attn_gate_mul_rot_{s} (H={d}, M={d}, q_stride={d}): bit_mismatches={d}\n", .{ dt_name, H, M, q_stride, bad });
+                try std.testing.expectEqual(@as(usize, 0), bad);
+            }
         }
     }
 }

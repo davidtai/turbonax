@@ -1022,8 +1022,146 @@ pub const graph_nax_int8_moe_hint8_packed_bf16 = makeMoeGraph("nax_int8_moe_hint
 pub const graph_nax_int8_moe_mxfp4_bf16 = makeMoeGraph("nax_int8_moe_mxfp4_bf16", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_mxfp4_scatter_f32 = makeMoeGraph("nax_int8_moe_mxfp4_scatter_f32", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_int8_moe_weighted_scatter_store);
 
+// ── HINT4L G16-M8 -> INT8 Unpack with SPLIT2 Row-Slice Support (1) ───────────
+
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
+const UNPACK_COL_CTX: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+const UNPACK_FULL_CTX: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+const node_hint4l_g16_m8_pack_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint4l_g16_m8_pack_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "m_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "Hint4lG16M8PackLoader",
+        .cpp_header = "nax_int8/nax_int8_hint4l_unpack_core.qkh.hpp",
+    },
+    refWeight,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const node_hint4l_unpack_i8_store: tree.KernelNode = tree.KernelNode.init(
+    "hint4l_unpack_i8_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_wo = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "Hint4lUnpackI8Store",
+        .cpp_header = "nax_int8/nax_int8_hint4l_unpack_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_hint4l_g16_m8_unpack_i8: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_g16_m8_unpack_i8",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .tile_2d,
+                .supported_tiles = &TILE_NAX_I8,
+                .type_pairs = &.{.{ .in = VT_U8, .out = VT_I8 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+                    .{ .name = "row_off", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 16,
+                .cpp_symbol = "Hint4lUnpackV43Core",
+                .cpp_header = "nax_int8/nax_int8_hint4l_unpack_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            4096,
+            refCore,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint4l_g16_m8_pack_loader, .store = &node_hint4l_unpack_i8_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .tile_2d,
+                    .accepted_tiles = &TILE_NAX_I8,
+                    .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = UNPACK_FULL_CTX,
+                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .tile_2d,
+                    .accepted_tiles = &TILE_NAX_I8,
+                    .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = UNPACK_FULL_CTX,
+                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 pub const NaxInt8GemmParams = params.HostParamsType(graph_nax_int8_gemm_i8_b256f_bf16.single);
 pub const NaxInt8MoeParams = params.HostParamsType(graph_nax_int8_moe_i8_b256f_bf16.single);
+pub const Hint4lUnpackParams = params.HostParamsType(graph_nax_int8_hint4l_g16_m8_unpack_i8.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_gemm_i8_b256f_bf16, .gemv_tile = null },
@@ -1052,6 +1190,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_hint8_packed_bf16, .gemv_tile = null },
     .{ .graph = graph_nax_int8_moe_mxfp4_bf16, .gemv_tile = null },
     .{ .graph = graph_nax_int8_moe_mxfp4_scatter_f32, .gemv_tile = null },
+    .{ .graph = graph_nax_int8_hint4l_g16_m8_unpack_i8, .gemv_tile = null },
 };
 
 comptime {

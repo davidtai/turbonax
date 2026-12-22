@@ -13,14 +13,17 @@ const fusion = @import("quickgroup_fusion");
 
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const hint4l_unpack = @import("hint4l_unpack_dispatch.zig");
 
 pub const NaxInt8GemmParams = graphs.NaxInt8GemmParams;
 pub const NaxInt8MoeParams = graphs.NaxInt8MoeParams;
+pub const Hint4lUnpackParams = graphs.Hint4lUnpackParams;
 
-test "turbonax-nax-int8: all 26 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 26), graphs.GRAPHS.len);
+test "turbonax-nax-int8: all 27 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 27), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxInt8GemmParams));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(NaxInt8MoeParams));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(Hint4lUnpackParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 11);
@@ -29,4 +32,5 @@ test "turbonax-nax-int8: all 26 graphs validate comptime and derive exact ABI la
 
 test {
     _ = dispatch;
+    _ = hint4l_unpack;
 }

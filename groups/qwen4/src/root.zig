@@ -22,9 +22,10 @@ pub const Bf16RmsNormResidualParams = graphs.Bf16RmsNormResidualParams;
 pub const Bf16GdnNormGateParams = graphs.Bf16GdnNormGateParams;
 pub const H256RotQuantParams = graphs.H256RotQuantParams;
 pub const AttnGateRotQuantParams = graphs.AttnGateRotQuantParams;
+pub const AttnGateMulRotParams = graphs.AttnGateMulRotParams;
 
-test "turbonax-qwen4: all 7 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 7), graphs.GRAPHS.len);
+test "turbonax-qwen4: all 9 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 9), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(GdnChunkParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(HcMixParams));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(PleConvParams));
@@ -32,6 +33,7 @@ test "turbonax-qwen4: all 7 graphs validate comptime and derive exact ABI layout
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Bf16GdnNormGateParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(H256RotQuantParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(AttnGateRotQuantParams));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(AttnGateMulRotParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 10);

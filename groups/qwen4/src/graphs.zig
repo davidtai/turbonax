@@ -13,6 +13,7 @@ const params = fusion.params;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
+    math_mode: []const u8 = "fast",
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32 };
@@ -52,6 +53,7 @@ const ROOT_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
@@ -120,6 +122,7 @@ const MAP_SLOTS_BF16_F32: tree.MapSlotContracts = .{
         .accepted_tiles = &TILE_QWEN4,
         .accepted_type_pairs = &.{
             .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F16 },
             .{ .in = VT_F32, .out = VT_F32 },
             .{ .in = VT_F32, .out = VT_I8 },
             .{ .in = VT_BF16, .out = VT_BF16 },
@@ -800,6 +803,135 @@ pub const graph_qwen4_int8_attn_gate_rot_quant: tree.Graph = .{
     },
 };
 
+pub const node_qwen4_strided_attn_gate_loader: tree.KernelNode = tree.KernelNode.init(
+    "qwen4_strided_attn_gate_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_QWEN4,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "attn_out", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "q_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 32,
+        .cpp_symbol = "Qwen4StridedAttnGateLoader",
+        .cpp_header = "qwen4/int8/qwen4_int8_epilogues.qkh.hpp",
+    },
+    refLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_fwht256_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "qwen4_fwht256_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_QWEN4,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 32,
+        .cpp_symbol = "Fwht256StoreBf16",
+        .cpp_header = "qwen4/int8/qwen4_int8_epilogues.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_fwht256_store_f16: tree.KernelNode = tree.KernelNode.init(
+    "qwen4_fwht256_store_f16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_QWEN4,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 32,
+        .cpp_symbol = "Fwht256StoreF16",
+        .cpp_header = "qwen4/int8/qwen4_int8_epilogues.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeAttnGateMulRotGraph(comptime id: []const u8, comptime store_node: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .tile_2d,
+                    .supported_tiles = &TILE_QWEN4,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "h_cnt", .spec = .scalar_u32, .required = true },
+                        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_stride", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 32,
+                    .cpp_symbol = "Fwht256BlockCore",
+                    .cpp_header = "qwen4/int8/qwen4_int8_epilogues.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refCore,
+                METAL_ONLY_BACKEND,
+                .{ .in = &node_qwen4_strided_attn_gate_loader, .store = store_node },
+                MAP_SLOTS_BF16_F32,
+            ),
+        },
+    };
+}
+
+pub const graph_qwen4_int8_attn_gate_mul_rot_bf16: tree.Graph = makeAttnGateMulRotGraph(
+    "qwen4_int8_attn_gate_mul_rot_bf16",
+    &node_fwht256_store_bf16,
+);
+
+pub const graph_qwen4_int8_attn_gate_mul_rot_f16: tree.Graph = makeAttnGateMulRotGraph(
+    "qwen4_int8_attn_gate_mul_rot_f16",
+    &node_fwht256_store_f16,
+);
+
 // ── Derived Host Params & Graph Catalog ──────────────────────────────────────
 
 pub const GdnChunkParams = params.HostParamsType(graph_qwen4_gdn_chunk_inplace.single);
@@ -809,6 +941,7 @@ pub const Bf16RmsNormResidualParams = params.HostParamsType(graph_qwen4_bf16_rms
 pub const Bf16GdnNormGateParams = params.HostParamsType(graph_qwen4_bf16_gdn_norm_gate.single);
 pub const H256RotQuantParams = params.HostParamsType(graph_qwen4_int8_h256_rot_quant.single);
 pub const AttnGateRotQuantParams = params.HostParamsType(graph_qwen4_int8_attn_gate_rot_quant.single);
+pub const AttnGateMulRotParams = params.HostParamsType(graph_qwen4_int8_attn_gate_mul_rot_bf16.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_gdn_chunk_inplace },
@@ -818,6 +951,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_bf16_gdn_norm_gate },
     .{ .graph = graph_qwen4_int8_h256_rot_quant },
     .{ .graph = graph_qwen4_int8_attn_gate_rot_quant },
+    .{ .graph = graph_qwen4_int8_attn_gate_mul_rot_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_int8_attn_gate_mul_rot_f16, .math_mode = "mlx_safe" },
 };
 
 comptime {
