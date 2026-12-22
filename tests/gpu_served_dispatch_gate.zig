@@ -57,13 +57,62 @@ fn bf16Ulp(x: f64) f64 {
 }
 
 /// Derived per-element error bound for BF16 output of block-scaled f32 dot product over `k_dim`:
-///   - `0.5 * bf16Ulp(want)`: round-to-nearest-even error of the final f32 -> bf16 cast
+///   - `0.5 * max(bf16Ulp(want), bf16Ulp(got))`: round-to-nearest-even error of the final f32 -> bf16 cast
+///     (using the larger ULP across any power-of-two boundary)
 ///   - `(256 + nb + 4) * 2^-24 * abs_dot`: Higham f32 accumulation + block-scale multiply bound
-/// Zero guessed constants; grows strictly with `|want|` and `abs_dot`.
-fn derivedElementBound(want: f64, abs_dot: f64, nb: u32) f64 {
+/// Zero guessed constants; grows strictly with `max(|want|, |got|)` and `abs_dot`.
+fn derivedElementBound(want: f64, got: f64, abs_dot: f64, nb: u32) f64 {
     const f32_u: f64 = std.math.ldexp(@as(f64, 1.0), -24);
     const acc_err: f64 = (@as(f64, @floatFromInt(256 + nb + 4))) * f32_u * abs_dot;
-    return 0.5 * bf16Ulp(want) + acc_err;
+    return 0.5 * @max(bf16Ulp(want), bf16Ulp(got)) + acc_err;
+}
+
+const OracleStats = struct {
+    worst_ratio: f64,
+    worst_idx: usize,
+    worst_err: f64,
+    worst_bound: f64,
+};
+
+fn verifyOracleOutput(
+    out_bits: []const u16,
+    ref_out: []const f64,
+    abs_dot_out: []const f64,
+    nb: u32,
+    m_dim: u32,
+    n_dim: u32,
+    k_dim: u32,
+    log_failure: bool,
+) !OracleStats {
+    var stats: OracleStats = .{
+        .worst_ratio = 0.0,
+        .worst_idx = 0,
+        .worst_err = 0.0,
+        .worst_bound = 0.0,
+    };
+    for (0..out_bits.len) |idx| {
+        const want = ref_out[idx];
+        const got: f64 = @floatCast(bf16BitsToF32(out_bits[idx]));
+        const err = @abs(got - want);
+        const bound = derivedElementBound(want, got, abs_dot_out[idx], nb);
+        if (err > bound) {
+            if (log_failure) {
+                std.debug.print(
+                    "[PR1-F64-ORACLE FAIL] BM={d} N={d} K={d} idx={d} f64={d:.6} got={d:.6} err={e:.3} bound={e:.3}\n",
+                    .{ m_dim, n_dim, k_dim, idx, want, got, err, bound },
+                );
+            }
+            return error.OracleBoundExceeded;
+        }
+        const r = if (bound > 0.0) err / bound else 0.0;
+        if (r >= stats.worst_ratio) {
+            stats.worst_ratio = r;
+            stats.worst_idx = idx;
+            stats.worst_err = err;
+            stats.worst_bound = bound;
+        }
+    }
+    return stats;
 }
 
 fn parseDType(name: []const u8) !qs.DType {
@@ -192,9 +241,9 @@ fn allocGuardedBf16Output(
     const raw = try arena.allocTensor(&.{total_elems}, .bfloat16);
     @memset(raw.hostSlice(u16).?, sentinel);
     var view = try qs.Tensor.initContiguous(
-        raw.mtl_buf,
-        raw.byte_offset,
-        raw.host_ptr,
+        raw.mtlBuf(),
+        raw.byteOffset(),
+        raw.hostPtr(),
         &.{ m_i, n_i },
         .bfloat16,
     );
@@ -245,7 +294,7 @@ fn runOneTimedUs(
     } else {
         const inputs = [_]qs.Tensor{ x_rot, wq, ws };
         const outputs = [_]qs.Tensor{y_buf};
-        try qs.custom_kernel.dispatchPso(
+        try qs.custom_kernel.dispatchPsoRw(
             ctx.dev,
             &ctx.pipelines,
             &enc,
@@ -294,11 +343,55 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
         }
     }
 
-    // Assert exact recorded row count (non-vacuous).
+    // Assert exact recorded row count as a literal once AND equal to generated header constant.
+    try std.testing.expectEqual(@as(usize, 791), total_rows);
     try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
     try std.testing.expectEqual(@as(usize, 25), gemv_rows);
     try std.testing.expectEqual(@as(usize, 4), covered_gemv_rows);
     try std.testing.expectEqual(covered_rows, covered_gemv_rows);
+}
+
+test "host: GEMV_CONTRACT accepts every covered row and refuses every uncovered hint8_gemv row in table.ROWS" {
+    const dispatch = nax_int8.dispatch;
+    var covered_shapes: usize = 0;
+    var refused_shapes: usize = 0;
+
+    for (table.ROWS) |row| {
+        if (row.family != .hint8_gemv) continue;
+        const g = row.gemv orelse return error.MissingGemvSpec;
+        const xt_dt = try parseDType(g.xt);
+        const ty_dt = try parseDType(g.ty);
+
+        for (row.shapes) |sh| {
+            const nb: usize = @intCast(sh.k_dim / g.b_blk);
+            const facts: qs.op_contract.Facts(dispatch.GemvArg) = .init(.{
+                .x_in = dispatch.makeFakeFacts(&.{ g.bm, sh.k_dim }, xt_dt, 1),
+                .w_q = dispatch.makeFakeFacts(&.{ sh.n_dim, sh.k_dim }, .int8, 2),
+                .w_s = dispatch.makeFakeFacts(&.{ nb, sh.n_dim }, .float32, 3),
+                .y_out = dispatch.makeFakeFacts(&.{ g.bm, sh.n_dim }, ty_dt, 4),
+            });
+            if (row.v2_graph != null) {
+                const v = try qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(g.bm, v.dims.m);
+                try std.testing.expectEqual(sh.n_dim, v.dims.n);
+                try std.testing.expectEqual(sh.k_dim, v.dims.k);
+                covered_shapes += 1;
+            } else {
+                const expected_err = if (xt_dt != .bfloat16 or ty_dt != .bfloat16)
+                    error.InvalidDType
+                else
+                    error.InvalidShape;
+                try std.testing.expectError(
+                    expected_err,
+                    qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {}),
+                );
+                refused_shapes += 1;
+            }
+        }
+    }
+
+    try std.testing.expect(covered_shapes > 0);
+    try std.testing.expect(refused_shapes > 0);
 }
 
 fn findCoveredRowForBm(bm: u32) !table.DispatchRow {
@@ -386,7 +479,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_rot, wq, ws };
                 const outputs = [_]qs.Tensor{y1.view};
-                try qs.custom_kernel.dispatchPso(
+                try qs.custom_kernel.dispatchPsoRw(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,
@@ -535,7 +628,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_rot, wq, ws };
                 const outputs = [_]qs.Tensor{y1.view};
-                try qs.custom_kernel.dispatchPso(
+                try qs.custom_kernel.dispatchPsoRw(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,
@@ -577,15 +670,12 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             defer allocator.free(ref_out);
             const abs_dot_out = try allocator.alloc(f64, out_elems);
             defer allocator.free(abs_dot_out);
-            const dropped_block_out = try allocator.alloc(f64, out_elems);
-            defer allocator.free(dropped_block_out);
 
             const wq_s = wq.hostSlice(i8).?;
             for (0..m_dim) |mi| {
                 for (0..n_dim) |ni| {
                     var acc: f64 = 0.0;
                     var abs_acc: f64 = 0.0;
-                    var mut_acc: f64 = 0.0;
                     for (0..nb) |bi| {
                         var bsum: f64 = 0.0;
                         var babs: f64 = 0.0;
@@ -599,55 +689,43 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         const s = ws_f64[bi * n_dim + ni];
                         acc += bsum * s;
                         abs_acc += babs * @abs(s);
-                        if (bi > 0) mut_acc += bsum * s; // mutant drops block 0
                     }
                     const idx = mi * n_dim + ni;
                     ref_out[idx] = acc;
                     abs_dot_out[idx] = abs_acc;
-                    dropped_block_out[idx] = mut_acc;
                 }
             }
 
-            var worst_ratio: f64 = 0.0;
-            var worst_idx: usize = 0;
-            var worst_err: f64 = 0.0;
-            var worst_bound: f64 = 0.0;
-            var mutant_killed: usize = 0;
+            const stats = try verifyOracleOutput(v2_bits, ref_out, abs_dot_out, nb, m_dim, n_dim, k_dim, true);
+            const w_v1: f64 = @floatCast(bf16BitsToF32(v1_bits[stats.worst_idx]));
+            const w_v2: f64 = @floatCast(bf16BitsToF32(v2_bits[stats.worst_idx]));
 
-            for (0..out_elems) |idx| {
-                const want = ref_out[idx];
-                const got_v1: f64 = @floatCast(bf16BitsToF32(v1_bits[idx]));
-                const got_v2: f64 = @floatCast(bf16BitsToF32(v2_bits[idx]));
-                const err = @abs(got_v2 - want);
-                const bound = derivedElementBound(want, abs_dot_out[idx], nb);
-                if (err > bound) {
-                    std.debug.print(
-                        "[PR1-F64-ORACLE FAIL] BM={d} N={d} K={d} idx={d} f64={d:.6} v1={d:.6} v2={d:.6} err={e:.3} bound={e:.3}\n",
-                        .{ m_dim, n_dim, k_dim, idx, want, got_v1, got_v2, err, bound },
-                    );
-                    return error.OracleBoundExceeded;
-                }
-                const r = if (bound > 0.0) err / bound else 0.0;
-                if (r >= worst_ratio) {
-                    worst_ratio = r;
-                    worst_idx = idx;
-                    worst_err = err;
-                    worst_bound = bound;
-                }
-                if (nb >= 2) {
-                    const mut_err = @abs(dropped_block_out[idx] - want);
-                    if (mut_err > bound) mutant_killed += 1;
-                }
-            }
-
+            // Real GPU-path dropped-block mutant (for nb >= 2): zero block-0 scales on the GPU
+            // input buffer `ws`, re-dispatch v2 on GPU, and assert `verifyOracleOutput` rejects it.
+            var gpu_mutant_killed = false;
             if (nb >= 2) {
-                try std.testing.expect(mutant_killed > 0);
+                @memset(ws.hostSlice(f32).?[0..n_dim], 0.0);
+                @memset(y2.raw.hostSlice(u16).?, SENTINEL_V2);
+                var cb_mut = try ctx.beginCommandBuffer(false);
+                var enc_mut = try cb_mut.beginCompute();
+                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc_mut, .{
+                    .x_in = x_rot,
+                    .w_q = wq,
+                    .w_s = ws,
+                    .y_out = y2.view,
+                });
+                enc_mut.end();
+                _ = try cb_mut.commitAndWait();
+                try assertGuardUntouched(y2.raw, out_elems, SENTINEL_V2);
+                try std.testing.expectError(
+                    error.OracleBoundExceeded,
+                    verifyOracleOutput(y2.view.hostSlice(u16).?, ref_out, abs_dot_out, nb, m_dim, n_dim, k_dim, false),
+                );
+                gpu_mutant_killed = true;
             }
-            const w_v1: f64 = @floatCast(bf16BitsToF32(v1_bits[worst_idx]));
-            const w_v2: f64 = @floatCast(bf16BitsToF32(v2_bits[worst_idx]));
             std.debug.print(
-                "[PR1-F64-ORACLE] BM={d} N={d} K={d} v1==v2 worst(idx={d} f64={d:.4} v1={d:.4} v2={d:.4} err={e:.3} <= bound={e:.3} [{d:.1}%]) drop_blk_killed={d}/{d} PASS\n",
-                .{ m_dim, n_dim, k_dim, worst_idx, ref_out[worst_idx], w_v1, w_v2, worst_err, worst_bound, worst_ratio * 100.0, mutant_killed, out_elems },
+                "[PR1-F64-ORACLE] BM={d} N={d} K={d} v1==v2 worst(idx={d} f64={d:.4} v1={d:.4} v2={d:.4} err={e:.3} <= bound={e:.3} [{d:.1}%]) gpu_drop_blk_killed={s} PASS\n",
+                .{ m_dim, n_dim, k_dim, stats.worst_idx, ref_out[stats.worst_idx], w_v1, w_v2, stats.worst_err, stats.worst_bound, stats.worst_ratio * 100.0, if (gpu_mutant_killed) "yes" else "n/a" },
             );
         }
     }

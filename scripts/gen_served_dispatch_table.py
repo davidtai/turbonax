@@ -40,7 +40,25 @@ from dataclasses import dataclass
 NSG_BASE_RE = re.compile(r"^tnx_hint8_gemv_(m3_)?(blk|row)_nsg(2|4)$")
 FAST_BASE_RE = re.compile(r"^tnx_hint8_gemv_(blk|row)_fast(1|2|3|5)$")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
+B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
 B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
+
+DTYPE_BYTES = {
+    "bfloat16": 2,
+    "float16": 2,
+    "float32": 4,
+    "float": 4,
+    "int8": 1,
+}
+
+
+def mlx_alloc_bucket(n: int) -> int:
+    """MLX Metal buffer pool size class (2^k and 1.5 * 2^k, matching MLX SmallSizePool)."""
+    if n <= 1:
+        return n
+    p = 1 << (n - 1).bit_length()
+    mid = (p >> 1) + (p >> 2)
+    return mid if n <= mid else p
 
 
 @dataclass(frozen=True)
@@ -95,36 +113,76 @@ class DispatchRow:
 @dataclass(frozen=True)
 class V1ZigRules:
     nsg_fmt: str
+    nsg_args: tuple[str, ...]
+    nsg_step_multi3: int
+    nsg_step_single: int
+    nsg_default_rpt: int
+    nsg_default_pair: int
+    nsg_default_smem_x: int
     fast_fmt: str
+    fast_args: tuple[str, ...]
     fast_nsg_by_mode: dict[int, int]
     fast_rpt_by_mode: dict[int, int]
     fast_pair_by_mode: dict[int, int]
     fast_smem_x_by_mode: dict[int, int]
 
 
-def parse_v1_zig_rules(v1_zig_path: pathlib.Path) -> V1ZigRules:
-    """Parse `gemvKernel` and `gemvFastKernel` rules directly from `src/w8a8/hint8_gemv.zig`
-    (independent of `GemvSpec`, so define checks are non-circular).
+def parse_v1_zig_rules_texts(
+    zig_src: str,
+    metal_src: str,
+    v1_zig_label: str = "src/w8a8/hint8_gemv.zig",
+    v1_metal_label: str = "src/w8a8/hint8_gemv.metal",
+) -> V1ZigRules:
+    """Parse `gemvKernel` and `gemvFastKernel` rules (format strings, exact argument order,
+    step values, and fast-mode tables) directly from `src/w8a8/hint8_gemv.zig`, plus `#ifndef`
+    defaults (`GEMV_RPT`, `GEMV_PAIR`, `GEMV_SMEM_X`) directly from `src/w8a8/hint8_gemv.metal`.
+    Independent of `GemvSpec`, so define verification is non-circular.
     """
-    zig_src = v1_zig_path.read_text(encoding="utf-8")
-
     m_nsg_fn = re.search(r"fn gemvKernel\b.*?\n\}", zig_src, re.S)
     if not m_nsg_fn:
-        raise ValueError(f"Could not locate `fn gemvKernel` in {v1_zig_path}")
+        raise ValueError(f"Could not locate `fn gemvKernel` in {v1_zig_label}")
     nsg_body = m_nsg_fn.group(0)
-    m_nsg_fmt = re.search(r'"(#define HINT8_STEP \{d\}[^"]+)"', nsg_body)
-    if not m_nsg_fmt:
-        raise ValueError(f"Could not extract nsg define format string from {v1_zig_path}")
-    nsg_fmt = m_nsg_fmt.group(1).replace("\\n", "\n")
+    m_nsg_step = re.search(
+        r"const step\s*:\s*u8\s*=\s*if\s*\(multi3\)\s*(\d+)\s*else\s*(\d+)\s*;",
+        nsg_body,
+    )
+    if not m_nsg_step:
+        raise ValueError(f"Could not extract `const step` from gemvKernel in {v1_zig_label}")
+    nsg_step_multi3 = int(m_nsg_step.group(1))
+    nsg_step_single = int(m_nsg_step.group(2))
+    m_nsg_call = re.search(
+        r'std\.fmt\.bufPrint\(\s*&def_buf,\s*"(#define HINT8_STEP \{d\}[^"]+)",\s*\.\{\s*([^}]+?)\s*\},?\s*\)',
+        nsg_body,
+        re.S,
+    )
+    if not m_nsg_call:
+        raise ValueError(f"Could not extract nsg define format + args from {v1_zig_label}")
+    nsg_fmt = m_nsg_call.group(1).replace("\\n", "\n")
+    nsg_args = tuple(a.strip() for a in m_nsg_call.group(2).split(",") if a.strip())
+
+    def parse_metal_ifndef_default(macro: str) -> int:
+        m = re.search(rf"#ifndef\s+{macro}\s*\n\s*#define\s+{macro}\s+(\d+)\s*\n\s*#endif", metal_src)
+        if not m:
+            raise ValueError(f"Could not parse `#ifndef {macro}` default in {v1_metal_label}")
+        return int(m.group(1))
+
+    nsg_default_rpt = parse_metal_ifndef_default("GEMV_RPT")
+    nsg_default_pair = parse_metal_ifndef_default("GEMV_PAIR")
+    nsg_default_smem_x = parse_metal_ifndef_default("GEMV_SMEM_X")
 
     m_fast_fn = re.search(r"fn gemvFastKernel\b.*?\n\}", zig_src, re.S)
     if not m_fast_fn:
-        raise ValueError(f"Could not locate `fn gemvFastKernel` in {v1_zig_path}")
+        raise ValueError(f"Could not locate `fn gemvFastKernel` in {v1_zig_label}")
     fast_body = m_fast_fn.group(0)
-    m_fast_fmt = re.search(r'"(#define HINT8_STEP 2[^"]+)"', fast_body)
-    if not m_fast_fmt:
-        raise ValueError(f"Could not extract fast define format string from {v1_zig_path}")
-    fast_fmt = m_fast_fmt.group(1).replace("\\n", "\n")
+    m_fast_call = re.search(
+        r'std\.fmt\.bufPrint\(\s*&def_buf,\s*"(#define HINT8_STEP 2[^"]+)",\s*\.\{\s*([^}]+?)\s*\},?\s*\)',
+        fast_body,
+        re.S,
+    )
+    if not m_fast_call:
+        raise ValueError(f"Could not extract fast define format + args from {v1_zig_label}")
+    fast_fmt = m_fast_call.group(1).replace("\\n", "\n")
+    fast_args = tuple(a.strip() for a in m_fast_call.group(2).split(",") if a.strip())
 
     m_nsg_sw = re.search(
         r"const nsg_v\s*:\s*c_int\s*=\s*switch\s*\(fast_mode\)\s*\{([^}]+)\}",
@@ -145,7 +203,7 @@ def parse_v1_zig_rules(v1_zig_path: pathlib.Path) -> V1ZigRules:
         fast_body,
     )
     if not (m_nsg_sw and m_rpt_sw and m_pair_if and m_smem_if):
-        raise ValueError(f"Could not parse fast_mode define tables from {v1_zig_path}")
+        raise ValueError(f"Could not parse fast_mode define tables from {v1_zig_label}")
 
     def eval_switch(body: str, modes: tuple[int, ...]) -> dict[int, int]:
         default_val: int | None = None
@@ -175,11 +233,27 @@ def parse_v1_zig_rules(v1_zig_path: pathlib.Path) -> V1ZigRules:
 
     return V1ZigRules(
         nsg_fmt=nsg_fmt,
+        nsg_args=nsg_args,
+        nsg_step_multi3=nsg_step_multi3,
+        nsg_step_single=nsg_step_single,
+        nsg_default_rpt=nsg_default_rpt,
+        nsg_default_pair=nsg_default_pair,
+        nsg_default_smem_x=nsg_default_smem_x,
         fast_fmt=fast_fmt,
+        fast_args=fast_args,
         fast_nsg_by_mode=fast_nsg,
         fast_rpt_by_mode=fast_rpt,
         fast_pair_by_mode=fast_pair,
         fast_smem_x_by_mode=fast_smem_x,
+    )
+
+
+def parse_v1_zig_rules(v1_zig_path: pathlib.Path, v1_metal_path: pathlib.Path) -> V1ZigRules:
+    return parse_v1_zig_rules_texts(
+        v1_zig_path.read_text(encoding="utf-8"),
+        v1_metal_path.read_text(encoding="utf-8"),
+        str(v1_zig_path),
+        str(v1_metal_path),
     )
 
 
@@ -391,16 +465,38 @@ def parse_recording_texts(
                     )
                 grid_n = (gx // tx) * gemv.bn
                 mc = C2_SHAPE_RE.search(cbytes)
+                mb0 = B0_LEN_RE.search(bufs)
                 mb1 = B1_LEN_RE.search(bufs)
-                if not (mc and mb1):
+                if not (mc and mb0 and mb1):
                     raise ValueError(
-                        f"Detail line {dline_no} ({p}): missing recorded c2:8=[N,K] or b1 in '{bufs}' | '{cbytes}'"
+                        f"Detail line {dline_no} ({p}): missing recorded c2:8=[N,K], b0, or b1 in '{bufs}' | '{cbytes}'"
                     )
                 n_dim, k_dim = int(mc.group(1)), int(mc.group(2))
+                x_bytes = int(mb0.group(1))
                 wq_bytes = int(mb1.group(1))
                 if n_dim != grid_n:
                     raise ValueError(
                         f"Detail line {dline_no} ({p}): recorded inline N={n_dim} != grid-derived N={grid_n}"
+                    )
+                if k_dim <= 0 or (k_dim % gemv.b_blk) != 0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): invalid recorded K={k_dim} for B_BLK={gemv.b_blk}"
+                    )
+                xt_bytes = DTYPE_BYTES.get(gemv.xt)
+                if xt_bytes is None:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unknown XT dtype '{gemv.xt}'")
+                raw_x_bytes = gemv.bm * k_dim * xt_bytes
+                bucket_x_bytes = mlx_alloc_bucket(raw_x_bytes)
+                if x_bytes != bucket_x_bytes:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={x_bytes} != mlx_alloc_bucket(BM*K*sizeof(XT))={bucket_x_bytes} "
+                        f"(BM={gemv.bm}, K={k_dim}, sizeof({gemv.xt})={xt_bytes})"
+                    )
+                # For every bucket-aligned BM (including all covered BM in {1, 2, 3, 4}), b0 == BM*K*sizeof(XT) holds strictly.
+                if gemv.bm in (1, 2, 3, 4, 6, 8, 12) and x_bytes != raw_x_bytes:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={x_bytes} != exact BM*K*sizeof(XT)={raw_x_bytes} "
+                        f"(BM={gemv.bm}, K={k_dim}, sizeof({gemv.xt})={xt_bytes})"
                     )
                 if wq_bytes < n_dim * k_dim:
                     raise ValueError(
@@ -470,11 +566,18 @@ def parse_recording(detail_path: pathlib.Path, summary_path: pathlib.Path) -> tu
     )
 
 
-def verify_define_rules_against_v1_zig(v1_zig_path: pathlib.Path, rows: list[DispatchRow]) -> None:
+def verify_define_rules_against_v1_texts(
+    zig_src: str,
+    metal_src: str,
+    rows: list[DispatchRow],
+    v1_zig_label: str = "src/w8a8/hint8_gemv.zig",
+    v1_metal_label: str = "src/w8a8/hint8_gemv.metal",
+) -> None:
     """Non-circular cross-check: derives expected defines strictly from `src/w8a8/hint8_gemv.zig`
-    and `row.base_name` (NEVER from `row.gemv` fields) and asserts exact equality.
+    (format strings + parsed argument order + step/fast tables) and `src/w8a8/hint8_gemv.metal`
+    (`#ifndef` defaults) plus `row.base_name` (NEVER from `row.gemv` fields) and asserts exact equality.
     """
-    rules = parse_v1_zig_rules(v1_zig_path)
+    rules = parse_v1_zig_rules_texts(zig_src, metal_src, v1_zig_label, v1_metal_label)
 
     for r in rows:
         if r.gemv is None:
@@ -482,22 +585,31 @@ def verify_define_rules_against_v1_zig(v1_zig_path: pathlib.Path, rows: list[Dis
         g = r.gemv
         m_nsg = NSG_BASE_RE.match(r.base_name)
         if m_nsg:
-            exp_step = 5 if m_nsg.group(1) is not None else 2
+            exp_step = rules.nsg_step_multi3 if m_nsg.group(1) is not None else rules.nsg_step_single
             exp_is_row = 1 if m_nsg.group(2) == "row" else 0
             exp_nsg = int(m_nsg.group(3))
-            exp_defines = rules.nsg_fmt.replace("{d}", "{}").format(exp_step, exp_is_row, exp_nsg)
+            nsg_env = {
+                "step": exp_step,
+                "@intFromBool(is_row)": exp_is_row,
+                "nsg": exp_nsg,
+            }
+            try:
+                nsg_vals = [nsg_env[tok] for tok in rules.nsg_args]
+            except KeyError as exc:
+                raise ValueError(f"Unknown format arg in gemvKernel ({v1_zig_label}): {exc}") from exc
+            exp_defines = rules.nsg_fmt.replace("{d}", "{}").format(*nsg_vals)
             if (
                 g.hint8_step != exp_step
                 or g.is_row_mode != exp_is_row
                 or g.gemv_nsg != exp_nsg
-                or g.gemv_rpt != 1
-                or g.gemv_pair != 0
-                or g.gemv_smem_x != 0
+                or g.gemv_rpt != rules.nsg_default_rpt
+                or g.gemv_pair != rules.nsg_default_pair
+                or g.gemv_smem_x != rules.nsg_default_smem_x
                 or g.v1_defines != exp_defines
                 or "GEMV_SMEM_X" in g.v1_defines
             ):
                 raise ValueError(
-                    f"Line {r.record_line} ({r.base_name}): nsg spec/define mismatch vs {v1_zig_path}.\n"
+                    f"Line {r.record_line} ({r.base_name}): nsg spec/define mismatch vs {v1_zig_label}.\n"
                     f"  got:      {g.v1_defines!r}\n  expected: {exp_defines!r}"
                 )
         else:
@@ -510,11 +622,20 @@ def verify_define_rules_against_v1_zig(v1_zig_path: pathlib.Path, rows: list[Dis
             exp_rpt = rules.fast_rpt_by_mode[fast_mode]
             exp_pair = rules.fast_pair_by_mode[fast_mode]
             exp_smem_x = rules.fast_smem_x_by_mode[fast_mode]
-            exp_defines = rules.fast_fmt.replace("{d}", "{}").format(
-                exp_is_row, exp_nsg, exp_rpt, exp_pair, exp_smem_x
-            )
+            fast_env = {
+                "@intFromBool(is_row)": exp_is_row,
+                "nsg_v": exp_nsg,
+                "rpt_v": exp_rpt,
+                "pair_v": exp_pair,
+                "smem_x_v": exp_smem_x,
+            }
+            try:
+                fast_vals = [fast_env[tok] for tok in rules.fast_args]
+            except KeyError as exc:
+                raise ValueError(f"Unknown format arg in gemvFastKernel ({v1_zig_label}): {exc}") from exc
+            exp_defines = rules.fast_fmt.replace("{d}", "{}").format(*fast_vals)
             if (
-                g.hint8_step != 2
+                g.hint8_step != rules.nsg_step_single
                 or g.is_row_mode != exp_is_row
                 or g.gemv_nsg != exp_nsg
                 or g.gemv_rpt != exp_rpt
@@ -523,10 +644,24 @@ def verify_define_rules_against_v1_zig(v1_zig_path: pathlib.Path, rows: list[Dis
                 or g.v1_defines != exp_defines
             ):
                 raise ValueError(
-                    f"Line {r.record_line} ({r.base_name}): fast{fast_mode} spec/define mismatch vs {v1_zig_path}.\n"
+                    f"Line {r.record_line} ({r.base_name}): fast{fast_mode} spec/define mismatch vs {v1_zig_label}.\n"
                     f"  got:      pair={g.gemv_pair} smem_x={g.gemv_smem_x} defs={g.v1_defines!r}\n"
                     f"  expected: pair={exp_pair} smem_x={exp_smem_x} defs={exp_defines!r}"
                 )
+
+
+def verify_define_rules_against_v1_zig(
+    v1_zig_path: pathlib.Path,
+    v1_metal_path: pathlib.Path,
+    rows: list[DispatchRow],
+) -> None:
+    verify_define_rules_against_v1_texts(
+        v1_zig_path.read_text(encoding="utf-8"),
+        v1_metal_path.read_text(encoding="utf-8"),
+        rows,
+        str(v1_zig_path),
+        str(v1_metal_path),
+    )
 
 
 def zig_escape(s: str) -> str:
@@ -664,9 +799,13 @@ def run_negative_self_tests(
     detail_path: pathlib.Path,
     summary_path: pathlib.Path,
     v1_zig_path: pathlib.Path,
+    v1_metal_path: pathlib.Path,
     rows: list[DispatchRow],
     rendered: str,
 ) -> None:
+    zig_src = v1_zig_path.read_text(encoding="utf-8")
+    metal_src = v1_metal_path.read_text(encoding="utf-8")
+
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
     mut_fast3: list[DispatchRow] = []
@@ -711,7 +850,7 @@ def run_negative_self_tests(
             mut_fast3.append(r)
     assert planted_fast3, "expected at least one tnx_hint8_gemv_blk_fast3 row"
     try:
-        verify_define_rules_against_v1_zig(v1_zig_path, mut_fast3)
+        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_fast3)
     except ValueError as exc:
         print(f"[self-test] PASS fast3 pair=0 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
@@ -758,14 +897,25 @@ def run_negative_self_tests(
             mut_nsg4.append(r)
     assert planted_nsg4, "expected at least one tnx_hint8_gemv_blk_nsg4 row"
     try:
-        verify_define_rules_against_v1_zig(v1_zig_path, mut_nsg4)
+        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_nsg4)
     except ValueError as exc:
         print(f"[self-test] PASS nsg4 SMEM_X=1 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
         raise RuntimeError("FAIL: nsg4 SMEM_X=1 mutant was NOT caught!")
 
+    # Negative test 1c (non-circular): swap format argument order in v1 hint8_gemv.zig source!
+    mut_zig_swap = zig_src.replace("pair_v, smem_x_v", "smem_x_v, pair_v", 1)
+    assert mut_zig_swap != zig_src
+    try:
+        verify_define_rules_against_v1_texts(mut_zig_swap, metal_src, rows, "<swapped-arg-order-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS swapped v1 zig fmt-arg-order mutant caught: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: swapped v1 zig fmt-arg-order mutant was NOT caught!")
+
     # Negative test 2a (pre-parse): drop one detail line BEFORE parsing!
-    det_lines = detail_path.read_text(encoding="utf-8").splitlines()
+    det_text = detail_path.read_text(encoding="utf-8")
+    det_lines = det_text.splitlines()
     sum_text = summary_path.read_text(encoding="utf-8")
     drop_idx = next(i for i, ln in enumerate(det_lines) if i >= 2 and "hint8_gemv_blk_nsg4_4" in ln)
     dropped_det = "\n".join(det_lines[:drop_idx] + det_lines[drop_idx + 1 :]) + "\n"
@@ -781,21 +931,37 @@ def run_negative_self_tests(
     s_drop_idx = next(i for i, ln in enumerate(sum_lines) if i >= 3 and "tnx_hint8_gemv_blk_nsg4" in ln)
     dropped_sum = "\n".join(sum_lines[:s_drop_idx] + sum_lines[s_drop_idx + 1 :]) + "\n"
     try:
-        parse_recording_texts(detail_path.read_text(encoding="utf-8"), dropped_sum, "<dropped-summary-mutant>")
+        parse_recording_texts(det_text, dropped_sum, "<dropped-summary-mutant>")
     except ValueError as exc:
         print(f"[self-test] PASS pre-parse dropped-summary mutant caught: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse dropped-summary mutant was NOT caught!")
 
-    # Negative test 2c: verify rendered table diff catches a mutated K dim.
+    # Negative test 2c (pre-parse K mutant): edit c2:8 K in the raw detail text BEFORE parsing
+    # on BOTH an exact-b0 row (BM=4) and a bucket-padded row (BM=5)!
+    for label, pipe_sub, old_c2, new_c2 in (
+        ("BM=4 exact-b0", "hint8_gemv_blk_nsg4_4_256_", "c2:8=[2048,4096]", "c2:8=[2048,2048]"),
+        ("BM=5 bucket-b0", "hint8_gemv_blk_nsg4_5_256_", "c2:8=[2048,4096]", "c2:8=[2048,2048]"),
+    ):
+        k_mut_lines = list(det_lines)
+        k_idx = next(i for i, ln in enumerate(k_mut_lines) if i >= 2 and pipe_sub in ln and old_c2 in ln)
+        k_mut_lines[k_idx] = k_mut_lines[k_idx].replace(old_c2, new_c2, 1)
+        try:
+            parse_recording_texts("\n".join(k_mut_lines) + "\n", sum_text, f"<pre-parse-K-mutant-{label}>")
+        except ValueError as exc:
+            print(f"[self-test] PASS pre-parse c2:8 K mutant ({label}) caught by b0 check: {exc.args[0]}")
+        else:
+            raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")
+
+    # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
     try:
         check_generated_text(rendered, mut_rendered)
     except ValueError as exc:
-        print(f"[self-test] PASS mutated-K table diff caught: {exc.args[0].splitlines()[0]}")
+        print(f"[self-test] PASS rendered table drift check caught: {exc.args[0].splitlines()[0]}")
     else:
-        raise RuntimeError("FAIL: mutated-K table diff was NOT caught!")
+        raise RuntimeError("FAIL: rendered table drift check was NOT caught!")
 
 
 def main() -> int:
@@ -825,6 +991,12 @@ def main() -> int:
         help="Verbatim v1 host dispatch source for define rule cross-check",
     )
     ap.add_argument(
+        "--v1-metal",
+        type=pathlib.Path,
+        default=pathlib.Path("src/w8a8/hint8_gemv.metal"),
+        help="Verbatim v1 Metal shader source for #ifndef default cross-check",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="Check that --out matches freshly generated output without writing",
@@ -837,11 +1009,11 @@ def main() -> int:
     args = ap.parse_args()
 
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv)
-    verify_define_rules_against_v1_zig(args.v1_zig, rows)
+    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, rows)
     rendered = render_zig(runs_hdr, expected_unique, rows)
 
     if args.self_test:
-        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, rows, rendered)
+        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, rows, rendered)
 
     if args.check:
         if not args.out.exists():

@@ -117,9 +117,12 @@ pub fn build(b: *std.Build) void {
         "--self-test",
     });
     table_check_cmd.setCwd(b.path("."));
+    table_check_cmd.addFileInput(b.path("scripts/gen_served_dispatch_table.py"));
+    table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches-detail.tsv"));
     table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches.tsv"));
     table_check_cmd.addFileInput(b.path("tests/generated_served_dispatch_table.zig"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
+    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 

@@ -112,7 +112,7 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
-const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
+pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
     .args = .init(.{
         .x_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .w_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -129,16 +129,6 @@ const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
     }),
     .dims = validateGemvDims,
 };
-
-fn graphNameForBm(bm: u32) []const u8 {
-    return switch (bm) {
-        1 => "nax_int8_gemv_i8_b256f_m1_bf16",
-        2 => "nax_int8_gemv_i8_b256f_m2_bf16",
-        3 => "nax_int8_gemv_i8_b256f_m3_bf16",
-        4 => "nax_int8_gemv_i8_b256f_m4_bf16",
-        else => unreachable,
-    };
-}
 
 fn bundleForBm(bm: u32) qs.KernelBundle {
     return switch (bm) {
@@ -166,6 +156,12 @@ fn bundleForBm(bm: u32) qs.KernelBundle {
     };
 }
 
+fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
+    const fn_name: []const u8 = bundle.fn_name_z;
+    const prefix = "qs_fus__";
+    return if (std.mem.startsWith(u8, fn_name, prefix)) fn_name[prefix.len..] else fn_name;
+}
+
 pub fn encodeGemv(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -180,7 +176,8 @@ pub fn encodeGemv(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
-    const pso = try cache.getOrCompileBundle(dev, bundleForBm(v.dims.m));
+    const bundle = bundleForBm(v.dims.m);
+    const pso = try cache.getOrCompileBundle(dev, bundle);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -205,10 +202,10 @@ pub fn encodeGemv(
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.GemvParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .graph_name = graphNameForBm(v.dims.m), .grid = grid, .tg = tg, .metrics = metrics };
+    return .{ .graph_name = graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
-fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
+pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
     var sh: [op_contract.MAX_DIMS]i32 = @splat(0);
     var st: [op_contract.MAX_DIMS]i64 = @splat(0);
     var stride: i64 = 1;
@@ -240,10 +237,12 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
     }
 
-    // Valid BM in {1, 2, 3, 4} and recorded N in {1024, 2048, 9856, 10240, 12288} pass validation.
+    // Boundary valid shapes: BM in {1..4}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
+    // (Exhaustive per-row recorded-table acceptance and uncovered-row refusal live in
+    // `tests/gpu_served_dispatch_gate.zig`, directly over `generated_served_dispatch_table.ROWS`.)
     for ([_]usize{ 1, 2, 3, 4 }) |m| {
-        for ([_]usize{ 1024, 2048, 9856, 10240, 12288 }) |n| {
-            const k: usize = 2048;
+        for ([_]usize{ 1, MAX_SERVED_NSG4_N }) |n| {
+            const k: usize = 256;
             const facts: op_contract.Facts(GemvArg) = .init(.{
                 .x_in = makeFakeFacts(&.{ m, k }, .bfloat16, 1),
                 .w_q = makeFakeFacts(&.{ n, k }, .int8, 2),
@@ -257,24 +256,23 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         }
     }
 
-    // Fail-closed: uncompiled BM (M=0, M=5, M=12) MUST be refused.
-    for ([_]usize{ 0, 5, 6, 12 }) |bad_m| {
+    // Boundary refusals: M=0, M=MAX_COMPILED_BM+1, N=0, N=MAX_SERVED_NSG4_N+1.
+    for ([_]usize{ 0, MAX_COMPILED_BM + 1 }) |bad_m| {
         const facts: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ bad_m, 2048 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ bad_m, 2048 }, .bfloat16, 4),
+            .x_in = makeFakeFacts(&.{ bad_m, 256 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 64, 256 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 1, 64 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ bad_m, 64 }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
-    // Fail-closed: uncompiled N regime (N=0, N=65536, N=248320 lm_head fast1) MUST be refused.
-    for ([_]usize{ 0, 65536, 248320 }) |bad_n| {
+    for ([_]usize{ 0, MAX_SERVED_NSG4_N + 1 }) |bad_n| {
         const facts: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ bad_n, 2048 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 8, bad_n }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ 4, bad_n }, .bfloat16, 4),
+            .x_in = makeFakeFacts(&.{ 1, 256 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ bad_n, 256 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 1, bad_n }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 1, bad_n }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }

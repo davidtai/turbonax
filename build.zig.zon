@@ -25,10 +25,11 @@
             .hash = "mlx_serve_kit-26.11.4-AfHnuhFQZwBZuqwA7Ukv7A7C0_44VIYo-YL6wRuS-gXU",
             .lazy = true,
         },
-        // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups.
+        // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
+        // (exact commit matching the served Qwen4 dispatch recording).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/48171ff98ca4774cc6dab46330514dd5231eaf97.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM2ep3ACggn1c_WSCjh89pktPR0aq8AgmaWEWCcUV",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
         },
     },
 }
