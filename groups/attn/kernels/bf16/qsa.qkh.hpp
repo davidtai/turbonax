@@ -142,6 +142,10 @@ struct SparseGatherSdpaPrefillCore {
         const uint q_offset = p.qs__op_q_offset;
         const uint local_tail = p.qs__op_local_tail;
         const float scale_val = p.qs__op_scale;
+        const uint k_s1 = p.qs__op_k_s1;
+        const uint k_s2 = p.qs__op_k_s2;
+        const uint v_s1 = p.qs__op_v_s1;
+        const uint v_s2 = p.qs__op_v_s2;
         if (s >= s_len || hq >= hq_cnt) return;
 
         const uint gqa = hq_cnt / hkv_cnt;
@@ -165,12 +169,14 @@ struct SparseGatherSdpaPrefillCore {
         float m = -INFINITY;
         float l = 0.0f;
 
-        const size_t kv_head_base = size_t(hk) * size_t(kv_len) * size_t(d_head);
+        const size_t k_head_base = size_t(hk) * size_t(k_s1);
+        const size_t v_head_base = size_t(hk) * size_t(v_s1);
         auto attend_key = [&](uint k_pos) __attribute__((always_inline)) {
-            const size_t kv_off = kv_head_base + size_t(k_pos) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
+            const size_t k_off = k_head_base + size_t(k_pos) * size_t(k_s2) + size_t(lane) * size_t(d_per_lane);
+            const size_t v_off = v_head_base + size_t(k_pos) * size_t(v_s2) + size_t(lane) * size_t(d_per_lane);
             float dot = 0.0f;
             for (uint i = 0u; i < d_per_lane; ++i) {
-                dot = metal::fma(q_reg[i], float(K[kv_off + i]), dot);
+                dot = metal::fma(q_reg[i], float(K[k_off + i]), dot);
             }
             dot = metal::simd_sum(dot) * scale_val;
             const float nm = metal::max(m, dot);
@@ -178,7 +184,7 @@ struct SparseGatherSdpaPrefillCore {
             const float e2 = metal::exp(dot - nm);
             l = l * e1 + e2;
             for (uint i = 0u; i < d_per_lane; ++i) {
-                o_reg[i] = o_reg[i] * e1 + e2 * float(V[kv_off + i]);
+                o_reg[i] = o_reg[i] * e1 + e2 * float(V[v_off + i]);
             }
             m = nm;
         };

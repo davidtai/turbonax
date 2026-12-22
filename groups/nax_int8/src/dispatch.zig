@@ -603,19 +603,19 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
             if (yf.dtype != .bfloat16 or y_rows != total_assignments) return error.InvalidShape;
         },
         .weighted_scatter_f32 => {
-            if (yf.dtype != .float32 or y_rows != num_tokens) return error.InvalidShape;
+            if (yf.dtype != .float32 or y_rows == 0 or y_rows > num_tokens) return error.InvalidShape;
         },
         .det_i32_scatter => {
-            if (yf.dtype != .int32 or y_rows != num_tokens) return error.InvalidShape;
+            if (yf.dtype != .int32 or y_rows == 0 or y_rows > num_tokens) return error.InvalidShape;
             const yhf = facts.get(.y_hi) orelse return error.InvalidShape;
             const yof = facts.get(.y_ovf) orelse return error.InvalidShape;
             const yrf = facts.get(.y_row_ovf) orelse return error.InvalidShape;
-            if (yhf.ndim != 2 or yhf.shape[0] != num_tokens or yhf.shape[1] != n) return error.InvalidShape;
+            if (yhf.ndim != 2 or yhf.shape[0] != y_rows or yhf.shape[1] != n) return error.InvalidShape;
             if (yof.shape[0] < 1) return error.InvalidShape;
-            if (yrf.shape[0] < ceilDiv(num_tokens, 32)) return error.InvalidShape;
+            if (yrf.shape[0] < ceilDiv(y_rows, 32)) return error.InvalidShape;
         },
         .det5_scatter => {
-            if (yf.dtype != .int32 or y_rows != num_tokens) return error.InvalidShape;
+            if (yf.dtype != .int32 or y_rows == 0 or y_rows > num_tokens) return error.InvalidShape;
             const oif = facts.get(.ovf_idx) orelse return error.InvalidShape;
             const ovf = facts.get(.ovf_val) orelse return error.InvalidShape;
             const ocf = facts.get(.ovf_cnt) orelse return error.InvalidShape;
@@ -672,7 +672,7 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
     const y_elems = try op_contract.checkedMulU64(y_rows, n64);
     const y_hi_elems: u64 = if (sc.epilogue == .det_i32_scatter) y_elems else 0;
     const y_ovf_elems: u64 = if (sc.epilogue == .det_i32_scatter) 1 else 0;
-    const y_row_ovf_elems: u64 = if (sc.epilogue == .det_i32_scatter) ceilDiv(num_tokens, 32) else 0;
+    const y_row_ovf_elems: u64 = if (sc.epilogue == .det_i32_scatter) ceilDiv(y_rows, 32) else 0;
     const ovf_log_elems: u64 = if (sc.epilogue == .det5_scatter) 262144 else 0;
     const ovf_cnt_elems: u64 = if (sc.epilogue == .det5_scatter) 1 else 0;
     return .{
@@ -950,4 +950,49 @@ test "turbonax-nax-int8 dispatch: validatePsoOccupancy positive and negative cas
     try validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 1024, .thread_execution_width = 32, .static_tg_memory_bytes = 10752 }, c4);
     try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 1024, .thread_execution_width = 32, .static_tg_memory_bytes = 16385 }, c4));
     try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 64, .thread_execution_width = 32, .static_tg_memory_bytes = 4096 }, c4));
+}
+
+test "turbonax-nax-int8 dispatch: Stage-2 scatter contracts accept y_rows = M <= ta (num_tokens) without 8x over-allocation" {
+    const E: i32 = 4;
+    const M: i32 = 8;
+    const TA: i32 = 32; // M * topk (4)
+    const K: i32 = 256;
+    const N: i32 = 256;
+    const NB: i32 = K / 256;
+
+    const makeScatterFacts = struct {
+        fn build(y_rows: i32, det5: bool) op_contract.Facts(MoeArg) {
+            return .init(.{
+                .expert_offsets = .{ .dtype = .uint32, .ndim = 1, .shape = .{ E + 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 1, .byte_offset = 0 },
+                .token_indices = .{ .dtype = .uint32, .ndim = 1, .shape = .{ TA, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 2, .byte_offset = 0 },
+                .x_in = .{ .dtype = .int8, .ndim = 2, .shape = .{ TA, K, 0, 0, 0, 0, 0, 0 }, .strides = .{ K, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 3, .byte_offset = 0 },
+                .x_s = .{ .dtype = .float32, .ndim = 2, .shape = .{ NB, TA, 0, 0, 0, 0, 0, 0 }, .strides = .{ TA, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 4, .byte_offset = 0 },
+                .w0 = .{ .dtype = .int8, .ndim = 2, .shape = .{ E * N, K, 0, 0, 0, 0, 0, 0 }, .strides = .{ K, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 5, .byte_offset = 0 },
+                .w1 = .{ .dtype = .float32, .ndim = 2, .shape = .{ NB, E * N, 0, 0, 0, 0, 0, 0 }, .strides = .{ E * N, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 6, .byte_offset = 0 },
+                .w2 = null,
+                .scatter_indices = .{ .dtype = .uint32, .ndim = 1, .shape = .{ TA, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 7, .byte_offset = 0 },
+                .route_weights = .{ .dtype = .float32, .ndim = 1, .shape = .{ TA, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 8, .byte_offset = 0 },
+                .y_out = .{ .dtype = .int32, .ndim = 2, .shape = .{ y_rows, N, 0, 0, 0, 0, 0, 0 }, .strides = .{ N, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 9, .byte_offset = 0 },
+                .y_hi = if (!det5) .{ .dtype = .int32, .ndim = 2, .shape = .{ y_rows, N, 0, 0, 0, 0, 0, 0 }, .strides = .{ N, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 10, .byte_offset = 0 } else null,
+                .y_ovf = if (!det5) .{ .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 11, .byte_offset = 0 } else null,
+                .y_row_ovf = if (!det5) .{ .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 12, .byte_offset = 0 } else null,
+                .ovf_idx = if (det5) .{ .dtype = .uint32, .ndim = 1, .shape = .{ 262144, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 13, .byte_offset = 0 } else null,
+                .ovf_val = if (det5) .{ .dtype = .int32, .ndim = 1, .shape = .{ 262144, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 14, .byte_offset = 0 } else null,
+                .ovf_cnt = if (det5) .{ .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 15, .byte_offset = 0 } else null,
+            });
+        }
+    }.build;
+
+    const c_det2 = comptime moeContract(fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_fn);
+    const f_det2_ok = makeScatterFacts(M, false);
+    const v_det2 = try op_contract.validate(&c_det2, .metal, &f_det2_ok, .{ .weight_format = .i8_b256f, .epilogue = .det_i32_scatter, .max_m_tiles_per_expert = 1 });
+    try std.testing.expectEqual(@as(u32, TA), v_det2.dims.num_tokens);
+
+    const f_det2_bad = makeScatterFacts(TA + 1, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_det2, .metal, &f_det2_bad, .{ .weight_format = .i8_b256f, .epilogue = .det_i32_scatter, .max_m_tiles_per_expert = 1 }));
+
+    const c_det5 = comptime moeContract(fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_fn);
+    const f_det5_ok = makeScatterFacts(M, true);
+    const v_det5 = try op_contract.validate(&c_det5, .metal, &f_det5_ok, .{ .weight_format = .i8_b256f, .epilogue = .det5_scatter, .max_m_tiles_per_expert = 1 });
+    try std.testing.expectEqual(@as(u32, TA), v_det5.dims.num_tokens);
 }

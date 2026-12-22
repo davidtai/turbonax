@@ -294,6 +294,7 @@ pub fn build(b: *std.Build) void {
 
     // Live Apple10 GPU f64 parity test suite (100% coverage across all 57/57 graphs).
     const gpu_test_step = b.step("gpu-test", "Run live Apple10 GPU f64 parity tests across all 57/57 composable TurboNAX v2 DAG fusions");
+    const gpu_test_compile_step = b.step("gpu-test-compile", "Compile-check gpu-test binaries without touching GPU");
     const gpu_parity_suites = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "turbonax-gpu-parity", .path = "tests/gpu_parity_tests.zig" },
         .{ .name = "turbonax-gpu-parity-extra", .path = "tests/gpu_parity_extra_tests.zig" },
@@ -312,6 +313,7 @@ pub fn build(b: *std.Build) void {
             .root_module = mod,
             .filters = filters,
         });
+        gpu_test_compile_step.dependOn(&t.step);
         const run = b.addRunArtifact(t);
         run.has_side_effects = true;
         gpu_test_step.dependOn(&run.step);

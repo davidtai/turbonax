@@ -474,6 +474,10 @@ pub const QsaGatherPrefillDims = struct {
     kv_len: u32,
     d_head: u32,
     ktop: u32,
+    k_s1: u32,
+    k_s2: u32,
+    v_s1: u32,
+    v_s2: u32,
 };
 
 fn qsaGatherPrefillDims(
@@ -498,6 +502,9 @@ fn qsaGatherPrefillDims(
     if (bf.ndim != 2 or try op_contract.checkedPosDimU32(bf.shape[0]) != qd.len) return error.InvalidShape;
     const ktop = try op_contract.checkedPosDimU32(bf.shape[1]);
 
+    const ks_st = try headTensorStrides(kf);
+    const vs_st = try headTensorStrides(vf);
+
     const q_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(qd.heads, qd.len), qd.d);
     const kv_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(kd.heads, kd.len), kd.d);
 
@@ -509,6 +516,10 @@ fn qsaGatherPrefillDims(
             .kv_len = kd.len,
             .d_head = qd.d,
             .ktop = ktop,
+            .k_s1 = ks_st[0],
+            .k_s2 = ks_st[1],
+            .v_s1 = vs_st[0],
+            .v_s2 = vs_st[1],
         },
         .elems = .init(.{
             .q = q_elems,
@@ -523,8 +534,8 @@ fn qsaGatherPrefillDims(
 pub const QSA_GATHER_PREFILL_CONTRACT: op_contract.OpContract(QsaGatherPrefillArg, Route, QsaGatherPrefillOptions, QsaGatherPrefillDims) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QsaGatherPrefillArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QsaGatherPrefillArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QsaGatherPrefillArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QsaGatherPrefillArg.q), .layout = .init(.{ .metal = .inner_unit }), .extent = .exact, .in_place_with = null },
         .blk_ids = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(3, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QsaGatherPrefillArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
@@ -563,6 +574,10 @@ pub fn encodeQsaGatherPrefill(
         .q_offset = opts.q_offset,
         .local_tail = if (opts.local_tail) 1 else 0,
         .scale = opts.scale,
+        .k_s1 = v.dims.k_s1,
+        .k_s2 = v.dims.k_s2,
+        .v_s1 = v.dims.v_s1,
+        .v_s2 = v.dims.v_s2,
     };
     const grid = [3]u32{ v.dims.s_len, v.dims.hq, 1 };
     const tg = [3]u32{ SIMD_WIDTH, 1, 1 };

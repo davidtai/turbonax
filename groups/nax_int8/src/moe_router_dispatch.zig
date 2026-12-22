@@ -67,7 +67,7 @@ fn validateDecodeDims(facts: *const op_contract.Facts(DecodeArg), topk: u32) op_
 
     const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m_rows > 16 or k_dim > 2048) return error.InvalidShape;
+    if (m_rows > 65535 or k_dim > 2048) return error.InvalidShape;
     if (wrf.shape[0] != k_dim) return error.InvalidShape;
     const e_cnt = try op_contract.checkedPosDimU32(wrf.shape[1]);
     if (e_cnt > 256 or topk == 0 or topk > 32 or topk > e_cnt) return error.InvalidShape;
@@ -310,4 +310,28 @@ pub fn encodeMoeRouterPrefillI8(
 
 test "turbonax-nax-int8 moe_router_dispatch: ABI parameter sizes and CBC contract checks" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MoeRouterParams));
+
+    // Verify decode router contract accepts prefill M=512 (one TG per row via grid.y) and refuses M>65535.
+    const makeFacts = struct {
+        fn build(m: i32) op_contract.Facts(DecodeArg) {
+            const k: i32 = 256;
+            const e: i32 = 16;
+            const topk: i32 = 4;
+            return .init(.{
+                .x_in = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ m, k, 0, 0, 0, 0, 0, 0 }, .strides = .{ k, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 1, .byte_offset = 0 },
+                .w_r = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ k, e, 0, 0, 0, 0, 0, 0 }, .strides = .{ e, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 2, .byte_offset = 0 },
+                .w_sg = .{ .dtype = .bfloat16, .ndim = 1, .shape = .{ k, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 3, .byte_offset = 0 },
+                .inds = .{ .dtype = .uint32, .ndim = 1, .shape = .{ m * topk, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 4, .byte_offset = 0 },
+                .scores = .{ .dtype = .bfloat16, .ndim = 1, .shape = .{ m * topk, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 5, .byte_offset = 0 },
+                .sg_logit = .{ .dtype = .bfloat16, .ndim = 1, .shape = .{ m, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 6, .byte_offset = 0 },
+            });
+        }
+    }.build;
+
+    const ok512 = makeFacts(512);
+    const v512 = try op_contract.validate(&DECODE_CONTRACT, .metal, &ok512, 4);
+    try std.testing.expectEqual(@as(u32, 512), v512.dims.m_rows);
+
+    const too_big = makeFacts(65536);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_CONTRACT, .metal, &too_big, 4));
 }

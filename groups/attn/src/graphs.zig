@@ -372,6 +372,10 @@ const QSA_GATHER_PREFILL_OPERANDS = [_]c.OperandDecl{
     .{ .name = "q_offset", .spec = .scalar_u32, .required = true },
     .{ .name = "local_tail", .spec = .scalar_u32, .required = true },
     .{ .name = "scale", .spec = .scalar_f32, .required = true },
+    .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+    .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+    .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qsa_score_bf16: tree.Graph = makeMapGraph(
@@ -780,7 +784,7 @@ comptime {
     if (@sizeOf(QsaScoreParams) != 24) @compileError("QsaScoreParams ABI size drift");
     if (@sizeOf(QsaScoreInt8Params) != 28) @compileError("QsaScoreInt8Params ABI size drift");
     if (@sizeOf(QsaSelectTopKParams) != 16) @compileError("QsaSelectTopKParams ABI size drift");
-    if (@sizeOf(QsaGatherPrefillParams) != 40) @compileError("QsaGatherPrefillParams ABI size drift");
+    if (@sizeOf(QsaGatherPrefillParams) != 56) @compileError("QsaGatherPrefillParams ABI size drift");
     if (@sizeOf(QsaGatherDecodePartialParams) != 56) @compileError("QsaGatherDecodePartialParams ABI size drift");
     if (@sizeOf(QsaTreeDecodeBatchParams) != 60) @compileError("QsaTreeDecodeBatchParams ABI size drift");
     if (@sizeOf(Int8RowQuantParams) != 4) @compileError("Int8RowQuantParams ABI size drift");

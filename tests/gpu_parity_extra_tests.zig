@@ -198,6 +198,47 @@ test "gpu-parity-extra attn: QSA gather prefill, served split-KV decode+merge (N
             }
         }
         std.debug.print("[turbonax gpu-parity-extra attn] QsaGatherPrefill max_err={e:.3} PASS\n", .{max_pf_err});
+
+        // 1b. Strided KV cache slice (`[1, HKV, KV_CAP=128, D_HEAD]` sliced to `KV_LEN=45`, non-contiguous head stride)
+        //     MUST be accepted with zero copy and match contiguous `out_prefill` 0-ULP bit-for-bit!
+        const KV_CAP: usize = 128;
+        const k_cap = try arena.allocTensor(&.{ 1, HKV, KV_CAP, D_HEAD }, .bfloat16);
+        const v_cap = try arena.allocTensor(&.{ 1, HKV, KV_CAP, D_HEAD }, .bfloat16);
+        const out_strided = try arena.allocTensor(&.{ 1, HQ, S_LEN, D_HEAD }, .bfloat16);
+        @memset(k_cap.hostSlice(u16).?, 0x7E00); // poison unused KV_CAP slots with NaN to prove they are never read
+        @memset(v_cap.hostSlice(u16).?, 0x7E00);
+        for (0..HKV) |hk| {
+            const src_off = hk * KV_LEN * D_HEAD;
+            const dst_off = hk * KV_CAP * D_HEAD;
+            @memcpy(k_cap.hostSlice(u16).?[dst_off .. dst_off + KV_LEN * D_HEAD], kh[src_off .. src_off + KV_LEN * D_HEAD]);
+            @memcpy(v_cap.hostSlice(u16).?[dst_off .. dst_off + KV_LEN * D_HEAD], vh[src_off .. src_off + KV_LEN * D_HEAD]);
+        }
+        var k_strided = k_cap;
+        k_strided.shape[2] = @intCast(KV_LEN);
+        var v_strided = v_cap;
+        v_strided.shape[2] = @intCast(KV_LEN);
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try attn.bf16.encodeQsaGatherPrefill(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_t,
+                .k = k_strided,
+                .v = v_strided,
+                .blk_ids = blk_t,
+                .out = out_strided,
+            }, .{
+                .blk_size = BLK_SIZE,
+                .q_offset = Q_OFFSET,
+                .local_tail = true,
+                .scale = SCALE,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const os = out_strided.hostSlice(u16).?;
+        for (op, os) |a, b| try std.testing.expectEqual(a, b);
+        std.debug.print("[turbonax gpu-parity-extra attn] QsaGatherPrefill strided-KV (KV_CAP={d} -> KV_LEN={d}) 0-ULP==contig PASS\n", .{ KV_CAP, KV_LEN });
     }
 
     // 2. Served QSA Split-KV Decode (`qsa_gather_decode_partial_bf16` + `qsa_gather_decode_merge_bf16`)

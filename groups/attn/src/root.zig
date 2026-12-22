@@ -41,7 +41,7 @@ test "turbonax-attn: all 9 graphs validate comptime and derive exact ABI layouts
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(QsaScoreParams));
     try std.testing.expectEqual(@as(usize, 28), @sizeOf(QsaScoreInt8Params));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(QsaSelectTopKParams));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(QsaGatherPrefillParams));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(QsaGatherPrefillParams));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(QsaGatherDecodePartialParams));
     try std.testing.expectEqual(@as(usize, 60), @sizeOf(QsaTreeDecodeBatchParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(Int8RowQuantParams));
