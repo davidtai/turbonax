@@ -1,46 +1,208 @@
-//! TurboNAX as a package. Its module (src/root.zig) imports `std` and one module the consumer supplies,
-//! `sdk`: a namespace with `mlx` (mlx-c's bindings, shaped as mlx-serve's `mlx/ffi.zig` declares them, with `check`
-//! and `getShape`) and `mlx_device` (`naxAvailable()`). mlx-serve's plugin kit root has both. The package
-//! exports no module (it would have no `sdk`); the consumer creates it over its own:
+//! TurboNAX as a package.
 //!
-//!     const dep = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
-//!     const nax = b.createModule(.{ .root_source_file = dep.path("src/root.zig"), .target = target, .optimize = optimize,
-//!         .imports = &.{.{ .name = "sdk", .module = kit_root }} });
-//!     consumer.addImport("turbonax", nax);
-//!
-//! `zig build test` runs the MLX-free tests (src/tune.zig, src/host.zig, src/digests.zig, src/pack/ by
-//! src/pack_test.zig, src/w8a8/w8a8_block_f64.zig, src/w8a8/hint8_gemv_f64.zig), which need no `sdk`.
-//!
-//! The GPU suite (src/tests.zig, every test named `gpu-nax: ...`) builds over the mlx-serve plugin kit pinned in
-//! build.zig.zon (`mlx_serve_kit`, lazy: only `-Dsuite` fetches it), whose own `kitModule` makes the graph:
-//!
-//!     zig build suite-check -Dsuite                   compile the suite, no binary, no MLX (the PR gate)
-//!     zig build suite -Dsuite -Dmlx-lib=<dir>          run it on a NAX GPU, linking libmlx and libmlxc from <dir>
-//!
-//! `suite` refuses an MLX build whose stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc`
-//! or `patch`. `-Dsuite-filter=<text>` keeps only the tests whose names hold <text> (both steps). A change that uses a
-//! new `sdk` member moves the pin, in the same change, to a kit that has it.
+//! Coexists v1 (`src/`) and incremental v2 composable Metal 4.0 kernel-group DAGs (`groups/`):
+//! - `zig build test`: MLX-free v1 host tests + v2 PR 1 host tests + generated served-dispatch table
+//!   freshness/self-test + Metal 4.0 AIR zero-overhead proof & all-shader lint.
+//! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it.
+//! - `zig build gpu-pr1-gate`: run PR 1 per-row 0-ULP (distinct sentinels) + count-weighted A/B/B/A
+//!   against verbatim `src/w8a8/hint8_gemv.metal` + `f64` oracle parity.
+//! - `zig build suite-check -Dsuite` / `zig build suite -Dsuite -Dmlx-lib=<dir>`: existing v1 MLX suite.
 const std = @import("std");
+
+const v2_kernel_units = [_][]const u8{
+    "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const step = b.step("test", "Run the MLX-free tests (the tuning table's pick, the host references, dispatch flags, the kernel digests, the hint8-rf pack, the int8 formats' oracle, the HINT8 GEMV's float64 reference)");
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "Pass through to Quicksilver's AOT Metal shader precompiler (default: false)",
+    ) orelse false;
+    const v2_filter = b.option([]const u8, "filter", "Run only v2/PR1 tests whose names contain this text");
+    const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
+
+    const step = b.step("test", "Run all MLX-free v1 + v2 PR 1 host tests, table checks, and Metal 4.0 AIR lint");
     for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
-        // The pack's files go through libc's stdio.
         const libc = std.mem.eql(u8, name, "pack_test");
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
         const run = b.addRunArtifact(t);
-        // The digests test walks src/ from the package root; the pack writer's test writes under .zig-cache/ there.
         run.setCwd(b.path("."));
         step.dependOn(&run.step);
     }
-    // The int8 formats' host oracle and the HINT8 GEMV's float64 reference: MLX-free, their synthetic float64 tests.
     for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64" }) |name| {
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/w8a8/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
         step.dependOn(&b.addRunArtifact(t).step);
     }
 
+    // ── v2 Composable KGDAG Build-Time Generation, AIR Lint, and PR 1 Harness ──
+    const qs_dep = b.dependency("quicksilver", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = precompile_metal,
+    });
+    const qs_mod = qs_dep.module("quicksilver");
+    const fusion_mod = qs_dep.module("quickgroup_fusion");
+
+    const host_target = b.graph.host;
+    const qs_host_dep = b.dependency("quicksilver", .{
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .@"precompile-metal" = false,
+    });
+    const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+
+    const nax_int8_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/nax_int8/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
+
+    const fusion_gen_exe = b.addExecutable(.{
+        .name = "turbonax-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_fusion_gen.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+                .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },
+            },
+        }),
+    });
+
+    const gen_cmd = b.addRunArtifact(fusion_gen_exe);
+    gen_cmd.setName("turbonax-fusion-gen");
+    const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
+    gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    for (v2_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
+
+    const fusion_gen_mod = b.createModule(.{
+        .root_source_file = gen_out_dir.path(b, "turbonax_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+
+    const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
+        .root_source_file = b.path("groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+
+    // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
+    const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
+    const nax_int8_unit_test = b.addTest(.{
+        .name = "turbonax-nax-int8-test",
+        .root_module = nax_int8_mod,
+        .filters = v2_filters,
+    });
+    const run_nax_int8_unit = b.addRunArtifact(nax_int8_unit_test);
+    v2_step.dependOn(&run_nax_int8_unit.step);
+    step.dependOn(&run_nax_int8_unit.step);
+
+    // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
+    const table_check_cmd = b.addSystemCommand(&.{
+        "python3",
+        "scripts/gen_served_dispatch_table.py",
+        "--check",
+        "--self-test",
+    });
+    table_check_cmd.setCwd(b.path("."));
+    table_check_cmd.addFileInput(b.path("scripts/gen_served_dispatch_table.py"));
+    table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches-detail.tsv"));
+    table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches.tsv"));
+    table_check_cmd.addFileInput(b.path("tests/generated_served_dispatch_table.zig"));
+    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
+    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
+    v2_step.dependOn(&table_check_cmd.step);
+    step.dependOn(&table_check_cmd.step);
+
+    // Metal 4.0 AIR zero-overhead proof (m1 + m4) & strict 0-alloca all-shader lint.
+    const air_check_exe = b.addExecutable(.{
+        .name = "turbonax-air-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_air_check.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const air_check_test = b.addTest(.{
+        .name = "turbonax-air-check-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_air_check.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+    });
+    const run_air_check_test = b.addRunArtifact(air_check_test);
+    v2_step.dependOn(&run_air_check_test.step);
+    step.dependOn(&run_air_check_test.step);
+
+    const run_air_check = b.addRunArtifact(air_check_exe);
+    run_air_check.setName("turbonax-air-check");
+    run_air_check.addDirectoryArg(gen_out_dir);
+    _ = run_air_check.addOutputFileArg("turbonax_air_check.ok");
+    v2_step.dependOn(&run_air_check.step);
+    step.dependOn(&run_air_check.step);
+
+    // Verbatim v1 Metal source (exposes `src/w8a8/hint8_gemv.metal` directly with zero copy & zero edits to `src/`).
+    const pr1_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    pr1_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_gemv.metal"),
+    });
+
+    // Host-only invariant test inside gpu_served_dispatch_gate.zig
+    const pr1_host_test = b.addTest(.{
+        .name = "turbonax-pr1-table-host-test",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"host:"},
+    });
+    const run_pr1_host = b.addRunArtifact(pr1_host_test);
+    v2_step.dependOn(&run_pr1_host.step);
+    step.dependOn(&run_pr1_host.step);
+
+    const pr1_gpu_parity_test = b.addTest(.{
+        .name = "turbonax-pr1-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-parity:"},
+    });
+    const pr1_gpu_abba_test = b.addTest(.{
+        .name = "turbonax-pr1-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-abba:"},
+    });
+    const gpu_pr1_compile_step = b.step("gpu-pr1-compile", "Compile PR 1 per-row served-dispatch GPU parity and A/B/B/A gate");
+    gpu_pr1_compile_step.dependOn(&pr1_gpu_parity_test.step);
+    gpu_pr1_compile_step.dependOn(&pr1_gpu_abba_test.step);
+
+    const gpu_pr1_parity_step = b.step("gpu-pr1-parity", "Run PR 1 per-row served-dispatch GPU 0-ULP parity + f64 oracle (correctness only, no timing)");
+    const run_pr1_parity = b.addRunArtifact(pr1_gpu_parity_test);
+    run_pr1_parity.has_side_effects = true;
+    gpu_pr1_parity_step.dependOn(&run_pr1_parity.step);
+
+    const gpu_pr1_gate_step = b.step("gpu-pr1-gate", "Run PR 1 per-row served-dispatch GPU gate (0-ULP + count-weighted A/B/B/A + f64 oracle)");
+    const run_pr1_gpu = b.addRunArtifact(pr1_gpu_abba_test);
+    run_pr1_gpu.has_side_effects = true;
+    gpu_pr1_gate_step.dependOn(&run_pr1_gpu.step);
+
+    // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite steps") orelse false;
@@ -58,7 +220,6 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&fail.step);
         return;
     }
-    // Never installed or run, so the compile emits no binary and links nothing.
     const check_root = suiteOf(b, b, opts) orelse return;
     check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
 
@@ -85,23 +246,13 @@ pub fn build(b: *std.Build) void {
 pub const SuiteOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    /// The tests that need tens of GB of Metal memory run (gather.zig's real bank shapes).
     slow_tests: bool = false,
 };
 
-/// The GPU suite's root module (src/tests.zig) over the kit TurboNAX pins, for a consumer's build.zig (the races):
-///
-///     const nax_build = @import("turbonax");
-///     const dep = b.dependency("turbonax", .{});
-///     const root = nax_build.suiteModule(b, dep, .{ .target = target, .optimize = optimize }) orelse return;
-///
-/// then link MLX (libmlx, libmlxc) and Metal to `root`. `root.import_table.get("turbonax")` is TurboNAX's module and its
-/// `sdk` import the kit's. Null until the kit is fetched: `zig build` then fetches it and configures again.
 pub fn suiteModule(b: *std.Build, turbonax_dep: *std.Build.Dependency, opts: SuiteOptions) ?*std.Build.Module {
     return suiteOf(b, turbonax_dep.builder, opts);
 }
 
-/// `owner` is TurboNAX's own builder: the kit is its dependency, resolved through this build.zig (`@This()`).
 fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Module {
     const kit_build = owner.lazyImport(@This(), "mlx_serve_kit") orelse return null;
     const kit = owner.dependencyLazy("mlx_serve_kit", .{}) catch return null;
@@ -114,7 +265,6 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
         .link_libc = true,
         .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
     });
-    // The kit's module over this TurboNAX: `nax` imports it as `sdk`, and the kit compiles no TurboNAX of its own.
     _ = kit_build.kitModule(b, kit, opts.target, opts.optimize, nax);
     return b.createModule(.{
         .root_source_file = owner.path("src/tests.zig"),
@@ -125,9 +275,6 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
     });
 }
 
-/// Why the MLX build at `lib` cannot run the suite over `kit`, or null: the stamp `scripts/build-mlx.sh` writes
-/// (`<lib>/../.version`, "mlx=<sha> mlxc=<sha> patch=<sha> target=<v>") must equal the kit's `mlx.version` in `mlx`,
-/// `mlxc` and `patch`. A mismatched libmlx links cleanly and then fails at run time.
 fn mlxStampRefusal(b: *std.Build, kit: *std.Build.Dependency, lib: []const u8) ?[]const u8 {
     const lib_stamp_path = b.pathJoin(&.{ lib, "..", ".version" });
     b.dependOnFileContents(.{ .cwd_relative = lib_stamp_path });

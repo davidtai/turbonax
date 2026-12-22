@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Single-owner served-dispatch table generator for TurboNAX v2 verification.
+
+Reads ONLY the recorded served dispatch detail TSV
+(`tests/data/qwen4-served-dispatches-detail.tsv`) and its matching pipeline metadata
+summary (`tests/data/qwen4-served-dispatches.tsv`, cross-checked 100% for exact count
+and math_mode agreement) and emits ONE generated Zig table
+(`tests/generated_served_dispatch_table.zig`) with one entry per recorded pipeline row:
+  - exact pipeline name, base name, template key/values, recorded math_mode
+  - exact recorded grid/tg shapes, recorded `N` and `K` extracted directly from the
+    recorded inline shape words `c2:8=[N,K]` (cross-checked against `(gx/tx)*BN` and
+    bound buffer length `b1 >= N*K`), and exact per-(N, K) p01/short call counts
+    with ZERO hand-written N->K maps and ZERO unaccounted shape remainder
+  - verbatim v1 source path + exact compile `#define` string verified independently
+    against `src/w8a8/hint8_gemv.zig`
+  - mapped v2 graph id (`?[]const u8`: non-null only for rows covered in this PR;
+    `null` for every uncovered row, counted as uncovered in per-row coverage)
+
+Zero hand-kept row lists, zero hand-kept N->K maps, zero compile-time row counts.
+Supports:
+  --check      Verify `tests/generated_served_dispatch_table.zig` is byte-identical to
+               the freshly generated output and defines match `src/w8a8/hint8_gemv.zig`.
+  --self-test  Non-circular negative verification:
+                 1a. flip fast3 PAIR=1->0 (both field and define string)
+                 1b. inject GEMV_SMEM_X=1 onto nsg4 (both field and define string)
+                 2.  drop a line from the raw detail TSV BEFORE parsing
+               and assert every mutant is caught fail-closed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import pathlib
+import re
+import sys
+from dataclasses import dataclass
+
+NSG_BASE_RE = re.compile(r"^tnx_hint8_gemv_(m3_)?(blk|row)_nsg(2|4)$")
+FAST_BASE_RE = re.compile(r"^tnx_hint8_gemv_(blk|row)_fast(1|2|3|5)$")
+C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
+B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
+B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
+
+DTYPE_BYTES = {
+    "bfloat16": 2,
+    "float16": 2,
+    "float32": 4,
+    "float": 4,
+    "int8": 1,
+}
+
+
+def mlx_alloc_bucket(n: int) -> int:
+    """MLX Metal buffer pool size class (2^k and 1.5 * 2^k, matching MLX SmallSizePool)."""
+    if n <= 1:
+        return n
+    p = 1 << (n - 1).bit_length()
+    mid = (p >> 1) + (p >> 2)
+    return mid if n <= mid else p
+
+
+@dataclass(frozen=True)
+class RecordedShape:
+    kind: str  # "th" or "tg"
+    gx: int
+    gy: int
+    gz: int
+    tx: int
+    ty: int
+    tz: int
+    p01_cnt: int
+    short_cnt: int
+    count: int
+    n_dim: int
+    k_dim: int
+
+
+@dataclass(frozen=True)
+class GemvSpec:
+    bm: int
+    b_blk: int
+    xt: str
+    ty: str
+    hint8_step: int
+    is_row_mode: int
+    gemv_nsg: int
+    gemv_rpt: int
+    gemv_pair: int
+    gemv_smem_x: int
+    bn: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class DispatchRow:
+    record_line: int
+    pipeline: str
+    p01_cnt: int
+    short_cnt: int
+    base_name: str
+    templates: str
+    math_mode: str  # "mlx_safe", "fast", or "precise"
+    family: str
+    gemv: GemvSpec | None
+    shapes: tuple[RecordedShape, ...]
+    shape_count_remainder: int
+    v2_graph: str | None
+
+
+@dataclass(frozen=True)
+class V1ZigRules:
+    nsg_fmt: str
+    nsg_args: tuple[str, ...]
+    nsg_step_multi3: int
+    nsg_step_single: int
+    nsg_default_rpt: int
+    nsg_default_pair: int
+    nsg_default_smem_x: int
+    fast_fmt: str
+    fast_args: tuple[str, ...]
+    fast_nsg_by_mode: dict[int, int]
+    fast_rpt_by_mode: dict[int, int]
+    fast_pair_by_mode: dict[int, int]
+    fast_smem_x_by_mode: dict[int, int]
+
+
+def parse_v1_zig_rules_texts(
+    zig_src: str,
+    metal_src: str,
+    v1_zig_label: str = "src/w8a8/hint8_gemv.zig",
+    v1_metal_label: str = "src/w8a8/hint8_gemv.metal",
+) -> V1ZigRules:
+    """Parse `gemvKernel` and `gemvFastKernel` rules (format strings, exact argument order,
+    step values, and fast-mode tables) directly from `src/w8a8/hint8_gemv.zig`, plus `#ifndef`
+    defaults (`GEMV_RPT`, `GEMV_PAIR`, `GEMV_SMEM_X`) directly from `src/w8a8/hint8_gemv.metal`.
+    Independent of `GemvSpec`, so define verification is non-circular.
+    """
+    m_nsg_fn = re.search(r"fn gemvKernel\b.*?\n\}", zig_src, re.S)
+    if not m_nsg_fn:
+        raise ValueError(f"Could not locate `fn gemvKernel` in {v1_zig_label}")
+    nsg_body = m_nsg_fn.group(0)
+    m_nsg_step = re.search(
+        r"const step\s*:\s*u8\s*=\s*if\s*\(multi3\)\s*(\d+)\s*else\s*(\d+)\s*;",
+        nsg_body,
+    )
+    if not m_nsg_step:
+        raise ValueError(f"Could not extract `const step` from gemvKernel in {v1_zig_label}")
+    nsg_step_multi3 = int(m_nsg_step.group(1))
+    nsg_step_single = int(m_nsg_step.group(2))
+    m_nsg_call = re.search(
+        r'std\.fmt\.bufPrint\(\s*&def_buf,\s*"(#define HINT8_STEP \{d\}[^"]+)",\s*\.\{\s*([^}]+?)\s*\},?\s*\)',
+        nsg_body,
+        re.S,
+    )
+    if not m_nsg_call:
+        raise ValueError(f"Could not extract nsg define format + args from {v1_zig_label}")
+    nsg_fmt = m_nsg_call.group(1).replace("\\n", "\n")
+    nsg_args = tuple(a.strip() for a in m_nsg_call.group(2).split(",") if a.strip())
+
+    def parse_metal_ifndef_default(macro: str) -> int:
+        m = re.search(rf"#ifndef\s+{macro}\s*\n\s*#define\s+{macro}\s+(\d+)\s*\n\s*#endif", metal_src)
+        if not m:
+            raise ValueError(f"Could not parse `#ifndef {macro}` default in {v1_metal_label}")
+        return int(m.group(1))
+
+    nsg_default_rpt = parse_metal_ifndef_default("GEMV_RPT")
+    nsg_default_pair = parse_metal_ifndef_default("GEMV_PAIR")
+    nsg_default_smem_x = parse_metal_ifndef_default("GEMV_SMEM_X")
+
+    m_fast_fn = re.search(r"fn gemvFastKernel\b.*?\n\}", zig_src, re.S)
+    if not m_fast_fn:
+        raise ValueError(f"Could not locate `fn gemvFastKernel` in {v1_zig_label}")
+    fast_body = m_fast_fn.group(0)
+    m_fast_call = re.search(
+        r'std\.fmt\.bufPrint\(\s*&def_buf,\s*"(#define HINT8_STEP 2[^"]+)",\s*\.\{\s*([^}]+?)\s*\},?\s*\)',
+        fast_body,
+        re.S,
+    )
+    if not m_fast_call:
+        raise ValueError(f"Could not extract fast define format + args from {v1_zig_label}")
+    fast_fmt = m_fast_call.group(1).replace("\\n", "\n")
+    fast_args = tuple(a.strip() for a in m_fast_call.group(2).split(",") if a.strip())
+
+    m_nsg_sw = re.search(
+        r"const nsg_v\s*:\s*c_int\s*=\s*switch\s*\(fast_mode\)\s*\{([^}]+)\}",
+        fast_body,
+        re.S,
+    )
+    m_rpt_sw = re.search(
+        r"const rpt_v\s*:\s*c_int\s*=\s*switch\s*\(fast_mode\)\s*\{([^}]+)\}",
+        fast_body,
+        re.S,
+    )
+    m_pair_if = re.search(
+        r"const pair_v\s*:\s*c_int\s*=\s*if\s*\(fast_mode\s*==\s*(\d+)\)\s*(\d+)\s*else\s*(\d+)\s*;",
+        fast_body,
+    )
+    m_smem_if = re.search(
+        r"const smem_x_v\s*:\s*c_int\s*=\s*if\s*\(fast_mode\s*==\s*(\d+)\)\s*(\d+)\s*else\s*(\d+)\s*;",
+        fast_body,
+    )
+    if not (m_nsg_sw and m_rpt_sw and m_pair_if and m_smem_if):
+        raise ValueError(f"Could not parse fast_mode define tables from {v1_zig_label}")
+
+    def eval_switch(body: str, modes: tuple[int, ...]) -> dict[int, int]:
+        default_val: int | None = None
+        explicit: dict[int, int] = {}
+        for line in body.splitlines():
+            line = line.strip().rstrip(",")
+            if not line or "=>" not in line:
+                continue
+            lhs, rhs = [x.strip() for x in line.split("=>", 1)]
+            val = int(rhs)
+            if lhs == "else":
+                default_val = val
+            else:
+                for tok in lhs.split(","):
+                    explicit[int(tok.strip())] = val
+        if default_val is None:
+            raise ValueError(f"Missing else branch in switch: {body}")
+        return {m: explicit.get(m, default_val) for m in modes}
+
+    modes = (1, 2, 3, 5)
+    fast_nsg = eval_switch(m_nsg_sw.group(1), modes)
+    fast_rpt = eval_switch(m_rpt_sw.group(1), modes)
+    pair_m, pair_t, pair_f = int(m_pair_if.group(1)), int(m_pair_if.group(2)), int(m_pair_if.group(3))
+    smem_m, smem_t, smem_f = int(m_smem_if.group(1)), int(m_smem_if.group(2)), int(m_smem_if.group(3))
+    fast_pair = {m: (pair_t if m == pair_m else pair_f) for m in modes}
+    fast_smem_x = {m: (smem_t if m == smem_m else smem_f) for m in modes}
+
+    return V1ZigRules(
+        nsg_fmt=nsg_fmt,
+        nsg_args=nsg_args,
+        nsg_step_multi3=nsg_step_multi3,
+        nsg_step_single=nsg_step_single,
+        nsg_default_rpt=nsg_default_rpt,
+        nsg_default_pair=nsg_default_pair,
+        nsg_default_smem_x=nsg_default_smem_x,
+        fast_fmt=fast_fmt,
+        fast_args=fast_args,
+        fast_nsg_by_mode=fast_nsg,
+        fast_rpt_by_mode=fast_rpt,
+        fast_pair_by_mode=fast_pair,
+        fast_smem_x_by_mode=fast_smem_x,
+    )
+
+
+def parse_v1_zig_rules(v1_zig_path: pathlib.Path, v1_metal_path: pathlib.Path) -> V1ZigRules:
+    return parse_v1_zig_rules_texts(
+        v1_zig_path.read_text(encoding="utf-8"),
+        v1_metal_path.read_text(encoding="utf-8"),
+        str(v1_zig_path),
+        str(v1_metal_path),
+    )
+
+
+def parse_templates(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for part in raw.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def derive_gemv_spec(base: str, tmpl: dict[str, str]) -> GemvSpec:
+    bm = int(tmpl["BM"])
+    b_blk = int(tmpl["B_BLK"])
+    xt = tmpl["XT"]
+    ty = tmpl["TY"]
+
+    m_nsg = NSG_BASE_RE.match(base)
+    if m_nsg:
+        multi3 = m_nsg.group(1) is not None
+        is_row = 1 if m_nsg.group(2) == "row" else 0
+        nsg = int(m_nsg.group(3))
+        step = 5 if multi3 else 2
+        rpt = 1
+        pair = 0
+        smem_x = 0
+        defines = (
+            f"#define HINT8_STEP {step}\n"
+            f"#define IS_ROW_MODE {is_row}\n"
+            f"#define GEMV_NSG {nsg}\n"
+        )
+    else:
+        m_fast = FAST_BASE_RE.match(base)
+        if not m_fast:
+            raise ValueError(f"Unknown hint8_gemv base_name: {base}")
+        is_row = 1 if m_fast.group(1) == "row" else 0
+        fast_mode = int(m_fast.group(2))
+        step = 2
+        nsg = 8 if fast_mode == 2 else 4
+        rpt = 2 if fast_mode in (1, 2) else 1
+        pair = 1 if fast_mode == 3 else 0
+        smem_x = 1 if fast_mode == 5 else 0
+        defines = (
+            f"#define HINT8_STEP 2\n"
+            f"#define IS_ROW_MODE {is_row}\n"
+            f"#define GEMV_NSG {nsg}\n"
+            f"#define GEMV_RPT {rpt}\n"
+            f"#define GEMV_PAIR {pair}\n"
+            f"#define GEMV_SMEM_X {smem_x}\n"
+        )
+
+    lpr = b_blk // 16
+    base_rows_sg = 32 // lpr
+    bn = nsg * base_rows_sg * rpt
+    return GemvSpec(
+        bm=bm,
+        b_blk=b_blk,
+        xt=xt,
+        ty=ty,
+        hint8_step=step,
+        is_row_mode=is_row,
+        gemv_nsg=nsg,
+        gemv_rpt=rpt,
+        gemv_pair=pair,
+        gemv_smem_x=smem_x,
+        bn=bn,
+        v1_source="src/w8a8/hint8_gemv.metal",
+        v1_defines=defines,
+    )
+
+
+def map_v2_graph(base: str, gemv: GemvSpec | None) -> str | None:
+    """PR 1 covers ONLY the served hint8_gemv BM in {1, 2, 3, 4} BF16 rows:
+      - tnx_hint8_gemv_blk_fast3 (BM=1, B_BLK=256, XT=bfloat16, TY=bfloat16)
+      - tnx_hint8_gemv_blk_nsg4  (BM in {2,3,4}, B_BLK=256, XT=bfloat16, TY=bfloat16)
+    Every other row in the recording (including BM 5..12, fast1, TY=float32, and all
+    other families) gets `None` and counts as uncovered.
+    """
+    if gemv is None:
+        return None
+    if gemv.b_blk != 256 or gemv.xt != "bfloat16" or gemv.ty != "bfloat16":
+        return None
+    if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
+        return "nax_int8_gemv_i8_b256f_m1_bf16"
+    if base == "tnx_hint8_gemv_blk_nsg4" and gemv.bm in (2, 3, 4):
+        return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
+    return None
+
+
+def parse_recording_texts(
+    detail_text: str,
+    summary_text: str,
+    source_label: str = "<memory>",
+) -> tuple[str, int, list[DispatchRow]]:
+    """Parse all dispatch shapes, math modes, and (N, K) dims strictly from the v4
+    untruncated detail TSV, joining BASE_NAME & TEMPLATES from the matching summary TSV
+    and asserting 100% exact per-pipeline count and math_mode agreement.
+    """
+    sum_lines = summary_text.splitlines()
+    if len(sum_lines) < 4:
+        raise ValueError(f"Summary TSV too short: {source_label}")
+    runs_hdr = sum_lines[0]
+    m_meta = re.match(
+        r"^UNIQUE_PIPELINES=(\d+)\s+TOTAL_P01=(\d+)\s+TOTAL_SHORT=(\d+)\s+UNIQUE_SIGS=(\d+)$",
+        sum_lines[1],
+    )
+    if not m_meta:
+        raise ValueError(f"Malformed v4 summary header on line 2: {sum_lines[1]}")
+    expected_unique = int(m_meta.group(1))
+    expected_p01 = int(m_meta.group(2))
+    expected_short = int(m_meta.group(3))
+    expected_sigs = int(m_meta.group(4))
+    if not sum_lines[2].startswith("PIPELINE\tP01_CNT\tSHORT_CNT\tBASE_NAME\tTEMPLATES\tMATH_MODE\t"):
+        raise ValueError(f"Unexpected v4 summary column header: {sum_lines[2]}")
+
+    # Map pipeline -> (record_line, base_name, templates, p01, short, math_mode) in summary order
+    summary_meta: dict[str, tuple[int, str, str, int, int, str]] = {}
+    summary_order: list[str] = []
+    for line_no, raw in enumerate(sum_lines[3:], start=4):
+        if not raw.strip():
+            continue
+        cols = raw.split("\t")
+        if len(cols) != 8:
+            raise ValueError(f"Summary line {line_no}: expected 8 columns, got {len(cols)}")
+        p, pc_s, sc_s, base, tmpl_s, mm, _top, _sigs = cols
+        if mm not in ("mlx_safe", "fast", "precise"):
+            raise ValueError(f"Summary line {line_no}: invalid math_mode '{mm}'")
+        summary_meta[p] = (line_no, base, tmpl_s, int(pc_s), int(sc_s), mm)
+        summary_order.append(p)
+
+    if len(summary_order) != expected_unique:
+        raise ValueError(
+            f"Summary row count mismatch: header UNIQUE_PIPELINES={expected_unique} != parsed {len(summary_order)}"
+        )
+
+    det_lines = detail_text.splitlines()
+    if len(det_lines) < 3:
+        raise ValueError(f"Detail TSV too short: {source_label}")
+    if det_lines[1] != "PIPELINE\tMATH_MODE\tP01_CNT\tSHORT_CNT\tKIND\tGX\tGY\tGZ\tTX\tTY\tTZ\tBUFS\tCBYTES":
+        raise ValueError(f"Unexpected detail TSV header: {det_lines[1]}")
+
+    # Group untruncated detail rows by pipeline
+    det_by_pipe: dict[str, list[tuple[int, str, int, int, str, int, int, int, int, int, int, str, str]]] = (
+        collections.defaultdict(list)
+    )
+    det_sig_count = 0
+    det_p01_total = 0
+    det_short_total = 0
+    for dline_no, raw in enumerate(det_lines[2:], start=3):
+        if not raw.strip():
+            continue
+        cols = raw.split("\t")
+        if len(cols) != 13:
+            raise ValueError(f"Detail line {dline_no}: expected 13 columns, got {len(cols)}")
+        p, mm, pc_s, sc_s, kind, gx_s, gy_s, gz_s, tx_s, ty_s, tz_s, bufs, cbytes = cols
+        if mm not in ("mlx_safe", "fast", "precise"):
+            raise ValueError(f"Detail line {dline_no}: invalid math_mode '{mm}'")
+        if kind not in ("th", "tg"):
+            raise ValueError(f"Detail line {dline_no}: invalid grid kind '{kind}'")
+        pc, sc = int(pc_s), int(sc_s)
+        det_by_pipe[p].append(
+            (dline_no, mm, pc, sc, kind, int(gx_s), int(gy_s), int(gz_s), int(tx_s), int(ty_s), int(tz_s), bufs, cbytes)
+        )
+        det_sig_count += 1
+        det_p01_total += pc
+        det_short_total += sc
+
+    if det_sig_count != expected_sigs:
+        raise ValueError(
+            f"Detail signature count mismatch: header UNIQUE_SIGS={expected_sigs} != parsed {det_sig_count}"
+        )
+    if det_p01_total != expected_p01 or det_short_total != expected_short:
+        raise ValueError(
+            f"Detail dispatch total mismatch: ({det_p01_total}, {det_short_total}) != ({expected_p01}, {expected_short})"
+        )
+    if set(det_by_pipe.keys()) != set(summary_meta.keys()):
+        raise ValueError("Pipeline set mismatch between detail TSV and summary TSV")
+
+    rows: list[DispatchRow] = []
+    for p in summary_order:
+        line_no, base, tmpl_s, sum_p01, sum_short, sum_mm = summary_meta[p]
+        tmpl = parse_templates(tmpl_s)
+        is_gemv = base.startswith("tnx_hint8_gemv_")
+        family = "hint8_gemv" if is_gemv else ("builtin" if base == "<builtin>" else "other")
+        gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
+
+        # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
+        # (merges identical mathematical shapes whose weights live in different arena pool sizes)
+        agg: dict[tuple[str, int, int, int, int, int, int, int, int], list[int]] = collections.defaultdict(
+            lambda: [0, 0]
+        )
+        pipe_p01 = 0
+        pipe_short = 0
+        pipe_mms: set[str] = set()
+
+        for dline_no, mm, pc, sc, kind, gx, gy, gz, tx, ty, tz, bufs, cbytes in det_by_pipe[p]:
+            pipe_p01 += pc
+            pipe_short += sc
+            pipe_mms.add(mm)
+            n_dim = 0
+            k_dim = 0
+            if gemv is not None:
+                if kind != "th" or tx != gemv.gemv_nsg * 32 or (gx % tx) != 0:
+                    raise ValueError(
+                        f"Detail line {dline_no}: unexpected hint8_gemv grid/tg {kind}({gx}/{tx}) for NSG={gemv.gemv_nsg}"
+                    )
+                grid_n = (gx // tx) * gemv.bn
+                mc = C2_SHAPE_RE.search(cbytes)
+                mb0 = B0_LEN_RE.search(bufs)
+                mb1 = B1_LEN_RE.search(bufs)
+                if not (mc and mb0 and mb1):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): missing recorded c2:8=[N,K], b0, or b1 in '{bufs}' | '{cbytes}'"
+                    )
+                n_dim, k_dim = int(mc.group(1)), int(mc.group(2))
+                x_bytes = int(mb0.group(1))
+                wq_bytes = int(mb1.group(1))
+                if n_dim != grid_n:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded inline N={n_dim} != grid-derived N={grid_n}"
+                    )
+                if k_dim <= 0 or (k_dim % gemv.b_blk) != 0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): invalid recorded K={k_dim} for B_BLK={gemv.b_blk}"
+                    )
+                xt_bytes = DTYPE_BYTES.get(gemv.xt)
+                if xt_bytes is None:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unknown XT dtype '{gemv.xt}'")
+                raw_x_bytes = gemv.bm * k_dim * xt_bytes
+                bucket_x_bytes = mlx_alloc_bucket(raw_x_bytes)
+                if x_bytes != bucket_x_bytes:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={x_bytes} != mlx_alloc_bucket(BM*K*sizeof(XT))={bucket_x_bytes} "
+                        f"(BM={gemv.bm}, K={k_dim}, sizeof({gemv.xt})={xt_bytes})"
+                    )
+                # For every bucket-aligned BM (including all covered BM in {1, 2, 3, 4}), b0 == BM*K*sizeof(XT) holds strictly.
+                if gemv.bm in (1, 2, 3, 4, 6, 8, 12) and x_bytes != raw_x_bytes:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={x_bytes} != exact BM*K*sizeof(XT)={raw_x_bytes} "
+                        f"(BM={gemv.bm}, K={k_dim}, sizeof({gemv.xt})={xt_bytes})"
+                    )
+                if wq_bytes < n_dim * k_dim:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b1={wq_bytes} < N*K={n_dim * k_dim}"
+                    )
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
+
+        if pipe_p01 != sum_p01 or pipe_short != sum_short:
+            raise ValueError(
+                f"Line {line_no} ({p}): detail counts ({pipe_p01},{pipe_short}) != summary ({sum_p01},{sum_short})"
+            )
+        if pipe_mms != {sum_mm}:
+            raise ValueError(f"Line {line_no} ({p}): detail math_modes {pipe_mms} != summary '{sum_mm}'")
+
+        shapes_sorted = sorted(
+            agg.items(),
+            key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]),
+        )
+        parsed_shapes = tuple(
+            RecordedShape(
+                kind=k[0],
+                gx=k[1],
+                gy=k[2],
+                gz=k[3],
+                tx=k[4],
+                ty=k[5],
+                tz=k[6],
+                p01_cnt=cnts[0],
+                short_cnt=cnts[1],
+                count=cnts[0] + cnts[1],
+                n_dim=k[7],
+                k_dim=k[8],
+            )
+            for k, cnts in shapes_sorted
+        )
+        total_cnt = pipe_p01 + pipe_short
+        remainder = total_cnt - sum(s.count for s in parsed_shapes)
+        if remainder != 0:
+            raise ValueError(f"Line {line_no} ({p}): non-zero shape remainder={remainder}")
+
+        rows.append(
+            DispatchRow(
+                record_line=line_no,
+                pipeline=p,
+                p01_cnt=pipe_p01,
+                short_cnt=pipe_short,
+                base_name=base,
+                templates=tmpl_s,
+                math_mode=sum_mm,
+                family=family,
+                gemv=gemv,
+                shapes=parsed_shapes,
+                shape_count_remainder=remainder,
+                v2_graph=map_v2_graph(base, gemv),
+            )
+        )
+
+    return runs_hdr, expected_unique, rows
+
+
+def parse_recording(detail_path: pathlib.Path, summary_path: pathlib.Path) -> tuple[str, int, list[DispatchRow]]:
+    return parse_recording_texts(
+        detail_path.read_text(encoding="utf-8"),
+        summary_path.read_text(encoding="utf-8"),
+        f"{detail_path}+{summary_path}",
+    )
+
+
+def verify_define_rules_against_v1_texts(
+    zig_src: str,
+    metal_src: str,
+    rows: list[DispatchRow],
+    v1_zig_label: str = "src/w8a8/hint8_gemv.zig",
+    v1_metal_label: str = "src/w8a8/hint8_gemv.metal",
+) -> None:
+    """Non-circular cross-check: derives expected defines strictly from `src/w8a8/hint8_gemv.zig`
+    (format strings + parsed argument order + step/fast tables) and `src/w8a8/hint8_gemv.metal`
+    (`#ifndef` defaults) plus `row.base_name` (NEVER from `row.gemv` fields) and asserts exact equality.
+    """
+    rules = parse_v1_zig_rules_texts(zig_src, metal_src, v1_zig_label, v1_metal_label)
+
+    for r in rows:
+        if r.gemv is None:
+            continue
+        g = r.gemv
+        m_nsg = NSG_BASE_RE.match(r.base_name)
+        if m_nsg:
+            exp_step = rules.nsg_step_multi3 if m_nsg.group(1) is not None else rules.nsg_step_single
+            exp_is_row = 1 if m_nsg.group(2) == "row" else 0
+            exp_nsg = int(m_nsg.group(3))
+            nsg_env = {
+                "step": exp_step,
+                "@intFromBool(is_row)": exp_is_row,
+                "nsg": exp_nsg,
+            }
+            try:
+                nsg_vals = [nsg_env[tok] for tok in rules.nsg_args]
+            except KeyError as exc:
+                raise ValueError(f"Unknown format arg in gemvKernel ({v1_zig_label}): {exc}") from exc
+            exp_defines = rules.nsg_fmt.replace("{d}", "{}").format(*nsg_vals)
+            if (
+                g.hint8_step != exp_step
+                or g.is_row_mode != exp_is_row
+                or g.gemv_nsg != exp_nsg
+                or g.gemv_rpt != rules.nsg_default_rpt
+                or g.gemv_pair != rules.nsg_default_pair
+                or g.gemv_smem_x != rules.nsg_default_smem_x
+                or g.v1_defines != exp_defines
+                or "GEMV_SMEM_X" in g.v1_defines
+            ):
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): nsg spec/define mismatch vs {v1_zig_label}.\n"
+                    f"  got:      {g.v1_defines!r}\n  expected: {exp_defines!r}"
+                )
+        else:
+            m_fast = FAST_BASE_RE.match(r.base_name)
+            if not m_fast:
+                raise ValueError(f"Line {r.record_line}: unknown gemv base_name '{r.base_name}'")
+            exp_is_row = 1 if m_fast.group(1) == "row" else 0
+            fast_mode = int(m_fast.group(2))
+            exp_nsg = rules.fast_nsg_by_mode[fast_mode]
+            exp_rpt = rules.fast_rpt_by_mode[fast_mode]
+            exp_pair = rules.fast_pair_by_mode[fast_mode]
+            exp_smem_x = rules.fast_smem_x_by_mode[fast_mode]
+            fast_env = {
+                "@intFromBool(is_row)": exp_is_row,
+                "nsg_v": exp_nsg,
+                "rpt_v": exp_rpt,
+                "pair_v": exp_pair,
+                "smem_x_v": exp_smem_x,
+            }
+            try:
+                fast_vals = [fast_env[tok] for tok in rules.fast_args]
+            except KeyError as exc:
+                raise ValueError(f"Unknown format arg in gemvFastKernel ({v1_zig_label}): {exc}") from exc
+            exp_defines = rules.fast_fmt.replace("{d}", "{}").format(*fast_vals)
+            if (
+                g.hint8_step != rules.nsg_step_single
+                or g.is_row_mode != exp_is_row
+                or g.gemv_nsg != exp_nsg
+                or g.gemv_rpt != exp_rpt
+                or g.gemv_pair != exp_pair
+                or g.gemv_smem_x != exp_smem_x
+                or g.v1_defines != exp_defines
+            ):
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): fast{fast_mode} spec/define mismatch vs {v1_zig_label}.\n"
+                    f"  got:      pair={g.gemv_pair} smem_x={g.gemv_smem_x} defs={g.v1_defines!r}\n"
+                    f"  expected: pair={exp_pair} smem_x={exp_smem_x} defs={exp_defines!r}"
+                )
+
+
+def verify_define_rules_against_v1_zig(
+    v1_zig_path: pathlib.Path,
+    v1_metal_path: pathlib.Path,
+    rows: list[DispatchRow],
+) -> None:
+    verify_define_rules_against_v1_texts(
+        v1_zig_path.read_text(encoding="utf-8"),
+        v1_metal_path.read_text(encoding="utf-8"),
+        rows,
+        str(v1_zig_path),
+        str(v1_metal_path),
+    )
+
+
+def zig_escape(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
+def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> str:
+    out: list[str] = []
+    out.append("// SPDX-License-Identifier: Apache-2.0")
+    out.append("// AUTO-GENERATED by `scripts/gen_served_dispatch_table.py` from")
+    out.append("// `tests/data/qwen4-served-dispatches-detail.tsv` + `tests/data/qwen4-served-dispatches.tsv`.")
+    out.append("// DO NOT EDIT BY HAND.")
+    out.append("//")
+    out.append(f"// {runs_hdr}")
+    out.append("")
+    out.append(f"pub const RECORDED_ROW_COUNT: usize = {expected_unique};")
+    out.append("pub const GridKind = enum { th, tg };")
+    out.append("pub const Family = enum { hint8_gemv, builtin, other };")
+    out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
+    out.append("")
+    out.append("pub const RecordedShape = struct {")
+    out.append("    kind: GridKind,")
+    out.append("    grid: [3]u32,")
+    out.append("    tg: [3]u32,")
+    out.append("    p01_cnt: u32,")
+    out.append("    short_cnt: u32,")
+    out.append("    count: u32,")
+    out.append("    n_dim: u32,")
+    out.append("    k_dim: u32,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GemvSpec = struct {")
+    out.append("    bm: u32,")
+    out.append("    b_blk: u32,")
+    out.append("    xt: []const u8,")
+    out.append("    ty: []const u8,")
+    out.append("    hint8_step: u32,")
+    out.append("    is_row_mode: u32,")
+    out.append("    gemv_nsg: u32,")
+    out.append("    gemv_rpt: u32,")
+    out.append("    gemv_pair: u32,")
+    out.append("    gemv_smem_x: u32,")
+    out.append("    bn: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const DispatchRow = struct {")
+    out.append("    record_line: u32,")
+    out.append("    pipeline: []const u8,")
+    out.append("    p01_cnt: u32,")
+    out.append("    short_cnt: u32,")
+    out.append("    base_name: []const u8,")
+    out.append("    templates: []const u8,")
+    out.append("    math_mode: MathMode,")
+    out.append("    family: Family,")
+    out.append("    gemv: ?GemvSpec,")
+    out.append("    shapes: []const RecordedShape,")
+    out.append("    shape_count_remainder: u32,")
+    out.append("    v2_graph: ?[]const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const ROWS = [_]DispatchRow{")
+
+    for r in rows:
+        out.append("    .{")
+        out.append(f"        .record_line = {r.record_line},")
+        out.append(f'        .pipeline = "{zig_escape(r.pipeline)}",')
+        out.append(f"        .p01_cnt = {r.p01_cnt},")
+        out.append(f"        .short_cnt = {r.short_cnt},")
+        out.append(f'        .base_name = "{zig_escape(r.base_name)}",')
+        out.append(f'        .templates = "{zig_escape(r.templates)}",')
+        out.append(f"        .math_mode = .{r.math_mode},")
+        out.append(f"        .family = .{r.family},")
+        if r.gemv is None:
+            out.append("        .gemv = null,")
+        else:
+            g = r.gemv
+            out.append("        .gemv = .{")
+            out.append(f"            .bm = {g.bm},")
+            out.append(f"            .b_blk = {g.b_blk},")
+            out.append(f'            .xt = "{zig_escape(g.xt)}",')
+            out.append(f'            .ty = "{zig_escape(g.ty)}",')
+            out.append(f"            .hint8_step = {g.hint8_step},")
+            out.append(f"            .is_row_mode = {g.is_row_mode},")
+            out.append(f"            .gemv_nsg = {g.gemv_nsg},")
+            out.append(f"            .gemv_rpt = {g.gemv_rpt},")
+            out.append(f"            .gemv_pair = {g.gemv_pair},")
+            out.append(f"            .gemv_smem_x = {g.gemv_smem_x},")
+            out.append(f"            .bn = {g.bn},")
+            out.append(f'            .v1_source = "{zig_escape(g.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(g.v1_defines)}",')
+            out.append("        },")
+        out.append("        .shapes = &.{")
+        for s in r.shapes:
+            out.append(
+                f"            .{{ .kind = .{s.kind}, .grid = .{{ {s.gx}, {s.gy}, {s.gz} }}, "
+                f".tg = .{{ {s.tx}, {s.ty}, {s.tz} }}, .p01_cnt = {s.p01_cnt}, "
+                f".short_cnt = {s.short_cnt}, .count = {s.count}, "
+                f".n_dim = {s.n_dim}, .k_dim = {s.k_dim} }},"
+            )
+        out.append("        },")
+        out.append(f"        .shape_count_remainder = {r.shape_count_remainder},")
+        if r.v2_graph is None:
+            out.append("        .v2_graph = null,")
+        else:
+            out.append(f'        .v2_graph = "{zig_escape(r.v2_graph)}",')
+        out.append("    },")
+
+    out.append("};")
+    out.append("")
+    return "\n".join(out)
+
+
+def check_generated_text(expected: str, actual: str) -> None:
+    if actual != expected:
+        exp_lines = expected.splitlines()
+        act_lines = actual.splitlines()
+        for i, (e, a) in enumerate(zip(exp_lines, act_lines), 1):
+            if e != a:
+                raise ValueError(
+                    f"Generated table drift at line {i}:\n  expected: {e}\n  actual:   {a}"
+                )
+        raise ValueError(
+            f"Generated table length mismatch: expected {len(exp_lines)} lines, got {len(act_lines)}"
+        )
+
+
+def run_negative_self_tests(
+    detail_path: pathlib.Path,
+    summary_path: pathlib.Path,
+    v1_zig_path: pathlib.Path,
+    v1_metal_path: pathlib.Path,
+    rows: list[DispatchRow],
+    rendered: str,
+) -> None:
+    zig_src = v1_zig_path.read_text(encoding="utf-8")
+    metal_src = v1_metal_path.read_text(encoding="utf-8")
+
+    # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
+    # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
+    mut_fast3: list[DispatchRow] = []
+    planted_fast3 = False
+    for r in rows:
+        if not planted_fast3 and r.base_name == "tnx_hint8_gemv_blk_fast3" and r.gemv is not None:
+            bad_defs = r.gemv.v1_defines.replace("#define GEMV_PAIR 1\n", "#define GEMV_PAIR 0\n")
+            assert bad_defs != r.gemv.v1_defines
+            bad_gemv = GemvSpec(
+                bm=r.gemv.bm,
+                b_blk=r.gemv.b_blk,
+                xt=r.gemv.xt,
+                ty=r.gemv.ty,
+                hint8_step=r.gemv.hint8_step,
+                is_row_mode=r.gemv.is_row_mode,
+                gemv_nsg=r.gemv.gemv_nsg,
+                gemv_rpt=r.gemv.gemv_rpt,
+                gemv_pair=0,
+                gemv_smem_x=r.gemv.gemv_smem_x,
+                bn=r.gemv.bn,
+                v1_source=r.gemv.v1_source,
+                v1_defines=bad_defs,
+            )
+            mut_fast3.append(
+                DispatchRow(
+                    record_line=r.record_line,
+                    pipeline=r.pipeline,
+                    p01_cnt=r.p01_cnt,
+                    short_cnt=r.short_cnt,
+                    base_name=r.base_name,
+                    templates=r.templates,
+                    math_mode=r.math_mode,
+                    family=r.family,
+                    gemv=bad_gemv,
+                    shapes=r.shapes,
+                    shape_count_remainder=r.shape_count_remainder,
+                    v2_graph=r.v2_graph,
+                )
+            )
+            planted_fast3 = True
+        else:
+            mut_fast3.append(r)
+    assert planted_fast3, "expected at least one tnx_hint8_gemv_blk_fast3 row"
+    try:
+        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_fast3)
+    except ValueError as exc:
+        print(f"[self-test] PASS fast3 pair=0 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: fast3 pair=0 mutant was NOT caught!")
+
+    # Negative test 1b (non-circular): inject GEMV_SMEM_X=1 onto nsg4 in BOTH field and string.
+    mut_nsg4: list[DispatchRow] = []
+    planted_nsg4 = False
+    for r in rows:
+        if not planted_nsg4 and r.base_name == "tnx_hint8_gemv_blk_nsg4" and r.gemv is not None:
+            bad_gemv = GemvSpec(
+                bm=r.gemv.bm,
+                b_blk=r.gemv.b_blk,
+                xt=r.gemv.xt,
+                ty=r.gemv.ty,
+                hint8_step=r.gemv.hint8_step,
+                is_row_mode=r.gemv.is_row_mode,
+                gemv_nsg=r.gemv.gemv_nsg,
+                gemv_rpt=r.gemv.gemv_rpt,
+                gemv_pair=r.gemv.gemv_pair,
+                gemv_smem_x=1,
+                bn=r.gemv.bn,
+                v1_source=r.gemv.v1_source,
+                v1_defines=r.gemv.v1_defines + "#define GEMV_SMEM_X 1\n",
+            )
+            mut_nsg4.append(
+                DispatchRow(
+                    record_line=r.record_line,
+                    pipeline=r.pipeline,
+                    p01_cnt=r.p01_cnt,
+                    short_cnt=r.short_cnt,
+                    base_name=r.base_name,
+                    templates=r.templates,
+                    math_mode=r.math_mode,
+                    family=r.family,
+                    gemv=bad_gemv,
+                    shapes=r.shapes,
+                    shape_count_remainder=r.shape_count_remainder,
+                    v2_graph=r.v2_graph,
+                )
+            )
+            planted_nsg4 = True
+        else:
+            mut_nsg4.append(r)
+    assert planted_nsg4, "expected at least one tnx_hint8_gemv_blk_nsg4 row"
+    try:
+        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_nsg4)
+    except ValueError as exc:
+        print(f"[self-test] PASS nsg4 SMEM_X=1 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: nsg4 SMEM_X=1 mutant was NOT caught!")
+
+    # Negative test 1c (non-circular): swap format argument order in v1 hint8_gemv.zig source!
+    mut_zig_swap = zig_src.replace("pair_v, smem_x_v", "smem_x_v, pair_v", 1)
+    assert mut_zig_swap != zig_src
+    try:
+        verify_define_rules_against_v1_texts(mut_zig_swap, metal_src, rows, "<swapped-arg-order-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS swapped v1 zig fmt-arg-order mutant caught: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: swapped v1 zig fmt-arg-order mutant was NOT caught!")
+
+    # Negative test 2a (pre-parse): drop one detail line BEFORE parsing!
+    det_text = detail_path.read_text(encoding="utf-8")
+    det_lines = det_text.splitlines()
+    sum_text = summary_path.read_text(encoding="utf-8")
+    drop_idx = next(i for i, ln in enumerate(det_lines) if i >= 2 and "hint8_gemv_blk_nsg4_4" in ln)
+    dropped_det = "\n".join(det_lines[:drop_idx] + det_lines[drop_idx + 1 :]) + "\n"
+    try:
+        parse_recording_texts(dropped_det, sum_text, "<dropped-detail-mutant>")
+    except ValueError as exc:
+        print(f"[self-test] PASS pre-parse dropped-detail mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse dropped-detail mutant was NOT caught!")
+
+    # Negative test 2b (pre-parse): drop one summary row BEFORE parsing!
+    sum_lines = sum_text.splitlines()
+    s_drop_idx = next(i for i, ln in enumerate(sum_lines) if i >= 3 and "tnx_hint8_gemv_blk_nsg4" in ln)
+    dropped_sum = "\n".join(sum_lines[:s_drop_idx] + sum_lines[s_drop_idx + 1 :]) + "\n"
+    try:
+        parse_recording_texts(det_text, dropped_sum, "<dropped-summary-mutant>")
+    except ValueError as exc:
+        print(f"[self-test] PASS pre-parse dropped-summary mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse dropped-summary mutant was NOT caught!")
+
+    # Negative test 2c (pre-parse K mutant): edit c2:8 K in the raw detail text BEFORE parsing
+    # on BOTH an exact-b0 row (BM=4) and a bucket-padded row (BM=5)!
+    for label, pipe_sub, old_c2, new_c2 in (
+        ("BM=4 exact-b0", "hint8_gemv_blk_nsg4_4_256_", "c2:8=[2048,4096]", "c2:8=[2048,2048]"),
+        ("BM=5 bucket-b0", "hint8_gemv_blk_nsg4_5_256_", "c2:8=[2048,4096]", "c2:8=[2048,2048]"),
+    ):
+        k_mut_lines = list(det_lines)
+        k_idx = next(i for i, ln in enumerate(k_mut_lines) if i >= 2 and pipe_sub in ln and old_c2 in ln)
+        k_mut_lines[k_idx] = k_mut_lines[k_idx].replace(old_c2, new_c2, 1)
+        try:
+            parse_recording_texts("\n".join(k_mut_lines) + "\n", sum_text, f"<pre-parse-K-mutant-{label}>")
+        except ValueError as exc:
+            print(f"[self-test] PASS pre-parse c2:8 K mutant ({label}) caught by b0 check: {exc.args[0]}")
+        else:
+            raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")
+
+    # Negative test 2d: verify rendered table diff catches drift.
+    mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
+    assert mut_rendered != rendered
+    try:
+        check_generated_text(rendered, mut_rendered)
+    except ValueError as exc:
+        print(f"[self-test] PASS rendered table drift check caught: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: rendered table drift check was NOT caught!")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--detail",
+        type=pathlib.Path,
+        default=pathlib.Path("tests/data/qwen4-served-dispatches-detail.tsv"),
+        help="Input recorded served dispatch detail TSV (all untruncated signatures)",
+    )
+    ap.add_argument(
+        "--tsv",
+        type=pathlib.Path,
+        default=pathlib.Path("tests/data/qwen4-served-dispatches.tsv"),
+        help="Input recorded served dispatch summary TSV (pipeline metadata)",
+    )
+    ap.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=pathlib.Path("tests/generated_served_dispatch_table.zig"),
+        help="Output generated Zig table path",
+    )
+    ap.add_argument(
+        "--v1-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/w8a8/hint8_gemv.zig"),
+        help="Verbatim v1 host dispatch source for define rule cross-check",
+    )
+    ap.add_argument(
+        "--v1-metal",
+        type=pathlib.Path,
+        default=pathlib.Path("src/w8a8/hint8_gemv.metal"),
+        help="Verbatim v1 Metal shader source for #ifndef default cross-check",
+    )
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="Check that --out matches freshly generated output without writing",
+    )
+    ap.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run non-circular negative self-tests",
+    )
+    args = ap.parse_args()
+
+    runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv)
+    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, rows)
+    rendered = render_zig(runs_hdr, expected_unique, rows)
+
+    if args.self_test:
+        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, rows, rendered)
+
+    if args.check:
+        if not args.out.exists():
+            raise SystemExit(f"FAIL: missing generated table {args.out}")
+        actual = args.out.read_text(encoding="utf-8")
+        check_generated_text(rendered, actual)
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+
+    gemv_rows = [r for r in rows if r.family == "hint8_gemv"]
+    covered_all = [r for r in rows if r.v2_graph is not None]
+    covered_gemv = [r for r in gemv_rows if r.v2_graph is not None]
+    rem_all = sum(r.shape_count_remainder for r in rows)
+    mode = "CHECK PASS" if args.check else "GENERATED"
+    print(
+        f"[gen_served_dispatch_table] {mode}: rows={len(rows)} covered={len(covered_all)} "
+        f"uncovered={len(rows) - len(covered_all)} | "
+        f"hint8_gemv={len(gemv_rows)} covered={len(covered_gemv)} "
+        f"uncovered={len(gemv_rows) - len(covered_gemv)} total_rem={rem_all}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

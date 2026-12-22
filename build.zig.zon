@@ -4,23 +4,32 @@
     // the high 32 bits are crc32("turbonax"), as `zig build` checks; the low 32 the package's random id
     .fingerprint = 0x554495ffc4557fd5,
     .minimum_zig_version = "0.17.1",
-    // what a fetched package carries: the module (src, its .metal files included), the license and notices, the README
+    // what a fetched package carries: the module (src, its .metal files included), v2 composable groups, tools, tests
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "groups",
+        "scripts",
+        "tools",
+        "tests",
         "LICENSE",
         "LICENSE-MIT",
         "NOTICE",
         "README.md",
     },
     .dependencies = .{
-        // The mlx-serve plugin kit the GPU suite builds over (build.zig `suite`): `zig build kit` at mlx-serve fork
-        // commit 9ad54445c. Lazy: only `-Dsuite` fetches it.
+        // The mlx-serve plugin kit the v1 GPU suite builds over (build.zig `suite`): lazy, only `-Dsuite` fetches it.
         .mlx_serve_kit = .{
             .url = "https://github.com/davidtai/mlx-serve/releases/download/kit-tnx-9ad54445/mlx-serve-plugin-kit-26.11.4.tar.gz",
             .hash = "mlx_serve_kit-26.11.4-AfHnuhFQZwBZuqwA7Ukv7A7C0_44VIYo-YL6wRuS-gXU",
             .lazy = true,
+        },
+        // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
+        // (exact commit matching the served Qwen4 dispatch recording).
+        .quicksilver = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
         },
     },
 }
