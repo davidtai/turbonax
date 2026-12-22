@@ -260,6 +260,19 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
+    const hook_audit_test = b.addTest(.{
+        .name = "turbonax-composable-hook-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/composable_hook_audit.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+        .filters = filters,
+    });
+    const run_hook_audit = b.addRunArtifact(hook_audit_test);
+    run_hook_audit.setCwd(b.path("."));
+    test_step.dependOn(&run_hook_audit.step);
+
     // Metal 4.0 AIR zero-overhead proof tool (dag == direct + mutant caught).
     const air_check_unit_tests = b.addTest(.{
         .name = "turbonax-air-check-test",

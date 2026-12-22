@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Generic Metal 4.0 NAX Fast 8-bit Q/K prefill attention policy hook + per-tile Q / mean-smoothed K quantizers.
 // `NaxAttnInt8Dk256Wn2Policy` plugs directly into `qs_cores::NaxPrefillAttnCore` (zero duplicated softmax/PV loop).
+// `NaxAttnQ8QuantCore` composes `Binding::eval_in` (`NaxAttnQ8QuantLoader`) and `Binding::eval_store` (`NaxAttnQ8QuantStore`).
 
 #ifndef QS_ATTN_NAX_Q8_QKH_HPP
 #define QS_ATTN_NAX_Q8_QKH_HPP
@@ -63,17 +64,17 @@ struct NaxAttnQ8QuantCore {
         const uint n_tiles = (L + tile_rows - 1u) / tile_rows;
         if (tile >= n_tiles) return;
 
-        const device bfloat* src = reinterpret_cast<const device bfloat*>(b.qs__op_src);
-        device int8_t* q_out = reinterpret_cast<device int8_t*>(b.qs__op_q_out);
         device float* s_out = reinterpret_cast<device float*>(b.qs__op_s_out);
 
         const uint64_t head_base = (uint64_t(batch) * uint64_t(H) + uint64_t(h)) * uint64_t(L) * 256ull;
+        typename Binding::Coord coord{};
 
         float mean_d = 0.0f;
         if (p.qs__op_subtract_mean != 0u) {
             float acc = 0.0f;
             for (uint t = 0u; t < L; ++t) {
-                acc += float(src[head_base + uint64_t(t) * 256ull + uint64_t(d)]);
+                coord.col_idx = (qs_u32)(head_base + uint64_t(t) * 256ull + uint64_t(d));
+                acc += qs_bf16_to_f32(Binding::eval_in(b, p, coord));
             }
             mean_d = acc / float(L);
         }
@@ -83,7 +84,8 @@ struct NaxAttnQ8QuantCore {
 
         float local_amax = 0.0f;
         for (uint r = r_beg; r < r_end; ++r) {
-            const float val = float(src[head_base + uint64_t(r) * 256ull + uint64_t(d)]) - mean_d;
+            coord.col_idx = (qs_u32)(head_base + uint64_t(r) * 256ull + uint64_t(d));
+            const float val = qs_bf16_to_f32(Binding::eval_in(b, p, coord)) - mean_d;
             local_amax = metal::max(local_amax, metal::abs(val));
         }
 
@@ -101,9 +103,10 @@ struct NaxAttnQ8QuantCore {
             s_out[(uint64_t(batch) * uint64_t(H) + uint64_t(h)) * uint64_t(n_tiles) + uint64_t(tile)] = scale;
         }
         for (uint r = r_beg; r < r_end; ++r) {
-            const float val = float(src[head_base + uint64_t(r) * 256ull + uint64_t(d)]) - mean_d;
+            coord.col_idx = (qs_u32)(head_base + uint64_t(r) * 256ull + uint64_t(d));
+            const float val = qs_bf16_to_f32(Binding::eval_in(b, p, coord)) - mean_d;
             const int qi = metal::clamp(int(metal::rint(val * inv_scale)), -127, 127);
-            q_out[head_base + uint64_t(r) * 256ull + uint64_t(d)] = int8_t(qi);
+            (void)Binding::eval_store(int8_t(qi), b, p, coord);
         }
 #else
         (void)b;

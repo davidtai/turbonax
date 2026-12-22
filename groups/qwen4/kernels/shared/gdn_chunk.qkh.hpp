@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Precision-independent Qwen4 Gated Delta Net (GDN) chunkwise recurrent state update core.
-// Computes the exact GDN state recurrence over `t = 0..seq_len-1` per `(b, hv)` head:
-//   S <- exp(g[b, t, hv]) * S
-//   v_pred = k[b, t, hk]^T @ S
-//   delta = beta[b, t, hv] * (v[b, t, hv] - v_pred)
-//   S <- S + k[b, t, hk] outer delta
-//   y[b, t, hv] = q[b, t, hk]^T @ S
-// Holds each output column's full `S[:, j]` slice in registers across all `seq_len` steps,
-// reading and writing `state_io [B, HV, DK, DV]` once per launch (zero intermediate DRAM traffic).
+// Composes `Binding::eval_in` (`GdnChunkLoader`) and `Binding::store_t` (`GdnChunkStateStore`)
+// with zero direct reads/writes of hooked operands inside the core.
 
 #ifndef QS_QWEN4_SHARED_GDN_CHUNK_QKH_HPP
 #define QS_QWEN4_SHARED_GDN_CHUNK_QKH_HPP
@@ -25,10 +19,27 @@ struct GdnChunkStateStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_state_io[ctx.col_idx] = v;
-        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
+
+#if defined(__METAL_VERSION__)
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_state(QS_CONST_REF(Bindings) b, size_t off) {
+        return reinterpret_cast<const device float*>(b.qs__op_state_io)[off];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_state(QS_CONST_REF(Bindings) b, size_t off, float v) {
+        reinterpret_cast<device float*>(b.qs__op_state_io)[off] = v;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_y(QS_CONST_REF(Bindings) b, size_t off, float v) {
+        reinterpret_cast<device bfloat*>(b.qs__op_y_out)[off] = bfloat(v);
+    }
+#endif
 };
 
 } // namespace qs_hooks
@@ -46,6 +57,8 @@ struct GdnChunkInplaceCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
+        typedef typename Binding::store_t Store;
+
         const uint lane = QS_HW_LANE_ID();
         const uint sg = QS_HW_WARP_ID();
         const uint j = qs_tgid3.x * 4u + sg;
@@ -65,24 +78,22 @@ struct GdnChunkInplaceCore {
         const uint d_per_lane = dk / 32u;
         if (d_per_lane == 0u || d_per_lane > 8u) return;
 
-        const device bfloat* q_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_q_in);
         const device bfloat* k_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_k_in);
         const device bfloat* v_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_v_in);
         const device float* g_ptr = reinterpret_cast<const device float*>(b.qs__op_g_in);
         const device float* beta_ptr = reinterpret_cast<const device float*>(b.qs__op_beta_in);
-        device float* state_ptr = reinterpret_cast<device float*>(b.qs__op_state_io);
-        device bfloat* y_ptr = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
 
         const size_t state_head_base = (size_t(batch) * size_t(hv) + size_t(hv_idx)) * size_t(dk) * size_t(dv);
         float s_reg[8];
         for (uint r = 0u; r < d_per_lane; ++r) {
             const uint i = lane * d_per_lane + r;
-            s_reg[r] = state_ptr[state_head_base + size_t(i) * size_t(dv) + size_t(j)];
+            s_reg[r] = Store::load_state(b, state_head_base + size_t(i) * size_t(dv) + size_t(j));
         }
 
         const size_t qk_batch_base = size_t(batch) * size_t(seq_len) * size_t(hk) * size_t(dk);
         const size_t v_batch_base = size_t(batch) * size_t(seq_len) * size_t(hv) * size_t(dv);
         const size_t gb_batch_base = size_t(batch) * size_t(seq_len) * size_t(hv);
+        typename Binding::Coord coord{};
 
         for (uint t = 0u; t < seq_len; ++t) {
             const size_t gb_off = gb_batch_base + size_t(t) * size_t(hv) + size_t(hv_idx);
@@ -98,7 +109,8 @@ struct GdnChunkInplaceCore {
             for (uint r = 0u; r < d_per_lane; ++r) {
                 const float sv = s_reg[r] * decay;
                 const float kv = float(k_ptr[qk_off + r]);
-                const float qv = float(q_ptr[qk_off + r]);
+                coord.col_idx = (qs_u32)(qk_off + size_t(r));
+                const float qv = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
                 s_reg[r] = sv;
                 k_reg[r] = kv;
                 q_reg[r] = qv;
@@ -117,13 +129,13 @@ struct GdnChunkInplaceCore {
             }
             y_acc = metal::simd_sum(y_acc);
             if (lane == 0u) {
-                y_ptr[v_off] = bfloat(y_acc);
+                Store::store_y(b, v_off, y_acc);
             }
         }
 
         for (uint r = 0u; r < d_per_lane; ++r) {
             const uint i = lane * d_per_lane + r;
-            state_ptr[state_head_base + size_t(i) * size_t(dv) + size_t(j)] = s_reg[r];
+            Store::store_state(b, state_head_base + size_t(i) * size_t(dv) + size_t(j), s_reg[r]);
         }
 #else
         (void)b;

@@ -132,10 +132,13 @@ struct SparseBlockScoreCore {
         const uint is_causal = p.qs__op_is_causal;
         if (blk >= nb || s >= s_len) return;
 
-        device float* scores = reinterpret_cast<device float*>(b.qs__op_scores);
         const uint q_pos = q_offset + s;
         if (is_causal != 0u && (blk * blk_size + blk_size - 1u) > q_pos) {
-            if (lane == 0u) scores[size_t(s) * size_t(nb) + size_t(blk)] = -INFINITY;
+            if (lane == 0u) {
+                typename Binding::Coord coord{};
+                coord.col_idx = (qs_u32)(size_t(s) * size_t(nb) + size_t(blk));
+                (void)Binding::eval_store(-INFINITY, b, p, coord);
+            }
             return;
         }
 
@@ -175,7 +178,9 @@ struct SparseBlockScoreCore {
             }
         }
         if (lane == 0u) {
-            scores[size_t(s) * size_t(nb) + size_t(blk)] = total;
+            typename Binding::Coord coord{};
+            coord.col_idx = (qs_u32)(size_t(s) * size_t(nb) + size_t(blk));
+            (void)Binding::eval_store(total, b, p, coord);
         }
 #else
         (void)b;
@@ -208,8 +213,18 @@ struct SparseSelectTopKCore {
         const uint ktop = p.qs__op_ktop;
         if (row >= n_rows) return;
 
-        const device float* sc = reinterpret_cast<const device float*>(b.qs__op_scores) + size_t(row) * size_t(nb);
-        device int* outp = reinterpret_cast<device int*>(b.qs__op_ids) + size_t(row) * size_t(ktop);
+        const size_t sc_row_off = size_t(row) * size_t(nb);
+        const size_t out_row_off = size_t(row) * size_t(ktop);
+        auto load_score = [&](uint idx) -> float {
+            typename Binding::Coord coord{};
+            coord.col_idx = (qs_u32)(sc_row_off + size_t(idx));
+            return Binding::eval_in(b, p, coord);
+        };
+        auto store_id = [&](uint pos, int val) {
+            typename Binding::Coord coord{};
+            coord.col_idx = (qs_u32)(out_row_off + size_t(pos));
+            (void)Binding::eval_store((qs_i32)val, b, p, coord);
+        };
 
         threadgroup atomic_uint* hist = reinterpret_cast<threadgroup atomic_uint*>(smem);
         threadgroup uint* sg_sums = reinterpret_cast<threadgroup uint*>(smem + 1024u);
@@ -219,7 +234,7 @@ struct SparseSelectTopKCore {
         // Count finite (> -INFINITY) entries first.
         uint valid_local = 0u;
         for (uint i = tid; i < nb; i += TGN) {
-            if (sc[i] > -INFINITY) valid_local += 1u;
+            if (load_score(i) > -INFINITY) valid_local += 1u;
         }
         uint wv = metal::simd_sum(valid_local);
         if (lane == 0u) sg_sums[sg] = wv;
@@ -231,7 +246,7 @@ struct SparseSelectTopKCore {
             uint run_cnt = 0u;
             for (uint base = 0u; base < nb; base += TGN) {
                 const uint i = base + tid;
-                const uint ok = (i < nb && sc[i] > -INFINITY) ? 1u : 0u;
+                const uint ok = (i < nb && load_score(i) > -INFINITY) ? 1u : 0u;
                 const uint pg = metal::simd_prefix_exclusive_sum(ok);
                 const uint sgg = metal::simd_sum(ok);
                 if (lane == 0u) sg_sums[sg] = sgg;
@@ -241,12 +256,12 @@ struct SparseSelectTopKCore {
                 const uint off_g = metal::simd_shuffle(pa, ushort(sg));
                 const uint tot_g = metal::simd_sum(a);
                 if (ok != 0u && (run_cnt + off_g + pg) < ktop) {
-                    outp[run_cnt + off_g + pg] = int(i);
+                    store_id(run_cnt + off_g + pg, int(i));
                 }
                 run_cnt += tot_g;
                 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             }
-            for (uint i = run_cnt + tid; i < ktop; i += TGN) outp[i] = -1;
+            for (uint i = run_cnt + tid; i < ktop; i += TGN) store_id(i, -1);
             return;
         }
 
@@ -259,7 +274,7 @@ struct SparseSelectTopKCore {
             atomic_store_explicit(&hist[tid], 0u, metal::memory_order_relaxed);
             threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             for (uint i = tid; i < nb; i += TGN) {
-                const float v = sc[i];
+                const float v = load_score(i);
                 if (v <= -INFINITY) continue;
                 const uint key = qs_qsa_detail::float_to_order_u32(v);
                 if ((key & prefix_mask) == prefix) {
@@ -297,10 +312,13 @@ struct SparseSelectTopKCore {
             const uint i = base + tid;
             uint is_gt = 0u;
             uint is_eq = 0u;
-            if (i < nb && sc[i] > -INFINITY) {
-                const uint key = qs_qsa_detail::float_to_order_u32(sc[i]);
-                if (key > thresh) is_gt = 1u;
-                else if (key == thresh) is_eq = 1u;
+            if (i < nb) {
+                const float sv = load_score(i);
+                if (sv > -INFINITY) {
+                    const uint key = qs_qsa_detail::float_to_order_u32(sv);
+                    if (key > thresh) is_gt = 1u;
+                    else if (key == thresh) is_eq = 1u;
+                }
             }
             const uint pgt = metal::simd_prefix_exclusive_sum(is_gt);
             const uint peq = metal::simd_prefix_exclusive_sum(is_eq);
@@ -323,10 +341,10 @@ struct SparseSelectTopKCore {
             const uint eq_rank = run_eq + off_eq + peq;
             if (is_gt != 0u) {
                 const uint pos = run_gt + off_gt + pgt;
-                if (pos < ktop) outp[pos] = int(i);
+                if (pos < ktop) store_id(pos, int(i));
             } else if (is_eq != 0u && eq_rank < need_eq) {
                 const uint pos = (ktop - need_eq) + eq_rank;
-                if (pos < ktop) outp[pos] = int(i);
+                if (pos < ktop) store_id(pos, int(i));
             }
             run_gt += tot_gt;
             run_eq += tot_eq;
@@ -372,17 +390,17 @@ struct SparseGatherSdpaPrefillCore {
         const uint q_pos = q_offset + s;
         const uint d_per_lane = d_head / 32u;
 
-        const device bfloat* Q = reinterpret_cast<const device bfloat*>(b.qs__op_q);
         const device bfloat* K = reinterpret_cast<const device bfloat*>(b.qs__op_k);
         const device bfloat* V = reinterpret_cast<const device bfloat*>(b.qs__op_v);
         const device int* blk_ids = reinterpret_cast<const device int*>(b.qs__op_blk_ids);
-        device bfloat* OUT = reinterpret_cast<device bfloat*>(b.qs__op_out);
 
         float q_reg[8];
         float o_reg[8];
         const size_t q_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
+        typename Binding::Coord coord{};
         for (uint i = 0u; i < d_per_lane; ++i) {
-            q_reg[i] = float(Q[q_row + i]);
+            coord.col_idx = (qs_u32)(q_row + i);
+            q_reg[i] = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
             o_reg[i] = 0.0f;
         }
         float m = -INFINITY;
@@ -429,7 +447,8 @@ struct SparseGatherSdpaPrefillCore {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         const size_t o_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
         for (uint i = 0u; i < d_per_lane; ++i) {
-            OUT[o_row + i] = bfloat(o_reg[i] * inv_l);
+            coord.col_idx = (qs_u32)(o_row + i);
+            (void)Binding::eval_store(qs_f32_to_bf16_rne(o_reg[i] * inv_l), b, p, coord);
         }
 #else
         (void)b;
@@ -471,18 +490,18 @@ struct SparseGatherSdpaDecodePartialCore {
         const uint q_pos = q_offset + s;
         const uint d_per_lane = d_head / 32u;
 
-        const device bfloat* Q = reinterpret_cast<const device bfloat*>(b.qs__op_q);
         const device bfloat* K = reinterpret_cast<const device bfloat*>(b.qs__op_k);
         const device bfloat* V = reinterpret_cast<const device bfloat*>(b.qs__op_v);
         const device int* blk_ids = reinterpret_cast<const device int*>(b.qs__op_blk_ids);
-        device float* pacc = reinterpret_cast<device float*>(b.qs__op_pacc);
         device float* pml = reinterpret_cast<device float*>(b.qs__op_pml);
 
         float q_reg[8];
         float o_reg[8];
         const size_t q_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
+        typename Binding::Coord coord{};
         for (uint i = 0u; i < d_per_lane; ++i) {
-            q_reg[i] = float(Q[q_row + i]);
+            coord.col_idx = (qs_u32)(q_row + i);
+            q_reg[i] = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
             o_reg[i] = 0.0f;
         }
         float m = -INFINITY;
@@ -524,7 +543,8 @@ struct SparseGatherSdpaDecodePartialCore {
 
         const size_t prow = (size_t(s) * size_t(hq_cnt) + size_t(hq)) * size_t(n_splits) + size_t(sp);
         for (uint i = 0u; i < d_per_lane; ++i) {
-            pacc[prow * size_t(d_head) + size_t(lane) * size_t(d_per_lane) + i] = o_reg[i];
+            coord.col_idx = (qs_u32)(prow * size_t(d_head) + size_t(lane) * size_t(d_per_lane) + i);
+            (void)Binding::eval_store(o_reg[i], b, p, coord);
         }
         if (lane == 0u) {
             pml[prow * 2u + 0u] = m;
@@ -558,9 +578,8 @@ struct SparseGatherSdpaDecodeMergeCore {
         if (s >= s_len || hq >= hq_cnt) return;
 
         const uint d_per_lane = d_head / 32u;
-        const device float* pacc = reinterpret_cast<const device float*>(b.qs__op_pacc);
         const device float* pml = reinterpret_cast<const device float*>(b.qs__op_pml);
-        device bfloat* OUT = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        typename Binding::Coord coord{};
 
         float m = -INFINITY;
         float l = 0.0f;
@@ -579,14 +598,16 @@ struct SparseGatherSdpaDecodeMergeCore {
             l = l * e1 + lc * e2;
             const size_t poff = prow * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
             for (uint i = 0u; i < d_per_lane; ++i) {
-                o_reg[i] = o_reg[i] * e1 + pacc[poff + i] * e2;
+                coord.col_idx = (qs_u32)(poff + i);
+                o_reg[i] = o_reg[i] * e1 + Binding::eval_in(b, p, coord) * e2;
             }
             m = nm;
         }
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         const size_t o_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
         for (uint i = 0u; i < d_per_lane; ++i) {
-            OUT[o_row + i] = bfloat(o_reg[i] * inv_l);
+            coord.col_idx = (qs_u32)(o_row + i);
+            (void)Binding::eval_store(qs_f32_to_bf16_rne(o_reg[i] * inv_l), b, p, coord);
         }
 #else
         (void)b;

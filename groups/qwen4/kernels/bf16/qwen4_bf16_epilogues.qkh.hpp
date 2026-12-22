@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // BF16 Qwen4 composable post-matmul / RMSNorm / LM-head / GDN-gate epilogue hooks & cores:
 //   - `qs_hooks::NaxBf16RmsNormResidualStore`: swappable cooperative-tensor `.store` hook
-//     compatible with `NaxBf16MatmulCore` (adds residual + optional softcap/scale before BF16 store).
-//   - `qs_cores::Qwen4Bf16RmsNormResidualCore`: standalone fused Residual-Add + RMSNorm + BF16 store.
-//   - `qs_cores::Qwen4Bf16GdnNormGateCore`: standalone BF16 per-head RMSNorm * norm_w * sigmoid(z).
+//     compatible with `NaxBf16MatmulCore` AND standalone `Qwen4Bf16RmsNormResidualCore`.
+//   - `qs_cores::Qwen4Bf16RmsNormResidualCore`: composable Residual-Add + RMSNorm via
+//     `Binding::eval_in` and `Binding::store_t`.
+//   - `qs_cores::Qwen4Bf16GdnNormGateCore`: composable BF16 per-head RMSNorm * norm_w * sigmoid(z)
+//     via `Binding::eval_in` and `Binding::eval_store`.
 
 #ifndef QS_QWEN4_BF16_EPILOGUES_QKH_HPP
 #define QS_QWEN4_BF16_EPILOGUES_QKH_HPP
@@ -28,6 +30,35 @@ struct NaxBf16RmsNormResidualStore {
         ctx.qs__op_res_out[ctx.col_idx] = qs_f32_to_bf16_rne(v + res);
         return out;
     }
+
+#if defined(__METAL_VERSION__)
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float add_and_store_residual(
+        QS_CONST_REF(Bindings) b,
+        size_t off,
+        float x_val
+    ) {
+        const device bfloat* res_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_residual_in);
+        device bfloat* res_out_ptr = reinterpret_cast<device bfloat*>(b.qs__op_res_out);
+        const bfloat sum_bf = bfloat(x_val + float(res_ptr[off]));
+        res_out_ptr[off] = sum_bf;
+        return float(sum_bf);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_normed(
+        QS_CONST_REF(Bindings) b,
+        size_t off,
+        uint col,
+        float inv_rms
+    ) {
+        const device bfloat* norm_w = reinterpret_cast<const device bfloat*>(b.qs__op_norm_w);
+        const device bfloat* res_out_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_res_out);
+        device bfloat* norm_out_ptr = reinterpret_cast<device bfloat*>(b.qs__op_norm_out);
+        const float sf = float(res_out_ptr[off]);
+        norm_out_ptr[off] = bfloat(sf * inv_rms * float(norm_w[col]));
+    }
+#endif
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
@@ -85,7 +116,7 @@ struct Qwen4Bf16GdnLoader {
 struct Qwen4Bf16GdnStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -95,8 +126,8 @@ struct Qwen4Bf16GdnStore {
 
 namespace qs_cores {
 
-// Fused BF16 Residual-Add + RMSNorm core:
-//   res_out[m, d]  = bf16(float(x_in[m, d]) + float(residual_in[m, d]))
+// Composable BF16 Residual-Add + RMSNorm core:
+//   res_out[m, d]  = bf16(float(Binding::eval_in(m, d)) + float(residual_in[m, d]))
 //   inv_rms[m]     = rsqrt(mean_d(float(res_out[m, d])^2) + eps)
 //   norm_out[m, d] = bf16(float(res_out[m, d]) * inv_rms[m] * float(norm_w[d]))
 // Grid: (m_rows, 1, 1), TG: (256, 1, 1) — 8 simdgroups per row.
@@ -109,6 +140,7 @@ struct Qwen4Bf16RmsNormResidualCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
+        typedef typename Binding::store_t Store;
         constexpr uint NSG = 8u;
         constexpr uint TGN = NSG * 32u;
 
@@ -122,21 +154,17 @@ struct Qwen4Bf16RmsNormResidualCore {
         const float eps = p.qs__op_eps;
         if (m >= m_rows || d_dim == 0u) return;
 
-        const device bfloat* x_in = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
-        const device bfloat* residual_in = reinterpret_cast<const device bfloat*>(b.qs__op_residual_in);
-        const device bfloat* norm_w = reinterpret_cast<const device bfloat*>(b.qs__op_norm_w);
-        device bfloat* res_out = reinterpret_cast<device bfloat*>(b.qs__op_res_out);
-        device bfloat* norm_out = reinterpret_cast<device bfloat*>(b.qs__op_norm_out);
-
         threadgroup float* sg_red = reinterpret_cast<threadgroup float*>(smem);
         threadgroup float* shared_inv_rms = reinterpret_cast<threadgroup float*>(smem + 32u);
 
         const size_t row_off = size_t(m) * size_t(d_dim);
+        typename Binding::Coord coord{};
         float sum_sq = 0.0f;
         for (uint d = tid; d < d_dim; d += TGN) {
-            const bfloat sum_bf = bfloat(float(x_in[row_off + d]) + float(residual_in[row_off + d]));
-            res_out[row_off + d] = sum_bf;
-            const float sf = float(sum_bf);
+            const size_t off = row_off + size_t(d);
+            coord.col_idx = (qs_u32)off;
+            const float xv = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
+            const float sf = Store::add_and_store_residual(b, off, xv);
             sum_sq = metal::fma(sf, sf, sum_sq);
         }
         sum_sq = metal::simd_sum(sum_sq);
@@ -151,8 +179,7 @@ struct Qwen4Bf16RmsNormResidualCore {
 
         const float inv_rms = *shared_inv_rms;
         for (uint d = tid; d < d_dim; d += TGN) {
-            const float sf = float(res_out[row_off + d]);
-            norm_out[row_off + d] = bfloat(sf * inv_rms * float(norm_w[d]));
+            Store::store_normed(b, row_off + size_t(d), d, inv_rms);
         }
 #else
         (void)b;
@@ -162,9 +189,9 @@ struct Qwen4Bf16RmsNormResidualCore {
     }
 };
 
-// BF16 Qwen4 GDN per-head RMSNorm + sigmoid gate epilogue:
-//   inv_rms[m, h] = rsqrt(mean_d(float(y_in[m, h, d])^2) + eps)
-//   y_out[m, h, d] = bf16((float(y_in[m, h, d]) * inv_rms[m, h] * float(norm_w[d])) * sigmoid(float(z_in[m, h, d])))
+// Composable BF16 Qwen4 GDN per-head RMSNorm + sigmoid gate epilogue:
+//   inv_rms[m, h] = rsqrt(mean_d(float(Binding::eval_in(m, h, d))^2) + eps)
+//   Binding::eval_store((yv * inv_rms * nw) * sigmoid(zv))
 // Grid: (hv, m_rows, 1), TG: (32, 1, 1) — 1 simdgroup per (token, head).
 struct Qwen4Bf16GdnNormGateCore {
     template <typename Binding, typename Bindings, typename Params>
@@ -184,26 +211,27 @@ struct Qwen4Bf16GdnNormGateCore {
         const float eps = p.qs__op_eps;
         if (m >= m_rows || h >= hv || head_dim == 0u) return;
 
-        const device bfloat* y_in = reinterpret_cast<const device bfloat*>(b.qs__op_y_in);
         const device bfloat* z_in = reinterpret_cast<const device bfloat*>(b.qs__op_z_in);
         const device bfloat* norm_w = reinterpret_cast<const device bfloat*>(b.qs__op_norm_w);
-        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
 
         const size_t off = (size_t(m) * size_t(hv) + size_t(h)) * size_t(head_dim);
+        typename Binding::Coord coord{};
         float sum_sq = 0.0f;
         for (uint d = lane; d < head_dim; d += 32u) {
-            const float yv = float(y_in[off + d]);
+            coord.col_idx = (qs_u32)(off + size_t(d));
+            const float yv = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
             sum_sq = metal::fma(yv, yv, sum_sq);
         }
         sum_sq = metal::simd_sum(sum_sq);
         const float inv_rms = metal::precise::rsqrt(sum_sq / float(head_dim) + eps);
 
         for (uint d = lane; d < head_dim; d += 32u) {
-            const float yv = float(y_in[off + d]);
+            coord.col_idx = (qs_u32)(off + size_t(d));
+            const float yv = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
             const float zv = float(z_in[off + d]);
             const float nw = float(norm_w[d]);
             const float sig = 1.0f / (1.0f + metal::precise::exp(-zv));
-            y_out[off + d] = bfloat((yv * inv_rms * nw) * sig);
+            (void)Binding::eval_store((yv * inv_rms * nw) * sig, b, p, coord);
         }
 #else
         (void)b;
