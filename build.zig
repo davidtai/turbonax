@@ -36,6 +36,7 @@ const all_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_hint4l_unpack_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_lm_head_argmax_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_mxfp4_loader.qkh.hpp",

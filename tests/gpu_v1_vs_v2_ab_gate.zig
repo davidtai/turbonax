@@ -44,6 +44,7 @@ const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
 const V1_LM_HEAD_ARGMAX_SRC = @embedFile("v1_baselines/v1_lm_head_argmax.metal");
+const V1_MOE_ROUTERS_SRC = @embedFile("v1_baselines/v1_moe_routers_and_pair_tiles.metal");
 const V1_HINT4L_UNPACK_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
 const V1_EPI_1_3_4_9_SRC = @embedFile("v1_baselines/v1_epi_1_3_4_9.metal");
 
@@ -1804,6 +1805,261 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                     try std.testing.expectEqual(@as(usize, 0), pm_bad);
                 }
             }
+        }
+    }
+
+    // 12. 1-Launch Fused MoE Routers (`MODE 27` decode BF16/F32 & `MODE 35` prefill INT8 NAX)
+    //     + Single-TG `PairTiles` (`MODE 28`)
+    {
+        try arena.reset();
+        const V1MoeRP = extern struct { m_rows: u32, k_dim: u32, e_cnt: u32, topk: u32 };
+        const pso_m27_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
+        const pso_m27_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_f32", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
+        const pso_m35 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode35_router_prefill_i8_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
+        const pso_m28 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode28_pair_tiles", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
+
+        // 12a) MODE 27 Decode Router (M=1, 7, 16; K=2048, E=256, NK=8; BF16 & F32 outputs + forced expert tie!)
+        {
+            const K: u32 = 2048;
+            const E: u32 = 256;
+            const NK: u32 = 8;
+            const w_r = try arena.allocTensor(&.{ @as(i32, K), @as(i32, E) }, .bfloat16);
+            const w_sg = try arena.allocTensor(&.{@as(i32, K)}, .bfloat16);
+            fillRandomBf16(w_r.hostSlice(u16).?, 0x2700_0001, 0.25);
+            // Force exact expert tie between experts 19 and 103 across all K!
+            const wr_s = w_r.hostSlice(u16).?;
+            for (0..K) |k| wr_s[k * E + 103] = wr_s[k * E + 19];
+            fillRandomBf16(w_sg.hostSlice(u16).?, 0x2700_0002, 0.25);
+
+            inline for (.{ @as(u32, 1), @as(u32, 7), @as(u32, 16) }) |M| {
+                const x_in = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .bfloat16);
+                fillRandomBf16(x_in.hostSlice(u16).?, 0x2701_0000 + M, 0.4);
+
+                // BF16 output
+                {
+                    const ind_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+                    const sc_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .bfloat16);
+                    const sg_v1 = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+                    const ind_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+                    const sc_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .bfloat16);
+                    const sg_v2 = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const rp = V1MoeRP{ .m_rows = M, .k_dim = K, .e_cnt = E, .topk = NK };
+                    enc.setPipeline(pso_m27_bf);
+                    try enc.setTensorReadOnly(x_in, 0);
+                    try enc.setTensorReadOnly(w_r, 1);
+                    try enc.setTensorReadOnly(w_sg, 2);
+                    try enc.setTensor(ind_v1, 3);
+                    try enc.setTensor(sc_v1, 4);
+                    try enc.setTensor(sg_v1, 5);
+                    try enc.setValue(V1MoeRP, &rp, 6);
+                    try enc.dispatchThreadgroups(.{ 1, M, 1 }, .{ 256, 1, 1 });
+
+                    _ = try int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = x_in,
+                        .w_r = w_r,
+                        .w_sg = w_sg,
+                        .inds = ind_v2,
+                        .scores = sc_v2,
+                        .sg_logit = sg_v2,
+                        .topk = NK,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    var ind_bad: usize = 0;
+                    for (ind_v1.hostSlice(u32).?, ind_v2.hostSlice(u32).?) |a, b| {
+                        if (a != b) ind_bad += 1;
+                    }
+                    const sc_bad = countBitMismatchesU16(sc_v1.hostSlice(u16).?, sc_v2.hostSlice(u16).?);
+                    const sg_bad = countBitMismatchesU16(sg_v1.hostSlice(u16).?, sg_v2.hostSlice(u16).?);
+                    std.debug.print("[v2-vs-v1 eq] nax_int8 moe_router_decode_bf16 (M={d}, K={d}, E={d}): inds_bad={d} sc_bad={d} sg_bad={d}\n", .{ M, K, E, ind_bad, sc_bad, sg_bad });
+                    try std.testing.expectEqual(@as(usize, 0), ind_bad);
+                    try std.testing.expectEqual(@as(usize, 0), sc_bad);
+                    try std.testing.expectEqual(@as(usize, 0), sg_bad);
+                }
+
+                // F32 output
+                {
+                    const ind_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+                    const sc_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .float32);
+                    const sg_v1 = try arena.allocTensor(&.{@as(i32, M)}, .float32);
+                    const ind_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+                    const sc_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .float32);
+                    const sg_v2 = try arena.allocTensor(&.{@as(i32, M)}, .float32);
+
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const rp = V1MoeRP{ .m_rows = M, .k_dim = K, .e_cnt = E, .topk = NK };
+                    enc.setPipeline(pso_m27_f32);
+                    try enc.setTensorReadOnly(x_in, 0);
+                    try enc.setTensorReadOnly(w_r, 1);
+                    try enc.setTensorReadOnly(w_sg, 2);
+                    try enc.setTensor(ind_v1, 3);
+                    try enc.setTensor(sc_v1, 4);
+                    try enc.setTensor(sg_v1, 5);
+                    try enc.setValue(V1MoeRP, &rp, 6);
+                    try enc.dispatchThreadgroups(.{ 1, M, 1 }, .{ 256, 1, 1 });
+
+                    _ = try int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = x_in,
+                        .w_r = w_r,
+                        .w_sg = w_sg,
+                        .inds = ind_v2,
+                        .scores = sc_v2,
+                        .sg_logit = sg_v2,
+                        .topk = NK,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    var ind_bad: usize = 0;
+                    for (ind_v1.hostSlice(u32).?, ind_v2.hostSlice(u32).?) |a, b| {
+                        if (a != b) ind_bad += 1;
+                    }
+                    const sc_bad = countBitMismatchesF32(sc_v1.hostSlice(f32).?, sc_v2.hostSlice(f32).?);
+                    const sg_bad = countBitMismatchesF32(sg_v1.hostSlice(f32).?, sg_v2.hostSlice(f32).?);
+                    std.debug.print("[v2-vs-v1 eq] nax_int8 moe_router_decode_f32 (M={d}, K={d}, E={d}): inds_bad={d} sc_bad={d} sg_bad={d}\n", .{ M, K, E, ind_bad, sc_bad, sg_bad });
+                    try std.testing.expectEqual(@as(usize, 0), ind_bad);
+                    try std.testing.expectEqual(@as(usize, 0), sc_bad);
+                    try std.testing.expectEqual(@as(usize, 0), sg_bad);
+                }
+            }
+        }
+
+        // 12b) MODE 35 Prefill INT8 NAX 1-Launch Router (M=37 [non-multiple of BM=32], K=2048, E=256, NK=8 + tie!)
+        {
+            const M: u32 = 37;
+            const K: u32 = 2048;
+            const E: u32 = 256;
+            const NK: u32 = 8;
+            const NB: u32 = K / 256;
+            const xq = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .int8);
+            const xs = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, M) }, .float32);
+            const wr_q = try arena.allocTensor(&.{ @as(i32, E), @as(i32, K) }, .int8);
+            const wr_s = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, E) }, .float32);
+            const wsg_rot = try arena.allocTensor(&.{@as(i32, K)}, .float32);
+            const ind_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+            const sc_v1 = try arena.allocTensor(&.{@as(i32, M * NK)}, .bfloat16);
+            const sg_v1 = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+            const ind_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .uint32);
+            const sc_v2 = try arena.allocTensor(&.{@as(i32, M * NK)}, .bfloat16);
+            const sg_v2 = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+
+            fillRandomI8(xq.hostSlice(i8).?, 0x3500_0001);
+            fillRandomPosF32(xs.hostSlice(f32).?, 0x3500_0002, 0.004, 0.02);
+            fillRandomI8(wr_q.hostSlice(i8).?, 0x3500_0003);
+            fillRandomPosF32(wr_s.hostSlice(f32).?, 0x3500_0004, 0.004, 0.02);
+            // Force exact expert tie between expert 5 and expert 211
+            const wrq_s = wr_q.hostSlice(i8).?;
+            @memcpy(wrq_s[211 * K .. 212 * K], wrq_s[5 * K .. 6 * K]);
+            const wrs_s = wr_s.hostSlice(f32).?;
+            for (0..NB) |bi| wrs_s[bi * E + 211] = wrs_s[bi * E + 5];
+            fillRandomF32(wsg_rot.hostSlice(f32).?, 0x3500_0005, 0.25);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const rp = V1MoeRP{ .m_rows = M, .k_dim = K, .e_cnt = E, .topk = NK };
+            enc.setPipeline(pso_m35);
+            try enc.setTensorReadOnly(xq, 0);
+            try enc.setTensorReadOnly(xs, 1);
+            try enc.setTensorReadOnly(wr_q, 2);
+            try enc.setTensorReadOnly(wr_s, 3);
+            try enc.setTensorReadOnly(wsg_rot, 4);
+            try enc.setTensor(ind_v1, 5);
+            try enc.setTensor(sc_v1, 6);
+            try enc.setTensor(sg_v1, 7);
+            try enc.setValue(V1MoeRP, &rp, 8);
+            try enc.dispatchThreadgroups(.{ (M + 31) / 32, 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try int8.moe_router.encodeMoeRouterPrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .xq = xq,
+                .xs = xs,
+                .wr_q = wr_q,
+                .wr_s = wr_s,
+                .wsg_rot = wsg_rot,
+                .inds = ind_v2,
+                .scores = sc_v2,
+                .sg_logit = sg_v2,
+                .topk = NK,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            var ind_bad: usize = 0;
+            for (ind_v1.hostSlice(u32).?, ind_v2.hostSlice(u32).?) |a, b| {
+                if (a != b) ind_bad += 1;
+            }
+            const sc_bad = countBitMismatchesU16(sc_v1.hostSlice(u16).?, sc_v2.hostSlice(u16).?);
+            const sg_bad = countBitMismatchesU16(sg_v1.hostSlice(u16).?, sg_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] nax_int8 moe_router_prefill_i8_bf16 (M={d}, K={d}, E={d}): inds_bad={d} sc_bad={d} sg_bad={d}\n", .{ M, K, E, ind_bad, sc_bad, sg_bad });
+            try std.testing.expectEqual(@as(usize, 0), ind_bad);
+            try std.testing.expectEqual(@as(usize, 0), sc_bad);
+            try std.testing.expectEqual(@as(usize, 0), sg_bad);
+        }
+
+        // 12c) MODE 28 Single-TG PairTiles (>256 tiles crossing 256-tile loop boundary + partial tails!)
+        {
+            const TC: u32 = 317;
+            const tiles = try arena.allocTensor(&.{ @as(i32, TC), 4 }, .uint32);
+            const tcount = try arena.allocTensor(&.{1}, .uint32);
+            const pt_v1 = try arena.allocTensor(&.{ @as(i32, TC), 4 }, .uint32);
+            const pc_v1 = try arena.allocTensor(&.{1}, .uint32);
+            const pt_v2 = try arena.allocTensor(&.{ @as(i32, TC), 4 }, .uint32);
+            const pc_v2 = try arena.allocTensor(&.{1}, .uint32);
+
+            const ts = tiles.hostSlice(u32).?;
+            var idx: u32 = 0;
+            var row_cursor: u32 = 0;
+            var ex: u32 = 0;
+            while (idx < TC) : (ex += 1) {
+                const run_len: u32 = @min(TC - idx, (ex % 7) + 1);
+                var r: u32 = 0;
+                while (r < run_len) : (r += 1) {
+                    const is_tail = (r + 1 == run_len) and ((ex % 2) == 1);
+                    const tr: u32 = if (is_tail) 37 else 64;
+                    ts[idx * 4 + 0] = row_cursor;
+                    ts[idx * 4 + 1] = ex;
+                    ts[idx * 4 + 2] = tr;
+                    ts[idx * 4 + 3] = 0;
+                    row_cursor += tr;
+                    idx += 1;
+                }
+            }
+            tcount.hostSlice(u32).?[0] = TC;
+            @memset(pt_v1.hostSlice(u32).?, 0);
+            @memset(pt_v2.hostSlice(u32).?, 0);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_m28);
+            try enc.setTensorReadOnly(tiles, 0);
+            try enc.setTensorReadOnly(tcount, 1);
+            try enc.setTensor(pt_v1, 2);
+            try enc.setTensor(pc_v1, 3);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try int8.moe_router.encodeMoePairTiles(ctx.dev, &ctx.pipelines, &enc, .{
+                .tiles = tiles,
+                .tcount = tcount,
+                .ptiles = pt_v2,
+                .ptcount = pc_v2,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const c1 = pc_v1.hostSlice(u32).?[0];
+            const c2 = pc_v2.hostSlice(u32).?[0];
+            try std.testing.expectEqual(c1, c2);
+            try std.testing.expect(c1 > 0 and c1 < TC);
+            var pt_bad: usize = 0;
+            for (pt_v1.hostSlice(u32).?[0 .. c1 * 4], pt_v2.hostSlice(u32).?[0 .. c2 * 4]) |a, b| {
+                if (a != b) pt_bad += 1;
+            }
+            std.debug.print("[v2-vs-v1 eq] nax_int8 moe_pair_tiles (tc={d} -> ptc={d}): pt_bad={d}\n", .{ TC, c1, pt_bad });
+            try std.testing.expectEqual(@as(usize, 0), pt_bad);
         }
     }
 }
