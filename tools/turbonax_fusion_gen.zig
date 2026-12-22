@@ -350,7 +350,7 @@ pub fn main(init: std.process.Init) !void {
             entry.graph.single,
             null,
             entry.gemv_tile,
-            "fast",
+            entry.math_mode,
         );
     }
 

@@ -357,6 +357,8 @@ test "qwen4/int8: comptime ABI slots" {
     try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(graphs.graph_qwen4_int8_gdn_norm_gate_quant.single));
     try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_rms_norm_rot_bf16.single));
     try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_rms_norm_rot_f16.single));
+    try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(graphs.graph_qwen4_int8_h256_rot_bf16.single));
+    try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(graphs.graph_qwen4_int8_h256_rot_f16.single));
 }
 
 // ── 4. EPI_MODE == 4: Strided `attnGateMulQuantPrefill` on Fwht256BlockCore ──
@@ -770,6 +772,100 @@ pub fn encodeRmsNormRot(
             .fn_name_z = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_fn,
             .msl_source = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_msl,
             .math_mode = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
+}
+
+// ── 7. HINT8_STEP == 1: Pure H=256 FWHT rotation -> BF16 / F16 ──────────────
+
+pub const H256RotSpec = struct {
+    x_in: qs.Tensor, // [M, K] bf16
+    x_rot_out: qs.Tensor, // [M, K] bf16 or f16
+};
+
+const H256RotOutDt = enum(u8) { bf16, f16 };
+const H256RotArg = enum(u8) { x_in, x_rot_out };
+const H256RotDims = struct { m: u32, k: u32, nb: u32, out_dt: H256RotOutDt };
+
+fn validateH256RotDims(facts: *const op_contract.Facts(H256RotArg), _: void) op_contract.Error!op_contract.Need(H256RotArg, H256RotDims) {
+    const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const of = facts.get(.x_rot_out) orelse return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    const k = try op_contract.checkedPosDimU32(xf.shape[1]);
+    if (k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if (of.shape[0] != m or of.shape[1] != k) return error.InvalidShape;
+
+    const out_dt: H256RotOutDt = switch (of.dtype) {
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        else => return error.InvalidDType,
+    };
+    const mk = try op_contract.checkedMulU64(m, k);
+    return .{
+        .dims = .{ .m = m, .k = k, .nb = k / 256, .out_dt = out_dt },
+        .elems = .init(.{ .x_in = mk, .x_rot_out = mk }),
+    };
+}
+
+const H256_ROT_CONTRACT: op_contract.OpContract(H256RotArg, Route, void, H256RotDims) = .{
+    .args = .init(.{
+        .x_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .x_rot_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = EPI01_OUT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.qwen4_int8_h256_rot_bf16_metal_fn,
+        fusion_gen.qwen4_int8_h256_rot_f16_metal_fn,
+    } }),
+    .dims = validateH256RotDims,
+};
+
+fn encodeH256RotRoot(
+    comptime root: fusion.tree.Root,
+    bundle: qs.KernelBundle,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    v: anytype,
+    spec: H256RotSpec,
+) DispatchError!DispatchResult {
+    const compiled = try shared.compileAndValidate(dev, cache, bundle, 128);
+    const p: graphs.H256RotParams = .{
+        .m_rows = v.dims.m,
+        .k_dim = v.dims.k,
+    };
+    const grid: [3]u32 = .{ v.dims.nb, ceilDiv(v.dims.m, 4), 1 };
+    const tg: [3]u32 = .{ 128, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), compiled.pso);
+    try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensor(spec.x_rot_out, comptime bufSlot(root, "x_rot_out"));
+    try enc.setValue(graphs.H256RotParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
+}
+
+pub fn encodeH256Rot(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: H256RotSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(H256RotArg) = .init(.{
+        .x_in = spec.x_in.facts(),
+        .x_rot_out = spec.x_rot_out.facts(),
+    });
+    const v = try op_contract.validate(&H256_ROT_CONTRACT, .metal, &facts, {});
+    return switch (v.dims.out_dt) {
+        .bf16 => encodeH256RotRoot(graphs.graph_qwen4_int8_h256_rot_bf16.single, .{
+            .fn_name_z = fusion_gen.qwen4_int8_h256_rot_bf16_metal_fn,
+            .msl_source = fusion_gen.qwen4_int8_h256_rot_bf16_metal_msl,
+            .math_mode = fusion_gen.qwen4_int8_h256_rot_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        .f16 => encodeH256RotRoot(graphs.graph_qwen4_int8_h256_rot_f16.single, .{
+            .fn_name_z = fusion_gen.qwen4_int8_h256_rot_f16_metal_fn,
+            .msl_source = fusion_gen.qwen4_int8_h256_rot_f16_metal_msl,
+            .math_mode = fusion_gen.qwen4_int8_h256_rot_f16_metal_math_mode,
         }, dev, cache, enc, v, spec),
     };
 }
