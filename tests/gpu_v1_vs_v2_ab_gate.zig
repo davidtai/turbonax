@@ -44,6 +44,7 @@ const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
 const V1_HINT4L_UNPACK_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
+const V1_EPI_1_3_4_9_SRC = @embedFile("v1_baselines/v1_epi_1_3_4_9.metal");
 
 const V1_NAX_BF16_NT_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_nax_bf16_nt",
@@ -1390,6 +1391,189 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                 const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
                 std.debug.print("[v2-vs-v1 eq] qwen4 epi01_attn_gate_mul_rot_{s} (H={d}, M={d}, q_stride={d}): bit_mismatches={d}\n", .{ dt_name, H, M, q_stride, bad });
                 try std.testing.expectEqual(@as(usize, 0), bad);
+            }
+        }
+    }
+
+    // 10) Unified FWHT-256 Epilogues: EPI=4 (strided attn quant), EPI=1 (GDN rot BF16/F16),
+    //     EPI=3 (GDN quant), EPI=9 (RMSNorm+rot BF16/F16) — 0-ULP vs verbatim v1 epilogue.metal
+    {
+        try arena.reset();
+        const pso_e4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi4_attn_gate_mul_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+        const pso_e1_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi1_gdn_norm_gate_rot_bf16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+        const pso_e1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi1_gdn_norm_gate_rot_f16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+        const pso_e3 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi3_gdn_norm_gate_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+        const pso_e9_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi9_rms_norm_rot_bf16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+        const pso_e9_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi9_rms_norm_rot_f16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
+
+        // 10a) EPI=4 strided attnGateMulQuantPrefill (H=16, M=19, q_stride=H*512+128)
+        {
+            const V1E4P = extern struct { h_cnt: u32, m_rows: u32, q_stride: u32 };
+            const H: u32 = 16;
+            const M: u32 = 19;
+            const q_stride: u32 = H * 512 + 128;
+            const attn_t = try arena.allocTensor(&.{ @as(i32, H), @as(i32, M), 256 }, .bfloat16);
+            const qproj_t = try arena.allocTensor(&.{ @as(i32, M), @as(i32, q_stride) }, .bfloat16);
+            const q_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H * 256) }, .int8);
+            const s_v1 = try arena.allocTensor(&.{ @as(i32, H), @as(i32, M) }, .float32);
+            const q_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H * 256) }, .int8);
+            const s_v2 = try arena.allocTensor(&.{ @as(i32, H), @as(i32, M) }, .float32);
+            fillRandomBf16(attn_t.hostSlice(u16).?, 0xE400_0001, 2.0);
+            fillRandomBf16(qproj_t.hostSlice(u16).?, 0xE400_0002, 3.0);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1E4P{ .h_cnt = H, .m_rows = M, .q_stride = q_stride };
+            enc.setPipeline(pso_e4);
+            try enc.setTensorReadOnly(attn_t, 0);
+            try enc.setTensorReadOnly(qproj_t, 1);
+            try enc.setTensor(q_v1, 2);
+            try enc.setTensor(s_v1, 3);
+            try enc.setValue(V1E4P, &pv1, 4);
+            try enc.dispatchThreadgroups(.{ H, M, 1 }, .{ 32, 1, 1 });
+
+            _ = try qwen4.int8.encodeStridedAttnGateQuant(ctx.dev, &ctx.pipelines, &enc, .{
+                .attn_out = attn_t,
+                .q_proj = qproj_t,
+                .q_out = q_v2,
+                .s_out = s_v2,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            var q_bad: usize = 0;
+            for (q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?) |a, b| {
+                if (a != b) q_bad += 1;
+            }
+            const s_bad = countBitMismatchesF32(s_v1.hostSlice(f32).?, s_v2.hostSlice(f32).?);
+            std.debug.print("[v2-vs-v1 eq] qwen4 epi4_strided_attn_gate_quant (H={d}, M={d}): q_mismatches={d} s_mismatches={d}\n", .{ H, M, q_bad, s_bad });
+            try std.testing.expectEqual(@as(usize, 0), q_bad);
+            try std.testing.expectEqual(@as(usize, 0), s_bad);
+        }
+
+        // 10b) EPI=1 (BF16 & F16) and EPI=3 (B256F quant): GDN per-head RMSNorm(128) + sigmoid(z) -> FWHT-256
+        {
+            const V1GdnP = extern struct { hv: u32, m_rows: u32, z_stride: u32, z_off: u32, eps_bits: u32 };
+            const HV: u32 = 32;
+            const M: u32 = 13;
+            const z_off: u32 = 256;
+            const z_stride: u32 = z_off + HV * 128 + 128;
+            const eps: f32 = 1e-6;
+            const y_t = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV), 128 }, .bfloat16);
+            const z_t = try arena.allocTensor(&.{ @as(i32, M), @as(i32, z_stride) }, .bfloat16);
+            const nw_t = try arena.allocTensor(&.{128}, .bfloat16);
+            fillRandomBf16(y_t.hostSlice(u16).?, 0xE130_0001, 2.0);
+            fillRandomBf16(z_t.hostSlice(u16).?, 0xE130_0002, 3.0);
+            fillRandomBf16(nw_t.hostSlice(u16).?, 0xE130_0003, 1.5);
+
+            inline for (.{ .{ .bfloat16, "bf16", pso_e1_bf }, .{ .float16, "f16", pso_e1_f16 } }) |dt_cfg| {
+                const o_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, dt_cfg[0]);
+                const o_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, dt_cfg[0]);
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const pv1 = V1GdnP{ .hv = HV, .m_rows = M, .z_stride = z_stride, .z_off = z_off, .eps_bits = @bitCast(eps) };
+                enc.setPipeline(dt_cfg[2]);
+                try enc.setTensorReadOnly(y_t, 0);
+                try enc.setTensorReadOnly(z_t, 1);
+                try enc.setTensorReadOnly(nw_t, 2);
+                try enc.setTensor(o_v1, 3);
+                try enc.setValue(V1GdnP, &pv1, 4);
+                try enc.dispatchThreadgroups(.{ HV / 2, M, 1 }, .{ 32, 1, 1 });
+
+                _ = try qwen4.int8.encodeGdnNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_in = y_t,
+                    .z_buf = z_t,
+                    .norm_w = nw_t,
+                    .x_rot_out = o_v2,
+                    .z_off = z_off,
+                    .eps = eps,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                const bad = countBitMismatchesU16(o_v1.hostSlice(u16).?, o_v2.hostSlice(u16).?);
+                std.debug.print("[v2-vs-v1 eq] qwen4 epi1_gdn_norm_gate_rot_{s} (HV={d}, M={d}, z_off={d}): bit_mismatches={d}\n", .{ dt_cfg[1], HV, M, z_off, bad });
+                try std.testing.expectEqual(@as(usize, 0), bad);
+            }
+
+            // EPI=3 quant
+            const q_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, .int8);
+            const s_v1 = try arena.allocTensor(&.{ @as(i32, HV / 2), @as(i32, M) }, .float32);
+            const q_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, .int8);
+            const s_v2 = try arena.allocTensor(&.{ @as(i32, HV / 2), @as(i32, M) }, .float32);
+            var cb3 = try ctx.beginCommandBuffer(true);
+            var enc3 = try cb3.beginCompute();
+            const pv3 = V1GdnP{ .hv = HV, .m_rows = M, .z_stride = z_stride, .z_off = z_off, .eps_bits = @bitCast(eps) };
+            enc3.setPipeline(pso_e3);
+            try enc3.setTensorReadOnly(y_t, 0);
+            try enc3.setTensorReadOnly(z_t, 1);
+            try enc3.setTensorReadOnly(nw_t, 2);
+            try enc3.setTensor(q_v1, 3);
+            try enc3.setTensor(s_v1, 4);
+            try enc3.setValue(V1GdnP, &pv3, 5);
+            try enc3.dispatchThreadgroups(.{ HV / 2, M, 1 }, .{ 32, 1, 1 });
+
+            _ = try qwen4.int8.encodeGdnNormGateQuant(ctx.dev, &ctx.pipelines, &enc3, .{
+                .y_in = y_t,
+                .z_buf = z_t,
+                .norm_w = nw_t,
+                .q_out = q_v2,
+                .s_out = s_v2,
+                .z_off = z_off,
+                .eps = eps,
+            });
+            enc3.end();
+            _ = try cb3.commitAndWait();
+
+            var q3_bad: usize = 0;
+            for (q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?) |a, b| {
+                if (a != b) q3_bad += 1;
+            }
+            const s3_bad = countBitMismatchesF32(s_v1.hostSlice(f32).?, s_v2.hostSlice(f32).?);
+            std.debug.print("[v2-vs-v1 eq] qwen4 epi3_gdn_norm_gate_quant (HV={d}, M={d}, z_off={d}): q_mismatches={d} s_mismatches={d}\n", .{ HV, M, z_off, q3_bad, s3_bad });
+            try std.testing.expectEqual(@as(usize, 0), q3_bad);
+            try std.testing.expectEqual(@as(usize, 0), s3_bad);
+        }
+
+        // 10c) EPI=9 rmsNormRotH256 (BF16 & F16): norm_dim=2048 with BOTH row_dim=2048 and row_dim=512
+        {
+            const V1E9P = extern struct { m_rows: u32, norm_dim: u32, row_dim: u32, eps_bits: u32 };
+            const M: u32 = 9;
+            const norm_dim: u32 = 2048;
+            const eps: f32 = 1e-6;
+            const x_t = try arena.allocTensor(&.{ @as(i32, M), @as(i32, norm_dim) }, .bfloat16);
+            const nw_t = try arena.allocTensor(&.{@as(i32, norm_dim)}, .bfloat16);
+            fillRandomBf16(x_t.hostSlice(u16).?, 0xE900_0001, 2.5);
+            fillRandomBf16(nw_t.hostSlice(u16).?, 0xE900_0002, 1.2);
+
+            inline for (.{ @as(u32, 2048), @as(u32, 512) }) |row_dim| {
+                inline for (.{ .{ .bfloat16, "bf16", pso_e9_bf }, .{ .float16, "f16", pso_e9_f16 } }) |dt_cfg| {
+                    const o_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, norm_dim) }, dt_cfg[0]);
+                    const o_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, norm_dim) }, dt_cfg[0]);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const pv9 = V1E9P{ .m_rows = M, .norm_dim = norm_dim, .row_dim = row_dim, .eps_bits = @bitCast(eps) };
+                    enc.setPipeline(dt_cfg[2]);
+                    try enc.setTensorReadOnly(x_t, 0);
+                    try enc.setTensorReadOnly(nw_t, 1);
+                    try enc.setTensor(o_v1, 2);
+                    try enc.setValue(V1E9P, &pv9, 3);
+                    try enc.dispatchThreadgroups(.{ 1, M, 1 }, .{ (norm_dim / 256) * 32, 1, 1 });
+
+                    _ = try qwen4.int8.encodeRmsNormRot(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = x_t,
+                        .norm_w = nw_t,
+                        .x_rot_out = o_v2,
+                        .row_dim = row_dim,
+                        .eps = eps,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    const bad = countBitMismatchesU16(o_v1.hostSlice(u16).?, o_v2.hostSlice(u16).?);
+                    std.debug.print("[v2-vs-v1 eq] qwen4 epi9_rms_norm_rot_{s} (M={d}, norm={d}, row={d}): bit_mismatches={d}\n", .{ dt_cfg[1], M, norm_dim, row_dim, bad });
+                    try std.testing.expectEqual(@as(usize, 0), bad);
+                }
             }
         }
     }

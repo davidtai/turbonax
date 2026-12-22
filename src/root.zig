@@ -38,11 +38,11 @@ pub const oracles = struct {
     pub const lane_attn_f64 = @import("oracles/lane_attn_f64.zig");
 };
 
-test "turbonax v2: root exports all 95 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
+test "turbonax v2: root exports all 101 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
     try std.testing.expectEqual(@as(usize, 34), nax_bf16.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 27), nax_int8.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 17), attn.graphs.GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 9), qwen4.graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 15), qwen4.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 8), ds41.graphs.GRAPHS.len);
 
     // Spot-check generated MSL bundles from every group and verify zero MLX references.
@@ -64,6 +64,12 @@ test "turbonax v2: root exports all 95 generated Metal 4.0 DAG shaders across al
         fusion_generated.qwen4_int8_h256_rot_quant_metal_msl,
         fusion_generated.qwen4_int8_attn_gate_mul_rot_bf16_metal_msl,
         fusion_generated.qwen4_int8_attn_gate_mul_rot_f16_metal_msl,
+        fusion_generated.qwen4_int8_strided_attn_gate_quant_metal_msl,
+        fusion_generated.qwen4_int8_gdn_norm_gate_rot_bf16_metal_msl,
+        fusion_generated.qwen4_int8_gdn_norm_gate_rot_f16_metal_msl,
+        fusion_generated.qwen4_int8_gdn_norm_gate_quant_metal_msl,
+        fusion_generated.qwen4_int8_rms_norm_rot_bf16_metal_msl,
+        fusion_generated.qwen4_int8_rms_norm_rot_f16_metal_msl,
         fusion_generated.ds41_sinkhorn_hc4_metal_msl,
         fusion_generated.ds41_int8_h256_rf_quant_metal_msl,
     }) |msl| {
