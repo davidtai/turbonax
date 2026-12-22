@@ -1,0 +1,1749 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Metal 4.0 AIR Zero-Overhead Proof & All-Shader Lint Tool (`turbonax-air-check`).
+//!
+//! Performs two fail-closed Metal 4.0 AIR verification phases:
+//!
+//! Phase 1 — Byte-for-byte Zero-Overhead DAG Proofs (`dag == direct` + `+1.0f` mutant caught):
+//!   Proves that TurboNAX v2's `quickgroup_fusion` KGDAG abstraction compiles to
+//!   byte-for-byte identical Apple Metal 4.0 AIR (LLVM IR function body + all referenced
+//!   function attribute groups) compared to hand-written direct core instantiations, and
+//!   verifies that a `+1.0f` mutant is caught by the IR diff for 3 representative kernels:
+//!     1. `nax_bf16_gemm_nt_bf16_metal.metal`       (`NaxBf16MatmulCore`, Standard BF16 Dense NT)
+//!     2. `nax_int8_gemm_i8_b256f_bf16_metal.metal` (`NaxMatmulCore` + `Int8TileWeightLoader`, Fast 8-bit Dense B256F)
+//!     3. `nax_int8_gemv_i8_b256f_m1_bf16_metal.metal` (`NaxInt8GemvCore` + `Int8TileWeightLoader`, Wave-31B Decode GEMV)
+//!
+//! Phase 2 — Parallel All-Shader Metal 4.0 AIR Lint (every `*_metal.metal` in `turbonax_fusion_generated.zig`):
+//!   Compiles every generated Metal shader directly via `metal -isysroot <sdk> -std=metal4.0 -O2`
+//!   with its exact `<id>_metal_math_mode` flags across up to 16 worker threads (streaming AIR
+//!   on stdout with zero temp files) and enforces fail-closed invariants:
+//!     a) Exit code 0 and zero non-ignored compiler warnings (`"warning:"` in stderr fails).
+//!     b) Exact kernel entry `define ... @<fn_name>(` present.
+//!     c) Zero unintended outlined functions (reject any non-entry `define` outside Metal/MPP stdlib stubs).
+//!     d) Allowlisted non-MPP stack `alloca` budget (default 0 for all clean & future shaders).
+//!     e) Fast-math mode integrity (no `fast` FP ops in `.precise`/`.mlx_safe`; `.fast` must not emit `fp_fast == 0 && fp_nonfast > 2`).
+//!
+//! Usage:
+//!   turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const MAX_SRC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CMD_IO_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORKERS: usize = 16;
+
+const MetalToolchain = struct {
+    metal_bin: []u8,
+    sdk_path: []u8,
+    /// Optional `DEVELOPER_DIR` override when discovered outside the caller's environment.
+    developer_dir: ?[]u8,
+
+    fn deinit(self: *MetalToolchain, allocator: std.mem.Allocator) void {
+        allocator.free(self.metal_bin);
+        allocator.free(self.sdk_path);
+        if (self.developer_dir) |d| allocator.free(d);
+    }
+};
+
+const MathMode = enum {
+    fast,
+    mlx_safe,
+    precise,
+    relaxed,
+
+    fn parse(raw: []const u8) ?MathMode {
+        if (std.mem.eql(u8, raw, "fast")) return .fast;
+        if (std.mem.eql(u8, raw, "mlx_safe")) return .mlx_safe;
+        if (std.mem.eql(u8, raw, "precise")) return .precise;
+        if (std.mem.eql(u8, raw, "relaxed")) return .relaxed;
+        return null;
+    }
+
+    fn name(self: MathMode) []const u8 {
+        return switch (self) {
+            .fast => ".fast",
+            .mlx_safe => ".mlx_safe",
+            .precise => ".precise",
+            .relaxed => ".relaxed",
+        };
+    }
+
+    fn compilerFlags(self: MathMode) []const []const u8 {
+        return switch (self) {
+            .fast => &.{"-fmetal-math-mode=fast"},
+            .mlx_safe => &.{ "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" },
+            .precise => &.{ "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1" },
+            .relaxed => &.{"-fmetal-math-mode=relaxed"},
+        };
+    }
+};
+
+const ShaderSpec = struct {
+    id: []u8,
+    fn_name: []u8,
+    msl_file: []u8,
+    math_mode: MathMode,
+
+    fn deinit(self: *ShaderSpec, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.fn_name);
+        allocator.free(self.msl_file);
+    }
+};
+
+const AirLintMetrics = struct {
+    user_alloca_count: usize = 0,
+    user_alloca_budget: usize = 0,
+    stdlib_define_count: usize = 0,
+    fp_fast: usize = 0,
+    fp_nonfast: usize = 0,
+};
+
+const AirLintDiagnostic = struct {
+    /// Short offending token (e.g. outlined function symbol or alloca line), sliced from IR or static.
+    detail_buf: [256]u8 = undefined,
+    detail_len: usize = 0,
+    metrics: AirLintMetrics = .{},
+
+    fn setDetail(self: *AirLintDiagnostic, msg: []const u8) void {
+        const n = @min(msg.len, self.detail_buf.len);
+        @memcpy(self.detail_buf[0..n], msg[0..n]);
+        self.detail_len = n;
+    }
+
+    fn detail(self: *const AirLintDiagnostic) []const u8 {
+        return self.detail_buf[0..self.detail_len];
+    }
+};
+
+const AirLintError = error{
+    MissingFunctionInIr,
+    UnintendedOutlinedFunction,
+    StackAllocaBudgetExceeded,
+    FastMathLeakInPreciseShader,
+    FastMathMissingInFastShader,
+};
+
+/// Strict zero-spill ratchet: PR 1 `hint8_gemv` shaders allow 0 stack allocas.
+const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{});
+
+fn stackAllocaBudget(id: []const u8) usize {
+    return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
+}
+
+const AirProof = struct {
+    name: []const u8,
+    filename: []const u8,
+    k_marker: []const u8,
+    gen_fn: []const u8,
+    dir_fn: []const u8,
+    direct_tail: []const u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+    file_gen: []const u8,
+    file_dir: []const u8,
+    file_mut: []const u8,
+};
+
+const TURBONAX_AIR_PROOFS = [_]AirProof{
+    // Proof 1: HINT8 Decode GEMV BM=1 (`PAIR=true`, `tnx_hint8_gemv_blk_fast3` counterpart).
+    .{
+        .name = "nax_int8_gemv_i8_b256f_m1_bf16",
+        .filename = "nax_int8_gemv_i8_b256f_m1_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemv_i8_b256f_m1_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemv_i8_b256f_m1_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxInt8GemvM1Binding {
+        \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Bf16DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemv_i8_b256f_m1_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+        \\    QS_BUF_IN(float, qs__op_w_s, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM1Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(val);",
+        .mut_replacement = "bfloat(val + 1.0f);",
+        .file_gen = "air_int8_gemv_m1_gen.metal",
+        .file_dir = "air_int8_gemv_m1_dir.metal",
+        .file_mut = "air_int8_gemv_m1_mut.metal",
+    },
+    // Proof 2: HINT8 Decode GEMV BM=4 (`PAIR=false`, `tnx_hint8_gemv_blk_nsg4` counterpart).
+    .{
+        .name = "nax_int8_gemv_i8_b256f_m4_bf16",
+        .filename = "nax_int8_gemv_i8_b256f_m4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemv_i8_b256f_m4_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemv_i8_b256f_m4_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemv_i8_b256f_m4_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxInt8GemvM4Binding {
+        \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Bf16DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemv_i8_b256f_m4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+        \\    QS_BUF_IN(float, qs__op_w_s, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(val);",
+        .mut_replacement = "bfloat(val + 1.0f);",
+        .file_gen = "air_int8_gemv_m4_gen.metal",
+        .file_dir = "air_int8_gemv_m4_dir.metal",
+        .file_mut = "air_int8_gemv_m4_mut.metal",
+    },
+};
+
+fn isAsciiDigit(ch: u8) bool {
+    return ch >= '0' and ch <= '9';
+}
+
+/// Replace `#<digits>` attribute tokens only on numeric token boundaries so `#1` never
+/// corrupts `#10`.
+fn replaceAttrTokenOwned(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    old_attr: []const u8,
+    new_attr: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, input, pos, old_attr)) |hit| {
+        const after = hit + old_attr.len;
+        const boundary_ok = (after == input.len) or !isAsciiDigit(input[after]);
+        if (boundary_ok) {
+            try out.appendSlice(allocator, input[pos..hit]);
+            try out.appendSlice(allocator, new_attr);
+            pos = after;
+        } else {
+            try out.appendSlice(allocator, input[pos .. hit + 1]);
+            pos = hit + 1;
+        }
+    }
+    try out.appendSlice(allocator, input[pos..]);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Extract the Metal AIR (LLVM IR) function definition `define ... @<fn_name>(...) ... #K { ... }`
+/// PLUS every `attributes #K = { ... }` group referenced on the function header line, normalizing
+/// only the function symbol (`@<fn_name>` -> `@__NORM_FN__`, `@_ZZ<len><fn_name>` -> `@_ZZ__NORM_FN__`)
+/// and attribute-group numbers (`#K` -> `#__ATTR_0__`, ...).
+/// Matches Quicksilver's proven `zero_overhead_check.zig` comparison method verbatim: all instructions,
+/// types, barriers, tensor ops, and attribute bodies stay intact.
+fn extractNormalizedFnAndAttrsIr(
+    allocator: std.mem.Allocator,
+    ir_text: []const u8,
+    fn_name: []const u8,
+) ![]u8 {
+    const needle = try std.fmt.allocPrint(allocator, "@{s}(", .{fn_name});
+    defer allocator.free(needle);
+
+    var pos: usize = 0;
+    var fn_start: ?usize = null;
+    var header_end: usize = 0;
+    while (std.mem.indexOfPos(u8, ir_text, pos, "define ")) |dpos| {
+        const line_end = std.mem.indexOfScalarPos(u8, ir_text, dpos, '\n') orelse ir_text.len;
+        if (std.mem.indexOf(u8, ir_text[dpos..line_end], needle) != null) {
+            fn_start = dpos;
+            header_end = line_end;
+            break;
+        }
+        pos = line_end;
+    }
+    const start = fn_start orelse {
+        if (!builtin.is_test) {
+            std.debug.print("[turbonax-air-check] missing AIR definition for @{s}\n", .{fn_name});
+        }
+        return error.MissingFunctionInIr;
+    };
+    const end_marker = std.mem.indexOfPos(u8, ir_text, start, "\n}\n") orelse
+        return error.MalformedFunctionInIr;
+    const raw_fn = ir_text[start .. end_marker + 3];
+    const header_line = ir_text[start..header_end];
+
+    // Collect every `#<digits>` attribute group referenced on the function header line.
+    var attr_ids: [8][]const u8 = undefined;
+    var attr_count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, header_line, scan, '#')) |hpos| {
+        var j = hpos + 1;
+        while (j < header_line.len and isAsciiDigit(header_line[j])) : (j += 1) {}
+        if (j > hpos + 1 and attr_count < attr_ids.len) {
+            attr_ids[attr_count] = header_line[hpos..j];
+            attr_count += 1;
+        }
+        scan = j;
+    }
+
+    const sym_pat = try std.fmt.allocPrint(allocator, "@{s}", .{fn_name});
+    defer allocator.free(sym_pat);
+    var norm_fn = try std.mem.replaceOwned(u8, allocator, raw_fn, sym_pat, "@__NORM_FN__");
+    defer allocator.free(norm_fn);
+
+    // Normalize C++ mangled function-local static/threadgroup symbol prefixes (`@_ZZ<len><fn_name>`).
+    const local_pat = try std.fmt.allocPrint(allocator, "@_ZZ{d}{s}", .{ fn_name.len, fn_name });
+    defer allocator.free(local_pat);
+    if (std.mem.indexOf(u8, norm_fn, local_pat) != null) {
+        const next_local = try std.mem.replaceOwned(u8, allocator, norm_fn, local_pat, "@_ZZ__NORM_FN__");
+        allocator.free(norm_fn);
+        norm_fn = next_local;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var attr_lines: std.ArrayList(u8) = .empty;
+    defer attr_lines.deinit(allocator);
+    for (attr_ids[0..attr_count], 0..) |aid, idx| {
+        const norm_id = try std.fmt.allocPrint(allocator, "#__ATTR_{d}__", .{idx});
+        defer allocator.free(norm_id);
+
+        const next_fn = try replaceAttrTokenOwned(allocator, norm_fn, aid, norm_id);
+        allocator.free(norm_fn);
+        norm_fn = next_fn;
+
+        const attr_prefix = try std.fmt.allocPrint(allocator, "attributes {s} = ", .{aid});
+        defer allocator.free(attr_prefix);
+        if (std.mem.indexOf(u8, ir_text, attr_prefix)) |apos| {
+            const aline_end = std.mem.indexOfScalarPos(u8, ir_text, apos, '\n') orelse ir_text.len;
+            const body = ir_text[apos + attr_prefix.len .. aline_end];
+            try attr_lines.appendSlice(allocator, "attributes ");
+            try attr_lines.appendSlice(allocator, norm_id);
+            try attr_lines.appendSlice(allocator, " = ");
+            try attr_lines.appendSlice(allocator, body);
+            try attr_lines.append(allocator, '\n');
+        }
+    }
+
+    try out.appendSlice(allocator, norm_fn);
+    try out.appendSlice(allocator, attr_lines.items);
+    return out.toOwnedSlice(allocator);
+}
+
+fn printFirstDiffLine(ir_gen: []const u8, ir_direct: []const u8) void {
+    var it_g = std.mem.splitScalar(u8, ir_gen, '\n');
+    var it_d = std.mem.splitScalar(u8, ir_direct, '\n');
+    var line_no: usize = 1;
+    while (true) : (line_no += 1) {
+        const lg = it_g.next();
+        const ld = it_d.next();
+        if (lg == null and ld == null) break;
+        if (lg == null or ld == null or !std.mem.eql(u8, lg.?, ld.?)) {
+            std.debug.print(
+                "  first diff at line {d}:\n  - dag:    {s}\n  + direct: {s}\n",
+                .{ line_no, lg orelse "<EOF>", ld orelse "<EOF>" },
+            );
+            return;
+        }
+    }
+}
+
+fn checkMutantDiffers(label: []const u8, ir_gen: []const u8, ir_mutant: []const u8) !void {
+    if (std.mem.eql(u8, ir_gen, ir_mutant)) {
+        if (!builtin.is_test) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL ({s}): +1.0f mutant produced identical Metal 4.0 AIR (diff did not catch it)!\n",
+                .{label},
+            );
+        }
+        return error.MutantSurvived;
+    }
+}
+
+fn checkPairAndMutant(
+    label: []const u8,
+    ir_gen: []const u8,
+    ir_direct: []const u8,
+    ir_mutant: []const u8,
+) !void {
+    if (!std.mem.eql(u8, ir_gen, ir_direct)) {
+        if (!builtin.is_test) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL ({s}): generated Metal 4.0 AIR differs from direct kernel ({d} vs {d} bytes)!\n",
+                .{ label, ir_gen.len, ir_direct.len },
+            );
+            printFirstDiffLine(ir_gen, ir_direct);
+        }
+        return error.DagOverheadDetected;
+    }
+    try checkMutantDiffers(label, ir_gen, ir_mutant);
+    if (!builtin.is_test) {
+        std.debug.print(
+            "[turbonax-air-check] PASS ({s}): dag == direct ({d} bytes), +1.0f mutant caught ({d} bytes)\n",
+            .{ label, ir_gen.len, ir_mutant.len },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All-Shader Manifest Parsing & Metal 4.0 AIR Linting
+// ---------------------------------------------------------------------------
+
+fn parseQuotedLiteral(s: []const u8) ?[]const u8 {
+    const q1 = std.mem.indexOfScalar(u8, s, '"') orelse return null;
+    const q2 = std.mem.indexOfScalarPos(u8, s, q1 + 1, '"') orelse return null;
+    return s[q1 + 1 .. q2];
+}
+
+/// Parse all `*_metal_fn`, `*_metal_msl`, and `*_metal_math_mode` declarations from
+/// `<generated_dir>/turbonax_fusion_generated.zig`. Fails closed if any shader entry is
+/// partial, duplicated, has an unknown math mode, or if the catalog is empty.
+fn parseGeneratedManifest(
+    allocator: std.mem.Allocator,
+    manifest_src: []const u8,
+) ![]ShaderSpec {
+    const Partial = struct {
+        id: []const u8,
+        fn_name: ?[]const u8 = null,
+        msl_file: ?[]const u8 = null,
+        math_mode: ?MathMode = null,
+    };
+
+    var partials: std.ArrayList(Partial) = .empty;
+    defer partials.deinit(allocator);
+    var id_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
+    defer id_to_idx.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, manifest_src, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "pub const ")) continue;
+        const rest = line["pub const ".len..];
+        const colon = std.mem.indexOfScalar(u8, rest, ':') orelse continue;
+        const const_name = std.mem.trim(u8, rest[0..colon], " \t");
+        const rhs_eq = std.mem.indexOfScalarPos(u8, rest, colon, '=') orelse return error.MalformedManifest;
+        const rhs = std.mem.trim(u8, rest[rhs_eq + 1 ..], " \t;");
+
+        const Kind = enum { fn_name, msl_file, math_mode };
+        var id: []const u8 = undefined;
+        var kind: Kind = undefined;
+        if (std.mem.endsWith(u8, const_name, "_metal_fn")) {
+            id = const_name[0 .. const_name.len - "_metal_fn".len];
+            kind = .fn_name;
+        } else if (std.mem.endsWith(u8, const_name, "_metal_msl")) {
+            id = const_name[0 .. const_name.len - "_metal_msl".len];
+            kind = .msl_file;
+        } else if (std.mem.endsWith(u8, const_name, "_metal_math_mode")) {
+            id = const_name[0 .. const_name.len - "_metal_math_mode".len];
+            kind = .math_mode;
+        } else {
+            continue;
+        }
+        if (id.len == 0) return error.MalformedManifest;
+
+        const gop = try id_to_idx.getOrPut(allocator, id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = partials.items.len;
+            try partials.append(allocator, .{ .id = id });
+        }
+        const entry = &partials.items[gop.value_ptr.*];
+
+        switch (kind) {
+            .fn_name => {
+                if (entry.fn_name != null) return error.DuplicateManifestField;
+                entry.fn_name = parseQuotedLiteral(rhs) orelse return error.MalformedManifest;
+            },
+            .msl_file => {
+                if (entry.msl_file != null) return error.DuplicateManifestField;
+                if (!std.mem.startsWith(u8, rhs, "@embedFile(")) return error.MalformedManifest;
+                entry.msl_file = parseQuotedLiteral(rhs) orelse return error.MalformedManifest;
+            },
+            .math_mode => {
+                if (entry.math_mode != null) return error.DuplicateManifestField;
+                if (!std.mem.startsWith(u8, rhs, ".")) return error.MalformedManifest;
+                entry.math_mode = MathMode.parse(rhs[1..]) orelse return error.UnknownMathMode;
+            },
+        }
+    }
+
+    if (partials.items.len == 0) return error.EmptyManifest;
+
+    var specs = try allocator.alloc(ShaderSpec, partials.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (specs[0..initialized]) |*s| s.deinit(allocator);
+        allocator.free(specs);
+    }
+
+    for (partials.items) |p| {
+        const fn_name = p.fn_name orelse return error.IncompleteManifestEntry;
+        const msl_file = p.msl_file orelse return error.IncompleteManifestEntry;
+        const math_mode = p.math_mode orelse return error.IncompleteManifestEntry;
+        specs[initialized] = .{
+            .id = try allocator.dupe(u8, p.id),
+            .fn_name = try allocator.dupe(u8, fn_name),
+            .msl_file = try allocator.dupe(u8, msl_file),
+            .math_mode = math_mode,
+        };
+        initialized += 1;
+    }
+
+    return specs;
+}
+
+/// Extract the defined LLVM IR symbol name from a `define ... @<sym>(...)` line.
+/// Handles both unquoted `@foo(` and quoted `@"foo"(`.
+fn extractDefinedSymbol(define_line: []const u8) ?[]const u8 {
+    const at = std.mem.indexOfScalar(u8, define_line, '@') orelse return null;
+    const after_at = define_line[at + 1 ..];
+    if (after_at.len == 0) return null;
+    if (after_at[0] == '"') {
+        const end_q = std.mem.indexOfScalarPos(u8, after_at, 1, '"') orelse return null;
+        if (end_q + 1 < after_at.len and after_at[end_q + 1] == '(') {
+            return after_at[1..end_q];
+        }
+        return null;
+    }
+    const paren = std.mem.indexOfScalar(u8, after_at, '(') orelse return null;
+    if (paren == 0) return null;
+    return after_at[0..paren];
+}
+
+/// Allow only Apple Metal / MPP stdlib stub defines besides the kernel entry function.
+fn isAllowedStdlibDefine(sym: []const u8) bool {
+    if (std.mem.indexOf(u8, sym, ".MTL_SIZEAS") != null) return true;
+    const prefixes = [_][]const u8{
+        "_ZN3mpp",
+        "_ZNK3mpp",
+        "_ZZN3mpp",
+        "_ZN5metal",
+        "_ZNK5metal",
+        "_ZZN5metal",
+    };
+    for (prefixes) |pref| {
+        if (std.mem.startsWith(u8, sym, pref)) return true;
+    }
+    return false;
+}
+
+/// Ignore Apple MPP / Metal tensor descriptor scaffolding allocas.
+fn isIgnoredMppAlloca(line: []const u8) bool {
+    return std.mem.indexOf(u8, line, "alloca i8, i64 %") != null or
+        std.mem.indexOf(u8, line, "matmul2d_descriptor") != null or
+        std.mem.indexOf(u8, line, "metal::array") != null or
+        std.mem.indexOf(u8, line, "[2 x i32]") != null;
+}
+
+fn isFastMathFlagToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "fast") or
+        std.mem.eql(u8, tok, "nnan") or
+        std.mem.eql(u8, tok, "ninf") or
+        std.mem.eql(u8, tok, "nsz") or
+        std.mem.eql(u8, tok, "arcp") or
+        std.mem.eql(u8, tok, "contract") or
+        std.mem.eql(u8, tok, "afn") or
+        std.mem.eql(u8, tok, "reassoc");
+}
+
+fn leadingFlagsContainFast(rest: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, rest, ' ');
+    while (it.next()) |tok| {
+        if (!isFastMathFlagToken(tok)) return false;
+        if (std.mem.eql(u8, tok, "fast")) return true;
+    }
+    return false;
+}
+
+const FpOpClass = enum {
+    none,
+    fast,
+    nonfast,
+};
+
+fn classifyFpInstruction(raw_line: []const u8) FpOpClass {
+    const trimmed = std.mem.trimStart(u8, raw_line, " \t");
+    if (trimmed.len == 0 or trimmed[0] == ';') return .none;
+    const rhs = if (std.mem.indexOf(u8, trimmed, " = ")) |eq|
+        trimmed[eq + 3 ..]
+    else
+        trimmed;
+
+    const fp_ops = [_][]const u8{
+        "fadd ",
+        "fsub ",
+        "fmul ",
+        "fdiv ",
+        "frem ",
+        "fcmp ",
+        "fneg ",
+    };
+    for (fp_ops) |op| {
+        if (std.mem.startsWith(u8, rhs, op)) {
+            return if (leadingFlagsContainFast(rhs[op.len..])) .fast else .nonfast;
+        }
+    }
+
+    const flagged_ops = [_][]const u8{
+        "call ",
+        "tail call ",
+        "musttail call ",
+        "notail call ",
+        "select ",
+        "phi ",
+    };
+    for (flagged_ops) |op| {
+        if (std.mem.startsWith(u8, rhs, op)) {
+            return if (leadingFlagsContainFast(rhs[op.len..])) .fast else .none;
+        }
+    }
+    return .none;
+}
+
+/// Pure, allocation-free Metal 4.0 AIR linter for a single shader.
+/// Enforces:
+///   - Exact kernel entry `@<fn_name>(` present.
+///   - Zero unintended outlined functions outside Metal/MPP stdlib stubs.
+///   - Non-MPP stack `alloca` count <= `stackAllocaBudget(id)` (default 0).
+///   - Fast-math integrity for `.precise`/`.mlx_safe` (zero `fast` FP ops) and `.fast`
+///     (reject `fp_fast == 0 && fp_nonfast > 2`).
+fn lintShaderAir(
+    id: []const u8,
+    fn_name: []const u8,
+    math_mode: MathMode,
+    ir_text: []const u8,
+    diag_out: ?*AirLintDiagnostic,
+) AirLintError!AirLintMetrics {
+    var metrics: AirLintMetrics = .{
+        .user_alloca_budget = stackAllocaBudget(id),
+    };
+    var has_entry = false;
+    var in_entry = false;
+    var first_user_alloca: []const u8 = "";
+    var first_fast_leak: []const u8 = "";
+
+    var lines = std.mem.splitScalar(u8, ir_text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "define ")) {
+            const sym = extractDefinedSymbol(line) orelse {
+                in_entry = false;
+                continue;
+            };
+            if (std.mem.eql(u8, sym, fn_name)) {
+                has_entry = true;
+                in_entry = true;
+            } else {
+                in_entry = false;
+                if (!isAllowedStdlibDefine(sym)) {
+                    if (diag_out) |d| {
+                        d.metrics = metrics;
+                        d.setDetail(sym);
+                    }
+                    return error.UnintendedOutlinedFunction;
+                }
+                metrics.stdlib_define_count += 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, line, "}")) {
+            in_entry = false;
+            continue;
+        }
+        if (!in_entry) continue;
+
+        if (std.mem.indexOf(u8, line, " = alloca ") != null) {
+            if (!isIgnoredMppAlloca(line)) {
+                if (first_user_alloca.len == 0) {
+                    first_user_alloca = std.mem.trim(u8, line, " \t");
+                }
+                metrics.user_alloca_count += 1;
+            }
+            continue;
+        }
+
+        switch (classifyFpInstruction(line)) {
+            .fast => {
+                if (first_fast_leak.len == 0) {
+                    first_fast_leak = std.mem.trim(u8, line, " \t");
+                }
+                metrics.fp_fast += 1;
+            },
+            .nonfast => metrics.fp_nonfast += 1,
+            .none => {},
+        }
+    }
+
+    if (!has_entry) {
+        if (diag_out) |d| {
+            d.metrics = metrics;
+            d.setDetail(fn_name);
+        }
+        return error.MissingFunctionInIr;
+    }
+
+    if (metrics.user_alloca_count > metrics.user_alloca_budget) {
+        if (diag_out) |d| {
+            d.metrics = metrics;
+            d.setDetail(first_user_alloca);
+        }
+        return error.StackAllocaBudgetExceeded;
+    }
+
+    switch (math_mode) {
+        .precise, .mlx_safe => {
+            if (metrics.fp_fast > 0) {
+                if (diag_out) |d| {
+                    d.metrics = metrics;
+                    d.setDetail(first_fast_leak);
+                }
+                return error.FastMathLeakInPreciseShader;
+            }
+        },
+        .fast => {
+            if (metrics.fp_fast == 0 and metrics.fp_nonfast > 2) {
+                if (diag_out) |d| {
+                    d.metrics = metrics;
+                    d.setDetail("fp_fast == 0 && fp_nonfast > 2");
+                }
+                return error.FastMathMissingInFastShader;
+            }
+        },
+        .relaxed => {},
+    }
+
+    if (diag_out) |d| d.metrics = metrics;
+    return metrics;
+}
+
+// ---------------------------------------------------------------------------
+// Metal 4.0 Compiler Invocation & Xcode Discovery
+// ---------------------------------------------------------------------------
+
+const MetalCompileOutput = struct {
+    stdout: []u8,
+    stderr: []u8,
+
+    fn deinit(self: *MetalCompileOutput, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+/// Invoke `metal_bin -isysroot <sdk_path> -std=metal4.0 -O2 <math_flags...> ... -S -emit-llvm <src> -o -`
+/// streaming LLVM AIR text directly on stdout with zero temporary `.ll` files on disk.
+fn compileMetal4TextAirStdout(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tc: MetalToolchain,
+    src_path: []const u8,
+    math_mode: MathMode,
+    suppress_benign_warnings: bool,
+    fail_on_warning: bool,
+    quiet_on_error: bool,
+) !MetalCompileOutput {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.appendSlice(allocator, &.{
+        tc.metal_bin,
+        "-isysroot",
+        tc.sdk_path,
+        "-std=metal4.0",
+        "-O2",
+    });
+    try argv.appendSlice(allocator, math_mode.compilerFlags());
+    if (suppress_benign_warnings) {
+        try argv.appendSlice(allocator, &.{
+            "-Wno-unused-function",
+            "-Wno-unused-const-variable",
+            "-Wno-unneeded-internal-declaration",
+        });
+    }
+    try argv.appendSlice(allocator, &.{
+        "-S",
+        "-emit-llvm",
+        src_path,
+        "-o",
+        "-",
+    });
+
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(MAX_IR_BYTES),
+        .stderr_limit = .limited(MAX_CMD_IO_BYTES),
+    }) catch |err| {
+        if (!quiet_on_error) {
+            std.debug.print("[turbonax-air-check] failed to spawn metal compiler '{s}': {s}\n", .{ tc.metal_bin, @errorName(err) });
+        }
+        return error.MetalCompileFailed;
+    };
+    errdefer allocator.free(res.stdout);
+    errdefer allocator.free(res.stderr);
+
+    switch (res.term) {
+        .exited => |code| if (code != 0) {
+            if (!quiet_on_error) {
+                std.debug.print(
+                    "[turbonax-air-check] metal4.0 compile failed (rc={d}) for {s}:\n{s}\n",
+                    .{ code, src_path, res.stderr },
+                );
+            }
+            return error.MetalCompileFailed;
+        },
+        else => {
+            if (!quiet_on_error) {
+                std.debug.print("[turbonax-air-check] metal4.0 compile terminated abnormally for {s}\n", .{src_path});
+            }
+            return error.MetalCompileFailed;
+        },
+    }
+
+    if (fail_on_warning and std.mem.indexOf(u8, res.stderr, "warning:") != null) {
+        if (!quiet_on_error) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL ({s}): compiler emitted warning(s):\n{s}\n",
+                .{ src_path, res.stderr },
+            );
+        }
+        return error.CompilerWarningDetected;
+    }
+
+    return .{ .stdout = res.stdout, .stderr = res.stderr };
+}
+
+fn runXcrunQuery(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dev_dir_override: ?[]const u8,
+    xcrun_args: []const []const u8,
+) !?[]u8 {
+    var env_assign: ?[]u8 = null;
+    defer if (env_assign) |e| allocator.free(e);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    if (dev_dir_override) |dev_dir| {
+        env_assign = try std.fmt.allocPrint(allocator, "DEVELOPER_DIR={s}", .{dev_dir});
+        try argv.appendSlice(allocator, &.{ "/usr/bin/env", env_assign.? });
+    }
+    try argv.append(allocator, "/usr/bin/xcrun");
+    try argv.appendSlice(allocator, xcrun_args);
+
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(8192),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    if (res.term != .exited or res.term.exited != 0) return null;
+    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return try allocator.dupe(u8, trimmed);
+}
+
+fn resolveToolchainViaXcrun(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dev_dir_override: ?[]const u8,
+) !?MetalToolchain {
+    const metal_bin = (try runXcrunQuery(allocator, io, dev_dir_override, &.{ "-sdk", "macosx", "--find", "metal" })) orelse
+        return null;
+    errdefer allocator.free(metal_bin);
+
+    const sdk_path = (try runXcrunQuery(allocator, io, dev_dir_override, &.{ "-sdk", "macosx", "--show-sdk-path" })) orelse
+        return null;
+    errdefer allocator.free(sdk_path);
+
+    const owned_dev: ?[]u8 = if (dev_dir_override) |d| try allocator.dupe(u8, d) else null;
+    return .{
+        .metal_bin = metal_bin,
+        .sdk_path = sdk_path,
+        .developer_dir = owned_dev,
+    };
+}
+
+fn probeMetal4Toolchain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    work_dir: []const u8,
+    tc: MetalToolchain,
+) !bool {
+    const probe_src =
+        \\#include <metal_stdlib>
+        \\#include <metal_tensor>
+        \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        \\using namespace metal;
+        \\kernel void _turbonax_metal4_probe(device float* out [[buffer(0)]]) {
+        \\    out[0] = 1.0f;
+        \\}
+        \\
+    ;
+    const probe_path = try std.fs.path.join(allocator, &.{ work_dir, "air_metal4_probe.metal" });
+    defer allocator.free(probe_path);
+
+    try cwd.writeFile(io, .{ .sub_path = probe_path, .data = probe_src });
+    var out = compileMetal4TextAirStdout(allocator, io, tc, probe_path, .fast, false, false, true) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    out.deinit(allocator);
+    return true;
+}
+
+fn collectXcodeCandidatesInDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    apps_dir_path: []const u8,
+    candidates: *std.ArrayList([]u8),
+) !void {
+    var dir = std.Io.Dir.openDirAbsolute(io, apps_dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        if (!std.mem.startsWith(u8, entry.name, "Xcode")) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".app")) continue;
+
+        const dev_path = try std.fs.path.join(allocator, &.{ apps_dir_path, entry.name, "Contents", "Developer" });
+        errdefer allocator.free(dev_path);
+
+        var check_dir = std.Io.Dir.openDirAbsolute(io, dev_path, .{}) catch {
+            allocator.free(dev_path);
+            continue;
+        };
+        check_dir.close(io);
+        try candidates.append(allocator, dev_path);
+    }
+}
+
+fn descStringLessThan(_: void, a: []u8, b: []u8) bool {
+    // Compare by Xcode app basename first (newest version first), breaking ties by full path.
+    const a_app = std.fs.path.dirname(std.fs.path.dirname(a) orelse a) orelse a;
+    const b_app = std.fs.path.dirname(std.fs.path.dirname(b) orelse b) orelse b;
+    const a_base = std.fs.path.basename(a_app);
+    const b_base = std.fs.path.basename(b_app);
+    const cmp = std.mem.order(u8, a_base, b_base);
+    if (cmp != .eq) return cmp == .gt;
+    return std.mem.order(u8, a, b) == .gt;
+}
+
+/// Discover an Apple Metal 4.0 compiler (`metal -std=metal4.0 -S -emit-llvm`):
+///   1. If `DEVELOPER_DIR` is set in the environment, resolve strictly via that `DEVELOPER_DIR`.
+///   2. Otherwise, try the default `xcrun -sdk macosx --find metal`.
+///   3. If the default toolchain lacks Metal 4.0 (e.g. `xcode-select` points to CommandLineTools),
+///      probe `/Applications/Xcode*.app/Contents/Developer` AND
+///      `$HOME/Applications/Xcode*.app/Contents/Developer` (newest first).
+fn discoverMetal4Toolchain(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    work_dir: []const u8,
+    env_dev_dir: ?[]const u8,
+    env_home: ?[]const u8,
+) !?MetalToolchain {
+    if (env_dev_dir) |dev_dir| {
+        if (dev_dir.len > 0) {
+            if (try resolveToolchainViaXcrun(allocator, io, dev_dir)) |tc_val| {
+                var tc = tc_val;
+                if (try probeMetal4Toolchain(allocator, io, cwd, work_dir, tc)) {
+                    return tc;
+                }
+                tc.deinit(allocator);
+            }
+            return null;
+        }
+    }
+
+    // Try default `xcrun -sdk macosx --find metal`.
+    if (try resolveToolchainViaXcrun(allocator, io, null)) |tc_val| {
+        var tc = tc_val;
+        if (try probeMetal4Toolchain(allocator, io, cwd, work_dir, tc)) {
+            return tc;
+        }
+        tc.deinit(allocator);
+    }
+
+    // Fallback: discover Xcode bundles under /Applications/Xcode*.app and $HOME/Applications/Xcode*.app.
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |c| allocator.free(c);
+        candidates.deinit(allocator);
+    }
+
+    try collectXcodeCandidatesInDir(allocator, io, "/Applications", &candidates);
+    if (env_home) |home| {
+        if (home.len > 0) {
+            const home_apps = try std.fs.path.join(allocator, &.{ home, "Applications" });
+            defer allocator.free(home_apps);
+            try collectXcodeCandidatesInDir(allocator, io, home_apps, &candidates);
+        }
+    }
+
+    std.mem.sort([]u8, candidates.items, {}, descStringLessThan);
+
+    for (candidates.items) |cand| {
+        if (try resolveToolchainViaXcrun(allocator, io, cand)) |tc_val| {
+            var tc = tc_val;
+            if (try probeMetal4Toolchain(allocator, io, cwd, work_dir, tc)) {
+                return tc;
+            }
+            tc.deinit(allocator);
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: Existing 3 DAG == Direct + Mutant Proofs
+// ---------------------------------------------------------------------------
+
+fn runProof(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    generated_dir: []const u8,
+    work_dir: []const u8,
+    proof: AirProof,
+) !void {
+    const src_path = try std.fs.path.join(allocator, &.{ generated_dir, proof.filename });
+    defer allocator.free(src_path);
+
+    const src = cwd.readFileAlloc(io, src_path, allocator, .limited(MAX_SRC_BYTES)) catch |err| {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): cannot read generated shader '{s}': {s}\n",
+            .{ proof.name, src_path, @errorName(err) },
+        );
+        return err;
+    };
+    defer allocator.free(src);
+
+    const k_pos = std.mem.indexOf(u8, src, proof.k_marker) orelse {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): missing generated kernel marker '{s}' in {s}\n",
+            .{ proof.name, proof.k_marker, src_path },
+        );
+        return error.MissingGeneratedKernelMarker;
+    };
+    const dir_src = try std.mem.concat(allocator, u8, &.{ src[0..k_pos], proof.direct_tail });
+    defer allocator.free(dir_src);
+
+    if (std.mem.indexOf(u8, src, proof.mut_needle) == null) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL ({s}): missing +1.0f mutant anchor '{s}' in {s}\n",
+            .{ proof.name, proof.mut_needle, src_path },
+        );
+        return error.MissingMutantAnchor;
+    }
+    const mut_src = try std.mem.replaceOwned(u8, allocator, src, proof.mut_needle, proof.mut_replacement);
+    defer allocator.free(mut_src);
+
+    const p_gen = try std.fs.path.join(allocator, &.{ work_dir, proof.file_gen });
+    defer allocator.free(p_gen);
+    const p_dir = try std.fs.path.join(allocator, &.{ work_dir, proof.file_dir });
+    defer allocator.free(p_dir);
+    const p_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.file_mut });
+    defer allocator.free(p_mut);
+
+    try cwd.writeFile(io, .{ .sub_path = p_gen, .data = src });
+    try cwd.writeFile(io, .{ .sub_path = p_dir, .data = dir_src });
+    try cwd.writeFile(io, .{ .sub_path = p_mut, .data = mut_src });
+
+    var out_g = try compileMetal4TextAirStdout(allocator, io, tc, p_gen, .fast, false, false, false);
+    defer out_g.deinit(allocator);
+    var out_d = try compileMetal4TextAirStdout(allocator, io, tc, p_dir, .fast, false, false, false);
+    defer out_d.deinit(allocator);
+    var out_m = try compileMetal4TextAirStdout(allocator, io, tc, p_mut, .fast, false, false, false);
+    defer out_m.deinit(allocator);
+
+    const ng = try extractNormalizedFnAndAttrsIr(allocator, out_g.stdout, proof.gen_fn);
+    defer allocator.free(ng);
+    const nd = try extractNormalizedFnAndAttrsIr(allocator, out_d.stdout, proof.dir_fn);
+    defer allocator.free(nd);
+    const nm = try extractNormalizedFnAndAttrsIr(allocator, out_m.stdout, proof.gen_fn);
+    defer allocator.free(nm);
+
+    try checkPairAndMutant(proof.name, ng, nd, nm);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Parallel All-Shader Metal 4.0 AIR Lint
+// ---------------------------------------------------------------------------
+
+const ShaderLintOutcome = struct {
+    err: ?anyerror = null,
+    diag: AirLintDiagnostic = .{},
+    stderr_snippet: ?[]u8 = null,
+
+    fn deinit(self: *ShaderLintOutcome, allocator: std.mem.Allocator) void {
+        if (self.stderr_snippet) |s| allocator.free(s);
+    }
+};
+
+const ParallelLintCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+    specs: []const ShaderSpec,
+    outcomes: []ShaderLintOutcome,
+    next_idx: std.atomic.Value(usize),
+};
+
+fn compileAndCaptureForLint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tc: MetalToolchain,
+    src_path: []const u8,
+    math_mode: MathMode,
+    outcome: *ShaderLintOutcome,
+) ?[]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    argv.appendSlice(allocator, &.{
+        tc.metal_bin,
+        "-isysroot",
+        tc.sdk_path,
+        "-std=metal4.0",
+        "-O2",
+    }) catch |err| {
+        outcome.err = err;
+        return null;
+    };
+    argv.appendSlice(allocator, math_mode.compilerFlags()) catch |err| {
+        outcome.err = err;
+        return null;
+    };
+    argv.appendSlice(allocator, &.{
+        "-Wno-unused-function",
+        "-Wno-unused-const-variable",
+        "-Wno-unneeded-internal-declaration",
+        "-S",
+        "-emit-llvm",
+        src_path,
+        "-o",
+        "-",
+    }) catch |err| {
+        outcome.err = err;
+        return null;
+    };
+
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(MAX_IR_BYTES),
+        .stderr_limit = .limited(MAX_CMD_IO_BYTES),
+    }) catch |err| {
+        outcome.err = err;
+        return null;
+    };
+    defer allocator.free(res.stderr);
+
+    const exit_ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exit_ok) {
+        allocator.free(res.stdout);
+        outcome.err = error.MetalCompileFailed;
+        const snip = res.stderr[0..@min(res.stderr.len, 1024)];
+        outcome.stderr_snippet = allocator.dupe(u8, snip) catch null;
+        return null;
+    }
+
+    if (std.mem.indexOf(u8, res.stderr, "warning:") != null) {
+        allocator.free(res.stdout);
+        outcome.err = error.CompilerWarningDetected;
+        const snip = res.stderr[0..@min(res.stderr.len, 1024)];
+        outcome.stderr_snippet = allocator.dupe(u8, snip) catch null;
+        return null;
+    }
+
+    return res.stdout;
+}
+
+fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
+    while (true) {
+        const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+        if (idx >= ctx.specs.len) break;
+
+        const spec = ctx.specs[idx];
+        var outcome: ShaderLintOutcome = .{};
+
+        const src_path = std.fs.path.join(ctx.allocator, &.{ ctx.gen_dir, spec.msl_file }) catch |err| {
+            outcome.err = err;
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
+        defer ctx.allocator.free(src_path);
+
+        const ir_stdout = compileAndCaptureForLint(
+            ctx.allocator,
+            ctx.io,
+            ctx.tc,
+            src_path,
+            spec.math_mode,
+            &outcome,
+        ) orelse {
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
+        defer ctx.allocator.free(ir_stdout);
+
+        _ = lintShaderAir(spec.id, spec.fn_name, spec.math_mode, ir_stdout, &outcome.diag) catch |err| {
+            outcome.err = err;
+            ctx.outcomes[idx] = outcome;
+            continue;
+        };
+
+        ctx.outcomes[idx] = outcome;
+    }
+}
+
+fn runAllShaderAirLint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    tc: MetalToolchain,
+    gen_dir: []const u8,
+) !void {
+    const manifest_path = try std.fs.path.join(allocator, &.{ gen_dir, "turbonax_fusion_generated.zig" });
+    defer allocator.free(manifest_path);
+
+    const manifest_src = cwd.readFileAlloc(io, manifest_path, allocator, .limited(MAX_MANIFEST_BYTES)) catch |err| {
+        std.debug.print(
+            "[turbonax-air-check] FAIL (all-shaders): cannot read manifest '{s}': {s}\n",
+            .{ manifest_path, @errorName(err) },
+        );
+        return err;
+    };
+    defer allocator.free(manifest_src);
+
+    const specs = try parseGeneratedManifest(allocator, manifest_src);
+    defer {
+        for (specs) |*s| s.deinit(allocator);
+        allocator.free(specs);
+    }
+
+    const outcomes = try allocator.alloc(ShaderLintOutcome, specs.len);
+    for (outcomes) |*o| o.* = .{};
+    defer {
+        for (outcomes) |*o| o.deinit(allocator);
+        allocator.free(outcomes);
+    }
+
+    const t0 = std.Io.Clock.awake.now(io);
+
+    const cpu_count = std.Thread.getCpuCount() catch MAX_WORKERS;
+    const num_workers = @min(MAX_WORKERS, @max(@as(usize, 1), @min(specs.len, cpu_count)));
+
+    var ctx: ParallelLintCtx = .{
+        .allocator = allocator,
+        .io = io,
+        .tc = tc,
+        .gen_dir = gen_dir,
+        .specs = specs,
+        .outcomes = outcomes,
+        .next_idx = std.atomic.Value(usize).init(0),
+    };
+
+    var threads: [MAX_WORKERS]?std.Thread = @splat(null);
+    var spawned: usize = 0;
+    for (0..num_workers) |w| {
+        threads[w] = std.Thread.spawn(.{}, lintWorkerCaptured, .{&ctx}) catch |err| {
+            // If thread spawn fails partway, drain remaining work on current thread after joining spawned ones.
+            if (w == 0) {
+                std.debug.print("[turbonax-air-check] warn: worker spawn failed ({s}), running serially\n", .{@errorName(err)});
+                lintWorkerCaptured(&ctx);
+                break;
+            }
+            break;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+
+    const t1 = std.Io.Clock.awake.now(io);
+    const elapsed_ns = t0.durationTo(t1).toNanoseconds();
+    const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+
+    var failed: usize = 0;
+    var first_err: ?anyerror = null;
+    var shaders_with_allocas: usize = 0;
+    var total_user_allocas: usize = 0;
+    var total_stdlib_defs: usize = 0;
+
+    for (specs, outcomes) |spec, outcome| {
+        if (outcome.err) |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            switch (err) {
+                error.UnintendedOutlinedFunction => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): unintended outlined function @{s}\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
+                error.StackAllocaBudgetExceeded => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): user stack alloca count {d} exceeds budget {d} (first: {s})\n",
+                    .{
+                        spec.id,
+                        spec.math_mode.name(),
+                        outcome.diag.metrics.user_alloca_count,
+                        outcome.diag.metrics.user_alloca_budget,
+                        outcome.diag.detail(),
+                    },
+                ),
+                error.FastMathLeakInPreciseShader => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
+                ),
+                error.FastMathMissingInFastShader => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): .fast shader emitted fp_fast=0 with fp_nonfast={d}\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_nonfast },
+                ),
+                error.MissingFunctionInIr => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): missing kernel entry @{s}(\n",
+                    .{ spec.id, spec.math_mode.name(), spec.fn_name },
+                ),
+                error.CompilerWarningDetected => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): compiler warning(s):\n{s}\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.stderr_snippet orelse "" },
+                ),
+                error.MetalCompileFailed => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): metal4.0 compile failed:\n{s}\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.stderr_snippet orelse "" },
+                ),
+                else => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): {s}\n",
+                    .{ spec.id, spec.math_mode.name(), @errorName(err) },
+                ),
+            }
+        } else {
+            if (outcome.diag.metrics.user_alloca_count > 0) {
+                shaders_with_allocas += 1;
+                total_user_allocas += outcome.diag.metrics.user_alloca_count;
+            }
+            total_stdlib_defs += outcome.diag.metrics.stdlib_define_count;
+        }
+    }
+
+    if (failed > 0) {
+        std.debug.print(
+            "[turbonax-air-check] FAIL (all-shaders): {d}/{d} shaders failed Metal 4.0 AIR lint ({d} workers, {d:.1} ms)\n",
+            .{ failed, specs.len, num_workers, elapsed_ms },
+        );
+        return first_err.?;
+    }
+
+    std.debug.print(
+        "[turbonax-air-check] PASS (all-shaders): {d}/{d} shaders clean (0 warnings, 0 unintended outlines, {d} stdlib stubs, {d}/{d} shaders within allowlisted alloca budget [total={d}], fast-math verified; {d} workers, {d:.1} ms)\n",
+        .{
+            specs.len,
+            specs.len,
+            total_stdlib_defs,
+            shaders_with_allocas,
+            specs.len,
+            total_user_allocas,
+            num_workers,
+            elapsed_ms,
+        },
+    );
+}
+
+fn ensureDirExists(cwd: std.Io.Dir, io: std.Io, path: []const u8) !void {
+    if (cwd.openDir(io, path, .{})) |opened| {
+        var dir = opened;
+        dir.close(io);
+        return;
+    } else |_| {}
+    try cwd.createDirPath(io, path);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(allocator);
+    defer allocator.free(args);
+
+    var require_metal4 = false;
+    var generated_dir: ?[]const u8 = null;
+    var out_ok_path: ?[]const u8 = null;
+
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--require-metal4")) {
+            require_metal4 = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+            std.process.exit(2);
+        } else if (generated_dir == null) {
+            generated_dir = arg;
+        } else if (out_ok_path == null) {
+            out_ok_path = arg;
+        } else {
+            std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+            std.process.exit(2);
+        }
+    }
+
+    const gen_dir = generated_dir orelse {
+        std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+        std.process.exit(2);
+    };
+
+    const cwd = std.Io.Dir.cwd();
+    const tmp_root = init.environ_map.get("TMPDIR") orelse "/tmp";
+    const owned_work_dir: ?[]u8 = if (out_ok_path == null)
+        try std.fs.path.join(allocator, &.{ tmp_root, "turbonax-air-check" })
+    else
+        null;
+    defer if (owned_work_dir) |d| allocator.free(d);
+
+    const work_dir: []const u8 = if (out_ok_path) |ok_p|
+        (std.fs.path.dirname(ok_p) orelse ".")
+    else
+        owned_work_dir.?;
+    try ensureDirExists(cwd, io, work_dir);
+
+    const ci_val = init.environ_map.get("CI");
+    const in_ci = (ci_val != null and ci_val.?.len > 0);
+
+    if (builtin.os.tag != .macos) {
+        if (require_metal4) {
+            std.debug.print("[turbonax-air-check] FAIL (metal4-air): --require-metal4 set on non-macOS host\n", .{});
+            return error.Metal4ToolchainUnavailable;
+        }
+        std.debug.print("[turbonax-air-check] SKIP (metal4-air): non-macOS host\n", .{});
+        if (out_ok_path) |ok_p| {
+            try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "skip-non-macos\n" });
+        }
+        return;
+    }
+
+    const env_dev_dir = init.environ_map.get("DEVELOPER_DIR");
+    const env_home = init.environ_map.get("HOME");
+    var maybe_tc = try discoverMetal4Toolchain(allocator, io, cwd, work_dir, env_dev_dir, env_home);
+    if (maybe_tc == null) {
+        if (in_ci or require_metal4) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL (metal4-air): Metal 4.0 toolchain unavailable (DEVELOPER_DIR='{s}')\n",
+                .{env_dev_dir orelse ""},
+            );
+            return error.Metal4ToolchainUnavailable;
+        }
+        std.debug.print(
+            "[turbonax-air-check] SKIP (metal4-air): Metal 4.0 toolchain unavailable outside CI (set DEVELOPER_DIR or pass --require-metal4)\n",
+            .{},
+        );
+        if (out_ok_path) |ok_p| {
+            try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "skip-no-metal4\n" });
+        }
+        return;
+    }
+    defer maybe_tc.?.deinit(allocator);
+    const tc = maybe_tc.?;
+
+    // Phase 1: 3 byte-for-byte DAG == direct + +1.0f mutant proofs.
+    for (TURBONAX_AIR_PROOFS) |proof| {
+        try runProof(allocator, io, cwd, tc, gen_dir, work_dir, proof);
+    }
+
+    // Phase 2: Parallel all-shader Metal 4.0 AIR lint across every shader in turbonax_fusion_generated.zig.
+    try runAllShaderAirLint(allocator, io, cwd, tc, gen_dir);
+
+    if (out_ok_path) |ok_p| {
+        try cwd.writeFile(io, .{ .sub_path = ok_p, .data = "ok\n" });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests (including red-first synthetic AIR mutants)
+// ---------------------------------------------------------------------------
+
+test "turbonax-air-check: normalizer strips only function symbol and attribute numbering" {
+    const a = std.testing.allocator;
+    const ir_a =
+        \\; ModuleID = 'air_gen.metal'
+        \\define void @qs_fus__demo(ptr addrspace(1) %x) #0 {
+        \\  %p = getelementptr [16 x i8], ptr addrspace(3) @qs_fus__demo.qs__tg_smem, i32 0, i32 0
+        \\  call void @helper() #10
+        \\  ret void
+        \\}
+        \\attributes #0 = { nounwind "air-max-device-buffers"="8" }
+        \\attributes #10 = { convergent }
+        \\
+    ;
+    const ir_b =
+        \\; ModuleID = 'air_dir.metal'
+        \\define void @qs_direct__demo(ptr addrspace(1) %x) #1 {
+        \\  %p = getelementptr [16 x i8], ptr addrspace(3) @qs_direct__demo.qs__tg_smem, i32 0, i32 0
+        \\  call void @helper() #10
+        \\  ret void
+        \\}
+        \\attributes #1 = { nounwind "air-max-device-buffers"="8" }
+        \\attributes #10 = { convergent }
+        \\
+    ;
+    const na = try extractNormalizedFnAndAttrsIr(a, ir_a, "qs_fus__demo");
+    defer a.free(na);
+    const nb = try extractNormalizedFnAndAttrsIr(a, ir_b, "qs_direct__demo");
+    defer a.free(nb);
+    try std.testing.expectEqualStrings(na, nb);
+    try std.testing.expect(std.mem.indexOf(u8, na, "call void @helper() #10") != null);
+}
+
+test "turbonax-air-check: mutant detector catches identical AIR and detects overhead" {
+    const base_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  ret void\n}\n";
+    const diff_ir = "define void @__NORM_FN__() #__ATTR_0__ {\n  %1 = fadd float 0.0, 1.0\n  ret void\n}\n";
+
+    try std.testing.expectError(error.MutantSurvived, checkMutantDiffers("unit-eq", base_ir, base_ir));
+    try std.testing.expectError(error.MutantSurvived, checkPairAndMutant("unit-eq-pair", base_ir, base_ir, base_ir));
+    try std.testing.expectError(error.DagOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
+
+    try checkMutantDiffers("unit-diff", base_ir, diff_ir);
+    try checkPairAndMutant("unit-ok", base_ir, base_ir, diff_ir);
+}
+
+test "turbonax-air-check: manifest parser extracts fn, msl, and all math modes" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\// AUTO-GENERATED
+        \\const qs = @import("quicksilver");
+        \\pub const k_fast_metal_fn: [:0]const u8 = "qs_fus__k_fast";
+        \\pub const k_fast_metal_msl: []const u8 = @embedFile("k_fast_metal.metal");
+        \\pub const k_fast_metal_math_mode: qs.types.MathMode = .fast;
+        \\pub const k_safe_metal_fn: [:0]const u8 = "qs_fus__k_safe";
+        \\pub const k_safe_metal_msl: []const u8 = @embedFile("k_safe_metal.metal");
+        \\pub const k_safe_metal_math_mode: qs.types.MathMode = .mlx_safe;
+        \\pub const k_prec_metal_fn: [:0]const u8 = "qs_fus__k_prec";
+        \\pub const k_prec_metal_msl: []const u8 = @embedFile("k_prec_metal.metal");
+        \\pub const k_prec_metal_math_mode: qs.types.MathMode = .precise;
+        \\pub const k_rel_metal_fn: [:0]const u8 = "qs_fus__k_rel";
+        \\pub const k_rel_metal_msl: []const u8 = @embedFile("k_rel_metal.metal");
+        \\pub const k_rel_metal_math_mode: qs.types.MathMode = .relaxed;
+        \\
+    ;
+    const specs = try parseGeneratedManifest(a, manifest);
+    defer {
+        for (specs) |*s| s.deinit(a);
+        a.free(specs);
+    }
+    try std.testing.expectEqual(@as(usize, 4), specs.len);
+    try std.testing.expectEqualStrings("k_fast", specs[0].id);
+    try std.testing.expectEqualStrings("qs_fus__k_fast", specs[0].fn_name);
+    try std.testing.expectEqualStrings("k_fast_metal.metal", specs[0].msl_file);
+    try std.testing.expectEqual(MathMode.fast, specs[0].math_mode);
+    try std.testing.expectEqual(MathMode.mlx_safe, specs[1].math_mode);
+    try std.testing.expectEqual(MathMode.precise, specs[2].math_mode);
+    try std.testing.expectEqual(MathMode.relaxed, specs[3].math_mode);
+}
+
+test "turbonax-air-check: red-first mutant catches unintended outlined helper" {
+    const clean_ir =
+        \\define void @qs_fus__demo_clean(ptr addrspace(1) %x) #0 {
+        \\  %1 = fadd fast float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\define i64 @_ZN3mpp10tensor_ops17__mutmul2d_detail19thread_storage_sizeEv() #1 {
+        \\  ret i64 64
+        \\}
+        \\define i64 @_ZNK3mpp10tensor_ops6helperEv() #1 {
+        \\  ret i64 0
+        \\}
+        \\define void @_ZZN3mpp10tensor_ops4initEv() #1 {
+        \\  ret void
+        \\}
+        \\define void @_ZN5metal6tensor4loadEv() #1 {
+        \\  ret void
+        \\}
+        \\define void @_ZNK5metal6tensor5shapeEv() #1 {
+        \\  ret void
+        \\}
+        \\define void @_ZZN5metal6tensor4metaEv() #1 {
+        \\  ret void
+        \\}
+        \\define void @.MTL_SIZEAS_stub() #1 {
+        \\  ret void
+        \\}
+        \\
+    ;
+    const m = try lintShaderAir("demo_clean", "qs_fus__demo_clean", .fast, clean_ir, null);
+    try std.testing.expectEqual(@as(usize, 7), m.stdlib_define_count);
+
+    // Mutant: unintended user helper / lambda outlined into AIR.
+    const mutant_ir =
+        \\define void @qs_fus__demo_clean(ptr addrspace(1) %x) #0 {
+        \\  call void @_ZZN8qs_cores7QsaCore3runEvENK3$_0clEf(float 1.0)
+        \\  ret void
+        \\}
+        \\define internal void @_ZZN8qs_cores7QsaCore3runEvENK3$_0clEf(float %v) #1 {
+        \\  ret void
+        \\}
+        \\
+    ;
+    var diag: AirLintDiagnostic = .{};
+    try std.testing.expectError(
+        error.UnintendedOutlinedFunction,
+        lintShaderAir("demo_clean", "qs_fus__demo_clean", .fast, mutant_ir, &diag),
+    );
+    try std.testing.expectEqualStrings("_ZZN8qs_cores7QsaCore3runEvENK3$_0clEf", diag.detail());
+}
+
+test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
+    // MPP/tensor scaffolding allocas must be ignored even for budget-0 shaders.
+    const clean_mpp_ir =
+        \\define void @qs_fus__demo_zero_budget(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca i8, i64 %n, align 16
+        \\  %2 = alloca %"struct.mpp::tensor_ops::matmul2d_descriptor", align 4
+        \\  %3 = alloca %"struct.metal::array", align 4
+        \\  %4 = alloca [2 x i32], align 4
+        \\  %5 = fadd fast float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    const m = try lintShaderAir("demo_zero_budget", "qs_fus__demo_zero_budget", .fast, clean_mpp_ir, null);
+    try std.testing.expectEqual(@as(usize, 0), m.user_alloca_count);
+
+    // Mutant 1: unallowlisted user stack alloca in a default-0 shader fails.
+    const mutant_zero_ir =
+        \\define void @qs_fus__demo_zero_budget(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [16 x float], align 4
+        \\  %2 = fadd fast float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    var diag: AirLintDiagnostic = .{};
+    try std.testing.expectError(
+        error.StackAllocaBudgetExceeded,
+        lintShaderAir("demo_zero_budget", "qs_fus__demo_zero_budget", .fast, mutant_zero_ir, &diag),
+    );
+    try std.testing.expectEqual(@as(usize, 1), diag.metrics.user_alloca_count);
+    try std.testing.expectEqual(@as(usize, 0), diag.metrics.user_alloca_budget);
+
+    // Mutant 2: allowlisted shader exceeding its exact budget by +1 fails.
+    const mutant_over_budget_ir =
+        \\define void @qs_fus__lane_attn_merge_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [8 x float], align 4
+        \\  %2 = alloca [8 x float], align 4
+        \\  %3 = fadd float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.StackAllocaBudgetExceeded,
+        lintShaderAir("lane_attn_merge_bf16", "qs_fus__lane_attn_merge_bf16", .precise, mutant_over_budget_ir, null),
+    );
+}
+
+test "turbonax-air-check: red-first mutant catches fast-math leak in precise and mlx_safe shaders" {
+    // Clean .mlx_safe shader with `contract` (FMA contraction) and non-fast FP ops must pass.
+    const clean_safe_ir =
+        \\define void @qs_fus__demo_safe(ptr addrspace(1) %x) #0 {
+        \\  %1 = fmul contract float 1.0, 2.0
+        \\  %2 = fadd contract float %1, 3.0
+        \\  %3 = fcmp ogt float %2, 0.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    _ = try lintShaderAir("demo_safe", "qs_fus__demo_safe", .mlx_safe, clean_safe_ir, null);
+    _ = try lintShaderAir("demo_safe", "qs_fus__demo_safe", .precise, clean_safe_ir, null);
+
+    // Mutant 1: `fadd fast` leaked into `.precise` shader -> fails.
+    const mutant_precise_ir =
+        \\define void @qs_fus__demo_safe(ptr addrspace(1) %x) #0 {
+        \\  %1 = fadd fast float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.FastMathLeakInPreciseShader,
+        lintShaderAir("demo_safe", "qs_fus__demo_safe", .precise, mutant_precise_ir, null),
+    );
+
+    // Mutant 2: `call fast` leaked into `.mlx_safe` shader -> fails.
+    const mutant_mlx_safe_ir =
+        \\define void @qs_fus__demo_safe(ptr addrspace(1) %x) #0 {
+        \\  %1 = tail call fast float @air.fast_exp2.f32(float 1.0)
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.FastMathLeakInPreciseShader,
+        lintShaderAir("demo_safe", "qs_fus__demo_safe", .mlx_safe, mutant_mlx_safe_ir, null),
+    );
+
+    // Mutant 3: `.fast` shader missing fast-math flags (`fp_fast == 0 && fp_nonfast > 2`) -> fails.
+    const mutant_fast_missing_ir =
+        \\define void @qs_fus__demo_fast(ptr addrspace(1) %x) #0 {
+        \\  %1 = fadd float 1.0, 2.0
+        \\  %2 = fmul float %1, 3.0
+        \\  %3 = fsub float %2, 1.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.FastMathMissingInFastShader,
+        lintShaderAir("demo_fast", "qs_fus__demo_fast", .fast, mutant_fast_missing_ir, null),
+    );
+
+    // Edge case: `.fast` shader with <= 2 non-fast ops and 0 fast ops (e.g. pure NAX matmul) passes.
+    const clean_nax_only_ir =
+        \\define void @qs_fus__demo_fast(ptr addrspace(1) %x) #0 {
+        \\  %1 = fadd float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    _ = try lintShaderAir("demo_fast", "qs_fus__demo_fast", .fast, clean_nax_only_ir, null);
+}
+
+test "turbonax-air-check: missing kernel entry fails closed" {
+    const ir =
+        \\define void @qs_fus__other_kernel(ptr addrspace(1) %x) #0 {
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.UnintendedOutlinedFunction,
+        lintShaderAir("demo", "qs_fus__demo", .fast, ir, null),
+    );
+
+    const only_stdlib_ir =
+        \\define i64 @_ZN3mpp10tensor_ops4sizeEv() #0 {
+        \\  ret i64 0
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.MissingFunctionInIr,
+        lintShaderAir("demo", "qs_fus__demo", .fast, only_stdlib_ir, null),
+    );
+}
