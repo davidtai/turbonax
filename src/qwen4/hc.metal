@@ -9330,7 +9330,7 @@ float total_sq_21 = 0.0f;
 #pragma clang loop unroll(full)
 for (int g_i = 0; g_i < NSG_21; ++g_i) total_sq_21 += red_21[g_i];
 const float eps_21 = as_type<float>(uint(EPS_BITS));
-const float inv_rms_21 = metal::rsqrt(total_sq_21 / float(HIDDEN) + eps_21);
+const float inv_rms_21 = metal::fast::rsqrt(metal::fma(total_sq_21, 1.0f / float(HIDDEN), eps_21));
 if (tid_21 == 0u) inv_rms[size_t(m_idx_21) * size_t(HC) + size_t(s_idx_21)] = inv_rms_21;
 
 #if HC_WITH_INJ_OUT != 0
@@ -9394,15 +9394,15 @@ for (int c_i = 0; c_i < MAX_C_21; ++c_i) {
     TNX_FWHT256(rot_v, 0, lane_21);
     float t_max = 0.0f;
 #pragma clang loop unroll(full)
-    for (int r_i = 0; r_i < 8; ++r_i) t_max = metal::max(t_max, metal::abs(rot_v[r_i]));
+    for (int r_i = 0; r_i < 8; ++r_i) t_max = metal::fast::max(t_max, metal::fast::abs(rot_v[r_i]));
     const float a_max = simd_max(t_max);
-    const float sv = metal::max(precise::divide(a_max, 127.0f), FLOOR_S_21);
+    const float sv = metal::fast::max(precise::divide(a_max, 127.0f), FLOOR_S_21);
     const float inv_s = precise::divide(1.0f, sv);
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r_i = 0; r_i < 4; ++r_i) {
-      q0[r_i] = char(clamp(rint(rot_v[r_i] * inv_s), -127.0f, 127.0f));
-      q1[r_i] = char(clamp(rint(rot_v[4 + r_i] * inv_s), -127.0f, 127.0f));
+      q0[r_i] = char(metal::fast::clamp(metal::fast::rint(rot_v[r_i] * inv_s), -127.0f, 127.0f));
+      q1[r_i] = char(metal::fast::clamp(metal::fast::rint(rot_v[4 + r_i] * inv_s), -127.0f, 127.0f));
     }
     *(device uint2*)(xq + stream_off_21 + k_loc) = uint2(as_type<uint>(q0), as_type<uint>(q1));
     if (lane_21 == 0u) {
@@ -9757,8 +9757,8 @@ float v_23[8];
 for (int r_i = 0; r_i < 4; ++r_i) {
   const float a0 = d0_23[r_i];
   const float a1 = d1_23[r_i];
-  const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));
-  const float sw1 = a1 / (1.0f + metal::fast::exp(-a1));
+  const float sw0 = metal::fast::divide(a0, 1.0f + metal::fast::exp(-a0));
+  const float sw1 = metal::fast::divide(a1, 1.0f + metal::fast::exp(-a1));
   v_23[r_i] = (((smask_23 >> uint(r_i)) & 1u) != 0u) ? -sw0 : sw0;
   v_23[4 + r_i] = (((smask_23 >> uint(4 + r_i)) & 1u) != 0u) ? -sw1 : sw1;
 }
@@ -9766,15 +9766,15 @@ TNX_FWHT256(v_23, 0, lane_23);
 
 float t_23 = 0.0f;
 #pragma clang loop unroll(full)
-for (int r_i = 0; r_i < 8; ++r_i) t_23 = metal::max(t_23, metal::abs(v_23[r_i]));
+for (int r_i = 0; r_i < 8; ++r_i) t_23 = metal::fast::max(t_23, metal::fast::abs(v_23[r_i]));
 const float a_23 = simd_max(t_23);
-const float sv_23 = metal::max(precise::divide(a_23, 127.0f), FLOOR_S_23);
+const float sv_23 = metal::fast::max(precise::divide(a_23, 127.0f), FLOOR_S_23);
 const float inv_23 = precise::divide(1.0f, sv_23);
 char4 q0_23, q1_23;
 #pragma clang loop unroll(full)
 for (int r_i = 0; r_i < 4; ++r_i) {
-  q0_23[r_i] = char(clamp(rint(v_23[r_i] * inv_23), -127.0f, 127.0f));
-  q1_23[r_i] = char(clamp(rint(v_23[4 + r_i] * inv_23), -127.0f, 127.0f));
+  q0_23[r_i] = char(metal::fast::clamp(metal::fast::rint(v_23[r_i] * inv_23), -127.0f, 127.0f));
+  q1_23[r_i] = char(metal::fast::clamp(metal::fast::rint(v_23[4 + r_i] * inv_23), -127.0f, 127.0f));
 }
 *(device uint2*)(act_q + base_23) = uint2(as_type<uint>(q0_23), as_type<uint>(q1_23));
 if (lane_23 == 0u) act_s[m_idx_23] = sv_23;
@@ -9789,7 +9789,7 @@ if (int(lane_23) < hc_n_23) {
     tot_i += inj_part[size_t(s_i) * inj_m_stride_23 + size_t(m_idx_23) * size_t(hc_n_23) + size_t(o_i)];
   }
   const float raw_bf_23 = float(bfloat(tot_i));
-  inj[size_t(m_idx_23) * size_t(hc_n_23) + size_t(o_i)] = bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf_23)));
+  inj[size_t(m_idx_23) * size_t(hc_n_23) + size_t(o_i)] = bfloat(metal::fast::divide(2.0f, 1.0f + metal::fast::exp(-raw_bf_23)));
 }
 #endif
 

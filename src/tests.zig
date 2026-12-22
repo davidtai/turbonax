@@ -129,6 +129,9 @@ test "gpu-nax: qwen4/hc: fused HC norm+rot+write, inject, and SiLU+up+mix parity
 test "gpu-nax: qwen4/hc: Wave 31B B=1 L2_NSG4 + L1_BM2 0-ULP parity and repeat determinism" {
     try nax.qwen4.hc.suiteWave31HcB1Parity();
 }
+test "gpu-nax: qwen4/hc: hcUpMixPrefillFromHSmallM 1000 adversarial tie sets are bit-equal across all 32 rows" {
+    try nax.qwen4.hc.suiteSmallMIdenticalRowTie1000();
+}
 test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) repeats byte-identically at 256 and 8192 rows" {
     try nax.qwen4.ple.suiteRepeat();
 }
