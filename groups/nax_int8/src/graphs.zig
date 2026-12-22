@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
-//! PR 1 covers the 4 served `hint8_gemv` BF16 decode/verify rows (`BM in {1, 2, 3, 4}`, `B_BLK=256`):
+//! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
 //! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
-//! - `nax_int8_gemv_i8_b256f_m2_bf16`: `BM=2, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=2`)
-//! - `nax_int8_gemv_i8_b256f_m3_bf16`: `BM=3, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=3`)
-//! - `nax_int8_gemv_i8_b256f_m4_bf16`: `BM=4, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=4`)
+//! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
@@ -77,6 +75,14 @@ const TILES_GEMV = [_]c.TileShape{
     .{ .m = 2, .n = 8, .k = 256 },
     .{ .m = 3, .n = 8, .k = 256 },
     .{ .m = 4, .n = 8, .k = 256 },
+    .{ .m = 5, .n = 8, .k = 256 },
+    .{ .m = 6, .n = 8, .k = 256 },
+    .{ .m = 7, .n = 8, .k = 256 },
+    .{ .m = 8, .n = 8, .k = 256 },
+    .{ .m = 9, .n = 8, .k = 256 },
+    .{ .m = 10, .n = 8, .k = 256 },
+    .{ .m = 11, .n = 8, .k = 256 },
+    .{ .m = 12, .n = 8, .k = 256 },
 };
 
 const FULL_CONTEXT: c.ContextMask = .{
@@ -342,6 +348,14 @@ pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeGemvGraph("nax_int8_gemv_i8
 pub const graph_nax_int8_gemv_i8_b256f_m2_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m2_bf16", 2);
 pub const graph_nax_int8_gemv_i8_b256f_m3_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m3_bf16", 3);
 pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", 4);
+pub const graph_nax_int8_gemv_i8_b256f_m5_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m5_bf16", 5);
+pub const graph_nax_int8_gemv_i8_b256f_m6_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m6_bf16", 6);
+pub const graph_nax_int8_gemv_i8_b256f_m7_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m7_bf16", 7);
+pub const graph_nax_int8_gemv_i8_b256f_m8_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m8_bf16", 8);
+pub const graph_nax_int8_gemv_i8_b256f_m9_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m9_bf16", 9);
+pub const graph_nax_int8_gemv_i8_b256f_m10_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m10_bf16", 10);
+pub const graph_nax_int8_gemv_i8_b256f_m11_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m11_bf16", 11);
+pub const graph_nax_int8_gemv_i8_b256f_m12_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m12_bf16", 12);
 
 pub const GRAPHS = [_]GraphEntry{
     .{
@@ -362,6 +376,46 @@ pub const GRAPHS = [_]GraphEntry{
     .{
         .graph = graph_nax_int8_gemv_i8_b256f_m4_bf16,
         .gemv_tile = .{ .bm = 4, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m5_bf16,
+        .gemv_tile = .{ .bm = 5, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m6_bf16,
+        .gemv_tile = .{ .bm = 6, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m7_bf16,
+        .gemv_tile = .{ .bm = 7, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m8_bf16,
+        .gemv_tile = .{ .bm = 8, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m9_bf16,
+        .gemv_tile = .{ .bm = 9, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m10_bf16,
+        .gemv_tile = .{ .bm = 10, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m11_bf16,
+        .gemv_tile = .{ .bm = 11, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
+        .math_mode = "mlx_safe",
+    },
+    .{
+        .graph = graph_nax_int8_gemv_i8_b256f_m12_bf16,
+        .gemv_tile = .{ .bm = 12, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
         .math_mode = "mlx_safe",
     },
 };

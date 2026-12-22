@@ -216,6 +216,40 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_int8_gemv_m4_dir.metal",
         .file_mut = "air_int8_gemv_m4_mut.metal",
     },
+    // Proof 3: HINT8 Decode GEMV BM=12 (`PAIR=false`, max verify BM `tnx_hint8_gemv_blk_nsg4` counterpart).
+    .{
+        .name = "nax_int8_gemv_i8_b256f_m12_bf16",
+        .filename = "nax_int8_gemv_i8_b256f_m12_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemv_i8_b256f_m12_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemv_i8_b256f_m12_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemv_i8_b256f_m12_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxInt8GemvM12Binding {
+        \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Bf16DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemv_i8_b256f_m12_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+        \\    QS_BUF_IN(float, qs__op_w_s, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM12Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(val);",
+        .mut_replacement = "bfloat(val + 1.0f);",
+        .file_gen = "air_int8_gemv_m12_gen.metal",
+        .file_dir = "air_int8_gemv_m12_dir.metal",
+        .file_mut = "air_int8_gemv_m12_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

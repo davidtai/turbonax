@@ -18,7 +18,7 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const GEMV_NSG: u32 = 4;
 pub const GEMV_BN: u32 = 8;
 pub const GEMV_FG: u32 = 256;
-pub const MAX_COMPILED_BM: u32 = 4;
+pub const MAX_COMPILED_BM: u32 = 12;
 /// Served `fast3`/`nsg4` regime ceiling (`N >= 65536` dispatches `fast1` RPT=2 in v1, unported in PR 1).
 pub const MAX_SERVED_NSG4_N: u32 = 65535;
 
@@ -125,6 +125,14 @@ pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) 
             fusion_gen.nax_int8_gemv_i8_b256f_m2_bf16_metal_fn,
             fusion_gen.nax_int8_gemv_i8_b256f_m3_bf16_metal_fn,
             fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m5_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m6_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m7_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m8_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m9_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m10_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m11_bf16_metal_fn,
+            fusion_gen.nax_int8_gemv_i8_b256f_m12_bf16_metal_fn,
         },
     }),
     .dims = validateGemvDims,
@@ -151,6 +159,46 @@ fn bundleForBm(bm: u32) qs.KernelBundle {
             .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn,
             .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_msl,
             .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_math_mode,
+        },
+        5 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m5_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m5_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m5_bf16_metal_math_mode,
+        },
+        6 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m6_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m6_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m6_bf16_metal_math_mode,
+        },
+        7 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m7_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m7_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m7_bf16_metal_math_mode,
+        },
+        8 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m8_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m8_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m8_bf16_metal_math_mode,
+        },
+        9 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m9_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m9_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m9_bf16_metal_math_mode,
+        },
+        10 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m10_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m10_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m10_bf16_metal_math_mode,
+        },
+        11 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m11_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m11_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m11_bf16_metal_math_mode,
+        },
+        12 => .{
+            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m12_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m12_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m12_bf16_metal_math_mode,
         },
         else => unreachable,
     };
@@ -237,10 +285,10 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
     }
 
-    // Boundary valid shapes: BM in {1..4}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
+    // Boundary valid shapes: BM in {1..12}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
     // (Exhaustive per-row recorded-table acceptance and uncovered-row refusal live in
     // `tests/gpu_served_dispatch_gate.zig`, directly over `generated_served_dispatch_table.ROWS`.)
-    for ([_]usize{ 1, 2, 3, 4 }) |m| {
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |m| {
         for ([_]usize{ 1, MAX_SERVED_NSG4_N }) |n| {
             const k: usize = 256;
             const facts: op_contract.Facts(GemvArg) = .init(.{
