@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A pack's HINT8 trunk re-rounded by GPTQ, every other tensor kept byte for byte (no second pack on disk).
 
-    splice_trunk.py build --base <pack> --src <16-bit source> --hessians <dir> --dst <new pack> [--workers 4]
+    splice_trunk.py build --base <pack> --src <16-bit source> --hessians <dir> --dst <new pack>
     splice_trunk.py check --base <pack> --dst <new pack>
 
 build: for each shard of the base pack, every HINT8 linear (an I8 `<x>.weight` with `<x>.scales` and no `.mscales`)
-is re-derived from the 16-bit source: the RTN codes and scales (quantize_hint4l.quantize_hint8_2d_from_rot) must equal
-the base pack's bytes (else it stops), then the tensor takes GPTQ (quantize_hint8_gptq_from_rot, the H from
+is re-derived from the 16-bit source on the GPU (formats/gpu_lut.round_tensor, the shards in turn in one process): the
+RTN codes and scales must equal the base pack's bytes (else it stops), then the tensor takes GPTQ (the H from
 --hessians through tensor_hessian) or, with no Hessian, keeps the base's RTN bytes with a logged line. Every other
 tensor (the expert banks, norms, embeddings, ...) is the base shard's bytes. The index is the base's; config.json is the
 base's with `hint4l_quant.hint8_rounding` (the GPTQ record) added; hint4l_report.json is the base's with the trunk
@@ -53,16 +53,15 @@ sys.path.insert(0, str(HERE))
 
 import hint_spec  # noqa: E402
 import quantize_hint4l as qh  # noqa: E402
+from formats.gpu_lut import RoundForm, round_tensor  # noqa: E402
+from formats.job_memory import admit, read_range, tensor_bill  # noqa: E402
+from formats.job_memory import sha256_file as sha256_nocache  # noqa: E402
 
 PACK_FILES = ("config.json", "model.safetensors.index.json", "hint4l_report.json")
 
 
 def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 24), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_nocache(p)
 
 
 def hint8_linears(hdr: Dict[str, Any]) -> List[str]:
@@ -85,9 +84,7 @@ class Source:
         hdr, base = self.hdrs[f.name]
         m = hdr[name]
         o0, o1 = m["data_offsets"]
-        with f.open("rb") as fp:
-            fp.seek(base + o0)
-            return m["dtype"], m["shape"], fp.read(o1 - o0)
+        return m["dtype"], m["shape"], bytes(read_range(f, base + o0, o1 - o0))
 
 
 def write_shard(path: Path, meta: Optional[Dict[str, str]], entries: List[Tuple[str, str, List[int], Any]]) -> None:
@@ -106,7 +103,7 @@ def write_shard(path: Path, meta: Optional[Dict[str, str]], entries: List[Tuple[
             f.write(buf)
 
 
-def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path, damp: float, actorder: bool):
+def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path, damp: float):
     hdr, off = qh.read_safetensors_header(base_file)
     meta = hdr.pop("__metadata__", None)
     lin = hint8_linears(hdr)
@@ -116,45 +113,43 @@ def splice_shard(base_file: Path, dst_file: Path, src_root: Path, hessians: Path
     src = Source(src_root)
     repl: Dict[str, bytes] = {}
     rep: List[Dict[str, Any]] = []
-    with base_file.open("rb") as fp:
-        mm = np.memmap(fp, dtype=np.uint8, mode="r")
+    # the base pack's bytes read with no page cache (formats/job_memory.read_range)
 
-        def raw(k: str) -> memoryview:
-            o0, o1 = hdr[k]["data_offsets"]
-            return memoryview(mm)[off + o0: off + o1]
+    def raw(k: str) -> memoryview:
+        o0, o1 = hdr[k]["data_offsets"]
+        return read_range(base_file, off + o0, o1 - o0)
 
-        for b in lin:
-            name = f"{b}.weight"
-            t0 = time.time()
-            dt, sh, sraw = src.read(name)
-            kind = qh.classify_tensor(name, sh)
-            if kind != "trunk_2d":
-                raise SystemExit(f"{name}: classified {kind}, not a trunk linear")
-            rot = qh.rotated_f32(sraw, dt, sh, kind, False)
-            q_r, s_r = qh.quantize_hint8_2d_from_rot(rot)
-            if bytes(raw(name)) != q_r.tobytes() or bytes(raw(f"{b}.scales")) != s_r.tobytes():
-                raise SystemExit(f"{name}: the base pack's HINT8 bytes are not the RTN of the source (refused: the splice "
-                                 "re-rounds an RTN trunk only)")
-            # a missing H is refused, except the MTP head's (the collector's forward has none): RTN, recorded
-            h, h_rec = qh.tensor_hessian(hessians, None, name, kind, sh, shared_bank_hessian=False,
-                                         min_expert_tokens=None, expert_h_shrink=False, rtn_without_hessian="mtp")
-            if h is None:
-                q, s, rounding = q_r, s_r, "rtn"
-            else:
-                q, s = qh.quantize_hint8_gptq_from_rot(rot, h, False, damp, actorder)
-                if s.tobytes() != s_r.tobytes():
-                    raise SystemExit(f"{name}: GPTQ changed the scales")
-                repl[name] = q.tobytes()
-                rounding = "gptq"
-            sqnr, rel_l2, worst = qh._eval_hint8_chunked(rot, q, s, 4096)
-            rep.append({"name": name, "kind": kind, "format": "hint8", "shape": sh, "rounding": rounding,
-                        "gptq": rounding == "gptq", "hessian": h_rec, "sqnr_db": round(sqnr, 3), "rel_l2": round(rel_l2, 6),
-                        "worst_row_rel_l2": round(worst, 6), "codes_changed": float(np.mean(q != q_r)),
-                        "seconds": round(time.time() - t0, 1)})
-        order = sorted((k for k in hdr), key=lambda k: hdr[k]["data_offsets"][0])
-        entries = [(k, hdr[k]["dtype"], hdr[k]["shape"], repl.get(k, raw(k))) for k in order]
-        write_shard(dst_file, meta, entries)
-        del mm
+    for b in lin:
+        name = f"{b}.weight"
+        t0 = time.time()
+        dt, sh, sraw = src.read(name)
+        kind = qh.classify_tensor(name, sh)
+        if kind != "trunk_2d":
+            raise SystemExit(f"{name}: classified {kind}, not a trunk linear")
+        rot = qh.rotated_f32(sraw, dt, sh)
+        q_r, s_r = round_tensor(rot, None, RoundForm("hint8", damp=damp))
+        if bytes(raw(name)) != q_r.tobytes() or bytes(raw(f"{b}.scales")) != s_r.tobytes():
+            raise SystemExit(f"{name}: the base pack's HINT8 bytes are not the RTN of the source (refused: the splice "
+                             "re-rounds an RTN trunk only)")
+        # a missing H is refused, except the MTP head's (the collector's forward has none): RTN, recorded
+        h, h_rec = qh.tensor_hessian(hessians, None, name, kind, sh, shared_bank_hessian=False,
+                                     min_expert_tokens=None, expert_h_shrink=False, rtn_without_hessian="mtp")
+        if h is None:
+            q, s, rounding = q_r, s_r, "rtn"
+        else:
+            q, s = round_tensor(rot, h, RoundForm("hint8", damp=damp))
+            if s.tobytes() != s_r.tobytes():
+                raise SystemExit(f"{name}: GPTQ changed the scales")
+            repl[name] = q.tobytes()
+            rounding = "gptq"
+        sqnr, rel_l2, worst = qh._eval_hint8_chunked(rot, q, s, 4096)
+        rep.append({"name": name, "kind": kind, "format": "hint8", "shape": sh, "rounding": rounding,
+                    "gptq": rounding == "gptq", "hessian": h_rec, "sqnr_db": round(sqnr, 3), "rel_l2": round(rel_l2, 6),
+                    "worst_row_rel_l2": round(worst, 6), "codes_changed": float(np.mean(q != q_r)),
+                    "seconds": round(time.time() - t0, 1)})
+    order = sorted((k for k in hdr), key=lambda k: hdr[k]["data_offsets"][0])
+    entries = [(k, hdr[k]["dtype"], hdr[k]["shape"], repl.get(k, raw(k))) for k in order]
+    write_shard(dst_file, meta, entries)
     return base_file.name, rep, f"{base_file.name}: {len(repl)} of {len(lin)} HINT8 linears GPTQ"
 
 
@@ -170,24 +165,28 @@ def build(a: argparse.Namespace) -> int:
         raise SystemExit(f"{a.base}: no hint4l_quant marker")
     idx = json.loads((a.base / "model.safetensors.index.json").read_text())
     shards = sorted(set(idx["weight_map"].values()))
+    peak = 0
+    for sname in shards:
+        hdr_s, _ = qh.read_safetensors_header(a.base / sname)
+        for b in hint8_linears(hdr_s):
+            peak = max(peak, tensor_bill(hdr_s[f"{b}.weight"]["shape"], hdr_s[f"{b}.weight"]["shape"][-1]))
+    admit(peak + max(os.path.getsize(a.base / sname) for sname in shards), f"splice_trunk build {a.dst}")
     part = a.dst.with_name(a.dst.name + ".partial")
     if part.exists():
         raise SystemExit(f"{part} exists (move it to ~/hold/)")
     part.mkdir(parents=True)
     rep: List[Dict[str, Any]] = []
-    with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        futs = [ex.submit(splice_shard, a.base / s, part / s, a.src, a.hessians, a.gptq_damp, not a.no_actorder) for s in shards]
-        for f in futs:
-            _name, r, msg = f.result()
-            rep += r
-            print(msg, flush=True)
+    for s in shards:
+        _name, r, msg = splice_shard(a.base / s, part / s, a.src, a.hessians, a.gptq_damp)
+        rep += r
+        print(msg, flush=True)
     summary = qh.hint8_rounding_summary(rep, a.hessians, "gptq")
     meta_p = a.hessians.parent / "meta.json" if a.hessians.name == "h1" else a.hessians / "meta.json"
     summary.update({
         "trunk_only": True,
         "hessian_form": "full K x K (collect_h1.py)",
         "hessians_meta_sha256": sha256_file(meta_p) if meta_p.exists() else None,
-        "damp": a.gptq_damp, "actorder": not a.no_actorder,
+        "damp": a.gptq_damp, "actorder": True,
         "splice": {"tool": "splice_trunk.py", "tool_commit": qh._tool_commit(), "base": str(a.base),
                    "base_config_sha256": sha256_file(a.base / "config.json"),
                    "kept": "every tensor but the GPTQ HINT8 linears is the base pack's bytes"},
@@ -242,15 +241,13 @@ def check(a: argparse.Namespace) -> int:
         if m1["dtype"] != m2["dtype"] or m1["shape"] != m2["shape"]:
             fails.append(f"{k}: dtype/shape differ")
             continue
-        with (a.base / s).open("rb") as f1, (a.dst / s).open("rb") as f2:
-            f1.seek(o1 + m1["data_offsets"][0])
-            f2.seek(o2 + m2["data_offsets"][0])
-            n = m1["data_offsets"][1] - m1["data_offsets"][0]
-            eq = True
-            while n > 0 and eq:
-                c = min(n, 1 << 26)
-                eq = f1.read(c) == f2.read(c)
-                n -= c
+        p1, p2 = o1 + m1["data_offsets"][0], o2 + m2["data_offsets"][0]
+        n = m1["data_offsets"][1] - m1["data_offsets"][0]
+        eq, done = True, 0
+        while done < n and eq:  # both packs read with no page cache (formats/job_memory)
+            c = min(n - done, 1 << 26)
+            eq = read_range(a.base / s, p1 + done, c) == read_range(a.dst / s, p2 + done, c)
+            done += c
         if k in lin and k not in rtn:
             if eq:
                 fails.append(f"{k}: GPTQ per the record, but its codes are the base's")
@@ -345,17 +342,15 @@ def donor_shard(base_file: Path, dst_file: Path, donors: Dict[str, Path]):
             new.append((sk, dt, list(sh), raw_))
         rep.append({"bank": b, "donor": str(donors[b]), "donor_tensors": names,
                     "donor_dtype": dsrc.read(f"{b}.weight" if f"{b}.weight" in dsrc.wm else b)[0]})
-    with base_file.open("rb") as fp:
-        mm = np.memmap(fp, dtype=np.uint8, mode="r")
+    # the base pack's bytes read with no page cache (formats/job_memory.read_range)
 
-        def raw(k: str) -> memoryview:
-            o0, o1 = hdr[k]["data_offsets"]
-            return memoryview(mm)[off + o0: off + o1]
+    def raw(k: str) -> memoryview:
+        o0, o1 = hdr[k]["data_offsets"]
+        return read_range(base_file, off + o0, o1 - o0)
 
-        order = sorted((k for k in hdr if k not in drop), key=lambda k: hdr[k]["data_offsets"][0])
-        entries = [(k, hdr[k]["dtype"], hdr[k]["shape"], raw(k)) for k in order] + new
-        write_shard(dst_file, meta, entries)
-        del mm
+    order = sorted((k for k in hdr if k not in drop), key=lambda k: hdr[k]["data_offsets"][0])
+    entries = [(k, hdr[k]["dtype"], hdr[k]["shape"], raw(k)) for k in order] + new
+    write_shard(dst_file, meta, entries)
     return base_file.name, rep, sorted(drop), [e[0] for e in new], f"{base_file.name}: {len(mine)} banks from the donor"
 
 
@@ -611,7 +606,9 @@ def decode_bank(src: "Source", b: str, m8_lut: Optional[np.ndarray]) -> Tuple[np
     return qh.dequantize_hint8(np.frombuffer(raw_, dtype=np.int8).reshape(sh), sc), "hint8"
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line (tests/round_tensor_test.py parses through it). build has no --workers and no device switch:
+    it rounds on the GPU, the shards in turn."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
@@ -619,9 +616,7 @@ def main() -> int:
     b.add_argument("--src", type=Path, required=True)
     b.add_argument("--hessians", type=Path, required=True)
     b.add_argument("--dst", type=Path, required=True)
-    b.add_argument("--workers", type=int, default=4)
     b.add_argument("--gptq-damp", type=float, default=0.01)
-    b.add_argument("--no-actorder", action="store_true")
     c = sub.add_parser("check")
     c.add_argument("--base", type=Path, required=True)
     c.add_argument("--dst", type=Path, required=True)
@@ -645,7 +640,11 @@ def main() -> int:
     lk = sub.add_parser("layers-check")
     lk.add_argument("--base", type=Path, required=True)
     lk.add_argument("--dst", type=Path, required=True)
-    a = ap.parse_args()
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    a = build_parser().parse_args(argv)
     return {"build": build, "check": check, "donor": donor, "donor-check": donor_check,
             "layers": layers_splice, "layers-check": layers_check}[a.cmd](a)
 

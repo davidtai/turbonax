@@ -45,24 +45,6 @@ def rotate_h256(M: np.ndarray) -> np.ndarray:
     return r.reshape(rows, K)
 
 
-def quant_hint8_b256f(M_rot: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact HINT8-B256F symmetric int8 quantization on an H256-rotated matrix.
-
-    Returns (q_i8 [rows, K], scales_f32 [K//256, rows], deq_f64 [rows, K]).
-    """
-    rows, K = M_rot.shape
-    if K % 256 != 0:
-        raise ValueError(f"K={K} must be a multiple of 256")
-    b = np.asarray(M_rot, dtype=np.float32).reshape(rows, K // 256, 256)
-    amax = np.max(np.abs(b), axis=2, keepdims=True)
-    scales = np.maximum(amax / np.float32(127.0), np.float32(1e-20)).astype(np.float32)
-    inv = np.float32(1.0) / scales
-    q = np.clip(np.rint(b * inv), -127.0, 127.0).astype(np.int8)
-    deq = (q.astype(np.float64) * scales.astype(np.float64)).reshape(rows, K)
-    scales_bm = np.ascontiguousarray(scales[:, :, 0].T, dtype=np.float32)  # [K//256, rows]
-    return q.reshape(rows, K), scales_bm, deq
-
-
 def bf16_round(x: np.ndarray) -> np.ndarray:
     """IEEE-754 RNE rounding from float64/float32 to bfloat16 (returned as float64)."""
     u = np.asarray(x, dtype=np.float32).view(np.uint32)

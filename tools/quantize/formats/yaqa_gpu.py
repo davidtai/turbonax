@@ -1,42 +1,57 @@
-"""YAQA (and GPTQ with per-expert 256-block factors) on the GPU: formats/yaqa.py's rounder, batched over one bank's
-experts, on MLX Metal (an Apple silicon Mac with MLX).
+"""YAQA (and GPTQ with per-expert input factors) on the GPU: formats/yaqa.py's rounder, batched over one bank's
+experts, on MLX Metal (an Apple silicon Mac with MLX). Every step runs on the GPU in float32.
 
-The steps are the CPU rounder's (`pack_lut_yaqa` with a block-diagonal H_I), with the GPU pieces of gpu_lut.py:
+The steps are the CPU rounder's (`pack_lut_yaqa`), with the GPU pieces of gpu_lut.py:
 
-- Input side: gpu_lut's GPTQ kernels on per-(expert, 256-block) factors (`gpu_gptq_factors`, `gpu_gptq_sweep`,
-  `gpu_gptq_refine`), the same kernels `quantize_hint4l.py --gpu` uses for GPTQ. With no H_O, the whole bank is
-  that GPTQ (`pack_lut_moe_gpu` with [E, K/256, 256, 256] factors).
-- Output side: `yaqa.output_factor` per expert on the CPU in float64 (order, Cu, inv(Cu_rr)); the row blocks then run
-  for all experts at once: target W_r + Cu_rr^-T Cu[:r, r]^T D_:r (batched matmuls), sweep, D_r = W_r - W_hat_r.
+- Input side: gpu_lut's GPTQ (`gpu_gptq_factors`, `gpu_gptq_sweep`, `gpu_gptq_refine`) on per-expert input factors,
+  256-block [E, K/256, 256, 256] or full [E, K, K], the same code `quantize_hint4l.py` uses for GPTQ. With no H_O,
+  the whole bank is that GPTQ (`pack_lut_moe_gpu`).
+- Output side: `yaqa.output_factor`'s step per expert on the GPU (`_output_factor_gpu`: order, damping, the reversed
+  Cholesky factor Cu and its inverse, H_rr and inv(H_rr) per row block); the row blocks then run for all experts at
+  once: target W_r + Cu_rr^-T Cu[:r, r]^T D_:r (batched matmuls, as Cu[:, r]^T D while D's rows from r on are still
+  zero), sweep, D_r = W_r - W_hat_r.
 - Refinement: per row block, the shifted target W_r + H_rr^-1 sum_{a != r} H_ra D_a, one CD round (or the scale
   refit alone) on the GPU, kept per expert only where the two-sided loss falls. The off-block sum comes from one
-  function, offblock_coupling, in residual form on both routes: the exact H_O's two off-block slabs, or with H_O in
+  function, offblock_coupling, in residual form on both routes: the exact H_O's rows r against D with rows r zeroed, or with H_O in
   the store's form (rank-r eigenpairs and a flat tail) Up_r (lam - tail) (U^T D - Up_r^T D_r), with U^T D kept up to
   date (E N r K per round instead of E N^2 K).
 
 Not bit-identical to the CPU rounder: the CPU runs in float64 and the GPU in float32, and LDLQ feeds every rounding
-difference forward. Our GPU self-test compared the two on real-shape experts (codes, selectors, scales, proxy).
+difference forward. tests/gpu_rounding_parity.py compares the two on real tensors (codes, proxy, SQNR).
 """
 
 from __future__ import annotations
 
-import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .block_lut import _pack_tensors_from_assignments, default_lut_for_group
-from .gpu_lut import _require_gpu, gpu_gptq_factors, gpu_gptq_refine, gpu_gptq_sweep, mx, pack_lut_moe_gpu
-from .yaqa import GPTQ_ALPHAS, output_factor
+from .block_lut import default_lut_for_group
+from .gpu_lut import (
+    _desc_order,
+    _pack_outputs_on_gpu,
+    _require_gpu,
+    _take_cols,
+    _take_rows,
+    gpu_chol_inv,
+    gpu_gptq_factors,
+    gpu_gptq_refine,
+    gpu_gptq_sweep,
+    gpu_hmul,
+    mx,
+    pack_lut_moe_gpu,
+)
+from .yaqa import GPTQ_ALPHAS
+
+OUTPUT_FACTOR_ATTEMPTS = 6  # yaqa.output_factor's retries
 
 
 def offblock_coupling(D, r0: int, r1: int, matmul, H=None, lowrank=None):
     """THE output-side shift's residual, the one function both GPU routes use: for rows
     r0:r1 of every expert, sum_{a != r} H_ra D_a, in residual form, never as (H D)_r - H_rr D_r (two large terms
     whose f32 difference inv(H_rr) amplifies).
-    Exact route, H [E, N, N] (ordered, damped): H[:, r, :r0] D[:, :r0] + H[:, r, r1:] D[:, r1:].
+    Exact route, H [E, N, N] (ordered, damped): H[:, r, :] times D with rows r0:r1 zeroed.
     Rank route, lowrank = (Up [E, N, r], coef [E, r, 1], UtD [E, r, K]) with H = Up coef Up^T + s I: the s I part has
     no off-block term, and the rest is Up_r coef (U^T D - Up_r^T D_r), a difference in the r coefficients only.
     D [E, N, K]; matmul = mx.matmul or np.matmul (so the CPU tests run the same function)."""
@@ -44,16 +59,14 @@ def offblock_coupling(D, r0: int, r1: int, matmul, H=None, lowrank=None):
         Up, coef, UtD = lowrank
         Upr = Up[:, r0:r1]
         return matmul(Upr, coef * (UtD - matmul(Upr.transpose(0, 2, 1), D[:, r0:r1])))
-    N = H.shape[-1]
-    out = None
-    if r0 > 0:
-        out = matmul(H[:, r0:r1, :r0], D[:, :r0])
-    if r1 < N:
-        t = matmul(H[:, r0:r1, r1:], D[:, r1:])
-        out = t if out is None else out + t
-    if out is None:  # one block: nothing off it
-        out = 0.0 * D[:, r0:r1]
-    return out
+    # D with rows r0:r1 zeroed: H[:, r] times it is the off-block sum term by term (the zeroed rows add exact zeros),
+    # and every buffer is [E, N, K] or [E, g, K] whatever r0 is (two slabs that grow and shrink block by block left
+    # MLX's cache a new size each time: the m2 panic's pattern, job_memory)
+    keep = np.ones((1, D.shape[1], 1), dtype=np.float32)
+    keep[:, r0:r1] = 0.0
+    if not isinstance(D, np.ndarray):
+        keep = mx.array(keep)
+    return matmul(H[:, r0:r1, :], D * keep)
 
 
 def _deq(q, sc, E: int, g: int, K: int):
@@ -61,9 +74,59 @@ def _deq(q, sc, E: int, g: int, K: int):
     return (q.astype(mx.float32).reshape(E, g, nb, 256) * sc.reshape(E, g, nb)[..., None]).reshape(E, g, K)
 
 
+def _output_factor_gpu(H, damp: float, actorder: bool, blocks: List[Tuple[int, int]]):
+    """yaqa.output_factor for a batch H [E, N, N] (f32 MLX) on the GPU: symmetrize, damp (damp x mean diagonal),
+    order the rows by descending diagonal (ties in row order), and H_p = Cu Cu^T with Cu upper (the Cholesky factor of
+    the reversed matrix; on failure more damping, damp x 10^attempt x mean diagonal, then a diagonal Cu, as the CPU
+    does). Returns (order [E, N], H_p, Cu, [inv(Cu_rr)^T], [H_rr], [inv(H_rr)]) per row block."""
+    E, N, _ = H.shape
+    Hs = 0.5 * (H + H.transpose(0, 2, 1))
+    dg = mx.diagonal(Hs, axis1=1, axis2=2)
+    d_mean = mx.maximum(mx.mean(dg, axis=1), 1e-12)
+    eye = mx.eye(N, dtype=mx.float32)
+    Hd = Hs + eye[None] * (damp * d_mean)[:, None, None]
+    if actorder:
+        order = _desc_order(dg + (damp * d_mean)[:, None])
+    else:
+        order = mx.broadcast_to(mx.arange(N, dtype=mx.uint32)[None], (E, N))
+    Hp = _take_rows(_take_cols(Hd, order), order)
+    mx.eval(Hp, order)
+    del Hs, Hd
+    Cu = CuInv = None
+    done = mx.zeros((E,), dtype=mx.bool_)
+    extra = 0.0
+    for attempt in range(OUTPUT_FACTOR_ATTEMPTS):
+        Ht = Hp if extra == 0.0 else Hp + eye[None] * (extra * d_mean)[:, None, None]
+        Lr, Xr, ok = gpu_chol_inv(Ht[:, ::-1, ::-1], want_l=True)
+        ok = ok & mx.all(mx.isfinite(Xr), axis=(1, 2))
+        C, Ci = Lr[:, ::-1, ::-1], Xr[:, ::-1, ::-1]
+        take = (ok & ~done)[:, None, None]
+        Cu = C if Cu is None else mx.where(take, C, Cu)
+        CuInv = Ci if CuInv is None else mx.where(take, Ci, CuInv)
+        done = done | ok
+        mx.eval(Cu, CuInv, done)
+        if bool(mx.all(done).item()):
+            break
+        extra = damp * (10.0 ** attempt)
+    if not bool(mx.all(done).item()):
+        dsq = mx.sqrt(mx.maximum(mx.diagonal(Hp, axis1=1, axis2=2), 1e-30))
+        fail = (~done)[:, None, None]
+        Cu = mx.where(fail, eye[None] * dsq[:, None, :], Cu)
+        CuInv = mx.where(fail, eye[None] / dsq[:, None, :], CuInv)
+    Minv_t, Hrr, Hrr_inv = [], [], []
+    for r0, r1 in blocks:
+        Minv_t.append(mx.contiguous(CuInv[:, r0:r1, r0:r1].transpose(0, 2, 1)))  # inv(Cu_rr) = inv(Cu)_rr (triangular)
+        h = mx.contiguous(Hp[:, r0:r1, r0:r1])
+        X, _ok = gpu_chol_inv(h)
+        Hrr.append(h)
+        Hrr_inv.append(mx.matmul(X.transpose(0, 2, 1), X))
+    mx.eval(*Minv_t, *Hrr, *Hrr_inv)
+    return order, Hp, Cu, Minv_t, Hrr, Hrr_inv
+
+
 def pack_lut_moe_yaqa_gpu(
     W_rot_3d: np.ndarray,
-    H_in_blocks: np.ndarray,
+    H_in: np.ndarray,
     H_out: Optional[np.ndarray],
     group_size: int = 16,
     lut: Optional[np.ndarray] = None,
@@ -77,19 +140,14 @@ def pack_lut_moe_yaqa_gpu(
     log: Optional[Callable[[str], None]] = None,
     H_out_lowrank: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     timing: Optional[Dict[str, List[float]]] = None,
-    factor_workers: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Round a bank [E, N, K] (H256-rotated) with per-expert input factors H_in_blocks [E, K/256, 256, 256] and output
-    factors H_out [E, N, N], or H_out_lowrank = (U [E, N, r], lam [E, r], tail [E]) meaning U (lam - tail) U^T + tail I
-    (both None: GPTQ). Returns pack_lut_moe's layout (codes [E, N, K/2], selectors [E, N, U], scales [E, N, K/256]
-    f32, decoded int8 [E, N, K]).
+    """Round a bank [E, N, K] (H256-rotated) with per-expert input factors H_in, 256-block [E, K/256, 256, 256] or
+    full [E, K, K], and output factors H_out [E, N, N], or H_out_lowrank = (U [E, N, r], lam [E, r], tail [E])
+    meaning U (lam - tail) U^T + tail I (both None: GPTQ). Returns pack_lut_moe's layout (codes [E, N, K/2],
+    selectors [E, N, U], scales [E, N, K/256] f32, decoded int8 [E, N, K]).
 
     timing (a dict): each phase is evaluated on its own and its seconds and matmul FLOPs added as name -> [s, flop]
-    (a measurement run only: the extra syncs cost a little; the rounding is the same).
-
-    factor_workers: CPU threads for the float64 factors, per expert (output) and per (expert, block) (input)
-    (default: min(16, cores); 1 = serial).
-    Each expert's factor is the same computation on its own slice, so the result does not depend on it."""
+    (a measurement run only: the extra syncs cost a little; the rounding is the same)."""
     _require_gpu()
     clock = [time.perf_counter()]
 
@@ -108,68 +166,37 @@ def pack_lut_moe_yaqa_gpu(
     nb = K // 256
     n_sub = 256 // group_size
     lut_i8 = default_lut_for_group(group_size) if lut is None else np.asarray(lut, dtype=np.int8)
-    if H_in_blocks.shape != (E, nb, 256, 256):
-        raise ValueError(f"H_in_blocks shape {H_in_blocks.shape} must be ({E}, {nb}, 256, 256)")
-    if H_out is None and H_out_lowrank is not None:
-        from .yaqa import lowrank_full
-
-        Ul, laml, taill = H_out_lowrank
-        dense = lambda e: lowrank_full(Ul[e], laml[e], float(taill[e]))  # noqa: E731
-    elif H_out is not None:
-        dense = lambda e: np.asarray(H_out[e], dtype=np.float64)  # noqa: E731
-    else:
+    if tuple(H_in.shape) not in ((E, nb, 256, 256), (E, K, K)):
+        raise ValueError(f"H_in shape {list(H_in.shape)} must be [{E}, {nb}, 256, 256] or [{E}, {K}, {K}]")
+    if H_out is None and H_out_lowrank is None:
         return pack_lut_moe_gpu(
             W_rot_3d, group_size=group_size, lut=lut_i8, passes=2, alphas=alphas, bf16_outer=bf16_outer,
-            H_blocks=np.asarray(H_in_blocks), damp=damp, actorder=actorder, cd_iters=cd_iters,
+            H_blocks=np.asarray(H_in), damp=damp, actorder=actorder, cd_iters=cd_iters,
         )
     if H_out is not None and H_out.shape != (E, N, N):
         raise ValueError(f"H_out shape {H_out.shape} must be ({E}, {N}, {N})")
     damp_out = damp if damp_out is None else damp_out
 
-    fac = gpu_gptq_factors(np.asarray(H_in_blocks), group_size, 256, damp, actorder, nb, workers=factor_workers)
-    tick("input factors", [v for v in fac.values() if isinstance(v, mx.array)])
-    h_work = fac["h_work"].reshape(E, nb, 256, 256)  # damped H_I blocks, f32
-    # Per expert, only what the row blocks use, in f32 as it is made (the f64 factor is dropped at once): order, Cu,
-    # inv(Cu_rr)^T, H_rr, inv(H_rr), and the dense damped H_O only on the dense route.
+    fac = gpu_gptq_factors(np.asarray(H_in), group_size, 256, damp, actorder, nb, where="a YAQA input factor")
+    tick("input factors (GPU)")
     blocks = [(r0, min(N, r0 + row_block)) for r0 in range(0, N, row_block)]
-    order = np.zeros((E, N), dtype=np.int64)
-    Cu_np = np.zeros((E, N, N), dtype=np.float32)
-    H_np = np.zeros((E, N, N), dtype=np.float32) if H_out_lowrank is None else None
-    Minv_np = [np.zeros((E, r1 - r0, r1 - r0), dtype=np.float32) for r0, r1 in blocks]
-    Hrr_np = [np.zeros((E, r1 - r0, r1 - r0), dtype=np.float32) for r0, r1 in blocks]
-    Hrr_inv_np = [np.zeros((E, r1 - r0, r1 - r0), dtype=np.float32) for r0, r1 in blocks]
-
-    def one_factor(e: int) -> None:  # writes expert e's slices only (LAPACK and the copies release the GIL)
-        He = dense(e)
-        o = output_factor(He, damp_out, actorder, row_block)
-        del He
-        order[e], Cu_np[e] = o["order"], o["Cu"]
-        if H_np is not None:
-            H_np[e] = o["H"]
-        for bi, (r0, r1) in enumerate(blocks):
-            Minv_np[bi][e] = o["Minv"][bi].T
-            Hrr_np[bi][e] = o["H"][r0:r1, r0:r1]
-            Hrr_inv_np[bi][e] = np.linalg.inv(o["H"][r0:r1, r0:r1])
-
-    nw = factor_workers if factor_workers is not None else min(16, os.cpu_count() or 1)
-    if nw <= 1:
-        for e in range(E):
-            one_factor(e)
+    if H_out is not None:
+        H_dense = mx.array(np.ascontiguousarray(H_out, dtype=np.float32))
     else:
-        with ThreadPoolExecutor(max_workers=nw) as ex:
-            list(ex.map(one_factor, range(E)))
-    Cu = mx.array(Cu_np)
-    H_O = mx.array(H_np) if H_np is not None else None
-    Minv_t = [mx.array(a) for a in Minv_np]
-    Hrr_inv = [mx.array(a) for a in Hrr_inv_np]
-    H_rr_all = [mx.array(a) for a in Hrr_np]
-    tick("output factors (CPU f64)")
-    Cu_np = H_np = Minv_np = Hrr_np = Hrr_inv_np = None  # freed (the GPU copies are made)
-    W = mx.array(np.take_along_axis(np.asarray(W_rot_3d, dtype=np.float32), order[:, :, None], axis=1))
+        Ul, laml, taill = (mx.array(np.ascontiguousarray(a, dtype=np.float32)) for a in H_out_lowrank)
+        # U (lam - tail) U^T + tail I, yaqa.lowrank_full's matrix, batched
+        H_dense = mx.matmul(Ul * (laml - taill[:, None])[:, None, :], Ul.transpose(0, 2, 1)) + \
+            mx.eye(N, dtype=mx.float32)[None] * taill[:, None, None]
+    order, H_O, Cu, Minv_t, H_rr_all, Hrr_inv = _output_factor_gpu(H_dense, damp_out, actorder, blocks)
+    del H_dense
+    if H_out_lowrank is not None:
+        H_O = None  # the rank route never needs the dense factor past here
+    tick("output factors (GPU)")
+    W = _take_rows(mx.array(np.ascontiguousarray(W_rot_3d, dtype=np.float32)), order)
     D = mx.zeros((E, N, K), dtype=mx.float32)
     if H_out_lowrank is not None:  # H_O (damped, ordered) = Up diag(coef) Up^T + s I
-        Up = mx.array(np.take_along_axis(np.asarray(Ul, dtype=np.float32), order[:, :, None], axis=1))
-        coef = mx.array((np.asarray(laml, dtype=np.float32) - np.asarray(taill, dtype=np.float32)[:, None]))[:, :, None]
+        Up = _take_rows(Ul, order)
+        coef = (laml - taill[:, None])[:, :, None]
 
     res = []  # per row block: (sc [E*g, nb], idx [E*g, K], m [E*g, groups], q [E*g, K])
 
@@ -177,8 +204,10 @@ def pack_lut_moe_yaqa_gpu(
         g = r1 - r0
         T = W[:, r0:r1]
         if r0 > 0:
-            T = T + mx.matmul(Minv_t[bi], mx.matmul(Cu[:, :r0, r0:r1].transpose(0, 2, 1), D[:, :r0]))
-        tick("sweep: feedback matmuls", [T], 2.0 * E * g * r0 * K + 2.0 * E * g * g * K if r0 > 0 else 0.0)
+            # D's rows r0.. are still zero here, so all of Cu's column block against all of D is the sum over the
+            # rows before r0, in buffers of one size for every block (no slab that grows with r0: job_memory)
+            T = T + mx.matmul(Minv_t[bi], mx.matmul(Cu[:, :, r0:r1].transpose(0, 2, 1), D))
+        tick("sweep: feedback matmuls", [T], 2.0 * E * g * N * K + 2.0 * E * g * g * K if r0 > 0 else 0.0)
         sc, idx, m, q = gpu_gptq_sweep(T.reshape(E * g, K), fac, lut_i8, group_size, 256, alphas, bf16_outer)
         D[:, r0:r1] = W[:, r0:r1] - _deq(q, sc, E, g, K)
         mx.eval(D, sc, idx, m, q)
@@ -207,7 +236,7 @@ def pack_lut_moe_yaqa_gpu(
             D_new = W[:, r0:r1] - _deq(q2, sc2, E, g, K)
             dD = D_new - D_r
             X = 2.0 * HD + mx.matmul(H_rr, dD)
-            XH = mx.matmul(X.reshape(E, g, nb, 256).transpose(0, 2, 1, 3), h_work).transpose(0, 2, 1, 3).reshape(E, g, K)
+            XH = gpu_hmul(fac, X.reshape(E * g, K)).reshape(E, g, K)
             keep = mx.sum(XH * dD, axis=(1, 2)) < 0.0  # [E]
             k3 = keep[:, None, None]
             D[:, r0:r1] = mx.where(k3, D_new, D_r)
@@ -225,30 +254,22 @@ def pack_lut_moe_yaqa_gpu(
         if log is not None:
             log(f"    refinement round {_it + 1}: {n_kept} of {E * len(blocks)} expert row blocks improved")
 
-    def gather(k: int, width: int, dtype) -> np.ndarray:
-        a = np.concatenate([np.array(r[k]).reshape(E, r1 - r0, width) for r, (r0, r1) in zip(res, blocks)], axis=1)
-        inv = np.argsort(order, axis=1)
-        return np.ascontiguousarray(np.take_along_axis(a, inv[:, :, None], axis=1), dtype=dtype)
+    # back to the source row order and packed, on the GPU
+    inv = mx.argsort(order, axis=1).astype(mx.uint32)
 
-    sc_a = gather(0, nb, np.float64)
-    idx_a = gather(1, K, np.uint8)
-    m_a = gather(2, nb * n_sub, np.uint8)
-    q_a = gather(3, K, np.int8)
-    out = [[], [], [], []]
-    for e in range(E):
-        c, mm, s, qq = _pack_tensors_from_assignments(
-            idx_a[e].reshape(N, nb, n_sub, group_size), m_a[e].reshape(N, nb, n_sub), sc_a[e], q_a[e], N, K,
-            group_size, bf16_outer=bf16_outer, n_lut=lut_i8.shape[0],
-        )
-        out[0].append(c)
-        out[1].append(mm.T)
-        out[2].append(s.T)
-        out[3].append(qq)
+    def gather(k: int):
+        a = mx.concatenate([r[k].reshape(E, r1 - r0, -1) for r, (r0, r1) in zip(res, blocks)], axis=1)
+        return _take_rows(a, inv).reshape(E * N, -1)
+
+    sc_a, idx_a, m_a, q_a = gather(0), gather(1), gather(2), gather(3)
+    c, mm, s, qq = _pack_outputs_on_gpu(idx_a, m_a, q_a, sc_a, E * N, K, group_size, 256, False,
+                                         n_lut=lut_i8.shape[0])
+    n_ms = mm.shape[0]
     mx.clear_cache()
-    tick("pack (CPU)")
+    tick("pack (GPU)")
     return (
-        np.ascontiguousarray(np.stack(out[0])),
-        np.ascontiguousarray(np.stack(out[1])),
-        np.ascontiguousarray(np.stack(out[2]), dtype=np.float32),
-        np.ascontiguousarray(np.stack(out[3])),
+        np.ascontiguousarray(c.reshape(E, N, K // 2)),
+        np.ascontiguousarray(mm.T.reshape(E, N, n_ms)),
+        np.ascontiguousarray(s.T.reshape(E, N, nb), dtype=np.float32),
+        np.ascontiguousarray(qq.reshape(E, N, K)),
     )

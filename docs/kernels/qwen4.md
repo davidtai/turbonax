@@ -66,6 +66,7 @@ finalization is in [det-i32.md](../det-i32.md).
 | Test | What it checks |
 |---|---|
 | `gpu-nax: qwen4/hc: ...` (`src/tests.zig`) | `hcNormRot`, `hcInject2Sig` and `hcSiluRotUpMix` with `gemvHint8PreRotated`, at M 1 and 4, against unfused MLX and `hint8_gemv` (`hc.zig`). |
+| `gpu-nax: qwen4/hc: hcUpMixPrefillFromHSmallM 1000 adversarial tie sets ...` (`src/tests.zig`) | 1,000 adversarial bf16-midpoint and near-cancellation sets (32 identical rows × 2,048 cols) on `HC_MODE=6` (`BM=32, BN=32, NSG=4`), asserting bit-exact equality across all 32 rows (`hc.zig`). |
 | `gpu-nax: qwen4/ple: ... repeats byte-identically ...` | The fused gate-norm gives the same bf16 bytes over 32 launches at 256 rows and 8 at 8,192 rows (`ple.zig`). |
 | `gpu-nax: qwen4/ple: ... matches unfused MLX reference within bound` | Cosine at least 0.9999, largest error at most 5e-2, RMS error at most 5e-3 (`ple.zig`). |
 | `epilogue.runParityTests` (not in `src/tests.zig`) | `gdnNormGateQuantPrefill` against a float64 CPU reference (`epilogue.zig`). |
