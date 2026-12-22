@@ -5,10 +5,13 @@
 //! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
 //! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
+const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
 const params = fusion.params;
+
+pub const MAX_COMPILED_BM: u32 = 12;
 
 pub const GemvTileSpec = struct {
     bm: u32,
@@ -70,19 +73,12 @@ const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .rdna4_hsa = null,
 };
 
-const TILES_GEMV = [_]c.TileShape{
-    .{ .m = 1, .n = 8, .k = 256 },
-    .{ .m = 2, .n = 8, .k = 256 },
-    .{ .m = 3, .n = 8, .k = 256 },
-    .{ .m = 4, .n = 8, .k = 256 },
-    .{ .m = 5, .n = 8, .k = 256 },
-    .{ .m = 6, .n = 8, .k = 256 },
-    .{ .m = 7, .n = 8, .k = 256 },
-    .{ .m = 8, .n = 8, .k = 256 },
-    .{ .m = 9, .n = 8, .k = 256 },
-    .{ .m = 10, .n = 8, .k = 256 },
-    .{ .m = 11, .n = 8, .k = 256 },
-    .{ .m = 12, .n = 8, .k = 256 },
+const TILES_GEMV: [MAX_COMPILED_BM]c.TileShape = blk: {
+    var tiles: [MAX_COMPILED_BM]c.TileShape = undefined;
+    for (0..MAX_COMPILED_BM) |i| {
+        tiles[i] = .{ .m = @intCast(i + 1), .n = 8, .k = 256 };
+    }
+    break :blk tiles;
 };
 
 const FULL_CONTEXT: c.ContextMask = .{
@@ -344,81 +340,21 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
     };
 }
 
-pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m1_bf16", 1);
-pub const graph_nax_int8_gemv_i8_b256f_m2_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m2_bf16", 2);
-pub const graph_nax_int8_gemv_i8_b256f_m3_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m3_bf16", 3);
-pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", 4);
-pub const graph_nax_int8_gemv_i8_b256f_m5_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m5_bf16", 5);
-pub const graph_nax_int8_gemv_i8_b256f_m6_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m6_bf16", 6);
-pub const graph_nax_int8_gemv_i8_b256f_m7_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m7_bf16", 7);
-pub const graph_nax_int8_gemv_i8_b256f_m8_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m8_bf16", 8);
-pub const graph_nax_int8_gemv_i8_b256f_m9_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m9_bf16", 9);
-pub const graph_nax_int8_gemv_i8_b256f_m10_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m10_bf16", 10);
-pub const graph_nax_int8_gemv_i8_b256f_m11_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m11_bf16", 11);
-pub const graph_nax_int8_gemv_i8_b256f_m12_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m12_bf16", 12);
-
-pub const GRAPHS = [_]GraphEntry{
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m1_bf16,
-        .gemv_tile = .{ .bm = 1, .bn = 8, .fg = 256, .nsg = 4, .pair = true },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m2_bf16,
-        .gemv_tile = .{ .bm = 2, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m3_bf16,
-        .gemv_tile = .{ .bm = 3, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m4_bf16,
-        .gemv_tile = .{ .bm = 4, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m5_bf16,
-        .gemv_tile = .{ .bm = 5, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m6_bf16,
-        .gemv_tile = .{ .bm = 6, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m7_bf16,
-        .gemv_tile = .{ .bm = 7, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m8_bf16,
-        .gemv_tile = .{ .bm = 8, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m9_bf16,
-        .gemv_tile = .{ .bm = 9, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m10_bf16,
-        .gemv_tile = .{ .bm = 10, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m11_bf16,
-        .gemv_tile = .{ .bm = 11, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m12_bf16,
-        .gemv_tile = .{ .bm = 12, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
+pub const GRAPHS: [MAX_COMPILED_BM]GraphEntry = blk: {
+    var entries: [MAX_COMPILED_BM]GraphEntry = undefined;
+    for (0..MAX_COMPILED_BM) |i| {
+        const bm: u32 = @intCast(i + 1);
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
+        entries[i] = .{
+            .graph = makeGemvGraph(name, bm),
+            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .pair = (bm == 1) },
+            .math_mode = "mlx_safe",
+        };
+    }
+    break :blk entries;
 };
+
+pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = GRAPHS[0].graph;
 
 pub const GemvParams = extern struct {
     m_dim: u32,

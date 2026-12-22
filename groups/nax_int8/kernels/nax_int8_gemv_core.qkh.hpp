@@ -175,6 +175,7 @@ struct NaxInt8GemvCore {
 
         QS_STATIC_ASSERT(NSG == 4u, "NaxInt8GemvCore requires NSG == 4");
         QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
+        QS_STATIC_ASSERT(!PAIR || BM == 1u, "NaxInt8GemvCore PAIR path requires BM == 1");
         QS_STATIC_ASSERT(FG == 256u, "NaxInt8GemvCore requires FG == 256");
         QS_STATIC_ASSERT(WeightLoader::k_quantum == FG,
                          "NaxInt8GemvCore requires WeightLoader::k_quantum == FG");
@@ -278,8 +279,8 @@ struct NaxInt8GemvCore {
                     ws_c1 = ws_n1;
                 }
             }
-        } else {
-            // Exact `tnx_hint8_gemv_blk_nsg4` (`GEMV_NSG=4`, default `RPT=1, PAIR=0, SMEM_X=0`).
+        } else if constexpr (BM <= 4u) {
+            // Exact `tnx_hint8_gemv_blk_nsg4` for BM in 2..4 (fits in highest-occupancy register tier).
             for (int blk = 0; blk < nb; ++blk) {
                 const int k = blk * (int)FG + lk * 16;
                 const uint4 w4 = WeightLoader::load_gemv_16(b, n_safe, k, K);
@@ -290,6 +291,69 @@ struct NaxInt8GemvCore {
                 const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
                 accum_all(k, w0, w1, w2, w3, w_scale);
             }
+        } else {
+            // Exact `tnx_hint8_gemv_blk_nsg4` for BM in 5..12: roll M in 4-row groups so LLVM
+            // does NOT hoist (BM - 1) 64-bit row pointers across the K loop or overlap 2*BM
+            // uint4 loads in one basic block (preserving 0-alloca AIR and full M5 occupancy).
+            constexpr qs_u32 N_GROUPS = (BM + 3u) / 4u; // 2 for 5..8, 3 for 9..12
+            float4 va0 = float4(0.0f);
+            float4 va1 = float4(0.0f);
+            float4 va2 = float4(0.0f);
+            for (int blk = 0; blk < nb; ++blk) {
+                const int k = blk * (int)FG + lk * 16;
+                const uint4 w4 = WeightLoader::load_gemv_16(b, n_safe, k, K);
+                const float4 w0 = float4(as_type<char4>(w4.x));
+                const float4 w1 = float4(as_type<char4>(w4.y));
+                const float4 w2 = float4(as_type<char4>(w4.z));
+                const float4 w3 = float4(as_type<char4>(w4.w));
+                const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
+#pragma clang loop unroll(disable)
+                for (int g = 0; g < (int)N_GROUPS; ++g) {
+                    const int mb = g * 4;
+                    float4 acc_g = (g == 0) ? va0 : ((N_GROUPS > 2u && g == 1) ? va1 : ((N_GROUPS > 2u) ? va2 : va1));
+                    {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, mb + 0, k, K, x0_f, x1_f, x2_f, x3_f);
+                        const float d0 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                        acc_g.x = KFold::fold_gemv(acc_g.x, d0, w_scale);
+                    }
+                    if ((BM % 4u == 0u) || (mb + 1 < (int)BM)) {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, mb + 1, k, K, x0_f, x1_f, x2_f, x3_f);
+                        const float d1 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                        acc_g.y = KFold::fold_gemv(acc_g.y, d1, w_scale);
+                    }
+                    if ((BM % 4u == 0u) || (mb + 2 < (int)BM)) {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, mb + 2, k, K, x0_f, x1_f, x2_f, x3_f);
+                        const float d2 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                        acc_g.z = KFold::fold_gemv(acc_g.z, d2, w_scale);
+                    }
+                    if ((BM % 4u == 0u) || (mb + 3 < (int)BM)) {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, mb + 3, k, K, x0_f, x1_f, x2_f, x3_f);
+                        const float d3 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                        acc_g.w = KFold::fold_gemv(acc_g.w, d3, w_scale);
+                    }
+                    if (g == 0) va0 = acc_g;
+                    else if (N_GROUPS > 2u && g == 1) va1 = acc_g;
+                    else if (N_GROUPS > 2u) va2 = acc_g;
+                    else va1 = acc_g;
+                }
+            }
+            a0 = va0.x; a1 = va0.y; a2 = va0.z; a3 = va0.w;
+            a4 = va1.x;
+            if constexpr (BM >= 6u) a5 = va1.y;
+            if constexpr (BM >= 7u) a6 = va1.z;
+            if constexpr (BM >= 8u) a7 = va1.w;
+            if constexpr (BM >= 9u) a8 = va2.x;
+            if constexpr (BM >= 10u) a9 = va2.y;
+            if constexpr (BM >= 11u) a10 = va2.z;
+            if constexpr (BM >= 12u) a11 = va2.w;
         }
 
 #pragma clang loop unroll(full)
