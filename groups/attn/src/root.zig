@@ -15,6 +15,7 @@ const fusion = @import("quickgroup_fusion");
 pub const graphs = @import("graphs.zig");
 pub const bf16 = @import("bf16.zig");
 pub const int8 = @import("int8.zig");
+pub const qsa_pooled = @import("qsa_pooled_decode_dispatch.zig");
 
 pub const NaxPrefillCfg = graphs.NaxPrefillCfg;
 pub const QsaTreeDecodeMetaHeader = graphs.QsaTreeDecodeMetaHeader;
@@ -29,6 +30,7 @@ pub const QsaGatherDecodePartialParams = graphs.QsaGatherDecodePartialParams;
 pub const QsaGatherDecodeMergeParams = graphs.QsaGatherDecodeMergeParams;
 pub const NaxAttnQ8QuantParams = graphs.NaxAttnQ8QuantParams;
 pub const Int8RowQuantParams = graphs.Int8RowQuantParams;
+pub const QsaScoreDecodePooledParams = graphs.QsaScoreDecodePooledParams;
 
 fn expectZeroDefaultFields(comptime T: type) !void {
     const info = @typeInfo(T);
@@ -37,10 +39,10 @@ fn expectZeroDefaultFields(comptime T: type) !void {
     }
 }
 
-test "turbonax-attn: all 17 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 13), graphs.BF16_GRAPHS.len);
+test "turbonax-attn: all 18 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 14), graphs.BF16_GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 4), graphs.INT8_GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 17), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 18), graphs.GRAPHS.len);
 
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(NaxPrefillCfg));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(QsaTreeDecodeMetaHeader));
@@ -55,6 +57,7 @@ test "turbonax-attn: all 17 graphs validate comptime and derive exact ABI layout
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(QsaGatherDecodeMergeParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(NaxAttnQ8QuantParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(Int8RowQuantParams));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(QsaScoreDecodePooledParams));
 
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
@@ -115,6 +118,10 @@ test "turbonax-attn: zero default field values across all public structs" {
         int8.QsaScoreInt8Options,
         int8.QsaScoreInt8Buffers,
         int8.Int8RowQuantBuffers,
+        QsaScoreDecodePooledParams,
+        qsa_pooled.QsaScoreDecodePooledOptions,
+        qsa_pooled.QsaScoreDecodePooledBuffers,
+        qsa_pooled.DispatchResult,
     };
     inline for (public_structs) |T| {
         try expectZeroDefaultFields(T);
@@ -124,4 +131,5 @@ test "turbonax-attn: zero default field values across all public structs" {
 test {
     _ = bf16;
     _ = int8;
+    _ = qsa_pooled;
 }

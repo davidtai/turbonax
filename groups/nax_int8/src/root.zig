@@ -16,6 +16,7 @@ pub const dispatch = @import("dispatch.zig");
 pub const hint4l_unpack = @import("hint4l_unpack_dispatch.zig");
 pub const lm_head_argmax = @import("lm_head_argmax_dispatch.zig");
 pub const moe_router = @import("moe_router_dispatch.zig");
+pub const moe_det_i32 = @import("moe_det_i32_dispatch.zig");
 
 pub const NaxInt8GemmParams = graphs.NaxInt8GemmParams;
 pub const NaxInt8MoeParams = graphs.NaxInt8MoeParams;
@@ -25,9 +26,10 @@ pub const LmHeadQ4G64ArgmaxParams = graphs.LmHeadQ4G64ArgmaxParams;
 pub const BlockArgmaxReduceParams = graphs.BlockArgmaxReduceParams;
 pub const MoeRouterParams = graphs.MoeRouterParams;
 pub const MoePairTilesParams = graphs.MoePairTilesParams;
+pub const MoeDetI32FinalizeParams = graphs.MoeDetI32FinalizeParams;
 
-test "turbonax-nax-int8: all 34 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 34), graphs.GRAPHS.len);
+test "turbonax-nax-int8: all 36 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 36), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxInt8GemmParams));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(NaxInt8MoeParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(Hint4lUnpackParams));
@@ -36,6 +38,7 @@ test "turbonax-nax-int8: all 34 graphs validate comptime and derive exact ABI la
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(BlockArgmaxReduceParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MoeRouterParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(MoePairTilesParams));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(MoeDetI32FinalizeParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 11);
@@ -47,4 +50,5 @@ test {
     _ = hint4l_unpack;
     _ = lm_head_argmax;
     _ = moe_router;
+    _ = moe_det_i32;
 }

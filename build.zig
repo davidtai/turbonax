@@ -37,6 +37,7 @@ const all_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_hint4l_unpack_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_lm_head_argmax_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_mxfp4_loader.qkh.hpp",
@@ -46,6 +47,7 @@ const all_kernel_units = [_][]const u8{
     "groups/attn/kernels/bf16/nax_attention.qkh.hpp",
     "groups/attn/kernels/bf16/lane_attn.qkh.hpp",
     "groups/attn/kernels/bf16/qsa.qkh.hpp",
+    "groups/attn/kernels/bf16/qsa_pooled_decode.qkh.hpp",
     "groups/attn/kernels/int8/nax_attention_q8.qkh.hpp",
     "groups/attn/kernels/int8/int8_attn.qkh.hpp",
     // Model-Specific: Qwen4 (shared / bf16 / int8)

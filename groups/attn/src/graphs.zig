@@ -28,6 +28,7 @@ pub const Precision = enum(u8) {
 pub const GraphEntry = struct {
     graph: tree.Graph,
     precision: Precision,
+    math_mode: []const u8 = "precise",
 };
 
 /// 28-word device-resident runtime configuration descriptor consumed by `NaxPrefillAttnCore`.
@@ -152,6 +153,7 @@ const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 
 const CTX_COL_ONLY: c.ContextMask = .{
     .row_idx = false,
@@ -964,6 +966,55 @@ pub const graph_qsa_tree_decode_batch_bf16: tree.Graph = makeMapGraph(
     &node_sparse_partial_float_store,
 );
 
+// ── 3b. Single-Launch Pooled GroupKvPool QSA Decode Scorer (`QSA_KERNEL == 43`) ──
+
+pub const node_qsa_pooled_kv_loader: tree.KernelNode = makeLoaderNode(
+    "qsa_pooled_kv_loader",
+    VT_BF16,
+    "q_bat",
+    .tile,
+    "SparsePooledKvLoader",
+    "attn/bf16/qsa_pooled_decode.qkh.hpp",
+    makeRefFn("qsa_pooled_kv_loader"),
+);
+
+pub const node_qsa_pooled_score_store: tree.KernelNode = makeStoreNode(
+    "qsa_pooled_score_store",
+    VT_F32,
+    "out_bat",
+    .tile,
+    "SparsePooledScoreStore",
+    "attn/bf16/qsa_pooled_decode.qkh.hpp",
+    makeRefFn("qsa_pooled_score_store"),
+);
+
+const QSA_SCORE_DECODE_POOLED_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "kraw_bat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "pooled_k_pool", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "raw_tail_pool", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "knorm_b", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "gids_b", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    .{ .name = "vflags_b", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    .{ .name = "slot_rows", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    .{ .name = "meta_b", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "dep_in", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "max_rows", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qsa_score_decode_pooled_bf16: tree.Graph = makeMapGraph(
+    "qsa_score_decode_pooled_bf16",
+    VT_BF16,
+    VT_F32,
+    &QSA_SCORE_DECODE_POOLED_OPERANDS,
+    ROOT_CONSTRAINTS_12,
+    0,
+    "SparseScoreDecodePooledCore",
+    "attn/bf16/qsa_pooled_decode.qkh.hpp",
+    makeRefFn("qsa_score_decode_pooled_core"),
+    &node_qsa_pooled_kv_loader,
+    &node_qsa_pooled_score_store,
+);
+
 // ── 4. Fast 8-bit Attention Quantizers (INT8 x2) ─────────────────────────────
 
 pub const node_nax_attn_q8_quant_loader: tree.KernelNode = makeLoaderNode(
@@ -1063,8 +1114,9 @@ pub const QsaGatherDecodePartialParams = params.HostParamsType(graph_qsa_gather_
 pub const QsaGatherDecodeMergeParams = params.HostParamsType(graph_qsa_gather_decode_merge_bf16.single);
 pub const NaxAttnQ8QuantParams = params.HostParamsType(graph_nax_attn_q8_quant.single);
 pub const Int8RowQuantParams = params.HostParamsType(graph_int8_row_quant.single);
+pub const QsaScoreDecodePooledParams = params.HostParamsType(graph_qsa_score_decode_pooled_bf16.single);
 
-// ── Graph Catalogs (13 BF16 + 4 INT8 = 17 Total) ────────────────────────────
+// ── Graph Catalogs (14 BF16 + 4 INT8 = 18 Total) ────────────────────────────
 
 pub const BF16_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_prefill_bf16_dk128_wn1, .precision = .bf16 },
@@ -1080,6 +1132,7 @@ pub const BF16_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_gather_decode_partial_bf16, .precision = .bf16 },
     .{ .graph = graph_qsa_gather_decode_merge_bf16, .precision = .bf16 },
     .{ .graph = graph_qsa_tree_decode_batch_bf16, .precision = .bf16 },
+    .{ .graph = graph_qsa_score_decode_pooled_bf16, .precision = .bf16, .math_mode = "mlx_safe" },
 };
 
 pub const INT8_GRAPHS = [_]GraphEntry{

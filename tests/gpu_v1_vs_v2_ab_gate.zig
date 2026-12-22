@@ -45,6 +45,7 @@ const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
 const V1_LM_HEAD_ARGMAX_SRC = @embedFile("v1_baselines/v1_lm_head_argmax.metal");
 const V1_MOE_ROUTERS_SRC = @embedFile("v1_baselines/v1_moe_routers_and_pair_tiles.metal");
+const V1_DET_I32_QSA_K43_SRC = @embedFile("v1_baselines/v1_det_i32_and_qsa_k43.metal");
 const V1_HINT4L_UNPACK_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
 const V1_EPI_1_3_4_9_SRC = @embedFile("v1_baselines/v1_epi_1_3_4_9.metal");
 
@@ -2060,6 +2061,244 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             }
             std.debug.print("[v2-vs-v1 eq] nax_int8 moe_pair_tiles (tc={d} -> ptc={d}): pt_bad={d}\n", .{ TC, c1, pt_bad });
             try std.testing.expectEqual(@as(usize, 0), pt_bad);
+        }
+    }
+
+    // 13. Deterministic Unbounded `DET_I32=2` Finalize (plain & shared-gate) + `QSA_KERNEL=43` Pooled Decode Scorer
+    {
+        try arena.reset();
+        const V1DetP = extern struct { m_rows: u32, k_out: u32 };
+        const pso_det_plain = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_det_i32_finalize_plain", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
+        const pso_det_shared = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_det_i32_finalize_shared", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
+        const pso_k43 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_k43_score_decode_pooled", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
+
+        // 13a) DET_I32=2 Finalize (M=37 crossing 32-bit Y_ROW_OVF boundary, K=2048, both y_ovf=0 and y_ovf=1)
+        {
+            const M: u32 = 37;
+            const K: u32 = 2048;
+            const RW: u32 = (M + 31) / 32; // 2 words
+            const y_acc = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .int32);
+            const y_hi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .int32);
+            const y_ovf = try arena.allocTensor(&.{1}, .uint32);
+            const y_row_ovf = try arena.allocTensor(&.{@as(i32, RW)}, .uint32);
+            const shared_t = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .bfloat16);
+            const gate_t = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+            const y_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .bfloat16);
+            const y_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .bfloat16);
+
+            var rng = std.Random.DefaultPrng.init(0xD372_0001);
+            const r = rng.random();
+            for (y_acc.hostSlice(i32).?) |*v| v.* = r.intRangeAtMost(i32, -80_000_000, 80_000_000);
+            @memset(y_hi.hostSlice(i32).?, 0);
+            // Put sparse outliers on row 5 (word 0) and row 35 (word 1)
+            for (0..K) |k| {
+                if ((k % 17) == 0) {
+                    y_hi.hostSlice(i32).?[5 * K + k] = @as(i32, @intCast((k % 7))) - 3;
+                    y_hi.hostSlice(i32).?[35 * K + k] = @as(i32, @intCast((k % 5))) - 2;
+                }
+            }
+            fillRandomBf16(shared_t.hostSlice(u16).?, 0xD372_0002, 1.5);
+            fillRandomBf16(gate_t.hostSlice(u16).?, 0xD372_0003, 2.0);
+
+            inline for (.{ @as(u32, 0), @as(u32, 1) }) |ovf_flag| {
+                y_ovf.hostSlice(u32).?[0] = ovf_flag;
+                y_row_ovf.hostSlice(u32).?[0] = if (ovf_flag != 0) (@as(u32, 1) << 5) else 0;
+                y_row_ovf.hostSlice(u32).?[1] = if (ovf_flag != 0) (@as(u32, 1) << 3) else 0; // row 35
+
+                // Plain
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const dp = V1DetP{ .m_rows = M, .k_out = K };
+                    enc.setPipeline(pso_det_plain);
+                    try enc.setTensorReadOnly(y_acc, 0);
+                    try enc.setTensorReadOnly(y_hi, 1);
+                    try enc.setTensorReadOnly(y_ovf, 2);
+                    try enc.setTensorReadOnly(y_row_ovf, 3);
+                    try enc.setTensor(y_v1, 4);
+                    try enc.setValue(V1DetP, &dp, 5);
+                    try enc.dispatchThreadgroups(.{ ((K / 8) + 31) / 32, M, 1 }, .{ 32, 1, 1 });
+
+                    _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y_acc = y_acc,
+                        .y_hi = y_hi,
+                        .y_ovf = y_ovf,
+                        .y_row_ovf = y_row_ovf,
+                        .y_out = y_v2,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+                    std.debug.print("[v2-vs-v1 eq] nax_int8 moe_det_i32_finalize_plain (M={d}, K={d}, ovf={d}): bit_mismatches={d}\n", .{ M, K, ovf_flag, bad });
+                    try std.testing.expectEqual(@as(usize, 0), bad);
+                }
+
+                // Shared-gate
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const dp = V1DetP{ .m_rows = M, .k_out = K };
+                    enc.setPipeline(pso_det_shared);
+                    try enc.setTensorReadOnly(y_acc, 0);
+                    try enc.setTensorReadOnly(y_hi, 1);
+                    try enc.setTensorReadOnly(y_ovf, 2);
+                    try enc.setTensorReadOnly(y_row_ovf, 3);
+                    try enc.setTensorReadOnly(shared_t, 4);
+                    try enc.setTensorReadOnly(gate_t, 5);
+                    try enc.setTensor(y_v1, 6);
+                    try enc.setValue(V1DetP, &dp, 7);
+                    try enc.dispatchThreadgroups(.{ ((K / 8) + 31) / 32, M, 1 }, .{ 32, 1, 1 });
+
+                    _ = try int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y_acc = y_acc,
+                        .y_hi = y_hi,
+                        .y_ovf = y_ovf,
+                        .y_row_ovf = y_row_ovf,
+                        .shared = shared_t,
+                        .gate = gate_t,
+                        .y_out = y_v2,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+                    std.debug.print("[v2-vs-v1 eq] nax_int8 moe_det_i32_finalize_shared (M={d}, K={d}, ovf={d}): bit_mismatches={d}\n", .{ M, K, ovf_flag, bad });
+                    try std.testing.expectEqual(@as(usize, 0), bad);
+                }
+            }
+        }
+
+        // 13b) QSA_KERNEL=43 Single-Launch Pooled GroupKvPool Decode Scorer (B=4, hist + extra + RoPE-64 + vflags=0/1!)
+        {
+            const V1K43P = extern struct { max_rows: u32 };
+            const B: u32 = 4;
+            const W_MAX: u32 = 4;
+            const M_TOT: u32 = B * W_MAX; // 16
+            const POOL_CAP: u32 = 6;
+            const NB_CAP: u32 = 36;
+            const TAIL_CAP: u32 = 8;
+            const RATIO: u32 = 4;
+            const N_HIST: u32 = 21;
+            const N_EXTRA: u32 = 2;
+            const NB_MAX: u32 = N_HIST + N_EXTRA; // 23
+            const N_HIST_TGS: u32 = (N_HIST + 15) / 16; // 2
+            const N_HTAIL: u32 = 2;
+
+            const q_bat = try arena.allocTensor(&.{ @as(i32, M_TOT), 4, 128 }, .bfloat16);
+            const kraw_bat = try arena.allocTensor(&.{ @as(i32, M_TOT), 128 }, .bfloat16);
+            const pooled_k_pool = try arena.allocTensor(&.{ @as(i32, POOL_CAP), @as(i32, NB_CAP), 128 }, .bfloat16);
+            const raw_tail_pool = try arena.allocTensor(&.{ @as(i32, POOL_CAP), @as(i32, TAIL_CAP), 128 }, .bfloat16);
+            const knorm_b = try arena.allocTensor(&.{128}, .bfloat16);
+            const gids_b = try arena.allocTensor(&.{@as(i32, B * N_EXTRA * W_MAX * RATIO)}, .int32);
+            const vflags_b = try arena.allocTensor(&.{@as(i32, B * N_EXTRA * W_MAX)}, .uint8);
+            const slot_rows = try arena.allocTensor(&.{@as(i32, B)}, .int32);
+            const meta_b = try arena.allocTensor(&.{@as(i32, 16 + B * 8)}, .int32);
+            const dep_in = try arena.allocTensor(&.{1}, .int32);
+            const out_v1 = try arena.allocTensor(&.{ @as(i32, B), @as(i32, W_MAX), @as(i32, NB_MAX) }, .float32);
+            const out_v2 = try arena.allocTensor(&.{ @as(i32, B), @as(i32, W_MAX), @as(i32, NB_MAX) }, .float32);
+
+            fillRandomBf16(q_bat.hostSlice(u16).?, 0x4300_0001, 0.6);
+            fillRandomBf16(kraw_bat.hostSlice(u16).?, 0x4300_0002, 0.6);
+            fillRandomBf16(pooled_k_pool.hostSlice(u16).?, 0x4300_0003, 0.5);
+            fillRandomBf16(raw_tail_pool.hostSlice(u16).?, 0x4300_0004, 0.5);
+            fillRandomBf16(knorm_b.hostSlice(u16).?, 0x4300_0005, 1.0);
+            dep_in.hostSlice(i32).?[0] = 0;
+
+            const sr = slot_rows.hostSlice(i32).?;
+            sr[0] = 4;
+            sr[1] = 1;
+            sr[2] = 5;
+            sr[3] = 0;
+
+            const gs = gids_b.hostSlice(i32).?;
+            const vs = vflags_b.hostSlice(u8).?;
+            for (0..B) |bi| {
+                const vf_off = bi * N_EXTRA * W_MAX;
+                const g_off = bi * N_EXTRA * W_MAX * RATIO;
+                for (0..N_EXTRA * W_MAX) |vi| {
+                    // Mix visible (1) and masked (0 -> -INFINITY) extra blocks
+                    vs[vf_off + vi] = if ((vi + bi) % 3 == 0) 0 else 1;
+                    for (0..RATIO) |j| {
+                        // Mix raw_tail_pool (rid < N_HTAIL) and kraw_bat (rid >= N_HTAIL)
+                        gs[g_off + vi * RATIO + j] = @intCast((j + vi) % (N_HTAIL + W_MAX));
+                    }
+                }
+            }
+
+            inline for (.{ @as(i32, 0), @as(i32, 1) }) |q_is_3d| {
+                const mb = meta_b.hostSlice(i32).?;
+                @memset(mb, 0);
+                mb[0] = @intCast(M_TOT);
+                mb[1] = @intCast(B);
+                mb[2] = @intCast(W_MAX);
+                mb[3] = @intCast(NB_MAX);
+                mb[4] = @intCast(RATIO);
+                mb[5] = 64; // rope_dims=64
+                mb[6] = @intCast(N_HIST_TGS);
+                mb[7] = @bitCast(@as(f32, 1_000_000.0));
+                mb[8] = @bitCast(@as(f32, 1e-6));
+                mb[9] = @intCast(POOL_CAP);
+                mb[10] = @intCast(NB_CAP);
+                mb[11] = @intCast(TAIL_CAP);
+                mb[12] = q_is_3d;
+                for (0..B) |bi| {
+                    const base = 16 + bi * 8;
+                    mb[base + 0] = @intCast(bi * W_MAX);
+                    mb[base + 1] = @intCast(W_MAX);
+                    mb[base + 2] = @intCast(N_HIST);
+                    mb[base + 3] = @intCast(N_EXTRA);
+                    mb[base + 4] = @intCast(N_HTAIL);
+                    mb[base + 5] = @intCast(N_HIST * RATIO);
+                    mb[base + 6] = @intCast(bi * N_EXTRA * W_MAX * RATIO);
+                    mb[base + 7] = @intCast(bi * N_EXTRA * W_MAX);
+                }
+                @memset(out_v1.hostSlice(f32).?, -999.0);
+                @memset(out_v2.hostSlice(f32).?, -999.0);
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const kp = V1K43P{ .max_rows = W_MAX };
+                enc.setPipeline(pso_k43);
+                try enc.setTensorReadOnly(q_bat, 0);
+                try enc.setTensorReadOnly(kraw_bat, 1);
+                try enc.setTensorReadOnly(pooled_k_pool, 2);
+                try enc.setTensorReadOnly(raw_tail_pool, 3);
+                try enc.setTensorReadOnly(knorm_b, 4);
+                try enc.setTensorReadOnly(gids_b, 5);
+                try enc.setTensorReadOnly(vflags_b, 6);
+                try enc.setTensorReadOnly(slot_rows, 7);
+                try enc.setTensorReadOnly(meta_b, 8);
+                try enc.setTensorReadOnly(dep_in, 9);
+                try enc.setTensor(out_v1, 10);
+                try enc.setValue(V1K43P, &kp, 11);
+                try enc.dispatchThreadgroups(.{ N_HIST_TGS + N_EXTRA, 1, B }, .{ 256, 1, 1 });
+
+                _ = try attn.qsa_pooled.encodeQsaScoreDecodePooled(ctx.dev, &ctx.pipelines, &enc, .{
+                    .q_bat = q_bat,
+                    .kraw_bat = kraw_bat,
+                    .pooled_k_pool = pooled_k_pool,
+                    .raw_tail_pool = raw_tail_pool,
+                    .knorm_b = knorm_b,
+                    .gids_b = gids_b,
+                    .vflags_b = vflags_b,
+                    .slot_rows = slot_rows,
+                    .meta_b = meta_b,
+                    .dep_in = dep_in,
+                    .out_bat = out_v2,
+                }, .{
+                    .n_lanes = B,
+                    .n_hist_tgs_max = N_HIST_TGS,
+                    .n_extra_max = N_EXTRA,
+                    .max_rows = W_MAX,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                const bad = countBitMismatchesF32(out_v1.hostSlice(f32).?, out_v2.hostSlice(f32).?);
+                std.debug.print("[v2-vs-v1 eq] attn qsa_k43_score_decode_pooled (B={d}, q_is_3d={d}): bit_mismatches={d}\n", .{ B, q_is_3d, bad });
+                try std.testing.expectEqual(@as(usize, 0), bad);
+            }
         }
     }
 }
