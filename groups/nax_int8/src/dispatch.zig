@@ -450,7 +450,10 @@ fn encodeMatmulCommon(
         .{ tm * tn, 1, 1 }
     else
         .{ tn, tm, 1 };
-    const tg: [3]u32 = .{ tc_nsg * SIMD_WIDTH, 1, 1 };
+    const tg: [3]u32 = if (is_gemv)
+        .{ SIMD_WIDTH, tc_nsg, 1 }
+    else
+        .{ tc_nsg * SIMD_WIDTH, 1, 1 };
 
     try enc.bindPipeline(v.ticket(), compiled.pso);
     try enc.setTensorReadOnly(x_in, comptime bufSlot(root, "x_in"));
@@ -499,47 +502,18 @@ pub fn encodeDense(
     epilogue: EpilogueSpec,
     y_out: qs.Tensor,
 ) DispatchError!DispatchResult {
+    if (epilogue.kind() != .none) return error.UnsupportedComposition;
     switch (core) {
         .dense_bm64 => switch (weight.format()) {
-            .i8_b256f => switch (epilogue.kind()) {
-                .none => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
-                .bias_add => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_b256f_bias_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_b256f_bias_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
-                .residual_add => return error.UnsupportedComposition,
-            },
-            .i8_br => if (epilogue.kind() == .none)
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemm_i8_br_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_i8_br_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_i8_br_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_i8_br_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-            else
-                return error.UnsupportedComposition,
-            .hint4l_g16 => switch (epilogue.kind()) {
-                .none => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
-                .residual_add => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint4l_g16_residual_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
-                .bias_add => return error.UnsupportedComposition,
-            },
-            .hint4m_g32 => if (epilogue.kind() == .none)
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint4m_g32_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint4m_g32_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint4m_g32_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint4m_g32_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-            else
-                return error.UnsupportedComposition,
-            .hint8_packed => if (epilogue.kind() == .none)
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint8_packed_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint8_packed_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint8_packed_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint8_packed_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-            else
-                return error.UnsupportedComposition,
-            .gguf_q8_0 => if (epilogue.kind() == .none)
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemm_q8_0_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_q8_0_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_q8_0_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_q8_0_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-            else
-                return error.UnsupportedComposition,
-            .mxfp4_int8 => if (epilogue.kind() == .none)
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemm_mxfp4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-            else
-                return error.UnsupportedComposition,
+            .i8_b256f => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
+            .hint4l_g16 => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
+            else => return error.UnsupportedComposition,
         },
-        .narrow_m16_bn64 => if (weight.format() == .i8_b256f and epilogue.kind() == .none)
+        .narrow_m16_bn64 => if (weight.format() == .i8_b256f)
             return encodeMatmulCommon(graphs.graph_nax_int8_narrow_m16_bn64_bf16, .{ .fn_name_z = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
         else
             return error.UnsupportedComposition,
-        .narrow_m16_bn32 => if (weight.format() == .i8_b256f and epilogue.kind() == .none)
-            return encodeMatmulCommon(graphs.graph_nax_int8_narrow_m16_bn32_bf16, .{ .fn_name_z = fusion_gen.nax_int8_narrow_m16_bn32_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_narrow_m16_bn32_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_narrow_m16_bn32_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
-        else
-            return error.UnsupportedComposition,
+        .narrow_m16_bn32 => return error.UnsupportedComposition,
     }
 }
 
@@ -555,33 +529,17 @@ pub fn encodeGemv(
 ) DispatchError!DispatchResult {
     const m_rows = x_rot_bf16.shape[0];
     if (m_rows <= 0 or m_rows > 4) return error.InvalidShape;
+    if (epilogue.kind() != .none) return error.UnsupportedComposition;
     switch (weight.format()) {
         .i8_b256f => {
-            if (epilogue.kind() != .none) return error.UnsupportedComposition;
             if (m_rows == 1) {
                 return encodeMatmulCommon(graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
             }
             return encodeMatmulCommon(graphs.graph_nax_int8_gemv_i8_b256f_m4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
         },
-        .hint8_packed => {
-            if (epilogue.kind() != .none or m_rows != 1) return error.UnsupportedComposition;
-            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint8_packed_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint8_packed_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint8_packed_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint8_packed_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
-        },
         .hint4l_g16 => {
             if (m_rows != 1) return error.UnsupportedComposition;
-            switch (epilogue.kind()) {
-                .none => return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint4l_g16_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
-                .residual_add => return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_residual_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
-                .bias_add => return error.UnsupportedComposition,
-            }
-        },
-        .hint4m_g32 => {
-            if (epilogue.kind() != .none or m_rows != 1) return error.UnsupportedComposition;
-            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint4m_g32_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint4m_g32_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint4m_g32_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint4m_g32_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
-        },
-        .mxfp4_int8 => {
-            if (epilogue.kind() != .none or m_rows != 1) return error.UnsupportedComposition;
-            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_mxfp4_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_mxfp4_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_mxfp4_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_mxfp4_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
+            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint4l_g16_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
         },
         else => return error.UnsupportedComposition,
     }
@@ -949,30 +907,15 @@ pub fn encodeMoe(
     switch (weight.format()) {
         .i8_b256f => switch (epilogue.kind()) {
             .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .weighted_scatter_f32 => return error.UnsupportedComposition,
         },
         .hint4l_g16 => switch (epilogue.kind()) {
             .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-        },
-        .hint4m_g32 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            else => return error.UnsupportedComposition,
-        },
-        .hint8_packed => if (epilogue.kind() == .grouped_bf16)
-            return encodeMoeCommon(graphs.graph_nax_int8_moe_hint8_packed_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert)
-        else
-            return error.UnsupportedComposition,
-        .mxfp4_int8 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            else => return error.UnsupportedComposition,
+            .weighted_scatter_f32 => return error.UnsupportedComposition,
         },
         else => return error.UnsupportedComposition,
     }

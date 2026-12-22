@@ -7,7 +7,8 @@
 //   runs 2-block lookahead (`b, b+1` prefetching `b+2, b+3`), accumulates with exact
 //   `dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3)` + `KFold::fold_gemv`, and reduces
 //   across `LPR = FG / 16` lanes via `simd_shuffle_xor` (zero TG weight staging, zero atomics).
-// - Grid: (ceil(N / BN), 1, 1), TG: (NSG * 32, 1, 1), where `BN = NSG * (32 / (FG / 16))`
+// - Uses `QS_METAL_MIN_ATTRS` (only `tgid`, `sgi`, `lane`) matching v1's exact register footprint.
+// - Grid: (ceil(N / BN), 1, 1), TG: (32, NSG, 1), where `BN = NSG * (32 / (FG / 16))`
 //   (`BN = 8` for `FG = 256`; `BN = 64` for `FG = 32`).
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
@@ -110,7 +111,7 @@ struct NaxInt8GemvCore {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::Tile T;

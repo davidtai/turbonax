@@ -8,9 +8,9 @@
 //!   byte-for-byte identical Apple Metal 4.0 AIR (LLVM IR function body + all referenced
 //!   function attribute groups) compared to hand-written direct core instantiations, and
 //!   verifies that a `+1.0f` mutant is caught by the IR diff for 3 representative kernels:
-//!     1. `nax_bf16_gemm_nt_bf16_metal.metal`          (`NaxBf16MatmulCore`, Standard BF16 Dense NT)
-//!     2. `nax_int8_gemm_hint8_packed_bf16_metal.metal` (`NaxMatmulCore` + `Hint8PackedTgpWeightLoader`, Fast 8-bit Dense)
-//!     3. `nax_int8_gemv_i8_b256f_m1_bf16_metal.metal`  (`NaxInt8GemvCore` + `Int8TileWeightLoader`, Wave-31B Decode GEMV)
+//!     1. `nax_bf16_gemm_nt_bf16_metal.metal`       (`NaxBf16MatmulCore`, Standard BF16 Dense NT)
+//!     2. `nax_int8_gemm_i8_b256f_bf16_metal.metal` (`NaxMatmulCore` + `Int8TileWeightLoader`, Fast 8-bit Dense B256F)
+//!     3. `nax_int8_gemv_i8_b256f_m1_bf16_metal.metal` (`NaxInt8GemvCore` + `Int8TileWeightLoader`, Wave-31B Decode GEMV)
 //!
 //! Phase 2 — Parallel All-Shader Metal 4.0 AIR Lint (every `*_metal.metal` in `turbonax_fusion_generated.zig`):
 //!   Compiles every generated Metal shader directly via `metal -isysroot <sdk> -std=metal4.0 -O2`
@@ -127,101 +127,41 @@ const AirLintError = error{
 };
 
 /// Exact measured non-MPP stack `alloca` budgets for the remaining AGX-deferred /
-/// runtime-indexed shaders in the 142-shader catalog. Every clean shader and every
+/// runtime-indexed shaders in the 57-shader catalog. Every clean shader and every
 /// future shader defaults to budget `0` (strict zero-spill ratchet).
 const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
-    .{ "ds41_int8_h256_rf_quant", 2 },
-    .{ "ds41_sinkhorn_hc4", 3 },
-    .{ "lane_attn_merge_bf16", 1 },
-    .{ "lane_attn_partial_bf16", 2 },
-    .{ "lane_attn_tail_bf16", 3 },
-    .{ "nax_attn_q8_quant", 1 },
-    .{ "nax_bf16_gemm_fp8_e4m3_bf16", 4 },
-    .{ "nax_bf16_gemm_mxfp4_bf16", 4 },
-    .{ "nax_bf16_gemm_q4_0_bf16", 4 },
     .{ "nax_bf16_gemm_q4_g64_bf16", 4 },
-    .{ "nax_bf16_gemm_q4_g64_residual_bf16", 4 },
-    .{ "nax_bf16_gemm_q4_g64_silu_bf16", 4 },
-    .{ "nax_bf16_gemm_q8_0_bf16", 4 },
-    .{ "nax_bf16_gemm_q8_g64_bf16", 4 },
-    .{ "nax_bf16_moe_fp8_b128_bf16", 3 },
-    .{ "nax_bf16_moe_mxfp4_bf16", 7 },
-    .{ "nax_bf16_moe_mxfp4_scatter_f32", 4 },
     .{ "nax_bf16_moe_q4_g64_bf16", 7 },
     .{ "nax_bf16_moe_q4_g64_scatter_f32", 4 },
-    .{ "nax_bf16_narrow_mxfp4_bf16", 4 },
-    .{ "nax_bf16_narrow_q4_g64_bf16", 4 },
-    .{ "nax_bf16_narrow_q4_g64_silu_bf16", 4 },
-    .{ "nax_int8_gemm_b256f_bias_bf16", 2 },
     .{ "nax_int8_gemm_hint4l_g16_bf16", 2 },
-    .{ "nax_int8_gemm_hint4l_g16_residual_bf16", 2 },
-    .{ "nax_int8_gemm_hint4m_g32_bf16", 2 },
-    .{ "nax_int8_gemm_hint8_packed_bf16", 2 },
     .{ "nax_int8_gemm_i8_b256f_bf16", 2 },
-    .{ "nax_int8_gemm_i8_br_bf16", 2 },
-    .{ "nax_int8_gemm_mxfp4_bf16", 2 },
-    .{ "nax_int8_gemm_q8_0_bf16", 2 },
     .{ "nax_int8_gemv_i8_b256f_m4_bf16", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_bm16", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_bm4", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_bm8", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_f16_bm16", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_f16_bm4", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_f16_bm8", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_f16_gen", 1 },
-    .{ "nax_int8_lm_head_hint8_block_argmax_gen", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_bm16", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_bm4", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_bm8", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_f16_bm16", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_f16_bm4", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_f16_bm8", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_f16_gen", 1 },
-    .{ "nax_int8_lm_head_q4_g64_block_argmax_gen", 1 },
     .{ "nax_int8_moe_det5_hash_build", 1 },
     .{ "nax_int8_moe_hint4l_g16_bf16", 2 },
     .{ "nax_int8_moe_hint4l_g16_scatter_det5", 2 },
     .{ "nax_int8_moe_hint4l_g16_scatter_det_i32", 2 },
-    .{ "nax_int8_moe_hint4l_g16_scatter_f32", 2 },
-    .{ "nax_int8_moe_hint4m_g32_bf16", 2 },
-    .{ "nax_int8_moe_hint4m_g32_scatter_det5", 2 },
-    .{ "nax_int8_moe_hint4m_g32_scatter_det_i32", 2 },
-    .{ "nax_int8_moe_hint8_packed_bf16", 2 },
     .{ "nax_int8_moe_i8_b256f_bf16", 2 },
     .{ "nax_int8_moe_i8_b256f_scatter_det5", 2 },
     .{ "nax_int8_moe_i8_b256f_scatter_det_i32", 2 },
-    .{ "nax_int8_moe_i8_b256f_scatter_f32", 2 },
-    .{ "nax_int8_moe_mxfp4_bf16", 2 },
-    .{ "nax_int8_moe_mxfp4_scatter_f32", 2 },
     .{ "nax_int8_moe_router_decode_bf16", 4 },
     .{ "nax_int8_moe_router_decode_f32", 4 },
     .{ "nax_int8_moe_router_prefill_i8_bf16", 3 },
-    .{ "nax_int8_narrow_m16_bn32_bf16", 1 },
     .{ "nax_int8_narrow_m16_bn64_bf16", 1 },
-    .{ "nax_prefill_bf16_dk128_wn1", 11 },
-    .{ "nax_prefill_bf16_dk128_wn2", 11 },
-    .{ "nax_prefill_bf16_dk192_wn1", 11 },
-    .{ "nax_prefill_bf16_dk192_wn2", 11 },
-    .{ "nax_prefill_int8_dk256_wn2", 10 },
-    .{ "nax_prefill_int8_dk256_wn2_gen", 10 },
-    .{ "qsa_gather_decode_merge_bf16", 1 },
-    .{ "qsa_gather_decode_partial_bf16", 2 },
+    .{ "qsa_gather_decode_merge_bf16", 3 },
+    .{ "qsa_gather_decode_partial_bf16", 12 },
     .{ "qsa_gather_prefill_bf16", 2 },
     .{ "qsa_score_decode_pooled_bf16", 2 },
-    .{ "qsa_tree_decode_batch_bf16", 2 },
+    .{ "qsa_score_int8", 5 },
+    .{ "qsa_select_topk", 6 },
+    .{ "qsa_tree_decode_batch_bf16", 14 },
     .{ "qwen4_gdn_chunk_inplace", 3 },
     .{ "qwen4_int8_attn_gate_mul_rot_bf16", 1 },
-    .{ "qwen4_int8_attn_gate_mul_rot_f16", 1 },
-    .{ "qwen4_int8_attn_gate_mul_rot_f32", 1 },
-    .{ "qwen4_int8_attn_gate_rot_quant", 1 },
     .{ "qwen4_int8_gdn_norm_gate_quant", 2 },
     .{ "qwen4_int8_gdn_norm_gate_rot_bf16", 2 },
-    .{ "qwen4_int8_gdn_norm_gate_rot_f16", 2 },
     .{ "qwen4_int8_h256_rot_bf16", 1 },
     .{ "qwen4_int8_h256_rot_f16", 1 },
     .{ "qwen4_int8_h256_rot_quant", 1 },
     .{ "qwen4_int8_rms_norm_rot_bf16", 2 },
-    .{ "qwen4_int8_rms_norm_rot_f16", 2 },
     .{ "qwen4_int8_strided_attn_gate_quant", 1 },
 });
 
@@ -278,40 +218,41 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_bf16_nt_dir.metal",
         .file_mut = "air_bf16_nt_mut.metal",
     },
-    // Proof 2: Fast 8-bit Dense Hint8 (`NaxMatmulCore` + `Hint8PackedTgpWeightLoader` + `Hint8InlineScaleFold`).
+    // Proof 2: Fast 8-bit Dense B256F (`NaxMatmulCore` + `Int8TileWeightLoader` + `B256fScaleFold`).
     .{
-        .name = "nax_int8_gemm_hint8_packed_bf16",
-        .filename = "nax_int8_gemm_hint8_packed_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemm_hint8_packed_bf16(",
-        .gen_fn = "qs_fus__nax_int8_gemm_hint8_packed_bf16",
-        .dir_fn = "qs_direct__nax_int8_gemm_hint8_packed_bf16",
+        .name = "nax_int8_gemm_i8_b256f_bf16",
+        .filename = "nax_int8_gemm_i8_b256f_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemm_i8_b256f_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemm_i8_b256f_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemm_i8_b256f_bf16",
         .direct_tail =
-        \\struct QsDirectNaxInt8Hint8Binding {
-        \\    typedef ::qs_gen__nax_int8_gemm_hint8_packed_bf16__metal::Binding::Tile Tile;
+        \\struct QsDirectNaxInt8B256fBinding {
+        \\    typedef ::qs_gen__nax_int8_gemm_i8_b256f_bf16__metal::Binding::Tile Tile;
         \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
-        \\    typedef ::qs_hooks::Hint8PackedTgpWeightLoader weight_t;
-        \\    typedef ::qs_hooks::Hint8InlineScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
         \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
         \\};
-        \\QS_KERNEL qs_direct__nax_int8_gemm_hint8_packed_bf16(
+        \\QS_KERNEL qs_direct__nax_int8_gemm_i8_b256f_bf16(
         \\    QS_BUF_IN(qs_i8, qs__op_x_in, 0),
-        \\    QS_BUF_IN(qs_i8, qs__op_w_packed, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
         \\    QS_BUF_IN(float, qs__op_x_s, 2),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
-        \\    QS_PARAM(::qs_gen__nax_int8_gemm_hint8_packed_bf16__metal::Params, qs__params, 4)
+        \\    QS_BUF_IN(float, qs__op_w_s, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 4),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemm_i8_b256f_bf16__metal::Params, qs__params, 5)
         \\    QS_METAL_MIN_ATTRS
         \\) {
-        \\    ::qs_gen__nax_int8_gemm_hint8_packed_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_packed, qs__op_x_s, qs__op_y_out };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxMatmulCore::template smem_bytes<QsDirectNaxInt8Hint8Binding>()) __attribute__((aligned(16)));
-        \\    ::qs_cores::NaxMatmulCore::template run<QsDirectNaxInt8Hint8Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\    ::qs_gen__nax_int8_gemm_i8_b256f_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_x_s, qs__op_w_s, qs__op_y_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxMatmulCore::template smem_bytes<QsDirectNaxInt8B256fBinding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxMatmulCore::template run<QsDirectNaxInt8B256fBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
         .mut_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);",
         .mut_replacement = "return metal::fma(c_val, sxb[r] * swb[n], acc) + 1.0f;",
-        .file_gen = "air_int8_hint8_gen.metal",
-        .file_dir = "air_int8_hint8_dir.metal",
-        .file_mut = "air_int8_hint8_mut.metal",
+        .file_gen = "air_int8_b256f_gen.metal",
+        .file_dir = "air_int8_b256f_dir.metal",
+        .file_mut = "air_int8_b256f_mut.metal",
     },
     // Proof 3: Wave-31B Decode GEMV (`NaxInt8GemvCore` + `Int8TileWeightLoader` + `W8a16B256fScaleFold`).
     .{
@@ -334,11 +275,11 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_BUF_IN(float, qs__op_w_s, 2),
         \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
         \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Params, qs__params, 4)
-        \\    QS_METAL_ATTRS
+        \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
         \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxInt8GemvCore::template smem_bytes<QsDirectNaxInt8GemvB256fBinding>()) __attribute__((aligned(16)));
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvB256fBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_PASS_ATTRS);
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvB256fBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,

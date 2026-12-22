@@ -4,16 +4,15 @@
 //! Zero MLX dependency. Zero `mlx_serve_kit`. Built directly on Quicksilver's runtime,
 //! CBC `op_contract`, `quickformats`, and `quickgroup_fusion` DAG compiler.
 //!
-//! Organized generic-first with strict Standard BF16 vs. Fast 8-bit separation:
-//! - `turbonax_nax_bf16` (`groups/nax_bf16/`): 27 Standard BF16 NAX composable graphs
-//! - `turbonax_nax_int8` (`groups/nax_int8/`): 26 Fast 8-bit NAX composable graphs
-//! - `turbonax_attn` (`groups/attn/`): 17 generic attention graphs (13 BF16 + 4 INT8)
-//! - `turbonax_qwen4` (`groups/qwen4/`): 7 Qwen4 model graphs (`shared/bf16/int8`)
-//! - `turbonax_ds41` (`groups/ds41/`): 8 DS4.1 model graphs (`shared/bf16/int8`)
+//! Organized generic-first with strict Standard BF16 vs. Fast 8-bit separation (57 graphs):
+//! - `turbonax_nax_bf16` (`groups/nax_bf16/`): 14 Standard BF16 NAX composable graphs
+//! - `turbonax_nax_int8` (`groups/nax_int8/`): 21 Fast 8-bit NAX composable graphs
+//! - `turbonax_attn` (`groups/attn/`): 9 generic attention graphs (7 BF16 + 2 INT8)
+//! - `turbonax_qwen4` (`groups/qwen4/`): 13 Qwen4 model graphs (`shared/bf16/int8`)
 //!
 //! Steps:
-//! - `zig build test`: host unit tests (all 85 comptime DAGs, CBC contracts, 4 f64 oracles, pack, tune)
-//! - `zig build gpu-test`: live Apple10 M5 Max GPU `f64` parity tests (`-Dfilter=<text>`)
+//! - `zig build test`: host unit tests (all 57 comptime DAGs, CBC contracts, 57/57 AIR lint, 4 f64 oracles, pack, tune)
+//! - `zig build gpu-test`: live Apple10 GPU `f64` parity tests (`-Dfilter=<text>`)
 //! - `zig build gpu-bench`: warmed-up paired interleaved A/B GPU speed tests (`-Dfilter=<text>`)
 
 const std = @import("std");
@@ -26,29 +25,21 @@ const all_kernel_units = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_formats_loaders.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_fp8_block128_loader.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp",
     // Generic Fast 8-bit NAX
     "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_hint4l_unpack_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_lm_head_argmax_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_mxfp4_loader.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_q80_loader.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
     // Generic Attention (BF16 vs. INT8)
-    "groups/attn/kernels/bf16/nax_attention.qkh.hpp",
-    "groups/attn/kernels/bf16/lane_attn.qkh.hpp",
     "groups/attn/kernels/bf16/qsa.qkh.hpp",
+    "groups/attn/kernels/bf16/qsa_served.qkh.hpp",
     "groups/attn/kernels/bf16/qsa_pooled_decode.qkh.hpp",
-    "groups/attn/kernels/int8/nax_attention_q8.qkh.hpp",
     "groups/attn/kernels/int8/int8_attn.qkh.hpp",
     // Model-Specific: Qwen4 (shared / bf16 / int8)
     "groups/qwen4/kernels/shared/gdn_chunk.qkh.hpp",
@@ -56,12 +47,6 @@ const all_kernel_units = [_][]const u8{
     "groups/qwen4/kernels/shared/ple.qkh.hpp",
     "groups/qwen4/kernels/bf16/qwen4_bf16_epilogues.qkh.hpp",
     "groups/qwen4/kernels/int8/qwen4_int8_epilogues.qkh.hpp",
-    // Model-Specific: DS4.1 (shared / bf16 / int8)
-    "groups/ds41/kernels/shared/sinkhorn_hc4.qkh.hpp",
-    "groups/ds41/kernels/shared/engram.qkh.hpp",
-    "groups/ds41/kernels/shared/dsa_index.qkh.hpp",
-    "groups/ds41/kernels/bf16/ds41_bf16_mla.qkh.hpp",
-    "groups/ds41/kernels/int8/ds41_int8_hooks.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -83,7 +68,7 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
-    // Host graph-catalog modules for the build-time DAG -> Metal 4.0 shader generator (85 shaders).
+    // Host graph-catalog modules for the build-time DAG -> Metal 4.0 shader generator (57 shaders).
     const host_target = b.graph.host;
     const qs_host_dep = b.dependency("quicksilver", .{
         .target = host_target,
@@ -115,7 +100,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "nax_int8_graphs", .module = mkHostGraphs(b, "groups/nax_int8/src/graphs.zig", host_target, fusion_host_mod) },
                 .{ .name = "attn_graphs", .module = mkHostGraphs(b, "groups/attn/src/graphs.zig", host_target, fusion_host_mod) },
                 .{ .name = "qwen4_graphs", .module = mkHostGraphs(b, "groups/qwen4/src/graphs.zig", host_target, fusion_host_mod) },
-                .{ .name = "ds41_graphs", .module = mkHostGraphs(b, "groups/ds41/src/graphs.zig", host_target, fusion_host_mod) },
             },
         }),
     });
@@ -165,12 +149,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &group_imports,
     });
-    const ds41_mod = b.addModule("turbonax_ds41", .{
-        .root_source_file = b.path("groups/ds41/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &group_imports,
-    });
 
     const turbonax_mod = b.addModule("turbonax", .{
         .root_source_file = b.path("src/root.zig"),
@@ -185,19 +163,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_attn", .module = attn_mod },
             .{ .name = "turbonax_qwen4", .module = qwen4_mod },
-            .{ .name = "turbonax_ds41", .module = ds41_mod },
         },
     });
 
     // Host test step (0 Metal device calls — safe on headless CI).
-    const test_step = b.step("test", "Run TurboNAX v2 host unit tests (all 85 comptime DAGs, CBC contracts, 4 f64 oracles, pack, tune)");
+    const test_step = b.step("test", "Run TurboNAX v2 host unit tests (all comptime DAGs, CBC contracts, 4 f64 oracles, pack, tune)");
 
     const group_tests = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "turbonax-nax-bf16-test", .path = "groups/nax_bf16/src/root.zig" },
         .{ .name = "turbonax-nax-int8-test", .path = "groups/nax_int8/src/root.zig" },
         .{ .name = "turbonax-attn-test", .path = "groups/attn/src/root.zig" },
         .{ .name = "turbonax-qwen4-test", .path = "groups/qwen4/src/root.zig" },
-        .{ .name = "turbonax-ds41-test", .path = "groups/ds41/src/root.zig" },
     };
     for (group_tests) |gt| {
         const t = b.addTest(.{
@@ -228,7 +204,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
                 .{ .name = "turbonax_attn", .module = attn_mod },
                 .{ .name = "turbonax_qwen4", .module = qwen4_mod },
-                .{ .name = "turbonax_ds41", .module = ds41_mod },
             },
         }),
         .filters = filters,
@@ -315,11 +290,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         .{ .name = "turbonax_attn", .module = attn_mod },
         .{ .name = "turbonax_qwen4", .module = qwen4_mod },
-        .{ .name = "turbonax_ds41", .module = ds41_mod },
     };
 
-    // Live Apple10 M5 Max GPU f64 parity test suite (100% coverage across all 85/85 graphs).
-    const gpu_test_step = b.step("gpu-test", "Run live Apple10 M5 Max GPU f64 parity tests across all 85/85 composable TurboNAX v2 DAG fusions");
+    // Live Apple10 GPU f64 parity test suite (100% coverage across all 57/57 graphs).
+    const gpu_test_step = b.step("gpu-test", "Run live Apple10 GPU f64 parity tests across all 57/57 composable TurboNAX v2 DAG fusions");
     const gpu_parity_suites = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "turbonax-gpu-parity", .path = "tests/gpu_parity_tests.zig" },
         .{ .name = "turbonax-gpu-parity-extra", .path = "tests/gpu_parity_extra_tests.zig" },

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `turbonax-attn` — Generic Attention & KV Apple Metal 4.0 composable kernel group.
 //!
-//! Strictly separates Standard BF16 (`bf16.zig`, 13 graphs) and Fast 8-bit (`int8.zig`, 4 graphs):
-//! - Standard BF16: NAX prefill attention (`dk128`/`dk192`, `wn1`/`wn2`), lane decode attention
-//!   (`partial`, `tail`, `merge`), and QSA sparse attention (`score`, `select_topk`, `gather_prefill`,
-//!   `gather_decode_partial`, `gather_decode_merge`, `tree_decode_batch`).
-//! - Fast 8-bit: NAX Q8 prefill attention (`dk256`, `wn2`), NAX Q8 quantizer, QSA INT8 block scorer,
-//!   and per-row 128-wide INT8 index quantizer.
+//! Strictly separates Standard BF16 (`bf16.zig`, 7 graphs) and Fast 8-bit (`int8.zig`, 2 graphs):
+//! - Standard BF16: QSA sparse attention (`score_bf16`, `select_topk`, `gather_prefill_bf16`,
+//!   `gather_decode_partial_bf16`, `gather_decode_merge_bf16`, `tree_decode_batch_bf16`,
+//!   `score_decode_pooled_bf16`).
+//! - Fast 8-bit: QSA NAX INT8 block scorer (`qsa_score_int8`) and per-row 128-wide INT8
+//!   index quantizer (`int8_row_quant`).
 //! All dispatches are CBC `op_contract` validated with zero default fields and zero hidden GPU allocations.
 
 const std = @import("std");
@@ -17,18 +17,12 @@ pub const bf16 = @import("bf16.zig");
 pub const int8 = @import("int8.zig");
 pub const qsa_pooled = @import("qsa_pooled_decode_dispatch.zig");
 
-pub const NaxPrefillCfg = graphs.NaxPrefillCfg;
-pub const QsaTreeDecodeMetaHeader = graphs.QsaTreeDecodeMetaHeader;
-pub const QsaTreeDecodeLaneMeta = graphs.QsaTreeDecodeLaneMeta;
-pub const LaneAttnPartialParams = graphs.LaneAttnPartialParams;
-pub const LaneAttnTailParams = graphs.LaneAttnTailParams;
-pub const LaneAttnMergeParams = graphs.LaneAttnMergeParams;
 pub const QsaScoreParams = graphs.QsaScoreParams;
+pub const QsaScoreInt8Params = graphs.QsaScoreInt8Params;
 pub const QsaSelectTopKParams = graphs.QsaSelectTopKParams;
 pub const QsaGatherPrefillParams = graphs.QsaGatherPrefillParams;
 pub const QsaGatherDecodePartialParams = graphs.QsaGatherDecodePartialParams;
-pub const QsaGatherDecodeMergeParams = graphs.QsaGatherDecodeMergeParams;
-pub const NaxAttnQ8QuantParams = graphs.NaxAttnQ8QuantParams;
+pub const QsaTreeDecodeBatchParams = graphs.QsaTreeDecodeBatchParams;
 pub const Int8RowQuantParams = graphs.Int8RowQuantParams;
 pub const QsaScoreDecodePooledParams = graphs.QsaScoreDecodePooledParams;
 
@@ -39,23 +33,17 @@ fn expectZeroDefaultFields(comptime T: type) !void {
     }
 }
 
-test "turbonax-attn: all 19 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 14), graphs.BF16_GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 5), graphs.INT8_GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 19), graphs.GRAPHS.len);
+test "turbonax-attn: all 9 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 7), graphs.BF16_GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 2), graphs.INT8_GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 9), graphs.GRAPHS.len);
 
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(NaxPrefillCfg));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(QsaTreeDecodeMetaHeader));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(QsaTreeDecodeLaneMeta));
-    try std.testing.expectEqual(@as(usize, 44), @sizeOf(LaneAttnPartialParams));
-    try std.testing.expectEqual(@as(usize, 52), @sizeOf(LaneAttnTailParams));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(LaneAttnMergeParams));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(QsaScoreParams));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(QsaSelectTopKParams));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(QsaScoreInt8Params));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(QsaSelectTopKParams));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(QsaGatherPrefillParams));
-    try std.testing.expectEqual(@as(usize, 44), @sizeOf(QsaGatherDecodePartialParams));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(QsaGatherDecodeMergeParams));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(NaxAttnQ8QuantParams));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(QsaGatherDecodePartialParams));
+    try std.testing.expectEqual(@as(usize, 60), @sizeOf(QsaTreeDecodeBatchParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(Int8RowQuantParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(QsaScoreDecodePooledParams));
 
@@ -69,40 +57,26 @@ test "turbonax-attn: all 19 graphs validate comptime and derive exact ABI layout
 
 test "turbonax-attn: zero default field values across all public structs" {
     const public_structs = .{
-        NaxPrefillCfg,
-        QsaTreeDecodeMetaHeader,
-        QsaTreeDecodeLaneMeta,
-        LaneAttnPartialParams,
-        LaneAttnTailParams,
-        LaneAttnMergeParams,
         QsaScoreParams,
+        QsaScoreInt8Params,
         QsaSelectTopKParams,
         QsaGatherPrefillParams,
         QsaGatherDecodePartialParams,
-        QsaGatherDecodeMergeParams,
-        NaxAttnQ8QuantParams,
+        QsaTreeDecodeBatchParams,
         Int8RowQuantParams,
+        QsaScoreDecodePooledParams,
         bf16.OccupancyContract,
         bf16.PsoMetrics,
         bf16.CompiledPipeline,
         bf16.DispatchResult,
-        bf16.NaxPrefillOptions,
-        bf16.NaxPrefillBuffers,
-        bf16.NaxPrefillPlan,
-        bf16.LanePartialOptions,
-        bf16.LanePartialBuffers,
-        bf16.LaneTailOptions,
-        bf16.LaneTailBuffers,
-        bf16.LaneMergeOptions,
-        bf16.LaneMergeBuffers,
         bf16.QsaScoreOptions,
         bf16.QsaScoreBuffers,
+        bf16.QsaSelectTopKOptions,
         bf16.QsaSelectTopKBuffers,
         bf16.QsaGatherPrefillOptions,
         bf16.QsaGatherPrefillBuffers,
         bf16.QsaGatherDecodePartialOptions,
         bf16.QsaGatherDecodePartialBuffers,
-        bf16.QsaGatherDecodeMergeOptions,
         bf16.QsaGatherDecodeMergeBuffers,
         bf16.QsaTreeDecodeBatchOptions,
         bf16.QsaTreeDecodeBatchBuffers,
@@ -110,15 +84,9 @@ test "turbonax-attn: zero default field values across all public structs" {
         int8.PsoMetrics,
         int8.CompiledPipeline,
         int8.DispatchResult,
-        int8.NaxPrefillQ8Options,
-        int8.NaxPrefillQ8Buffers,
-        int8.NaxPrefillQ8Plan,
-        int8.NaxAttnQ8QuantOptions,
-        int8.NaxAttnQ8QuantBuffers,
         int8.QsaScoreInt8Options,
         int8.QsaScoreInt8Buffers,
         int8.Int8RowQuantBuffers,
-        QsaScoreDecodePooledParams,
         qsa_pooled.QsaScoreDecodePooledOptions,
         qsa_pooled.QsaScoreDecodePooledBuffers,
         qsa_pooled.DispatchResult,

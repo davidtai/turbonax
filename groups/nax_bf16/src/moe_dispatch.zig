@@ -41,9 +41,6 @@ pub const MoeGraphId = enum(u8) {
     moe_nt_scatter_f32,
     moe_q4_g64_bf16,
     moe_q4_g64_scatter_f32,
-    moe_fp8_b128_bf16,
-    moe_mxfp4_bf16,
-    moe_mxfp4_scatter_f32,
 };
 
 pub const MoeWeightSpec = union(MoeWeightFormat) {
@@ -134,20 +131,17 @@ fn makeMoeSelection(
     };
 }
 
-/// Complete static table of all 7 supported composable NAX BF16 MoE grouped-GEMM graphs.
+/// Complete static table of all 4 supported composable NAX BF16 MoE grouped-GEMM graphs.
 pub const SUPPORTED_MOE_COMPOSITIONS = [_]MoeGraphSelection{
     makeMoeSelection(.moe_nt_bf16, .dense_bf16_nt, .grouped_bf16, fusion_gen.nax_bf16_moe_nt_bf16_metal_fn, graphs.graph_nax_bf16_moe_nt_bf16, 1, false),
     makeMoeSelection(.moe_nt_scatter_f32, .dense_bf16_nt, .weighted_scatter_f32, fusion_gen.nax_bf16_moe_nt_scatter_f32_metal_fn, graphs.graph_nax_bf16_moe_nt_scatter_f32, 1, false),
     makeMoeSelection(.moe_q4_g64_bf16, .mlx_q4_g64, .grouped_bf16, fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_bf16, 64, true),
     makeMoeSelection(.moe_q4_g64_scatter_f32, .mlx_q4_g64, .weighted_scatter_f32, fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_scatter_f32, 64, true),
-    makeMoeSelection(.moe_fp8_b128_bf16, .fp8_block128, .grouped_bf16, fusion_gen.nax_bf16_moe_fp8_b128_bf16_metal_fn, graphs.graph_nax_bf16_moe_fp8_b128_bf16, 32, true),
-    makeMoeSelection(.moe_mxfp4_bf16, .mxfp4, .grouped_bf16, fusion_gen.nax_bf16_moe_mxfp4_bf16_metal_fn, graphs.graph_nax_bf16_moe_mxfp4_bf16, 32, true),
-    makeMoeSelection(.moe_mxfp4_scatter_f32, .mxfp4, .weighted_scatter_f32, fusion_gen.nax_bf16_moe_mxfp4_scatter_f32_metal_fn, graphs.graph_nax_bf16_moe_mxfp4_scatter_f32, 32, true),
 };
 
 comptime {
-    if (SUPPORTED_MOE_COMPOSITIONS.len != 7) {
-        @compileError("SUPPORTED_MOE_COMPOSITIONS must cover all 7 nax_bf16 MoE graphs");
+    if (SUPPORTED_MOE_COMPOSITIONS.len != 4) {
+        @compileError("SUPPORTED_MOE_COMPOSITIONS must cover all 4 nax_bf16 MoE graphs");
     }
     for (SUPPORTED_MOE_COMPOSITIONS) |entry| {
         if (entry.tile.bm != 32 or entry.tile.bn != 64 or entry.tile.bk != 32 or entry.tile.nsg != 4) {
@@ -173,14 +167,7 @@ pub fn selectMoeGraph(weight_format: MoeWeightFormat, epilogue: MoeEpilogueKind)
             .grouped_bf16 => SUPPORTED_MOE_COMPOSITIONS[2],
             .weighted_scatter_f32 => SUPPORTED_MOE_COMPOSITIONS[3],
         },
-        .fp8_block128 => switch (epilogue) {
-            .grouped_bf16 => SUPPORTED_MOE_COMPOSITIONS[4],
-            .weighted_scatter_f32 => error.UnsupportedComposition,
-        },
-        .mxfp4 => switch (epilogue) {
-            .grouped_bf16 => SUPPORTED_MOE_COMPOSITIONS[5],
-            .weighted_scatter_f32 => SUPPORTED_MOE_COMPOSITIONS[6],
-        },
+        .fp8_block128, .mxfp4 => error.UnsupportedComposition,
     };
 }
 
@@ -248,21 +235,6 @@ pub fn moeKernelBundle(graph_id: MoeGraphId) qs.KernelBundle {
             .fn_name_z = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_fn,
             .msl_source = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_msl,
             .math_mode = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_math_mode,
-        },
-        .moe_fp8_b128_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_moe_fp8_b128_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_moe_fp8_b128_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_moe_fp8_b128_bf16_metal_math_mode,
-        },
-        .moe_mxfp4_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_moe_mxfp4_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_moe_mxfp4_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_moe_mxfp4_bf16_metal_math_mode,
-        },
-        .moe_mxfp4_scatter_f32 => .{
-            .fn_name_z = fusion_gen.nax_bf16_moe_mxfp4_scatter_f32_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_moe_mxfp4_scatter_f32_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_moe_mxfp4_scatter_f32_metal_math_mode,
         },
     };
 }
@@ -771,42 +743,6 @@ pub fn encodeMoe(
             epilogue,
             y_out,
         ),
-        .moe_fp8_b128_bf16 => try encodeMoeGraph(
-            graphs.graph_nax_bf16_moe_fp8_b128_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            routing,
-            x,
-            weight,
-            epilogue,
-            y_out,
-        ),
-        .moe_mxfp4_bf16 => try encodeMoeGraph(
-            graphs.graph_nax_bf16_moe_mxfp4_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            routing,
-            x,
-            weight,
-            epilogue,
-            y_out,
-        ),
-        .moe_mxfp4_scatter_f32 => try encodeMoeGraph(
-            graphs.graph_nax_bf16_moe_mxfp4_scatter_f32.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            routing,
-            x,
-            weight,
-            epilogue,
-            y_out,
-        ),
     }
 
     return .{
@@ -835,7 +771,7 @@ test "nax_bf16 moe dispatch: zero defaults on all public MoE descriptor and cont
     }
 }
 
-test "nax_bf16 moe dispatch: selectMoeGraph covers all 7 compositions and fails closed on unsupported pairs" {
+test "nax_bf16 moe dispatch: selectMoeGraph covers all 4 compositions and fails closed on unsupported pairs" {
     var supported: usize = 0;
     var unsupported: usize = 0;
     for (std.enums.values(MoeWeightFormat)) |wf| {
@@ -851,13 +787,13 @@ test "nax_bf16 moe dispatch: selectMoeGraph covers all 7 compositions and fails 
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 7), supported);
-    try std.testing.expectEqual(@as(usize, 1), unsupported);
+    try std.testing.expectEqual(@as(usize, 4), supported);
+    try std.testing.expectEqual(@as(usize, 4), unsupported);
     try std.testing.expectError(error.UnsupportedComposition, selectMoeGraph(.fp8_block128, .weighted_scatter_f32));
 }
 
 test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless validation" {
-    const plan = try planMoeDispatch(.mxfp4, .weighted_scatter_f32, 4, 24, 135, 128, 2);
+    const plan = try planMoeDispatch(.mlx_q4_g64, .weighted_scatter_f32, 4, 24, 135, 128, 2);
     try std.testing.expectEqual([3]u32{ 3, 2, 4 }, plan.grid);
     try std.testing.expectEqual([3]u32{ 32, 4, 1 }, plan.tg);
     try std.testing.expectEqual(@as(u32, 4), plan.params.num_experts);
@@ -869,36 +805,37 @@ test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless 
     try std.testing.expectError(error.InvalidShape, planMoeDispatch(.dense_bf16_nt, .grouped_bf16, 0, 16, 64, 64, 1));
     try std.testing.expectError(error.InvalidShape, planMoeDispatch(.dense_bf16_nt, .grouped_bf16, 4, 16, 64, 64, 0));
 
-    // Headless op_contract check for MoE FP8 Block128 grouped_bf16
+    // Headless op_contract check for MoE Q4_G64 grouped_bf16
     const off_t = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{5}, .uint32);
     const tok_t = try qs.Tensor.initContiguous(@ptrFromInt(0x2000), 0, null, &.{18}, .uint32);
-    const x_t = try qs.Tensor.initContiguous(@ptrFromInt(0x3000), 0, null, &.{ 10, 160 }, .bfloat16);
-    const wfp8_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 0, null, &.{ 4, 135, 160 }, .uint8);
-    const wsc_t = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, null, &.{ 4, 2, 2 }, .float32);
+    const x_t = try qs.Tensor.initContiguous(@ptrFromInt(0x3000), 0, null, &.{ 10, 128 }, .bfloat16);
+    const wq_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 0, null, &.{ 4, 135, 16 }, .uint32);
+    const ws_t = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, null, &.{ 4, 135, 2 }, .bfloat16);
+    const wb_t = try qs.Tensor.initContiguous(@ptrFromInt(0x5800), 0, null, &.{ 4, 135, 2 }, .bfloat16);
     const y_t = try qs.Tensor.initContiguous(@ptrFromInt(0x6000), 0, null, &.{ 18, 135 }, .bfloat16);
 
     const facts: op_contract.Facts(MoeArg) = .init(.{
         .expert_offsets = off_t.facts(),
         .token_indices = tok_t.facts(),
         .x_in = x_t.facts(),
-        .w0 = wfp8_t.facts(),
-        .w1 = wsc_t.facts(),
-        .w2 = null,
+        .w0 = wq_t.facts(),
+        .w1 = ws_t.facts(),
+        .w2 = wb_t.facts(),
         .scatter_indices = null,
         .route_weights = null,
         .y_out = y_t.facts(),
     });
-    const c_fp8 = comptime moeGraphContract(.moe_fp8_b128_bf16);
-    const v = try op_contract.validate(&c_fp8, .metal, &facts, .{
-        .weight_format = .fp8_block128,
+    const c_q4 = comptime moeGraphContract(.moe_q4_g64_bf16);
+    const v = try op_contract.validate(&c_q4, .metal, &facts, .{
+        .weight_format = .mlx_q4_g64,
         .epilogue = .grouped_bf16,
         .max_m_tiles_per_expert = 1,
     });
     try std.testing.expectEqual(@as(u32, 4), v.dims.num_experts);
     try std.testing.expectEqual(@as(u32, 18), v.dims.total_assignments);
     try std.testing.expectEqual(@as(u32, 135), v.dims.n);
-    try std.testing.expectEqual(@as(u32, 160), v.dims.k);
-    try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_moe_fp8_b128_bf16_metal_fn));
+    try std.testing.expectEqual(@as(u32, 128), v.dims.k);
+    try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn));
     try std.testing.expectError(
         error.UnvalidatedDispatch,
         op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_moe_nt_bf16_metal_fn)),

@@ -12,7 +12,6 @@ const graphs = @import("graphs.zig");
 const op_contract = qs.op_contract;
 
 pub const MoeRouterParams = graphs.MoeRouterParams;
-pub const MoePairTilesParams = graphs.MoePairTilesParams;
 
 pub const DispatchResult = struct {
     grid: [3]u32,
@@ -309,88 +308,6 @@ pub fn encodeMoeRouterPrefillI8(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-// ── 3. Single-TG PairTiles (`FUSED_MOE_MODE == 28`) ─────────────────────────
-
-pub const PairTilesSpec = struct {
-    tiles: qs.Tensor, // [max_tiles, 4] uint32
-    tcount: qs.Tensor, // [1] uint32
-    ptiles: qs.Tensor, // [out_max_tiles, 4] uint32
-    ptcount: qs.Tensor, // [1] uint32
-};
-
-const PairArg = enum(u8) { tiles, tcount, ptiles, ptcount };
-const PairDims = struct { max_tiles: u32 };
-
-fn validatePairDims(facts: *const op_contract.Facts(PairArg), _: void) op_contract.Error!op_contract.Need(PairArg, PairDims) {
-    const tf = facts.get(.tiles) orelse return error.InvalidShape;
-    const tcf = facts.get(.tcount) orelse return error.InvalidShape;
-    const ptf = facts.get(.ptiles) orelse return error.InvalidShape;
-    const ptcf = facts.get(.ptcount) orelse return error.InvalidShape;
-
-    const max_tiles = try op_contract.checkedPosDimU32(tf.shape[0]);
-    if (tf.shape[1] != 4) return error.InvalidShape;
-    if (tcf.shape[0] != 1) return error.InvalidShape;
-    const out_max = try op_contract.checkedPosDimU32(ptf.shape[0]);
-    if (ptf.shape[1] != 4 or out_max < max_tiles) return error.InvalidShape;
-    if (ptcf.shape[0] != 1) return error.InvalidShape;
-
-    return .{
-        .dims = .{ .max_tiles = max_tiles },
-        .elems = .init(.{
-            .tiles = try op_contract.checkedMulU64(max_tiles, 4),
-            .tcount = 1,
-            .ptiles = try op_contract.checkedMulU64(out_max, 4),
-            .ptcount = 1,
-        }),
-    };
-}
-
-const PAIR_CONTRACT: op_contract.OpContract(PairArg, Route, void, PairDims) = .{
-    .args = .init(.{
-        .tiles = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .tcount = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .ptiles = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .ptcount = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_moe_pair_tiles_metal_fn} }),
-    .dims = validatePairDims,
-};
-
-pub fn encodeMoePairTiles(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: PairTilesSpec,
-) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(PairArg) = .init(.{
-        .tiles = spec.tiles.facts(),
-        .tcount = spec.tcount.facts(),
-        .ptiles = spec.ptiles.facts(),
-        .ptcount = spec.ptcount.facts(),
-    });
-    const v = try op_contract.validate(&PAIR_CONTRACT, .metal, &facts, {});
-    const pso = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.nax_int8_moe_pair_tiles_metal_fn,
-        .msl_source = fusion_gen.nax_int8_moe_pair_tiles_metal_msl,
-        .math_mode = fusion_gen.nax_int8_moe_pair_tiles_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-
-    const root = graphs.graph_nax_int8_moe_pair_tiles.single;
-    const p: MoePairTilesParams = .{ .max_tiles = v.dims.max_tiles };
-    const grid = [3]u32{ 1, 1, 1 };
-    const tg = [3]u32{ 256, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
-    try enc.setTensorReadOnly(spec.tcount, comptime bufSlot(root, "tcount"));
-    try enc.setTensor(spec.ptiles, comptime bufSlot(root, "ptiles"));
-    try enc.setTensor(spec.ptcount, comptime bufSlot(root, "ptcount"));
-    try enc.setValue(MoePairTilesParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
-}
-
 test "turbonax-nax-int8 moe_router_dispatch: ABI parameter sizes and CBC contract checks" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MoeRouterParams));
-    try std.testing.expectEqual(@as(usize, 4), @sizeOf(MoePairTilesParams));
 }

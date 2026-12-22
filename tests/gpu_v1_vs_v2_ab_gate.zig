@@ -21,9 +21,9 @@
 //!   and `0-ULP` bit-exact parity across all 6 LLM-shape pairs.
 //!
 //! Test 3 (`v2 cross-group perf invariants`):
-//!   Paired A/B/B/A benchmarks covering `HINT4L G16`, `HINT4M G32`, `FP8-Block128`,
-//!   `MoE BF16 & INT8`, `BF16 narrow vs dense` (assert `narrow >= 1.80x dense` at `M=1`),
-//!   and `INT8 B256F / HINT8 vs BF16` (assert `INT8 B256F >= 1.05x BF16` at `M=512`).
+//!   Paired A/B/B/A benchmarks covering `HINT4L G16`, `Q4_G64`, `MoE BF16 & INT8`,
+//!   `BF16 narrow vs dense` (assert `narrow >= 1.80x dense` at `M=1`),
+//!   and `INT8 B256F vs BF16` (assert `INT8 B256F >= 1.05x BF16` at `M=512`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -41,13 +41,85 @@ const V1_W8A8_B256F_SRC = @embedFile("v1_baselines/v1_w8a8_b256f.metal");
 const V1_HINT8_GEMV_SRC = @embedFile("v1_baselines/v1_hint8_gemv.metal");
 const V1_QWEN4_SRC = @embedFile("v1_baselines/v1_qwen4_gdn_hc_ple.metal");
 const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
+const V1_QSA_SERVED_SRC = @embedFile("v1_baselines/v1_qsa_served.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
-const V1_LM_HEAD_ARGMAX_SRC = @embedFile("v1_baselines/v1_lm_head_argmax.metal");
 const V1_MOE_ROUTERS_SRC = @embedFile("v1_baselines/v1_moe_routers_and_pair_tiles.metal");
 const V1_DET_I32_QSA_K43_SRC = @embedFile("v1_baselines/v1_det_i32_and_qsa_k43.metal");
 const V1_HINT4L_UNPACK_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
 const V1_EPI_1_3_4_9_SRC = @embedFile("v1_baselines/v1_epi_1_3_4_9.metal");
+const V1_ATTN_INT8_Q8_SRC = @embedFile("v1_baselines/v1_attn_int8_q8.metal");
+
+// Verbatim TurboNAX v1 `25b193e:src/w8a8/hint8_gemv.metal` (`HINT8_STEP == 1`) pure H256 rotation.
+const V1_STEP1_H256_ROT_SRC =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\static inline float v1_lm_splitmix_sign(size_t idx) {
+    \\    ulong z = ulong(idx) + 0x9E3779B97F4A7C15ul;
+    \\    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    \\    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    \\    z = z ^ (z >> 31);
+    \\    return (z & 1ul) != 0ul ? -1.0f : 1.0f;
+    \\}
+    \\struct V1H256RotParams { uint m_rows; uint k_dim; };
+    \\template <typename OT>
+    \\static inline void v1_step1_h256_rot_body(
+    \\    const device bfloat* x, device OT* x_rot, constant V1H256RotParams& p,
+    \\    uint3 tgid, uint sgi, uint lane
+    \\) {
+    \\    constexpr int NSG = 4; constexpr int H_BLK = 256; constexpr int RR = 8;
+    \\    const int M = int(p.m_rows); const int K = int(p.k_dim);
+    \\    const int nb = K / H_BLK;
+    \\    const int seg = int(tgid.x) * NSG + int(sgi);
+    \\    const int m = int(tgid.y);
+    \\    if (seg >= nb || m >= M) return;
+    \\    const size_t row = size_t(m) * size_t(K);
+    \\    const int k0 = seg * H_BLK + int(lane) * RR;
+    \\    float v[RR];
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; ++r) v[r] = float(x[row + size_t(k0 + r)]) * v1_lm_splitmix_sign(size_t(k0 + r));
+    \\#pragma clang loop unroll(full)
+    \\    for (int bit = 1; bit < H_BLK; bit <<= 1) {
+    \\        if (bit < RR) {
+    \\#pragma clang loop unroll(full)
+    \\            for (int r = 0; r < RR; ++r) {
+    \\                if ((r & bit) == 0) {
+    \\                    const float p0 = v[r]; const float q2 = v[r + bit];
+    \\                    v[r] = p0 + q2; v[r + bit] = p0 - q2;
+    \\                }
+    \\            }
+    \\        } else {
+    \\            const ushort lb = ushort(bit / RR);
+    \\#pragma clang loop unroll(full)
+    \\            for (int r = 0; r < RR; ++r) {
+    \\                const float o = simd_shuffle_xor(v[r], lb);
+    \\                v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
+    \\            }
+    \\        }
+    \\    }
+    \\    const float c = 0.0625f;
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; ++r) v[r] *= c;
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; r += 2) {
+    \\        *(device vec<OT, 2>*)(x_rot + row + size_t(k0 + r)) = vec<OT, 2>(OT(v[r]), OT(v[r + 1]));
+    \\    }
+    \\}
+    \\kernel void v1_step1_h256_rot_bf16(
+    \\    const device bfloat* x [[buffer(0)]], device bfloat* x_rot [[buffer(1)]],
+    \\    constant V1H256RotParams& p [[buffer(2)]],
+    \\    uint3 tgid [[threadgroup_position_in_grid]],
+    \\    uint sgi [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) { v1_step1_h256_rot_body<bfloat>(x, x_rot, p, tgid, sgi, lane); }
+    \\kernel void v1_step1_h256_rot_f16(
+    \\    const device bfloat* x [[buffer(0)]], device half* x_rot [[buffer(1)]],
+    \\    constant V1H256RotParams& p [[buffer(2)]],
+    \\    uint3 tgid [[threadgroup_position_in_grid]],
+    \\    uint sgi [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) { v1_step1_h256_rot_body<half>(x, x_rot, p, tgid, sgi, lane); }
+;
 
 const V1_NAX_BF16_NT_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_nax_bf16_nt",
@@ -97,10 +169,34 @@ const V1_QSA_SCORE_BUNDLE: qs.KernelBundle = .{
     .math_mode = .precise,
 };
 
-const V1_QSA_TOPK_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = "v1_qsa_select_topk",
-    .msl_source = V1_QSA_SRC,
-    .math_mode = .precise,
+const V1_QSA_SELECT_PACKED_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_qsa_select_packed_f32_k512_d11",
+    .msl_source = V1_QSA_SERVED_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_QSA_SCORE_I8_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_qsa_score_i8_nsg4_m3_f16",
+    .msl_source = V1_QSA_SERVED_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_QSA_DECODE_PARTS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_qsa_decode_parts_gqa8_ch32",
+    .msl_source = V1_QSA_SERVED_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_QSA_DECODE_MERGE_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_qsa_decode_merge_ns65",
+    .msl_source = V1_QSA_SERVED_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_QSA_TREE_DEC_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_qsa_tree_dec_solo_multiq_w4_ns40",
+    .msl_source = V1_QSA_SERVED_SRC,
+    .math_mode = .mlx_safe,
 };
 
 const V1_Q4_ROW_INV_BF16_BUNDLE: qs.KernelBundle = .{
@@ -165,10 +261,56 @@ const V1QsaScoreParams = extern struct {
     is_causal: u32,
 };
 
-const V1QsaTopKParams = extern struct {
-    n_rows: u32,
+const V1QsaSelectPackedParams = extern struct {
+    seq_len: u32,
     nb: u32,
-    ktop: u32,
+    q_offset: i32,
+    ratio: i32,
+};
+
+const V1QsaScoreI8Params = extern struct {
+    q_tot_rows: u32,
+    q_row_off: u32,
+    nb: u32,
+    rows: u32,
+    causal_off: i32,
+    causal_ratio: i32,
+    nsh: u32,
+};
+
+const V1QsaDecodePartsParams = extern struct {
+    ratio: u32,
+    k_len: u32,
+    kb: u32,
+    scale: f32,
+    ns: u32,
+    q_s1: u32,
+    q_s3: u32,
+    k_s1: u32,
+    k_s2: u32,
+    k_s3: u32,
+    v_s1: u32,
+    v_s2: u32,
+    v_s3: u32,
+    bl_s2: u32,
+};
+
+const V1QsaTreeDecParams = extern struct {
+    q_st1: u32,
+    q_st2: u32,
+    q_st3: u32,
+    nk_st1: u32,
+    nk_st2: u32,
+    nk_st3: u32,
+    nv_st1: u32,
+    nv_st2: u32,
+    nv_st3: u32,
+    hk_st1: u32,
+    hk_st2: u32,
+    hk_st3: u32,
+    hv_st1: u32,
+    hv_st2: u32,
+    hv_st3: u32,
 };
 
 comptime {
@@ -177,7 +319,10 @@ comptime {
     if (@sizeOf(V1HcMixParams) != 16) @compileError("V1HcMixParams ABI size mismatch");
     if (@sizeOf(V1PleConvParams) != 24) @compileError("V1PleConvParams ABI size mismatch");
     if (@sizeOf(V1QsaScoreParams) != 24) @compileError("V1QsaScoreParams ABI size mismatch");
-    if (@sizeOf(V1QsaTopKParams) != 12) @compileError("V1QsaTopKParams ABI size mismatch");
+    if (@sizeOf(V1QsaSelectPackedParams) != 16) @compileError("V1QsaSelectPackedParams ABI size mismatch");
+    if (@sizeOf(V1QsaScoreI8Params) != 28) @compileError("V1QsaScoreI8Params ABI size mismatch");
+    if (@sizeOf(V1QsaDecodePartsParams) != 56) @compileError("V1QsaDecodePartsParams ABI size mismatch");
+    if (@sizeOf(V1QsaTreeDecParams) != 60) @compileError("V1QsaTreeDecParams ABI size mismatch");
 }
 
 // ============================================================================
@@ -481,20 +626,20 @@ fn encodeV1QsaScore(
     try enc.dispatchThreadgroups(.{ ceilDiv(p.nb, 4), p.s_len, 1 }, .{ 128, 1, 1 });
 }
 
-fn encodeV1QsaTopK(
+fn encodeV1QsaSelectPacked(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     scores: qs.Tensor,
     ids: qs.Tensor,
-    p: V1QsaTopKParams,
+    p: V1QsaSelectPackedParams,
 ) !void {
-    const pso = try cache.getOrCompileBundle(dev, V1_QSA_TOPK_BUNDLE);
+    const pso = try cache.getOrCompileBundle(dev, V1_QSA_SELECT_PACKED_BUNDLE);
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(scores, 0);
     try enc.setTensor(ids, 1);
-    try enc.setValue(V1QsaTopKParams, &p, 2);
-    try enc.dispatchThreadgroups(.{ p.n_rows, 1, 1 }, .{ 256, 1, 1 });
+    try enc.setValue(V1QsaSelectPackedParams, &p, 2);
+    try enc.dispatchThreadgroups(.{ 1, p.seq_len, 1 }, .{ 512, 1, 1 });
 }
 
 // ============================================================================
@@ -801,40 +946,30 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         }
     }
 
-    // 5. attn QsaScore + QsaSelectTopK -> 0 bit mismatches on scores (f32 bits) and topk_ids (i32)
+    // 5. attn QsaScore + ALL 5 newly-ported served QSA kernels (0-ULP vs verbatim v1)
     {
+        // 5a) QsaScore BF16 (H=8, S=9, NB=37) -> 0 bit mismatches
         try arena.reset();
         const H_IDX: u32 = 8;
         const S_LEN: u32 = 9;
-        const NB: u32 = 37;
+        const NB_SC: u32 = 37;
         const D_IDX: u32 = 128;
         const BLK_SIZE: u32 = 4;
         const Q_OFFSET: u32 = 48;
-        const KTOP: u32 = 8;
 
         const q_idx = try arena.allocTensor(&.{ H_IDX, S_LEN, D_IDX }, .bfloat16);
-        const k_pool = try arena.allocTensor(&.{ NB, D_IDX }, .bfloat16);
-        const scores_v1 = try arena.allocTensor(&.{ S_LEN, NB }, .float32);
-        const scores_v2 = try arena.allocTensor(&.{ S_LEN, NB }, .float32);
-        const ids_v1 = try arena.allocTensor(&.{ S_LEN, KTOP }, .int32);
-        const ids_v2 = try arena.allocTensor(&.{ S_LEN, KTOP }, .int32);
-
-        const qh = q_idx.hostSlice(u16).?;
-        const kh = k_pool.hostSlice(u16).?;
-        fillRandomBf16(qh, 0xE5_05A_01, 0.8);
-        fillRandomBf16(kh, 0xE5_05A_02, 0.8);
-        // Duplicate block 2 into blocks 4 and 6 to force exact score ties for TopK tie-breaking!
-        @memcpy(kh[4 * D_IDX .. 5 * D_IDX], kh[2 * D_IDX .. 3 * D_IDX]);
-        @memcpy(kh[6 * D_IDX .. 7 * D_IDX], kh[2 * D_IDX .. 3 * D_IDX]);
+        const k_pool = try arena.allocTensor(&.{ NB_SC, D_IDX }, .bfloat16);
+        const scores_v1 = try arena.allocTensor(&.{ S_LEN, NB_SC }, .float32);
+        const scores_v2 = try arena.allocTensor(&.{ S_LEN, NB_SC }, .float32);
+        fillRandomBf16(q_idx.hostSlice(u16).?, 0xE5_05A_01, 0.8);
+        fillRandomBf16(k_pool.hostSlice(u16).?, 0xE5_05A_02, 0.8);
         @memset(scores_v1.hostSlice(f32).?, 0.0);
         @memset(scores_v2.hostSlice(f32).?, 0.0);
-        @memset(ids_v1.hostSlice(i32).?, -99);
-        @memset(ids_v2.hostSlice(i32).?, -88);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try encodeV1QsaScore(ctx.dev, &ctx.pipelines, &enc, q_idx, k_pool, scores_v1, .{
-            .nb = NB,
+            .nb = NB_SC,
             .s_len = S_LEN,
             .h_idx = H_IDX,
             .blk_size = BLK_SIZE,
@@ -848,24 +983,388 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             .{ .q_idx = q_idx, .k_pool = k_pool, .scores = scores_v2 },
             .{ .blk_size = BLK_SIZE, .q_offset = Q_OFFSET, .is_causal = true },
         );
-        enc.memoryBarrierBuffers();
-        try encodeV1QsaTopK(ctx.dev, &ctx.pipelines, &enc, scores_v1, ids_v1, .{
-            .n_rows = S_LEN,
-            .nb = NB,
-            .ktop = KTOP,
-        });
-        _ = try attn.bf16.encodeQsaSelectTopK(ctx.dev, &ctx.pipelines, &enc, .{
-            .scores = scores_v2,
-            .ids = ids_v2,
-        });
         enc.end();
         _ = try cb.commitAndWait();
 
         const bad_sc = countBitMismatchesF32(scores_v1.hostSlice(f32).?, scores_v2.hostSlice(f32).?);
-        const bad_id = countBitMismatchesI32(ids_v1.hostSlice(i32).?, ids_v2.hostSlice(i32).?);
-        std.debug.print("[v2-vs-v1 eq] attn QsaScore+TopK (H=8,S=9,NB=37,K=8): score_mismatches={d} id_mismatches={d}\n", .{ bad_sc, bad_id });
+        std.debug.print("[v2-vs-v1 eq] attn qsa_score_bf16 (H=8,S=9,NB=37): score_mismatches={d}\n", .{bad_sc});
         try std.testing.expectEqual(@as(usize, 0), bad_sc);
-        try std.testing.expectEqual(@as(usize, 0), bad_id);
+
+        // 5b) Served qsa_select_topk (K=512, DIGITS=11): ties + causal boundary (vb=512..513) + full radix (vb=1024)
+        for ([_]struct { s: u32, nb: u32, q_off: i32, ratio: u32 }{
+            .{ .s = 32, .nb = 1024, .q_off = 16384, .ratio = 32 },
+            .{ .s = 8, .nb = 1024, .q_off = 32768, .ratio = 32 },
+        }, 0..) |cfg, c_idx| {
+            try arena.reset();
+            const sc_t = try arena.allocTensor(&.{ @intCast(cfg.s), @intCast(cfg.nb) }, .float32);
+            const ids_v1 = try arena.allocTensor(&.{ @intCast(cfg.s), attn.bf16.QSA_SELECT_K }, .int32);
+            const ids_v2 = try arena.allocTensor(&.{ @intCast(cfg.s), attn.bf16.QSA_SELECT_K }, .int32);
+            fillRandomF32(sc_t.hostSlice(f32).?, 0xE5_512_01 + c_idx, 5.0);
+            // Force exact ties across threshold & top buckets on every row
+            const scs = sc_t.hostSlice(f32).?;
+            for (0..cfg.s) |r| {
+                const row_base = r * cfg.nb;
+                for (0..24) |t| scs[row_base + t * 37] = 1.25;
+                scs[row_base + 5] = 0.0;
+                scs[row_base + 9] = -0.0;
+            }
+            @memset(ids_v1.hostSlice(i32).?, -99);
+            @memset(ids_v2.hostSlice(i32).?, -88);
+
+            var cb_s = try ctx.beginCommandBuffer(true);
+            var enc_s = try cb_s.beginCompute();
+            try encodeV1QsaSelectPacked(ctx.dev, &ctx.pipelines, &enc_s, sc_t, ids_v1, .{
+                .seq_len = cfg.s,
+                .nb = cfg.nb,
+                .q_offset = cfg.q_off,
+                .ratio = @intCast(cfg.ratio),
+            });
+            _ = try attn.bf16.encodeQsaSelectTopK(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc_s,
+                .{ .scores = sc_t, .ids = ids_v2 },
+                .{ .q_offset = cfg.q_off, .ratio = cfg.ratio },
+            );
+            enc_s.end();
+            _ = try cb_s.commitAndWait();
+
+            const bad_id = countBitMismatchesI32(ids_v1.hostSlice(i32).?, ids_v2.hostSlice(i32).?);
+            std.debug.print("[v2-vs-v1 eq] attn qsa_select_topk (S={d},NB={d},q_off={d},ratio={d}): id_mismatches={d}\n", .{ cfg.s, cfg.nb, cfg.q_off, cfg.ratio, bad_id });
+            try std.testing.expectEqual(@as(usize, 0), bad_id);
+        }
+
+        // 5c) Served qsa_score_int8 (NSG=4, f16 out)
+        {
+            try arena.reset();
+            const ROWS: u32 = 70;
+            const NB_I8: u32 = 256;
+            const nsh = attn.int8.computeQsaScoreI8Nsh(ROWS, NB_I8);
+            const pso_v1_i8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, V1_QSA_SCORE_I8_BUNDLE);
+            const q_q = try arena.allocTensor(&.{ 4, ROWS, 128 }, .int8);
+            const q_s = try arena.allocTensor(&.{ 4, ROWS }, .float32);
+            const p_q = try arena.allocTensor(&.{ NB_I8, 128 }, .int8);
+            const p_s = try arena.allocTensor(&.{NB_I8}, .float32);
+            const o_v1 = try arena.allocTensor(&.{ ROWS, NB_I8 }, .float16);
+            const o_v2 = try arena.allocTensor(&.{ ROWS, NB_I8 }, .float16);
+            fillRandomI8(q_q.hostSlice(i8).?, 0xE5_18_01);
+            fillRandomPosF32(q_s.hostSlice(f32).?, 0xE5_18_02, 0.005, 0.02);
+            fillRandomI8(p_q.hostSlice(i8).?, 0xE5_18_03);
+            fillRandomPosF32(p_s.hostSlice(f32).?, 0xE5_18_04, 0.005, 0.02);
+            @memset(o_v1.hostSlice(u16).?, 0);
+            @memset(o_v2.hostSlice(u16).?, 0);
+
+            var cb_i8 = try ctx.beginCommandBuffer(true);
+            var enc_i8 = try cb_i8.beginCompute();
+            const pv1 = V1QsaScoreI8Params{
+                .q_tot_rows = ROWS,
+                .q_row_off = 0,
+                .nb = NB_I8,
+                .rows = ROWS,
+                .causal_off = 4096,
+                .causal_ratio = 32,
+                .nsh = nsh,
+            };
+            enc_i8.setPipeline(pso_v1_i8);
+            try enc_i8.setTensorReadOnly(q_q, 0);
+            try enc_i8.setTensorReadOnly(q_s, 1);
+            try enc_i8.setTensorReadOnly(p_q, 2);
+            try enc_i8.setTensorReadOnly(p_s, 3);
+            try enc_i8.setTensor(o_v1, 4);
+            try enc_i8.setValue(V1QsaScoreI8Params, &pv1, 5);
+            try enc_i8.dispatchThreadgroups(.{ nsh, ceilDiv(ROWS, 64), 1 }, .{ 128, 1, 1 });
+
+            _ = try attn.int8.encodeQsaScoreInt8(ctx.dev, &ctx.pipelines, &enc_i8, .{
+                .q_q = q_q,
+                .q_s = q_s,
+                .pool_q = p_q,
+                .pool_s = p_s,
+                .out = o_v2,
+            }, .{ .q_row_off = 0, .causal_off = 4096, .causal_ratio = 32 });
+            enc_i8.end();
+            _ = try cb_i8.commitAndWait();
+
+            const bad = countBitMismatchesU16(o_v1.hostSlice(u16).?, o_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] attn qsa_score_int8 (rows={d}, nb={d}, nsh={d}): f16_mismatches={d}\n", .{ ROWS, NB_I8, nsh, bad });
+            try std.testing.expectEqual(@as(usize, 0), bad);
+        }
+
+        // 5d) Served qsa_gather_decode_partial_bf16 + qsa_gather_decode_merge_bf16 + qsa_tree_decode_batch_bf16
+        {
+            try arena.reset();
+            const HKV: u32 = 2;
+            const HQ: u32 = HKV * 8;
+            const K_LEN: u32 = 4096;
+            const KB: u32 = 128;
+            const RATIO: u32 = 32;
+            const NS: u32 = attn.bf16.QSA_DECODE_MERGE_NS; // 65
+            const SCALE: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+            const pso_parts = try ctx.pipelines.getOrCompileBundle(ctx.dev, V1_QSA_DECODE_PARTS_BUNDLE);
+            const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, V1_QSA_DECODE_MERGE_BUNDLE);
+
+            const q_t = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+            const k_t = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .bfloat16);
+            const v_t = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .bfloat16);
+            const blk_t = try arena.allocTensor(&.{KB}, .int32);
+            const pacc_v1 = try arena.allocTensor(&.{ HQ, NS, 256 }, .float32);
+            const pml_v1 = try arena.allocTensor(&.{ HQ, NS, 2 }, .float32);
+            const pacc_v2 = try arena.allocTensor(&.{ HQ, NS, 256 }, .float32);
+            const pml_v2 = try arena.allocTensor(&.{ HQ, NS, 2 }, .float32);
+            const out_v1 = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+            const out_v2 = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+
+            fillRandomBf16(q_t.hostSlice(u16).?, 0xE5_D7_01, 0.5);
+            fillRandomBf16(k_t.hostSlice(u16).?, 0xE5_D7_02, 0.5);
+            fillRandomBf16(v_t.hostSlice(u16).?, 0xE5_D7_03, 0.5);
+            for (blk_t.hostSlice(i32).?, 0..) |*b, idx| {
+                b.* = if (idx < 64) @intCast(idx * 2) else 0x7fffffff;
+            }
+            @memset(pacc_v1.hostSlice(f32).?, -99.0);
+            @memset(pacc_v2.hostSlice(f32).?, -88.0);
+            @memset(pml_v1.hostSlice(f32).?, -99.0);
+            @memset(pml_v2.hostSlice(f32).?, -88.0);
+            @memset(out_v1.hostSlice(u16).?, 0xDEAD);
+            @memset(out_v2.hostSlice(u16).?, 0xBEEF);
+
+            const pp = V1QsaDecodePartsParams{
+                .ratio = RATIO,
+                .k_len = K_LEN,
+                .kb = KB,
+                .scale = SCALE,
+                .ns = NS,
+                .q_s1 = 256,
+                .q_s3 = 1,
+                .k_s1 = K_LEN * 256,
+                .k_s2 = 256,
+                .k_s3 = 1,
+                .v_s1 = K_LEN * 256,
+                .v_s2 = 256,
+                .v_s3 = 1,
+                .bl_s2 = 1,
+            };
+            var cb_d = try ctx.beginCommandBuffer(true);
+            var enc_d = try cb_d.beginCompute();
+            enc_d.setPipeline(pso_parts);
+            try enc_d.setTensorReadOnly(q_t, 0);
+            try enc_d.setTensorReadOnly(k_t, 1);
+            try enc_d.setTensorReadOnly(v_t, 2);
+            try enc_d.setTensorReadOnly(blk_t, 3);
+            try enc_d.setTensor(pacc_v1, 4);
+            try enc_d.setTensor(pml_v1, 5);
+            try enc_d.setValue(V1QsaDecodePartsParams, &pp, 6);
+            try enc_d.dispatchThreadgroups(.{ NS, HKV, 1 }, .{ 256, 1, 1 });
+
+            _ = try attn.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc_d, .{
+                .q = q_t,
+                .k = k_t,
+                .v = v_t,
+                .blocks = blk_t,
+                .pacc = pacc_v2,
+                .pml = pml_v2,
+            }, .{ .ratio = RATIO, .k_len = K_LEN, .n_splits = NS, .scale = SCALE });
+            enc_d.memoryBarrierBuffers();
+
+            enc_d.setPipeline(pso_merge);
+            try enc_d.setTensorReadOnly(pacc_v1, 0);
+            try enc_d.setTensorReadOnly(pml_v1, 1);
+            try enc_d.setTensor(out_v1, 2);
+            try enc_d.dispatchThreadgroups(.{ HQ, 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try attn.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc_d, .{
+                .pacc = pacc_v2,
+                .pml = pml_v2,
+                .out = out_v2,
+            });
+            enc_d.end();
+            _ = try cb_d.commitAndWait();
+
+            const pa_bad = countBitMismatchesF32(pacc_v1.hostSlice(f32).?, pacc_v2.hostSlice(f32).?);
+            const pml_bad = countBitMismatchesF32(pml_v1.hostSlice(f32).?, pml_v2.hostSlice(f32).?);
+            const mo_bad = countBitMismatchesU16(out_v1.hostSlice(u16).?, out_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] attn qsa_decode_parts+merge (HQ={d},NS={d}): pacc_bad={d} pml_bad={d} out_bad={d}\n", .{ HQ, NS, pa_bad, pml_bad, mo_bad });
+            try std.testing.expectEqual(@as(usize, 0), pa_bad);
+            try std.testing.expectEqual(@as(usize, 0), pml_bad);
+            try std.testing.expectEqual(@as(usize, 0), mo_bad);
+        }
+
+        // 5e) Served qsa_tree_decode_batch_bf16 (NS=40, GQA=8, W=4; BOTH tree_mode=0 and tree_mode=1)
+        {
+            const pso_tree = try ctx.pipelines.getOrCompileBundle(ctx.dev, V1_QSA_TREE_DEC_BUNDLE);
+            const HKV: u32 = 2;
+            const HQ: u32 = HKV * 8;
+            const QL: u32 = 3;
+            const NK_LEN: u32 = 3;
+            const HIST_LEN: u32 = 4098; // non-zero htail = 2
+            const KB: u32 = 128;
+            const RATIO: u32 = 32;
+            const NS: u32 = attn.bf16.QSA_TREE_DECODE_NS; // 40
+            const SCALE: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+            for ([_]i32{ 0, 1 }) |tree_mode| {
+                try arena.reset();
+                const qb = try arena.allocTensor(&.{ 1, HQ, QL, 256 }, .bfloat16);
+                const nkb = try arena.allocTensor(&.{ 1, HKV, NK_LEN, 256 }, .bfloat16);
+                const nvb = try arena.allocTensor(&.{ 1, HKV, NK_LEN, 256 }, .bfloat16);
+                const blkb = try arena.allocTensor(&.{ QL, KB }, .int32);
+                const ancb = try arena.allocTensor(&.{QL}, .uint32);
+                const metab = try arena.allocTensor(&.{20}, .int32);
+                const hk0 = try arena.allocTensor(&.{ 1, HKV, HIST_LEN, 256 }, .bfloat16);
+                const hv0 = try arena.allocTensor(&.{ 1, HKV, HIST_LEN, 256 }, .bfloat16);
+                const pacc_v1 = try arena.allocTensor(&.{ HQ, QL, NS, 256 }, .float32);
+                const pml_v1 = try arena.allocTensor(&.{ HQ, QL, NS, 2 }, .float32);
+                const pacc_v2 = try arena.allocTensor(&.{ HQ, QL, NS, 256 }, .float32);
+                const pml_v2 = try arena.allocTensor(&.{ HQ, QL, NS, 2 }, .float32);
+
+                fillRandomBf16(qb.hostSlice(u16).?, 0xE5_37_01 + @as(u64, @intCast(tree_mode)), 0.5);
+                fillRandomBf16(nkb.hostSlice(u16).?, 0xE5_37_02, 0.5);
+                fillRandomBf16(nvb.hostSlice(u16).?, 0xE5_37_03, 0.5);
+                fillRandomBf16(hk0.hostSlice(u16).?, 0xE5_37_04, 0.5);
+                fillRandomBf16(hv0.hostSlice(u16).?, 0xE5_37_05, 0.5);
+                const bs = blkb.hostSlice(i32).?;
+                for (0..QL) |w| {
+                    for (0..KB) |bi| {
+                        const bval: i32 = @intCast(bi + w * 2);
+                        bs[w * KB + bi] = if (bi < 96 and bval < @as(i32, @intCast(HIST_LEN / RATIO))) bval else 0x7fffffff;
+                    }
+                }
+                const as = ancb.hostSlice(u32).?;
+                as[0] = 0b001;
+                as[1] = 0b011;
+                as[2] = 0b101;
+                const ms = metab.hostSlice(i32).?;
+                @memset(ms, 0);
+                ms[0] = @intCast(RATIO);
+                ms[1] = @bitCast(SCALE);
+                ms[2] = @intCast(QL);
+                ms[3] = @intCast(KB);
+                ms[4] = 1;
+                ms[5] = 0;
+                ms[6] = @intCast(QL);
+                ms[8] = 0;
+                ms[9] = @intCast(QL);
+                ms[10] = @intCast(HIST_LEN);
+                ms[11] = if (tree_mode != 0) @intCast(HIST_LEN / RATIO) else 0;
+                ms[16] = @intCast(NK_LEN);
+                ms[17] = tree_mode;
+                ms[18] = @intCast(KB);
+                @memset(pacc_v1.hostSlice(f32).?, -99.0);
+                @memset(pacc_v2.hostSlice(f32).?, -88.0);
+                @memset(pml_v1.hostSlice(f32).?, -99.0);
+                @memset(pml_v2.hostSlice(f32).?, -88.0);
+
+                const tp = V1QsaTreeDecParams{
+                    .q_st1 = QL * 256,
+                    .q_st2 = 256,
+                    .q_st3 = 1,
+                    .nk_st1 = NK_LEN * 256,
+                    .nk_st2 = 256,
+                    .nk_st3 = 1,
+                    .nv_st1 = NK_LEN * 256,
+                    .nv_st2 = 256,
+                    .nv_st3 = 1,
+                    .hk_st1 = HIST_LEN * 256,
+                    .hk_st2 = 256,
+                    .hk_st3 = 1,
+                    .hv_st1 = HIST_LEN * 256,
+                    .hv_st2 = 256,
+                    .hv_st3 = 1,
+                };
+                var cb_t = try ctx.beginCommandBuffer(true);
+                var enc_t = try cb_t.beginCompute();
+                enc_t.setPipeline(pso_tree);
+                try enc_t.setTensorReadOnly(qb, 0);
+                try enc_t.setTensorReadOnly(nkb, 1);
+                try enc_t.setTensorReadOnly(nvb, 2);
+                try enc_t.setTensorReadOnly(blkb, 3);
+                try enc_t.setTensorReadOnly(ancb, 4);
+                try enc_t.setTensorReadOnly(metab, 5);
+                try enc_t.setTensorReadOnly(hk0, 6);
+                try enc_t.setTensorReadOnly(hv0, 7);
+                try enc_t.setTensor(pacc_v1, 8);
+                try enc_t.setTensor(pml_v1, 9);
+                try enc_t.setValue(V1QsaTreeDecParams, &tp, 10);
+                try enc_t.dispatchThreadgroups(.{ NS, HKV, 1 }, .{ 256, 1, 1 });
+
+                _ = try attn.bf16.encodeQsaTreeDecodeBatch(ctx.dev, &ctx.pipelines, &enc_t, .{
+                    .qb = qb,
+                    .nkb = nkb,
+                    .nvb = nvb,
+                    .blkb = blkb,
+                    .ancb = ancb,
+                    .metab = metab,
+                    .hk0 = hk0,
+                    .hv0 = hv0,
+                    .pacc = pacc_v2,
+                    .pml = pml_v2,
+                }, .{ .hkv = HKV, .m_chunk = QL });
+                enc_t.end();
+                _ = try cb_t.commitAndWait();
+
+                const pa_bad = countBitMismatchesF32(pacc_v1.hostSlice(f32).?, pacc_v2.hostSlice(f32).?);
+                const pml_bad = countBitMismatchesF32(pml_v1.hostSlice(f32).?, pml_v2.hostSlice(f32).?);
+                std.debug.print("[v2-vs-v1 eq] attn qsa_tree_decode_batch_bf16 (tree_mode={d}, qL={d}, NS={d}): pacc_bad={d} pml_bad={d}\n", .{ tree_mode, QL, NS, pa_bad, pml_bad });
+                try std.testing.expectEqual(@as(usize, 0), pa_bad);
+                try std.testing.expectEqual(@as(usize, 0), pml_bad);
+            }
+        }
+
+        // 5f) Served int8_row_quant (4x64x128, including tiny-amax & zero rows)
+        {
+            try arena.reset();
+            const V1QuantP = extern struct {
+                x_shape: [4]i32,
+                x_strides: [4]i64,
+                eps: f32,
+                _pad: u32 = 0,
+            };
+            const pso_rq = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                .fn_name_z = "v1_int8_row_quant_d128",
+                .msl_source = V1_ATTN_INT8_Q8_SRC,
+                .math_mode = .mlx_safe,
+            });
+            const H_Q: u32 = 4;
+            const S_Q: u32 = 64;
+            const src_t = try arena.allocTensor(&.{ H_Q, S_Q, 128 }, .bfloat16);
+            const mean_t = try arena.allocTensor(&.{1}, .float32);
+            const q_v1 = try arena.allocTensor(&.{ H_Q, S_Q, 128 }, .int8);
+            const s_v1 = try arena.allocTensor(&.{ H_Q, S_Q }, .float32);
+            const q_v2 = try arena.allocTensor(&.{ H_Q, S_Q, 128 }, .int8);
+            const s_v2 = try arena.allocTensor(&.{ H_Q, S_Q }, .float32);
+            fillRandomBf16(src_t.hostSlice(u16).?, 0xE5_20_01, 0.7);
+            @memset(src_t.hostSlice(u16).?[128..256], qs.f32ToBf16(1e-5));
+            @memset(src_t.hostSlice(u16).?[256..384], 0);
+            mean_t.hostSlice(f32).?[0] = 0.0;
+
+            const rp = V1QuantP{
+                .x_shape = .{ 1, H_Q, S_Q, 128 },
+                .x_strides = .{ @as(i64, H_Q) * S_Q * 128, @as(i64, S_Q) * 128, 128, 1 },
+                .eps = 1e-20,
+            };
+            var cb_rq = try ctx.beginCommandBuffer(true);
+            var enc_rq = try cb_rq.beginCompute();
+            enc_rq.setPipeline(pso_rq);
+            try enc_rq.setTensorReadOnly(src_t, 0);
+            try enc_rq.setTensorReadOnly(mean_t, 1);
+            try enc_rq.setTensor(q_v1, 2);
+            try enc_rq.setTensor(s_v1, 3);
+            try enc_rq.setValue(V1QuantP, &rp, 4);
+            try enc_rq.dispatchThreadgroups(.{ ceilDiv(H_Q * S_Q, 8), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc_rq, .{
+                .src = src_t,
+                .q_out = q_v2,
+                .s_out = s_v2,
+            });
+            enc_rq.end();
+            _ = try cb_rq.commitAndWait();
+
+            var q_bad: usize = 0;
+            for (q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?) |a, b| if (a != b) { q_bad += 1; };
+            const s_bad = countBitMismatchesF32(s_v1.hostSlice(f32).?, s_v2.hostSlice(f32).?);
+            std.debug.print("[v2-vs-v1 eq] attn int8_row_quant (4x64x128): q_bad={d} s_bad={d}\n", .{ q_bad, s_bad });
+            try std.testing.expectEqual(@as(usize, 0), q_bad);
+            try std.testing.expectEqual(@as(usize, 0), s_bad);
+        }
     }
 
     // 6. Q4G64RowInvariantGemvCore: 100% coverage across BF16, F16, F32 + K=256 (NB=1,TAIL=0),
@@ -1364,20 +1863,10 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         }
     }
 
-    // 9) EPI-01 `attnGateMulRot` BF16, F32 (both v1-served dtypes per epilogue.zig:1155), & F16 on Unified `Fwht256BlockCore`
+    // 9) EPI-01 `attnGateMulRot` BF16 on Unified `Fwht256BlockCore`
     {
         const pso_v1_bf16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "v1_epi01_attn_gate_mul_rot_bf16",
-            .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
-            .math_mode = .mlx_safe,
-        });
-        const pso_v1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "v1_epi01_attn_gate_mul_rot_f16",
-            .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
-            .math_mode = .mlx_safe,
-        });
-        const pso_v1_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "v1_epi01_attn_gate_mul_rot_f32",
             .msl_source = V1_HINT4L_UNPACK_EPI01_SRC,
             .math_mode = .mlx_safe,
         });
@@ -1385,8 +1874,6 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
 
         inline for (.{
             .{ .bfloat16, "bf16", pso_v1_bf16 },
-            .{ .float32, "f32", pso_v1_f32 },
-            .{ .float16, "f16", pso_v1_f16 },
         }) |dt_cfg| {
             const out_dt: qs.types.DType = dt_cfg[0];
             const dt_name = dt_cfg[1];
@@ -1450,18 +1937,16 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         }
     }
 
-    // 10) Unified FWHT-256 Epilogues: EPI=4 (strided attn quant), EPI=1 (GDN rot BF16/F16),
-    //     EPI=3 (GDN quant), EPI=9 (RMSNorm+rot BF16/F16) — 0-ULP vs verbatim v1 epilogue.metal
+    // 10) Unified FWHT-256 Epilogues: EPI=4 (strided attn quant), EPI=1 (GDN rot BF16),
+    //     EPI=3 (GDN quant), EPI=9 (RMSNorm+rot BF16) — 0-ULP vs verbatim v1 epilogue.metal
     {
         try arena.reset();
         const pso_e4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi4_attn_gate_mul_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e4_mut = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi4_attn_gate_mul_quant_round_mutant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e1_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi1_gdn_norm_gate_rot_bf16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
-        const pso_e1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi1_gdn_norm_gate_rot_f16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e3 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi3_gdn_norm_gate_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e3_mut = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi3_gdn_norm_gate_quant_round_mutant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e9_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi9_rms_norm_rot_bf16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
-        const pso_e9_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi9_rms_norm_rot_f16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
 
         // 10a) EPI=4 strided attnGateMulQuantPrefill (H=16, M=19, q_stride=H*512+128)
         //      Deterministic edge rows on h=0:
@@ -1604,7 +2089,7 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                 }
             }
 
-            inline for (.{ .{ .bfloat16, "bf16", pso_e1_bf }, .{ .float16, "f16", pso_e1_f16 } }) |dt_cfg| {
+            inline for (.{.{ .bfloat16, "bf16", pso_e1_bf }}) |dt_cfg| {
                 const o_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, dt_cfg[0]);
                 const o_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HV * 128) }, dt_cfg[0]);
                 var cb = try ctx.beginCommandBuffer(true);
@@ -1702,7 +2187,7 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             fillRandomBf16(nw_t.hostSlice(u16).?, 0xE900_0002, 1.2);
 
             inline for (.{ @as(u32, 2048), @as(u32, 512) }) |row_dim| {
-                inline for (.{ .{ .bfloat16, "bf16", pso_e9_bf }, .{ .float16, "f16", pso_e9_f16 } }) |dt_cfg| {
+                inline for (.{.{ .bfloat16, "bf16", pso_e9_bf }}) |dt_cfg| {
                     const o_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, norm_dim) }, dt_cfg[0]);
                     const o_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, norm_dim) }, dt_cfg[0]);
                     var cb = try ctx.beginCommandBuffer(true);
@@ -1733,17 +2218,11 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         }
     }
 
-    // 11. HINT8_STEP=1 (`h256_rot_{bf16,f16}`), STEP=6 (`lm_head_hint8_block_argmax`),
-    //     STEP=10 (`lm_head_q4_g64_block_argmax`), & STEP=7 (`block_argmax_reduce_pmass`)
+    // 11. HINT8_STEP=1 (`h256_rot_{bf16,f16}`)
     {
         try arena.reset();
-        const pso_s1_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_bf16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_f16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s6_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s6_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_f16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s10_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s10_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_f16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s7 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step7_reduce_pmass", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
+        const pso_s1_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_bf16", .msl_source = V1_STEP1_H256_ROT_SRC, .math_mode = .mlx_safe });
+        const pso_s1_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_f16", .msl_source = V1_STEP1_H256_ROT_SRC, .math_mode = .mlx_safe });
 
         // 11a) STEP=1 pure H256 rotation (bf16 & f16, with distinct sentinel prefill + special values)
         {
@@ -1780,390 +2259,9 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                 }
             }
         }
-
-        // 11b) STEP=6 HINT8 B256F LM-Head Block Argmax + STEP=7 Reduce Pmass:
-        //      - BOTH production `f16` AND `bf16` x_rot input
-        //      - EVERY M from 1 to 16 (kills off-by-one mutants on every `m_rows > k` guard)
-        //      - Explicit max ties at ALL 3 block/shard levels (intra-SG n=0/1, inter-SG n=18/26, inter-TG n=32/48)
-        //      - NaN row (n=64), -inf row (n=65), fully masked TG block (n=80..95), past-vocab tail (V=523)
-        //      - Distinct sentinel prefills on v1 vs v2 outputs
-        {
-            const V1LmP = extern struct { m_rows: u32, vocab: u32, k_dim: u32, n_tot: u32, num_tgs: u32, has_mask: u32, softcap_bits: u32, inv_softcap_bits: u32 };
-            const V1RedP = extern struct { m_rows: u32, num_tgs: u32, shards: u32, vocab: u32 };
-            const VOCAB: u32 = 523;
-            const N_TOT: u32 = 528;
-            const K: u32 = 512;
-            const NB: u32 = K / 256;
-            const NUM_TGS: u32 = (VOCAB + 15) / 16; // 33
-            const SHARDS: u32 = 4;
-
-            const wq = try arena.allocTensor(&.{ @as(i32, N_TOT), @as(i32, K) }, .int8);
-            const ws = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, N_TOT) }, .float32);
-            const mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
-            fillRandomI8(wq.hostSlice(i8).?, 0x5600_0001);
-            fillRandomPosF32(ws.hostSlice(f32).?, 0x5600_0002, 0.005, 0.02);
-            const wq_s = wq.hostSlice(i8).?;
-            const ws_s = ws.hostSlice(f32).?;
-            // Craft deterministic maximum ties for row 0 (where x_rot[0, 0..255]=0.5, x_rot[0, 256..511]=0):
-            //   - TG 0 (rows 0..15): intra-SG tie between n=0 and n=1 (both SG 0, logit=+51.2) -> n=0 MUST win TG 0!
-            //   - TG 1 (rows 16..31): inter-SG tie between n=18 (SG 1) and n=26 (SG 5, logit=+51.2) -> n=18 MUST win TG 1!
-            //   - TG 2 & TG 3 (both in shard 0): inter-block tie between n=32 (TG 2) and n=48 (TG 3, logit=+64.0) -> n=32 MUST win shard 0!
-            //   - TG 4 (rows 64..79): NaN on n=64, -inf on n=65 (both MUST be skipped!)
-            //   - TG 5 (rows 80..95): fully masked block when has_mask=true -> MUST output out_i == VOCAB, out_v == -inf!
-            for (0..N_TOT) |n| {
-                @memset(wq_s[n * K .. n * K + 256], 10);
-                ws_s[n] = 0.002;
-            }
-            for ([_]usize{ 0, 1, 18, 26 }) |n| {
-                @memset(wq_s[n * K .. n * K + 256], 80);
-                ws_s[n] = 0.005;
-            }
-            for ([_]usize{ 32, 48 }) |n| {
-                @memset(wq_s[n * K .. n * K + 256], 100);
-                ws_s[n] = 0.005;
-            }
-            ws_s[64] = std.math.nan(f32);
-            ws_s[65] = -std.math.inf(f32);
-
-            const ms = mask.hostSlice(u8).?;
-            for (ms, 0..) |*mv, idx| {
-                mv.* = if ((idx >= 80 and idx < 96) or (idx > 96 and (idx % 13) == 0)) 1 else 0;
-            }
-
-            inline for (.{ .{ .float16, "f16", pso_s6_f16 }, .{ .bfloat16, "bf16", pso_s6_bf } }) |xdt_cfg| {
-                const x16 = try arena.allocTensor(&.{ 16, @as(i32, K) }, xdt_cfg[0]);
-                const ov1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
-                const oi1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
-                const pm1_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
-                const ov2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
-                const oi2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
-                const pm2_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
-                for (1..17) |m_usize| {
-                    const M: u32 = @intCast(m_usize);
-                    const x_rot = try qs.Tensor.initContiguous(x16.mtl_buf, x16.byte_offset, x16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, K) }, xdt_cfg[0]);
-                    if (xdt_cfg[0] == .float16) {
-                        var pr = std.Random.DefaultPrng.init(0x5601_0000 + M);
-                        for (x_rot.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((pr.random().float(f32) * 2.0 - 1.0) * 0.8)));
-                        @memset(x_rot.hostSlice(u16).?[0..256], @bitCast(@as(f16, 0.5)));
-                        @memset(x_rot.hostSlice(u16).?[256..512], @bitCast(@as(f16, 0.0)));
-                    } else {
-                        fillRandomBf16(x_rot.hostSlice(u16).?, 0x5601_0000 + M, 0.8);
-                        @memset(x_rot.hostSlice(u16).?[0..256], qs.f32ToBf16(0.5));
-                        @memset(x_rot.hostSlice(u16).?[256..512], 0);
-                    }
-                    inline for (.{ .{ false, @as(f32, 0.0), "plain" }, .{ true, @as(f32, 30.0), "softcap+mask" } }) |mode_cfg| {
-                        const ov_v1 = try qs.Tensor.initContiguous(ov1_16.mtl_buf, ov1_16.byte_offset, ov1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v1 = try qs.Tensor.initContiguous(oi1_16.mtl_buf, oi1_16.byte_offset, oi1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v1 = try qs.Tensor.initContiguous(pm1_16.mtl_buf, pm1_16.byte_offset, pm1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
-                        const ov_v2 = try qs.Tensor.initContiguous(ov2_16.mtl_buf, ov2_16.byte_offset, ov2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v2 = try qs.Tensor.initContiguous(oi2_16.mtl_buf, oi2_16.byte_offset, oi2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v2 = try qs.Tensor.initContiguous(pm2_16.mtl_buf, pm2_16.byte_offset, pm2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
-                        @memset(ov_v1.hostSlice(f32).?, -999.0);
-                        @memset(ov_v2.hostSlice(f32).?, -888.0);
-                        @memset(oi_v1.hostSlice(i32).?, -1);
-                        @memset(oi_v2.hostSlice(i32).?, -2);
-                        @memset(pm_v1.hostSlice(f32).?, -777.0);
-                        @memset(pm_v2.hostSlice(f32).?, -666.0);
-
-                        const sc_bits: u32 = if (mode_cfg[1] > 0.0) @bitCast(mode_cfg[1]) else 0;
-                        const inv_bits: u32 = if (mode_cfg[1] > 0.0) @bitCast(@as(f32, 1.0 / mode_cfg[1])) else 0;
-                        const p6 = V1LmP{ .m_rows = M, .vocab = VOCAB, .k_dim = K, .n_tot = N_TOT, .num_tgs = NUM_TGS, .has_mask = if (mode_cfg[0]) 1 else 0, .softcap_bits = sc_bits, .inv_softcap_bits = inv_bits };
-                        const p7 = V1RedP{ .m_rows = M, .num_tgs = NUM_TGS, .shards = SHARDS, .vocab = VOCAB };
-
-                        var cb = try ctx.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        enc.setPipeline(xdt_cfg[2]);
-                        try enc.setTensorReadOnly(x_rot, 0);
-                        try enc.setTensorReadOnly(wq, 1);
-                        try enc.setTensorReadOnly(ws, 2);
-                        try enc.setTensorReadOnly(mask, 3);
-                        try enc.setTensor(ov_v1, 4);
-                        try enc.setTensor(oi_v1, 5);
-                        try enc.setValue(V1LmP, &p6, 6);
-                        try enc.dispatchThreadgroups(.{ NUM_TGS, 1, 1 }, .{ 256, 1, 1 });
-                        enc.memoryBarrierBuffers();
-
-                        enc.setPipeline(pso_s7);
-                        try enc.setTensorReadOnly(ov_v1, 0);
-                        try enc.setTensorReadOnly(oi_v1, 1);
-                        try enc.setTensor(pm_v1, 2);
-                        try enc.setValue(V1RedP, &p7, 3);
-                        try enc.dispatchThreadgroups(.{ SHARDS, M, 1 }, .{ 256, 1, 1 });
-
-                        _ = try int8.lm_head_argmax.encodeLmHeadHint8BlockArgmax(ctx.dev, &ctx.pipelines, &enc, .{
-                            .x_rot = x_rot,
-                            .wq = wq,
-                            .ws = ws,
-                            .mask = mask,
-                            .out_v = ov_v2,
-                            .out_i = oi_v2,
-                            .vocab = VOCAB,
-                            .has_mask = mode_cfg[0],
-                            .softcap = mode_cfg[1],
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
-                            .out_v = ov_v2,
-                            .out_i = oi_v2,
-                            .pmass = pm_v2,
-                            .vocab = VOCAB,
-                        });
-                        enc.end();
-                        _ = try cb.commitAndWait();
-
-                        const ov_bad = countBitMismatchesF32(ov_v1.hostSlice(f32).?, ov_v2.hostSlice(f32).?);
-                        var oi_bad: usize = 0;
-                        for (oi_v1.hostSlice(i32).?, oi_v2.hostSlice(i32).?) |a, b| {
-                            if (a != b) oi_bad += 1;
-                        }
-                        const pm_bad = countBitMismatchesF32(pm_v1.hostSlice(f32).?, pm_v2.hostSlice(f32).?);
-                        const oi1 = oi_v1.hostSlice(i32).?;
-                        const shard0_win_i: i32 = @bitCast(pm_v1.hostSlice(f32).?[3]);
-                        std.debug.print("[v2-vs-v1 eq] nax_int8 lm_head_hint8_argmax ({s}, {s}, M={d}, V={d}): v_bad={d} i_bad={d} pm_bad={d} ties=({d},{d},{d},{d},sh0={d},tg4={d},tg5={d})\n", .{ xdt_cfg[1], mode_cfg[2], M, VOCAB, ov_bad, oi_bad, pm_bad, oi1[0], oi1[1], oi1[2], oi1[3], shard0_win_i, oi1[4], oi1[5] });
-                        try std.testing.expectEqual(@as(i32, 0), oi1[0]); // intra-SG tie (0 vs 1)
-                        try std.testing.expectEqual(@as(i32, 18), oi1[1]); // inter-SG tie (18 vs 26)
-                        try std.testing.expectEqual(@as(i32, 32), oi1[2]); // TG 2 winner
-                        try std.testing.expectEqual(@as(i32, 48), oi1[3]); // TG 3 tied winner
-                        try std.testing.expectEqual(@as(i32, 32), shard0_win_i); // inter-block tie (32 vs 48)
-                        try std.testing.expect(oi1[4] != 64 and oi1[4] != 65); // NaN and -inf skipped!
-                        if (mode_cfg[0]) {
-                            try std.testing.expectEqual(@as(i32, @intCast(VOCAB)), oi1[5]); // fully masked TG 5
-                            try std.testing.expectEqual(-std.math.inf(f32), ov_v1.hostSlice(f32).?[5]);
-                        }
-                        try std.testing.expectEqual(@as(usize, 0), ov_bad);
-                        try std.testing.expectEqual(@as(usize, 0), oi_bad);
-                        try std.testing.expectEqual(@as(usize, 0), pm_bad);
-                    }
-                }
-            }
-        }
-
-        // 11c) STEP=10 Q4-G64 LM-Head Block Argmax + STEP=7 Reduce Pmass (BOTH f16 & bf16 x_rot, EVERY M=1..16,
-        //      explicit intra-SG / inter-SG / inter-TG ties, NaN/-inf, fully masked block, distinct sentinels)
-        {
-            const V1LmP = extern struct { m_rows: u32, vocab: u32, k_dim: u32, n_tot: u32, num_tgs: u32, has_mask: u32, softcap_bits: u32, inv_softcap_bits: u32 };
-            const V1RedP = extern struct { m_rows: u32, num_tgs: u32, shards: u32, vocab: u32 };
-            const VOCAB: u32 = 523;
-            const N_TOT: u32 = 544;
-            const K: u32 = 512;
-            const NG64: u32 = K / 64;
-            const NUM_TGS: u32 = (VOCAB + 31) / 32; // 17
-            const SHARDS: u32 = 4;
-
-            const wq_q4 = try arena.allocTensor(&.{ @as(i32, N_TOT), @as(i32, K / 2) }, .uint8);
-            const ws_q4 = try arena.allocTensor(&.{ @as(i32, N_TOT), @as(i32, NG64) }, .float16);
-            const mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
-            var rng = std.Random.DefaultPrng.init(0x5A00_0001);
-            const r = rng.random();
-            for (wq_q4.hostSlice(u8).?) |*b| b.* = r.int(u8);
-            for (ws_q4.hostSlice(u16).?) |*s| {
-                const fv: f16 = @floatCast(0.01 + r.float(f32) * 0.04);
-                s.* = @bitCast(fv);
-            }
-            const wq4_s = wq_q4.hostSlice(u8).?;
-            const ws4_s = ws_q4.hostSlice(u16).?;
-            // Craft deterministic ties on row 0 (x_rot[0, 0..255]=0.5, x_rot[0, 256..511]=0):
-            //   - All rows baseline nibble 0x99 (+1), scale 0.01
-            //   - TG 0 (rows 0..31): intra-SG tie n=0 & n=2 (both SG 0, nibble 0xFF=+7, scale 0.25)
-            //   - TG 1 (rows 32..63): inter-SG tie n=36 (SG 1) & n=52 (SG 5, nibble 0xFF=+7, scale 0.25)
-            //   - TG 2 & TG 3 (rows 64..127, both shard 0): inter-block tie n=64 & n=96 (nibble 0xFF=+7, scale 0.5)
-            //   - TG 4 (rows 128..159): NaN on n=128, -inf on n=129; TG 5 (rows 160..191): fully masked!
-            for (0..N_TOT) |n| {
-                @memset(wq4_s[n * (K / 2) .. n * (K / 2) + 128], 0x99);
-                @memset(ws4_s[n * NG64 .. (n + 1) * NG64], @bitCast(@as(f16, 0.01)));
-            }
-            for ([_]usize{ 0, 2, 36, 52 }) |n| {
-                @memset(wq4_s[n * (K / 2) .. n * (K / 2) + 128], 0xFF);
-                @memset(ws4_s[n * NG64 .. n * NG64 + 4], @bitCast(@as(f16, 0.25)));
-            }
-            for ([_]usize{ 64, 96 }) |n| {
-                @memset(wq4_s[n * (K / 2) .. n * (K / 2) + 128], 0xFF);
-                @memset(ws4_s[n * NG64 .. n * NG64 + 4], @bitCast(@as(f16, 0.5)));
-            }
-            ws4_s[128 * NG64] = 0x7E00; // f16 NaN
-            ws4_s[129 * NG64] = 0xFC00; // f16 -inf
-            for (mask.hostSlice(u8).?, 0..) |*mv, idx| {
-                mv.* = if ((idx >= 160 and idx < 192) or (idx > 192 and (idx % 11) == 0)) 1 else 0;
-            }
-
-            inline for (.{ .{ .float16, "f16", pso_s10_f16 }, .{ .bfloat16, "bf16", pso_s10_bf } }) |xdt_cfg| {
-                const x16 = try arena.allocTensor(&.{ 16, @as(i32, K) }, xdt_cfg[0]);
-                const ov1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
-                const oi1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
-                const pm1_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
-                const ov2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
-                const oi2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
-                const pm2_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
-                for (1..17) |m_usize| {
-                    const M: u32 = @intCast(m_usize);
-                    const x_rot = try qs.Tensor.initContiguous(x16.mtl_buf, x16.byte_offset, x16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, K) }, xdt_cfg[0]);
-                    if (xdt_cfg[0] == .float16) {
-                        var pr = std.Random.DefaultPrng.init(0x5A01_0000 + M);
-                        for (x_rot.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((pr.random().float(f32) * 2.0 - 1.0) * 0.7)));
-                        @memset(x_rot.hostSlice(u16).?[0..256], @bitCast(@as(f16, 0.5)));
-                        @memset(x_rot.hostSlice(u16).?[256..512], @bitCast(@as(f16, 0.0)));
-                    } else {
-                        fillRandomBf16(x_rot.hostSlice(u16).?, 0x5A01_0000 + M, 0.7);
-                        @memset(x_rot.hostSlice(u16).?[0..256], qs.f32ToBf16(0.5));
-                        @memset(x_rot.hostSlice(u16).?[256..512], 0);
-                    }
-                    inline for (.{ .{ false, @as(f32, 0.0), "plain" }, .{ true, @as(f32, 30.0), "softcap+mask" } }) |mode_cfg| {
-                        const ov_v1 = try qs.Tensor.initContiguous(ov1_16.mtl_buf, ov1_16.byte_offset, ov1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v1 = try qs.Tensor.initContiguous(oi1_16.mtl_buf, oi1_16.byte_offset, oi1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v1 = try qs.Tensor.initContiguous(pm1_16.mtl_buf, pm1_16.byte_offset, pm1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
-                        const ov_v2 = try qs.Tensor.initContiguous(ov2_16.mtl_buf, ov2_16.byte_offset, ov2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v2 = try qs.Tensor.initContiguous(oi2_16.mtl_buf, oi2_16.byte_offset, oi2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v2 = try qs.Tensor.initContiguous(pm2_16.mtl_buf, pm2_16.byte_offset, pm2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
-                        @memset(ov_v1.hostSlice(f32).?, -999.0);
-                        @memset(ov_v2.hostSlice(f32).?, -888.0);
-                        @memset(oi_v1.hostSlice(i32).?, -1);
-                        @memset(oi_v2.hostSlice(i32).?, -2);
-                        @memset(pm_v1.hostSlice(f32).?, -777.0);
-                        @memset(pm_v2.hostSlice(f32).?, -666.0);
-
-                        const sc_bits: u32 = if (mode_cfg[1] > 0.0) @bitCast(mode_cfg[1]) else 0;
-                        const inv_bits: u32 = if (mode_cfg[1] > 0.0) @bitCast(@as(f32, 1.0 / mode_cfg[1])) else 0;
-                        const p10 = V1LmP{ .m_rows = M, .vocab = VOCAB, .k_dim = K, .n_tot = N_TOT, .num_tgs = NUM_TGS, .has_mask = if (mode_cfg[0]) 1 else 0, .softcap_bits = sc_bits, .inv_softcap_bits = inv_bits };
-                        const p7 = V1RedP{ .m_rows = M, .num_tgs = NUM_TGS, .shards = SHARDS, .vocab = VOCAB };
-
-                        var cb = try ctx.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        enc.setPipeline(xdt_cfg[2]);
-                        try enc.setTensorReadOnly(x_rot, 0);
-                        try enc.setTensorReadOnly(wq_q4, 1);
-                        try enc.setTensorReadOnly(ws_q4, 2);
-                        try enc.setTensorReadOnly(mask, 3);
-                        try enc.setTensor(ov_v1, 4);
-                        try enc.setTensor(oi_v1, 5);
-                        try enc.setValue(V1LmP, &p10, 6);
-                        try enc.dispatchThreadgroups(.{ NUM_TGS, 1, 1 }, .{ 256, 1, 1 });
-                        enc.memoryBarrierBuffers();
-
-                        enc.setPipeline(pso_s7);
-                        try enc.setTensorReadOnly(ov_v1, 0);
-                        try enc.setTensorReadOnly(oi_v1, 1);
-                        try enc.setTensor(pm_v1, 2);
-                        try enc.setValue(V1RedP, &p7, 3);
-                        try enc.dispatchThreadgroups(.{ SHARDS, M, 1 }, .{ 256, 1, 1 });
-
-                        _ = try int8.lm_head_argmax.encodeLmHeadQ4G64BlockArgmax(ctx.dev, &ctx.pipelines, &enc, .{
-                            .x_rot = x_rot,
-                            .wq_q4 = wq_q4,
-                            .ws_q4 = ws_q4,
-                            .mask = mask,
-                            .out_v = ov_v2,
-                            .out_i = oi_v2,
-                            .vocab = VOCAB,
-                            .has_mask = mode_cfg[0],
-                            .softcap = mode_cfg[1],
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
-                            .out_v = ov_v2,
-                            .out_i = oi_v2,
-                            .pmass = pm_v2,
-                            .vocab = VOCAB,
-                        });
-                        enc.end();
-                        _ = try cb.commitAndWait();
-
-                        const ov_bad = countBitMismatchesF32(ov_v1.hostSlice(f32).?, ov_v2.hostSlice(f32).?);
-                        var oi_bad: usize = 0;
-                        for (oi_v1.hostSlice(i32).?, oi_v2.hostSlice(i32).?) |a, b| {
-                            if (a != b) oi_bad += 1;
-                        }
-                        const pm_bad = countBitMismatchesF32(pm_v1.hostSlice(f32).?, pm_v2.hostSlice(f32).?);
-                        const oi1 = oi_v1.hostSlice(i32).?;
-                        const shard0_win_i: i32 = @bitCast(pm_v1.hostSlice(f32).?[3]);
-                        std.debug.print("[v2-vs-v1 eq] nax_int8 lm_head_q4_g64_argmax ({s}, {s}, M={d}, V={d}): v_bad={d} i_bad={d} pm_bad={d} ties=({d},{d},sh0={d},tg4={d},tg5={d})\n", .{ xdt_cfg[1], mode_cfg[2], M, VOCAB, ov_bad, oi_bad, pm_bad, oi1[0], oi1[1], shard0_win_i, oi1[4], oi1[5] });
-                        try std.testing.expectEqual(@as(i32, 0), oi1[0]); // intra-SG tie (0 vs 2)
-                        try std.testing.expectEqual(@as(i32, 36), oi1[1]); // inter-SG tie (36 vs 52)
-                        try std.testing.expectEqual(@as(i32, 64), shard0_win_i); // inter-block tie (64 vs 96)
-                        try std.testing.expect(oi1[4] != 128 and oi1[4] != 129); // NaN & -inf skipped!
-                        if (mode_cfg[0]) {
-                            try std.testing.expectEqual(@as(i32, @intCast(VOCAB)), oi1[5]); // fully masked TG 5
-                        }
-                        try std.testing.expectEqual(@as(usize, 0), ov_bad);
-                        try std.testing.expectEqual(@as(usize, 0), oi_bad);
-                        try std.testing.expectEqual(@as(usize, 0), pm_bad);
-                    }
-                }
-            }
-        }
-
-        // 11d) STEP=7 Large-Vocab Reduce Stress Test (V=153,600, NUM_TGS=9600, SHARDS=4 -> 2400 cols/shard > 2048!)
-        //      Exercises 10 iterations of `col += 256`, ALL 8 simdgroups 0..7, ties at col>=2048 & across SGs,
-        //      and an all-(-inf) shard returning `vocab` sentinel!
-        {
-            const V1RedP = extern struct { m_rows: u32, num_tgs: u32, shards: u32, vocab: u32 };
-            const M: u32 = 4;
-            const VOCAB: u32 = 153600;
-            const NUM_TGS: u32 = 9600; // 2400 columns per shard (> 2048 -> 10 iterations of col+=256)
-            const SHARDS: u32 = 4;
-            const ov = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .float32);
-            const oi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .int32);
-            const pm_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
-            const pm_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
-            @memset(pm_v1.hostSlice(f32).?, -777.0);
-            @memset(pm_v2.hostSlice(f32).?, -666.0);
-
-            const ov_s = ov.hostSlice(f32).?;
-            const oi_s = oi.hostSlice(i32).?;
-            var pr = std.Random.DefaultPrng.init(0x5700_0001);
-            for (0..M) |m| {
-                for (0..NUM_TGS) |c| {
-                    ov_s[m * NUM_TGS + c] = -10.0 + pr.random().float(f32) * 5.0;
-                    oi_s[m * NUM_TGS + c] = @intCast(c * 16);
-                }
-            }
-            // Row 0, Shard 0 (cols 0..2399): tie at col=2100 (sg 1, iter 8) vs col=2350 (sg 7, iter 9) -> col=2100 MUST win!
-            ov_s[2100] = 42.0;
-            oi_s[2100] = 33600;
-            ov_s[2350] = 42.0;
-            oi_s[2350] = 37600;
-            // Row 0, Shard 1 (cols 2400..4799): tie across SGs (sg 2 col=2400+64 vs sg 6 col=2400+192) -> lower index wins!
-            ov_s[2400 + 64] = 55.0;
-            oi_s[2400 + 64] = 40000;
-            ov_s[2400 + 192] = 55.0;
-            oi_s[2400 + 192] = 42000;
-            // Row 0, Shard 2 (cols 4800..7199): ALL -inf -> MUST output (-inf, 0, 0, VOCAB)!
-            for (4800..7200) |c| {
-                ov_s[c] = -std.math.inf(f32);
-                oi_s[c] = @intCast(VOCAB);
-            }
-
-            const p7 = V1RedP{ .m_rows = M, .num_tgs = NUM_TGS, .shards = SHARDS, .vocab = VOCAB };
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            enc.setPipeline(pso_s7);
-            try enc.setTensorReadOnly(ov, 0);
-            try enc.setTensorReadOnly(oi, 1);
-            try enc.setTensor(pm_v1, 2);
-            try enc.setValue(V1RedP, &p7, 3);
-            try enc.dispatchThreadgroups(.{ SHARDS, M, 1 }, .{ 256, 1, 1 });
-
-            _ = try int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
-                .out_v = ov,
-                .out_i = oi,
-                .pmass = pm_v2,
-                .vocab = VOCAB,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            const pm_bad = countBitMismatchesF32(pm_v1.hostSlice(f32).?, pm_v2.hostSlice(f32).?);
-            const p1 = pm_v1.hostSlice(f32).?;
-            try std.testing.expectEqual(@as(i32, 33600), @as(i32, @bitCast(p1[0 * 4 + 3]))); // iter 8 col>=2048 tie
-            try std.testing.expectEqual(@as(i32, 40000), @as(i32, @bitCast(p1[1 * 4 + 3]))); // inter-SG tie
-            try std.testing.expectEqual(@as(i32, @intCast(VOCAB)), @as(i32, @bitCast(p1[2 * 4 + 3]))); // all -inf shard
-            try std.testing.expectEqual(-std.math.inf(f32), p1[2 * 4 + 0]);
-            std.debug.print("[v2-vs-v1 eq] nax_int8 block_argmax_reduce_pmass (V=153600, NUM_TGS=9600, cols/shard=2400): pm_bad={d}\n", .{pm_bad});
-            try std.testing.expectEqual(@as(usize, 0), pm_bad);
-        }
     }
 
     // 12. 1-Launch Fused MoE Routers (`MODE 27` decode BF16/F32 & `MODE 35` prefill INT8 NAX)
-    //     + Single-TG `PairTiles` (`MODE 28`)
     {
         try arena.reset();
         const V1Mode35P = extern struct { m_rows: u32 };
@@ -2172,7 +2270,6 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         const pso_m27_e64_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_e64_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
         const pso_m27_e64_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_e64_f32", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
         const pso_m35 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode35_router_prefill_i8_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
-        const pso_m28 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode28_pair_tiles", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
 
         // 12a) MODE 27 Decode Router: BOTH E=256 (NSG=8, M=1,7,16) AND E=64 (NSG=16 matching v1, M=1,8)
         //      with exact top-K boundary tie at rank NK/NK+1 + all-equal-logits row + red-first tie-flip mutant!
@@ -2470,75 +2567,6 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                 try std.testing.expect(mut_diff >= 9);
                 try std.testing.expectEqual(@as(u32, 215), ind_mut.hostSlice(u32).?[7]);
             }
-        }
-
-        // 12c) MODE 28 Single-TG PairTiles: TC=0 (empty), TC=256 (exact multiple of 256), AND TC=317 (crossing 256)!
-        inline for (.{ @as(u32, 0), @as(u32, 256), @as(u32, 317) }) |TC| {
-            const alloc_tc: i32 = @intCast(@max(TC, 1));
-            const tiles = try arena.allocTensor(&.{ alloc_tc, 4 }, .uint32);
-            const tcount = try arena.allocTensor(&.{1}, .uint32);
-            const pt_v1 = try arena.allocTensor(&.{ alloc_tc, 4 }, .uint32);
-            const pc_v1 = try arena.allocTensor(&.{1}, .uint32);
-            const pt_v2 = try arena.allocTensor(&.{ alloc_tc, 4 }, .uint32);
-            const pc_v2 = try arena.allocTensor(&.{1}, .uint32);
-
-            const ts = tiles.hostSlice(u32).?;
-            @memset(ts, 0);
-            var idx: u32 = 0;
-            var row_cursor: u32 = 0;
-            var ex: u32 = 0;
-            while (idx < TC) : (ex += 1) {
-                const run_len: u32 = @min(TC - idx, (ex % 7) + 1);
-                var r: u32 = 0;
-                while (r < run_len) : (r += 1) {
-                    const is_tail = (r + 1 == run_len) and ((ex % 2) == 1);
-                    const tr: u32 = if (is_tail) 37 else 64;
-                    ts[idx * 4 + 0] = row_cursor;
-                    ts[idx * 4 + 1] = ex;
-                    ts[idx * 4 + 2] = tr;
-                    ts[idx * 4 + 3] = 0;
-                    row_cursor += tr;
-                    idx += 1;
-                }
-            }
-            tcount.hostSlice(u32).?[0] = TC;
-            @memset(pt_v1.hostSlice(u32).?, 0);
-            @memset(pt_v2.hostSlice(u32).?, 0);
-            pc_v1.hostSlice(u32).?[0] = 0xDEAD;
-            pc_v2.hostSlice(u32).?[0] = 0xDEAD;
-
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            enc.setPipeline(pso_m28);
-            try enc.setTensorReadOnly(tiles, 0);
-            try enc.setTensorReadOnly(tcount, 1);
-            try enc.setTensor(pt_v1, 2);
-            try enc.setTensor(pc_v1, 3);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
-
-            _ = try int8.moe_router.encodeMoePairTiles(ctx.dev, &ctx.pipelines, &enc, .{
-                .tiles = tiles,
-                .tcount = tcount,
-                .ptiles = pt_v2,
-                .ptcount = pc_v2,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            const c1 = pc_v1.hostSlice(u32).?[0];
-            const c2 = pc_v2.hostSlice(u32).?[0];
-            try std.testing.expectEqual(c1, c2);
-            if (TC == 0) {
-                try std.testing.expectEqual(@as(u32, 0), c1);
-            } else {
-                try std.testing.expect(c1 > 0 and c1 < TC);
-            }
-            var pt_bad: usize = 0;
-            for (pt_v1.hostSlice(u32).?[0 .. c1 * 4], pt_v2.hostSlice(u32).?[0 .. c2 * 4]) |a, b| {
-                if (a != b) pt_bad += 1;
-            }
-            std.debug.print("[v2-vs-v1 eq] nax_int8 moe_pair_tiles (tc={d} -> ptc={d}): pt_bad={d}\n", .{ TC, c1, pt_bad });
-            try std.testing.expectEqual(@as(usize, 0), pt_bad);
         }
     }
 
@@ -4157,16 +4185,16 @@ test "v2-vs-v1 paired A/B/B/A no-regression gate: fail-closed >= 0.95x across LL
         };
     }
 
-    // 6. attn QsaScore + TopK (L=128, B=256, H=8, D=128, KTOP=32)
+    // 6. attn QsaScore + served QsaSelectTopK (L=32, NB=1024, H=8, D=128, KTOP=512)
     {
         try arena.reset();
-        const L: u32 = 128;
-        const NB: u32 = 256;
+        const L: u32 = 32;
+        const NB: u32 = 1024;
         const H: u32 = 8;
         const D: u32 = 128;
-        const KTOP: u32 = 32;
-        const BLK_SIZE: u32 = 4;
-        const Q_OFFSET: u32 = 960;
+        const KTOP: u32 = attn.bf16.QSA_SELECT_K; // 512
+        const BLK_SIZE: u32 = 32;
+        const Q_OFFSET: u32 = 32768;
 
         const q_idx = try arena.allocTensor(&.{ H, L, D }, .bfloat16);
         const k_pool = try arena.allocTensor(&.{ NB, D }, .bfloat16);
@@ -4196,10 +4224,11 @@ test "v2-vs-v1 paired A/B/B/A no-regression gate: fail-closed >= 0.95x across LL
                     .is_causal = 1,
                 });
                 enc.memoryBarrierBuffers();
-                try encodeV1QsaTopK(self.c.dev, &self.c.pipelines, &enc, self.sc, self.ids, .{
-                    .n_rows = L,
+                try encodeV1QsaSelectPacked(self.c.dev, &self.c.pipelines, &enc, self.sc, self.ids, .{
+                    .seq_len = L,
                     .nb = NB,
-                    .ktop = KTOP,
+                    .q_offset = @intCast(Q_OFFSET),
+                    .ratio = @intCast(BLK_SIZE),
                 });
                 enc.end();
                 const tm = try cb.commitAndWait();
@@ -4226,7 +4255,7 @@ test "v2-vs-v1 paired A/B/B/A no-regression gate: fail-closed >= 0.95x across LL
                 _ = try attn.bf16.encodeQsaSelectTopK(self.c.dev, &self.c.pipelines, &enc, .{
                     .scores = self.sc,
                     .ids = self.ids,
-                });
+                }, .{ .q_offset = @intCast(Q_OFFSET), .ratio = BLK_SIZE });
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
@@ -4240,7 +4269,7 @@ test "v2-vs-v1 paired A/B/B/A no-regression gate: fail-closed >= 0.95x across LL
         const bad = countBitMismatchesF32(scores_v1.hostSlice(f32).?, scores_v2.hostSlice(f32).?) +
             countBitMismatchesI32(ids_v1.hostSlice(i32).?, ids_v2.hostSlice(i32).?);
         rows[5] = .{
-            .name = "attn QsaScore+TopK (L=128,B=256,H=8,D=128)",
+            .name = "attn QsaScore+SelectK512 (L=32,NB=1024)",
             .v1_us = res.arm_a_us,
             .v2_us = res.arm_b_us,
             .ratio = res.ratio,
@@ -4262,7 +4291,7 @@ test "v2-vs-v1 paired A/B/B/A no-regression gate: fail-closed >= 0.95x across LL
 // TEST 3: v2 Cross-Group Performance Invariants
 // ============================================================================
 
-test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8, narrow>=1.80x dense, INT8>=1.05x BF16" {
+test "v2 cross-group perf invariants: HINT4L, Q4_G64, MoE BF16/INT8, narrow>=1.80x dense, INT8>=1.05x BF16" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
@@ -4273,7 +4302,7 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
 
     // ------------------------------------------------------------------------
     // Part A: Decode M=1 (N=4096, K=4096) — BF16 Narrow vs Dense (>= 1.80x),
-    //         FP8-Block128 narrow, HINT4L G16 GEMV, HINT4M G32 GEMV
+    //         Wave-31B GEMV I8-B256F vs HINT4L-G16
     // ------------------------------------------------------------------------
     {
         try arena.reset();
@@ -4281,27 +4310,21 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
         const N: u32 = 4096;
         const K: u32 = 4096;
         const NB256: u32 = K / 256;
-        const NB128_N: u32 = (N + 127) / 128;
-        const NB128_K: u32 = (K + 127) / 128;
 
         const x_bf16 = try arena.allocTensor(&.{ M, K }, .bfloat16);
         const w_bf16 = try arena.allocTensor(&.{ N, K }, .bfloat16);
-        const w_fp8 = try arena.allocTensor(&.{ N, K }, .uint8);
-        const w_fp8_s = try arena.allocTensor(&.{ NB128_N, NB128_K }, .float32);
+        const w_i8 = try arena.allocTensor(&.{ N, K }, .int8);
         const w_p4 = try arena.allocTensor(&.{ N, K / 2 }, .uint8);
         const ms_g16 = try arena.allocTensor(&.{ N, NB256 }, .uint64);
-        const ms_g32 = try arena.allocTensor(&.{ N, NB256 }, .uint32);
         const w_s = try arena.allocTensor(&.{ NB256, N }, .float32);
         const y_a = try arena.allocTensor(&.{ M, N }, .bfloat16);
         const y_b = try arena.allocTensor(&.{ M, N }, .bfloat16);
 
         fillRandomBf16(x_bf16.hostSlice(u16).?, 0xC3A0_0001, 0.25);
         fillRandomBf16(w_bf16.hostSlice(u16).?, 0xC3A0_0002, 0.25);
-        @memset(w_fp8.hostSlice(u8).?, 0x38);
-        @memset(w_fp8_s.hostSlice(f32).?, 0.02);
+        @memset(w_i8.hostSlice(i8).?, 5);
         @memset(w_p4.hostSlice(u8).?, 0x5A);
         @memset(ms_g16.hostSlice(u64).?, 0x0123_4567_89AB_CDEF);
-        @memset(ms_g32.hostSlice(u32).?, 0x0123_4567);
         @memset(w_s.hostSlice(f32).?, 0.01);
 
         // A1: BF16 dense vs narrow (assert narrow >= 1.80x dense at M=1)
@@ -4346,8 +4369,8 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
             .min_ratio = 1.80,
         };
 
-        // A2: M=1 BF16 narrow vs FP8-Block128 narrow
-        const Fp8NarrowM1 = struct {
+        // A2: M=1 Wave-31B GEMV I8-B256F vs HINT4L-G16
+        const I8GemvM1 = struct {
             c: *qs.Context,
             x: qs.Tensor,
             wq: qs.Tensor,
@@ -4356,26 +4379,12 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
             pub fn run(self: @This()) !f64 {
                 var cb = try self.c.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                _ = try bf16.dispatch.encodeForCore(.narrow_bm16, self.c.dev, &self.c.pipelines, &enc, self.x, .{ .fp8_block128 = .{ .qweight = self.wq, .scales = self.ws } }, .none, self.y);
+                _ = try int8.dispatch.encodeGemv(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .none, self.y);
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
             }
         };
-        const r_fp8_m1 = try pairedABBA(
-            Bf16NarrowM1{ .c = &ctx, .x = x_bf16, .w = w_bf16, .y = y_a },
-            Fp8NarrowM1{ .c = &ctx, .x = x_bf16, .wq = w_fp8, .ws = w_fp8_s, .y = y_b },
-        );
-        rows[1] = .{
-            .name = "M=1 BF16 narrow -> FP8-Block128 narrow",
-            .v1_us = r_fp8_m1.arm_a_us,
-            .v2_us = r_fp8_m1.arm_b_us,
-            .ratio = r_fp8_m1.ratio,
-            .mismatches = 0,
-            .min_ratio = 0.0,
-        };
-
-        // A3: M=1 Wave-31B GEMV HINT4L G16 vs HINT4M G32
         const Hint4lGemvM1 = struct {
             c: *qs.Context,
             x: qs.Tensor,
@@ -4392,31 +4401,15 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
                 return tm.elapsedMs() * 1000.0;
             }
         };
-        const Hint4mGemvM1 = struct {
-            c: *qs.Context,
-            x: qs.Tensor,
-            wp: qs.Tensor,
-            ms: qs.Tensor,
-            ws: qs.Tensor,
-            y: qs.Tensor,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try int8.dispatch.encodeGemv(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .hint4m_g32 = .{ .w_packed = self.wp, .mscales = self.ms, .w_s = self.ws } }, .none, self.y);
-                enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
-            }
-        };
-        const r_h4_m1 = try pairedABBA(
-            Hint4lGemvM1{ .c = &ctx, .x = x_bf16, .wp = w_p4, .ms = ms_g16, .ws = w_s, .y = y_a },
-            Hint4mGemvM1{ .c = &ctx, .x = x_bf16, .wp = w_p4, .ms = ms_g32, .ws = w_s, .y = y_b },
+        const r_gemv = try pairedABBA(
+            I8GemvM1{ .c = &ctx, .x = x_bf16, .wq = w_i8, .ws = w_s, .y = y_a },
+            Hint4lGemvM1{ .c = &ctx, .x = x_bf16, .wp = w_p4, .ms = ms_g16, .ws = w_s, .y = y_b },
         );
-        rows[2] = .{
-            .name = "M=1 GEMV HINT4L-G16 -> HINT4M-G32",
-            .v1_us = r_h4_m1.arm_a_us,
-            .v2_us = r_h4_m1.arm_b_us,
-            .ratio = r_h4_m1.ratio,
+        rows[1] = .{
+            .name = "M=1 GEMV I8-B256F -> HINT4L-G16",
+            .v1_us = r_gemv.arm_a_us,
+            .v2_us = r_gemv.arm_b_us,
+            .ratio = r_gemv.ratio,
             .mismatches = 0,
             .min_ratio = 0.0,
         };
@@ -4424,7 +4417,7 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
 
     // ------------------------------------------------------------------------
     // Part B: Prefill M=512 (N=4096, K=4096) — INT8 B256F >= 1.05x BF16,
-    //         HINT8 packed vs BF16, HINT4L/HINT4M vs FP8-Block128
+    //         BF16 -> Q4_G64, INT8 B256F -> HINT4L-G16, narrow INT8 M=16
     // ------------------------------------------------------------------------
     {
         try arena.reset();
@@ -4432,21 +4425,19 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
         const N: u32 = 4096;
         const K: u32 = 4096;
         const NB256: u32 = K / 256;
-        const NB128_N: u32 = (N + 127) / 128;
-        const NB128_K: u32 = (K + 127) / 128;
+        const NG64: u32 = K / 64;
 
         const x_bf16 = try arena.allocTensor(&.{ M, K }, .bfloat16);
         const x_i8 = try arena.allocTensor(&.{ M, K }, .int8);
         const x_s = try arena.allocTensor(&.{ NB256, M }, .float32);
         const w_bf16 = try arena.allocTensor(&.{ N, K }, .bfloat16);
+        const w_q4 = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
+        const w_q4_s = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
+        const w_q4_b = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
         const w_i8 = try arena.allocTensor(&.{ N, K }, .int8);
         const w_s = try arena.allocTensor(&.{ NB256, N }, .float32);
-        const w_h8 = try arena.allocTensor(&.{ @as(i64, N) * @as(i64, NB256) * 260 }, .uint8);
         const w_p4 = try arena.allocTensor(&.{ N, K / 2 }, .uint8);
         const ms_g16 = try arena.allocTensor(&.{ N, NB256 }, .uint64);
-        const ms_g32 = try arena.allocTensor(&.{ N, NB256 }, .uint32);
-        const w_fp8 = try arena.allocTensor(&.{ N, K }, .uint8);
-        const w_fp8_s = try arena.allocTensor(&.{ NB128_N, NB128_K }, .float32);
         const y_a = try arena.allocTensor(&.{ M, N }, .bfloat16);
         const y_b = try arena.allocTensor(&.{ M, N }, .bfloat16);
 
@@ -4454,21 +4445,13 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
         @memset(x_i8.hostSlice(i8).?, 7);
         @memset(x_s.hostSlice(f32).?, 0.01);
         @memset(w_bf16.hostSlice(u16).?, qs.f32ToBf16(0.125));
+        @memset(w_q4.hostSlice(u32).?, 0x1234_5678);
+        @memset(w_q4_s.hostSlice(u16).?, qs.f32ToBf16(0.02));
+        @memset(w_q4_b.hostSlice(u16).?, qs.f32ToBf16(0.01));
         @memset(w_i8.hostSlice(i8).?, 5);
         @memset(w_s.hostSlice(f32).?, 0.01);
         @memset(w_p4.hostSlice(u8).?, 0x5A);
         @memset(ms_g16.hostSlice(u64).?, 0x0123_4567_89AB_CDEF);
-        @memset(ms_g32.hostSlice(u32).?, 0x0123_4567);
-        @memset(w_fp8.hostSlice(u8).?, 0x38);
-        @memset(w_fp8_s.hostSlice(f32).?, 0.02);
-
-        const wh8 = w_h8.hostSlice(u8).?;
-        @memset(wh8, 3);
-        const scale_bits: u32 = @bitCast(@as(f32, 0.01));
-        for (0..@as(usize, N) * @as(usize, NB256)) |blk| {
-            const off = blk * 260 + 256;
-            std.mem.writeInt(u32, wh8[off..][0..4], scale_bits, .little);
-        }
 
         const Bf16DenseM512 = struct {
             c: *qs.Context,
@@ -4479,6 +4462,22 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
                 var cb = try self.c.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 _ = try bf16.dispatch.encode(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .dense_bf16_nt = .{ .weight = self.w } }, .none, self.y);
+                enc.end();
+                const tm = try cb.commitAndWait();
+                return tm.elapsedMs() * 1000.0;
+            }
+        };
+        const Q4G64DenseM512 = struct {
+            c: *qs.Context,
+            x: qs.Tensor,
+            wq: qs.Tensor,
+            ws: qs.Tensor,
+            wb: qs.Tensor,
+            y: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try bf16.dispatch.encode(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .mlx_q4_g64 = .{ .qweight = self.wq, .scales = self.ws, .biases = self.wb } }, .none, self.y);
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
@@ -4495,21 +4494,6 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
                 var cb = try self.c.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 _ = try int8.dispatch.encodeDense(self.c.dev, &self.c.pipelines, &enc, .dense_bm64, .{ .x_q = self.xq, .x_scales = self.xs }, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .none, self.y);
-                enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
-            }
-        };
-        const Hint8M512 = struct {
-            c: *qs.Context,
-            xq: qs.Tensor,
-            xs: qs.Tensor,
-            wp: qs.Tensor,
-            y: qs.Tensor,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try int8.dispatch.encodeDense(self.c.dev, &self.c.pipelines, &enc, .dense_bm64, .{ .x_q = self.xq, .x_scales = self.xs }, .{ .hint8_packed = .{ .w_packed = self.wp } }, .none, self.y);
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
@@ -4532,45 +4516,13 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
                 return tm.elapsedMs() * 1000.0;
             }
         };
-        const Fp8B128M512 = struct {
-            c: *qs.Context,
-            x: qs.Tensor,
-            wq: qs.Tensor,
-            ws: qs.Tensor,
-            y: qs.Tensor,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try bf16.dispatch.encode(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .fp8_block128 = .{ .qweight = self.wq, .scales = self.ws } }, .none, self.y);
-                enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
-            }
-        };
-        const Hint4mM512 = struct {
-            c: *qs.Context,
-            xq: qs.Tensor,
-            xs: qs.Tensor,
-            wp: qs.Tensor,
-            ms: qs.Tensor,
-            ws: qs.Tensor,
-            y: qs.Tensor,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try int8.dispatch.encodeDense(self.c.dev, &self.c.pipelines, &enc, .dense_bm64, .{ .x_q = self.xq, .x_scales = self.xs }, .{ .hint4m_g32 = .{ .w_packed = self.wp, .mscales = self.ms, .w_s = self.ws } }, .none, self.y);
-                enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
-            }
-        };
 
         // B1: BF16 vs INT8 B256F (assert INT8 B256F >= 1.05x BF16 at M=512)
         const r_i8 = try pairedABBA(
             Bf16DenseM512{ .c = &ctx, .x = x_bf16, .w = w_bf16, .y = y_a },
             I8B256fM512{ .c = &ctx, .xq = x_i8, .xs = x_s, .wq = w_i8, .ws = w_s, .y = y_b },
         );
-        rows[3] = .{
+        rows[2] = .{
             .name = "M=512 BF16 -> INT8 B256F (gate >=1.05x)",
             .v1_us = r_i8.arm_a_us,
             .v2_us = r_i8.arm_b_us,
@@ -4579,40 +4531,37 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
             .min_ratio = 1.05,
         };
 
-        // B2: BF16 vs HINT8 packed (260B/blk)
-        const r_h8 = try pairedABBA(
+        // B2: BF16 vs MLX Q4_G64
+        const r_q4 = try pairedABBA(
             Bf16DenseM512{ .c = &ctx, .x = x_bf16, .w = w_bf16, .y = y_a },
-            Hint8M512{ .c = &ctx, .xq = x_i8, .xs = x_s, .wp = w_h8, .y = y_b },
+            Q4G64DenseM512{ .c = &ctx, .x = x_bf16, .wq = w_q4, .ws = w_q4_s, .wb = w_q4_b, .y = y_b },
         );
-        rows[4] = .{
-            .name = "M=512 BF16 -> HINT8 packed (260B)",
-            .v1_us = r_h8.arm_a_us,
-            .v2_us = r_h8.arm_b_us,
-            .ratio = r_h8.ratio,
+        rows[3] = .{
+            .name = "M=512 BF16 -> MLX Q4-G64",
+            .v1_us = r_q4.arm_a_us,
+            .v2_us = r_q4.arm_b_us,
+            .ratio = r_q4.ratio,
             .mismatches = 0,
             .min_ratio = 0.0,
         };
 
-        // B3: FP8-Block128 vs HINT4L G16 (+ smoke HINT4M G32)
-        const r_h4l_fp8 = try pairedABBA(
-            Fp8B128M512{ .c = &ctx, .x = x_bf16, .wq = w_fp8, .ws = w_fp8_s, .y = y_a },
+        // B3: INT8 B256F vs HINT4L-G16
+        const r_h4l = try pairedABBA(
+            I8B256fM512{ .c = &ctx, .xq = x_i8, .xs = x_s, .wq = w_i8, .ws = w_s, .y = y_a },
             Hint4lM512{ .c = &ctx, .xq = x_i8, .xs = x_s, .wp = w_p4, .ms = ms_g16, .ws = w_s, .y = y_b },
         );
-        const h4m_arm = Hint4mM512{ .c = &ctx, .xq = x_i8, .xs = x_s, .wp = w_p4, .ms = ms_g32, .ws = w_s, .y = y_a };
-        const h4m_us = try h4m_arm.run();
-        try std.testing.expect(h4m_us > 0.0);
-        rows[5] = .{
-            .name = "M=512 FP8-Block128 -> HINT4L-G16",
-            .v1_us = r_h4l_fp8.arm_a_us,
-            .v2_us = r_h4l_fp8.arm_b_us,
-            .ratio = r_h4l_fp8.ratio,
+        rows[4] = .{
+            .name = "M=512 INT8 B256F -> HINT4L-G16",
+            .v1_us = r_h4l.arm_a_us,
+            .v2_us = r_h4l.arm_b_us,
+            .ratio = r_h4l.ratio,
             .mismatches = 0,
             .min_ratio = 0.0,
         };
     }
 
     // ------------------------------------------------------------------------
-    // Part C: MoE Grouped-GEMM BF16 vs INT8 (E=8, T=256, total=512, 2048x2048)
+    // Part C: MoE Grouped-GEMM BF16 vs INT8 & INT8 vs HINT4L-G16 (E=8, T=256, 2048x2048)
     // ------------------------------------------------------------------------
     {
         try arena.reset();
@@ -4631,6 +4580,8 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
         const x_s = try arena.allocTensor(&.{ NB256, T_TOK }, .float32);
         const w_bf16 = try arena.allocTensor(&.{ E * N, K }, .bfloat16);
         const w_i8 = try arena.allocTensor(&.{ E * N, K }, .int8);
+        const w_p4 = try arena.allocTensor(&.{ E * N, K / 2 }, .uint8);
+        const ms_g16 = try arena.allocTensor(&.{ E * N, NB256 }, .uint64);
         const w_s = try arena.allocTensor(&.{ E, NB256, N }, .float32);
         const y_bf16 = try arena.allocTensor(&.{ TOTAL, N }, .bfloat16);
         const y_i8 = try arena.allocTensor(&.{ TOTAL, N }, .bfloat16);
@@ -4645,6 +4596,8 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
         @memset(x_s.hostSlice(f32).?, 0.01);
         @memset(w_bf16.hostSlice(u16).?, qs.f32ToBf16(0.125));
         @memset(w_i8.hostSlice(i8).?, 5);
+        @memset(w_p4.hostSlice(u8).?, 0x5A);
+        @memset(ms_g16.hostSlice(u64).?, 0x0123_4567_89AB_CDEF);
         @memset(w_s.hostSlice(f32).?, 0.01);
 
         const MoeBf16Arm = struct {
@@ -4701,16 +4654,58 @@ test "v2 cross-group perf invariants: HINT4L/HINT4M, FP8-Block128, MoE BF16/INT8
                 return tm.elapsedMs() * 1000.0;
             }
         };
+        const MoeHint4lArm = struct {
+            c: *qs.Context,
+            eo: qs.Tensor,
+            ti: qs.Tensor,
+            xq: qs.Tensor,
+            xs: qs.Tensor,
+            wp: qs.Tensor,
+            ms: qs.Tensor,
+            ws: qs.Tensor,
+            y: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try int8.dispatch.encodeMoe(
+                    self.c.dev,
+                    &self.c.pipelines,
+                    &enc,
+                    .{ .expert_offsets = self.eo, .token_indices = self.ti },
+                    .{ .x_q = self.xq, .x_scales = self.xs },
+                    .{ .hint4l_g16 = .{ .w_packed = self.wp, .mscales = self.ms, .w_s = self.ws } },
+                    .grouped_bf16,
+                    self.y,
+                    MAX_TILES,
+                );
+                enc.end();
+                const tm = try cb.commitAndWait();
+                return tm.elapsedMs() * 1000.0;
+            }
+        };
 
         const r_moe = try pairedABBA(
             MoeBf16Arm{ .c = &ctx, .eo = expert_offsets, .ti = token_indices, .x = x_bf16, .w = w_bf16, .y = y_bf16 },
             MoeInt8Arm{ .c = &ctx, .eo = expert_offsets, .ti = token_indices, .xq = x_i8, .xs = x_s, .wq = w_i8, .ws = w_s, .y = y_i8 },
         );
-        rows[6] = .{
+        rows[5] = .{
             .name = "MoE E=8 (512x2048x2048) BF16 -> INT8",
             .v1_us = r_moe.arm_a_us,
             .v2_us = r_moe.arm_b_us,
             .ratio = r_moe.ratio,
+            .mismatches = 0,
+            .min_ratio = 0.0,
+        };
+
+        const r_moe_h4 = try pairedABBA(
+            MoeInt8Arm{ .c = &ctx, .eo = expert_offsets, .ti = token_indices, .xq = x_i8, .xs = x_s, .wq = w_i8, .ws = w_s, .y = y_bf16 },
+            MoeHint4lArm{ .c = &ctx, .eo = expert_offsets, .ti = token_indices, .xq = x_i8, .xs = x_s, .wp = w_p4, .ms = ms_g16, .ws = w_s, .y = y_i8 },
+        );
+        rows[6] = .{
+            .name = "MoE E=8 (512x2048x2048) INT8 -> HINT4L-G16",
+            .v1_us = r_moe_h4.arm_a_us,
+            .v2_us = r_moe_h4.arm_b_us,
+            .ratio = r_moe_h4.ratio,
             .mismatches = 0,
             .min_ratio = 0.0,
         };

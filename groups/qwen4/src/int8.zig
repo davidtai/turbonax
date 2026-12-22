@@ -120,101 +120,7 @@ pub fn encodeH256RotQuant(
     return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
 }
 
-// ── 2. Fused Attention Gate*Mul + H256 Rotation + INT8 B256F Quantizer ───────
-
-pub const AttnGateRotQuantSpec = struct {
-    attn_out: qs.Tensor,
-    gate_in: qs.Tensor,
-    q_out: qs.Tensor,
-    s_out: qs.Tensor,
-    floor_s: f32,
-};
-
-pub const AttnGateArg = enum(u8) { attn_out, gate_in, q_out, s_out };
-const AttnGateDims = struct { h: u32, m: u32 };
-
-fn validateAttnGateDims(facts: *const op_contract.Facts(AttnGateArg), floor_s: f32) op_contract.Error!op_contract.Need(AttnGateArg, AttnGateDims) {
-    if (!std.math.isFinite(floor_s) or floor_s <= 0.0) return error.InvalidShape;
-    const af = facts.get(.attn_out) orelse return error.InvalidShape;
-    const gf = facts.get(.gate_in) orelse return error.InvalidShape;
-    const qf = facts.get(.q_out) orelse return error.InvalidShape;
-    const sf = facts.get(.s_out) orelse return error.InvalidShape;
-
-    const h = try op_contract.checkedPosDimU32(af.shape[0]);
-    const m = try op_contract.checkedPosDimU32(af.shape[1]);
-    const hd = try op_contract.checkedPosDimU32(af.shape[2]);
-    if (hd != 256) return error.InvalidShape;
-
-    const k_tot = try op_contract.checkedMulU64(h, 256);
-    const gf1 = try op_contract.checkedPosDimU32(gf.shape[1]);
-    const qf1 = try op_contract.checkedPosDimU32(qf.shape[1]);
-    if (gf.shape[0] != af.shape[1] or @as(u64, gf1) != k_tot) return error.InvalidShape;
-    if (qf.shape[0] != af.shape[1] or @as(u64, qf1) != k_tot) return error.InvalidShape;
-    if (sf.shape[0] != af.shape[0] or sf.shape[1] != af.shape[1]) return error.InvalidShape;
-
-    const total = try op_contract.checkedMulU64(m, k_tot);
-    const hm = try op_contract.checkedMulU64(h, m);
-    return .{
-        .dims = .{ .h = h, .m = m },
-        .elems = .init(.{
-            .attn_out = total,
-            .gate_in = total,
-            .q_out = total,
-            .s_out = hm,
-        }),
-    };
-}
-
-const ATTN_GATE_CONTRACT: op_contract.OpContract(AttnGateArg, Route, f32, AttnGateDims) = .{
-    .args = .init(.{
-        .attn_out = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .gate_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .q_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .s_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_int8_attn_gate_rot_quant_metal_fn} }),
-    .dims = validateAttnGateDims,
-};
-
-pub fn encodeAttnGateRotQuant(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: AttnGateRotQuantSpec,
-) DispatchError!DispatchResult {
-    const root = graphs.graph_qwen4_int8_attn_gate_rot_quant.single;
-    const facts: op_contract.Facts(AttnGateArg) = .init(.{
-        .attn_out = spec.attn_out.facts(),
-        .gate_in = spec.gate_in.facts(),
-        .q_out = spec.q_out.facts(),
-        .s_out = spec.s_out.facts(),
-    });
-    const v = try op_contract.validate(&ATTN_GATE_CONTRACT, .metal, &facts, spec.floor_s);
-    const bundle: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.qwen4_int8_attn_gate_rot_quant_metal_fn,
-        .msl_source = fusion_gen.qwen4_int8_attn_gate_rot_quant_metal_msl,
-        .math_mode = fusion_gen.qwen4_int8_attn_gate_rot_quant_metal_math_mode,
-    };
-    const compiled = try shared.compileAndValidate(dev, cache, bundle, 128);
-    const p: graphs.AttnGateRotQuantParams = .{
-        .h_cnt = v.dims.h,
-        .m_rows = v.dims.m,
-        .floor_s = spec.floor_s,
-    };
-    const grid: [3]u32 = .{ v.dims.h, ceilDiv(v.dims.m, 4), 1 };
-    const tg: [3]u32 = .{ 128, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), compiled.pso);
-    try enc.setTensorReadOnly(spec.gate_in, comptime bufSlot(root, "gate_in"));
-    try enc.setTensorReadOnly(spec.attn_out, comptime bufSlot(root, "attn_out"));
-    try enc.setTensor(spec.s_out, comptime bufSlot(root, "s_out"));
-    try enc.setTensor(spec.q_out, comptime bufSlot(root, "q_out"));
-    try enc.setValue(graphs.AttnGateRotQuantParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
-}
-
-// ── 3. EPI-01 `attnGateMulRot` (BF16 or F16 rotated output on Fwht256BlockCore) ─
+// ── 2. EPI-01 `attnGateMulRot` (BF16 rotated output on Fwht256BlockCore) ─────
 
 pub const AttnGateMulRotSpec = struct {
     /// Untransposed SDPA `[H, M, 256]` bf16.
@@ -273,8 +179,6 @@ const EPI01_CONTRACT: op_contract.OpContract(Epi01Arg, Route, void, Epi01Dims) =
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.qwen4_int8_attn_gate_mul_rot_bf16_metal_fn,
-        fusion_gen.qwen4_int8_attn_gate_mul_rot_f16_metal_fn,
-        fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_fn,
     } }),
     .dims = validateEpi01Dims,
 };
@@ -332,46 +236,17 @@ pub fn encodeAttnGateMulRot(
             v,
             spec,
         ),
-        .f16 => encodeEpi01Root(
-            graphs.graph_qwen4_int8_attn_gate_mul_rot_f16.single,
-            .{
-                .fn_name_z = fusion_gen.qwen4_int8_attn_gate_mul_rot_f16_metal_fn,
-                .msl_source = fusion_gen.qwen4_int8_attn_gate_mul_rot_f16_metal_msl,
-                .math_mode = fusion_gen.qwen4_int8_attn_gate_mul_rot_f16_metal_math_mode,
-            },
-            dev,
-            cache,
-            enc,
-            v,
-            spec,
-        ),
-        .f32 => encodeEpi01Root(
-            graphs.graph_qwen4_int8_attn_gate_mul_rot_f32.single,
-            .{
-                .fn_name_z = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_fn,
-                .msl_source = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_msl,
-                .math_mode = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_math_mode,
-            },
-            dev,
-            cache,
-            enc,
-            v,
-            spec,
-        ),
+        .f16, .f32 => return error.InvalidDType,
     };
 }
 
 test "qwen4/int8: comptime ABI slots" {
     try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_h256_rot_quant.single));
-    try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(graphs.graph_qwen4_int8_attn_gate_rot_quant.single));
     try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_attn_gate_mul_rot_bf16.single));
-    try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_attn_gate_mul_rot_f16.single));
     try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(graphs.graph_qwen4_int8_strided_attn_gate_quant.single));
     try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(graphs.graph_qwen4_int8_gdn_norm_gate_rot_bf16.single));
-    try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(graphs.graph_qwen4_int8_gdn_norm_gate_rot_f16.single));
     try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(graphs.graph_qwen4_int8_gdn_norm_gate_quant.single));
     try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_rms_norm_rot_bf16.single));
-    try std.testing.expectEqual(@as(u32, 3), comptime paramsSlot(graphs.graph_qwen4_int8_rms_norm_rot_f16.single));
     try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(graphs.graph_qwen4_int8_h256_rot_bf16.single));
     try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(graphs.graph_qwen4_int8_h256_rot_f16.single));
 }
@@ -524,7 +399,6 @@ const EPI1_CONTRACT: op_contract.OpContract(Epi1Arg, Route, Epi1Meta, Epi1Dims) 
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.qwen4_int8_gdn_norm_gate_rot_bf16_metal_fn,
-        fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_fn,
     } }),
     .dims = validateEpi1Dims,
 };
@@ -578,13 +452,7 @@ pub fn encodeGdnNormGateRot(
             .msl_source = fusion_gen.qwen4_int8_gdn_norm_gate_rot_bf16_metal_msl,
             .math_mode = fusion_gen.qwen4_int8_gdn_norm_gate_rot_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec),
-        .f16 => encodeEpi1Root(graphs.graph_qwen4_int8_gdn_norm_gate_rot_f16.single, .{
-            .fn_name_z = fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_fn,
-            .msl_source = fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_msl,
-            .math_mode = fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_math_mode,
-        }, dev, cache, enc, v, spec),
-        // Note: `ROT_T = f32` (`MLX_SERVE_QWEN4_XROT_F32=1`) is inactive in served configs and unsupported here.
-        .f32 => return error.InvalidDType,
+        .f16, .f32 => return error.InvalidDType,
     };
 }
 
@@ -735,7 +603,6 @@ const EPI9_CONTRACT: op_contract.OpContract(Epi9Arg, Route, Epi9Meta, Epi9Dims) 
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.qwen4_int8_rms_norm_rot_bf16_metal_fn,
-        fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_fn,
     } }),
     .dims = validateEpi9Dims,
 };
@@ -787,13 +654,7 @@ pub fn encodeRmsNormRot(
             .msl_source = fusion_gen.qwen4_int8_rms_norm_rot_bf16_metal_msl,
             .math_mode = fusion_gen.qwen4_int8_rms_norm_rot_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec),
-        .f16 => encodeEpi9Root(graphs.graph_qwen4_int8_rms_norm_rot_f16.single, .{
-            .fn_name_z = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_fn,
-            .msl_source = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_msl,
-            .math_mode = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_math_mode,
-        }, dev, cache, enc, v, spec),
-        // Note: `ROT_T = f32` (`MLX_SERVE_QWEN4_XROT_F32=1`) is inactive in served configs and unsupported here.
-        .f32 => return error.InvalidDType,
+        .f16, .f32 => return error.InvalidDType,
     };
 }
 

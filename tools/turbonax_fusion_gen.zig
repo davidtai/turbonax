@@ -11,7 +11,6 @@ const nax_bf16_graphs = @import("nax_bf16_graphs");
 const nax_int8_graphs = @import("nax_int8_graphs");
 const attn_graphs = @import("attn_graphs");
 const qwen4_graphs = @import("qwen4_graphs");
-const ds41_graphs = @import("ds41_graphs");
 
 const c = fusion.contract;
 const tree = fusion.tree;
@@ -166,6 +165,8 @@ fn emitOneGraph(
     defer allocator.free(kbody_raw);
     const kbody = if (gemv_tile != null) blk_kb: {
         const rid_local = root.id();
+        const kbody_min = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_ATTRS", "QS_METAL_MIN_ATTRS");
+        defer allocator.free(kbody_min);
         const needle = try std.fmt.allocPrint(
             allocator,
             "    ::qs_cores::NaxInt8GemvCore::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params QS_METAL_PASS_ATTRS);\n",
@@ -175,11 +176,11 @@ fn emitOneGraph(
         const repl = try std.fmt.allocPrint(
             allocator,
             "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxInt8GemvCore::template smem_bytes<::qs_gen__{s}__metal::Binding>()) __attribute__((aligned(16)));\n" ++
-                "    ::qs_cores::NaxInt8GemvCore::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_PASS_ATTRS);\n",
+                "    ::qs_cores::NaxInt8GemvCore::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);\n",
             .{ rid_local, rid_local },
         );
         defer allocator.free(repl);
-        break :blk_kb try std.mem.replaceOwned(u8, allocator, kbody_raw, needle, repl);
+        break :blk_kb try std.mem.replaceOwned(u8, allocator, kbody_min, needle, repl);
     } else try allocator.dupe(u8, kbody_raw);
     defer allocator.free(kbody);
 
@@ -385,23 +386,6 @@ pub fn main(init: std.process.Init) !void {
             null,
             null,
             entry.math_mode,
-        );
-    }
-
-    inline for (ds41_graphs.GRAPHS) |entry| {
-        try emitOneGraph(
-            allocator,
-            io,
-            cwd,
-            out_dir,
-            zw,
-            qs_kernel_h,
-            extra_luts,
-            units.items,
-            entry.graph.single,
-            null,
-            null,
-            "fast",
         );
     }
 

@@ -6,11 +6,12 @@
 //!      baseline at real decode/verify (`M=1, 4, 8, 12, 16, 32`) and prefill (`M=512`) shapes,
 //!      printing per-kernel `v1 (us)`, `v2 (us)`, `ratio (v1/v2)`, `mismatches`, `calls`, `status`,
 //!      and explicitly listing EVERY kernel with `ratio < 0.99x` (hard fail-closed gate: `>= 0.95x`).
-//!   2. Direct M=4, 8, 12, 16, 32 cost measurement of v2 exact `HcMixCore` (and full exact non-tile-split
+//!   2. Explicit served shapes for Row 2 (`nax_int8_gemv_i8_b256f_m4_bf16`) and ALL 5 newly-ported
+//!      served QSA kernels (`v1_qsa_served.metal` vs `turbonax_attn`) + `int8_row_quant`.
+//!   3. Direct M=4, 8, 12, 16, 32 cost measurement of v2 exact `HcMixCore` (and full exact non-tile-split
 //!      v2 HC read composition) against verbatim v1 small-M NAX HC read (`HC_MODE 25 + HC_MODE 24`).
-//!   3. Standalone v2 timing for hot Qwen4 graphs without a separate v1 baseline file (clearly labeled).
-//!   4. Complete 125-graph accounting: every non-hot graph listed with a 1-word reason (`DS41`,
-//!      `unused`, or `cold`), never counted as passed, ending with `timed N of 125`.
+//!   4. Complete 57-graph accounting (`14 + 21 + 9 + 13 = 57`) verifying ALL 28 served graphs are
+//!      covered and every paired gate passes with 0 mismatches and `>= 0.95x`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -18,7 +19,6 @@ const bf16 = @import("turbonax_nax_bf16");
 const int8 = @import("turbonax_nax_int8");
 const attn = @import("turbonax_attn");
 const qwen4 = @import("turbonax_qwen4");
-const ds41 = @import("turbonax_ds41");
 
 // Verbatim v1 Metal 4.0 reference shaders
 const V1_NAX_BF16_NT_SRC = @embedFile("v1_baselines/v1_nax_bf16_nt.metal");
@@ -26,15 +26,86 @@ const V1_W8A8_B256F_SRC = @embedFile("v1_baselines/v1_w8a8_b256f.metal");
 const V1_HINT8_GEMV_SRC = @embedFile("v1_baselines/v1_hint8_gemv.metal");
 const V1_QWEN4_SRC = @embedFile("v1_baselines/v1_qwen4_gdn_hc_ple.metal");
 const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
+const V1_QSA_SERVED_SRC = @embedFile("v1_baselines/v1_qsa_served.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
 const V1_MOE19_EPI01_SRC = @embedFile("v1_baselines/v1_hint4l_unpack_and_epi01.metal");
 const V1_EPI_1_3_4_9_SRC = @embedFile("v1_baselines/v1_epi_1_3_4_9.metal");
-const V1_LM_HEAD_ARGMAX_SRC = @embedFile("v1_baselines/v1_lm_head_argmax.metal");
 const V1_MOE_ROUTERS_SRC = @embedFile("v1_baselines/v1_moe_routers_and_pair_tiles.metal");
 const V1_DET_I32_QSA_K43_SRC = @embedFile("v1_baselines/v1_det_i32_and_qsa_k43.metal");
 const V1_HC_SMALLM_NAX_SRC = @embedFile("v1_baselines/v1_hc_smallm_nax.metal");
 const V1_ATTN_INT8_Q8_SRC = @embedFile("v1_baselines/v1_attn_int8_q8.metal");
+
+// Verbatim TurboNAX v1 `25b193e:src/w8a8/hint8_gemv.metal` (`HINT8_STEP == 1`) pure H256 rotation.
+const V1_STEP1_H256_ROT_SRC =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\static inline float v1_lm_splitmix_sign(size_t idx) {
+    \\    ulong z = ulong(idx) + 0x9E3779B97F4A7C15ul;
+    \\    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    \\    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    \\    z = z ^ (z >> 31);
+    \\    return (z & 1ul) != 0ul ? -1.0f : 1.0f;
+    \\}
+    \\struct V1H256RotParams { uint m_rows; uint k_dim; };
+    \\template <typename OT>
+    \\static inline void v1_step1_h256_rot_body(
+    \\    const device bfloat* x, device OT* x_rot, constant V1H256RotParams& p,
+    \\    uint3 tgid, uint sgi, uint lane
+    \\) {
+    \\    constexpr int NSG = 4; constexpr int H_BLK = 256; constexpr int RR = 8;
+    \\    const int M = int(p.m_rows); const int K = int(p.k_dim);
+    \\    const int nb = K / H_BLK;
+    \\    const int seg = int(tgid.x) * NSG + int(sgi);
+    \\    const int m = int(tgid.y);
+    \\    if (seg >= nb || m >= M) return;
+    \\    const size_t row = size_t(m) * size_t(K);
+    \\    const int k0 = seg * H_BLK + int(lane) * RR;
+    \\    float v[RR];
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; ++r) v[r] = float(x[row + size_t(k0 + r)]) * v1_lm_splitmix_sign(size_t(k0 + r));
+    \\#pragma clang loop unroll(full)
+    \\    for (int bit = 1; bit < H_BLK; bit <<= 1) {
+    \\        if (bit < RR) {
+    \\#pragma clang loop unroll(full)
+    \\            for (int r = 0; r < RR; ++r) {
+    \\                if ((r & bit) == 0) {
+    \\                    const float p0 = v[r]; const float q2 = v[r + bit];
+    \\                    v[r] = p0 + q2; v[r + bit] = p0 - q2;
+    \\                }
+    \\            }
+    \\        } else {
+    \\            const ushort lb = ushort(bit / RR);
+    \\#pragma clang loop unroll(full)
+    \\            for (int r = 0; r < RR; ++r) {
+    \\                const float o = simd_shuffle_xor(v[r], lb);
+    \\                v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
+    \\            }
+    \\        }
+    \\    }
+    \\    const float c = 0.0625f;
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; ++r) v[r] *= c;
+    \\#pragma clang loop unroll(full)
+    \\    for (int r = 0; r < RR; r += 2) {
+    \\        *(device vec<OT, 2>*)(x_rot + row + size_t(k0 + r)) = vec<OT, 2>(OT(v[r]), OT(v[r + 1]));
+    \\    }
+    \\}
+    \\kernel void v1_step1_h256_rot_bf16(
+    \\    const device bfloat* x [[buffer(0)]], device bfloat* x_rot [[buffer(1)]],
+    \\    constant V1H256RotParams& p [[buffer(2)]],
+    \\    uint3 tgid [[threadgroup_position_in_grid]],
+    \\    uint sgi [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) { v1_step1_h256_rot_body<bfloat>(x, x_rot, p, tgid, sgi, lane); }
+    \\kernel void v1_step1_h256_rot_f16(
+    \\    const device bfloat* x [[buffer(0)]], device half* x_rot [[buffer(1)]],
+    \\    constant V1H256RotParams& p [[buffer(2)]],
+    \\    uint3 tgid [[threadgroup_position_in_grid]],
+    \\    uint sgi [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) { v1_step1_h256_rot_body<half>(x, x_rot, p, tgid, sgi, lane); }
+;
 
 const ABBA_WARMUP: usize = 2;
 const ABBA_ROUNDS: usize = 3;
@@ -63,18 +134,45 @@ const StandaloneRow = struct {
     calls: usize,
 };
 
-const UntimedEntry = struct {
-    id: []const u8,
-    reason: []const u8, // 1 word: DS41, unused, or cold
+// Exact 28 served Qwen4 graphs (12 nax_int8 + 9 qwen4 + 7 attn = 28).
+// Every single one is executed and verified in the hot A/B/B/A gate.
+const SERVED_GRAPH_IDS = [_][]const u8{
+    // nax_int8 (12 served)
+    "nax_int8_gemv_i8_b256f_m1_bf16",
+    "nax_int8_gemv_i8_b256f_m4_bf16",
+    "nax_int8_gemm_i8_b256f_bf16",
+    "nax_int8_narrow_m16_bn64_bf16",
+    "nax_int8_moe_router_decode_bf16",
+    "nax_int8_moe_router_prefill_i8_bf16",
+    "nax_int8_hint4l_g16_m8_unpack_i8",
+    "nax_int8_moe_i8_b256f_bf16",
+    "nax_int8_moe_i8_b256f_scatter_det5",
+    "nax_int8_moe_det5_hash_build",
+    "nax_int8_moe_det5_finalize_shared_bf16",
+    "nax_int8_moe_det5_finalize_bf16",
+    // qwen4 (9 served)
+    "qwen4_int8_h256_rot_bf16",
+    "qwen4_int8_h256_rot_f16",
+    "qwen4_int8_attn_gate_mul_rot_bf16",
+    "qwen4_int8_strided_attn_gate_quant",
+    "qwen4_int8_gdn_norm_gate_quant",
+    "qwen4_int8_h256_rot_quant",
+    "qwen4_hc_mix",
+    "qwen4_ple_conv",
+    "qwen4_gdn_chunk_inplace",
+    // attn (7 served)
+    "int8_row_quant",
+    "qsa_score_int8",
+    "qsa_select_topk",
+    "qsa_score_decode_pooled_bf16",
+    "qsa_tree_decode_batch_bf16",
+    "qsa_gather_decode_partial_bf16",
+    "qsa_gather_decode_merge_bf16",
 };
 
-// Every single one of the 137 graphs is partitioned cleanly into TIMED_GRAPH_IDS (all paired
-// against verbatim 25b193e v1 with >= 0.95x and 0-ULP checks) vs UNTIMED_GRAPHS.
-const TIMED_GRAPH_IDS = [_][]const u8{
-    // nax_bf16 (10 hot Qwen4 graphs paired against verbatim 25b193e v1)
-    "nax_bf16_gemm_nt_bf16",
-    "nax_bf16_narrow_nt_bf16",
-    "nax_bf16_gemm_q4_g64_bf16",
+// All graphs timed in this file: all 28 served graphs + 15 undispatched qwen4-required hot graphs (43 of 57).
+const TIMED_GRAPH_IDS = SERVED_GRAPH_IDS ++ [_][]const u8{
+    // nax_bf16 (7 hot undispatched qwen4-required graphs paired vs verbatim v1)
     "nax_bf16_q4_g64_row_inv_bf16",
     "nax_bf16_q4_g64_row_inv_f16",
     "nax_bf16_q4_g64_row_inv_f32",
@@ -82,75 +180,34 @@ const TIMED_GRAPH_IDS = [_][]const u8{
     "nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16",
     "nax_bf16_sigtab_swiglu_bf16",
     "nax_bf16_sigtab_swiglu_joined_bf16",
-    // nax_int8 (41 hot Qwen4 hint8/shared graphs — incl. served DET_I32=5 + DET_I32=2 + compile-time BM LM-head!)
-    "nax_int8_gemm_i8_b256f_bf16",
-    "nax_int8_gemm_hint4l_g16_bf16",
-    "nax_int8_gemm_hint8_packed_bf16",
-    "nax_int8_narrow_m16_bn64_bf16",
-    "nax_int8_gemv_i8_b256f_m1_bf16",
-    "nax_int8_gemv_i8_b256f_m4_bf16",
-    "nax_int8_gemv_hint8_packed_m1_bf16",
-    "nax_int8_gemv_hint4l_g16_m1_bf16",
-    "nax_int8_moe_i8_b256f_bf16",
-    "nax_int8_moe_hint4l_g16_bf16",
-    "nax_int8_moe_i8_b256f_scatter_det_i32",
-    "nax_int8_moe_hint4l_g16_scatter_det_i32",
-    "nax_int8_moe_i8_b256f_scatter_det5",
-    "nax_int8_moe_hint4l_g16_scatter_det5",
-    "nax_int8_hint4l_g16_m8_unpack_i8",
-    "nax_int8_lm_head_hint8_block_argmax",
-    "nax_int8_lm_head_hint8_block_argmax_bm4",
-    "nax_int8_lm_head_hint8_block_argmax_bm8",
-    "nax_int8_lm_head_hint8_block_argmax_bm16",
-    "nax_int8_lm_head_hint8_block_argmax_f16",
-    "nax_int8_lm_head_hint8_block_argmax_f16_bm4",
-    "nax_int8_lm_head_hint8_block_argmax_f16_bm8",
-    "nax_int8_lm_head_hint8_block_argmax_f16_bm16",
-    "nax_int8_lm_head_q4_g64_block_argmax",
-    "nax_int8_lm_head_q4_g64_block_argmax_bm4",
-    "nax_int8_lm_head_q4_g64_block_argmax_bm8",
-    "nax_int8_lm_head_q4_g64_block_argmax_bm16",
-    "nax_int8_lm_head_q4_g64_block_argmax_f16",
-    "nax_int8_lm_head_q4_g64_block_argmax_f16_bm4",
-    "nax_int8_lm_head_q4_g64_block_argmax_f16_bm8",
-    "nax_int8_lm_head_q4_g64_block_argmax_f16_bm16",
-    "nax_int8_block_argmax_reduce_pmass",
-    "nax_int8_moe_router_decode_bf16",
+    // nax_int8 (6 undispatched qwen4-required graphs)
     "nax_int8_moe_router_decode_f32",
-    "nax_int8_moe_router_prefill_i8_bf16",
-    "nax_int8_moe_pair_tiles",
     "nax_int8_moe_det_i32_finalize_bf16",
     "nax_int8_moe_det_i32_finalize_shared_bf16",
-    "nax_int8_moe_det5_hash_build",
-    "nax_int8_moe_det5_finalize_bf16",
-    "nax_int8_moe_det5_finalize_shared_bf16",
-    // qwen4 (all 17 graphs — 100% hot!)
-    "qwen4_gdn_chunk_inplace",
-    "qwen4_hc_mix",
-    "qwen4_ple_conv",
-    "qwen4_bf16_rms_norm_residual",
-    "qwen4_bf16_gdn_norm_gate",
-    "qwen4_int8_h256_rot_quant",
-    "qwen4_int8_attn_gate_rot_quant",
-    "qwen4_int8_attn_gate_mul_rot_bf16",
-    "qwen4_int8_attn_gate_mul_rot_f16",
-    "qwen4_int8_attn_gate_mul_rot_f32",
-    "qwen4_int8_strided_attn_gate_quant",
+    "nax_int8_moe_i8_b256f_scatter_det_i32",
+    "nax_int8_moe_hint4l_g16_scatter_det_i32",
+    "nax_int8_moe_hint4l_g16_scatter_det5",
+    // qwen4 (2 undispatched qwen4-required graphs)
     "qwen4_int8_gdn_norm_gate_rot_bf16",
-    "qwen4_int8_gdn_norm_gate_rot_f16",
-    "qwen4_int8_gdn_norm_gate_quant",
     "qwen4_int8_rms_norm_rot_bf16",
-    "qwen4_int8_rms_norm_rot_f16",
-    "qwen4_int8_h256_rot_bf16",
-    "qwen4_int8_h256_rot_f16",
-    // attn (6 hot Qwen4 QSA + INT8 prefill graphs paired against verbatim 25b193e v1)
-    "qsa_score_bf16",
-    "qsa_select_topk",
-    "qsa_score_decode_pooled_bf16",
-    "nax_prefill_int8_dk256_wn2",
-    "nax_attn_q8_quant",
-    "int8_row_quant",
 };
+
+fn isServedId(id: []const u8) bool {
+    for (SERVED_GRAPH_IDS) |sid| {
+        if (std.mem.eql(u8, sid, id)) return true;
+    }
+    return false;
+}
+
+fn markServed(covered: *[SERVED_GRAPH_IDS.len]bool, id: []const u8) void {
+    for (SERVED_GRAPH_IDS, 0..) |sid, idx| {
+        if (std.mem.eql(u8, sid, id)) {
+            covered[idx] = true;
+            return;
+        }
+    }
+    unreachable;
+}
 
 fn isTimedId(id: []const u8) bool {
     for (TIMED_GRAPH_IDS) |tid| {
@@ -159,27 +216,21 @@ fn isTimedId(id: []const u8) bool {
     return false;
 }
 
-fn untimedReason(group_name: []const u8, id: []const u8) []const u8 {
-    if (std.mem.eql(u8, group_name, "ds41")) return "DS41";
-    if (std.mem.indexOf(u8, id, "splitk") != null or
-        std.mem.indexOf(u8, id, "reduce") != null or
-        std.mem.indexOf(u8, id, "qsa_gather") != null or
-        std.mem.indexOf(u8, id, "qsa_tree") != null or
-        std.mem.indexOf(u8, id, "nax_prefill_int8") != null or
-        std.mem.indexOf(u8, id, "q8_quant") != null or
-        std.mem.indexOf(u8, id, "qsa_score_int8") != null or
-        std.mem.indexOf(u8, id, "int8_row_quant") != null)
-    {
-        return "cold";
-    }
-    return "unused";
+fn untimedReason(id: []const u8) []const u8 {
+    if (isServedId(id)) return "SERVED_MISSING";
+    return "undispatched";
 }
 
 comptime {
     @setEvalBranchQuota(200_000);
-    // Verify every TIMED_GRAPH_IDS entry exists in the 142-graph catalog and has no duplicates!
-    const total = bf16.graphs.GRAPHS.len + int8.graphs.GRAPHS.len + attn.graphs.GRAPHS.len + qwen4.graphs.GRAPHS.len + ds41.graphs.GRAPHS.len;
-    if (total != 142) @compileError("expected 142 total graphs across 5 groups");
+    // Exact 57-graph catalog: 14 (nax_bf16) + 21 (nax_int8) + 9 (attn) + 13 (qwen4) = 57.
+    if (bf16.graphs.GRAPHS.len != 14) @compileError("expected 14 nax_bf16 graphs");
+    if (int8.graphs.GRAPHS.len != 21) @compileError("expected 21 nax_int8 graphs");
+    if (attn.graphs.GRAPHS.len != 9) @compileError("expected 9 attn graphs");
+    if (qwen4.graphs.GRAPHS.len != 13) @compileError("expected 13 qwen4 graphs");
+    const total = bf16.graphs.GRAPHS.len + int8.graphs.GRAPHS.len + attn.graphs.GRAPHS.len + qwen4.graphs.GRAPHS.len;
+    if (total != 57) @compileError("expected 57 total graphs across 4 groups");
+    if (SERVED_GRAPH_IDS.len != 28) @compileError("expected exactly 28 served graphs");
     for (TIMED_GRAPH_IDS, 0..) |tid, i| {
         for (TIMED_GRAPH_IDS[i + 1 ..]) |other| {
             if (std.mem.eql(u8, tid, other)) @compileError("duplicate TIMED_GRAPH_IDS entry: " ++ tid);
@@ -189,8 +240,7 @@ comptime {
         for (int8.graphs.GRAPHS) |e| if (std.mem.eql(u8, e.graph.single.id(), tid)) { found = true; };
         for (attn.graphs.GRAPHS) |e| if (std.mem.eql(u8, e.graph.single.id(), tid)) { found = true; };
         for (qwen4.graphs.GRAPHS) |e| if (std.mem.eql(u8, e.graph.single.id(), tid)) { found = true; };
-        for (ds41.graphs.GRAPHS) |e| if (std.mem.eql(u8, e.graph.single.id(), tid)) { found = true; };
-        if (!found) @compileError("TIMED_GRAPH_IDS entry not found in catalog: " ++ tid);
+        if (!found) @compileError("TIMED_GRAPH_IDS entry not found in 57-graph catalog: " ++ tid);
     }
 }
 
@@ -381,7 +431,7 @@ fn requireNaxDevice(ctx: *qs.Context) bool {
     return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();
 }
 
-test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 125-graph accounting" {
+test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 57-graph accounting" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
@@ -398,6 +448,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     defer hc_cost_rows.deinit(std.testing.allocator);
     var standalone_rows: std.ArrayList(StandaloneRow) = .empty;
     defer standalone_rows.deinit(std.testing.allocator);
+    var served_covered: [SERVED_GRAPH_IDS.len]bool = @splat(false);
     var err_count: usize = 0;
 
     const MIN_RATIO: f64 = 0.95;
@@ -751,243 +802,25 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             }
         };
         if (runPairedOrLog("nax_int8 hint4l_g16_m8_unpack (MOE-19, 256x2048)", A{ .c = &ctx, .pso = pso_u, .wp = wp, .ms = ms, .y = y1 }, B{ .c = &ctx, .wp = wp, .ms = ms, .y = y2 }, &err_count)) |res| {
+            markServed(&served_covered, "nax_int8_hint4l_g16_m8_unpack_i8");
             try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 hint4l_g16_m8_unpack (MOE-19, 256x2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffI8(y1.hostSlice(i8).?, y2.hostSlice(i8).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
         }
     }
 
-    // C2) Wave-31B GEMV M=1 and M=4 (4096x4096)
+    // C2) Wave-31B GEMV M=1 + Row 2 M=4 explicit served shapes (2048/4096/12288 x 2048 + 4096x4096)
+    //     + Dense INT8 B256F GEMM (M=512, 4096x2048)
     {
-        const V1GemmP = extern struct { m: u32, n: u32, k: u32 };
-        const pso_g1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_hint8_gemv_m1", .msl_source = V1_HINT8_GEMV_SRC, .math_mode = .fast });
-        const pso_g4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_hint8_gemv_m4", .msl_source = V1_HINT8_GEMV_SRC, .math_mode = .fast });
-        const N: u32 = 4096;
-        const K: u32 = 4096;
-        const NB: u32 = K / 256;
-        for ([_]struct { m: u32, pso: qs.Pipeline, label: []const u8 }{
-            .{ .m = 1, .pso = pso_g1, .label = "nax_int8 gemv_i8_b256f_m1 (M=1, 4096x4096)" },
-            .{ .m = 4, .pso = pso_g4, .label = "nax_int8 gemv_i8_b256f_m4 (M=4, 4096x4096)" },
-        }) |sp| {
-            try arena.reset();
-            const x = try arena.allocTensor(&.{ @intCast(sp.m), K }, .bfloat16);
-            const wq = try arena.allocTensor(&.{ N, K }, .int8);
-            const ws = try arena.allocTensor(&.{ NB, N }, .float32);
-            const y1 = try arena.allocTensor(&.{ @intCast(sp.m), N }, .bfloat16);
-            const y2 = try arena.allocTensor(&.{ @intCast(sp.m), N }, .bfloat16);
-            fillBf16(x.hostSlice(u16).?, 0x6100 + sp.m, 0.35);
-            fillI8(wq.hostSlice(i8).?, 0x6200 + sp.m);
-            fillPosF32(ws.hostSlice(f32).?, 0x6300 + sp.m, 0.004, 0.015);
-            const A = struct {
-                c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor, m: u32,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    const p = V1GemmP{ .m = self.m, .n = N, .k = K };
-                    enc.setPipeline(self.pso);
-                    try enc.setTensorReadOnly(self.x, 0);
-                    try enc.setTensorReadOnly(self.wq, 1);
-                    try enc.setTensorReadOnly(self.ws, 2);
-                    try enc.setTensor(self.y, 3);
-                    try enc.setValue(V1GemmP, &p, 4);
-                    try enc.dispatchThreadgroups(.{ ceilDiv(N, 8), 1, 1 }, .{ 32, 4, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            const B = struct {
-                c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    _ = try int8.dispatch.encodeGemv(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .none, self.y);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            if (runPairedOrLog(sp.label, A{ .c = &ctx, .pso = sp.pso, .x = x, .wq = wq, .ws = ws, .y = y1, .m = sp.m }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .y = y2 }, &err_count)) |res| {
-                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = sp.label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-            }
-        }
+        try runRow2GemvAndDenseInt8Gates(&ctx, &arena, label_alloc, &rows, &served_covered, &err_count, MIN_RATIO);
     }
 
-    // C3) LM-Head Block Argmax (HINT8 M=1,4,8,16 + Q4-G64 M=16, verbatim compile-time BM) + BlockArgmaxReducePmass (V=16384, K=2048)
-    {
-        const V1S6P = extern struct { m: u32, vocab: u32, k: u32, n_tot: u32, num_tgs: u32, has_mask: u32, sc: u32, isc: u32 };
-        const V1S10P = V1S6P;
-        const V1S7P = extern struct { m: u32, num_tgs: u32, shards: u32, vocab: u32 };
-        const pso_s6_bm1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s6_bm4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s6_bm8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s6_bm16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s10 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const pso_s7 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step7_reduce_pmass", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-
-        const V: u32 = 16384;
-        const K: u32 = 2048;
-        const NB: u32 = K / 256;
-        const NTG_H8: u32 = (V + 15) / 16;
-        const NTG_Q4: u32 = (V + 31) / 32;
-        const SHARDS: u32 = 16;
-
-        for ([_]struct { m: u32, pso: qs.Pipeline }{
-            .{ .m = 1, .pso = pso_s6_bm1 },
-            .{ .m = 4, .pso = pso_s6_bm4 },
-            .{ .m = 8, .pso = pso_s6_bm8 },
-            .{ .m = 16, .pso = pso_s6_bm16 },
-        }) |spec| {
-            const M = spec.m;
-            const pso_s6 = spec.pso;
-            try arena.reset();
-            const x = try arena.allocTensor(&.{ @intCast(M), K }, .bfloat16);
-            const wq = try arena.allocTensor(&.{ V, K }, .int8);
-            const ws = try arena.allocTensor(&.{ NB, V }, .float32);
-            const mask = try arena.allocTensor(&.{1}, .uint8);
-            const v1 = try arena.allocTensor(&.{ @intCast(M), NTG_H8 }, .float32);
-            const idx1 = try arena.allocTensor(&.{ @intCast(M), NTG_H8 }, .int32);
-            const v2 = try arena.allocTensor(&.{ @intCast(M), NTG_H8 }, .float32);
-            const idx2 = try arena.allocTensor(&.{ @intCast(M), NTG_H8 }, .int32);
-            fillBf16(x.hostSlice(u16).?, 0x7100 + M, 0.5);
-            fillI8(wq.hostSlice(i8).?, 0x7200 + M);
-            fillPosF32(ws.hostSlice(f32).?, 0x7300 + M, 0.004, 0.015);
-            mask.hostSlice(u8).?[0] = 0;
-
-            const A = struct {
-                c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, m: u32,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    const p = V1S6P{ .m = self.m, .vocab = V, .k = K, .n_tot = V, .num_tgs = NTG_H8, .has_mask = 0, .sc = 0, .isc = 0 };
-                    enc.setPipeline(self.pso);
-                    try enc.setTensorReadOnly(self.x, 0);
-                    try enc.setTensorReadOnly(self.wq, 1);
-                    try enc.setTensorReadOnly(self.ws, 2);
-                    try enc.setTensorReadOnly(self.mk, 3);
-                    try enc.setTensor(self.ov, 4);
-                    try enc.setTensor(self.oi, 5);
-                    try enc.setValue(V1S6P, &p, 6);
-                    try enc.dispatchThreadgroups(.{ NTG_H8, 1, 1 }, .{ 256, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            const B = struct {
-                c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    _ = try int8.lm_head_argmax.encodeLmHeadHint8BlockArgmax(self.c.dev, &self.c.pipelines, &enc, .{
-                        .x_rot = self.x, .wq = self.wq, .ws = self.ws, .mask = self.mk, .out_v = self.ov, .out_i = self.oi, .vocab = V,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            const label = try std.fmt.allocPrint(label_alloc, "nax_int8 lm_head_hint8_argmax (M={d}, V=16384)", .{M});
-            if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_s6, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = idx1, .m = M }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = idx2 }, &err_count)) |res| {
-                const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(idx1.hostSlice(i32).?, idx2.hostSlice(i32).?);
-                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-            }
-
-            if (M == 16) {
-                const pm1 = try arena.allocTensor(&.{ 16, SHARDS, 4 }, .float32);
-                const pm2 = try arena.allocTensor(&.{ 16, SHARDS, 4 }, .float32);
-                const AR = struct {
-                    c: *qs.Context, pso: qs.Pipeline, ov: qs.Tensor, oi: qs.Tensor, pm: qs.Tensor,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        const p = V1S7P{ .m = 16, .num_tgs = NTG_H8, .shards = SHARDS, .vocab = V };
-                        enc.setPipeline(self.pso);
-                        try enc.setTensorReadOnly(self.ov, 0);
-                        try enc.setTensorReadOnly(self.oi, 1);
-                        try enc.setTensor(self.pm, 2);
-                        try enc.setValue(V1S7P, &p, 3);
-                        try enc.dispatchThreadgroups(.{ SHARDS, 16, 1 }, .{ 256, 1, 1 });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                const BR = struct {
-                    c: *qs.Context, ov: qs.Tensor, oi: qs.Tensor, pm: qs.Tensor,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        _ = try int8.lm_head_argmax.encodeBlockArgmaxReducePmass(self.c.dev, &self.c.pipelines, &enc, .{
-                            .out_v = self.ov, .out_i = self.oi, .pmass = self.pm, .vocab = V,
-                        });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                if (runPairedOrLog("nax_int8 block_argmax_reduce_pmass (M=16, T=1024)", AR{ .c = &ctx, .pso = pso_s7, .ov = v1, .oi = idx1, .pm = pm1 }, BR{ .c = &ctx, .ov = v1, .oi = idx1, .pm = pm2 }, &err_count)) |rr| {
-                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 block_argmax_reduce_pmass (M=16, T=1024)", .v1_us = rr.arm_a_us, .v2_us = rr.arm_b_us, .ratio = rr.ratio, .mismatches = diffF32(pm1.hostSlice(f32).?, pm2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-                }
-            }
-        }
-
-        // Q4-G64 LM-head argmax (M=16, V=16384)
-        {
-            try arena.reset();
-            const M: u32 = 16;
-            const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-            const wq = try arena.allocTensor(&.{ V, K / 2 }, .uint8);
-            const ws = try arena.allocTensor(&.{ V, K / 64 }, .float16);
-            const mask = try arena.allocTensor(&.{1}, .uint8);
-            const v1 = try arena.allocTensor(&.{ M, NTG_Q4 }, .float32);
-            const qidx1 = try arena.allocTensor(&.{ M, NTG_Q4 }, .int32);
-            const v2 = try arena.allocTensor(&.{ M, NTG_Q4 }, .float32);
-            const qidx2 = try arena.allocTensor(&.{ M, NTG_Q4 }, .int32);
-            fillBf16(x.hostSlice(u16).?, 0x7401, 0.5);
-            @memset(wq.hostSlice(u8).?, 0x5A);
-            @memset(ws.hostSlice(u16).?, 0x2C00); // ~0.0625 f16
-            mask.hostSlice(u8).?[0] = 0;
-
-            const A = struct {
-                c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    const p = V1S10P{ .m = M, .vocab = V, .k = K, .n_tot = V, .num_tgs = NTG_Q4, .has_mask = 0, .sc = 0, .isc = 0 };
-                    enc.setPipeline(self.pso);
-                    try enc.setTensorReadOnly(self.x, 0);
-                    try enc.setTensorReadOnly(self.wq, 1);
-                    try enc.setTensorReadOnly(self.ws, 2);
-                    try enc.setTensorReadOnly(self.mk, 3);
-                    try enc.setTensor(self.ov, 4);
-                    try enc.setTensor(self.oi, 5);
-                    try enc.setValue(V1S10P, &p, 6);
-                    try enc.dispatchThreadgroups(.{ NTG_Q4, 1, 1 }, .{ 256, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            const B = struct {
-                c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    _ = try int8.lm_head_argmax.encodeLmHeadQ4G64BlockArgmax(self.c.dev, &self.c.pipelines, &enc, .{
-                        .x_rot = self.x, .wq_q4 = self.wq, .ws_q4 = self.ws, .mask = self.mk, .out_v = self.ov, .out_i = self.oi, .vocab = V,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            if (runPairedOrLog("nax_int8 lm_head_q4_g64_argmax (M=16, V=16384)", A{ .c = &ctx, .pso = pso_s10, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = qidx1 }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = qidx2 }, &err_count)) |res| {
-                const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(qidx1.hostSlice(i32).?, qidx2.hostSlice(i32).?);
-                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 lm_head_q4_g64_argmax (M=16, V=16384)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-            }
-        }
-    }
-
-    // C4) MoE Routers MODE 27 (M=1,4,8,12,16 bf16 + M=16 f32), MODE 35 (M=512), PairTiles MODE 28,
-    //     DET_I32=2 Finalize (M=32, 512), AND Served DET_I32=5 HashBuild + Finalize (M=32, 512)
+    // C4) MoE Routers MODE 27 (M=1,4,8,12,16 bf16 + M=16 f32), MODE 35 (M=512),
+    //     DET_I32=2 Finalize (M=32, 512), AND Served DET_I32=5 HashBuild + Finalize (M=512)
     {
         const V1Mode35P = extern struct { m: u32 };
         const V1DetP = extern struct { m: u32, k: u32 };
         const pso_m27_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
         const pso_m27_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode27_router_decode_f32", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
         const pso_m35 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode35_router_prefill_i8_bf16", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
-        const pso_m28 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_mode28_pair_tiles", .msl_source = V1_MOE_ROUTERS_SRC, .math_mode = .mlx_safe });
         const pso_dp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_det_i32_finalize_plain", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
         const pso_ds = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_det_i32_finalize_shared", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
         const pso_d5b = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_det5_hash_build", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
@@ -1044,6 +877,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             };
             const label = try std.fmt.allocPrint(label_alloc, "nax_int8 moe_router_decode_bf16 (M={d}, E=256)", .{M});
             if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_m27_bf, .x = x, .wr = wr, .wsg = wsg, .i = ridx1, .s = s1, .g = g1, .m = M }, B{ .c = &ctx, .x = x, .wr = wr, .wsg = wsg, .i = ridx2, .s = s2, .g = g2 }, &err_count)) |res| {
+                markServed(&served_covered, "nax_int8_moe_router_decode_bf16");
                 const bad = diffU32(ridx1.hostSlice(u32).?, ridx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
@@ -1115,58 +949,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("nax_int8 moe_router_prefill_i8 (M=512, E=256)", A{ .c = &ctx, .pso = pso_m35, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx1, .s = s1, .g = g1 }, B{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx2, .s = s2, .g = g2 }, &err_count)) |res| {
+                markServed(&served_covered, "nax_int8_moe_router_prefill_i8_bf16");
                 const bad = diffU32(p_idx1.hostSlice(u32).?, p_idx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_router_prefill_i8 (M=512, E=256)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-            }
-        }
-
-        // MODE 28 PairTiles (tc=4096)
-        {
-            try arena.reset();
-            const TC: u32 = 4096;
-            const tiles = try arena.allocTensor(&.{ TC, 4 }, .uint32);
-            const tc_t = try arena.allocTensor(&.{1}, .uint32);
-            const pt1 = try arena.allocTensor(&.{ TC, 4 }, .uint32);
-            const pc1 = try arena.allocTensor(&.{1}, .uint32);
-            const pt2 = try arena.allocTensor(&.{ TC, 4 }, .uint32);
-            const pc2 = try arena.allocTensor(&.{1}, .uint32);
-            tc_t.hostSlice(u32).?[0] = TC;
-            const ts = tiles.hostSlice(u32).?;
-            for (0..TC) |idx| {
-                ts[idx * 4 + 0] = @intCast(idx * 64);
-                ts[idx * 4 + 1] = @intCast(idx / 3);
-                ts[idx * 4 + 2] = 64;
-                ts[idx * 4 + 3] = 0;
-            }
-            const A = struct {
-                c: *qs.Context, pso: qs.Pipeline, t: qs.Tensor, tc: qs.Tensor, pt: qs.Tensor, pc: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    enc.setPipeline(self.pso);
-                    try enc.setTensorReadOnly(self.t, 0);
-                    try enc.setTensorReadOnly(self.tc, 1);
-                    try enc.setTensor(self.pt, 2);
-                    try enc.setTensor(self.pc, 3);
-                    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            const B = struct {
-                c: *qs.Context, t: qs.Tensor, tc: qs.Tensor, pt: qs.Tensor, pc: qs.Tensor,
-                pub fn run(self: @This()) !f64 {
-                    var cb = try self.c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    _ = try int8.moe_router.encodeMoePairTiles(self.c.dev, &self.c.pipelines, &enc, .{ .tiles = self.t, .tcount = self.tc, .ptiles = self.pt, .ptcount = self.pc });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                }
-            };
-            if (runPairedOrLog("nax_int8 moe_pair_tiles (MODE 28, tc=4096)", A{ .c = &ctx, .pso = pso_m28, .t = tiles, .tc = tc_t, .pt = pt1, .pc = pc1 }, B{ .c = &ctx, .t = tiles, .tc = tc_t, .pt = pt2, .pc = pc2 }, &err_count)) |res| {
-                const cnt = pc1.hostSlice(u32).?[0];
-                const bad = @as(usize, if (cnt != pc2.hostSlice(u32).?[0]) 1 else 0) + diffU32(pt1.hostSlice(u32).?[0 .. cnt * 4], pt2.hostSlice(u32).?[0 .. cnt * 4]);
-                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_pair_tiles (MODE 28, tc=4096)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
         }
 
@@ -1337,6 +1122,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("nax_int8 moe_det5_hash_build (cnt=4096)", AB{ .c = &ctx, .pso = pso_d5b, .oi = oi, .ov = ov, .oc = oc, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1 }, BB{ .c = &ctx, .oi = oi, .ov = ov, .oc = oc, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2 }, &err_count)) |rb| {
+                markServed(&served_covered, "nax_int8_moe_det5_hash_build");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_hash_build (cnt=4096)", .v1_us = rb.arm_a_us, .v2_us = rb.arm_b_us, .ratio = rb.ratio, .mismatches = diffU32(bl1.hostSlice(u32).?, bl2.hostSlice(u32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
 
@@ -1372,6 +1158,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     }
                 };
                 if (runPairedOrLog("nax_int8 moe_det5_finalize_plain (M=512, K=2048)", AP{ .c = &ctx, .pso = pso_d5p, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .y = y1 }, BP{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .y = y2 }, &err_count)) |rp| {
+                    markServed(&served_covered, "nax_int8_moe_det5_finalize_bf16");
                     try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_plain (M=512, K=2048)", .v1_us = rp.arm_a_us, .v2_us = rp.arm_b_us, .ratio = rp.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
                 }
             }
@@ -1410,6 +1197,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     }
                 };
                 if (runPairedOrLog("nax_int8 moe_det5_finalize_shared (M=512, K=2048)", AS{ .c = &ctx, .pso = pso_d5s, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .sh = sh, .gt = gt, .y = y1 }, BS{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .sh = sh, .gt = gt, .y = y2 }, &err_count)) |rs| {
+                    markServed(&served_covered, "nax_int8_moe_det5_finalize_shared_bf16");
                     try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_shared (M=512, K=2048)", .v1_us = rs.arm_a_us, .v2_us = rs.arm_b_us, .ratio = rs.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
                 }
             }
@@ -1417,7 +1205,8 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     }
 
     // ------------------------------------------------------------------------
-    // D. qwen4 Fwht256BlockCore epilogues (EPI-01, EPI=1/3/4/9, h256_rot) + GdnChunk + QSA K43
+    // D. qwen4 Fwht256BlockCore epilogues (EPI-01, EPI=1/3/4/9, h256_rot bf16+f16)
+    //    + GdnChunk + HcMix + PleConv + QSA K43
     // ------------------------------------------------------------------------
     {
         const V1E1P = extern struct { hv: u32, m: u32, z_s: u32, z_o: u32, eps_bits: u32 };
@@ -1430,7 +1219,8 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
         const pso_e3 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi3_gdn_norm_gate_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi4_attn_gate_mul_quant", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
         const pso_e9_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_epi9_rms_norm_rot_bf16", .msl_source = V1_EPI_1_3_4_9_SRC, .math_mode = .mlx_safe });
-        const pso_h2_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_bf16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
+        const pso_h2_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_bf16", .msl_source = V1_STEP1_H256_ROT_SRC, .math_mode = .mlx_safe });
+        const pso_h2_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step1_h256_rot_f16", .msl_source = V1_STEP1_H256_ROT_SRC, .math_mode = .mlx_safe });
         const pso_k43 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_k43_score_decode_pooled", .msl_source = V1_DET_I32_QSA_K43_SRC, .math_mode = .mlx_safe });
 
         // EPI=1 GDN norm-gate-rot (M=16, HV=32) & EPI=3 GDN norm-gate-quant (M=512, HV=32)
@@ -1526,6 +1316,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("qwen4 epi3_gdn_norm_gate_quant (M=512, HV=32)", A3{ .c = &ctx, .pso = pso_e3, .y = y3, .z = z3, .nw = nw3, .qo = q1, .so = s1 }, B3{ .c = &ctx, .y = y3, .z = z3, .nw = nw3, .qo = q2, .so = s2 }, &err_count)) |r3| {
+                markServed(&served_covered, "qwen4_int8_gdn_norm_gate_quant");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi3_gdn_norm_gate_quant (M=512, HV=32)", .v1_us = r3.arm_a_us, .v2_us = r3.arm_b_us, .ratio = r3.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
         }
@@ -1571,6 +1362,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("qwen4 epi01_attn_gate_mul_rot_bf16 (M=16, H=16)", A{ .c = &ctx, .pso = pso_e01_bf, .a = attn_t, .qg = qgate, .o = o1 }, B{ .c = &ctx, .a = attn_t, .qg = qgate, .o = o2 }, &err_count)) |r01| {
+                markServed(&served_covered, "qwen4_int8_attn_gate_mul_rot_bf16");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi01_attn_gate_mul_rot_bf16 (M=16, H=16)", .v1_us = r01.arm_a_us, .v2_us = r01.arm_b_us, .ratio = r01.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
 
@@ -1615,11 +1407,12 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("qwen4 epi4_strided_attn_gate_quant (M=512, H=16)", A4{ .c = &ctx, .pso = pso_e4, .a = a4, .qg = qg4, .qo = q1, .so = s1 }, B4{ .c = &ctx, .a = a4, .qg = qg4, .qo = q2, .so = s2 }, &err_count)) |r4| {
+                markServed(&served_covered, "qwen4_int8_strided_attn_gate_quant");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi4_strided_attn_gate_quant (M=512, H=16)", .v1_us = r4.arm_a_us, .v2_us = r4.arm_b_us, .ratio = r4.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
         }
 
-        // EPI=9 rms_norm_rot_bf16 (M=16, D=2048) & h256_rot_bf16 (M=16, K=2048)
+        // EPI=9 rms_norm_rot_bf16 (M=16, D=2048) & h256_rot_{bf16,f16} (M=16, K=2048)
         {
             try arena.reset();
             const M: u32 = 16;
@@ -1629,6 +1422,8 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             const nw = try arena.allocTensor(&.{D}, .bfloat16);
             const o1 = try arena.allocTensor(&.{ M, D }, .bfloat16);
             const o2 = try arena.allocTensor(&.{ M, D }, .bfloat16);
+            const o1_f16 = try arena.allocTensor(&.{ M, D }, .float16);
+            const o2_f16 = try arena.allocTensor(&.{ M, D }, .float16);
             fillBf16(x.hostSlice(u16).?, 0x9301, 0.8);
             fillBf16(nw.hostSlice(u16).?, 0x9302, 1.0);
             const A9 = struct {
@@ -1687,7 +1482,216 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runPairedOrLog("qwen4 h256_rot_bf16 (M=16, K=2048)", AH{ .c = &ctx, .pso = pso_h2_bf, .x = x, .o = o1 }, BH{ .c = &ctx, .x = x, .o = o2 }, &err_count)) |rh| {
+                markServed(&served_covered, "qwen4_int8_h256_rot_bf16");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 h256_rot_bf16 (M=16, K=2048)", .v1_us = rh.arm_a_us, .v2_us = rh.arm_b_us, .ratio = rh.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
+            if (runPairedOrLog("qwen4 h256_rot_f16 (M=16, K=2048)", AH{ .c = &ctx, .pso = pso_h2_f16, .x = x, .o = o1_f16 }, BH{ .c = &ctx, .x = x, .o = o2_f16 }, &err_count)) |rhf| {
+                markServed(&served_covered, "qwen4_int8_h256_rot_f16");
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 h256_rot_f16 (M=16, K=2048)", .v1_us = rhf.arm_a_us, .v2_us = rhf.arm_b_us, .ratio = rhf.ratio, .mismatches = diffU16(o1_f16.hostSlice(u16).?, o2_f16.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
+        }
+
+        // Served qwen4 GdnChunkInplace, HcMix, PleConv paired vs verbatim V1_QWEN4_SRC
+        {
+            const V1GdnP = extern struct { b_cnt: u32, seq_len: u32, hk: u32, hv: u32, dk: u32, dv: u32 };
+            const V1HcP = extern struct { m_rows: u32, hc: u32, hidden: u32, eps: f32 };
+            const V1PleP = extern struct { b_cnt: u32, seq_len: u32, c_tot: u32, k_size: u32, dilation: u32, has_prev: u32 };
+            const pso_gdn = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qwen4_gdn_chunk", .msl_source = V1_QWEN4_SRC, .math_mode = .fast });
+            const pso_hc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qwen4_hc_mix", .msl_source = V1_QWEN4_SRC, .math_mode = .fast });
+            const pso_ple = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qwen4_ple_conv", .msl_source = V1_QWEN4_SRC, .math_mode = .fast });
+
+            // GdnChunkInplace (B=1, S=16, HK=16, HV=32, DK=128, DV=128)
+            {
+                try arena.reset();
+                const B_G: u32 = 1;
+                const S_G: u32 = 16;
+                const HK_G: u32 = 16;
+                const HV_G: u32 = 32;
+                const DK_G: u32 = 128;
+                const DV_G: u32 = 128;
+                const q_g = try arena.allocTensor(&.{ B_G, S_G, HK_G, DK_G }, .bfloat16);
+                const k_g = try arena.allocTensor(&.{ B_G, S_G, HK_G, DK_G }, .bfloat16);
+                const v_g = try arena.allocTensor(&.{ B_G, S_G, HV_G, DV_G }, .bfloat16);
+                const g_g = try arena.allocTensor(&.{ B_G, S_G, HV_G }, .float32);
+                const b_g = try arena.allocTensor(&.{ B_G, S_G, HV_G }, .float32);
+                const st_init = try arena.allocTensor(&.{ B_G, HV_G, DK_G, DV_G }, .float32);
+                const st1 = try arena.allocTensor(&.{ B_G, HV_G, DK_G, DV_G }, .float32);
+                const st2 = try arena.allocTensor(&.{ B_G, HV_G, DK_G, DV_G }, .float32);
+                const y1 = try arena.allocTensor(&.{ B_G, S_G, HV_G, DV_G }, .bfloat16);
+                const y2 = try arena.allocTensor(&.{ B_G, S_G, HV_G, DV_G }, .bfloat16);
+                fillBf16(q_g.hostSlice(u16).?, 0x9401, 0.35);
+                fillBf16(k_g.hostSlice(u16).?, 0x9402, 0.35);
+                fillBf16(v_g.hostSlice(u16).?, 0x9403, 0.35);
+                fillPosF32(g_g.hostSlice(f32).?, 0x9404, -0.5, -0.05);
+                fillPosF32(b_g.hostSlice(f32).?, 0x9405, 0.05, 0.4);
+                fillF32(st_init.hostSlice(f32).?, 0x9406, 0.2);
+                @memcpy(st1.hostSlice(f32).?, st_init.hostSlice(f32).?);
+                @memcpy(st2.hostSlice(f32).?, st_init.hostSlice(f32).?);
+
+                const AG = struct {
+                    c: *qs.Context, pso: qs.Pipeline, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, g: qs.Tensor, b: qs.Tensor, st: qs.Tensor, y: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        const p = V1GdnP{ .b_cnt = B_G, .seq_len = S_G, .hk = HK_G, .hv = HV_G, .dk = DK_G, .dv = DV_G };
+                        enc.setPipeline(self.pso);
+                        try enc.setTensorReadOnly(self.q, 0);
+                        try enc.setTensorReadOnly(self.k, 1);
+                        try enc.setTensorReadOnly(self.v, 2);
+                        try enc.setTensorReadOnly(self.g, 3);
+                        try enc.setTensorReadOnly(self.b, 4);
+                        try enc.setTensor(self.st, 5);
+                        try enc.setTensor(self.y, 6);
+                        try enc.setValue(V1GdnP, &p, 7);
+                        try enc.dispatchThreadgroups(.{ ceilDiv(DV_G, 4), HV_G, B_G }, .{ 128, 1, 1 });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                const BG = struct {
+                    c: *qs.Context, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, g: qs.Tensor, b: qs.Tensor, st: qs.Tensor, y: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try qwen4.shared.encodeGdnChunk(self.c.dev, &self.c.pipelines, &enc, .{
+                            .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.b, .state_io = self.st, .y_out = self.y,
+                        });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                if (runPairedOrLog("qwen4 gdn_chunk_inplace (S=16, HV=32, D=128)", AG{ .c = &ctx, .pso = pso_gdn, .q = q_g, .k = k_g, .v = v_g, .g = g_g, .b = b_g, .st = st1, .y = y1 }, BG{ .c = &ctx, .q = q_g, .k = k_g, .v = v_g, .g = g_g, .b = b_g, .st = st2, .y = y2 }, &err_count)) |rg| {
+                    // Fresh 1-step equivalence check from identical initial state
+                    @memcpy(st1.hostSlice(f32).?, st_init.hostSlice(f32).?);
+                    @memcpy(st2.hostSlice(f32).?, st_init.hostSlice(f32).?);
+                    _ = try (AG{ .c = &ctx, .pso = pso_gdn, .q = q_g, .k = k_g, .v = v_g, .g = g_g, .b = b_g, .st = st1, .y = y1 }).run();
+                    _ = try (BG{ .c = &ctx, .q = q_g, .k = k_g, .v = v_g, .g = g_g, .b = b_g, .st = st2, .y = y2 }).run();
+                    markServed(&served_covered, "qwen4_gdn_chunk_inplace");
+                    const bad = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?) + diffF32(st1.hostSlice(f32).?, st2.hostSlice(f32).?);
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 gdn_chunk_inplace (S=16, HV=32, D=128)", .v1_us = rg.arm_a_us, .v2_us = rg.arm_b_us, .ratio = rg.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
+            }
+
+            // HcMix (M=128, HC=4, D=2048)
+            {
+                try arena.reset();
+                const M_H: u32 = 128;
+                const HC_H: u32 = 4;
+                const D_H: u32 = 2048;
+                const EPS_H: f32 = 1e-6;
+                const h_in = try arena.allocTensor(&.{ M_H, HC_H, D_H }, .bfloat16);
+                const br = try arena.allocTensor(&.{ M_H, D_H }, .bfloat16);
+                const inj = try arena.allocTensor(&.{ M_H, HC_H }, .bfloat16);
+                const mxw = try arena.allocTensor(&.{ M_H, HC_H }, .float32);
+                const nw = try arena.allocTensor(&.{ HC_H, D_H }, .bfloat16);
+                const hn1 = try arena.allocTensor(&.{ M_H, HC_H, D_H }, .bfloat16);
+                const mx1 = try arena.allocTensor(&.{ M_H, D_H }, .bfloat16);
+                const hn2 = try arena.allocTensor(&.{ M_H, HC_H, D_H }, .bfloat16);
+                const mx2 = try arena.allocTensor(&.{ M_H, D_H }, .bfloat16);
+                fillBf16(h_in.hostSlice(u16).?, 0x9501, 0.6);
+                fillBf16(br.hostSlice(u16).?, 0x9502, 0.5);
+                fillBf16(inj.hostSlice(u16).?, 0x9503, 0.4);
+                fillF32(mxw.hostSlice(f32).?, 0x9504, 0.5);
+                fillBf16(nw.hostSlice(u16).?, 0x9505, 1.0);
+                const AHC = struct {
+                    c: *qs.Context, pso: qs.Pipeline, h: qs.Tensor, br: qs.Tensor, inj: qs.Tensor, mxw: qs.Tensor, nw: qs.Tensor, hn: qs.Tensor, mx: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        const p = V1HcP{ .m_rows = M_H, .hc = HC_H, .hidden = D_H, .eps = EPS_H };
+                        enc.setPipeline(self.pso);
+                        try enc.setTensorReadOnly(self.h, 0);
+                        try enc.setTensorReadOnly(self.br, 1);
+                        try enc.setTensorReadOnly(self.inj, 2);
+                        try enc.setTensorReadOnly(self.mxw, 3);
+                        try enc.setTensorReadOnly(self.nw, 4);
+                        try enc.setTensor(self.hn, 5);
+                        try enc.setTensor(self.mx, 6);
+                        try enc.setValue(V1HcP, &p, 7);
+                        try enc.dispatchThreadgroups(.{ M_H, 1, 1 }, .{ 256, 1, 1 });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                const BHC = struct {
+                    c: *qs.Context, h: qs.Tensor, br: qs.Tensor, inj: qs.Tensor, mxw: qs.Tensor, nw: qs.Tensor, hn: qs.Tensor, mx: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try qwen4.shared.encodeHcMix(self.c.dev, &self.c.pipelines, &enc, .{
+                            .h_in = self.h, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mxw, .norm_w = self.nw, .h_next = self.hn, .mixed_out = self.mx, .eps = EPS_H,
+                        });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                if (runPairedOrLog("qwen4 hc_mix (M=128, HC=4, D=2048)", AHC{ .c = &ctx, .pso = pso_hc, .h = h_in, .br = br, .inj = inj, .mxw = mxw, .nw = nw, .hn = hn1, .mx = mx1 }, BHC{ .c = &ctx, .h = h_in, .br = br, .inj = inj, .mxw = mxw, .nw = nw, .hn = hn2, .mx = mx2 }, &err_count)) |rhc| {
+                    markServed(&served_covered, "qwen4_hc_mix");
+                    const bad = diffU16(hn1.hostSlice(u16).?, hn2.hostSlice(u16).?) + diffU16(mx1.hostSlice(u16).?, mx2.hostSlice(u16).?);
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 hc_mix (M=128, HC=4, D=2048)", .v1_us = rhc.arm_a_us, .v2_us = rhc.arm_b_us, .ratio = rhc.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
+            }
+
+            // PleConv (B=1, S=64, C=2048, K=4, dil=1)
+            {
+                try arena.reset();
+                const B_P: u32 = 1;
+                const S_P: u32 = 64;
+                const C_P: u32 = 2048;
+                const K_P: u32 = 4;
+                const DIL_P: u32 = 1;
+                const SL_P: u32 = (K_P - 1) * DIL_P;
+                const gvn = try arena.allocTensor(&.{ B_P, S_P, C_P }, .bfloat16);
+                const pst = try arena.allocTensor(&.{ B_P, SL_P, C_P }, .bfloat16);
+                const cw = try arena.allocTensor(&.{ C_P, K_P }, .bfloat16);
+                const gv = try arena.allocTensor(&.{ B_P, S_P, C_P }, .bfloat16);
+                const strm = try arena.allocTensor(&.{ B_P, S_P, C_P }, .bfloat16);
+                const po1 = try arena.allocTensor(&.{ B_P, S_P, C_P }, .bfloat16);
+                const ns1 = try arena.allocTensor(&.{ B_P, SL_P, C_P }, .bfloat16);
+                const po2 = try arena.allocTensor(&.{ B_P, S_P, C_P }, .bfloat16);
+                const ns2 = try arena.allocTensor(&.{ B_P, SL_P, C_P }, .bfloat16);
+                fillBf16(gvn.hostSlice(u16).?, 0x9601, 0.5);
+                fillBf16(pst.hostSlice(u16).?, 0x9602, 0.5);
+                fillBf16(cw.hostSlice(u16).?, 0x9603, 0.5);
+                fillBf16(gv.hostSlice(u16).?, 0x9604, 0.5);
+                fillBf16(strm.hostSlice(u16).?, 0x9605, 0.5);
+                const APL = struct {
+                    c: *qs.Context, pso: qs.Pipeline, gvn: qs.Tensor, pst: qs.Tensor, cw: qs.Tensor, gv: qs.Tensor, strm: qs.Tensor, out: qs.Tensor, ns: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        const p = V1PleP{ .b_cnt = B_P, .seq_len = S_P, .c_tot = C_P, .k_size = K_P, .dilation = DIL_P, .has_prev = 1 };
+                        enc.setPipeline(self.pso);
+                        try enc.setTensorReadOnly(self.gvn, 0);
+                        try enc.setTensorReadOnly(self.pst, 1);
+                        try enc.setTensorReadOnly(self.cw, 2);
+                        try enc.setTensorReadOnly(self.gv, 3);
+                        try enc.setTensorReadOnly(self.strm, 4);
+                        try enc.setTensor(self.out, 5);
+                        try enc.setTensor(self.ns, 6);
+                        try enc.setValue(V1PleP, &p, 7);
+                        try enc.dispatchThreadgroups(.{ ceilDiv(C_P, 128), @max(S_P, SL_P), B_P }, .{ 128, 1, 1 });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                const BPL = struct {
+                    c: *qs.Context, gvn: qs.Tensor, pst: qs.Tensor, cw: qs.Tensor, gv: qs.Tensor, strm: qs.Tensor, out: qs.Tensor, ns: qs.Tensor,
+                    pub fn run(self: @This()) !f64 {
+                        var cb = try self.c.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try qwen4.shared.encodePleConv(self.c.dev, &self.c.pipelines, &enc, .{
+                            .gvn_in = self.gvn, .prev_state = self.pst, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.strm, .out = self.out, .next_state = self.ns, .dilation = DIL_P, .has_prev = true,
+                        });
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    }
+                };
+                if (runPairedOrLog("qwen4 ple_conv (S=64, C=2048, K=4)", APL{ .c = &ctx, .pso = pso_ple, .gvn = gvn, .pst = pst, .cw = cw, .gv = gv, .strm = strm, .out = po1, .ns = ns1 }, BPL{ .c = &ctx, .gvn = gvn, .pst = pst, .cw = cw, .gv = gv, .strm = strm, .out = po2, .ns = ns2 }, &err_count)) |rpl| {
+                    markServed(&served_covered, "qwen4_ple_conv");
+                    const bad = diffU16(po1.hostSlice(u16).?, po2.hostSlice(u16).?) + diffU16(ns1.hostSlice(u16).?, ns2.hostSlice(u16).?);
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 ple_conv (S=64, C=2048, K=4)", .v1_us = rpl.arm_a_us, .v2_us = rpl.arm_b_us, .ratio = rpl.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
         }
 
@@ -1799,6 +1803,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 BK{ .c = &ctx, .q = q_bat, .kr = kraw_bat, .pk = pooled_k_pool, .rt = raw_tail_pool, .kn = knorm_b, .g = gids_b, .vf = vflags_b, .sr = slot_rows, .mb = meta_b, .dp = dep_in, .o = o2 },
                 &err_count,
             )) |rk| {
+                markServed(&served_covered, "qsa_score_decode_pooled_bf16");
                 try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "attn qsa_k43_score_decode_pooled (B=8, W=4, NB=512)", .v1_us = rk.arm_a_us, .v2_us = rk.arm_b_us, .ratio = rk.ratio, .mismatches = diffF32(o1.hostSlice(f32).?, o2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
             }
         }
@@ -1942,10 +1947,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     }
 
     // ------------------------------------------------------------------------
-    // F. Standalone v2 timings for remaining hot Qwen4 graphs (no v1 standalone baseline)
+    // F. Standalone v2 timings for remaining hot Qwen4 graphs (no separate v1 baseline)
     // ------------------------------------------------------------------------
     {
-        // nax_int8 narrow_m16_bn64 at M=8, 16, 32 (2048x2048) + DET_I32=2 MoE scatter (i8_b256f & hint4l_g16, M=32, E=8)
+        // nax_int8 narrow_m16_bn64 at M=8, 16, 32 (2048x2048)
         for ([_]u32{ 8, 16, 32 }) |M| {
             try arena.reset();
             const xq = try arena.allocTensor(&.{ @intCast(M), 2048 }, .int8);
@@ -1969,11 +1974,37 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             };
             const label = try std.fmt.allocPrint(label_alloc, "nax_int8 narrow_m16_bn64 (M={d}, 2048x2048)", .{M});
             if (runStandaloneOrLog(label, Arm{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y }, &err_count)) |us| {
+                markServed(&served_covered, "nax_int8_narrow_m16_bn64_bf16");
                 try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = label, .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
             }
         }
 
-        // MoE Stage-2 DET_I32=2 scatter (i8_b256f & hint4l_g16, M=32, E=8, N=2048, K=512)
+        // qwen4_int8_h256_rot_quant (M=512, K=2048)
+        {
+            try arena.reset();
+            const M_Q: u32 = 512;
+            const K_Q: u32 = 2048;
+            const x_in = try arena.allocTensor(&.{ M_Q, K_Q }, .bfloat16);
+            const q_out = try arena.allocTensor(&.{ M_Q, K_Q }, .int8);
+            const s_out = try arena.allocTensor(&.{ K_Q / 256, M_Q }, .float32);
+            fillBf16(x_in.hostSlice(u16).?, 0xF450, 0.5);
+            const ArmRQ = struct {
+                c: *qs.Context, x: qs.Tensor, qo: qs.Tensor, so: qs.Tensor,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try qwen4.int8.encodeH256RotQuant(self.c.dev, &self.c.pipelines, &enc, .{ .x_in = self.x, .q_out = self.qo, .s_out = self.so, .floor_s = 1e-20 });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            if (runStandaloneOrLog("qwen4 h256_rot_quant (M=512, K=2048)", ArmRQ{ .c = &ctx, .x = x_in, .qo = q_out, .so = s_out }, &err_count)) |us| {
+                markServed(&served_covered, "qwen4_int8_h256_rot_quant");
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "qwen4 h256_rot_quant (M=512, K=2048)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
+        }
+
+        // MoE Stage-1 (nax_int8_moe_i8_b256f_bf16) + Stage-2 DET_I32=2 & DET_I32=5 scatter (M=32, E=8, N=2048, K=512)
         {
             try arena.reset();
             const E: u32 = 8;
@@ -1991,6 +2022,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             const offs = try arena.allocTensor(&.{E + 1}, .uint32);
             const toks = try arena.allocTensor(&.{TA}, .uint32);
             const rws = try arena.allocTensor(&.{TA}, .float32);
+            const y_s1 = try arena.allocTensor(&.{ TA, N }, .bfloat16);
             const ya = try arena.allocTensor(&.{ M, N }, .int32);
             const yh = try arena.allocTensor(&.{ M, N }, .int32);
             const yo = try arena.allocTensor(&.{1}, .uint32);
@@ -2012,6 +2044,21 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             @memset(yh.hostSlice(i32).?, 0);
             yo.hostSlice(u32).?[0] = 0;
             yr.hostSlice(u32).?[0] = 0;
+
+            const ArmS1I8 = struct {
+                c: *qs.Context, offs: qs.Tensor, toks: qs.Tensor, xq: qs.Tensor, xs: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try int8.dispatch.encodeMoe(self.c.dev, &self.c.pipelines, &enc, .{ .expert_offsets = self.offs, .token_indices = self.toks }, .{ .x_q = self.xq, .x_scales = self.xs }, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .grouped_bf16, self.y, 1);
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            if (runStandaloneOrLog("nax_int8 moe_i8_b256f_bf16 (Stage1, M=32, E=8)", ArmS1I8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y_s1 }, &err_count)) |us| {
+                markServed(&served_covered, "nax_int8_moe_i8_b256f_bf16");
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_bf16 (Stage1, M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
 
             const ArmI8 = struct {
                 c: *qs.Context, offs: qs.Tensor, toks: qs.Tensor, xq: qs.Tensor, xs: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, rws: qs.Tensor, ya: qs.Tensor, yh: qs.Tensor, yo: qs.Tensor, yr: qs.Tensor,
@@ -2066,6 +2113,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
             if (runStandaloneOrLog("nax_int8 moe_i8_b256f_scatter_det5 (M=32, E=8)", ArmD5I8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }, &err_count)) |us| {
+                markServed(&served_covered, "nax_int8_moe_i8_b256f_scatter_det5");
                 try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_scatter_det5 (M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
             }
             if (runStandaloneOrLog("nax_int8 moe_hint4l_g16_scatter_det5 (M=32, E=8)", ArmD5H4{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wp = wp4, .ms = ms4, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }, &err_count)) |us| {
@@ -2074,8 +2122,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
         }
     }
 
-    // Also run the 3 paired verbatim-25b193e attn INT8/Q8 graphs
-    try runThreePairedAttnInt8Graphs(&ctx, &arena, &rows, &err_count, MIN_RATIO);
+    // ------------------------------------------------------------------------
+    // G. ALL 5 newly-ported served QSA kernels (v1_qsa_served.metal) + int8_row_quant
+    // ------------------------------------------------------------------------
+    try runServedQsaAndInt8RowQuantGates(&ctx, &arena, label_alloc, &rows, &served_covered, &err_count, MIN_RATIO);
 
     printGateTable("Qwen4 Hot-Graph Paired A/B/B/A Gate (v2 vs v1, >= 0.95x, 0-ULP)", rows.items);
     printGateTable("HcMix Exact vs v1 Small-M NAX Read Cost (M=4, 8, 12, 16, 32)", hc_cost_rows.items);
@@ -2085,27 +2135,38 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
         std.debug.print("  {s:<52} | v2={d:8.1} us | calls={d}\n", .{ sr.name, sr.v2_us, sr.calls });
     }
 
-    // Complete 125-graph untimed listing (never counted as passed)
-    std.debug.print("\n=== Non-Hot / Untimed Graphs (NOT counted as passed) ===\n", .{});
+    // Complete 57-graph accounting (14 + 21 + 9 + 13 = 57) + 28/28 served coverage check
+    std.debug.print("\n=== Undispatched / Untimed Graphs (NOT counted as passed) ===\n", .{});
     var untimed_count: usize = 0;
     inline for (.{
         .{ "nax_bf16", bf16.graphs.GRAPHS },
         .{ "nax_int8", int8.graphs.GRAPHS },
         .{ "attn", attn.graphs.GRAPHS },
         .{ "qwen4", qwen4.graphs.GRAPHS },
-        .{ "ds41", ds41.graphs.GRAPHS },
     }) |grp| {
         inline for (grp[1]) |entry| {
             const id = entry.graph.single.id();
             if (!isTimedId(id)) {
                 untimed_count += 1;
-                std.debug.print("  UNTIMED: {s:<48} ({s})\n", .{ id, untimedReason(grp[0], id) });
+                std.debug.print("  UNTIMED: {s:<48} ({s})\n", .{ id, untimedReason(id) });
             }
         }
     }
+    var served_ok: usize = 0;
+    for (SERVED_GRAPH_IDS, 0..) |sid, idx| {
+        if (served_covered[idx]) {
+            served_ok += 1;
+        } else {
+            std.debug.print("[HOT-FAIL-UNCOVERED-SERVED] graph={s}\n", .{sid});
+            err_count += 1;
+        }
+    }
     const timed_count = TIMED_GRAPH_IDS.len;
-    std.debug.print("\ntimed {d} of 142 (untimed={d})\n", .{ timed_count, untimed_count });
-    try std.testing.expectEqual(@as(usize, 142), timed_count + untimed_count);
+    std.debug.print("\n57-graph catalog: served {d}/{d} covered; timed {d} of 57 (untimed={d})\n", .{
+        served_ok, SERVED_GRAPH_IDS.len, timed_count, untimed_count,
+    });
+    try std.testing.expectEqual(@as(usize, 57), timed_count + untimed_count);
+    try std.testing.expectEqual(@as(usize, 28), served_ok);
 
     // Fail-closed assertions on ALL v2-vs-v1 hot Qwen4 pairs — print EVERY failure before failing
     var fail_count: usize = err_count;
@@ -2125,18 +2186,155 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     try std.testing.expectEqual(@as(usize, 0), fail_count);
 }
 
-fn writePrefillCfg(cfg_tensor: qs.Tensor, cfg: attn.bf16.NaxPrefillCfg) void {
-    const dst = cfg_tensor.hostSlice(i32).?;
-    @memcpy(std.mem.sliceAsBytes(dst[0..28]), std.mem.asBytes(&cfg));
-}
-
-/// Pairs the 3 Qwen4 attn INT8/Q8 graphs (`nax_attn_q8_quant`, `nax_prefill_int8_dk256_wn2`,
-/// `int8_row_quant`) against verbatim `25b193e` v1 baselines (`src/dit/int8_attn_quant.metal`,
-/// `src/attention/{nax_tiles,nax_attention,nax_attention_256q8_entry}.metal`) with 0-ULP + `>= 0.95x` checks.
-fn runThreePairedAttnInt8Graphs(
+/// Runs Wave-31B GEMV M=1, Row 2 (`nax_int8_gemv_i8_b256f_m4_bf16`) explicit served shapes
+/// (`N=2048/4096/12288, K=2048` + `4096x4096`, printing per-shape `v1/v2` and `v2/v1` ratios),
+/// and dense `nax_int8_gemm_i8_b256f_bf16` paired vs `v1_w8a8_b256f`.
+fn runRow2GemvAndDenseInt8Gates(
     ctx: *qs.Context,
     arena: *qs.Arena,
+    label_alloc: std.mem.Allocator,
     rows: *std.ArrayList(GateRow),
+    served_covered: ?*[SERVED_GRAPH_IDS.len]bool,
+    err_count: *usize,
+    min_ratio: f64,
+) !void {
+    const V1GemmP = extern struct { m: u32, n: u32, k: u32 };
+    const pso_g1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_hint8_gemv_m1", .msl_source = V1_HINT8_GEMV_SRC, .math_mode = .fast });
+    const pso_g4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_hint8_gemv_m4", .msl_source = V1_HINT8_GEMV_SRC, .math_mode = .fast });
+    const pso_dense = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_w8a8_b256f", .msl_source = V1_W8A8_B256F_SRC, .math_mode = .fast });
+
+    const GemvShape = struct { m: u32, n: u32, k: u32, pso: qs.Pipeline, is_row2: bool };
+    const gemv_shapes = [_]GemvShape{
+        .{ .m = 1, .n = 4096, .k = 4096, .pso = pso_g1, .is_row2 = false },
+        // Row 2 (`nax_int8_gemv_i8_b256f_m4_bf16`) explicit served shapes:
+        .{ .m = 4, .n = 2048, .k = 2048, .pso = pso_g4, .is_row2 = true },
+        .{ .m = 4, .n = 4096, .k = 2048, .pso = pso_g4, .is_row2 = true },
+        .{ .m = 4, .n = 12288, .k = 2048, .pso = pso_g4, .is_row2 = true },
+        .{ .m = 4, .n = 4096, .k = 4096, .pso = pso_g4, .is_row2 = true },
+    };
+
+    for (gemv_shapes, 0..) |sp, s_idx| {
+        try arena.reset();
+        const nb: u32 = sp.k / 256;
+        const x = try arena.allocTensor(&.{ @intCast(sp.m), @intCast(sp.k) }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ @intCast(sp.n), @intCast(sp.k) }, .int8);
+        const ws = try arena.allocTensor(&.{ @intCast(nb), @intCast(sp.n) }, .float32);
+        const y1 = try arena.allocTensor(&.{ @intCast(sp.m), @intCast(sp.n) }, .bfloat16);
+        const y2 = try arena.allocTensor(&.{ @intCast(sp.m), @intCast(sp.n) }, .bfloat16);
+        fillBf16(x.hostSlice(u16).?, 0x6100 + s_idx, 0.35);
+        fillI8(wq.hostSlice(i8).?, 0x6200 + s_idx);
+        fillPosF32(ws.hostSlice(f32).?, 0x6300 + s_idx, 0.004, 0.015);
+
+        const A = struct {
+            c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor, m: u32, n: u32, k: u32,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const p = V1GemmP{ .m = self.m, .n = self.n, .k = self.k };
+                enc.setPipeline(self.pso);
+                try enc.setTensorReadOnly(self.x, 0);
+                try enc.setTensorReadOnly(self.wq, 1);
+                try enc.setTensorReadOnly(self.ws, 2);
+                try enc.setTensor(self.y, 3);
+                try enc.setValue(V1GemmP, &p, 4);
+                try enc.dispatchThreadgroups(.{ ceilDiv(self.n, 8), 1, 1 }, .{ 32, 4, 1 });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const B = struct {
+            c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try int8.dispatch.encodeGemv(self.c.dev, &self.c.pipelines, &enc, self.x, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .none, self.y);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const label = try std.fmt.allocPrint(label_alloc, "nax_int8 gemv_i8_b256f_m{d} (M={d}, {d}x{d})", .{ sp.m, sp.m, sp.n, sp.k });
+        if (runPairedOrLog(label, A{ .c = ctx, .pso = sp.pso, .x = x, .wq = wq, .ws = ws, .y = y1, .m = sp.m, .n = sp.n, .k = sp.k }, B{ .c = ctx, .x = x, .wq = wq, .ws = ws, .y = y2 }, err_count)) |res| {
+            const bad = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?);
+            if (served_covered) |cov| {
+                markServed(cov, if (sp.m == 1) "nax_int8_gemv_i8_b256f_m1_bf16" else "nax_int8_gemv_i8_b256f_m4_bf16");
+            }
+            if (sp.is_row2) {
+                const v2_over_v1 = if (res.arm_a_us > 0.0) res.arm_b_us / res.arm_a_us else 0.0;
+                std.debug.print("[ROW2-M4] N={d:<5} K={d:<4} | v1={d:7.1}us | v2={d:7.1}us | v1/v2={d:5.3}x | v2/v1={d:5.3}x | mis={d}\n", .{
+                    sp.n, sp.k, res.arm_a_us, res.arm_b_us, res.ratio, v2_over_v1, bad,
+                });
+            }
+            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+        }
+    }
+
+    // Served dense INT8 B256F GEMM (`nax_int8_gemm_i8_b256f_bf16`, M=512, N=4096, K=2048)
+    {
+        try arena.reset();
+        const M: u32 = 512;
+        const N: u32 = 4096;
+        const K: u32 = 2048;
+        const NB: u32 = K / 256;
+        const xq = try arena.allocTensor(&.{ M, K }, .int8);
+        const xs = try arena.allocTensor(&.{ NB, M }, .float32);
+        const wq = try arena.allocTensor(&.{ N, K }, .int8);
+        const ws = try arena.allocTensor(&.{ NB, N }, .float32);
+        const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        fillI8(xq.hostSlice(i8).?, 0x6401);
+        fillPosF32(xs.hostSlice(f32).?, 0x6402, 0.005, 0.02);
+        fillI8(wq.hostSlice(i8).?, 0x6403);
+        fillPosF32(ws.hostSlice(f32).?, 0x6404, 0.005, 0.02);
+
+        const AD = struct {
+            c: *qs.Context, pso: qs.Pipeline, xq: qs.Tensor, xs: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const p = V1GemmP{ .m = M, .n = N, .k = K };
+                enc.setPipeline(self.pso);
+                try enc.setTensorReadOnly(self.xq, 0);
+                try enc.setTensorReadOnly(self.xs, 1);
+                try enc.setTensorReadOnly(self.wq, 2);
+                try enc.setTensorReadOnly(self.ws, 3);
+                try enc.setTensor(self.y, 4);
+                try enc.setValue(V1GemmP, &p, 5);
+                try enc.dispatchThreadgroups(.{ ceilDiv(N, 64), ceilDiv(M, 64), 1 }, .{ 128, 1, 1 });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const BD = struct {
+            c: *qs.Context, xq: qs.Tensor, xs: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try int8.dispatch.encodeDense(self.c.dev, &self.c.pipelines, &enc, .dense_bm64, .{ .x_q = self.xq, .x_scales = self.xs }, .{ .i8_b256f = .{ .w_q = self.wq, .w_s = self.ws } }, .none, self.y);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        if (runPairedOrLog("nax_int8 gemm_i8_b256f (M=512, 4096x2048)", AD{ .c = ctx, .pso = pso_dense, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y1 }, BD{ .c = ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y2 }, err_count)) |res| {
+            if (served_covered) |cov| markServed(cov, "nax_int8_gemm_i8_b256f_bf16");
+            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "nax_int8 gemm_i8_b256f (M=512, 4096x2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+        }
+    }
+}
+
+/// Exact 0-ULP equivalence + paired A/B/B/A (`>= 0.95x`) for `int8_row_quant` and ALL 5 newly-ported
+/// served QSA kernels (`v1_qsa_served.metal` vs `turbonax_attn`):
+///   1. `int8_row_quant` vs `v1_int8_row_quant_d128` (incl. tiny-amax `1e-5` and all-zero rows)
+///   2. `qsa_select_topk` vs `v1_qsa_select_packed_f32_k512_d11` (ties + causal boundary + full radix)
+///   3. `qsa_score_int8` vs `v1_qsa_score_i8_nsg4_m3_f16` (zero-init out, served shape + `rows=3` edge)
+///   4. `qsa_gather_decode_partial_bf16` vs `v1_qsa_decode_parts_gqa8_ch32` (`ns=65, hkv=2, hq=16, k_len=16384`)
+///   5. `qsa_gather_decode_merge_bf16` vs `v1_qsa_decode_merge_ns65` (`hq=16, ns=65, d=256`, no params)
+///   6. `qsa_tree_decode_batch_bf16` vs `v1_qsa_tree_dec_solo_multiq_w4_ns40` (BOTH `tree_mode=0` and `1`)
+fn runServedQsaAndInt8RowQuantGates(
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    label_alloc: std.mem.Allocator,
+    rows: *std.ArrayList(GateRow),
+    served_covered: ?*[SERVED_GRAPH_IDS.len]bool,
     err_count: *usize,
     min_ratio: f64,
 ) !void {
@@ -2146,184 +2344,69 @@ fn runThreePairedAttnInt8Graphs(
         eps: f32,
         _pad: u32 = 0,
     };
-    const V1AttnStrides = extern struct {
-        q_strides: [4]i64,
-        k_strides: [4]i64,
-        v_strides: [4]i64,
+    const V1QsaSelectPackedP = extern struct {
+        seq_len: u32,
+        nb: u32,
+        q_offset: i32,
+        ratio: i32,
     };
-    const pso_row_q = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_int8_row_quant_d128", .msl_source = V1_ATTN_INT8_Q8_SRC, .math_mode = .mlx_safe });
-    const pso_q64 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_nax_attn_q8_quant_q64", .msl_source = V1_ATTN_INT8_Q8_SRC, .math_mode = .mlx_safe });
-    const pso_pf_q8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_nax_prefill_int8_dk256_wn2", .msl_source = V1_ATTN_INT8_Q8_SRC, .math_mode = .mlx_safe });
-
-    // 1-2) NAX Attn Q8 Quant (Q tile_rows=64) + NAX Prefill INT8 DK=256 WN=2 (S=512, KV=512, HQ=16, HKV=2, D=256)
-    {
-        try arena.reset();
-        const HQ: u32 = 16;
-        const HKV: u32 = 2;
-        const S: u32 = 512;
-        const D: u32 = 256;
-        const NQ: u32 = S / attn.int8.NAX_Q8_BQ;
-        const NK: u32 = S / attn.int8.NAX_Q8_BK;
-        const SCALE: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-
-        const q_t = try arena.allocTensor(&.{ 1, HQ, S, D }, .bfloat16);
-        const k_t = try arena.allocTensor(&.{ 1, HKV, S, D }, .bfloat16);
-        const v_t = try arena.allocTensor(&.{ 1, HKV, S, D }, .bfloat16);
-        const mean_dummy = try arena.allocTensor(&.{1}, .float32);
-        const qi_v1 = try arena.allocTensor(&.{ 1, HQ, S, D }, .int8);
-        const qs_v1 = try arena.allocTensor(&.{ 1, HQ, NQ }, .float32);
-        const qi_v2 = try arena.allocTensor(&.{ 1, HQ, S, D }, .int8);
-        const qs_v2 = try arena.allocTensor(&.{ 1, HQ, NQ }, .float32);
-        const ki_t = try arena.allocTensor(&.{ 1, HKV, S, D }, .int8);
-        const ks_t = try arena.allocTensor(&.{ 1, HKV, NK }, .float32);
-        const sinks_t = try arena.allocTensor(&.{1}, .bfloat16);
-        const st_in = try arena.allocTensor(&.{1}, .float32);
-        const st_out1 = try arena.allocTensor(&.{1}, .float32);
-        const st_out2 = try arena.allocTensor(&.{1}, .float32);
-        const v1_params_t = try arena.allocTensor(&.{16}, .int32);
-        const cfg_t = try arena.allocTensor(&.{28}, .int32);
-        // v1 writes [B, S, HQ, D], v2 writes [B, HQ, S, D]
-        const out_v1 = try arena.allocTensor(&.{ 1, S, HQ, D }, .bfloat16);
-        const out_v2 = try arena.allocTensor(&.{ 1, HQ, S, D }, .bfloat16);
-
-        fillBf16(q_t.hostSlice(u16).?, 0xC401, 0.4);
-        fillBf16(k_t.hostSlice(u16).?, 0xC402, 0.4);
-        fillBf16(v_t.hostSlice(u16).?, 0xC403, 0.4);
-        mean_dummy.hostSlice(f32).?[0] = 0.0;
-        sinks_t.hostSlice(u16).?[0] = 0;
-        st_in.hostSlice(f32).?[0] = 0.0;
-
-        const qp = V1QuantP{
-            .x_shape = .{ 1, @intCast(HQ), @intCast(S), @intCast(D) },
-            .x_strides = .{ @as(i64, HQ) * S * D, @as(i64, S) * D, D, 1 },
-            .eps = 1e-6,
-        };
-        const ArmQ8V1 = struct {
-            c: *qs.Context, pso: qs.Pipeline, src: qs.Tensor, mean: qs.Tensor, qo: qs.Tensor, so: qs.Tensor, qp: V1QuantP,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                enc.setPipeline(self.pso);
-                try enc.setTensorReadOnly(self.src, 0);
-                try enc.setTensorReadOnly(self.mean, 1);
-                try enc.setTensor(self.qo, 2);
-                try enc.setTensor(self.so, 3);
-                try enc.setValue(V1QuantP, &self.qp, 4);
-                try enc.dispatchThreadgroups(.{ ceilDiv(HQ * NQ, 4), 1, 1 }, .{ 128, 1, 1 });
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-        };
-        const ArmQ8V2 = struct {
-            c: *qs.Context, src: qs.Tensor, qo: qs.Tensor, so: qs.Tensor,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try attn.int8.encodeNaxAttnQ8Quant(self.c.dev, &self.c.pipelines, &enc, .{ .src = self.src, .q_out = self.qo, .s_out = self.so }, .{ .tile_rows = attn.int8.NAX_Q8_BQ, .subtract_mean = false });
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-        };
-        if (runPairedOrLog("attn nax_attn_q8_quant (S=512, H=16, D=256)", ArmQ8V1{ .c = ctx, .pso = pso_q64, .src = q_t, .mean = mean_dummy, .qo = qi_v1, .so = qs_v1, .qp = qp }, ArmQ8V2{ .c = ctx, .src = q_t, .qo = qi_v2, .so = qs_v2 }, err_count)) |res| {
-            const bad = diffI8(qi_v1.hostSlice(i8).?, qi_v2.hostSlice(i8).?) + diffF32(qs_v1.hostSlice(f32).?, qs_v2.hostSlice(f32).?);
-            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "attn nax_attn_q8_quant (S=512, H=16, D=256)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
-        }
-
-        // Quantize K once before timing prefill (both v1 and v2 consume identical qi_v2, ki_t, qs_v2, ks_t)
-        {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try attn.int8.encodeNaxAttnQ8Quant(ctx.dev, &ctx.pipelines, &enc, .{ .src = k_t, .q_out = ki_t, .s_out = ks_t }, .{ .tile_rows = attn.int8.NAX_Q8_BK, .subtract_mean = true });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        const opts: attn.int8.NaxPrefillQ8Options = .{
-            .scale = SCALE, .window = 0, .causal = true, .has_sinks = false,
-            .first_pass = true, .last_pass = true, .kb_begin = 0, .kb_end = NK,
-        };
-        const cfg = try attn.int8.packNaxPrefillQ8Cfg(q_t.facts(), k_t.facts(), v_t.facts(), opts);
-        writePrefillCfg(cfg_t, cfg);
-        const vp = v1_params_t.hostSlice(i32).?;
-        vp[0] = cfg.b;
-        vp[1] = cfg.h;
-        vp[2] = cfg.d;
-        vp[3] = cfg.q_len;
-        vp[4] = cfg.k_len;
-        vp[5] = cfg.gqa_factor;
-        vp[6] = cfg.scale_bits;
-        vp[7] = cfg.nq;
-        vp[8] = cfg.nk;
-        vp[9] = cfg.nq_aligned;
-        vp[10] = cfg.nk_aligned;
-        vp[11] = cfg.q_len_rem;
-        vp[12] = cfg.k_len_rem;
-        vp[13] = cfg.q_len_off;
-        vp[14] = cfg.kb_begin;
-        vp[15] = cfg.kb_end;
-        const st = V1AttnStrides{
-            .q_strides = .{ @as(i64, HQ) * S * D, @as(i64, S) * D, D, 1 },
-            .k_strides = .{ @as(i64, HKV) * S * D, @as(i64, S) * D, D, 1 },
-            .v_strides = .{ @as(i64, HKV) * S * D, @as(i64, S) * D, D, 1 },
-        };
-
-        const ArmPfV1 = struct {
-            c: *qs.Context, pso: qs.Pipeline, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, sinks: qs.Tensor, si: qs.Tensor,
-            params: qs.Tensor, qi: qs.Tensor, ki: qs.Tensor, qs_t: qs.Tensor, ks_t: qs.Tensor, o: qs.Tensor, so: qs.Tensor, st: V1AttnStrides,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                enc.setPipeline(self.pso);
-                try enc.setTensorReadOnly(self.q, 0);
-                try enc.setTensorReadOnly(self.k, 1);
-                try enc.setTensorReadOnly(self.v, 2);
-                try enc.setTensorReadOnly(self.sinks, 3);
-                try enc.setTensorReadOnly(self.si, 4);
-                try enc.setTensorReadOnly(self.params, 5);
-                try enc.setTensorReadOnly(self.qi, 6);
-                try enc.setTensorReadOnly(self.ki, 7);
-                try enc.setTensorReadOnly(self.qs_t, 8);
-                try enc.setTensorReadOnly(self.ks_t, 9);
-                try enc.setTensor(self.o, 10);
-                try enc.setTensor(self.so, 11);
-                try enc.setValue(V1AttnStrides, &self.st, 12);
-                try enc.dispatchThreadgroups(.{ NQ, HQ, 1 }, .{ 256, 1, 1 });
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-        };
-        const ArmPfV2 = struct {
-            c: *qs.Context, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, sinks: qs.Tensor, si: qs.Tensor, cfg: qs.Tensor,
-            qi: qs.Tensor, ki: qs.Tensor, qs_t: qs.Tensor, ks_t: qs.Tensor, o: qs.Tensor, so: qs.Tensor, opts: attn.int8.NaxPrefillQ8Options,
-            pub fn run(self: @This()) !f64 {
-                var cb = try self.c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try attn.int8.encodeNaxPrefillQ8(self.c.dev, &self.c.pipelines, &enc, .{
-                    .q = self.q, .k = self.k, .v = self.v, .sinks = self.sinks, .state_in = self.si, .cfg = self.cfg,
-                    .qi = self.qi, .ki = self.ki, .qs = self.qs_t, .ks = self.ks_t, .out = self.o, .state_out = self.so,
-                }, self.opts);
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-        };
-        if (runPairedOrLog("attn nax_prefill_int8_dk256_wn2 (S=512, H=16, D=256)", ArmPfV1{ .c = ctx, .pso = pso_pf_q8, .q = q_t, .k = k_t, .v = v_t, .sinks = sinks_t, .si = st_in, .params = v1_params_t, .qi = qi_v2, .ki = ki_t, .qs_t = qs_v2, .ks_t = ks_t, .o = out_v1, .so = st_out1, .st = st }, ArmPfV2{ .c = ctx, .q = q_t, .k = k_t, .v = v_t, .sinks = sinks_t, .si = st_in, .cfg = cfg_t, .qi = qi_v2, .ki = ki_t, .qs_t = qs_v2, .ks_t = ks_t, .o = out_v2, .so = st_out2, .opts = opts }, err_count)) |res| {
-            // Compare transposed layouts bit-for-bit: v1 [1, S, HQ, D] vs v2 [1, HQ, S, D]
-            const h1 = out_v1.hostSlice(u16).?;
-            const h2 = out_v2.hostSlice(u16).?;
-            var bad: usize = 0;
-            for (0..HQ) |h| {
-                for (0..S) |s| {
-                    for (0..D) |d| {
-                        const a = h1[(s * HQ + h) * D + d];
-                        const b = h2[(h * S + s) * D + d];
-                        if (a != b) bad += 1;
-                    }
-                }
-            }
-            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "attn nax_prefill_int8_dk256_wn2 (S=512, H=16, D=256)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
-        }
+    const V1QsaScoreI8P = extern struct {
+        q_tot_rows: u32,
+        q_row_off: u32,
+        nb: u32,
+        rows: u32,
+        causal_off: i32,
+        causal_ratio: i32,
+        nsh: u32,
+    };
+    const V1QsaDecodePartsP = extern struct {
+        ratio: u32,
+        k_len: u32,
+        kb: u32,
+        scale: f32,
+        ns: u32,
+        q_s1: u32,
+        q_s3: u32,
+        k_s1: u32,
+        k_s2: u32,
+        k_s3: u32,
+        v_s1: u32,
+        v_s2: u32,
+        v_s3: u32,
+        bl_s2: u32,
+    };
+    const V1QsaTreeDecP = extern struct {
+        q_st1: u32,
+        q_st2: u32,
+        q_st3: u32,
+        nk_st1: u32,
+        nk_st2: u32,
+        nk_st3: u32,
+        nv_st1: u32,
+        nv_st2: u32,
+        nv_st3: u32,
+        hk_st1: u32,
+        hk_st2: u32,
+        hk_st3: u32,
+        hv_st1: u32,
+        hv_st2: u32,
+        hv_st3: u32,
+    };
+    comptime {
+        if (@sizeOf(V1QsaSelectPackedP) != 16) @compileError("V1QsaSelectPackedP must be 16B");
+        if (@sizeOf(V1QsaScoreI8P) != 28) @compileError("V1QsaScoreI8P must be 28B");
+        if (@sizeOf(V1QsaDecodePartsP) != 56) @compileError("V1QsaDecodePartsP must be 56B");
+        if (@sizeOf(V1QsaTreeDecP) != 60) @compileError("V1QsaTreeDecP must be 60B");
     }
 
-    // 3) int8_row_quant (4x512x128) vs verbatim 25b193e src/dit/int8_attn_quant.metal (ROWS=1, D=128)
+    const pso_row_q = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_int8_row_quant_d128", .msl_source = V1_ATTN_INT8_Q8_SRC, .math_mode = .mlx_safe });
+    const pso_sel = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_select_packed_f32_k512_d11", .msl_source = V1_QSA_SERVED_SRC, .math_mode = .mlx_safe });
+    const pso_score_i8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_score_i8_nsg4_m3_f16", .msl_source = V1_QSA_SERVED_SRC, .math_mode = .mlx_safe });
+    const pso_parts = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_decode_parts_gqa8_ch32", .msl_source = V1_QSA_SERVED_SRC, .math_mode = .mlx_safe });
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_decode_merge_ns65", .msl_source = V1_QSA_SERVED_SRC, .math_mode = .mlx_safe });
+    const pso_tree = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_qsa_tree_dec_solo_multiq_w4_ns40", .msl_source = V1_QSA_SERVED_SRC, .math_mode = .mlx_safe });
+
+    // 1) int8_row_quant (4x512x128) vs verbatim 25b193e v1_int8_row_quant_d128 (incl. tiny-amax 1e-5 & zero rows)
     {
         try arena.reset();
         const S: u32 = 512;
@@ -2336,12 +2419,15 @@ fn runThreePairedAttnInt8Graphs(
         const q_i8_v2 = try arena.allocTensor(&.{ H_IDX, S, D_IDX }, .int8);
         const q_sc_v2 = try arena.allocTensor(&.{ H_IDX, S }, .float32);
         fillBf16(q_bf.hostSlice(u16).?, 0xC501, 0.6);
+        // Inject tiny-amax (1e-5) rows and all-zero rows to exercise served eps=1e-20 & DIVIDE=1 exact parity.
+        @memset(q_bf.hostSlice(u16).?[1 * D_IDX .. 5 * D_IDX], qs.f32ToBf16(1e-5));
+        @memset(q_bf.hostSlice(u16).?[5 * D_IDX .. 9 * D_IDX], 0);
         mean_dummy.hostSlice(f32).?[0] = 0.0;
 
         const rp = V1QuantP{
             .x_shape = .{ 1, @intCast(H_IDX), @intCast(S), @intCast(D_IDX) },
             .x_strides = .{ @as(i64, H_IDX) * S * D_IDX, @as(i64, S) * D_IDX, D_IDX, 1 },
-            .eps = 1e-6,
+            .eps = 1e-20,
         };
         const ArmRowV1 = struct {
             c: *qs.Context, pso: qs.Pipeline, src: qs.Tensor, mean: qs.Tensor, qo: qs.Tensor, so: qs.Tensor, rp: V1QuantP,
@@ -2354,7 +2440,7 @@ fn runThreePairedAttnInt8Graphs(
                 try enc.setTensor(self.qo, 2);
                 try enc.setTensor(self.so, 3);
                 try enc.setValue(V1QuantP, &self.rp, 4);
-                try enc.dispatchThreadgroups(.{ ceilDiv(H_IDX * S, 4), 1, 1 }, .{ 128, 1, 1 });
+                try enc.dispatchThreadgroups(.{ ceilDiv(H_IDX * S, 8), 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 return (try cb.commitAndWait()).elapsedMs() * 1000.0;
             }
@@ -2370,18 +2456,395 @@ fn runThreePairedAttnInt8Graphs(
             }
         };
         if (runPairedOrLog("attn int8_row_quant (4x512x128)", ArmRowV1{ .c = ctx, .pso = pso_row_q, .src = q_bf, .mean = mean_dummy, .qo = q_i8_v1, .so = q_sc_v1, .rp = rp }, ArmRowV2{ .c = ctx, .src = q_bf, .qo = q_i8_v2, .so = q_sc_v2 }, err_count)) |res| {
+            if (served_covered) |cov| markServed(cov, "int8_row_quant");
             const bad = diffI8(q_i8_v1.hostSlice(i8).?, q_i8_v2.hostSlice(i8).?) + diffF32(q_sc_v1.hostSlice(f32).?, q_sc_v2.hostSlice(f32).?);
             try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "attn int8_row_quant (4x512x128)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
         }
     }
+
+    // 2) qsa_select_topk vs v1_qsa_select_packed_f32_k512_d11 (K=512, DIGITS=11; ties + causal boundary + full radix)
+    {
+        const SelCfg = struct { seq_len: u32, nb: u32, q_offset: i32, ratio: u32 };
+        const sel_cfgs = [_]SelCfg{
+            .{ .seq_len = 3, .nb = 1024, .q_offset = 16384, .ratio = 32 },
+            .{ .seq_len = 32, .nb = 1024, .q_offset = 16384, .ratio = 32 },
+            .{ .seq_len = 32, .nb = 1024, .q_offset = 32768, .ratio = 32 },
+        };
+        for (sel_cfgs, 0..) |cfg, c_idx| {
+            try arena.reset();
+            const sc = try arena.allocTensor(&.{ @intCast(cfg.seq_len), @intCast(cfg.nb) }, .float32);
+            const ids1 = try arena.allocTensor(&.{ @intCast(cfg.seq_len), attn.bf16.QSA_SELECT_K }, .int32);
+            const ids2 = try arena.allocTensor(&.{ @intCast(cfg.seq_len), attn.bf16.QSA_SELECT_K }, .int32);
+            fillF32(sc.hostSlice(f32).?, 0xA100 + c_idx, 5.0);
+            // Inject exact ties and +/-0.0 on every row to stress tie-breaking & radix boundaries
+            const scs = sc.hostSlice(f32).?;
+            for (0..cfg.seq_len) |r| {
+                const row_base = r * cfg.nb;
+                for (0..32) |t| scs[row_base + t * 29] = 1.25;
+                scs[row_base + 7] = 0.0;
+                scs[row_base + 11] = -0.0;
+            }
+            @memset(ids1.hostSlice(i32).?, -77);
+            @memset(ids2.hostSlice(i32).?, -66);
+
+            const ASel = struct {
+                c: *qs.Context, pso: qs.Pipeline, scores: qs.Tensor, ids: qs.Tensor, cfg: SelCfg,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const p = V1QsaSelectPackedP{
+                        .seq_len = self.cfg.seq_len,
+                        .nb = self.cfg.nb,
+                        .q_offset = self.cfg.q_offset,
+                        .ratio = @intCast(self.cfg.ratio),
+                    };
+                    enc.setPipeline(self.pso);
+                    try enc.setTensorReadOnly(self.scores, 0);
+                    try enc.setTensor(self.ids, 1);
+                    try enc.setValue(V1QsaSelectPackedP, &p, 2);
+                    try enc.dispatchThreadgroups(.{ 1, self.cfg.seq_len, 1 }, .{ 512, 1, 1 });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const BSel = struct {
+                c: *qs.Context, scores: qs.Tensor, ids: qs.Tensor, cfg: SelCfg,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try attn.bf16.encodeQsaSelectTopK(self.c.dev, &self.c.pipelines, &enc, .{ .scores = self.scores, .ids = self.ids }, .{ .q_offset = self.cfg.q_offset, .ratio = self.cfg.ratio });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const label = try std.fmt.allocPrint(label_alloc, "attn qsa_select_topk (S={d}, NB={d}, off={d})", .{ cfg.seq_len, cfg.nb, cfg.q_offset });
+            if (runPairedOrLog(label, ASel{ .c = ctx, .pso = pso_sel, .scores = sc, .ids = ids1, .cfg = cfg }, BSel{ .c = ctx, .scores = sc, .ids = ids2, .cfg = cfg }, err_count)) |res| {
+                if (served_covered) |cov| markServed(cov, "qsa_select_topk");
+                try appendAndPrintRow(rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffI32(ids1.hostSlice(i32).?, ids2.hostSlice(i32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+            }
+        }
+    }
+
+    // 3) qsa_score_int8 vs v1_qsa_score_i8_nsg4_m3_f16 (zero-init out before BOTH v1 & v2; served shape + rows=3 decode edge)
+    {
+        const ScoreCfg = struct { rows: u32, nb: u32, q_tot_rows: u32, q_row_off: u32, causal_off: i32, causal_ratio: i32 };
+        const score_cfgs = [_]ScoreCfg{
+            .{ .rows = 256, .nb = 512, .q_tot_rows = 256, .q_row_off = 0, .causal_off = 16384, .causal_ratio = 32 },
+            .{ .rows = 3, .nb = 512, .q_tot_rows = 3, .q_row_off = 0, .causal_off = 8192, .causal_ratio = 32 },
+        };
+        for (score_cfgs, 0..) |cfg, c_idx| {
+            try arena.reset();
+            const nsh = attn.int8.computeQsaScoreI8Nsh(cfg.rows, cfg.nb);
+            const q_q = try arena.allocTensor(&.{ 4, @intCast(cfg.q_tot_rows), 128 }, .int8);
+            const q_s = try arena.allocTensor(&.{ 4, @intCast(cfg.q_tot_rows) }, .float32);
+            const pool_q = try arena.allocTensor(&.{ @intCast(cfg.nb), 128 }, .int8);
+            const pool_s = try arena.allocTensor(&.{@intCast(cfg.nb)}, .float32);
+            const out1 = try arena.allocTensor(&.{ @intCast(cfg.rows), @intCast(cfg.nb) }, .float16);
+            const out2 = try arena.allocTensor(&.{ @intCast(cfg.rows), @intCast(cfg.nb) }, .float16);
+            fillI8(q_q.hostSlice(i8).?, 0xA201 + c_idx);
+            fillPosF32(q_s.hostSlice(f32).?, 0xA202 + c_idx, 0.005, 0.02);
+            fillI8(pool_q.hostSlice(i8).?, 0xA203 + c_idx);
+            fillPosF32(pool_s.hostSlice(f32).?, 0xA204 + c_idx, 0.005, 0.02);
+            // Zero-initialize out buffers before BOTH v1 and v2 launches!
+            @memset(out1.hostSlice(u16).?, 0);
+            @memset(out2.hostSlice(u16).?, 0);
+
+            const ASc = struct {
+                c: *qs.Context, pso: qs.Pipeline, qq: qs.Tensor, qs_t: qs.Tensor, pq: qs.Tensor, ps: qs.Tensor, out: qs.Tensor, cfg: ScoreCfg, nsh: u32,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    const p = V1QsaScoreI8P{
+                        .q_tot_rows = self.cfg.q_tot_rows,
+                        .q_row_off = self.cfg.q_row_off,
+                        .nb = self.cfg.nb,
+                        .rows = self.cfg.rows,
+                        .causal_off = self.cfg.causal_off,
+                        .causal_ratio = self.cfg.causal_ratio,
+                        .nsh = self.nsh,
+                    };
+                    enc.setPipeline(self.pso);
+                    try enc.setTensorReadOnly(self.qq, 0);
+                    try enc.setTensorReadOnly(self.qs_t, 1);
+                    try enc.setTensorReadOnly(self.pq, 2);
+                    try enc.setTensorReadOnly(self.ps, 3);
+                    try enc.setTensor(self.out, 4);
+                    try enc.setValue(V1QsaScoreI8P, &p, 5);
+                    try enc.dispatchThreadgroups(.{ self.nsh, ceilDiv(self.cfg.rows, 64), 1 }, .{ 128, 1, 1 });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const BSc = struct {
+                c: *qs.Context, qq: qs.Tensor, qs_t: qs.Tensor, pq: qs.Tensor, ps: qs.Tensor, out: qs.Tensor, cfg: ScoreCfg,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try attn.int8.encodeQsaScoreInt8(self.c.dev, &self.c.pipelines, &enc, .{
+                        .q_q = self.qq, .q_s = self.qs_t, .pool_q = self.pq, .pool_s = self.ps, .out = self.out,
+                    }, .{ .q_row_off = self.cfg.q_row_off, .causal_off = self.cfg.causal_off, .causal_ratio = self.cfg.causal_ratio });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const label = try std.fmt.allocPrint(label_alloc, "attn qsa_score_int8 (rows={d}, nb={d}, nsh={d})", .{ cfg.rows, cfg.nb, nsh });
+            if (runPairedOrLog(label, ASc{ .c = ctx, .pso = pso_score_i8, .qq = q_q, .qs_t = q_s, .pq = pool_q, .ps = pool_s, .out = out1, .cfg = cfg, .nsh = nsh }, BSc{ .c = ctx, .qq = q_q, .qs_t = q_s, .pq = pool_q, .ps = pool_s, .out = out2, .cfg = cfg }, err_count)) |res| {
+                if (served_covered) |cov| markServed(cov, "qsa_score_int8");
+                try appendAndPrintRow(rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(out1.hostSlice(u16).?, out2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+            }
+        }
+    }
+
+    // 4-5) qsa_gather_decode_partial_bf16 vs v1_qsa_decode_parts_gqa8_ch32
+    //      & qsa_gather_decode_merge_bf16 vs v1_qsa_decode_merge_ns65
+    {
+        try arena.reset();
+        const HKV: u32 = 2;
+        const HQ: u32 = 16;
+        const NS: u32 = attn.bf16.QSA_DECODE_MERGE_NS; // 65
+        const K_LEN: u32 = 16384;
+        const KB: u32 = 512;
+        const RATIO: u32 = 32;
+        const SCALE: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+        const q_t = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+        const k_t = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .bfloat16);
+        const v_t = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .bfloat16);
+        const blk_t = try arena.allocTensor(&.{KB}, .int32);
+        const pacc1 = try arena.allocTensor(&.{ HQ, NS, 256 }, .float32);
+        const pml1 = try arena.allocTensor(&.{ HQ, NS, 2 }, .float32);
+        const pacc2 = try arena.allocTensor(&.{ HQ, NS, 256 }, .float32);
+        const pml2 = try arena.allocTensor(&.{ HQ, NS, 2 }, .float32);
+        const out1 = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+        const out2 = try arena.allocTensor(&.{ 1, HQ, 1, 256 }, .bfloat16);
+
+        fillBf16(q_t.hostSlice(u16).?, 0xA301, 0.5);
+        fillBf16(k_t.hostSlice(u16).?, 0xA302, 0.5);
+        fillBf16(v_t.hostSlice(u16).?, 0xA303, 0.5);
+        for (blk_t.hostSlice(i32).?, 0..) |*b, idx| {
+            b.* = if (idx < 480) @intCast(idx) else 0x7fffffff;
+        }
+        @memset(pacc1.hostSlice(f32).?, -99.0);
+        @memset(pacc2.hostSlice(f32).?, -88.0);
+        @memset(pml1.hostSlice(f32).?, -99.0);
+        @memset(pml2.hostSlice(f32).?, -88.0);
+
+        const pp = V1QsaDecodePartsP{
+            .ratio = RATIO,
+            .k_len = K_LEN,
+            .kb = KB,
+            .scale = SCALE,
+            .ns = NS,
+            .q_s1 = 256,
+            .q_s3 = 1,
+            .k_s1 = K_LEN * 256,
+            .k_s2 = 256,
+            .k_s3 = 1,
+            .v_s1 = K_LEN * 256,
+            .v_s2 = 256,
+            .v_s3 = 1,
+            .bl_s2 = 1,
+        };
+        const AParts = struct {
+            c: *qs.Context, pso: qs.Pipeline, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, blk: qs.Tensor, pacc: qs.Tensor, pml: qs.Tensor, pp: V1QsaDecodePartsP,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                enc.setPipeline(self.pso);
+                try enc.setTensorReadOnly(self.q, 0);
+                try enc.setTensorReadOnly(self.k, 1);
+                try enc.setTensorReadOnly(self.v, 2);
+                try enc.setTensorReadOnly(self.blk, 3);
+                try enc.setTensor(self.pacc, 4);
+                try enc.setTensor(self.pml, 5);
+                try enc.setValue(V1QsaDecodePartsP, &self.pp, 6);
+                try enc.dispatchThreadgroups(.{ NS, HKV, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const BParts = struct {
+            c: *qs.Context, q: qs.Tensor, k: qs.Tensor, v: qs.Tensor, blk: qs.Tensor, pacc: qs.Tensor, pml: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try attn.bf16.encodeQsaGatherDecodePartial(self.c.dev, &self.c.pipelines, &enc, .{
+                    .q = self.q, .k = self.k, .v = self.v, .blocks = self.blk, .pacc = self.pacc, .pml = self.pml,
+                }, .{ .ratio = RATIO, .k_len = K_LEN, .n_splits = NS, .scale = SCALE });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        if (runPairedOrLog("attn qsa_gather_decode_partial (K=16384, NS=65)", AParts{ .c = ctx, .pso = pso_parts, .q = q_t, .k = k_t, .v = v_t, .blk = blk_t, .pacc = pacc1, .pml = pml1, .pp = pp }, BParts{ .c = ctx, .q = q_t, .k = k_t, .v = v_t, .blk = blk_t, .pacc = pacc2, .pml = pml2 }, err_count)) |res| {
+            if (served_covered) |cov| markServed(cov, "qsa_gather_decode_partial_bf16");
+            const bad = diffF32(pacc1.hostSlice(f32).?, pacc2.hostSlice(f32).?) + diffF32(pml1.hostSlice(f32).?, pml2.hostSlice(f32).?);
+            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "attn qsa_gather_decode_partial (K=16384, NS=65)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+        }
+
+        // Merge (HQ=16, NS=65, D=256 — NO params buffer!)
+        const AMerge = struct {
+            c: *qs.Context, pso: qs.Pipeline, pacc: qs.Tensor, pml: qs.Tensor, out: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                enc.setPipeline(self.pso);
+                try enc.setTensorReadOnly(self.pacc, 0);
+                try enc.setTensorReadOnly(self.pml, 1);
+                try enc.setTensor(self.out, 2);
+                try enc.dispatchThreadgroups(.{ HQ, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const BMerge = struct {
+            c: *qs.Context, pacc: qs.Tensor, pml: qs.Tensor, out: qs.Tensor,
+            pub fn run(self: @This()) !f64 {
+                var cb = try self.c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try attn.bf16.encodeQsaGatherDecodeMerge(self.c.dev, &self.c.pipelines, &enc, .{ .pacc = self.pacc, .pml = self.pml, .out = self.out });
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        if (runPairedOrLog("attn qsa_gather_decode_merge (HQ=16, NS=65)", AMerge{ .c = ctx, .pso = pso_merge, .pacc = pacc1, .pml = pml1, .out = out1 }, BMerge{ .c = ctx, .pacc = pacc2, .pml = pml2, .out = out2 }, err_count)) |res| {
+            if (served_covered) |cov| markServed(cov, "qsa_gather_decode_merge_bf16");
+            try appendAndPrintRow(rows, std.testing.allocator, .{ .name = "attn qsa_gather_decode_merge (HQ=16, NS=65)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(out1.hostSlice(u16).?, out2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+        }
+    }
+
+    // 6) qsa_tree_decode_batch_bf16 vs v1_qsa_tree_dec_solo_multiq_w4_ns40
+    //    BOTH tree_mode=0 and tree_mode=1 0-ULP parity + paired A/B/B/A at served shape
+    //    (hkv=2, hq=16, qL=3, nk_len=3, hist_len=16384, kb=512, ratio=32, ns=40)
+    {
+        const HKV: u32 = 2;
+        const HQ: u32 = 16;
+        const QL: u32 = 3;
+        const NK_LEN: u32 = 3;
+        const HIST_LEN: u32 = 16384;
+        const KB: u32 = 512;
+        const RATIO: u32 = 32;
+        const NS: u32 = attn.bf16.QSA_TREE_DECODE_NS; // 40
+        const SCALE: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+        for ([_]i32{ 0, 1 }) |tree_mode| {
+            try arena.reset();
+            const qb = try arena.allocTensor(&.{ 1, HQ, QL, 256 }, .bfloat16);
+            const nkb = try arena.allocTensor(&.{ 1, HKV, NK_LEN, 256 }, .bfloat16);
+            const nvb = try arena.allocTensor(&.{ 1, HKV, NK_LEN, 256 }, .bfloat16);
+            const blkb = try arena.allocTensor(&.{ QL, KB }, .int32);
+            const ancb = try arena.allocTensor(&.{QL}, .uint32);
+            const metab = try arena.allocTensor(&.{20}, .int32);
+            const hk0 = try arena.allocTensor(&.{ 1, HKV, HIST_LEN, 256 }, .bfloat16);
+            const hv0 = try arena.allocTensor(&.{ 1, HKV, HIST_LEN, 256 }, .bfloat16);
+            const pacc1 = try arena.allocTensor(&.{ HQ, QL, NS, 256 }, .float32);
+            const pml1 = try arena.allocTensor(&.{ HQ, QL, NS, 2 }, .float32);
+            const pacc2 = try arena.allocTensor(&.{ HQ, QL, NS, 256 }, .float32);
+            const pml2 = try arena.allocTensor(&.{ HQ, QL, NS, 2 }, .float32);
+
+            fillBf16(qb.hostSlice(u16).?, 0xA401 + @as(u64, @intCast(tree_mode)), 0.5);
+            fillBf16(nkb.hostSlice(u16).?, 0xA402, 0.5);
+            fillBf16(nvb.hostSlice(u16).?, 0xA403, 0.5);
+            fillBf16(hk0.hostSlice(u16).?, 0xA404, 0.5);
+            fillBf16(hv0.hostSlice(u16).?, 0xA405, 0.5);
+            const bs = blkb.hostSlice(i32).?;
+            for (0..QL) |w| {
+                for (0..KB) |bi| {
+                    const bval: i32 = @intCast(bi + w * 2);
+                    bs[w * KB + bi] = if (bi < 460 and bval < @as(i32, @intCast(HIST_LEN / RATIO))) bval else 0x7fffffff;
+                }
+            }
+            const as = ancb.hostSlice(u32).?;
+            as[0] = 0b001;
+            as[1] = 0b011;
+            as[2] = 0b101;
+            const ms = metab.hostSlice(i32).?;
+            @memset(ms, 0);
+            ms[0] = @intCast(RATIO);
+            ms[1] = @bitCast(SCALE);
+            ms[2] = @intCast(QL);
+            ms[3] = @intCast(KB);
+            ms[4] = 1;
+            ms[5] = 0;
+            ms[6] = @intCast(QL);
+            ms[8] = 0;
+            ms[9] = @intCast(QL);
+            ms[10] = @intCast(HIST_LEN);
+            ms[11] = if (tree_mode != 0) @intCast(HIST_LEN / RATIO) else 0;
+            ms[16] = @intCast(NK_LEN);
+            ms[17] = tree_mode;
+            ms[18] = @intCast(KB);
+            @memset(pacc1.hostSlice(f32).?, -99.0);
+            @memset(pacc2.hostSlice(f32).?, -88.0);
+            @memset(pml1.hostSlice(f32).?, -99.0);
+            @memset(pml2.hostSlice(f32).?, -88.0);
+
+            const tp = V1QsaTreeDecP{
+                .q_st1 = QL * 256,
+                .q_st2 = 256,
+                .q_st3 = 1,
+                .nk_st1 = NK_LEN * 256,
+                .nk_st2 = 256,
+                .nk_st3 = 1,
+                .nv_st1 = NK_LEN * 256,
+                .nv_st2 = 256,
+                .nv_st3 = 1,
+                .hk_st1 = HIST_LEN * 256,
+                .hk_st2 = 256,
+                .hk_st3 = 1,
+                .hv_st1 = HIST_LEN * 256,
+                .hv_st2 = 256,
+                .hv_st3 = 1,
+            };
+            const ATree = struct {
+                c: *qs.Context, pso: qs.Pipeline, qb: qs.Tensor, nkb: qs.Tensor, nvb: qs.Tensor, blkb: qs.Tensor, ancb: qs.Tensor, metab: qs.Tensor, hk0: qs.Tensor, hv0: qs.Tensor, pacc: qs.Tensor, pml: qs.Tensor, tp: V1QsaTreeDecP,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    enc.setPipeline(self.pso);
+                    try enc.setTensorReadOnly(self.qb, 0);
+                    try enc.setTensorReadOnly(self.nkb, 1);
+                    try enc.setTensorReadOnly(self.nvb, 2);
+                    try enc.setTensorReadOnly(self.blkb, 3);
+                    try enc.setTensorReadOnly(self.ancb, 4);
+                    try enc.setTensorReadOnly(self.metab, 5);
+                    try enc.setTensorReadOnly(self.hk0, 6);
+                    try enc.setTensorReadOnly(self.hv0, 7);
+                    try enc.setTensor(self.pacc, 8);
+                    try enc.setTensor(self.pml, 9);
+                    try enc.setValue(V1QsaTreeDecP, &self.tp, 10);
+                    try enc.dispatchThreadgroups(.{ NS, HKV, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const BTree = struct {
+                c: *qs.Context, qb: qs.Tensor, nkb: qs.Tensor, nvb: qs.Tensor, blkb: qs.Tensor, ancb: qs.Tensor, metab: qs.Tensor, hk0: qs.Tensor, hv0: qs.Tensor, pacc: qs.Tensor, pml: qs.Tensor,
+                pub fn run(self: @This()) !f64 {
+                    var cb = try self.c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try attn.bf16.encodeQsaTreeDecodeBatch(self.c.dev, &self.c.pipelines, &enc, .{
+                        .qb = self.qb, .nkb = self.nkb, .nvb = self.nvb, .blkb = self.blkb, .ancb = self.ancb,
+                        .metab = self.metab, .hk0 = self.hk0, .hv0 = self.hv0, .pacc = self.pacc, .pml = self.pml,
+                    }, .{ .hkv = HKV, .m_chunk = QL });
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            };
+            const label = try std.fmt.allocPrint(label_alloc, "attn qsa_tree_decode_batch (mode={d}, H=16384)", .{tree_mode});
+            if (runPairedOrLog(label, ATree{ .c = ctx, .pso = pso_tree, .qb = qb, .nkb = nkb, .nvb = nvb, .blkb = blkb, .ancb = ancb, .metab = metab, .hk0 = hk0, .hv0 = hv0, .pacc = pacc1, .pml = pml1, .tp = tp }, BTree{ .c = ctx, .qb = qb, .nkb = nkb, .nvb = nvb, .blkb = blkb, .ancb = ancb, .metab = metab, .hk0 = hk0, .hv0 = hv0, .pacc = pacc2, .pml = pml2 }, err_count)) |res| {
+                if (served_covered) |cov| markServed(cov, "qsa_tree_decode_batch_bf16");
+                const bad = diffF32(pacc1.hostSlice(f32).?, pacc2.hostSlice(f32).?) + diffF32(pml1.hostSlice(f32).?, pml2.hostSlice(f32).?);
+                try appendAndPrintRow(rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = min_ratio });
+            }
+        }
+    }
 }
 
-test "turbonax-pr33 delta2: lm_head compile-time-BM v1 + 3 paired attn int8 graphs" {
+test "served QSA (5 kernels) + int8_row_quant + Row2 GEMV M=4 paired A/B/B/A gate" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
-    // 640 MiB arena fits served Qwen4 vocab V=248320 x K=2048 HINT8 weight matrix (~509 MB) cleanly.
-    var arena = try ctx.createArena(640 * 1024 * 1024);
+    var arena = try ctx.createArena(192 * 1024 * 1024);
     defer arena.deinit();
 
     var label_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2393,263 +2856,11 @@ test "turbonax-pr33 delta2: lm_head compile-time-BM v1 + 3 paired attn int8 grap
     var err_count: usize = 0;
     const MIN_RATIO: f64 = 0.95;
 
-    // 1. Verbatim compile-time-specialized 25b193e LM-Head HINT8 & Q4-G64 Argmax + STEP=7 Reduce (shards=1)
-    //    Covers BOTH served `f16` x_rot at `V=248320` (`rotateHint8XWithDtype .float16`, `shards=1`, `softcap=0`)
-    //    AND `bf16` x_rot at `V=16384` and `V=248320`.
-    {
-        const V1S6P = extern struct { m: u32, vocab: u32, k: u32, n_tot: u32, num_tgs: u32, has_mask: u32, sc: u32, isc: u32 };
-        const V1S7P = extern struct { m: u32, num_tgs: u32, shards: u32, vocab: u32 };
-        const pso_s6_16k = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s6_248k_f16 = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_f16_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_f16_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_f16_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_f16_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s6_248k_bf16 = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_bf16_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_bf16_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_bf16_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_v248320_bf16_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s10_16k = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s10_248k_f16 = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_f16_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_f16_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_f16_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_f16_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s10_248k_bf16 = [4]qs.Pipeline{
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_bf16_bm1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_bf16_bm4", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_bf16_bm8", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-            try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_v248320_bf16_bm16", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe }),
-        };
-        const pso_s7_248k_s1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step7_reduce_pmass_v248320_s1", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
-        const K: u32 = 2048;
-        const NB: u32 = K / 256;
+    try runRow2GemvAndDenseInt8Gates(&ctx, &arena, label_alloc, &rows, null, &err_count, MIN_RATIO);
+    try runServedQsaAndInt8RowQuantGates(&ctx, &arena, label_alloc, &rows, null, &err_count, MIN_RATIO);
 
-        // GPU steady-clock warmup before sample 1 so DVFS P-state does not shift mid-sweep
-        {
-            try arena.reset();
-            const VW: u32 = 16384;
-            const ntg_w: u32 = (VW + 15) / 16;
-            const xw = try arena.allocTensor(&.{ 16, K }, .bfloat16);
-            const wqw = try arena.allocTensor(&.{ VW, K }, .int8);
-            const wsw = try arena.allocTensor(&.{ NB, VW }, .float32);
-            const mkw = try arena.allocTensor(&.{1}, .uint8);
-            const ovw = try arena.allocTensor(&.{ 16, ntg_w }, .float32);
-            const oiw = try arena.allocTensor(&.{ 16, ntg_w }, .int32);
-            fillBf16(xw.hostSlice(u16).?, 0x7001, 0.5);
-            fillI8(wqw.hostSlice(i8).?, 0x7002);
-            fillPosF32(wsw.hostSlice(f32).?, 0x7003, 0.004, 0.015);
-            mkw.hostSlice(u8).?[0] = 0;
-            for (0..24) |_| {
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                const pw = V1S6P{ .m = 16, .vocab = VW, .k = K, .n_tot = VW, .num_tgs = ntg_w, .has_mask = 0, .sc = 0, .isc = 0 };
-                enc.setPipeline(pso_s6_16k[3]);
-                try enc.setTensorReadOnly(xw, 0);
-                try enc.setTensorReadOnly(wqw, 1);
-                try enc.setTensorReadOnly(wsw, 2);
-                try enc.setTensorReadOnly(mkw, 3);
-                try enc.setTensor(ovw, 4);
-                try enc.setTensor(oiw, 5);
-                try enc.setValue(V1S6P, &pw, 6);
-                try enc.dispatchThreadgroups(.{ ntg_w, 1, 1 }, .{ 256, 1, 1 });
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-        }
-
-        const Cfgs = [_]struct { v: u32, dt: qs.DType, tag: []const u8, s6: [4]qs.Pipeline, s10: [4]qs.Pipeline, run_s7: bool }{
-            .{ .v = 248320, .dt = .float16, .tag = "f16", .s6 = pso_s6_248k_f16, .s10 = pso_s10_248k_f16, .run_s7 = true },
-            .{ .v = 248320, .dt = .bfloat16, .tag = "bf16", .s6 = pso_s6_248k_bf16, .s10 = pso_s10_248k_bf16, .run_s7 = false },
-            .{ .v = 16384, .dt = .bfloat16, .tag = "bf16", .s6 = pso_s6_16k, .s10 = pso_s10_16k, .run_s7 = false },
-        };
-        const M_H8 = [4]u32{ 1, 4, 8, 16 };
-        const M_Q4 = [4]u32{ 1, 4, 8, 16 };
-
-        for (Cfgs) |cfg| {
-            const V = cfg.v;
-            const ntg_h8: u32 = (V + 15) / 16;
-            const ntg_q4: u32 = (V + 31) / 32;
-
-            try arena.reset();
-            const wq = try arena.allocTensor(&.{ @intCast(V), K }, .int8);
-            const ws = try arena.allocTensor(&.{ NB, @intCast(V) }, .float32);
-            const mask = try arena.allocTensor(&.{1}, .uint8);
-            fillI8(wq.hostSlice(i8).?, 0x7200 + V);
-            fillPosF32(ws.hostSlice(f32).?, 0x7300 + V, 0.004, 0.015);
-            mask.hostSlice(u8).?[0] = 0;
-
-            const x16 = try arena.allocTensor(&.{ 16, K }, cfg.dt);
-            fillByDType(x16, 0x7100 + V, 0.5);
-            const v1_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_h8) }, .float32);
-            const i1_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_h8) }, .int32);
-            const v2_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_h8) }, .float32);
-            const i2_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_h8) }, .int32);
-
-            for (M_H8, 0..) |M, mi| {
-                const x = try qs.Tensor.initContiguous(x16.mtl_buf, x16.byte_offset, x16.host_ptr, &.{ @intCast(M), K }, cfg.dt);
-                const v1 = try qs.Tensor.initContiguous(v1_16.mtl_buf, v1_16.byte_offset, v1_16.host_ptr, &.{ @intCast(M), @intCast(ntg_h8) }, .float32);
-                const idx1 = try qs.Tensor.initContiguous(i1_16.mtl_buf, i1_16.byte_offset, i1_16.host_ptr, &.{ @intCast(M), @intCast(ntg_h8) }, .int32);
-                const v2 = try qs.Tensor.initContiguous(v2_16.mtl_buf, v2_16.byte_offset, v2_16.host_ptr, &.{ @intCast(M), @intCast(ntg_h8) }, .float32);
-                const idx2 = try qs.Tensor.initContiguous(i2_16.mtl_buf, i2_16.byte_offset, i2_16.host_ptr, &.{ @intCast(M), @intCast(ntg_h8) }, .int32);
-
-                const A = struct {
-                    c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, m: u32, v: u32, ntg: u32,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        const p = V1S6P{ .m = self.m, .vocab = self.v, .k = K, .n_tot = self.v, .num_tgs = self.ntg, .has_mask = 0, .sc = 0, .isc = 0 };
-                        enc.setPipeline(self.pso);
-                        try enc.setTensorReadOnly(self.x, 0);
-                        try enc.setTensorReadOnly(self.wq, 1);
-                        try enc.setTensorReadOnly(self.ws, 2);
-                        try enc.setTensorReadOnly(self.mk, 3);
-                        try enc.setTensor(self.ov, 4);
-                        try enc.setTensor(self.oi, 5);
-                        try enc.setValue(V1S6P, &p, 6);
-                        try enc.dispatchThreadgroups(.{ self.ntg, 1, 1 }, .{ 256, 1, 1 });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                const B = struct {
-                    c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, v: u32,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        _ = try int8.lm_head_argmax.encodeLmHeadHint8BlockArgmax(self.c.dev, &self.c.pipelines, &enc, .{
-                            .x_rot = self.x, .wq = self.wq, .ws = self.ws, .mask = self.mk, .out_v = self.ov, .out_i = self.oi, .vocab = self.v,
-                        });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                const label = try std.fmt.allocPrint(label_alloc, "nax_int8 lm_head_hint8_{s} (M={d}, V={d})", .{ cfg.tag, M, V });
-                if (runPairedOrLog(label, A{ .c = &ctx, .pso = cfg.s6[mi], .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = idx1, .m = M, .v = V, .ntg = ntg_h8 }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = idx2, .v = V }, &err_count)) |res| {
-                    const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(idx1.hostSlice(i32).?, idx2.hostSlice(i32).?);
-                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-                }
-
-                // Served STEP=7 reduce at V=248320, NUM_TGS=15520, SHARDS=1 (M=1 and M=16)
-                if (cfg.run_s7 and (M == 1 or M == 16)) {
-                    const pm1 = try arena.allocTensor(&.{ @intCast(M), 1, 4 }, .float32);
-                    const pm2 = try arena.allocTensor(&.{ @intCast(M), 1, 4 }, .float32);
-                    const AR = struct {
-                        c: *qs.Context, pso: qs.Pipeline, ov: qs.Tensor, oi: qs.Tensor, pm: qs.Tensor, m: u32,
-                        pub fn run(self: @This()) !f64 {
-                            var cb = try self.c.beginCommandBuffer(true);
-                            var enc = try cb.beginCompute();
-                            const p = V1S7P{ .m = self.m, .num_tgs = 15520, .shards = 1, .vocab = 248320 };
-                            enc.setPipeline(self.pso);
-                            try enc.setTensorReadOnly(self.ov, 0);
-                            try enc.setTensorReadOnly(self.oi, 1);
-                            try enc.setTensor(self.pm, 2);
-                            try enc.setValue(V1S7P, &p, 3);
-                            try enc.dispatchThreadgroups(.{ 1, self.m, 1 }, .{ 256, 1, 1 });
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    };
-                    const BR = struct {
-                        c: *qs.Context, ov: qs.Tensor, oi: qs.Tensor, pm: qs.Tensor,
-                        pub fn run(self: @This()) !f64 {
-                            var cb = try self.c.beginCommandBuffer(true);
-                            var enc = try cb.beginCompute();
-                            _ = try int8.lm_head_argmax.encodeBlockArgmaxReducePmass(self.c.dev, &self.c.pipelines, &enc, .{
-                                .out_v = self.ov, .out_i = self.oi, .pmass = self.pm, .vocab = 248320,
-                            });
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    };
-                    const rlabel = try std.fmt.allocPrint(label_alloc, "nax_int8 block_argmax_reduce_s1 (M={d}, V=248320)", .{M});
-                    if (runPairedOrLog(rlabel, AR{ .c = &ctx, .pso = pso_s7_248k_s1, .ov = v1, .oi = idx1, .pm = pm1, .m = M }, BR{ .c = &ctx, .ov = v1, .oi = idx1, .pm = pm2 }, &err_count)) |rr| {
-                        try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = rlabel, .v1_us = rr.arm_a_us, .v2_us = rr.arm_b_us, .ratio = rr.ratio, .mismatches = diffF32(pm1.hostSlice(f32).?, pm2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-                    }
-                }
-            }
-
-            // Q4-G64 M=1 and M=16
-            try arena.reset();
-            const wq4 = try arena.allocTensor(&.{ @intCast(V), K / 2 }, .uint8);
-            const ws4 = try arena.allocTensor(&.{ @intCast(V), K / 64 }, .float16);
-            const mk4 = try arena.allocTensor(&.{1}, .uint8);
-            const xq4_16 = try arena.allocTensor(&.{ 16, K }, cfg.dt);
-            const qv1_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_q4) }, .float32);
-            const qi1_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_q4) }, .int32);
-            const qv2_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_q4) }, .float32);
-            const qi2_16 = try arena.allocTensor(&.{ 16, @intCast(ntg_q4) }, .int32);
-            fillByDType(xq4_16, 0x7401 + V, 0.5);
-            @memset(wq4.hostSlice(u8).?, 0x5A);
-            @memset(ws4.hostSlice(u16).?, 0x2C00);
-            mk4.hostSlice(u8).?[0] = 0;
-
-            for (M_Q4, 0..) |M, qi| {
-                const xq4 = try qs.Tensor.initContiguous(xq4_16.mtl_buf, xq4_16.byte_offset, xq4_16.host_ptr, &.{ @intCast(M), K }, cfg.dt);
-                const qv1 = try qs.Tensor.initContiguous(qv1_16.mtl_buf, qv1_16.byte_offset, qv1_16.host_ptr, &.{ @intCast(M), @intCast(ntg_q4) }, .float32);
-                const qi1 = try qs.Tensor.initContiguous(qi1_16.mtl_buf, qi1_16.byte_offset, qi1_16.host_ptr, &.{ @intCast(M), @intCast(ntg_q4) }, .int32);
-                const qv2 = try qs.Tensor.initContiguous(qv2_16.mtl_buf, qv2_16.byte_offset, qv2_16.host_ptr, &.{ @intCast(M), @intCast(ntg_q4) }, .float32);
-                const qi2 = try qs.Tensor.initContiguous(qi2_16.mtl_buf, qi2_16.byte_offset, qi2_16.host_ptr, &.{ @intCast(M), @intCast(ntg_q4) }, .int32);
-
-                const AQ = struct {
-                    c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, m: u32, v: u32, ntg: u32,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        const p = V1S6P{ .m = self.m, .vocab = self.v, .k = K, .n_tot = self.v, .num_tgs = self.ntg, .has_mask = 0, .sc = 0, .isc = 0 };
-                        enc.setPipeline(self.pso);
-                        try enc.setTensorReadOnly(self.x, 0);
-                        try enc.setTensorReadOnly(self.wq, 1);
-                        try enc.setTensorReadOnly(self.ws, 2);
-                        try enc.setTensorReadOnly(self.mk, 3);
-                        try enc.setTensor(self.ov, 4);
-                        try enc.setTensor(self.oi, 5);
-                        try enc.setValue(V1S6P, &p, 6);
-                        try enc.dispatchThreadgroups(.{ self.ntg, 1, 1 }, .{ 256, 1, 1 });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                const BQ = struct {
-                    c: *qs.Context, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, v: u32,
-                    pub fn run(self: @This()) !f64 {
-                        var cb = try self.c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        _ = try int8.lm_head_argmax.encodeLmHeadQ4G64BlockArgmax(self.c.dev, &self.c.pipelines, &enc, .{
-                            .x_rot = self.x, .wq_q4 = self.wq, .ws_q4 = self.ws, .mask = self.mk, .out_v = self.ov, .out_i = self.oi, .vocab = self.v,
-                        });
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                };
-                const qlabel = try std.fmt.allocPrint(label_alloc, "nax_int8 lm_head_q4_{s} (M={d}, V={d})", .{ cfg.tag, M, V });
-                if (runPairedOrLog(qlabel, AQ{ .c = &ctx, .pso = cfg.s10[qi], .x = xq4, .wq = wq4, .ws = ws4, .mk = mk4, .ov = qv1, .oi = qi1, .m = M, .v = V, .ntg = ntg_q4 }, BQ{ .c = &ctx, .x = xq4, .wq = wq4, .ws = ws4, .mk = mk4, .ov = qv2, .oi = qi2, .v = V }, &err_count)) |res| {
-                    const bad = diffF32(qv1.hostSlice(f32).?, qv2.hostSlice(f32).?) + diffI32(qi1.hostSlice(i32).?, qi2.hostSlice(i32).?);
-                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = qlabel, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
-                }
-            }
-        }
-    }
-
-    // 2. All 3 paired verbatim-25b193e attn INT8/Q8 graphs
-    try runThreePairedAttnInt8Graphs(&ctx, &arena, &rows, &err_count, MIN_RATIO);
-
-    printGateTable("turbonax-pr33 Delta2 Gate: Compile-Time-BM v1 lm_head + 3 Paired Attn INT8 (>= 0.95x, 0-ULP)", rows.items);
-    std.debug.print("\ntimed {d} of 142 (untimed={d})\n", .{ TIMED_GRAPH_IDS.len, 142 - TIMED_GRAPH_IDS.len });
+    printGateTable("Served QSA (5 kernels) + int8_row_quant + Row2 GEMV M=4 (>= 0.95x, 0-ULP)", rows.items);
+    std.debug.print("\n57-graph catalog: 28 served + 29 undispatched\n", .{});
 
     var fail_count: usize = err_count;
     for (rows.items) |r| {

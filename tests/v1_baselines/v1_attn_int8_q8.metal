@@ -3,9 +3,9 @@
 //   1. `src/attention/nax_tiles.metal` + `src/attention/nax_attention.metal` + `src/attention/nax_attention_256q8_entry.metal`
 //      -> `v1_nax_prefill_int8_dk256_wn2` (NAX INT8 QK + BF16 V prefill, DK=DV=256, WM=4, WN=2)
 //   2. `src/dit/int8_attn_quant.metal`
-//      -> `v1_int8_row_quant_d128` (`ROWS=1, D=128, SG=4, HAS_MEAN=0, CONTIG=1, DIVIDE=0`)
-//      -> `v1_nax_attn_q8_quant_q64` (`ROWS=64, D=256, SG=4, HAS_MEAN=0, CONTIG=1, DIVIDE=0`)
-//      -> `v1_nax_attn_q8_quant_k32` (`ROWS=32, D=256, SG=4, HAS_MEAN=1, CONTIG=1, DIVIDE=0`)
+//      -> `v1_int8_row_quant_d128` (`ROWS=1, D=128, SG=8, HAS_MEAN=0, CONTIG=1, DIVIDE=1`)
+//      -> `v1_nax_attn_q8_quant_q64` (`ROWS=64, D=256, SG=1, HAS_MEAN=0, CONTIG=0, DIVIDE=0`)
+//      -> `v1_nax_attn_q8_quant_k32` (`ROWS=32, D=256, SG=1, HAS_MEAN=1, CONTIG=0, DIVIDE=0`)
 // Adapted only in their `kernel void` signatures and buffer bindings for Quicksilver launch.
 
 #include <metal_stdlib>
@@ -1616,7 +1616,8 @@ kernel void v1_int8_row_quant_d128(
     uint sgi [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    v1_int8_attn_quant_body<bfloat, 128, 1, 4, false, true, false>(x, mean, q, scales, p, tgid, sgi, lane);
+    // Matches served 25b193e qsa.zig: quantRows(x, 1, null, 1e-20, divide=true, contig=true), SG=8.
+    v1_int8_attn_quant_body<bfloat, 128, 1, 8, false, true, true>(x, mean, q, scales, p, tgid, sgi, lane);
 }
 
 kernel void v1_nax_attn_q8_quant_q64(
@@ -1629,7 +1630,8 @@ kernel void v1_nax_attn_q8_quant_q64(
     uint sgi [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    v1_int8_attn_quant_body<bfloat, 256, 64, 4, false, true, false>(x, mean, q, scales, p, tgid, sgi, lane);
+    // Matches served 25b193e nax_attention.zig:277: contig_ok=false -> CONTIG=0, SG=1.
+    v1_int8_attn_quant_body<bfloat, 256, 64, 1, false, false, false>(x, mean, q, scales, p, tgid, sgi, lane);
 }
 
 kernel void v1_nax_attn_q8_quant_k32(
@@ -1642,5 +1644,6 @@ kernel void v1_nax_attn_q8_quant_k32(
     uint sgi [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    v1_int8_attn_quant_body<bfloat, 256, 32, 4, true, true, false>(x, mean, q, scales, p, tgid, sgi, lane);
+    // Matches served 25b193e nax_attention.zig:277: contig_ok=false -> CONTIG=0, SG=1, HAS_MEAN=true.
+    v1_int8_attn_quant_body<bfloat, 256, 32, 1, true, false, false>(x, mean, q, scales, p, tgid, sgi, lane);
 }

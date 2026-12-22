@@ -60,8 +60,8 @@ pub fn launchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) La
     };
 }
 
-test "turbonax-nax-bf16: all 34 graphs validate comptime and have exact ABI sizes" {
-    try std.testing.expectEqual(@as(usize, 34), graphs.GRAPHS.len);
+test "turbonax-nax-bf16: all 14 graphs validate comptime and have exact ABI sizes" {
+    try std.testing.expectEqual(@as(usize, 14), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxBf16GemmParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(NaxBf16MoeParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(Q4RowInvParams));

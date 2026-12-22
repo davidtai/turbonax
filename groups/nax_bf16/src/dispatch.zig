@@ -55,25 +55,8 @@ pub const EpilogueKind = enum(u8) {
 
 pub const GraphId = enum(u8) {
     gemm_nt_bf16,
-    gemm_nn_bf16,
     gemm_q4_g64_bf16,
-    gemm_q8_g64_bf16,
-    gemm_q2_g64_bf16,
-    gemm_nt_residual_bf16,
-    gemm_nt_bias_bf16,
-    gemm_q4_g64_residual_bf16,
-    gemm_q4_g64_silu_bf16,
-    gemm_fp8_e4m3_bf16,
-    gemm_fp8_b128_bf16,
-    gemm_q4_0_bf16,
-    gemm_q8_0_bf16,
-    gemm_mxfp4_bf16,
     narrow_nt_bf16,
-    narrow_nt_residual_bf16,
-    narrow_q4_g64_bf16,
-    narrow_q4_g64_silu_bf16,
-    narrow_fp8_b128_bf16,
-    narrow_mxfp4_bf16,
 };
 
 pub const DenseWeight = struct {
@@ -240,33 +223,16 @@ fn makeSelection(
     };
 }
 
-/// Complete static table of all 20 supported dense + narrow decode composable NAX BF16 graphs.
+/// Complete static table of all 3 supported dense + narrow decode composable NAX BF16 graphs.
 pub const SUPPORTED_COMPOSITIONS = [_]GraphSelection{
     makeSelection(.gemm_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nt_bf16, 1, false),
-    makeSelection(.gemm_nn_bf16, .dense_bf16_nn, .none, fusion_gen.nax_bf16_gemm_nn_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nn_bf16, 1, false),
     makeSelection(.gemm_q4_g64_bf16, .mlx_q4_g64, .none, fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_g64_bf16, 64, true),
-    makeSelection(.gemm_q8_g64_bf16, .mlx_q8_g64, .none, fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q8_g64_bf16, 64, true),
-    makeSelection(.gemm_q2_g64_bf16, .mlx_q2_g64, .none, fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q2_g64_bf16, 64, true),
-    makeSelection(.gemm_nt_residual_bf16, .dense_bf16_nt, .residual_add, fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nt_residual_bf16, 1, false),
-    makeSelection(.gemm_nt_bias_bf16, .dense_bf16_nt, .bias_add, fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nt_bias_bf16, 1, false),
-    makeSelection(.gemm_q4_g64_residual_bf16, .mlx_q4_g64, .residual_add, fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_g64_residual_bf16, 64, true),
-    makeSelection(.gemm_q4_g64_silu_bf16, .mlx_q4_g64, .silu, fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_g64_silu_bf16, 64, true),
-    makeSelection(.gemm_fp8_e4m3_bf16, .fp8_e4m3, .none, fusion_gen.nax_bf16_gemm_fp8_e4m3_bf16_metal_fn, graphs.graph_nax_bf16_gemm_fp8_e4m3_bf16, 32, true),
-    makeSelection(.gemm_fp8_b128_bf16, .fp8_block128, .none, fusion_gen.nax_bf16_gemm_fp8_b128_bf16_metal_fn, graphs.graph_nax_bf16_gemm_fp8_b128_bf16, 32, true),
-    makeSelection(.gemm_q4_0_bf16, .gguf_q4_0, .none, fusion_gen.nax_bf16_gemm_q4_0_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_0_bf16, 32, true),
-    makeSelection(.gemm_q8_0_bf16, .gguf_q8_0, .none, fusion_gen.nax_bf16_gemm_q8_0_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q8_0_bf16, 32, true),
-    makeSelection(.gemm_mxfp4_bf16, .mxfp4, .none, fusion_gen.nax_bf16_gemm_mxfp4_bf16_metal_fn, graphs.graph_nax_bf16_gemm_mxfp4_bf16, 32, true),
     makeSelection(.narrow_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_narrow_nt_bf16_metal_fn, graphs.graph_nax_bf16_narrow_nt_bf16, 1, false),
-    makeSelection(.narrow_nt_residual_bf16, .dense_bf16_nt, .residual_add, fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_fn, graphs.graph_nax_bf16_narrow_nt_residual_bf16, 1, false),
-    makeSelection(.narrow_q4_g64_bf16, .mlx_q4_g64, .none, fusion_gen.nax_bf16_narrow_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_narrow_q4_g64_bf16, 64, true),
-    makeSelection(.narrow_q4_g64_silu_bf16, .mlx_q4_g64, .silu, fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_fn, graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16, 64, true),
-    makeSelection(.narrow_fp8_b128_bf16, .fp8_block128, .none, fusion_gen.nax_bf16_narrow_fp8_b128_bf16_metal_fn, graphs.graph_nax_bf16_narrow_fp8_b128_bf16, 32, true),
-    makeSelection(.narrow_mxfp4_bf16, .mxfp4, .none, fusion_gen.nax_bf16_narrow_mxfp4_bf16_metal_fn, graphs.graph_nax_bf16_narrow_mxfp4_bf16, 32, true),
 };
 
 comptime {
-    if (SUPPORTED_COMPOSITIONS.len != 20) {
-        @compileError("SUPPORTED_COMPOSITIONS must cover all 20 dense + narrow nax_bf16 graphs");
+    if (SUPPORTED_COMPOSITIONS.len != 3) {
+        @compileError("SUPPORTED_COMPOSITIONS must cover all 3 dense + narrow nax_bf16 graphs");
     }
     for (SUPPORTED_COMPOSITIONS, 0..) |entry, idx| {
         if (@intFromEnum(entry.graph_id) != idx) {
@@ -293,73 +259,16 @@ pub fn selectGraph(weight_format: WeightFormat, epilogue: EpilogueKind) SelectEr
 
 /// Exhaustively select the generated `nax_bf16` kernel for `(core, weight_format, epilogue)`.
 pub fn selectGraphForCore(core: CoreKind, weight_format: WeightFormat, epilogue: EpilogueKind) SelectError!GraphSelection {
+    if (epilogue != .none) return error.UnsupportedComposition;
     return switch (core) {
         .dense_bm64 => switch (weight_format) {
-            .dense_bf16_nt => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nt_bf16)],
-                .residual_add => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nt_residual_bf16)],
-                .bias_add => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nt_bias_bf16)],
-                .silu => error.UnsupportedComposition,
-            },
-            .dense_bf16_nn => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nn_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .mlx_q4_g64 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_g64_bf16)],
-                .residual_add => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_g64_residual_bf16)],
-                .silu => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_g64_silu_bf16)],
-                .bias_add => error.UnsupportedComposition,
-            },
-            .mlx_q8_g64 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q8_g64_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .mlx_q2_g64 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q2_g64_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .fp8_e4m3 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_fp8_e4m3_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .fp8_block128 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_fp8_b128_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .gguf_q4_0 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_0_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .gguf_q8_0 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q8_0_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .mxfp4 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_mxfp4_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
+            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_nt_bf16)],
+            .mlx_q4_g64 => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.gemm_q4_g64_bf16)],
+            else => error.UnsupportedComposition,
         },
         .narrow_bm16 => switch (weight_format) {
-            .dense_bf16_nt => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_nt_bf16)],
-                .residual_add => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_nt_residual_bf16)],
-                .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .mlx_q4_g64 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_q4_g64_bf16)],
-                .silu => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_q4_g64_silu_bf16)],
-                .residual_add, .bias_add => error.UnsupportedComposition,
-            },
-            .fp8_block128 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_fp8_b128_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .mxfp4 => switch (epilogue) {
-                .none => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_mxfp4_bf16)],
-                .residual_add, .bias_add, .silu => error.UnsupportedComposition,
-            },
-            .dense_bf16_nn, .mlx_q8_g64, .mlx_q2_g64, .fp8_e4m3, .gguf_q4_0, .gguf_q8_0 => error.UnsupportedComposition,
+            .dense_bf16_nt => SUPPORTED_COMPOSITIONS[@intFromEnum(GraphId.narrow_nt_bf16)],
+            else => error.UnsupportedComposition,
         },
     };
 }
@@ -457,100 +366,15 @@ pub fn kernelBundle(graph_id: GraphId) qs.KernelBundle {
             .msl_source = fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode,
         },
-        .gemm_nn_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_nn_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_nn_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_nn_bf16_metal_math_mode,
-        },
         .gemm_q4_g64_bf16 => .{
             .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn,
             .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_math_mode,
         },
-        .gemm_q8_g64_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q8_g64_bf16_metal_math_mode,
-        },
-        .gemm_q2_g64_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q2_g64_bf16_metal_math_mode,
-        },
-        .gemm_nt_residual_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_math_mode,
-        },
-        .gemm_nt_bias_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_nt_bias_bf16_metal_math_mode,
-        },
-        .gemm_q4_g64_residual_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_math_mode,
-        },
-        .gemm_q4_g64_silu_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q4_g64_silu_bf16_metal_math_mode,
-        },
-        .gemm_fp8_e4m3_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_fp8_e4m3_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_fp8_e4m3_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_fp8_e4m3_bf16_metal_math_mode,
-        },
-        .gemm_fp8_b128_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_fp8_b128_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_fp8_b128_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_fp8_b128_bf16_metal_math_mode,
-        },
-        .gemm_q4_0_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q4_0_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q4_0_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q4_0_bf16_metal_math_mode,
-        },
-        .gemm_q8_0_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_q8_0_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_q8_0_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_q8_0_bf16_metal_math_mode,
-        },
-        .gemm_mxfp4_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_gemm_mxfp4_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_gemm_mxfp4_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_gemm_mxfp4_bf16_metal_math_mode,
-        },
         .narrow_nt_bf16 => .{
             .fn_name_z = fusion_gen.nax_bf16_narrow_nt_bf16_metal_fn,
             .msl_source = fusion_gen.nax_bf16_narrow_nt_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_narrow_nt_bf16_metal_math_mode,
-        },
-        .narrow_nt_residual_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_narrow_nt_residual_bf16_metal_math_mode,
-        },
-        .narrow_q4_g64_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_narrow_q4_g64_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_narrow_q4_g64_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_narrow_q4_g64_bf16_metal_math_mode,
-        },
-        .narrow_q4_g64_silu_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_math_mode,
-        },
-        .narrow_fp8_b128_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_narrow_fp8_b128_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_narrow_fp8_b128_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_narrow_fp8_b128_bf16_metal_math_mode,
-        },
-        .narrow_mxfp4_bf16 => .{
-            .fn_name_z = fusion_gen.nax_bf16_narrow_mxfp4_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_narrow_mxfp4_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_narrow_mxfp4_bf16_metal_math_mode,
         },
     };
 }
@@ -1143,16 +967,6 @@ pub fn encodeForCore(
             weight.dense_bf16_nt,
             y_out,
         ),
-        .gemm_nn_bf16 => try encodeDense(
-            graphs.graph_nax_bf16_gemm_nn_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.dense_bf16_nn,
-            y_out,
-        ),
         .gemm_q4_g64_bf16 => try encodeMlxAffine(
             graphs.graph_nax_bf16_gemm_q4_g64_bf16.single,
             enc,
@@ -1163,121 +977,6 @@ pub fn encodeForCore(
             weight.mlx_q4_g64,
             y_out,
         ),
-        .gemm_q8_g64_bf16 => try encodeMlxAffine(
-            graphs.graph_nax_bf16_gemm_q8_g64_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q8_g64,
-            y_out,
-        ),
-        .gemm_q2_g64_bf16 => try encodeMlxAffine(
-            graphs.graph_nax_bf16_gemm_q2_g64_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q2_g64,
-            y_out,
-        ),
-        .gemm_nt_residual_bf16 => try encodeDenseWithEpilogue(
-            graphs.graph_nax_bf16_gemm_nt_residual_bf16.single,
-            "residual",
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.dense_bf16_nt,
-            epilogue.residual_add.residual,
-            y_out,
-        ),
-        .gemm_nt_bias_bf16 => try encodeDenseWithEpilogue(
-            graphs.graph_nax_bf16_gemm_nt_bias_bf16.single,
-            "bias",
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.dense_bf16_nt,
-            epilogue.bias_add.bias,
-            y_out,
-        ),
-        .gemm_q4_g64_residual_bf16 => try encodeMlxAffineResidual(
-            graphs.graph_nax_bf16_gemm_q4_g64_residual_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q4_g64,
-            epilogue.residual_add.residual,
-            y_out,
-        ),
-        .gemm_q4_g64_silu_bf16 => try encodeMlxAffine(
-            graphs.graph_nax_bf16_gemm_q4_g64_silu_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q4_g64,
-            y_out,
-        ),
-        .gemm_fp8_e4m3_bf16 => try encodeFp8E4m3(
-            graphs.graph_nax_bf16_gemm_fp8_e4m3_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.fp8_e4m3,
-            y_out,
-        ),
-        .gemm_fp8_b128_bf16 => try encodeFp8Block128(
-            graphs.graph_nax_bf16_gemm_fp8_b128_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.fp8_block128,
-            y_out,
-        ),
-        .gemm_q4_0_bf16 => try encodeBlockQuant(
-            graphs.graph_nax_bf16_gemm_q4_0_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.gguf_q4_0,
-            y_out,
-        ),
-        .gemm_q8_0_bf16 => try encodeBlockQuant(
-            graphs.graph_nax_bf16_gemm_q8_0_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.gguf_q8_0,
-            y_out,
-        ),
-        .gemm_mxfp4_bf16 => try encodeBlockQuant(
-            graphs.graph_nax_bf16_gemm_mxfp4_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mxfp4,
-            y_out,
-        ),
         .narrow_nt_bf16 => try encodeDense(
             graphs.graph_nax_bf16_narrow_nt_bf16.single,
             enc,
@@ -1286,58 +985,6 @@ pub fn encodeForCore(
             plan,
             x,
             weight.dense_bf16_nt,
-            y_out,
-        ),
-        .narrow_nt_residual_bf16 => try encodeDenseWithEpilogue(
-            graphs.graph_nax_bf16_narrow_nt_residual_bf16.single,
-            "residual",
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.dense_bf16_nt,
-            epilogue.residual_add.residual,
-            y_out,
-        ),
-        .narrow_q4_g64_bf16 => try encodeMlxAffine(
-            graphs.graph_nax_bf16_narrow_q4_g64_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q4_g64,
-            y_out,
-        ),
-        .narrow_q4_g64_silu_bf16 => try encodeMlxAffine(
-            graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mlx_q4_g64,
-            y_out,
-        ),
-        .narrow_fp8_b128_bf16 => try encodeFp8Block128(
-            graphs.graph_nax_bf16_narrow_fp8_b128_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.fp8_block128,
-            y_out,
-        ),
-        .narrow_mxfp4_bf16 => try encodeBlockQuant(
-            graphs.graph_nax_bf16_narrow_mxfp4_bf16.single,
-            enc,
-            v,
-            compiled.pso,
-            plan,
-            x,
-            weight.mxfp4,
             y_out,
         ),
     }
@@ -1376,7 +1023,7 @@ test "nax_bf16 dispatch: zero defaults on all public descriptor and contract str
     }
 }
 
-test "nax_bf16 dispatch: selectGraph covers all 14 dense and 6 narrow supported compositions" {
+test "nax_bf16 dispatch: selectGraph covers all 3 supported compositions" {
     const Expected = struct {
         core: CoreKind,
         wf: WeightFormat,
@@ -1389,25 +1036,8 @@ test "nax_bf16 dispatch: selectGraph covers all 14 dense and 6 narrow supported 
     };
     const expected = [_]Expected{
         .{ .core = .dense_bm64, .wf = .dense_bf16_nt, .ep = .none, .id = .gemm_nt_bf16, .sym = "qs_fus__nax_bf16_gemm_nt_bf16", .bm = 64, .k_quantum = 1, .tgp = false },
-        .{ .core = .dense_bm64, .wf = .dense_bf16_nn, .ep = .none, .id = .gemm_nn_bf16, .sym = "qs_fus__nax_bf16_gemm_nn_bf16", .bm = 64, .k_quantum = 1, .tgp = false },
         .{ .core = .dense_bm64, .wf = .mlx_q4_g64, .ep = .none, .id = .gemm_q4_g64_bf16, .sym = "qs_fus__nax_bf16_gemm_q4_g64_bf16", .bm = 64, .k_quantum = 64, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .mlx_q8_g64, .ep = .none, .id = .gemm_q8_g64_bf16, .sym = "qs_fus__nax_bf16_gemm_q8_g64_bf16", .bm = 64, .k_quantum = 64, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .mlx_q2_g64, .ep = .none, .id = .gemm_q2_g64_bf16, .sym = "qs_fus__nax_bf16_gemm_q2_g64_bf16", .bm = 64, .k_quantum = 64, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .dense_bf16_nt, .ep = .residual_add, .id = .gemm_nt_residual_bf16, .sym = "qs_fus__nax_bf16_gemm_nt_residual_bf16", .bm = 64, .k_quantum = 1, .tgp = false },
-        .{ .core = .dense_bm64, .wf = .dense_bf16_nt, .ep = .bias_add, .id = .gemm_nt_bias_bf16, .sym = "qs_fus__nax_bf16_gemm_nt_bias_bf16", .bm = 64, .k_quantum = 1, .tgp = false },
-        .{ .core = .dense_bm64, .wf = .mlx_q4_g64, .ep = .residual_add, .id = .gemm_q4_g64_residual_bf16, .sym = "qs_fus__nax_bf16_gemm_q4_g64_residual_bf16", .bm = 64, .k_quantum = 64, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .mlx_q4_g64, .ep = .silu, .id = .gemm_q4_g64_silu_bf16, .sym = "qs_fus__nax_bf16_gemm_q4_g64_silu_bf16", .bm = 64, .k_quantum = 64, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .fp8_e4m3, .ep = .none, .id = .gemm_fp8_e4m3_bf16, .sym = "qs_fus__nax_bf16_gemm_fp8_e4m3_bf16", .bm = 64, .k_quantum = 32, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .fp8_block128, .ep = .none, .id = .gemm_fp8_b128_bf16, .sym = "qs_fus__nax_bf16_gemm_fp8_b128_bf16", .bm = 64, .k_quantum = 32, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .gguf_q4_0, .ep = .none, .id = .gemm_q4_0_bf16, .sym = "qs_fus__nax_bf16_gemm_q4_0_bf16", .bm = 64, .k_quantum = 32, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .gguf_q8_0, .ep = .none, .id = .gemm_q8_0_bf16, .sym = "qs_fus__nax_bf16_gemm_q8_0_bf16", .bm = 64, .k_quantum = 32, .tgp = true },
-        .{ .core = .dense_bm64, .wf = .mxfp4, .ep = .none, .id = .gemm_mxfp4_bf16, .sym = "qs_fus__nax_bf16_gemm_mxfp4_bf16", .bm = 64, .k_quantum = 32, .tgp = true },
         .{ .core = .narrow_bm16, .wf = .dense_bf16_nt, .ep = .none, .id = .narrow_nt_bf16, .sym = "qs_fus__nax_bf16_narrow_nt_bf16", .bm = 16, .k_quantum = 1, .tgp = false },
-        .{ .core = .narrow_bm16, .wf = .dense_bf16_nt, .ep = .residual_add, .id = .narrow_nt_residual_bf16, .sym = "qs_fus__nax_bf16_narrow_nt_residual_bf16", .bm = 16, .k_quantum = 1, .tgp = false },
-        .{ .core = .narrow_bm16, .wf = .mlx_q4_g64, .ep = .none, .id = .narrow_q4_g64_bf16, .sym = "qs_fus__nax_bf16_narrow_q4_g64_bf16", .bm = 16, .k_quantum = 64, .tgp = true },
-        .{ .core = .narrow_bm16, .wf = .mlx_q4_g64, .ep = .silu, .id = .narrow_q4_g64_silu_bf16, .sym = "qs_fus__nax_bf16_narrow_q4_g64_silu_bf16", .bm = 16, .k_quantum = 64, .tgp = true },
-        .{ .core = .narrow_bm16, .wf = .fp8_block128, .ep = .none, .id = .narrow_fp8_b128_bf16, .sym = "qs_fus__nax_bf16_narrow_fp8_b128_bf16", .bm = 16, .k_quantum = 32, .tgp = true },
-        .{ .core = .narrow_bm16, .wf = .mxfp4, .ep = .none, .id = .narrow_mxfp4_bf16, .sym = "qs_fus__nax_bf16_narrow_mxfp4_bf16", .bm = 16, .k_quantum = 32, .tgp = true },
     };
 
     for (expected) |exp| {
@@ -1457,10 +1087,10 @@ test "nax_bf16 dispatch: unsupported (CoreKind, WeightFormat, EpilogueKind) pair
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 14), dense_supported);
-    try std.testing.expectEqual(@as(usize, 10 * 4 - 14), dense_unsupported);
-    try std.testing.expectEqual(@as(usize, 6), narrow_supported);
-    try std.testing.expectEqual(@as(usize, 10 * 4 - 6), narrow_unsupported);
+    try std.testing.expectEqual(@as(usize, 2), dense_supported);
+    try std.testing.expectEqual(@as(usize, 10 * 4 - 2), dense_unsupported);
+    try std.testing.expectEqual(@as(usize, 1), narrow_supported);
+    try std.testing.expectEqual(@as(usize, 10 * 4 - 1), narrow_unsupported);
 
     try std.testing.expectError(error.UnsupportedComposition, selectGraph(.dense_bf16_nt, .silu));
     try std.testing.expectError(error.UnsupportedComposition, selectGraph(.dense_bf16_nn, .bias_add));
@@ -1483,20 +1113,16 @@ test "nax_bf16 dispatch: planDispatch grid math edge cases and dimension refusal
     try std.testing.expectEqual(@as(u32, 64), p_aligned.params.k_dim);
 
     // Non-multiple M and N
-    const p_odd = try planDispatch(.dense_bf16_nt, .bias_add, 37, 71, 33);
+    const p_odd = try planDispatch(.dense_bf16_nt, .none, 37, 71, 33);
     try std.testing.expectEqual([3]u32{ 2, 1, 1 }, p_odd.grid);
     try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p_odd.tg);
 
-    const p_cross = try planDispatch(.mlx_q4_g64, .residual_add, 65, 129, 128);
+    const p_cross = try planDispatch(.mlx_q4_g64, .none, 65, 129, 128);
     try std.testing.expectEqual([3]u32{ 3, 2, 1 }, p_cross.grid);
     try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p_cross.tg);
 
-    // M = 1 decode edge case (dense and narrow BM=16)
-    const p_m1 = try planDispatch(.gguf_q4_0, .none, 1, 64, 32);
-    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, p_m1.grid);
-    try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p_m1.tg);
-
-    const p_narrow = try planDispatchForCore(.narrow_bm16, .fp8_block128, .none, 33, 129, 128);
+    // Narrow BM=16 decode edge case
+    const p_narrow = try planDispatchForCore(.narrow_bm16, .dense_bf16_nt, .none, 33, 129, 128);
     try std.testing.expectEqual([3]u32{ 3, 3, 1 }, p_narrow.grid);
     try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p_narrow.tg);
     try std.testing.expectEqual(@as(u32, 16), p_narrow.selection.tile.bm);
@@ -1508,9 +1134,6 @@ test "nax_bf16 dispatch: planDispatch grid math edge cases and dimension refusal
 
     // K-quantum refusal for quantized loaders
     try std.testing.expectError(error.InvalidShape, planDispatch(.mlx_q4_g64, .none, 64, 64, 32));
-    try std.testing.expectError(error.InvalidShape, planDispatch(.gguf_q4_0, .none, 64, 64, 16));
-    try std.testing.expectError(error.InvalidShape, planDispatch(.mxfp4, .none, 64, 64, 48));
-    try std.testing.expectError(error.InvalidShape, planDispatch(.fp8_e4m3, .none, 64, 64, 31));
 
     // Unsupported composition propagates through planDispatch
     try std.testing.expectError(error.UnsupportedComposition, planDispatch(.mxfp4, .bias_add, 64, 64, 64));
@@ -1580,27 +1203,26 @@ test "nax_bf16 dispatch: op_contract validates shapes, dtypes, contiguity, and a
     const wq_t = try qs.Tensor.initContiguous(@ptrFromInt(0x2000), 0, null, &.{ 71, 16 }, .uint32);
     const ws_t = try qs.Tensor.initContiguous(@ptrFromInt(0x3000), 0, null, &.{ 71, 2 }, .bfloat16);
     const wb_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 0, null, &.{ 71, 2 }, .bfloat16);
-    const res_t = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, null, &.{ 37, 71 }, .bfloat16);
     const y_t = try qs.Tensor.initContiguous(@ptrFromInt(0x6000), 0, null, &.{ 37, 71 }, .bfloat16);
 
-    // Valid MLX Q4_G64 + Residual (ticket authorizes exclusively this kernel)
+    // Valid MLX Q4_G64 (ticket authorizes exclusively this kernel)
     const ok_facts: op_contract.Facts(NaxBf16Arg) = .init(.{
         .x_in = x_t.facts(),
         .w0 = wq_t.facts(),
         .w1 = ws_t.facts(),
         .w2 = wb_t.facts(),
-        .epilogue_buf = res_t.facts(),
+        .epilogue_buf = null,
         .y_out = y_t.facts(),
     });
-    const q4_res_contract = comptime graphContract(.gemm_q4_g64_residual_bf16);
-    const v = try op_contract.validate(&q4_res_contract, .metal, &ok_facts, .{
+    const q4_contract = comptime graphContract(.gemm_q4_g64_bf16);
+    const v = try op_contract.validate(&q4_contract, .metal, &ok_facts, .{
         .weight_format = .mlx_q4_g64,
-        .epilogue = .residual_add,
+        .epilogue = .none,
     });
     try std.testing.expectEqual(@as(u32, 37), v.dims.m);
     try std.testing.expectEqual(@as(u32, 71), v.dims.n);
     try std.testing.expectEqual(@as(u32, 128), v.dims.k);
-    try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_gemm_q4_g64_residual_bf16_metal_fn));
+    try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn));
     try std.testing.expectError(
         error.UnvalidatedDispatch,
         op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn)),
@@ -1614,26 +1236,12 @@ test "nax_bf16 dispatch: op_contract validates shapes, dtypes, contiguity, and a
         .w0 = wq_t.facts(),
         .w1 = ws_t.facts(),
         .w2 = wb_t.facts(),
-        .epilogue_buf = res_t.facts(),
+        .epilogue_buf = null,
         .y_out = y_t.facts(),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&q4_res_contract, .metal, &strided_facts, .{
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&q4_contract, .metal, &strided_facts, .{
         .weight_format = .mlx_q4_g64,
-        .epilogue = .residual_add,
-    }));
-
-    // Refuses output aliasing with residual
-    const alias_facts: op_contract.Facts(NaxBf16Arg) = .init(.{
-        .x_in = x_t.facts(),
-        .w0 = wq_t.facts(),
-        .w1 = ws_t.facts(),
-        .w2 = wb_t.facts(),
-        .epilogue_buf = res_t.facts(),
-        .y_out = res_t.facts(),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&q4_res_contract, .metal, &alias_facts, .{
-        .weight_format = .mlx_q4_g64,
-        .epilogue = .residual_add,
+        .epilogue = .none,
     }));
 
     // Refuses wrong weight dtype
@@ -1643,11 +1251,11 @@ test "nax_bf16 dispatch: op_contract validates shapes, dtypes, contiguity, and a
         .w0 = bad_wq.facts(),
         .w1 = ws_t.facts(),
         .w2 = wb_t.facts(),
-        .epilogue_buf = res_t.facts(),
+        .epilogue_buf = null,
         .y_out = y_t.facts(),
     });
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&q4_res_contract, .metal, &bad_dt_facts, .{
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&q4_contract, .metal, &bad_dt_facts, .{
         .weight_format = .mlx_q4_g64,
-        .epilogue = .residual_add,
+        .epilogue = .none,
     }));
 }
