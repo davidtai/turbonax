@@ -328,12 +328,12 @@ pub fn main(init: std.process.Init) !void {
             out_dir,
             zw,
             qs_kernel_h,
-            "",
+            extra_luts,
             units.items,
             entry.graph.single,
             entry.layout,
             null,
-            "fast",
+            entry.math_mode,
         );
     }
 

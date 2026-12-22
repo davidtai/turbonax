@@ -46,7 +46,8 @@ pub const Bf16TileLayout = struct {
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
-    layout: Bf16TileLayout,
+    layout: ?Bf16TileLayout,
+    math_mode: []const u8 = "fast",
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
@@ -1350,6 +1351,198 @@ pub const graph_nax_bf16_moe_mxfp4_scatter_f32: tree.Graph = makeNaxBf16MoeGraph
     &node_nax_bf16_moe_weighted_scatter_store,
 );
 
+// ── Row-Invariant Affine Q4-G64 SIMT GEMV (BF16 / F16 / F32) ─────────────────
+
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
+
+const Q4_ROW_INV_TILES = [_]c.TileShape{
+    .{ .m = 1, .n = 8, .k = 64 },
+};
+
+const Q4_ROW_INV_COL_CTX: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+const Q4_ROW_INV_FULL_CTX: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+const Q4_ROW_INV_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 8,
+};
+
+fn makeQ4RowInvActNode(comptime id: []const u8, comptime vt: c.ValueType, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &Q4_ROW_INV_TILES,
+            .type_pairs = &.{.{ .in = vt, .out = vt }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "scales", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+                .{ .name = "biases", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            },
+            .needs_context = Q4_ROW_INV_COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 64,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_bf16/nax_bf16_q4_row_invariant_core.qkh.hpp",
+        },
+        refNaxBf16ActLoader,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeQ4RowInvStoreNode(comptime id: []const u8, comptime vt: c.ValueType, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &Q4_ROW_INV_TILES,
+            .type_pairs = &.{.{ .in = VT_F32, .out = vt }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            },
+            .needs_context = Q4_ROW_INV_COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 64,
+            .cpp_symbol = sym,
+            .cpp_header = "nax_bf16/nax_bf16_q4_row_invariant_core.qkh.hpp",
+        },
+        refNaxBf16StoreBf16,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+const node_q4_row_inv_act_bf16 = makeQ4RowInvActNode("q4_row_inv_act_bf16", VT_BF16, "Q4RowInvActBf16Loader");
+const node_q4_row_inv_act_f16 = makeQ4RowInvActNode("q4_row_inv_act_f16", VT_F16, "Q4RowInvActF16Loader");
+const node_q4_row_inv_act_f32 = makeQ4RowInvActNode("q4_row_inv_act_f32", VT_F32, "Q4RowInvActF32Loader");
+
+const node_q4_row_inv_store_bf16 = makeQ4RowInvStoreNode("q4_row_inv_store_bf16", VT_BF16, "Q4RowInvStoreBf16");
+const node_q4_row_inv_store_f16 = makeQ4RowInvStoreNode("q4_row_inv_store_f16", VT_F16, "Q4RowInvStoreF16");
+const node_q4_row_inv_store_f32 = makeQ4RowInvStoreNode("q4_row_inv_store_f32", VT_F32, "Q4RowInvStoreF32");
+
+fn makeQ4RowInvGraph(
+    comptime id: []const u8,
+    comptime vt: c.ValueType,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .tile_2d,
+                    .supported_tiles = &Q4_ROW_INV_TILES,
+                    .type_pairs = &.{.{ .in = vt, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                        .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
+                        .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 64,
+                    .cpp_symbol = "Q4G64RowInvariantGemvCore",
+                    .cpp_header = "nax_bf16/nax_bf16_q4_row_invariant_core.qkh.hpp",
+                },
+                Q4_ROW_INV_CONSTRAINTS,
+                0,
+                refNaxBf16MatmulCore,
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = store_node },
+                .{
+                    .in = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &Q4_ROW_INV_TILES,
+                        .accepted_type_pairs = &.{.{ .in = vt, .out = vt }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = Q4_ROW_INV_FULL_CTX,
+                        .operand_constraints = Q4_ROW_INV_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &Q4_ROW_INV_TILES,
+                        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = vt }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = Q4_ROW_INV_FULL_CTX,
+                        .operand_constraints = Q4_ROW_INV_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_nax_bf16_q4_g64_row_inv_bf16: tree.Graph = makeQ4RowInvGraph(
+    "nax_bf16_q4_g64_row_inv_bf16",
+    VT_BF16,
+    &node_q4_row_inv_act_bf16,
+    &node_q4_row_inv_store_bf16,
+);
+
+pub const graph_nax_bf16_q4_g64_row_inv_f16: tree.Graph = makeQ4RowInvGraph(
+    "nax_bf16_q4_g64_row_inv_f16",
+    VT_F16,
+    &node_q4_row_inv_act_f16,
+    &node_q4_row_inv_store_f16,
+);
+
+pub const graph_nax_bf16_q4_g64_row_inv_f32: tree.Graph = makeQ4RowInvGraph(
+    "nax_bf16_q4_g64_row_inv_f32",
+    VT_F32,
+    &node_q4_row_inv_act_f32,
+    &node_q4_row_inv_store_f32,
+);
+
 
 const LAYOUT_DENSE_NT: Bf16TileLayout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 2 };
 const LAYOUT_DENSE_NN: Bf16TileLayout = .{ .transpose_b = false, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 2 };
@@ -1358,6 +1551,7 @@ const LAYOUT_MOE_NT: Bf16TileLayout = .{ .transpose_b = true, .align_m = false, 
 
 pub const NaxBf16GemmParams = params.HostParamsType(graph_nax_bf16_gemm_nt_bf16.single);
 pub const NaxBf16MoeParams = params.HostParamsType(graph_nax_bf16_moe_nt_bf16.single);
+pub const Q4RowInvParams = params.HostParamsType(graph_nax_bf16_q4_g64_row_inv_bf16.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_gemm_nt_bf16, .layout = LAYOUT_DENSE_NT },
@@ -1387,6 +1581,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_moe_fp8_b128_bf16, .layout = LAYOUT_MOE_NT },
     .{ .graph = graph_nax_bf16_moe_mxfp4_bf16, .layout = LAYOUT_MOE_NT },
     .{ .graph = graph_nax_bf16_moe_mxfp4_scatter_f32, .layout = LAYOUT_MOE_NT },
+    .{ .graph = graph_nax_bf16_q4_g64_row_inv_bf16, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_q4_g64_row_inv_f16, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_q4_g64_row_inv_f32, .layout = null, .math_mode = "mlx_safe" },
 };
 
 comptime {

@@ -41,6 +41,7 @@ const V1_W8A8_B256F_SRC = @embedFile("v1_baselines/v1_w8a8_b256f.metal");
 const V1_HINT8_GEMV_SRC = @embedFile("v1_baselines/v1_hint8_gemv.metal");
 const V1_QWEN4_SRC = @embedFile("v1_baselines/v1_qwen4_gdn_hc_ple.metal");
 const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
+const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
 
 const V1_NAX_BF16_NT_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_nax_bf16_nt",
@@ -94,6 +95,24 @@ const V1_QSA_TOPK_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_qsa_select_topk",
     .msl_source = V1_QSA_SRC,
     .math_mode = .precise,
+};
+
+const V1_Q4_ROW_INV_BF16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_q4_g64_row_inv_bf16",
+    .msl_source = V1_Q4_ROW_INV_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_Q4_ROW_INV_F16_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_q4_g64_row_inv_f16",
+    .msl_source = V1_Q4_ROW_INV_SRC,
+    .math_mode = .mlx_safe,
+};
+
+const V1_Q4_ROW_INV_F32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = "v1_q4_g64_row_inv_f32",
+    .msl_source = V1_Q4_ROW_INV_SRC,
+    .math_mode = .mlx_safe,
 };
 
 // ============================================================================
@@ -841,6 +860,143 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
         std.debug.print("[v2-vs-v1 eq] attn QsaScore+TopK (H=8,S=9,NB=37,K=8): score_mismatches={d} id_mismatches={d}\n", .{ bad_sc, bad_id });
         try std.testing.expectEqual(@as(usize, 0), bad_sc);
         try std.testing.expectEqual(@as(usize, 0), bad_id);
+    }
+
+    // 6. Q4G64RowInvariantGemvCore: 100% coverage across BF16, F16, F32 + K=256 (NB=1,TAIL=0),
+    //    K=320 (NB=1,TAIL=1), K=2048 (LLM DFlash2), unaligned N=71, M=1..16 + strict 0-ULP
+    //    M=1 vs M=16 row-invariance proof on identical GPU buffers!
+    {
+        const shapes = [_]struct { m: u32, n: u32, k: u32 }{
+            .{ .m = 1, .n = 64, .k = 256 },
+            .{ .m = 7, .n = 71, .k = 320 },
+            .{ .m = 16, .n = 71, .k = 2048 },
+        };
+        const dtypes = [_]struct {
+            dt: qs.DType,
+            name: []const u8,
+            bundle: qs.KernelBundle,
+            elem_bytes: usize,
+        }{
+            .{ .dt = .bfloat16, .name = "bf16", .bundle = V1_Q4_ROW_INV_BF16_BUNDLE, .elem_bytes = 2 },
+            .{ .dt = .float16, .name = "f16", .bundle = V1_Q4_ROW_INV_F16_BUNDLE, .elem_bytes = 2 },
+            .{ .dt = .float32, .name = "f32", .bundle = V1_Q4_ROW_INV_F32_BUNDLE, .elem_bytes = 4 },
+        };
+        for (dtypes, 0..) |dspec, d_idx| {
+            const pso_v1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dspec.bundle);
+            for (shapes, 0..) |sh, s_idx| {
+                try arena.reset();
+                const M = sh.m;
+                const N = sh.n;
+                const K = sh.k;
+                const mi: i32 = @intCast(M);
+                const ni: i32 = @intCast(N);
+                const ki: i32 = @intCast(K);
+                const x = try arena.allocTensor(&.{ mi, ki }, dspec.dt);
+                const w_q = try arena.allocTensor(&.{ ni, @divExact(ki, 8) }, .uint32);
+                const scales = try arena.allocTensor(&.{ ni, @divExact(ki, 64) }, dspec.dt);
+                const biases = try arena.allocTensor(&.{ ni, @divExact(ki, 64) }, dspec.dt);
+                const y_v1 = try arena.allocTensor(&.{ mi, ni }, dspec.dt);
+                const y_v2 = try arena.allocTensor(&.{ mi, ni }, dspec.dt);
+
+                const seed_base: u64 = 0x514F_0000 + @as(u64, d_idx) * 100 + @as(u64, s_idx);
+                var prng = std.Random.DefaultPrng.init(seed_base);
+                const rng = prng.random();
+                for (w_q.hostSlice(u32).?) |*w| w.* = rng.int(u32);
+                switch (dspec.dt) {
+                    .bfloat16 => {
+                        fillRandomBf16(x.hostSlice(u16).?, seed_base + 1, 1.5);
+                        fillRandomBf16(scales.hostSlice(u16).?, seed_base + 2, 0.25);
+                        fillRandomBf16(biases.hostSlice(u16).?, seed_base + 3, 0.125);
+                        @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+                        @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+                    },
+                    .float16 => {
+                        for (x.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((rng.float(f32) * 2.0 - 1.0) * 1.5)));
+                        for (scales.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.25)));
+                        for (biases.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((rng.float(f32) * 2.0 - 1.0) * 0.125)));
+                        @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+                        @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+                    },
+                    .float32 => {
+                        fillRandomF32(x.hostSlice(f32).?, seed_base + 1, 1.5);
+                        fillRandomF32(scales.hostSlice(f32).?, seed_base + 2, 0.25);
+                        fillRandomF32(biases.hostSlice(f32).?, seed_base + 3, 0.125);
+                        @memset(y_v1.hostSlice(f32).?, -999.0);
+                        @memset(y_v2.hostSlice(f32).?, -888.0);
+                    },
+                    else => unreachable,
+                }
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                const p_v1 = V1GemmParams{ .m_dim = M, .n_dim = N, .k_dim = K };
+                enc.setPipeline(pso_v1);
+                try enc.setTensorReadOnly(x, 0);
+                try enc.setTensorReadOnly(w_q, 1);
+                try enc.setTensorReadOnly(scales, 2);
+                try enc.setTensorReadOnly(biases, 3);
+                try enc.setTensor(y_v1, 4);
+                try enc.setValue(V1GemmParams, &p_v1, 5);
+                try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+
+                _ = try bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x,
+                    .w_q = w_q,
+                    .scales = scales,
+                    .biases = biases,
+                    .y_out = y_v2,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                const bad = switch (dspec.dt) {
+                    .bfloat16, .float16 => countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?),
+                    .float32 => countBitMismatchesF32(y_v1.hostSlice(f32).?, y_v2.hostSlice(f32).?),
+                    else => unreachable,
+                };
+                std.debug.print("[v2-vs-v1 eq] nax_bf16 q4_g64_row_inv_{s} ({d},{d},{d}): bit_mismatches={d}\n", .{ dspec.name, M, N, K, bad });
+                try std.testing.expectEqual(@as(usize, 0), bad);
+
+                // Strict 0-ULP M=1 vs M=16 row-invariance proof on the M=16 shape!
+                if (M == 16) {
+                    const x1 = try arena.allocTensor(&.{ 1, ki }, dspec.dt);
+                    const y1 = try arena.allocTensor(&.{ 1, ni }, dspec.dt);
+                    var ri_mismatches: usize = 0;
+                    for (0..M) |row_i| {
+                        switch (dspec.dt) {
+                            .bfloat16, .float16 => {
+                                const xs = x.hostSlice(u16).?;
+                                @memcpy(x1.hostSlice(u16).?, xs[row_i * K .. (row_i + 1) * K]);
+                            },
+                            .float32 => {
+                                const xs = x.hostSlice(f32).?;
+                                @memcpy(x1.hostSlice(f32).?, xs[row_i * K .. (row_i + 1) * K]);
+                            },
+                            else => unreachable,
+                        }
+                        var cb1 = try ctx.beginCommandBuffer(true);
+                        var enc1 = try cb1.beginCompute();
+                        _ = try bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc1, .{
+                            .x_in = x1,
+                            .w_q = w_q,
+                            .scales = scales,
+                            .biases = biases,
+                            .y_out = y1,
+                        });
+                        enc1.end();
+                        _ = try cb1.commitAndWait();
+                        const row_bad = switch (dspec.dt) {
+                            .bfloat16, .float16 => countBitMismatchesU16(y_v2.hostSlice(u16).?[row_i * N .. (row_i + 1) * N], y1.hostSlice(u16).?),
+                            .float32 => countBitMismatchesF32(y_v2.hostSlice(f32).?[row_i * N .. (row_i + 1) * N], y1.hostSlice(f32).?),
+                            else => unreachable,
+                        };
+                        ri_mismatches += row_bad;
+                    }
+                    std.debug.print("[v2 row-inv] nax_bf16 q4_g64_row_inv_{s} (M=16 vs 16x M=1, N={d}, K={d}): elem_mismatches={d}\n", .{ dspec.name, N, K, ri_mismatches });
+                    try std.testing.expectEqual(@as(usize, 0), ri_mismatches);
+                }
+            }
+        }
     }
 }
 

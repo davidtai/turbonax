@@ -20,6 +20,7 @@ const AUDITED_KERNEL_UNITS = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
     // Generic Fast 8-bit NAX
     "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",

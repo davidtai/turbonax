@@ -12,9 +12,11 @@ const fusion = @import("quickgroup_fusion");
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const moe_dispatch = @import("moe_dispatch.zig");
+pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
 
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = graphs.NaxBf16MoeParams;
+pub const Q4RowInvParams = graphs.Q4RowInvParams;
 
 pub const LaunchGeometry = struct {
     grid_x: u32,
@@ -53,10 +55,11 @@ pub fn launchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) La
     };
 }
 
-test "turbonax-nax-bf16: all 27 graphs validate comptime and have exact ABI sizes" {
-    try std.testing.expectEqual(@as(usize, 27), graphs.GRAPHS.len);
+test "turbonax-nax-bf16: all 30 graphs validate comptime and have exact ABI sizes" {
+    try std.testing.expectEqual(@as(usize, 30), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxBf16GemmParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(NaxBf16MoeParams));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(Q4RowInvParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 10);
@@ -66,4 +69,5 @@ test "turbonax-nax-bf16: all 27 graphs validate comptime and have exact ABI size
 test {
     _ = dispatch;
     _ = moe_dispatch;
+    _ = q4_row_inv;
 }
