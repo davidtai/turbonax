@@ -13003,3 +13003,219 @@ pub fn suiteWave31HcB1Parity() !void {
 test "gpu-nax: qwen4/hc: wave31b B=1 HC L2 NSG4 + L1 BM2 0-ULP parity" {
     try suiteWave31HcB1Parity();
 }
+
+fn hcTieF32ToBf16U16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7f800000) == 0x7f800000) return @intCast(bits >> 16);
+    const lsb: u32 = (bits >> 16) & 1;
+    return @truncate((bits +% (0x7fff + lsb)) >> 16);
+}
+
+fn hcTieF32RoundBf16(x: f32) f32 {
+    return @bitCast(@as(u32, hcTieF32ToBf16U16(x)) << 16);
+}
+
+/// Permanent regression test for `HC_MODE == 6` (`hcUpMixPrefillFromHSmallM`, served `BM=32, BN=32, NSG=4`)
+/// identical-row determinism: 1,000 adversarial sets (500 bf16 rounding midpoints + 500 near-cancellation
+/// points, 32 identical rows x 2,048 cols = 2,048,000 points) must produce bit-identical bf16 outputs across
+/// all 32 rows. Catches fast-math 8-row tile divergence (~706/1,000 failing sets under MTLMathModeFast).
+pub fn suiteSmallMIdenticalRowTie1000() !void {
+    const st = mlx.gpuStream();
+    if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const saved = [_]HcSavedEnv{
+        try HcSavedEnv.save(alloc, "TNX_HC_SMALLM_UP_BN"),
+        try HcSavedEnv.save(alloc, "TNX_HC_SMALLM_UP_BM"),
+    };
+    defer {
+        for (saved) |sv| sv.restore(alloc);
+        reloadHcEnv();
+    }
+    _ = HcTestEnvC.setenv("TNX_HC_SMALLM_UP_BN", "32", 1);
+    _ = HcTestEnvC.setenv("TNX_HC_SMALLM_UP_BM", "0", 1);
+    reloadHcEnv();
+
+    const n_sets: usize = 1000;
+    const n_pat: usize = 16;
+    const m_rows: usize = 32;
+    const hc_dim: usize = 4;
+    const hidden: usize = 2048;
+    const ak: usize = 256;
+
+    var prng = std.Random.DefaultPrng.init(0x51a7_2026_beef);
+    const rnd = prng.random();
+
+    const up_q_buf = try alloc.alloc(i8, hc_dim * hidden * ak);
+    defer alloc.free(up_q_buf);
+    const up_s_buf = try alloc.alloc(f32, hc_dim * hidden);
+    defer alloc.free(up_s_buf);
+    for (up_q_buf) |*v| v.* = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+    for (up_s_buf) |*v| v.* = 0.0005 + 0.02 * rnd.float(f32);
+
+    const a_up_q = mlx.mlx_array_new_data(up_q_buf.ptr, &.{ @intCast(hc_dim * hidden), @intCast(ak) }, 2, .int8);
+    defer _ = mlx.mlx_array_free(a_up_q);
+    const a_up_s = mlx.mlx_array_new_data(up_s_buf.ptr, &.{@intCast(hc_dim * hidden)}, 1, .float32);
+    defer _ = mlx.mlx_array_free(a_up_s);
+
+    const nw_f32 = try alloc.alloc(f32, hc_dim * hidden);
+    defer alloc.free(nw_f32);
+    @memset(nw_f32, 1.0);
+    const ir_f32 = try alloc.alloc(f32, m_rows * hc_dim);
+    defer alloc.free(ir_f32);
+    @memset(ir_f32, 1.0);
+
+    const a_nw_f = mlx.mlx_array_new_data(nw_f32.ptr, &.{ @intCast(hc_dim), @intCast(hidden) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_nw_f);
+    var a_nw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_nw);
+    try mlx.check(mlx.mlx_astype(&a_nw, a_nw_f, .bfloat16, st));
+    const a_ir = mlx.mlx_array_new_data(ir_f32.ptr, &.{ @intCast(m_rows), @intCast(hc_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_ir);
+
+    const pat_aq = try alloc.alloc(i8, n_pat * ak);
+    defer alloc.free(pat_aq);
+    const pat_as = try alloc.alloc(f32, n_pat);
+    defer alloc.free(pat_as);
+    const pat_sig = try alloc.alloc(f32, n_pat * hc_dim * hidden);
+    defer alloc.free(pat_sig);
+    for (0..n_pat) |pi| {
+        pat_as[pi] = 0.015 + 0.04 * rnd.float(f32);
+        for (0..ak) |k| pat_aq[pi * ak + k] = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+        for (0..hc_dim) |si| {
+            for (0..hidden) |col| {
+                const w_row = (si * hidden + col) * ak;
+                var dot: i32 = 0;
+                for (0..ak) |k| dot += @as(i32, pat_aq[pi * ak + k]) * @as(i32, up_q_buf[w_row + k]);
+                const u = (@as(f32, @floatFromInt(dot)) * pat_as[pi]) * up_s_buf[si * hidden + col];
+                pat_sig[(pi * hc_dim + si) * hidden + col] = 1.0 / (1.0 + @exp(-u));
+            }
+        }
+    }
+
+    const aq_h = try alloc.alloc(i8, m_rows * ak);
+    defer alloc.free(aq_h);
+    const as_h = try alloc.alloc(f32, m_rows);
+    defer alloc.free(as_h);
+    const h_f32 = try alloc.alloc(f32, m_rows * hc_dim * hidden);
+    defer alloc.free(h_f32);
+
+    var fail_sets: usize = 0;
+    var fail_cols: usize = 0;
+    var first_set: usize = 0;
+    var first_col: usize = 0;
+    var first_row: usize = 0;
+    var first_r0_bits: u16 = 0;
+    var first_rk_bits: u16 = 0;
+    var first_rmask: [m_rows]u8 = @splat('1');
+
+    for (0..n_sets) |set_i| {
+        const pi = set_i % n_pat;
+        const is_cancel = (set_i >= n_sets / 2);
+        for (0..m_rows) |r| {
+            @memcpy(aq_h[r * ak ..][0..ak], pat_aq[pi * ak ..][0..ak]);
+            as_h[r] = pat_as[pi];
+        }
+        for (0..hidden) |col| {
+            const sig0 = pat_sig[(pi * hc_dim + 0) * hidden + col];
+            const sig1 = pat_sig[(pi * hc_dim + 1) * hidden + col];
+            const sig2 = pat_sig[(pi * hc_dim + 2) * hidden + col];
+            const sig3 = pat_sig[(pi * hc_dim + 3) * hidden + col];
+            const h0 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            const h1 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            const h2 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            var acc = @mulAdd(f32, sig0, h0, 0.0);
+            acc = @mulAdd(f32, sig1, h1, acc);
+            acc = @mulAdd(f32, sig2, h2, acc);
+            const h3: f32 = if (is_cancel)
+                (if (sig3 > 1e-4) hcTieF32RoundBf16(-acc / sig3) else hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4))
+            else blk_mid: {
+                const raw_t = acc + sig3 * hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4);
+                const bits: u32 = @bitCast(raw_t);
+                const mid_f: f32 = @bitCast((bits & 0xffff0000) | 0x00008000);
+                break :blk_mid if (sig3 > 1e-3) hcTieF32RoundBf16((mid_f - acc) / sig3) else hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4);
+            };
+            h_f32[0 * hidden + col] = h0;
+            h_f32[1 * hidden + col] = h1;
+            h_f32[2 * hidden + col] = h2;
+            h_f32[3 * hidden + col] = h3;
+        }
+        for (1..m_rows) |r| {
+            @memcpy(h_f32[r * hc_dim * hidden ..][0 .. hc_dim * hidden], h_f32[0 .. hc_dim * hidden]);
+        }
+
+        const a_aq = mlx.mlx_array_new_data(aq_h.ptr, &.{ @intCast(m_rows), @intCast(ak) }, 2, .int8);
+        defer _ = mlx.mlx_array_free(a_aq);
+        const a_as = mlx.mlx_array_new_data(as_h.ptr, &.{@intCast(m_rows)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(a_as);
+        const a_hf = mlx.mlx_array_new_data(h_f32.ptr, &.{ 1, @intCast(m_rows), @intCast(hc_dim * hidden) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(a_hf);
+        var a_h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_h);
+        try mlx.check(mlx.mlx_astype(&a_h, a_hf, .bfloat16, st));
+
+        const out = try hcUpMixPrefillFromHSmallM(
+            a_aq,
+            a_as,
+            a_up_q,
+            a_up_s,
+            a_h,
+            a_nw,
+            a_ir,
+            @intCast(hc_dim),
+            @intCast(hidden),
+            @intCast(m_rows),
+            st,
+        );
+        defer _ = mlx.mlx_array_free(out);
+
+        var cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cont);
+        try mlx.check(mlx.mlx_contiguous(&cont, out, false, st));
+        try mlx.check(mlx.mlx_array_eval(cont));
+        try mlx.check(mlx.mlx_synchronize(st));
+
+        const out_ptr = mlx.mlx_array_data_bfloat16(cont) orelse return error.ParityTestFailed;
+        var set_failed = false;
+        for (0..hidden) |col| {
+            const ref = out_ptr[col];
+            var col_diff = false;
+            for (1..m_rows) |r| {
+                const got = out_ptr[r * hidden + col];
+                if (got != ref) {
+                    if (!col_diff) {
+                        fail_cols += 1;
+                        col_diff = true;
+                    }
+                    if (!set_failed) {
+                        set_failed = true;
+                        if (fail_sets == 0) {
+                            first_set = set_i;
+                            first_col = col;
+                            first_row = r;
+                            first_r0_bits = ref;
+                            first_rk_bits = got;
+                            for (0..m_rows) |rr| {
+                                first_rmask[rr] = if (out_ptr[rr * hidden + col] == ref) '1' else '0';
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (set_failed) fail_sets += 1;
+    }
+
+    if (fail_sets != 0) {
+        std.debug.print(
+            "gpu-nax qwen4/hc: hcUpMixPrefillFromHSmallM tie1000 FAILED: fail_sets={d}/{d} fail_cols={d}/{d} first=(set={d} col={d} row={d} r0=0x{x:0>4} rk=0x{x:0>4} mask={s})\n",
+            .{ fail_sets, n_sets, fail_cols, n_sets * hidden, first_set, first_col, first_row, first_r0_bits, first_rk_bits, first_rmask[0..] },
+        );
+        return error.ParityTestFailed;
+    }
+    std.debug.print("gpu-nax qwen4/hc: hcUpMixPrefillFromHSmallM 1000 adversarial tie sets (32 rows x 2048 cols) -> ok\n", .{});
+}
+
+test "gpu-nax: qwen4/hc: hcUpMixPrefillFromHSmallM 1000 adversarial tie sets are bit-equal across all 32 rows" {
+    try suiteSmallMIdenticalRowTie1000();
+}

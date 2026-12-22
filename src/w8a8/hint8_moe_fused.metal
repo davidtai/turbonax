@@ -4389,15 +4389,15 @@ const bool hfull = (hm == TNX_FULL_MASK(CAP));
             TNX_FWHT256(v, 0, lane);                                                                 \
             float t = 0.0f;                                                                           \
             _Pragma("clang loop unroll(full)")                                                        \
-            for (int r = 0; r < 8; ++r) t = max(t, abs(v[r]));                                        \
+            for (int r = 0; r < 8; ++r) t = metal::fast::max(t, metal::fast::abs(v[r]));                                        \
             const float a = simd_max(t);                                                              \
-            const float sv = hover ? TNX_NAN : max(precise::divide(a, 127.0f), FLOOR_S);              \
+            const float sv = hover ? TNX_NAN : metal::fast::max(precise::divide(a, 127.0f), FLOOR_S);              \
             const float inv = precise::divide(1.0f, sv);                                              \
             char4 q0, q1;                                                                             \
             _Pragma("clang loop unroll(full)")                                                        \
             for (int r = 0; r < 4; ++r) {                                                             \
-              q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));                                 \
-              q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));                             \
+              q0[r] = char(metal::fast::clamp(metal::fast::rint(v[r] * inv), -127.0f, 127.0f));                                 \
+              q1[r] = char(metal::fast::clamp(metal::fast::rint(v[4 + r] * inv), -127.0f, 127.0f));                             \
             }                                                                                         \
             *(device uint2*)(ACT_Q + size_t(r_g) * size_t(INTER) + size_t(n0 + col0)) =               \
                 uint2(as_type<uint>(q0), as_type<uint>(q1));                                          \
@@ -4454,15 +4454,15 @@ const bool hfull = (hm == TNX_FULL_MASK(CAP));
             TNX_FWHT256(v, 0, lane);                                                                 \
             float t = 0.0f;                                                                           \
             _Pragma("clang loop unroll(full)")                                                        \
-            for (int r = 0; r < 8; ++r) t = max(t, abs(v[r]));                                        \
+            for (int r = 0; r < 8; ++r) t = metal::fast::max(t, metal::fast::abs(v[r]));                                        \
             const float a = simd_max(t);                                                              \
-            const float sv = hover ? TNX_NAN : max(precise::divide(a, 127.0f), FLOOR_S);              \
+            const float sv = hover ? TNX_NAN : metal::fast::max(precise::divide(a, 127.0f), FLOOR_S);              \
             const float inv = precise::divide(1.0f, sv);                                              \
             char4 q0, q1;                                                                             \
             _Pragma("clang loop unroll(full)")                                                        \
             for (int r = 0; r < 4; ++r) {                                                             \
-              q0[r] = char(clamp(rint(v[r] * inv), -127.0f, 127.0f));                                 \
-              q1[r] = char(clamp(rint(v[4 + r] * inv), -127.0f, 127.0f));                             \
+              q0[r] = char(metal::fast::clamp(metal::fast::rint(v[r] * inv), -127.0f, 127.0f));                                 \
+              q1[r] = char(metal::fast::clamp(metal::fast::rint(v[4 + r] * inv), -127.0f, 127.0f));                             \
             }                                                                                         \
             *(device uint2*)(ACT_Q + size_t(r_g) * size_t(INTER) + size_t(n0 + col0)) =               \
                 uint2(as_type<uint>(q0), as_type<uint>(q1));                                          \
@@ -4532,10 +4532,10 @@ if constexpr (TILE_PAIR == 2) {
       #pragma clang loop unroll(full)
       for (short i = 0; i < CAP; ++i) {
         const float gv0 = acc_g0[i];
-        acc_g0[i] = hover ? TNX_NAN : ((gv0 / (1.0f + metal::exp(-gv0))) * acc_u0[i]);
+        acc_g0[i] = hover ? TNX_NAN : (metal::fast::divide(gv0, 1.0f + metal::fast::exp(-gv0)) * acc_u0[i]);
         if (has_t1) {
           const float gv1 = acc_g1[i];
-          acc_g1[i] = hover ? TNX_NAN : ((gv1 / (1.0f + metal::exp(-gv1))) * acc_u1[i]);
+          acc_g1[i] = hover ? TNX_NAN : (metal::fast::divide(gv1, 1.0f + metal::fast::exp(-gv1)) * acc_u1[i]);
         }
       }
       TNX_M20_EPILOGUE_BN256(row_s0, tr0, acc_g0);
@@ -4586,7 +4586,7 @@ if constexpr (TILE_PAIR == 2) {
       #pragma clang loop unroll(full)
       for (short i = 0; i < CAP; ++i) {
         const float gv = acc_g[i];
-        acc_g[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+        acc_g[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
       }
       TNX_M20_EPILOGUE_BN256(row_start, tile_rows, acc_g);
     } else {
@@ -4629,13 +4629,13 @@ if constexpr (TILE_PAIR == 2) {
           #pragma clang loop unroll(full)
           for (short i = 0; i < CAP; ++i) {
             const float gv = acc_g[i];
-            sw0_reg[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+            sw0_reg[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
           }
         } else {
           #pragma clang loop unroll(full)
           for (short i = 0; i < CAP; ++i) {
             const float gv = acc_g[i];
-            acc_g[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+            acc_g[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
           }
           TNX_M20_EPILOGUE_BN128(row_start, tile_rows, sw0_reg, acc_g);
         }
@@ -4775,13 +4775,13 @@ if constexpr (HALF_REG != 0) {
       #pragma clang loop unroll(full)
       TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
         const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-        acc[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+        acc[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
       }
     } else {
       #pragma clang loop unroll(full)
       TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
         const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-        acc[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+        acc[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
       }
     }
     TNX_M20_EPILOGUE_BN256(row_start, tile_rows, acc);
@@ -4860,13 +4860,13 @@ if constexpr (HALF_REG != 0) {
           #pragma clang loop unroll(full)
           TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
             const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-            sw0_reg[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+            sw0_reg[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
           }
         } else {
           #pragma clang loop unroll(full)
           TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
             const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-            sw0_reg[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+            sw0_reg[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
           }
         }
       } else {
@@ -4874,13 +4874,13 @@ if constexpr (HALF_REG != 0) {
           #pragma clang loop unroll(full)
           TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
             const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-            acc[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+            acc[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
           }
         } else {
           #pragma clang loop unroll(full)
           TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
             const float gv = float(s_gate[r_c * BN + (n_c ^ ((r_c & 7) << 3))]);
-            acc[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc[i]);
+            acc[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc[i]);
           }
         }
         TNX_M20_EPILOGUE_BN128(row_start, tile_rows, sw0_reg, acc);
@@ -4919,7 +4919,7 @@ if constexpr (HALF_REG != 0) {
   #pragma clang loop unroll(full)
   for (short i = 0; i < CAP; ++i) {
     const float gv = acc_g[i];
-    acc_g[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+    acc_g[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
   }
   TNX_M20_EPILOGUE_BN256(row_start, tile_rows, acc_g);
 } else {
@@ -4963,13 +4963,13 @@ if constexpr (HALF_REG != 0) {
       #pragma clang loop unroll(full)
       for (short i = 0; i < CAP; ++i) {
         const float gv = acc_g[i];
-        sw0_reg[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+        sw0_reg[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
       }
     } else {
       #pragma clang loop unroll(full)
       for (short i = 0; i < CAP; ++i) {
         const float gv = acc_g[i];
-        acc_g[i] = hover ? TNX_NAN : ((gv / (1.0f + metal::exp(-gv))) * acc_u[i]);
+        acc_g[i] = hover ? TNX_NAN : (metal::fast::divide(gv, 1.0f + metal::fast::exp(-gv)) * acc_u[i]);
       }
       TNX_M20_EPILOGUE_BN128(row_start, tile_rows, sw0_reg, acc_g);
     }
