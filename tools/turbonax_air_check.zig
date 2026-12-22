@@ -291,6 +291,37 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_swiglu_rot_dir.metal",
         .file_mut = "air_moe_swiglu_rot_mut.metal",
     },
+    // Proof 5: MoE Top-K Sum + Chained Shared Sigmoid-Gate Add + Bf16Vec8Store (`MoeSumTopkCore`).
+    .{
+        .name = "nax_int8_moe_sum_topk_shared_v4_bf16",
+        .filename = "nax_int8_moe_sum_topk_shared_v4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_sum_topk_shared_v4_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_sum_topk_shared_v4_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_sum_topk_shared_v4_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeSumTopkBinding {
+        \\    typedef ::qs_hooks::ContigTopk8Bf16Loader in_t;
+        \\    typedef ::QsChain<::qs_hooks::SharedSigmoidGateAddHook, ::qs_hooks::Bf16Vec8Store, ::QsIdentityHook> store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_sum_topk_shared_v4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_y_pairs, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_shared, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_sum_topk_shared_v4_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_sum_topk_shared_v4_bf16__metal::Bindings qs__b = { qs__op_y_pairs, qs__op_shared, qs__op_gate, qs__op_out };
+        \\    ::qs_cores::MoeSumTopkCore::template run<QsDirectMoeSumTopkBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::fma(st.sh0, float4(st.sg), acc0)",
+        .mut_replacement = "metal::fma(st.sh0, float4(st.sg), acc0 + float4(1.0f))",
+        .file_gen = "air_moe_sum_topk_gen.metal",
+        .file_dir = "air_moe_sum_topk_dir.metal",
+        .file_mut = "air_moe_sum_topk_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

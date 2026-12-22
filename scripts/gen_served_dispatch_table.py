@@ -40,10 +40,20 @@ from dataclasses import dataclass
 NSG_BASE_RE = re.compile(r"^tnx_hint8_gemv_(m3_)?(blk|row)_nsg(2|4)$")
 FAST_BASE_RE = re.compile(r"^tnx_hint8_gemv_(blk|row)_fast(1|2|3|5)$")
 SWIGLU_ROT_BASES = ("hint8_moe_swiglu_rot", "hint8_moe_swiglu_rot_dep")
+SUM_TOPK_SHARED_BASES = (
+    "hint8_moe_sum_topk_shared_v4",
+    "hint8_moe_sum_topk_shared_inv_v4",
+    "hint8_moe_sum_topk_shared_inv_dep_v4",
+)
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
+C3_SHAPE_RE = re.compile(r"c3:8=\[(\d+),(\d+)\]")
 B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
 B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
 B2_LEN_RE = re.compile(r"\bb2=(\d+)\b")
+B3_LEN_RE = re.compile(r"\bb3=(\d+)\b")
+B4_LEN_RE = re.compile(r"\bb4=(\d+)\b")
+B5_LEN_RE = re.compile(r"\bb5=(\d+)\b")
+B6_LEN_RE = re.compile(r"\bb6=(\d+)\b")
 
 DTYPE_BYTES = {
     "bfloat16": 2,
@@ -107,6 +117,20 @@ class SwigluRotSpec:
 
 
 @dataclass(frozen=True)
+class SumTopkSpec:
+    k_out: int
+    topk: int
+    in_t: str
+    sh_t: str
+    gt_t: str
+    out_t: str
+    use_inv_pair: bool
+    has_dep: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -118,6 +142,7 @@ class DispatchRow:
     family: str
     gemv: GemvSpec | None
     swiglu_rot: SwigluRotSpec | None
+    sum_topk: SumTopkSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -354,20 +379,64 @@ def derive_swiglu_rot_spec(base: str, tmpl: dict[str, str]) -> SwigluRotSpec:
     )
 
 
+def derive_sum_topk_spec(base: str, tmpl: dict[str, str]) -> SumTopkSpec:
+    if base not in SUM_TOPK_SHARED_BASES:
+        raise ValueError(f"Unknown moe_sum_topk_shared base_name: {base}")
+    k_out = int(tmpl["K_OUT"])
+    topk = int(tmpl["TOPK"])
+    in_t = tmpl["IN_T"]
+    sh_t = tmpl["SH_T"]
+    gt_t = tmpl["GT_T"]
+    out_t = tmpl["T"]
+    use_inv = "_inv_" in base
+    has_dep = "_dep_" in base
+    defines = "#define FUSED_MOE_MODE 43\n"
+    if use_inv:
+        defines += "#define USE_INV_PAIR 1\n"
+    defines += "#define SUM_TOPK_VEC8 1\n"
+    return SumTopkSpec(
+        k_out=k_out,
+        topk=topk,
+        in_t=in_t,
+        sh_t=sh_t,
+        gt_t=gt_t,
+        out_t=out_t,
+        use_inv_pair=use_inv,
+        has_dep=has_dep,
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines=defines,
+    )
+
+
 def map_v2_graph(
     base: str,
     gemv: GemvSpec | None,
     swiglu_rot: SwigluRotSpec | None = None,
+    sum_topk: SumTopkSpec | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids:
       - tnx_hint8_gemv_blk_fast3 (BM=1, B_BLK=256, XT=bfloat16, TY=bfloat16)
       - tnx_hint8_gemv_blk_nsg4  (BM in {2..12}, B_BLK=256, XT=bfloat16, TY=bfloat16)
       - hint8_moe_swiglu_rot / hint8_moe_swiglu_rot_dep (INTER=512 BF16)
+      - hint8_moe_sum_topk_shared{,_inv,_inv_dep}_v4 (K_OUT=2048, TOPK=8 BF16)
     Every other row in the recording gets `None` and counts as uncovered.
     """
     if swiglu_rot is not None:
         if swiglu_rot.in_t == "bfloat16" and swiglu_rot.ot == "bfloat16" and swiglu_rot.inter == 512:
             return "nax_int8_moe_swiglu_rot_512_bf16"
+        return None
+    if sum_topk is not None:
+        if (
+            sum_topk.topk == 8
+            and sum_topk.k_out == 2048
+            and sum_topk.in_t == "bfloat16"
+            and sum_topk.sh_t == "bfloat16"
+            and sum_topk.gt_t == "bfloat16"
+            and sum_topk.out_t == "bfloat16"
+        ):
+            if sum_topk.use_inv_pair:
+                return "nax_int8_moe_sum_topk_shared_inv_v4_bf16"
+            return "nax_int8_moe_sum_topk_shared_v4_bf16"
         return None
     if gemv is None:
         return None
@@ -475,13 +544,19 @@ def parse_recording_texts(
         tmpl = parse_templates(tmpl_s)
         is_gemv = base.startswith("tnx_hint8_gemv_")
         is_swrot = base in SWIGLU_ROT_BASES
+        is_sum_topk = base in SUM_TOPK_SHARED_BASES
         family = (
             "hint8_gemv"
             if is_gemv
-            else ("moe_swiglu_rot" if is_swrot else ("builtin" if base == "<builtin>" else "other"))
+            else (
+                "moe_swiglu_rot"
+                if is_swrot
+                else ("moe_sum_topk_shared" if is_sum_topk else ("builtin" if base == "<builtin>" else "other"))
+            )
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
         swrot = derive_swiglu_rot_spec(base, tmpl) if is_swrot else None
+        sum_topk = derive_sum_topk_spec(base, tmpl) if is_sum_topk else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -571,6 +646,56 @@ def parse_recording_texts(
                     )
                 n_dim = gy
                 k_dim = swrot.inter
+            elif sum_topk is not None:
+                if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gx != sum_topk.k_out // 8 or gy <= 0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected sum_topk_shared grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                shape_re = C3_SHAPE_RE if sum_topk.use_inv_pair else C2_SHAPE_RE
+                mc = shape_re.search(cbytes)
+                mb0 = B0_LEN_RE.search(bufs)
+                if not (mc and mb0):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): missing recorded shape or b0 in '{bufs}' | '{cbytes}'"
+                    )
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                if rec_m != gy or rec_k != sum_topk.k_out:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded shape [{rec_m},{rec_k}] != [gy={gy},K_OUT={sum_topk.k_out}]"
+                    )
+                in_b = DTYPE_BYTES[sum_topk.in_t]
+                sh_b = DTYPE_BYTES[sum_topk.sh_t]
+                out_b = DTYPE_BYTES[sum_topk.out_t]
+                yp_bytes = int(mb0.group(1))
+                exp_yp = max(4096, mlx_alloc_bucket(rec_m * sum_topk.topk * sum_topk.k_out * in_b))
+                if yp_bytes != exp_yp:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={yp_bytes} != expected y_pairs bucket={exp_yp} (M={rec_m}, K_OUT={sum_topk.k_out})"
+                    )
+                exp_sh = max(4096, mlx_alloc_bucket(rec_m * sum_topk.k_out * sh_b))
+                exp_out = max(4096, mlx_alloc_bucket(rec_m * sum_topk.k_out * out_b))
+                if sum_topk.use_inv_pair:
+                    mb1 = B1_LEN_RE.search(bufs)
+                    mb2 = B2_LEN_RE.search(bufs)
+                    mb_out = (B6_LEN_RE if sum_topk.has_dep else B5_LEN_RE).search(bufs)
+                    if not (mb1 and mb2 and mb_out):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing inv_pair/shared/out buffer lengths in '{bufs}'")
+                    exp_inv = max(4096, mlx_alloc_bucket(rec_m * sum_topk.topk * 4))
+                    if int(mb1.group(1)) != exp_inv or int(mb2.group(1)) != exp_sh or int(mb_out.group(1)) != exp_out:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): inv sum_topk buffer size mismatch in '{bufs}' (expected b1={exp_inv}, b2={exp_sh}, out={exp_out})"
+                        )
+                else:
+                    mb1 = B1_LEN_RE.search(bufs)
+                    mb4 = B4_LEN_RE.search(bufs)
+                    if not (mb1 and mb4):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing shared/out buffer lengths in '{bufs}'")
+                    if int(mb1.group(1)) != exp_sh or int(mb4.group(1)) != exp_out:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): contig sum_topk buffer size mismatch in '{bufs}' (expected b1={exp_sh}, b4={exp_out})"
+                        )
+                n_dim = rec_m
+                k_dim = rec_k
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
 
@@ -619,9 +744,10 @@ def parse_recording_texts(
                 family=family,
                 gemv=gemv,
                 swiglu_rot=swrot,
+                sum_topk=sum_topk,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
-                v2_graph=map_v2_graph(base, gemv, swrot),
+                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk),
             )
         )
 
@@ -756,6 +882,58 @@ def verify_swiglu_rot_rules_against_v1_text(
             )
 
 
+def verify_sum_topk_rules_against_v1_text(
+    fused_zig_src: str,
+    rows: list[DispatchRow],
+    v1_fused_label: str = "src/w8a8/hint8_moe_fused.zig",
+) -> None:
+    """Non-circular cross-check of `SumTopkSpec.v1_defines` directly against
+    `getSumTopKShared*V4Kernel` in `src/w8a8/hint8_moe_fused.zig`.
+    """
+    fn_by_base = {
+        "hint8_moe_sum_topk_shared_v4": "getSumTopKSharedV4Kernel",
+        "hint8_moe_sum_topk_shared_inv_v4": "getSumTopKSharedInvV4Kernel",
+        "hint8_moe_sum_topk_shared_inv_dep_v4": "getSumTopKSharedInvDepV4Kernel",
+    }
+    parsed_defs: dict[str, str] = {}
+    for base, fn_name in fn_by_base.items():
+        m_fn = re.search(rf"fn {fn_name}\b.*?\n\}}", fused_zig_src, re.S)
+        if not m_fn:
+            raise ValueError(f"Could not locate `fn {fn_name}` in {v1_fused_label}")
+        m_call = re.search(
+            rf'buildKernel\(\s*"{re.escape(base)}",.*?"(#define FUSED_MOE_MODE [^"]+)"',
+            m_fn.group(0),
+            re.S,
+        )
+        if not m_call:
+            raise ValueError(f"Could not parse buildKernel defines in `{fn_name}` ({v1_fused_label})")
+        parsed_defs[base] = m_call.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.sum_topk is None:
+            continue
+        exp = parsed_defs.get(r.base_name)
+        if exp is None or r.sum_topk.v1_defines != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): sum_topk v1_defines mismatch vs {v1_fused_label}.\n"
+                f"  got:      {r.sum_topk.v1_defines!r}\n  expected: {exp!r}"
+            )
+
+
+def verify_v2_supported_constants(repo_root: pathlib.Path) -> None:
+    """Single-owner cross-check: assert v2 contract constants match generator mapping."""
+    checks = (
+        (repo_root / "groups/nax_int8/src/swiglu_rot.zig", r"pub const SUPPORTED_INTER:\s*u32\s*=\s*(\d+);", 512),
+        (repo_root / "groups/nax_int8/src/sum_topk_shared.zig", r"pub const SUPPORTED_K_OUT:\s*u32\s*=\s*(\d+);", 2048),
+    )
+    for path, pat, expected in checks:
+        if not path.exists():
+            raise ValueError(f"Missing v2 contract file: {path}")
+        m = re.search(pat, path.read_text(encoding="utf-8"))
+        if not m or int(m.group(1)) != expected:
+            raise ValueError(f"Constant drift in {path}: expected {expected}, match={m.group(1) if m else None}")
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
@@ -769,11 +947,10 @@ def verify_define_rules_against_v1_zig(
         str(v1_zig_path),
         str(v1_metal_path),
     )
-    verify_swiglu_rot_rules_against_v1_text(
-        v1_fused_zig_path.read_text(encoding="utf-8"),
-        rows,
-        str(v1_fused_zig_path),
-    )
+    fused_src = v1_fused_zig_path.read_text(encoding="utf-8")
+    verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_v2_supported_constants(v1_zig_path.resolve().parents[2])
 
 
 def zig_escape(s: str) -> str:
@@ -796,7 +973,7 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("")
     out.append(f"pub const RECORDED_ROW_COUNT: usize = {expected_unique};")
     out.append("pub const GridKind = enum { th, tg };")
-    out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, builtin, other };")
+    out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, builtin, other };")
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
     out.append("")
     out.append("pub const RecordedShape = struct {")
@@ -835,6 +1012,19 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const SumTopkSpec = struct {")
+    out.append("    k_out: u32,")
+    out.append("    topk: u32,")
+    out.append("    in_t: []const u8,")
+    out.append("    sh_t: []const u8,")
+    out.append("    gt_t: []const u8,")
+    out.append("    out_t: []const u8,")
+    out.append("    use_inv_pair: bool,")
+    out.append("    has_dep: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -846,6 +1036,7 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("    family: Family,")
     out.append("    gemv: ?GemvSpec,")
     out.append("    swiglu_rot: ?SwigluRotSpec,")
+    out.append("    sum_topk: ?SumTopkSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -893,6 +1084,22 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
             out.append(f"            .has_dep = {'true' if sr.has_dep else 'false'},")
             out.append(f'            .v1_source = "{zig_escape(sr.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(sr.v1_defines)}",')
+            out.append("        },")
+        if r.sum_topk is None:
+            out.append("        .sum_topk = null,")
+        else:
+            st = r.sum_topk
+            out.append("        .sum_topk = .{")
+            out.append(f"            .k_out = {st.k_out},")
+            out.append(f"            .topk = {st.topk},")
+            out.append(f'            .in_t = "{zig_escape(st.in_t)}",')
+            out.append(f'            .sh_t = "{zig_escape(st.sh_t)}",')
+            out.append(f'            .gt_t = "{zig_escape(st.gt_t)}",')
+            out.append(f'            .out_t = "{zig_escape(st.out_t)}",')
+            out.append(f"            .use_inv_pair = {'true' if st.use_inv_pair else 'false'},")
+            out.append(f"            .has_dep = {'true' if st.has_dep else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(st.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(st.v1_defines)}",')
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
@@ -977,6 +1184,7 @@ def run_negative_self_tests(
                     family=r.family,
                     gemv=bad_gemv,
                     swiglu_rot=r.swiglu_rot,
+                    sum_topk=r.sum_topk,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1025,6 +1233,7 @@ def run_negative_self_tests(
                     family=r.family,
                     gemv=bad_gemv,
                     swiglu_rot=r.swiglu_rot,
+                    sum_topk=r.sum_topk,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1094,14 +1303,28 @@ def run_negative_self_tests(
             raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")
 
     # Negative test 1d (non-circular): mutate FUSED_MOE_MODE 6 -> 7 in hint8_moe_fused.zig source!
-    mut_fused = fused_zig_src.replace('#define FUSED_MOE_MODE 6\\n" ++ SIGN_LUT_HEADER', '#define FUSED_MOE_MODE 7\\n" ++ SIGN_LUT_HEADER', 1)
-    assert mut_fused != fused_zig_src
+    mut_fused_sw = fused_zig_src.replace('#define FUSED_MOE_MODE 6\\n" ++ SIGN_LUT_HEADER', '#define FUSED_MOE_MODE 7\\n" ++ SIGN_LUT_HEADER', 1)
+    assert mut_fused_sw != fused_zig_src
     try:
-        verify_swiglu_rot_rules_against_v1_text(mut_fused, rows, "<mutated-fused-mode-zig>")
+        verify_swiglu_rot_rules_against_v1_text(mut_fused_sw, rows, "<mutated-fused-mode-zig>")
     except ValueError as exc:
         print(f"[self-test] PASS swiglu_rot FUSED_MOE_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
         raise RuntimeError("FAIL: swiglu_rot FUSED_MOE_MODE mutant was NOT caught!")
+
+    # Negative test 1e (non-circular): mutate SUM_TOPK_VEC8 1 -> 0 in hint8_moe_fused.zig source!
+    mut_fused_st = fused_zig_src.replace(
+        "#define FUSED_MOE_MODE 43\\n#define SUM_TOPK_VEC8 1\\n",
+        "#define FUSED_MOE_MODE 43\\n#define SUM_TOPK_VEC8 0\\n",
+        1,
+    )
+    assert mut_fused_st != fused_zig_src
+    try:
+        verify_sum_topk_rules_against_v1_text(mut_fused_st, rows, "<mutated-sum-topk-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS sum_topk SUM_TOPK_VEC8 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: sum_topk SUM_TOPK_VEC8 mutant was NOT caught!")
 
     # Negative test 2c-swrot (pre-parse): edit gy on hint8_moe_swiglu_rot in raw detail TSV BEFORE parsing!
     sw_mut_lines = list(det_lines)
@@ -1115,6 +1338,19 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse swiglu_rot gy mutant caught by b0 check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse swiglu_rot gy mutant was NOT caught!")
+
+    # Negative test 2c-sumtopk (pre-parse): edit M (gy and c2:8) on hint8_moe_sum_topk_shared_v4 BEFORE parsing!
+    st_mut_lines = list(det_lines)
+    st_idx = next(i for i, ln in enumerate(st_mut_lines) if i >= 2 and "qs_ck_hint8_moe_sum_topk_shared_v4_" in ln and "\t256\t4\t1\t" in ln)
+    st_mut_lines[st_idx] = st_mut_lines[st_idx].replace("\t256\t4\t1\t", "\t256\t8\t1\t", 1).replace("c2:8=[4,2048]", "c2:8=[8,2048]", 1)
+    try:
+        parse_recording_texts("\n".join(st_mut_lines) + "\n", sum_text, "<pre-parse-sumtopk-m-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: sum_topk M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse sum_topk M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse sum_topk M mutant was NOT caught!")
 
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
@@ -1163,7 +1399,7 @@ def main() -> int:
         "--v1-fused-zig",
         type=pathlib.Path,
         default=pathlib.Path("src/w8a8/hint8_moe_fused.zig"),
-        help="Verbatim v1 MoE fused host dispatch source for swiglu_rot define cross-check",
+        help="Verbatim v1 MoE fused host dispatch source for swiglu_rot and sum_topk define cross-check",
     )
     ap.add_argument(
         "--check",

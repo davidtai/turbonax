@@ -25,6 +25,7 @@ namespace qs_hooks {
 struct SwigluBf16PairLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR int kInter = 512;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -137,7 +138,8 @@ struct Fwht256RowCore {
         const int g = (int)QS_BLOCK_IDX_X();
         const int m = (int)QS_BLOCK_IDX_Y();
         const qs_u32 lane = QS_HW_LANE_ID();
-        const int inter = (int)p.qs__op_inter;
+        (void)p;
+        constexpr int inter = InLoader::kInter;
         const int k0 = g * 256 + (int)lane * 8;
 
         // 8 scalar SSA lanes (strictly zero private stack allocas in Metal 4.0 AIR).
