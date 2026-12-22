@@ -4413,6 +4413,11 @@ pub fn moeGroupedGemvM17S1SortedOut(
     return groupedWithVariant(x_rot, w, ms, ws, grp, null, total_pairs, n, k, topk, true, 16, out_dt, true, 1, variant, s);
 }
 
+/// Single owner for the maximum `total_pairs` accepted by all 1-TG 512-pair chunked MoE routers
+/// (`moeGroupSmallM2048Impl`, `moeGroupSmallMHybrid`, `moeRouteNaxV2`, `moeRouteBm1632`, `moeRouteBmInvImpl`,
+/// and their forward wrappers). Matches `M <= 1024, topk = 8, E <= 256` and fits safely in 16-bit `pair_pack`.
+pub const MOE_ROUTE_MAX_PAIRS: c_int = 8192;
+
 fn moeGroupSmallM2048Impl(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -4426,7 +4431,7 @@ fn moeGroupSmallM2048Impl(
         else
             hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e_cnt, st);
     }
-    if (e_cnt < 1 or e_cnt > 256 or total_pairs > 8192) return error.TurboNaxBadShape;
+    if (e_cnt < 1 or e_cnt > 256 or total_pairs > MOE_ROUTE_MAX_PAIRS) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
     if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     if (mlx.mlx_array_size(inds_u32) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
@@ -4554,7 +4559,7 @@ pub const GroupHybridOut = struct {
     }
 };
 
-/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= 8192`.
+/// Deterministic expert grouping + inverse pair mapping + Hot/Cold tile descriptors (`T_HOT ∈ 1..64`) for ALL `total_pairs <= MOE_ROUTE_MAX_PAIRS`.
 pub fn moeGroupSmallMHybrid(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
@@ -4562,7 +4567,7 @@ pub fn moeGroupSmallMHybrid(
     t_hot: c_int,
     st: mlx.mlx_stream,
 ) !GroupHybridOut {
-    if (total_pairs < 1 or total_pairs > 8192 or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS or e_cnt < 1 or e_cnt > 256 or t_hot < 1 or t_hot > 64) {
         return error.TurboNaxBadShape;
     }
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
@@ -4976,15 +4981,15 @@ pub const RouteNaxV2Out = struct {
     }
 };
 
-/// Wave 12A `HINT4_MOE_MODE == 26`: 3..11-barrier deterministic bitmask route + `BM=32` tile emitter
-/// for `total_pairs <= 2048` and `E <= 256`.
+/// Wave 12A `HINT4_MOE_MODE == 26`: deterministic bitmask route + `BM=32` tile emitter
+/// for `total_pairs <= MOE_ROUTE_MAX_PAIRS` (8192) and `E <= 256`.
 pub fn moeRouteNaxV2(
     inds_u32: mlx.mlx_array,
     total_pairs: c_int,
     e_cnt: c_int,
     st: mlx.mlx_stream,
 ) !RouteNaxV2Out {
-    if (total_pairs < 1 or total_pairs > 2048 or e_cnt < 1 or e_cnt > 256) {
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS or e_cnt < 1 or e_cnt > 256) {
         return error.TurboNaxBadShape;
     }
     const ind_dt = mlx.mlx_array_dtype(inds_u32);
@@ -5775,7 +5780,7 @@ pub fn moeRouteBm1632(
     tile_bm: c_int,
     st: mlx.mlx_stream,
 ) !RouteBm1632Out {
-    if (total_pairs < 1 or total_pairs > 8192 or e_cnt < 1 or e_cnt > 256 or topk < 1) {
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS or e_cnt < 1 or e_cnt > 256 or topk < 1) {
         return error.TurboNaxBadShape;
     }
     if (tile_bm != 16 and tile_bm != 32) return error.TurboNaxBadShape;
@@ -6202,7 +6207,7 @@ pub fn moe2PassH4lForwardWithTileBm(
     if (m_rows < 1 or topk < 1 or e_cnt < 1 or e_cnt > 256) return error.TurboNaxBadShape;
     if (tile_bm != 16 and tile_bm != 24 and tile_bm != 32) return error.TurboNaxBadShape;
     const total_pairs = m_rows * topk;
-    if (total_pairs < 1 or total_pairs > 8192) return error.TurboNaxBadShape;
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS) return error.TurboNaxBadShape;
 
     const route_tile_bm: c_int = if (tile_bm == 16) 16 else 32;
     const env_simt = h4l2PassSimtMaxCnt();
@@ -6343,7 +6348,7 @@ fn moeRouteBmInvImpl(
     par_route: bool,
     st: mlx.mlx_stream,
 ) !RouteBm16WithInvOut {
-    if (total_pairs < 1 or total_pairs > 8192 or e_cnt < 1 or e_cnt > 256 or topk < 1) {
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS or e_cnt < 1 or e_cnt > 256 or topk < 1) {
         return error.TurboNaxBadShape;
     }
     if (tile_bm != 16 and tile_bm != 32) return error.TurboNaxBadShape;
@@ -7245,7 +7250,7 @@ pub fn moeRegDirectH4lForward(
     if (inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0) return error.TurboNaxBadShape;
     if (shared_down_opt == null and gate_opt != null) return error.TurboNaxBadShape;
     const total_pairs = m_rows * topk;
-    if (total_pairs < 1 or total_pairs > 8192) return error.TurboNaxBadShape;
+    if (total_pairs < 1 or total_pairs > MOE_ROUTE_MAX_PAIRS) return error.TurboNaxBadShape;
 
     var rt = try moeRouteRegDirect(inds_u32, total_pairs, e_cnt, topk, st);
     defer rt.deinit();
@@ -16868,6 +16873,36 @@ pub fn runWave12NaxV2MoeParity(st: mlx.mlx_stream) !void {
                 v2_40l_ms, m17_40l_ms / @max(v2_40l_ms, 1e-6), w11_40l_ms / @max(v2_40l_ms, 1e-6), (tot_w_bytes * 40.0 / 1e9) / (v2_40l_ms / 1e3), v2_rt_ms, v2_s1_ms, v2_rot_ms, v2_s2_ms,
             },
         );
+    }
+
+    // --- Part C: Boundary verification at MOE_ROUTE_MAX_PAIRS (8192 accepted, 8193 refused) ---
+    {
+        const max_p: usize = @intCast(MOE_ROUTE_MAX_PAIRS);
+        const inds_max = try alloc.alloc(u32, max_p);
+        defer alloc.free(inds_max);
+        for (inds_max, 0..) |*dst, idx| dst.* = @intCast((idx * 37 + 11) % n_exp);
+        const arr_max = mlx.mlx_array_new_data(inds_max.ptr, &[_]c_int{@intCast(max_p)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(arr_max);
+        var rt_max = try moeRouteNaxV2(arr_max, @intCast(max_p), @intCast(n_exp), st);
+        defer rt_max.deinit();
+        if (!(try verifyRoute("boundary_8192", inds_max, &rt_max, null, null))) ok = false;
+
+        const inds_over = try alloc.alloc(u32, max_p + 1);
+        defer alloc.free(inds_over);
+        @memset(inds_over, 0);
+        const arr_over = mlx.mlx_array_new_data(inds_over.ptr, &[_]c_int{@intCast(max_p + 1)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(arr_over);
+        if (moeRouteNaxV2(arr_over, @intCast(max_p + 1), @intCast(n_exp), st)) |*rt_bad| {
+            var tmp = rt_bad.*;
+            tmp.deinit();
+            std.debug.print("[wave12-boundary] FAIL: expected TurboNaxBadShape for total_pairs={d}\n", .{max_p + 1});
+            ok = false;
+        } else |err| {
+            if (err != error.TurboNaxBadShape) {
+                std.debug.print("[wave12-boundary] FAIL: expected TurboNaxBadShape, got {s}\n", .{@errorName(err)});
+                ok = false;
+            }
+        }
     }
 
     if (!ok) return error.ParityTestFailed;
