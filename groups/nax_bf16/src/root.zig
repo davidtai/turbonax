@@ -13,10 +13,15 @@ pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const moe_dispatch = @import("moe_dispatch.zig");
 pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
+pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
 
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = graphs.NaxBf16MoeParams;
 pub const Q4RowInvParams = graphs.Q4RowInvParams;
+pub const SigtabGateMulParams = graphs.SigtabGateMulParams;
+pub const SigtabStridedGateMulParams = graphs.SigtabStridedGateMulParams;
+pub const SigtabSwigluParams = graphs.SigtabSwigluParams;
+pub const SigtabSwigluJoinedParams = graphs.SigtabSwigluJoinedParams;
 
 pub const LaunchGeometry = struct {
     grid_x: u32,
@@ -55,11 +60,15 @@ pub fn launchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) La
     };
 }
 
-test "turbonax-nax-bf16: all 30 graphs validate comptime and have exact ABI sizes" {
-    try std.testing.expectEqual(@as(usize, 30), graphs.GRAPHS.len);
+test "turbonax-nax-bf16: all 34 graphs validate comptime and have exact ABI sizes" {
+    try std.testing.expectEqual(@as(usize, 34), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxBf16GemmParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(NaxBf16MoeParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(Q4RowInvParams));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(SigtabGateMulParams));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(SigtabStridedGateMulParams));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(SigtabSwigluParams));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(SigtabSwigluJoinedParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 10);
@@ -70,4 +79,5 @@ test {
     _ = dispatch;
     _ = moe_dispatch;
     _ = q4_row_inv;
+    _ = sigtab_gates;
 }

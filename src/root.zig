@@ -38,8 +38,8 @@ pub const oracles = struct {
     pub const lane_attn_f64 = @import("oracles/lane_attn_f64.zig");
 };
 
-test "turbonax v2: root exports all 88 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
-    try std.testing.expectEqual(@as(usize, 30), nax_bf16.graphs.GRAPHS.len);
+test "turbonax v2: root exports all 92 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
+    try std.testing.expectEqual(@as(usize, 34), nax_bf16.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 26), nax_int8.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 17), attn.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 7), qwen4.graphs.GRAPHS.len);
@@ -51,6 +51,10 @@ test "turbonax v2: root exports all 88 generated Metal 4.0 DAG shaders across al
         fusion_generated.nax_bf16_q4_g64_row_inv_bf16_metal_msl,
         fusion_generated.nax_bf16_q4_g64_row_inv_f16_metal_msl,
         fusion_generated.nax_bf16_q4_g64_row_inv_f32_metal_msl,
+        fusion_generated.nax_bf16_sigtab_sigmoid_gate_mul_bf16_metal_msl,
+        fusion_generated.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_msl,
+        fusion_generated.nax_bf16_sigtab_swiglu_bf16_metal_msl,
+        fusion_generated.nax_bf16_sigtab_swiglu_joined_bf16_metal_msl,
         fusion_generated.nax_int8_gemv_hint8_packed_m1_bf16_metal_msl,
         fusion_generated.nax_int8_gemm_mxfp4_bf16_metal_msl,
         fusion_generated.nax_prefill_bf16_dk128_wn1_metal_msl,

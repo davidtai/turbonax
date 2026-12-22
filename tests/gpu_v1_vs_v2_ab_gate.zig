@@ -42,6 +42,7 @@ const V1_HINT8_GEMV_SRC = @embedFile("v1_baselines/v1_hint8_gemv.metal");
 const V1_QWEN4_SRC = @embedFile("v1_baselines/v1_qwen4_gdn_hc_ple.metal");
 const V1_QSA_SRC = @embedFile("v1_baselines/v1_qsa_score_topk.metal");
 const V1_Q4_ROW_INV_SRC = @embedFile("v1_baselines/v1_q4_g64_row_inv.metal");
+const V1_SIGTAB_GATES_SRC = @embedFile("v1_baselines/v1_sigtab_gates.metal");
 
 const V1_NAX_BF16_NT_BUNDLE: qs.KernelBundle = .{
     .fn_name_z = "v1_nax_bf16_nt",
@@ -996,6 +997,242 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                     try std.testing.expectEqual(@as(usize, 0), ri_mismatches);
                 }
             }
+        }
+    }
+
+    // 7) Exact sigtab[65536] BF16 Gates & SwiGLU (0-ULP exhaustive across ALL 65,536 BF16 bit patterns!)
+    {
+        const N_ALL: usize = bf16.sigtab_gates.SIGTAB_LEN; // 65,536
+        const sigtab_t = try arena.allocTensor(&.{@as(i32, @intCast(N_ALL))}, .bfloat16);
+        bf16.sigtab_gates.buildSigtabHostBf16(@ptrCast(sigtab_t.hostSlice(u16).?.ptr));
+
+        const pso_v1_gm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_sigtab_sigmoid_gate_mul_bf16",
+            .msl_source = V1_SIGTAB_GATES_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const pso_v1_sgm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_sigtab_strided_sigmoid_gate_mul_bf16",
+            .msl_source = V1_SIGTAB_GATES_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const pso_v1_sw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_sigtab_swiglu_bf16",
+            .msl_source = V1_SIGTAB_GATES_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const pso_v1_swj = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "v1_sigtab_swiglu_joined_bf16",
+            .msl_source = V1_SIGTAB_GATES_SRC,
+            .math_mode = .mlx_safe,
+        });
+
+        const V1GmParams = extern struct { n_elems: u32, group_size: u32 };
+        const V1SgmParams = extern struct {
+            n_elems: u32,
+            d_dim: u32,
+            h_dim: u32,
+            s_dim: u32,
+            xs0: u32,
+            xs1: u32,
+            xs2: u32,
+            xs3: u32,
+            gs0: u32,
+            gs1: u32,
+            gs2: u32,
+            gs3: u32,
+        };
+        const V1SwParams = extern struct { n_elems: u32 };
+        const V1SwjParams = extern struct { n_elems: u32, f_dim: u32 };
+
+        // 7a) SigmoidGateMul: group_size=1 (all 65,536 patterns) and group_size=8 (all 65,536 * 8? use 65,536 + tail 257 with group_size=8)
+        inline for (.{ .{ @as(u32, 65536), @as(u32, 1) }, .{ @as(u32, 65536 + 7), @as(u32, 8) } }) |cfg| {
+            const n_el = cfg[0];
+            const grp = cfg[1];
+            const g_len = (n_el + grp - 1) / grp;
+            const x_t = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const g_t = try arena.allocTensor(&.{@as(i32, @intCast(g_len))}, .bfloat16);
+            const y_v1 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const y_v2 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+
+            fillRandomBf16(x_t.hostSlice(u16).?, 0x5167_0001 + grp, 4.0);
+            for (g_t.hostSlice(u16).?, 0..) |*dst, idx| {
+                // Cover every single 16-bit BF16 bit pattern when grp==1, and full sweep of special/normal patterns for grp==8
+                dst.* = @truncate(idx *% (if (grp == 1) @as(usize, 1) else @as(usize, 9)));
+            }
+            @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+            @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1GmParams{ .n_elems = n_el, .group_size = grp };
+            enc.setPipeline(pso_v1_gm);
+            try enc.setTensorReadOnly(x_t, 0);
+            try enc.setTensorReadOnly(g_t, 1);
+            try enc.setTensorReadOnly(sigtab_t, 2);
+            try enc.setTensor(y_v1, 3);
+            try enc.setValue(V1GmParams, &pv1, 4);
+            try enc.dispatchThreadgroups(.{ ceilDiv(n_el, 256), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try bf16.sigtab_gates.encodeSigmoidGateMul(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x_t,
+                .gate = g_t,
+                .sigtab = sigtab_t,
+                .y_out = y_v2,
+                .group_size = grp,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] nax_bf16 sigtab_sigmoid_gate_mul (N={d}, grp={d}): bit_mismatches={d}\n", .{ n_el, grp, bad });
+            try std.testing.expectEqual(@as(usize, 0), bad);
+        }
+
+        // 7b) StridedSigmoidGateMul: 4D [2, 4, 32, 256] = 65,536 elems with transposed x_strides [B, H, S, D]
+        {
+            const B: u32 = 2;
+            const S: u32 = 4;
+            const H: u32 = 32;
+            const D: u32 = 256;
+            const n_el: u32 = B * S * H * D; // 65,536
+            const x_t = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const g_t = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const y_v1 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const y_v2 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+
+            fillRandomBf16(x_t.hostSlice(u16).?, 0x5167_0002, 4.0);
+            for (g_t.hostSlice(u16).?, 0..) |*dst, idx| dst.* = @intCast(idx);
+            @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+            @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+
+            // Non-contiguous transposed strides: x stored as [B, H, S, D], gate stored as [B, S, H, D]
+            const meta: bf16.sigtab_gates.StridedMeta = .{
+                .shape = .{ B, S, H, D },
+                .x_strides = .{ H * S * D, D, S * D, 1 },
+                .gate_strides = .{ S * H * D, H * D, D, 1 },
+            };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1SgmParams{
+                .n_elems = n_el,
+                .d_dim = D,
+                .h_dim = H,
+                .s_dim = S,
+                .xs0 = meta.x_strides[0],
+                .xs1 = meta.x_strides[1],
+                .xs2 = meta.x_strides[2],
+                .xs3 = meta.x_strides[3],
+                .gs0 = meta.gate_strides[0],
+                .gs1 = meta.gate_strides[1],
+                .gs2 = meta.gate_strides[2],
+                .gs3 = meta.gate_strides[3],
+            };
+            enc.setPipeline(pso_v1_sgm);
+            try enc.setTensorReadOnly(x_t, 0);
+            try enc.setTensorReadOnly(g_t, 1);
+            try enc.setTensorReadOnly(sigtab_t, 2);
+            try enc.setTensor(y_v1, 3);
+            try enc.setValue(V1SgmParams, &pv1, 4);
+            try enc.dispatchThreadgroups(.{ ceilDiv(n_el, 256), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try bf16.sigtab_gates.encodeStridedSigmoidGateMul(ctx.dev, &ctx.pipelines, &enc, .{
+                .x = x_t,
+                .gate = g_t,
+                .sigtab = sigtab_t,
+                .y_out = y_v2,
+                .meta = meta,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] nax_bf16 sigtab_strided_sigmoid_gate_mul ([2,4,32,256] transposed): bit_mismatches={d}\n", .{bad});
+            try std.testing.expectEqual(@as(usize, 0), bad);
+        }
+
+        // 7c) SwiGLU: ALL 65,536 BF16 bit patterns for gate
+        {
+            const n_el: u32 = @intCast(N_ALL);
+            const g_t = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const u_t = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const y_v1 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+            const y_v2 = try arena.allocTensor(&.{@as(i32, @intCast(n_el))}, .bfloat16);
+
+            for (g_t.hostSlice(u16).?, 0..) |*dst, idx| dst.* = @intCast(idx);
+            fillRandomBf16(u_t.hostSlice(u16).?, 0x5167_0003, 4.0);
+            @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+            @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1SwParams{ .n_elems = n_el };
+            enc.setPipeline(pso_v1_sw);
+            try enc.setTensorReadOnly(g_t, 0);
+            try enc.setTensorReadOnly(u_t, 1);
+            try enc.setTensorReadOnly(sigtab_t, 2);
+            try enc.setTensor(y_v1, 3);
+            try enc.setValue(V1SwParams, &pv1, 4);
+            try enc.dispatchThreadgroups(.{ ceilDiv(n_el, 256), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try bf16.sigtab_gates.encodeSwiglu(ctx.dev, &ctx.pipelines, &enc, .{
+                .gate = g_t,
+                .up = u_t,
+                .sigtab = sigtab_t,
+                .y_out = y_v2,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] nax_bf16 sigtab_swiglu (all 65536 BF16 patterns): bit_mismatches={d}\n", .{bad});
+            try std.testing.expectEqual(@as(usize, 0), bad);
+        }
+
+        // 7d) SwiGLU Joined: BOTH F=256 (aligned) and F=257 (unaligned non-pow2 stride) covering ALL 65,536 patterns
+        inline for (.{ .{ @as(u32, 256), @as(u32, 256) }, .{ @as(u32, 256), @as(u32, 257) } }) |cfg| {
+            const rows = cfg[0];
+            const f_dim = cfg[1];
+            const n_el = rows * f_dim;
+            const both_t = try arena.allocTensor(&.{ @as(i32, @intCast(rows)), @as(i32, @intCast(2 * f_dim)) }, .bfloat16);
+            const y_v1 = try arena.allocTensor(&.{ @as(i32, @intCast(rows)), @as(i32, @intCast(f_dim)) }, .bfloat16);
+            const y_v2 = try arena.allocTensor(&.{ @as(i32, @intCast(rows)), @as(i32, @intCast(f_dim)) }, .bfloat16);
+
+            const both_s = both_t.hostSlice(u16).?;
+            var prng = std.Random.DefaultPrng.init(0x5167_0004 + f_dim);
+            const rng = prng.random();
+            for (0..rows) |r| {
+                for (0..f_dim) |c| {
+                    const flat = r * f_dim + c;
+                    both_s[r * (2 * f_dim) + c] = @truncate(flat); // covers all 65,536 patterns!
+                    const uf: f32 = (rng.float(f32) * 2.0 - 1.0) * 4.0;
+                    both_s[r * (2 * f_dim) + f_dim + c] = @intCast(@as(u32, @bitCast(uf)) >> 16);
+                }
+            }
+            @memset(y_v1.hostSlice(u16).?, 0xDEAD);
+            @memset(y_v2.hostSlice(u16).?, 0xBEEF);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const pv1 = V1SwjParams{ .n_elems = n_el, .f_dim = f_dim };
+            enc.setPipeline(pso_v1_swj);
+            try enc.setTensorReadOnly(both_t, 0);
+            try enc.setTensorReadOnly(sigtab_t, 1);
+            try enc.setTensor(y_v1, 2);
+            try enc.setValue(V1SwjParams, &pv1, 3);
+            try enc.dispatchThreadgroups(.{ ceilDiv(n_el, 256), 1, 1 }, .{ 256, 1, 1 });
+
+            _ = try bf16.sigtab_gates.encodeSwigluJoined(ctx.dev, &ctx.pipelines, &enc, .{
+                .both = both_t,
+                .sigtab = sigtab_t,
+                .y_out = y_v2,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const bad = countBitMismatchesU16(y_v1.hostSlice(u16).?, y_v2.hostSlice(u16).?);
+            std.debug.print("[v2-vs-v1 eq] nax_bf16 sigtab_swiglu_joined (rows={d}, F={d}): bit_mismatches={d}\n", .{ rows, f_dim, bad });
+            try std.testing.expectEqual(@as(usize, 0), bad);
         }
     }
 }

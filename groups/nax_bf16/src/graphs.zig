@@ -1543,6 +1543,236 @@ pub const graph_nax_bf16_q4_g64_row_inv_f32: tree.Graph = makeQ4RowInvGraph(
     &node_q4_row_inv_store_f32,
 );
 
+// ============================================================================
+// Exact sigtab[65536] BF16 Gates & SwiGLU on Shared Composable ElemMap1DCore
+// ============================================================================
+
+const SIGTAB_TILES = [_]c.TileShape{
+    .{ .m = 1, .n = 64, .k = 16 },
+    .{ .m = 16, .n = 16, .k = 16 },
+};
+
+const SIGTAB_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 8,
+};
+
+const SIGTAB_COL_CTX: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+const SIGTAB_FULL_CTX: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+const SIGTAB_HDR = "nax_bf16/nax_bf16_sigtab_gates_core.qkh.hpp";
+
+fn makeSigtabLoaderNode(
+    comptime id: []const u8,
+    comptime sym: []const u8,
+    comptime ops: []const c.OperandDecl,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = &SIGTAB_TILES,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = ops,
+            .needs_context = SIGTAB_COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = sym,
+            .cpp_header = SIGTAB_HDR,
+        },
+        refNaxBf16ActLoader,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+const node_elem_store_bf16_hw: tree.KernelNode = tree.KernelNode.init(
+    "elem_store_bf16_hw",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &SIGTAB_TILES,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = SIGTAB_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ElemStoreBf16Hw",
+        .cpp_header = SIGTAB_HDR,
+    },
+    refNaxBf16StoreBf16,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const node_sigtab_sigmoid_gate_mul_loader = makeSigtabLoaderNode(
+    "sigtab_sigmoid_gate_mul_bf16_loader",
+    "SigtabSigmoidGateMulBf16Loader",
+    &.{
+        .{ .name = "x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "sigtab", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "group_size", .spec = .scalar_u32, .required = true },
+    },
+);
+
+const node_sigtab_strided_sigmoid_gate_mul_loader = makeSigtabLoaderNode(
+    "sigtab_strided_sigmoid_gate_mul_bf16_loader",
+    "SigtabStridedSigmoidGateMulBf16Loader",
+    &.{
+        .{ .name = "x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "sigtab", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "d_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "s_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "xs0", .spec = .scalar_u32, .required = true },
+        .{ .name = "xs1", .spec = .scalar_u32, .required = true },
+        .{ .name = "xs2", .spec = .scalar_u32, .required = true },
+        .{ .name = "xs3", .spec = .scalar_u32, .required = true },
+        .{ .name = "gs0", .spec = .scalar_u32, .required = true },
+        .{ .name = "gs1", .spec = .scalar_u32, .required = true },
+        .{ .name = "gs2", .spec = .scalar_u32, .required = true },
+        .{ .name = "gs3", .spec = .scalar_u32, .required = true },
+    },
+);
+
+const node_sigtab_swiglu_loader = makeSigtabLoaderNode(
+    "sigtab_swiglu_bf16_loader",
+    "SigtabSwigluBf16Loader",
+    &.{
+        .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "up", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "sigtab", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    },
+);
+
+const node_sigtab_swiglu_joined_loader = makeSigtabLoaderNode(
+    "sigtab_swiglu_joined_bf16_loader",
+    "SigtabSwigluJoinedBf16Loader",
+    &.{
+        .{ .name = "both", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "sigtab", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "f_dim", .spec = .scalar_u32, .required = true },
+    },
+);
+
+fn makeSigtabElemGraph(
+    comptime id: []const u8,
+    comptime in_node: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .element,
+                    .supported_tiles = &SIGTAB_TILES,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "n_elems", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = "ElemMap1DCore",
+                    .cpp_header = SIGTAB_HDR,
+                },
+                SIGTAB_CONSTRAINTS,
+                0,
+                refNaxBf16MatmulCore,
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = &node_elem_store_bf16_hw },
+                .{
+                    .in = .{
+                        .accepted_granularity = .element,
+                        .accepted_tiles = &SIGTAB_TILES,
+                        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = SIGTAB_FULL_CTX,
+                        .operand_constraints = SIGTAB_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .element,
+                        .accepted_tiles = &SIGTAB_TILES,
+                        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = SIGTAB_FULL_CTX,
+                        .operand_constraints = SIGTAB_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_nax_bf16_sigtab_sigmoid_gate_mul_bf16: tree.Graph = makeSigtabElemGraph(
+    "nax_bf16_sigtab_sigmoid_gate_mul_bf16",
+    &node_sigtab_sigmoid_gate_mul_loader,
+);
+
+pub const graph_nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16: tree.Graph = makeSigtabElemGraph(
+    "nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16",
+    &node_sigtab_strided_sigmoid_gate_mul_loader,
+);
+
+pub const graph_nax_bf16_sigtab_swiglu_bf16: tree.Graph = makeSigtabElemGraph(
+    "nax_bf16_sigtab_swiglu_bf16",
+    &node_sigtab_swiglu_loader,
+);
+
+pub const graph_nax_bf16_sigtab_swiglu_joined_bf16: tree.Graph = makeSigtabElemGraph(
+    "nax_bf16_sigtab_swiglu_joined_bf16",
+    &node_sigtab_swiglu_joined_loader,
+);
 
 const LAYOUT_DENSE_NT: Bf16TileLayout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 2 };
 const LAYOUT_DENSE_NN: Bf16TileLayout = .{ .transpose_b = false, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 2 };
@@ -1552,6 +1782,10 @@ const LAYOUT_MOE_NT: Bf16TileLayout = .{ .transpose_b = true, .align_m = false, 
 pub const NaxBf16GemmParams = params.HostParamsType(graph_nax_bf16_gemm_nt_bf16.single);
 pub const NaxBf16MoeParams = params.HostParamsType(graph_nax_bf16_moe_nt_bf16.single);
 pub const Q4RowInvParams = params.HostParamsType(graph_nax_bf16_q4_g64_row_inv_bf16.single);
+pub const SigtabGateMulParams = params.HostParamsType(graph_nax_bf16_sigtab_sigmoid_gate_mul_bf16.single);
+pub const SigtabStridedGateMulParams = params.HostParamsType(graph_nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16.single);
+pub const SigtabSwigluParams = params.HostParamsType(graph_nax_bf16_sigtab_swiglu_bf16.single);
+pub const SigtabSwigluJoinedParams = params.HostParamsType(graph_nax_bf16_sigtab_swiglu_joined_bf16.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_gemm_nt_bf16, .layout = LAYOUT_DENSE_NT },
@@ -1584,6 +1818,10 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_bf16, .layout = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_f16, .layout = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_f32, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_sigtab_sigmoid_gate_mul_bf16, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_sigtab_swiglu_bf16, .layout = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_bf16_sigtab_swiglu_joined_bf16, .layout = null, .math_mode = "mlx_safe" },
 };
 
 comptime {

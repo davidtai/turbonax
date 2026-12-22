@@ -24,6 +24,7 @@ const all_kernel_units = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_formats_loaders.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_fp8_block128_loader.qkh.hpp",
