@@ -8830,10 +8830,10 @@ for (int ms = 0; ms < MAX_MSTEPS; ++ms) {
 
 #elif HINT4_MOE_MODE == 26
 
-// Wave 12A Deterministic Bitmask Route + BM=32 Tile Emitter (total_pairs <= 2048, E <= 256).
+// Wave 12A Deterministic Bitmask Route + BM=32 Tile Emitter (total_pairs <= 8192, E <= 256).
 // 1 TG of 256 threads (NSG=8). SMEM = 17.5 KB (masks[16][256] + counts[256] + w_tot[8] + w_act[8]).
 // - Fast path (total_pairs <= 512): 3 threadgroup_barriers total!
-// - Chunked path (512 < total_pairs <= 2048): 3 + 2 * ceil(total_pairs / 512) barriers (7 at 1024, 11 at 2048).
+// - Chunked path (512 < total_pairs <= 8192): 3 + 2 * ceil(total_pairs / 512) barriers.
 // Emits strictly ascending-pair SORTED_PAIR, exact inverse INV_PAIR, BM=32 TILES (ex, p0, cnt32, 0), TILE_META (num_active, num_tiles).
 static_assert(E >= 1 && E <= 256, "MODE 26 requires 1 <= E <= 256");
 
