@@ -21,6 +21,7 @@ struct NaxAttnBf16Dk128Wn1Policy {
     QS_STATIC_CONSTEXPR int kWM = 4;
     QS_STATIC_CONSTEXPR int kWN = 1;
     QS_STATIC_CONSTEXPR bool kQ8 = false;
+    QS_STATIC_CONSTEXPR bool kFastAlignedCausal = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -34,6 +35,7 @@ struct NaxAttnBf16Dk128Wn2Policy {
     QS_STATIC_CONSTEXPR int kWM = 2;
     QS_STATIC_CONSTEXPR int kWN = 2;
     QS_STATIC_CONSTEXPR bool kQ8 = false;
+    QS_STATIC_CONSTEXPR bool kFastAlignedCausal = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -47,6 +49,7 @@ struct NaxAttnBf16Dk192Wn1Policy {
     QS_STATIC_CONSTEXPR int kWM = 4;
     QS_STATIC_CONSTEXPR int kWN = 1;
     QS_STATIC_CONSTEXPR bool kQ8 = false;
+    QS_STATIC_CONSTEXPR bool kFastAlignedCausal = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -60,6 +63,7 @@ struct NaxAttnBf16Dk192Wn2Policy {
     QS_STATIC_CONSTEXPR int kWM = 2;
     QS_STATIC_CONSTEXPR int kWN = 2;
     QS_STATIC_CONSTEXPR bool kQ8 = false;
+    QS_STATIC_CONSTEXPR bool kFastAlignedCausal = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -358,35 +362,43 @@ struct NaxTile {
     }
     template <typename U>
     METAL_FUNC void load(const device U* src, int ld) thread {
-        const_for<0, kTileRows, 1>([&](auto ir) {
-            const_for<0, kTileCols, 1>([&](auto ic) {
-                Frag::load(frag_at<ir.value, ic.value>(), src, ld, ir.value * kFragRows, ic.value * kFragCols);
-            });
-        });
+        QS_ANAX_UNROLL
+        for (short ir = 0; ir < kTileRows; ++ir) {
+            QS_ANAX_UNROLL
+            for (short ic = 0; ic < kTileCols; ++ic) {
+                Frag::load(frag_at(ir, ic), src, ld, ir * kFragRows, ic * kFragCols);
+            }
+        }
     }
     template <typename U>
     METAL_FUNC void load_rows(const device U* src, int ld, short n_rows) thread {
-        const_for<0, kTileRows, 1>([&](auto ir) {
-            const_for<0, kTileCols, 1>([&](auto ic) {
-                Frag::load_rows(frag_at<ir.value, ic.value>(), src, ld, n_rows, ir.value * kFragRows, ic.value * kFragCols);
-            });
-        });
+        QS_ANAX_UNROLL
+        for (short ir = 0; ir < kTileRows; ++ir) {
+            QS_ANAX_UNROLL
+            for (short ic = 0; ic < kTileCols; ++ic) {
+                Frag::load_rows(frag_at(ir, ic), src, ld, n_rows, ir * kFragRows, ic * kFragCols);
+            }
+        }
     }
     template <typename U>
     METAL_FUNC void store(device U* dst, int ld) const thread {
-        const_for<0, kTileRows, 1>([&](auto ir) {
-            const_for<0, kTileCols, 1>([&](auto ic) {
-                Frag::store(frag_at<ir.value, ic.value>(), dst, ld, ir.value * kFragRows, ic.value * kFragCols);
-            });
-        });
+        QS_ANAX_UNROLL
+        for (short ir = 0; ir < kTileRows; ++ir) {
+            QS_ANAX_UNROLL
+            for (short ic = 0; ic < kTileCols; ++ic) {
+                Frag::store(frag_at(ir, ic), dst, ld, ir * kFragRows, ic * kFragCols);
+            }
+        }
     }
     template <typename U>
     METAL_FUNC void store_rows(device U* dst, int ld, short n_rows) const thread {
-        const_for<0, kTileRows, 1>([&](auto ir) {
-            const_for<0, kTileCols, 1>([&](auto ic) {
-                Frag::store_rows(frag_at<ir.value, ic.value>(), dst, ld, n_rows, ir.value * kFragRows, ic.value * kFragCols);
-            });
-        });
+        QS_ANAX_UNROLL
+        for (short ir = 0; ir < kTileRows; ++ir) {
+            QS_ANAX_UNROLL
+            for (short ic = 0; ic < kTileCols; ++ic) {
+                Frag::store_rows(frag_at(ir, ic), dst, ld, n_rows, ir * kFragRows, ic * kFragCols);
+            }
+        }
     }
 };
 
@@ -395,8 +407,8 @@ struct NaxTile {
 //          qL_rem, kL_rem, qL_off, kb_begin, kb_end
 // [16..18]: window, flags (bit0=causal, bit1=has_sinks, bit2=first_pass, bit3=last_pass, bit4=align_q, bit5=align_k), _pad
 // [19..27]: q_s0, q_s1, q_s2, k_s0, k_s1, k_s2, v_s0, v_s1, v_s2 (signed int32 element strides)
-template <int BD, int BDV, int WM, int WN, bool kQ8>
-METAL_FUNC void run_nax_prefill(
+template <int BD, int BDV, int WM, int WN, bool kQ8, bool kFastAlignedCausal>
+METAL_FUNC void run_nax_prefill_impl(
     const device bfloat* Q,
     const device bfloat* K,
     const device bfloat* V,
@@ -438,14 +450,14 @@ METAL_FUNC void run_nax_prefill(
     const int qL_off = cfg[13];
     const int kb_begin = cfg[14];
     const int kb_end = cfg[15];
-    const int window = cfg[16];
+    const int window = kFastAlignedCausal ? 0 : cfg[16];
     const uint flags = uint(cfg[17]);
-    const bool do_causal = (flags & 1u) != 0u;
-    const bool has_sinks = (flags & 2u) != 0u;
-    const bool first_pass = (flags & 4u) != 0u;
-    const bool last_pass = (flags & 8u) != 0u;
-    const bool align_q = (flags & 16u) != 0u;
-    const bool align_k = (flags & 32u) != 0u;
+    const bool do_causal = kFastAlignedCausal ? true : ((flags & 1u) != 0u);
+    const bool has_sinks = kFastAlignedCausal ? false : ((flags & 2u) != 0u);
+    const bool first_pass = kFastAlignedCausal ? true : ((flags & 4u) != 0u);
+    const bool last_pass = kFastAlignedCausal ? true : ((flags & 8u) != 0u);
+    const bool align_q = kFastAlignedCausal ? true : ((flags & 16u) != 0u);
+    const bool align_k = kFastAlignedCausal ? true : ((flags & 32u) != 0u);
 
     const int64_t q_s0 = int64_t(cfg[19]);
     const int64_t q_s1 = int64_t(cfg[20]);
@@ -496,7 +508,10 @@ METAL_FUNC void run_nax_prefill(
     constexpr int kSW = BDV + 2;
     const int64_t srow0 = (int64_t(tid.z) * H + int64_t(tid.y)) * (int64_t(NQ) * BQ) + int64_t(tid.x) * BQ + tm;
 
-    if (first_pass) {
+    if constexpr (kFastAlignedCausal) {
+        QS_ANAX_UNROLL
+        for (short i = 0; i < kRowsPT; ++i) max_score[i] = kNegInf;
+    } else if (first_pass) {
         QS_ANAX_UNROLL
         for (short i = 0; i < kRowsPT; ++i) max_score[i] = kNegInf;
         if (has_sinks) {
@@ -519,13 +534,13 @@ METAL_FUNC void run_nax_prefill(
 
     int kb_lim = NK;
     int kb_min_causal = NK;
-    if (do_causal) {
+    if (kFastAlignedCausal || do_causal) {
         const int q_max = (int(tid.x) + 1) * BQ + qL_off;
         kb_lim = min(NK, (q_max + BK - 1) / BK);
         const int q_min = max(0, int(tid.x) * BQ + qL_off);
         kb_min_causal = q_min / BK;
     }
-    const int kb_min_window = (window > 0) ? (max(0, int(tid.x) * BQ + qL_off - window + 1) / BK) : 0;
+    const int kb_min_window = (!kFastAlignedCausal && window > 0) ? (max(0, int(tid.x) * BQ + qL_off - window + 1) / BK) : 0;
     const bool is_last_q = (int(tid.x) == NQ_aligned);
     const short lim_rows_q = short(qL_rem - tm);
     const short lim_rows_k = short(kL_rem);
@@ -548,14 +563,17 @@ METAL_FUNC void run_nax_prefill(
     const float q_s = kQ8 ? q_scale[(int64_t(tid.z) * H + int64_t(tid.y)) * NQ + int64_t(tid.x)] : 1.0f;
 
     NaxTile<QT, TQ, TD> Qreg;
-    if (!align_q && is_last_q) {
+    if constexpr (kFastAlignedCausal) {
+        Qreg.load(Qp, q_ld);
+    } else if (!align_q && is_last_q) {
         Qreg.load_rows(Qp, q_ld, lim_rows_q);
     } else {
         Qreg.load(Qp, q_ld);
     }
 
     for (int kb = kb_lo; kb < kb_hi; ++kb) {
-        const bool is_last_k = (kb == NK_aligned);
+        const bool is_last_k = (!kFastAlignedCausal) && (kb == NK_aligned);
+        const bool k_tail = (!kFastAlignedCausal) && (!align_k && is_last_k);
         using stile_t = NaxTile<float, TQ, TK>;
         stile_t Stile;
         Stile.clear();
@@ -567,34 +585,58 @@ METAL_FUNC void run_nax_prefill(
         for (short iq = 0; iq < TQ; ++iq) {
             QS_ANAX_UNROLL
             for (short ik = 0; ik < TK; ik += 2) {
-                auto qk_step = [&](short id) {
-                    NaxTile<QT, 1, 1> Qtile;
-                    NaxTile<QT, 2, 1> Ktile;
-                    const int koff = ik * kU * k_ld + id * kU;
-                    Qtile.frag_at(0, 0) = Qreg.frag_at(iq, id);
-                    if (!align_k && is_last_k) {
-                        Ktile.load_rows(Kp + koff, k_ld, lim_rows_k - ik * kU);
-                    } else {
-                        Ktile.load(Kp + koff, k_ld);
-                    }
-                    if constexpr (kQ8) {
-                        BaseNaxFrag::mma(
-                            Si.frag_at(iq, ik), Si.frag_at(iq, ik + 1),
-                            Qtile.frag_at(0, 0), metal::false_type{},
-                            Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
-                    } else {
-                        BaseNaxFrag::mma(
-                            Stile.frag_at(iq, ik), Stile.frag_at(iq, ik + 1),
-                            Qtile.frag_at(0, 0), metal::false_type{},
-                            Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
-                    }
-                };
                 if constexpr (WN == 2) {
                     QS_ANAX_UNROLL
-                    for (short id = 0; id < TD; ++id) qk_step(id);
+                    for (short id = 0; id < TD; ++id) {
+                        NaxTile<QT, 1, 1> Qtile;
+                        NaxTile<QT, 2, 1> Ktile;
+                        const int koff = ik * kU * k_ld + id * kU;
+                        Qtile.frag_at(0, 0) = Qreg.frag_at(iq, id);
+                        if constexpr (kFastAlignedCausal) {
+                            Ktile.load(Kp + koff, k_ld);
+                        } else if (k_tail) {
+                            Ktile.load_rows(Kp + koff, k_ld, lim_rows_k - ik * kU);
+                        } else {
+                            Ktile.load(Kp + koff, k_ld);
+                        }
+                        if constexpr (kQ8) {
+                            BaseNaxFrag::mma(
+                                Si.frag_at(iq, ik), Si.frag_at(iq, ik + 1),
+                                Qtile.frag_at(0, 0), metal::false_type{},
+                                Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
+                        } else {
+                            BaseNaxFrag::mma(
+                                Stile.frag_at(iq, ik), Stile.frag_at(iq, ik + 1),
+                                Qtile.frag_at(0, 0), metal::false_type{},
+                                Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
+                        }
+                    }
                 } else {
 #pragma clang loop unroll_count(4)
-                    for (short id = 0; id < TD; ++id) qk_step(id);
+                    for (short id = 0; id < TD; ++id) {
+                        NaxTile<QT, 1, 1> Qtile;
+                        NaxTile<QT, 2, 1> Ktile;
+                        const int koff = ik * kU * k_ld + id * kU;
+                        Qtile.frag_at(0, 0) = Qreg.frag_at(iq, id);
+                        if constexpr (kFastAlignedCausal) {
+                            Ktile.load(Kp + koff, k_ld);
+                        } else if (k_tail) {
+                            Ktile.load_rows(Kp + koff, k_ld, lim_rows_k - ik * kU);
+                        } else {
+                            Ktile.load(Kp + koff, k_ld);
+                        }
+                        if constexpr (kQ8) {
+                            BaseNaxFrag::mma(
+                                Si.frag_at(iq, ik), Si.frag_at(iq, ik + 1),
+                                Qtile.frag_at(0, 0), metal::false_type{},
+                                Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
+                        } else {
+                            BaseNaxFrag::mma(
+                                Stile.frag_at(iq, ik), Stile.frag_at(iq, ik + 1),
+                                Qtile.frag_at(0, 0), metal::false_type{},
+                                Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
+                        }
+                    }
                 }
 
                 if constexpr (kQ8) {
@@ -632,26 +674,28 @@ METAL_FUNC void run_nax_prefill(
         QS_ANAX_UNROLL
         for (short ii = 0; ii < stile_t::kElemsPerTile; ++ii) Stile.elems()[ii] *= scale2;
 
-        if (!align_k && is_last_k) {
-            QS_ANAX_UNROLL
-            for (short iq = 0; iq < TQ; ++iq) {
+        if constexpr (!kFastAlignedCausal) {
+            if (!align_k && is_last_k) {
                 QS_ANAX_UNROLL
-                for (short ik = 0; ik < TK; ++ik) {
-                    const short col_pos = ik * kU + sn;
-                    thread auto& fg = Stile.frag_at(iq, ik);
+                for (short iq = 0; iq < TQ; ++iq) {
                     QS_ANAX_UNROLL
-                    for (short ii = 0; ii < stile_t::kFragThrRows; ++ii) {
+                    for (short ik = 0; ik < TK; ++ik) {
+                        const short col_pos = ik * kU + sn;
+                        thread auto& fg = Stile.frag_at(iq, ik);
                         QS_ANAX_UNROLL
-                        for (short jj = 0; jj < stile_t::kFragThrCols; ++jj) {
-                            const short loc = ii * stile_t::kFragThrCols + jj;
-                            fg[loc] = ((col_pos + jj) < kL_rem) ? fg[loc] : kNegInf;
+                        for (short ii = 0; ii < stile_t::kFragThrRows; ++ii) {
+                            QS_ANAX_UNROLL
+                            for (short jj = 0; jj < stile_t::kFragThrCols; ++jj) {
+                                const short loc = ii * stile_t::kFragThrCols + jj;
+                                fg[loc] = ((col_pos + jj) < kL_rem) ? fg[loc] : kNegInf;
+                            }
                         }
                     }
                 }
             }
         }
 
-        if (do_causal && kb >= kb_min_causal) {
+        if ((kFastAlignedCausal || do_causal) && kb >= kb_min_causal) {
             const int base_row = int(tid.x) * BQ + qL_off + tm;
             const int base_col = kb * BK;
             QS_ANAX_UNROLL
@@ -673,22 +717,24 @@ METAL_FUNC void run_nax_prefill(
             }
         }
 
-        if (window > 0) {
-            const int base_row = int(tid.x) * BQ + qL_off + tm;
-            const int base_col = kb * BK;
-            QS_ANAX_UNROLL
-            for (short iq = 0; iq < TQ; ++iq) {
+        if constexpr (!kFastAlignedCausal) {
+            if (window > 0) {
+                const int base_row = int(tid.x) * BQ + qL_off + tm;
+                const int base_col = kb * BK;
                 QS_ANAX_UNROLL
-                for (short ik = 0; ik < TK; ++ik) {
-                    thread auto& fg = Stile.frag_at(iq, ik);
+                for (short iq = 0; iq < TQ; ++iq) {
                     QS_ANAX_UNROLL
-                    for (short ii = 0; ii < stile_t::kFragThrRows; ++ii) {
+                    for (short ik = 0; ik < TK; ++ik) {
+                        thread auto& fg = Stile.frag_at(iq, ik);
                         QS_ANAX_UNROLL
-                        for (short jj = 0; jj < stile_t::kFragThrCols; ++jj) {
-                            const int r = base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
-                            const int c = base_col + ik * kU + jj + sn;
-                            const short loc = ii * stile_t::kFragThrCols + jj;
-                            fg[loc] = (c <= r - window) ? kNegInf : fg[loc];
+                        for (short ii = 0; ii < stile_t::kFragThrRows; ++ii) {
+                            QS_ANAX_UNROLL
+                            for (short jj = 0; jj < stile_t::kFragThrCols; ++jj) {
+                                const int r = base_row + iq * kU + ii * stile_t::kFragRowsJump + sm;
+                                const int c = base_col + ik * kU + jj + sn;
+                                const short loc = ii * stile_t::kFragThrCols + jj;
+                                fg[loc] = (c <= r - window) ? kNegInf : fg[loc];
+                            }
                         }
                     }
                 }
@@ -749,7 +795,9 @@ METAL_FUNC void run_nax_prefill(
                 for (short ik = 0; ik < TK; ++ik) {
                     NaxTile<bfloat, 1, 2> Vtile;
                     const int voff = ik * kU * int(v_s2) + id * kU;
-                    if (!align_k && is_last_k) {
+                    if constexpr (kFastAlignedCausal) {
+                        Vtile.load(V + voff, int(v_s2));
+                    } else if (k_tail) {
                         Vtile.load_rows(V + voff, int(v_s2), lim_rows_k - ik * kU);
                     } else {
                         Vtile.load(V + voff, int(v_s2));
@@ -769,17 +817,19 @@ METAL_FUNC void run_nax_prefill(
 
     threadgroup_barrier(mem_flags::mem_none);
 
-    if (!last_pass) {
-        Otile.store(Sout + srow0 * kSW + d_part * (BDV / WN), kSW);
-        if (sn == 0 && d_part == 0) {
-            QS_ANAX_UNROLL
-            for (short i = 0; i < kRowsPT; ++i) {
-                const int64_t r = srow0 + sm + i * otile_t::kFragRowsJump;
-                Sout[r * kSW + BDV] = max_score[i];
-                Sout[r * kSW + BDV + 1] = sum_score[i];
+    if constexpr (!kFastAlignedCausal) {
+        if (!last_pass) {
+            Otile.store(Sout + srow0 * kSW + d_part * (BDV / WN), kSW);
+            if (sn == 0 && d_part == 0) {
+                QS_ANAX_UNROLL
+                for (short i = 0; i < kRowsPT; ++i) {
+                    const int64_t r = srow0 + sm + i * otile_t::kFragRowsJump;
+                    Sout[r * kSW + BDV] = max_score[i];
+                    Sout[r * kSW + BDV + 1] = sum_score[i];
+                }
             }
+            return;
         }
-        return;
     }
 
     metal::vec<float, kRowsPT> rcp;
@@ -790,12 +840,37 @@ METAL_FUNC void run_nax_prefill(
     Otile.template row_bin_op<MulOp>(rcp);
 
     O += tm * int(o_s2);
-    if (!align_q && is_last_q) {
+    if constexpr (kFastAlignedCausal) {
+        Otile.store(O, int(o_s2));
+    } else if (!align_q && is_last_q) {
         if (lim_rows_q <= 0) return;
         Otile.store_rows(O, int(o_s2), lim_rows_q);
     } else {
         Otile.store(O, int(o_s2));
     }
+}
+
+template <int BD, int BDV, int WM, int WN, bool kQ8>
+METAL_FUNC void run_nax_prefill(
+    const device bfloat* Q,
+    const device bfloat* K,
+    const device bfloat* V,
+    const device bfloat* sinks,
+    const device float* Sin,
+    const device int* cfg,
+    device bfloat* O,
+    device float* Sout,
+    const device int8_t* Qq,
+    const device int8_t* Kq,
+    const device float* q_scale,
+    const device float* k_scale,
+    threadgroup float* xchg,
+    uint simd_group_id,
+    uint simd_lane_id,
+    uint3 tid
+) {
+    run_nax_prefill_impl<BD, BDV, WM, WN, kQ8, false>(
+        Q, K, V, sinks, Sin, cfg, O, Sout, Qq, Kq, q_scale, k_scale, xchg, simd_group_id, simd_lane_id, tid);
 }
 
 } // namespace qs_attn_nax
@@ -820,8 +895,9 @@ struct NaxPrefillAttnCore {
         constexpr int WM = Policy::kWM;
         constexpr int WN = Policy::kWN;
         constexpr bool kQ8 = Policy::kQ8;
+        constexpr bool kFastAlignedCausal = Policy::kFastAlignedCausal;
         if constexpr (kQ8) {
-            qs_attn_nax::run_nax_prefill<DK, DV, WM, WN, true>(
+            qs_attn_nax::run_nax_prefill_impl<DK, DV, WM, WN, true, kFastAlignedCausal>(
                 reinterpret_cast<const device bfloat*>(b.qs__op_q),
                 reinterpret_cast<const device bfloat*>(b.qs__op_k),
                 reinterpret_cast<const device bfloat*>(b.qs__op_v),
@@ -839,7 +915,7 @@ struct NaxPrefillAttnCore {
                 simd_lane_id,
                 tgid3);
         } else {
-            qs_attn_nax::run_nax_prefill<DK, DV, WM, WN, false>(
+            qs_attn_nax::run_nax_prefill_impl<DK, DV, WM, WN, false, kFastAlignedCausal>(
                 reinterpret_cast<const device bfloat*>(b.qs__op_q),
                 reinterpret_cast<const device bfloat*>(b.qs__op_k),
                 reinterpret_cast<const device bfloat*>(b.qs__op_v),

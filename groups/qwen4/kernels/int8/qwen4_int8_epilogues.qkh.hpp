@@ -20,7 +20,7 @@ struct H256ActLoader {
     }
 
 #if defined(__METAL_VERSION__)
-    template <typename Bindings, typename Params>
+    template <bool kFastOps = false, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE bool load_signed_8(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
@@ -66,7 +66,7 @@ struct Qwen4AttnGateLoader {
     }
 
 #if defined(__METAL_VERSION__)
-    template <typename Bindings, typename Params>
+    template <bool kFastOps = false, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE bool load_signed_8(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
@@ -120,7 +120,7 @@ struct Qwen4StridedAttnGateLoader {
     }
 
 #if defined(__METAL_VERSION__)
-    template <typename Bindings, typename Params>
+    template <bool kFastOps = false, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE bool load_signed_8(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
@@ -152,8 +152,12 @@ struct Qwen4StridedAttnGateLoader {
         const qs_u32 smask = qs_tnx_sign_mask8((qs_u64)k_global);
 #pragma clang loop unroll(full)
         for (int r = 0; r < 4; ++r) {
-            const float sig0 = 1.0f / (1.0f + metal::exp(-float(g0[r])));
-            const float sig1 = 1.0f / (1.0f + metal::exp(-float(g1[r])));
+            const float sig0 = kFastOps
+                ? metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[r])))
+                : (1.0f / (1.0f + metal::exp(-float(g0[r]))));
+            const float sig1 = kFastOps
+                ? metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[r])))
+                : (1.0f / (1.0f + metal::exp(-float(g1[r]))));
             const float s0 = (((smask >> (qs_u32)r) & 1u) != 0u) ? -1.0f : 1.0f;
             const float s1 = (((smask >> (qs_u32)(4 + r)) & 1u) != 0u) ? -1.0f : 1.0f;
             v[r] = float(a0[r]) * sig0 * s0;
@@ -211,7 +215,7 @@ struct Qwen4GdnHead128Loader {
     }
 
 #if defined(__METAL_VERSION__)
-    template <typename Bindings, typename Params>
+    template <bool kFastOps = false, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE bool load_signed_8(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
@@ -263,7 +267,9 @@ struct Qwen4GdnHead128Loader {
         sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
 
         const float eps = as_type<float>(p.qs__op_eps_bits);
-        const float inv_rms = metal::rsqrt(sum_sq * 0.0078125f + eps);
+        const float inv_rms = kFastOps
+            ? metal::fast::rsqrt(metal::fma(sum_sq, 0.0078125f, eps))
+            : metal::rsqrt(sum_sq * 0.0078125f + eps);
 
         const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
         const qs_u32 smask = qs_tnx_sign_mask8((qs_u64)k_blk);
@@ -271,8 +277,12 @@ struct Qwen4GdnHead128Loader {
         for (int r = 0; r < 4; ++r) {
             const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
             const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
-            const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
-            const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+            const float g0 = kFastOps
+                ? metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z0[r])))
+                : (1.0f / (1.0f + metal::exp(-float(z0[r]))));
+            const float g1 = kFastOps
+                ? metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z1[r])))
+                : (1.0f / (1.0f + metal::exp(-float(z1[r]))));
             const float p0 = float(bfloat(n0 * g0));
             const float p1 = float(bfloat(n1 * g1));
             v[r] = (((smask >> (qs_u32)r) & 1u) != 0u) ? -p0 : p0;
@@ -361,8 +371,8 @@ struct H256B256fQuantStore {
         char4 q0, q1;
 #pragma clang loop unroll(full)
         for (int r = 0; r < 4; ++r) {
-            q0[r] = qs_fwht::quant_i8_elem(v[r] * inv_s);
-            q1[r] = qs_fwht::quant_i8_elem(v[4 + r] * inv_s);
+            q0[r] = char(metal::fast::clamp(metal::fast::rint(v[r] * inv_s), -127.0f, 127.0f));
+            q1[r] = char(metal::fast::clamp(metal::fast::rint(v[4 + r] * inv_s), -127.0f, 127.0f));
         }
         *reinterpret_cast<device uint2*>(q_out + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
     }
@@ -378,6 +388,7 @@ namespace qs_cores {
 // - Direct store hook (`StoreBf16RowElem` / `StoreF16RowElem`): writes rotated output via `Binding::eval_store`.
 template <typename StoreT>
 struct Fwht256StoreDispatch {
+    QS_STATIC_CONSTEXPR bool kFastOps = false;
 #if defined(__METAL_VERSION__)
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void finish(
@@ -403,6 +414,7 @@ struct Fwht256StoreDispatch {
 
 template <typename Pro, typename ScaleHook, typename QuantHook>
 struct Fwht256StoreDispatch<::QsChain<Pro, ScaleHook, QuantHook>> {
+    QS_STATIC_CONSTEXPR bool kFastOps = true;
 #if defined(__METAL_VERSION__)
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void finish(
@@ -415,10 +427,15 @@ struct Fwht256StoreDispatch<::QsChain<Pro, ScaleHook, QuantHook>> {
         size_t out_off,
         const thread float (&v)[8]
     ) {
-        const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, p.qs__op_floor_s, false);
-        QuantHook::store_quant8(b, out_off, v, q.inv);
+        float amax = 0.0f;
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) amax = metal::fast::max(amax, metal::fast::abs(v[r]));
+        amax = metal::simd_max(amax);
+        const float sv = metal::fast::max(metal::precise::divide(amax, 127.0f), p.qs__op_floor_s);
+        const float inv = metal::precise::divide(1.0f, sv);
+        QuantHook::store_quant8(b, out_off, v, inv);
         if (lane == 0u) {
-            ScaleHook::store_scale(b, blk, row, m_rows, q.sv);
+            ScaleHook::store_scale(b, blk, row, m_rows, sv);
         }
     }
 #endif
@@ -448,7 +465,7 @@ struct Fwht256BlockCore {
         float v[8];
         size_t out_off = 0u;
         uint scale_rows = 0u;
-        if (!InHook::load_signed_8(b, p, blk, row, lane, v, out_off, scale_rows)) return;
+        if (!InHook::template load_signed_8<Fwht256StoreDispatch<StoreT>::kFastOps>(b, p, blk, row, lane, v, out_off, scale_rows)) return;
 
         qs_fwht::fwht256_in_reg(v, lane);
         Fwht256StoreDispatch<StoreT>::template finish<Binding>(b, p, blk, row, scale_rows, lane, out_off, v);

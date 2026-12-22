@@ -332,7 +332,7 @@ struct NaxSwigluFwhtQuantStore {
 #pragma clang loop unroll(full)
         for (short i = 0; i < (short)CAP; ++i) {
             const float g_val = acc_g[i];
-            acc_g[i] = hover ? qnan : ((g_val / (1.0f + metal::exp(-g_val))) * acc_u[i]);
+            acc_g[i] = hover ? qnan : (metal::fast::divide(g_val, 1.0f + metal::fast::exp(-g_val)) * acc_u[i]);
         }
 
         threadgroup float* ot = reinterpret_cast<threadgroup float*>(smem);

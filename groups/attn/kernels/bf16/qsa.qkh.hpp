@@ -407,7 +407,7 @@ struct SparseGatherSdpaPrefillCore {
         float l = 0.0f;
 
         const size_t kv_head_base = size_t(hk) * size_t(kv_len) * size_t(d_head);
-        auto attend_key = [&](uint k_pos) {
+        auto attend_key = [&](uint k_pos) __attribute__((always_inline)) {
             const size_t kv_off = kv_head_base + size_t(k_pos) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
             float dot = 0.0f;
             for (uint i = 0u; i < d_per_lane; ++i) {
@@ -508,7 +508,7 @@ struct SparseGatherSdpaDecodePartialCore {
         float l = 0.0f;
 
         const size_t kv_head_base = size_t(hk) * size_t(kv_len) * size_t(d_head);
-        auto attend_key = [&](uint k_pos) {
+        auto attend_key = [&](uint k_pos) __attribute__((always_inline)) {
             const size_t kv_off = kv_head_base + size_t(k_pos) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
             float dot = 0.0f;
             for (uint i = 0u; i < d_per_lane; ++i) dot = metal::fma(q_reg[i], float(K[kv_off + i]), dot);
@@ -707,7 +707,7 @@ struct SparseTreeDecodeBatchCore {
         float m = -INFINITY;
         float l = 0.0f;
 
-        auto attend_ptr = [&](const device bfloat* kp, const device bfloat* vp) {
+        auto attend_ptr = [&](const device bfloat* kp, const device bfloat* vp) __attribute__((always_inline)) {
             float dot = 0.0f;
             for (uint i = 0u; i < d_per_lane; ++i) dot = metal::fma(q_reg[i], float(kp[i]), dot);
             dot = metal::simd_sum(dot) * scale_val;

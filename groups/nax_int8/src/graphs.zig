@@ -1294,121 +1294,89 @@ const VT_F16: c.ValueType = .{ .dtype = .float16 };
 
 // ── LM-Head Block Argmax & Shard Reduction (`HINT8_STEP == 6, 10, 7`) ────────
 
-pub const node_lm_head_hint8_b256_loader: tree.KernelNode = tree.KernelNode.init(
-    "lm_head_hint8_b256_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+fn makeLmHeadHint8LoaderNode(comptime id: []const u8, comptime x_vt: c.ValueType, comptime cpp_sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &TILE_NAX_I8,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = x_vt, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+            },
+            .needs_context = UNPACK_COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 16,
+            .cpp_symbol = cpp_sym,
+            .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
         },
-        .needs_context = UNPACK_COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 16,
-        .cpp_symbol = "LmHeadHint8B256Loader",
-        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-    },
-    refAct,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+        refAct,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
 
-pub const node_lm_head_hint8_b256_f16_loader: tree.KernelNode = tree.KernelNode.init(
-    "lm_head_hint8_b256_f16_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+fn makeLmHeadQ4LoaderNode(comptime id: []const u8, comptime x_vt: c.ValueType, comptime cpp_sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &TILE_NAX_I8,
+            .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = x_vt, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "wq_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "ws_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+            },
+            .needs_context = UNPACK_COL_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 16,
+            .cpp_symbol = cpp_sym,
+            .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
         },
-        .needs_context = UNPACK_COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 16,
-        .cpp_symbol = "LmHeadHint8B256F16Loader",
-        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-    },
-    refAct,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+        refAct,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
 
-pub const node_lm_head_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
-    "lm_head_q4_g64_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "wq_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "ws_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
-        },
-        .needs_context = UNPACK_COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 16,
-        .cpp_symbol = "LmHeadQ4G64Loader",
-        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-    },
-    refAct,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+pub const node_lm_head_hint8_b256_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_loader", VT_BF16, "LmHeadHint8B256Loader");
+pub const node_lm_head_hint8_b256_bm4_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_bm4_loader", VT_BF16, "LmHeadHint8B256Bm4Loader");
+pub const node_lm_head_hint8_b256_bm8_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_bm8_loader", VT_BF16, "LmHeadHint8B256Bm8Loader");
+pub const node_lm_head_hint8_b256_bm16_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_bm16_loader", VT_BF16, "LmHeadHint8B256Bm16Loader");
+pub const node_lm_head_hint8_b256_gen_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_gen_loader", VT_BF16, "LmHeadHint8B256GenLoader");
+pub const node_lm_head_hint8_b256_f16_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_f16_loader", VT_F16, "LmHeadHint8B256F16Loader");
+pub const node_lm_head_hint8_b256_f16_bm4_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_f16_bm4_loader", VT_F16, "LmHeadHint8B256F16Bm4Loader");
+pub const node_lm_head_hint8_b256_f16_bm8_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_f16_bm8_loader", VT_F16, "LmHeadHint8B256F16Bm8Loader");
+pub const node_lm_head_hint8_b256_f16_bm16_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_f16_bm16_loader", VT_F16, "LmHeadHint8B256F16Bm16Loader");
+pub const node_lm_head_hint8_b256_f16_gen_loader = makeLmHeadHint8LoaderNode("lm_head_hint8_b256_f16_gen_loader", VT_F16, "LmHeadHint8B256F16GenLoader");
 
-pub const node_lm_head_q4_g64_f16_loader: tree.KernelNode = tree.KernelNode.init(
-    "lm_head_q4_g64_f16_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "wq_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "ws_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
-        },
-        .needs_context = UNPACK_COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 16,
-        .cpp_symbol = "LmHeadQ4G64F16Loader",
-        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-    },
-    refAct,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+pub const node_lm_head_q4_g64_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_loader", VT_BF16, "LmHeadQ4G64Loader");
+pub const node_lm_head_q4_g64_bm4_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_bm4_loader", VT_BF16, "LmHeadQ4G64Bm4Loader");
+pub const node_lm_head_q4_g64_bm8_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_bm8_loader", VT_BF16, "LmHeadQ4G64Bm8Loader");
+pub const node_lm_head_q4_g64_bm16_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_bm16_loader", VT_BF16, "LmHeadQ4G64Bm16Loader");
+pub const node_lm_head_q4_g64_gen_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_gen_loader", VT_BF16, "LmHeadQ4G64GenLoader");
+pub const node_lm_head_q4_g64_f16_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_f16_loader", VT_F16, "LmHeadQ4G64F16Loader");
+pub const node_lm_head_q4_g64_f16_bm4_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_f16_bm4_loader", VT_F16, "LmHeadQ4G64F16Bm4Loader");
+pub const node_lm_head_q4_g64_f16_bm8_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_f16_bm8_loader", VT_F16, "LmHeadQ4G64F16Bm8Loader");
+pub const node_lm_head_q4_g64_f16_bm16_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_f16_bm16_loader", VT_F16, "LmHeadQ4G64F16Bm16Loader");
+pub const node_lm_head_q4_g64_f16_gen_loader = makeLmHeadQ4LoaderNode("lm_head_q4_g64_f16_gen_loader", VT_F16, "LmHeadQ4G64F16GenLoader");
 
 pub const node_lm_head_block_argmax_idx_store: tree.KernelNode = tree.KernelNode.init(
     "lm_head_block_argmax_idx_store",
@@ -1435,6 +1403,34 @@ pub const node_lm_head_block_argmax_idx_store: tree.KernelNode = tree.KernelNode
     METAL_ONLY_BACKEND,
     null,
     null,
+);
+
+pub const node_lm_head_block_argmax_plain_store: tree.KernelNode = tree.KernelNode.init(
+    "lm_head_block_argmax_plain_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "mask", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "out_v", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "LmHeadBlockArgmaxPlainStore",
+        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_lm_head_block_argmax_idx_store,
 );
 
 pub const node_lm_head_block_argmax_store: tree.KernelNode = tree.KernelNode.init(
@@ -1465,7 +1461,7 @@ pub const node_lm_head_block_argmax_store: tree.KernelNode = tree.KernelNode.ini
     &node_lm_head_block_argmax_idx_store,
 );
 
-fn makeLmHeadHint8Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+fn makeLmHeadHint8Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime store: *const tree.KernelNode) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -1500,7 +1496,7 @@ fn makeLmHeadHint8Graph(comptime id: []const u8, comptime loader: *const tree.Ke
                 1024,
                 refCore,
                 METAL_ONLY_BACKEND,
-                .{ .in = loader, .store = &node_lm_head_block_argmax_store },
+                .{ .in = loader, .store = store },
                 .{
                     .in = .{
                         .accepted_granularity = .tile_2d,
@@ -1528,7 +1524,7 @@ fn makeLmHeadHint8Graph(comptime id: []const u8, comptime loader: *const tree.Ke
     };
 }
 
-fn makeLmHeadQ4G64Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+fn makeLmHeadQ4G64Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime store: *const tree.KernelNode) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -1562,7 +1558,7 @@ fn makeLmHeadQ4G64Graph(comptime id: []const u8, comptime loader: *const tree.Ke
                 1024,
                 refCore,
                 METAL_ONLY_BACKEND,
-                .{ .in = loader, .store = &node_lm_head_block_argmax_store },
+                .{ .in = loader, .store = store },
                 .{
                     .in = .{
                         .accepted_granularity = .tile_2d,
@@ -1590,10 +1586,26 @@ fn makeLmHeadQ4G64Graph(comptime id: []const u8, comptime loader: *const tree.Ke
     };
 }
 
-pub const graph_nax_int8_lm_head_hint8_block_argmax: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax", &node_lm_head_hint8_b256_loader);
-pub const graph_nax_int8_lm_head_hint8_block_argmax_f16: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16", &node_lm_head_hint8_b256_f16_loader);
-pub const graph_nax_int8_lm_head_q4_g64_block_argmax: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax", &node_lm_head_q4_g64_loader);
-pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16", &node_lm_head_q4_g64_f16_loader);
+pub const graph_nax_int8_lm_head_hint8_block_argmax: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax", &node_lm_head_hint8_b256_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_bm4: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_bm4", &node_lm_head_hint8_b256_bm4_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_bm8: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_bm8", &node_lm_head_hint8_b256_bm8_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_bm16: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_bm16", &node_lm_head_hint8_b256_bm16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_gen: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_gen", &node_lm_head_hint8_b256_gen_loader, &node_lm_head_block_argmax_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16", &node_lm_head_hint8_b256_f16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16_bm4: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16_bm4", &node_lm_head_hint8_b256_f16_bm4_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16_bm8: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16_bm8", &node_lm_head_hint8_b256_f16_bm8_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16_bm16: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16_bm16", &node_lm_head_hint8_b256_f16_bm16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16_gen: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16_gen", &node_lm_head_hint8_b256_f16_gen_loader, &node_lm_head_block_argmax_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax", &node_lm_head_q4_g64_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_bm4: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_bm4", &node_lm_head_q4_g64_bm4_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_bm8: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_bm8", &node_lm_head_q4_g64_bm8_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_bm16: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_bm16", &node_lm_head_q4_g64_bm16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_gen: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_gen", &node_lm_head_q4_g64_gen_loader, &node_lm_head_block_argmax_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16", &node_lm_head_q4_g64_f16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm4: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16_bm4", &node_lm_head_q4_g64_f16_bm4_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm8: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16_bm8", &node_lm_head_q4_g64_f16_bm8_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm16: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16_bm16", &node_lm_head_q4_g64_f16_bm16_loader, &node_lm_head_block_argmax_plain_store);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16_gen: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16_gen", &node_lm_head_q4_g64_f16_gen_loader, &node_lm_head_block_argmax_store);
 
 pub const node_block_argmax_pair_loader: tree.KernelNode = tree.KernelNode.init(
     "block_argmax_pair_loader",
@@ -2471,9 +2483,25 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_hint4m_g32_scatter_det5, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_hint4l_g16_m8_unpack_i8, .gemv_tile = null },
     .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_bm4, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_bm8, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_bm16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_gen, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16_bm4, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16_bm8, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16_bm16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16_gen, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_bm4, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_bm8, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_bm16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_gen, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm4, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm8, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16_gen, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_block_argmax_reduce_pmass, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_router_decode_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_router_decode_f32, .gemv_tile = null, .math_mode = "mlx_safe" },

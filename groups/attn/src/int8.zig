@@ -40,6 +40,7 @@ pub const QSA_IDX_DIM: u32 = 128;
 
 pub const GraphId = enum(u8) {
     nax_prefill_int8_dk256_wn2,
+    nax_prefill_int8_dk256_wn2_gen,
     nax_attn_q8_quant,
     qsa_score_int8,
     int8_row_quant,
@@ -113,6 +114,11 @@ pub fn kernelBundle(graph_id: GraphId) qs.KernelBundle {
             .fn_name_z = fusion_gen.nax_prefill_int8_dk256_wn2_metal_fn,
             .msl_source = fusion_gen.nax_prefill_int8_dk256_wn2_metal_msl,
             .math_mode = fusion_gen.nax_prefill_int8_dk256_wn2_metal_math_mode,
+        },
+        .nax_prefill_int8_dk256_wn2_gen => .{
+            .fn_name_z = fusion_gen.nax_prefill_int8_dk256_wn2_gen_metal_fn,
+            .msl_source = fusion_gen.nax_prefill_int8_dk256_wn2_gen_metal_msl,
+            .math_mode = fusion_gen.nax_prefill_int8_dk256_wn2_gen_metal_math_mode,
         },
         .nax_attn_q8_quant => .{
             .fn_name_z = fusion_gen.nax_attn_q8_quant_metal_fn,
@@ -307,6 +313,15 @@ pub fn packNaxPrefillQ8Cfg(
     };
 }
 
+fn selectNaxPrefillQ8Graph(q_len: u32, k_len: u32, opts: NaxPrefillQ8Options) GraphId {
+    if (opts.causal and !opts.has_sinks and opts.window == 0 and opts.first_pass and opts.last_pass and
+        (q_len % NAX_Q8_BQ) == 0 and (k_len % NAX_Q8_BK) == 0)
+    {
+        return .nax_prefill_int8_dk256_wn2;
+    }
+    return .nax_prefill_int8_dk256_wn2_gen;
+}
+
 pub fn planNaxPrefillQ8(
     q_facts: op_contract.ArgFacts,
     k_facts: op_contract.ArgFacts,
@@ -315,7 +330,7 @@ pub fn planNaxPrefillQ8(
 ) op_contract.Error!NaxPrefillQ8Plan {
     const cfg = try packNaxPrefillQ8Cfg(q_facts, k_facts, v_facts, opts);
     return .{
-        .graph_id = .nax_prefill_int8_dk256_wn2,
+        .graph_id = selectNaxPrefillQ8Graph(@intCast(cfg.q_len), @intCast(cfg.k_len), opts),
         .grid = .{ @intCast(cfg.nq), @intCast(cfg.h), @intCast(cfg.b) },
         .tg = .{ NAX_Q8_NSG * SIMD_WIDTH, 1, 1 },
         .cfg = cfg,
@@ -416,7 +431,10 @@ pub const NAX_PREFILL_Q8_CONTRACT: op_contract.OpContract(NaxPrefillQ8Arg, Route
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .state_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.nax_prefill_int8_dk256_wn2_metal_fn} }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.nax_prefill_int8_dk256_wn2_metal_fn,
+        fusion_gen.nax_prefill_int8_dk256_wn2_gen_metal_fn,
+    } }),
     .dims = naxPrefillQ8Dims,
 };
 
@@ -442,7 +460,8 @@ pub fn encodeNaxPrefillQ8(
         .state_out = bufs.state_out.facts(),
     });
     const v = try op_contract.validate(&NAX_PREFILL_Q8_CONTRACT, .metal, &facts, opts);
-    const compiled = try compileAndValidatePipeline(dev, cache, .nax_prefill_int8_dk256_wn2, true, .{
+    const gid = selectNaxPrefillQ8Graph(v.dims.q_len, v.dims.k_len, opts);
+    const compiled = try compileAndValidatePipeline(dev, cache, gid, true, .{
         .required_tg_threads = NAX_Q8_NSG * SIMD_WIDTH,
         .required_simdgroups = NAX_Q8_NSG,
         .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_BYTES,
@@ -469,7 +488,7 @@ pub fn encodeNaxPrefillQ8(
     try enc.setTensor(bufs.out, comptime bufSlot(root, "out"));
     try enc.setTensor(bufs.state_out, comptime bufSlot(root, "state_out"));
     try enc.launchThreadgroups(ticket, grid, tg);
-    return .{ .graph_id = .nax_prefill_int8_dk256_wn2, .grid = grid, .tg = tg, .metrics = compiled.metrics };
+    return .{ .graph_id = gid, .grid = grid, .tg = tg, .metrics = compiled.metrics };
 }
 
 // ── 2. NAX Attention Q8 Quantizer ────────────────────────────────────────────

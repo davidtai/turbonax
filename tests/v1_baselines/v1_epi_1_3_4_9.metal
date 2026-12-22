@@ -195,15 +195,15 @@ static inline void v1_epi3_body(
     sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
 
     const float eps = as_type<float>(p.eps_bits);
-    const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
+    const float inv_rms = metal::fast::rsqrt(metal::fma(sum_sq, 0.0078125f, eps));
     const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
     float v[8];
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
         const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
         const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
-        const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
-        const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
+        const float g0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z0[r])));
+        const float g1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(z1[r])));
         v[r] = float(bfloat(n0 * g0)) * v1e_splitmix_sign(k_blk + size_t(r));
         v[4 + r] = float(bfloat(n1 * g1)) * v1e_splitmix_sign(k_blk + 4u + size_t(r));
     }
@@ -211,17 +211,17 @@ static inline void v1_epi3_body(
     v1e_fwht256(v, lane);
     float amax = 0.0f;
 #pragma clang loop unroll(full)
-    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    for (int r = 0; r < 8; ++r) amax = metal::fast::max(amax, metal::fast::abs(v[r]));
     amax = simd_max(amax);
-    const float sv = metal::max(metal::precise::divide(amax, 127.0f), 1e-20f);
+    const float sv = metal::fast::max(metal::precise::divide(amax, 127.0f), 1e-20f);
     const float inv = metal::precise::divide(1.0f, sv);
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::rint(v[r] * inv);
-        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::rint(v[4 + r] * inv);
-        q0[r] = char(metal::clamp(r0, -127.0f, 127.0f));
-        q1[r] = char(metal::clamp(r1, -127.0f, 127.0f));
+        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::fast::rint(v[r] * inv);
+        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::fast::rint(v[4 + r] * inv);
+        q0[r] = char(metal::fast::clamp(r0, -127.0f, 127.0f));
+        q1[r] = char(metal::fast::clamp(r1, -127.0f, 127.0f));
     }
     const size_t out_off = size_t(m) * size_t(p.hv) * 128u + k_blk;
     *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
@@ -289,8 +289,8 @@ static inline void v1_epi4_body(
     float v[8];
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        const float sig0 = 1.0f / (1.0f + metal::exp(-float(g0[r])));
-        const float sig1 = 1.0f / (1.0f + metal::exp(-float(g1[r])));
+        const float sig0 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[r])));
+        const float sig1 = metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[r])));
         v[r] = float(a0[r]) * sig0 * v1e_splitmix_sign(k_global + size_t(r));
         v[4 + r] = float(a1[r]) * sig1 * v1e_splitmix_sign(k_global + 4u + size_t(r));
     }
@@ -298,17 +298,17 @@ static inline void v1_epi4_body(
     v1e_fwht256(v, lane);
     float amax = 0.0f;
 #pragma clang loop unroll(full)
-    for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
+    for (int r = 0; r < 8; ++r) amax = metal::fast::max(amax, metal::fast::abs(v[r]));
     amax = simd_max(amax);
-    const float sv = metal::max(metal::precise::divide(amax, 127.0f), 1e-20f);
+    const float sv = metal::fast::max(metal::precise::divide(amax, 127.0f), 1e-20f);
     const float inv = metal::precise::divide(1.0f, sv);
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::rint(v[r] * inv);
-        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::rint(v[4 + r] * inv);
-        q0[r] = char(metal::clamp(r0, -127.0f, 127.0f));
-        q1[r] = char(metal::clamp(r1, -127.0f, 127.0f));
+        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::fast::rint(v[r] * inv);
+        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::fast::rint(v[4 + r] * inv);
+        q0[r] = char(metal::fast::clamp(r0, -127.0f, 127.0f));
+        q1[r] = char(metal::fast::clamp(r1, -127.0f, 127.0f));
     }
     const size_t out_off = size_t(m) * size_t(p.h_cnt * 256u) + k_global;
     *(device char4*)(xq + out_off) = q0;

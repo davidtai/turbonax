@@ -429,6 +429,16 @@ pub const node_nax_attn_int8_dk256_wn2_policy: tree.KernelNode = makeLoaderNode(
     makeRefFn("nax_attn_int8_dk256_wn2_policy"),
 );
 
+pub const node_nax_attn_int8_dk256_wn2_gen_policy: tree.KernelNode = makeLoaderNode(
+    "nax_attn_int8_dk256_wn2_gen_policy",
+    VT_BF16,
+    "q",
+    .tile,
+    "NaxAttnInt8Dk256Wn2GenPolicy",
+    "attn/int8/nax_attention_q8.qkh.hpp",
+    makeRefFn("nax_attn_int8_dk256_wn2_gen_policy"),
+);
+
 pub const node_nax_attn_bf16_store: tree.KernelNode = makeConvertStoreNode(
     "nax_attn_bf16_store",
     VT_F32,
@@ -534,6 +544,21 @@ pub const graph_nax_prefill_int8_dk256_wn2: tree.Graph = makeMapGraphConvert(
     "attn/bf16/nax_attention.qkh.hpp",
     makeRefFn("nax_prefill_attn_core"),
     &node_nax_attn_int8_dk256_wn2_policy,
+    &node_nax_attn_bf16_store,
+);
+
+pub const graph_nax_prefill_int8_dk256_wn2_gen: tree.Graph = makeMapGraphConvert(
+    "nax_prefill_int8_dk256_wn2_gen",
+    VT_BF16,
+    VT_F32,
+    VT_BF16,
+    &NAX_PREFILL_INT8_ROOT_OPERANDS,
+    ROOT_CONSTRAINTS_12,
+    16384,
+    "NaxPrefillAttnCore",
+    "attn/bf16/nax_attention.qkh.hpp",
+    makeRefFn("nax_prefill_attn_core"),
+    &node_nax_attn_int8_dk256_wn2_gen_policy,
     &node_nax_attn_bf16_store,
 );
 
@@ -1079,7 +1104,7 @@ pub const graph_nax_attn_q8_quant: tree.Graph = makeMapGraphConvert(
     VT_I8,
     &NAX_ATTN_Q8_QUANT_OPERANDS,
     ROOT_CONSTRAINTS_12,
-    32,
+    4096,
     "NaxAttnQ8QuantCore",
     "attn/int8/nax_attention_q8.qkh.hpp",
     makeRefFn("nax_attn_q8_quant_core"),
@@ -1136,7 +1161,8 @@ pub const BF16_GRAPHS = [_]GraphEntry{
 };
 
 pub const INT8_GRAPHS = [_]GraphEntry{
-    .{ .graph = graph_nax_prefill_int8_dk256_wn2, .precision = .int8 },
+    .{ .graph = graph_nax_prefill_int8_dk256_wn2, .precision = .int8, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_prefill_int8_dk256_wn2_gen, .precision = .int8, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_attn_q8_quant, .precision = .int8 },
     .{ .graph = graph_qsa_score_int8, .precision = .int8 },
     .{ .graph = graph_int8_row_quant, .precision = .int8 },

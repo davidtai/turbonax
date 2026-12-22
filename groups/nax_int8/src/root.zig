@@ -29,8 +29,8 @@ pub const MoePairTilesParams = graphs.MoePairTilesParams;
 pub const MoeDetI32FinalizeParams = graphs.MoeDetI32FinalizeParams;
 pub const MoeDet5HashBuildParams = graphs.MoeDet5HashBuildParams;
 
-test "turbonax-nax-int8: all 47 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 47), graphs.GRAPHS.len);
+test "turbonax-nax-int8: all 63 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 63), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxInt8GemmParams));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(NaxInt8MoeParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(Hint4lUnpackParams));

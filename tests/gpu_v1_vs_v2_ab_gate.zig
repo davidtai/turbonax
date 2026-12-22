@@ -1783,7 +1783,7 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
 
         // 11b) STEP=6 HINT8 B256F LM-Head Block Argmax + STEP=7 Reduce Pmass:
         //      - BOTH production `f16` AND `bf16` x_rot input
-        //      - M=1, M=7, AND M=16 (kernel maximum!)
+        //      - EVERY M from 1 to 16 (kills off-by-one mutants on every `m_rows > k` guard)
         //      - Explicit max ties at ALL 3 block/shard levels (intra-SG n=0/1, inter-SG n=18/26, inter-TG n=32/48)
         //      - NaN row (n=64), -inf row (n=65), fully masked TG block (n=80..95), past-vocab tail (V=523)
         //      - Distinct sentinel prefills on v1 vs v2 outputs
@@ -1831,8 +1831,16 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             }
 
             inline for (.{ .{ .float16, "f16", pso_s6_f16 }, .{ .bfloat16, "bf16", pso_s6_bf } }) |xdt_cfg| {
-                inline for (.{ @as(u32, 1), @as(u32, 7), @as(u32, 16) }) |M| {
-                    const x_rot = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, xdt_cfg[0]);
+                const x16 = try arena.allocTensor(&.{ 16, @as(i32, K) }, xdt_cfg[0]);
+                const ov1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
+                const oi1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
+                const pm1_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
+                const ov2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
+                const oi2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
+                const pm2_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
+                for (1..17) |m_usize| {
+                    const M: u32 = @intCast(m_usize);
+                    const x_rot = try qs.Tensor.initContiguous(x16.mtl_buf, x16.byte_offset, x16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, K) }, xdt_cfg[0]);
                     if (xdt_cfg[0] == .float16) {
                         var pr = std.Random.DefaultPrng.init(0x5601_0000 + M);
                         for (x_rot.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((pr.random().float(f32) * 2.0 - 1.0) * 0.8)));
@@ -1844,12 +1852,12 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                         @memset(x_rot.hostSlice(u16).?[256..512], 0);
                     }
                     inline for (.{ .{ false, @as(f32, 0.0), "plain" }, .{ true, @as(f32, 30.0), "softcap+mask" } }) |mode_cfg| {
-                        const ov_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
-                        const ov_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
+                        const ov_v1 = try qs.Tensor.initContiguous(ov1_16.mtl_buf, ov1_16.byte_offset, ov1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
+                        const oi_v1 = try qs.Tensor.initContiguous(oi1_16.mtl_buf, oi1_16.byte_offset, oi1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
+                        const pm_v1 = try qs.Tensor.initContiguous(pm1_16.mtl_buf, pm1_16.byte_offset, pm1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
+                        const ov_v2 = try qs.Tensor.initContiguous(ov2_16.mtl_buf, ov2_16.byte_offset, ov2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
+                        const oi_v2 = try qs.Tensor.initContiguous(oi2_16.mtl_buf, oi2_16.byte_offset, oi2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
+                        const pm_v2 = try qs.Tensor.initContiguous(pm2_16.mtl_buf, pm2_16.byte_offset, pm2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
                         @memset(ov_v1.hostSlice(f32).?, -999.0);
                         @memset(ov_v2.hostSlice(f32).?, -888.0);
                         @memset(oi_v1.hostSlice(i32).?, -1);
@@ -1930,7 +1938,7 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             }
         }
 
-        // 11c) STEP=10 Q4-G64 LM-Head Block Argmax + STEP=7 Reduce Pmass (BOTH f16 & bf16 x_rot, M=1,7,16,
+        // 11c) STEP=10 Q4-G64 LM-Head Block Argmax + STEP=7 Reduce Pmass (BOTH f16 & bf16 x_rot, EVERY M=1..16,
         //      explicit intra-SG / inter-SG / inter-TG ties, NaN/-inf, fully masked block, distinct sentinels)
         {
             const V1LmP = extern struct { m_rows: u32, vocab: u32, k_dim: u32, n_tot: u32, num_tgs: u32, has_mask: u32, softcap_bits: u32, inv_softcap_bits: u32 };
@@ -1979,8 +1987,16 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             }
 
             inline for (.{ .{ .float16, "f16", pso_s10_f16 }, .{ .bfloat16, "bf16", pso_s10_bf } }) |xdt_cfg| {
-                inline for (.{ @as(u32, 1), @as(u32, 7), @as(u32, 16) }) |M| {
-                    const x_rot = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, xdt_cfg[0]);
+                const x16 = try arena.allocTensor(&.{ 16, @as(i32, K) }, xdt_cfg[0]);
+                const ov1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
+                const oi1_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
+                const pm1_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
+                const ov2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .float32);
+                const oi2_16 = try arena.allocTensor(&.{ 16, @as(i32, NUM_TGS) }, .int32);
+                const pm2_16 = try arena.allocTensor(&.{ 16, @as(i32, SHARDS), 4 }, .float32);
+                for (1..17) |m_usize| {
+                    const M: u32 = @intCast(m_usize);
+                    const x_rot = try qs.Tensor.initContiguous(x16.mtl_buf, x16.byte_offset, x16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, K) }, xdt_cfg[0]);
                     if (xdt_cfg[0] == .float16) {
                         var pr = std.Random.DefaultPrng.init(0x5A01_0000 + M);
                         for (x_rot.hostSlice(u16).?) |*dst| dst.* = @bitCast(@as(f16, @floatCast((pr.random().float(f32) * 2.0 - 1.0) * 0.7)));
@@ -1992,12 +2008,12 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
                         @memset(x_rot.hostSlice(u16).?[256..512], 0);
                     }
                     inline for (.{ .{ false, @as(f32, 0.0), "plain" }, .{ true, @as(f32, 30.0), "softcap+mask" } }) |mode_cfg| {
-                        const ov_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
-                        const ov_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .float32);
-                        const oi_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NUM_TGS) }, .int32);
-                        const pm_v2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
+                        const ov_v1 = try qs.Tensor.initContiguous(ov1_16.mtl_buf, ov1_16.byte_offset, ov1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
+                        const oi_v1 = try qs.Tensor.initContiguous(oi1_16.mtl_buf, oi1_16.byte_offset, oi1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
+                        const pm_v1 = try qs.Tensor.initContiguous(pm1_16.mtl_buf, pm1_16.byte_offset, pm1_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
+                        const ov_v2 = try qs.Tensor.initContiguous(ov2_16.mtl_buf, ov2_16.byte_offset, ov2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .float32);
+                        const oi_v2 = try qs.Tensor.initContiguous(oi2_16.mtl_buf, oi2_16.byte_offset, oi2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, NUM_TGS) }, .int32);
+                        const pm_v2 = try qs.Tensor.initContiguous(pm2_16.mtl_buf, pm2_16.byte_offset, pm2_16.host_ptr, &.{ @as(i32, @intCast(M)), @as(i32, SHARDS), 4 }, .float32);
                         @memset(ov_v1.hostSlice(f32).?, -999.0);
                         @memset(ov_v2.hostSlice(f32).?, -888.0);
                         @memset(oi_v1.hostSlice(i32).?, -1);

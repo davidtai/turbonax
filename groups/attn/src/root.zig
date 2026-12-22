@@ -39,10 +39,10 @@ fn expectZeroDefaultFields(comptime T: type) !void {
     }
 }
 
-test "turbonax-attn: all 18 graphs validate comptime and derive exact ABI layouts" {
+test "turbonax-attn: all 19 graphs validate comptime and derive exact ABI layouts" {
     try std.testing.expectEqual(@as(usize, 14), graphs.BF16_GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 4), graphs.INT8_GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 18), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 5), graphs.INT8_GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 19), graphs.GRAPHS.len);
 
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(NaxPrefillCfg));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(QsaTreeDecodeMetaHeader));

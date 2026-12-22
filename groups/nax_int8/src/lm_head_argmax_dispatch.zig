@@ -140,7 +140,15 @@ const HINT8_CONTRACT: op_contract.OpContract(Hint8Arg, Route, Hint8Cfg, Hint8Dim
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm4_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm8_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm16_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_gen_metal_fn,
         fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm4_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm8_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm16_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_gen_metal_fn,
     } }),
     .dims = validateHint8Dims,
 };
@@ -188,6 +196,7 @@ pub fn encodeLmHeadHint8BlockArgmax(
     enc: *qs.Encoder,
     spec: Hint8ArgmaxSpec,
 ) DispatchError!DispatchResult {
+    @setEvalBranchQuota(20_000);
     const facts: op_contract.Facts(Hint8Arg) = .init(.{
         .x_rot = spec.x_rot.facts(),
         .wq = spec.wq.facts(),
@@ -201,17 +210,68 @@ pub fn encodeLmHeadHint8BlockArgmax(
         .has_mask = spec.has_mask,
         .softcap = spec.softcap,
     });
+    const is_plain = (v.dims.has_mask == 0 and v.dims.softcap_bits == 0);
     return switch (v.dims.x_dt) {
-        .bf16 => encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax.single, .{
-            .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
-            .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_msl,
-            .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_math_mode,
-        }, dev, cache, enc, v, spec),
-        .f16 => encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16.single, .{
-            .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_math_mode,
-        }, dev, cache, enc, v, spec),
+        .bf16 => if (is_plain and v.dims.m_rows == 1)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 4)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_bm4.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm4_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm4_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm4_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 8)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_bm8.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm8_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm8_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm8_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 16)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_bm16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_bm16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_gen.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_gen_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_gen_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_gen_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+        .f16 => if (is_plain and v.dims.m_rows == 1)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 4)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16_bm4.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm4_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm4_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm4_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 8)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16_bm8.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm8_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm8_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm8_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 16)
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16_bm16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_bm16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else
+            encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16_gen.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_gen_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_gen_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_gen_metal_math_mode,
+            }, dev, cache, enc, v, spec),
     };
 }
 
@@ -309,7 +369,15 @@ const Q4_CONTRACT: op_contract.OpContract(Q4Arg, Route, Hint8Cfg, Q4Dims) = .{
     }),
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm4_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm8_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm16_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_gen_metal_fn,
         fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm4_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm8_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm16_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_gen_metal_fn,
     } }),
     .dims = validateQ4Dims,
 };
@@ -356,6 +424,7 @@ pub fn encodeLmHeadQ4G64BlockArgmax(
     enc: *qs.Encoder,
     spec: Q4G64ArgmaxSpec,
 ) DispatchError!DispatchResult {
+    @setEvalBranchQuota(20_000);
     const facts: op_contract.Facts(Q4Arg) = .init(.{
         .x_rot = spec.x_rot.facts(),
         .wq_q4 = spec.wq_q4.facts(),
@@ -369,17 +438,68 @@ pub fn encodeLmHeadQ4G64BlockArgmax(
         .has_mask = spec.has_mask,
         .softcap = spec.softcap,
     });
+    const is_plain = (v.dims.has_mask == 0 and v.dims.softcap_bits == 0);
     return switch (v.dims.x_dt) {
-        .bf16 => encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax.single, .{
-            .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
-            .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_msl,
-            .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_math_mode,
-        }, dev, cache, enc, v, spec),
-        .f16 => encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16.single, .{
-            .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_math_mode,
-        }, dev, cache, enc, v, spec),
+        .bf16 => if (is_plain and v.dims.m_rows == 1)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 4)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_bm4.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm4_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm4_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm4_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 8)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_bm8.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm8_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm8_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm8_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 16)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_bm16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_bm16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_gen.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_gen_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_gen_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_gen_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+        .f16 => if (is_plain and v.dims.m_rows == 1)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 4)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm4.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm4_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm4_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm4_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 8)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm8.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm8_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm8_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm8_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else if (is_plain and v.dims.m_rows == 16)
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16_bm16.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm16_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm16_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_bm16_metal_math_mode,
+            }, dev, cache, enc, v, spec)
+        else
+            encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16_gen.single, .{
+                .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_gen_metal_fn,
+                .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_gen_metal_msl,
+                .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_gen_metal_math_mode,
+            }, dev, cache, enc, v, spec),
     };
 }
 
@@ -468,6 +588,7 @@ pub fn encodeBlockArgmaxReducePmass(
 }
 
 test "turbonax-nax-int8 lm_head_argmax: CBC contract rejects invalid K, M > 16, and mask too short" {
+    @setEvalBranchQuota(20_000);
     const t = std.testing;
     const bad_k: op_contract.Facts(Hint8Arg) = .init(.{
         .x_rot = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ 1, 128, 1, 1, 1, 1, 1, 1 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 1, .byte_offset = 0 },
