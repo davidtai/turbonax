@@ -56,6 +56,9 @@ pub const Hint8ArgmaxSpec = struct {
 
 pub const Hint8Arg = enum(u8) { x_rot, wq, ws, mask, out_v, out_i };
 const Hint8Cfg = struct { vocab: u32, has_mask: bool, softcap: f32 };
+const XRotDType = enum(u8) { bf16, f16 };
+const XROT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 });
+
 const Hint8Dims = struct {
     m_rows: u32,
     k_dim: u32,
@@ -65,6 +68,7 @@ const Hint8Dims = struct {
     has_mask: u32,
     softcap_bits: u32,
     inv_softcap_bits: u32,
+    x_dt: XRotDType,
 };
 
 fn validateHint8Dims(facts: *const op_contract.Facts(Hint8Arg), cfg: Hint8Cfg) op_contract.Error!op_contract.Need(Hint8Arg, Hint8Dims) {
@@ -96,6 +100,12 @@ fn validateHint8Dims(facts: *const op_contract.Facts(Hint8Arg), cfg: Hint8Cfg) o
     const softcap_bits: u32 = if (cfg.softcap > 0.0) @bitCast(cfg.softcap) else 0;
     const inv_softcap_bits: u32 = if (cfg.softcap > 0.0) @bitCast(@as(f32, 1.0 / cfg.softcap)) else 0;
 
+    const x_dt: XRotDType = switch (xf.dtype) {
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        else => return error.InvalidDType,
+    };
+
     return .{
         .dims = .{
             .m_rows = m_rows,
@@ -106,6 +116,7 @@ fn validateHint8Dims(facts: *const op_contract.Facts(Hint8Arg), cfg: Hint8Cfg) o
             .has_mask = if (cfg.has_mask) 1 else 0,
             .softcap_bits = softcap_bits,
             .inv_softcap_bits = inv_softcap_bits,
+            .x_dt = x_dt,
         },
         .elems = .init(.{
             .x_rot = try op_contract.checkedMulU64(m_rows, k_dim),
@@ -120,44 +131,32 @@ fn validateHint8Dims(facts: *const op_contract.Facts(Hint8Arg), cfg: Hint8Cfg) o
 
 const HINT8_CONTRACT: op_contract.OpContract(Hint8Arg, Route, Hint8Cfg, Hint8Dims) = .{
     .args = .init(.{
-        .x_rot = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .x_rot = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = XROT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .wq = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .ws = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .mask = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .out_v = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .out_i = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn} }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
+        fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_fn,
+    } }),
     .dims = validateHint8Dims,
 };
 
-pub fn encodeLmHeadHint8BlockArgmax(
+fn encodeHint8Root(
+    comptime root: fusion.tree.Root,
+    bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
+    v: anytype,
     spec: Hint8ArgmaxSpec,
 ) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(Hint8Arg) = .init(.{
-        .x_rot = spec.x_rot.facts(),
-        .wq = spec.wq.facts(),
-        .ws = spec.ws.facts(),
-        .mask = spec.mask.facts(),
-        .out_v = spec.out_v.facts(),
-        .out_i = spec.out_i.facts(),
-    });
-    const v = try op_contract.validate(&HINT8_CONTRACT, .metal, &facts, .{
-        .vocab = spec.vocab,
-        .has_mask = spec.has_mask,
-        .softcap = spec.softcap,
-    });
-    const pso = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
-        .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_msl,
-        .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_math_mode,
-    });
+    const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
 
-    const root = graphs.graph_nax_int8_lm_head_hint8_block_argmax.single;
     const p: LmHeadHint8ArgmaxParams = .{
         .m_rows = v.dims.m_rows,
         .vocab = v.dims.vocab,
@@ -183,6 +182,39 @@ pub fn encodeLmHeadHint8BlockArgmax(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub fn encodeLmHeadHint8BlockArgmax(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8ArgmaxSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(Hint8Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .wq = spec.wq.facts(),
+        .ws = spec.ws.facts(),
+        .mask = spec.mask.facts(),
+        .out_v = spec.out_v.facts(),
+        .out_i = spec.out_i.facts(),
+    });
+    const v = try op_contract.validate(&HINT8_CONTRACT, .metal, &facts, .{
+        .vocab = spec.vocab,
+        .has_mask = spec.has_mask,
+        .softcap = spec.softcap,
+    });
+    return switch (v.dims.x_dt) {
+        .bf16 => encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax.single, .{
+            .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_fn,
+            .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_msl,
+            .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        .f16 => encodeHint8Root(graphs.graph_nax_int8_lm_head_hint8_block_argmax_f16.single, .{
+            .fn_name_z = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_lm_head_hint8_block_argmax_f16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
+}
+
 // ── 2. Q4-G64 LM-Head Block Argmax (`HINT8_STEP == 10`, BN=32) ──────────────
 
 pub const Q4G64ArgmaxSpec = struct {
@@ -206,6 +238,7 @@ const Q4Dims = struct {
     has_mask: u32,
     softcap_bits: u32,
     inv_softcap_bits: u32,
+    x_dt: XRotDType,
 };
 
 fn validateQ4Dims(facts: *const op_contract.Facts(Q4Arg), cfg: Hint8Cfg) op_contract.Error!op_contract.Need(Q4Arg, Q4Dims) {
@@ -237,6 +270,12 @@ fn validateQ4Dims(facts: *const op_contract.Facts(Q4Arg), cfg: Hint8Cfg) op_cont
     const softcap_bits: u32 = if (cfg.softcap > 0.0) @bitCast(cfg.softcap) else 0;
     const inv_softcap_bits: u32 = if (cfg.softcap > 0.0) @bitCast(@as(f32, 1.0 / cfg.softcap)) else 0;
 
+    const x_dt: XRotDType = switch (xf.dtype) {
+        .bfloat16 => .bf16,
+        .float16 => .f16,
+        else => return error.InvalidDType,
+    };
+
     return .{
         .dims = .{
             .m_rows = m_rows,
@@ -246,6 +285,7 @@ fn validateQ4Dims(facts: *const op_contract.Facts(Q4Arg), cfg: Hint8Cfg) op_cont
             .has_mask = if (cfg.has_mask) 1 else 0,
             .softcap_bits = softcap_bits,
             .inv_softcap_bits = inv_softcap_bits,
+            .x_dt = x_dt,
         },
         .elems = .init(.{
             .x_rot = try op_contract.checkedMulU64(m_rows, k_dim),
@@ -260,44 +300,32 @@ fn validateQ4Dims(facts: *const op_contract.Facts(Q4Arg), cfg: Hint8Cfg) op_cont
 
 const Q4_CONTRACT: op_contract.OpContract(Q4Arg, Route, Hint8Cfg, Q4Dims) = .{
     .args = .init(.{
-        .x_rot = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .x_rot = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = XROT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .wq_q4 = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .ws_q4 = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .mask = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .out_v = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .out_i = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn} }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
+        fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_fn,
+    } }),
     .dims = validateQ4Dims,
 };
 
-pub fn encodeLmHeadQ4G64BlockArgmax(
+fn encodeQ4Root(
+    comptime root: fusion.tree.Root,
+    bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
+    v: anytype,
     spec: Q4G64ArgmaxSpec,
 ) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(Q4Arg) = .init(.{
-        .x_rot = spec.x_rot.facts(),
-        .wq_q4 = spec.wq_q4.facts(),
-        .ws_q4 = spec.ws_q4.facts(),
-        .mask = spec.mask.facts(),
-        .out_v = spec.out_v.facts(),
-        .out_i = spec.out_i.facts(),
-    });
-    const v = try op_contract.validate(&Q4_CONTRACT, .metal, &facts, .{
-        .vocab = spec.vocab,
-        .has_mask = spec.has_mask,
-        .softcap = spec.softcap,
-    });
-    const pso = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
-        .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_msl,
-        .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_math_mode,
-    });
+    const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
 
-    const root = graphs.graph_nax_int8_lm_head_q4_g64_block_argmax.single;
     const p: LmHeadQ4G64ArgmaxParams = .{
         .m_rows = v.dims.m_rows,
         .vocab = v.dims.vocab,
@@ -320,6 +348,39 @@ pub fn encodeLmHeadQ4G64BlockArgmax(
     try enc.setValue(LmHeadQ4G64ArgmaxParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeLmHeadQ4G64BlockArgmax(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64ArgmaxSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(Q4Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .wq_q4 = spec.wq_q4.facts(),
+        .ws_q4 = spec.ws_q4.facts(),
+        .mask = spec.mask.facts(),
+        .out_v = spec.out_v.facts(),
+        .out_i = spec.out_i.facts(),
+    });
+    const v = try op_contract.validate(&Q4_CONTRACT, .metal, &facts, .{
+        .vocab = spec.vocab,
+        .has_mask = spec.has_mask,
+        .softcap = spec.softcap,
+    });
+    return switch (v.dims.x_dt) {
+        .bf16 => encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax.single, .{
+            .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_fn,
+            .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_msl,
+            .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        .f16 => encodeQ4Root(graphs.graph_nax_int8_lm_head_q4_g64_block_argmax_f16.single, .{
+            .fn_name_z = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_lm_head_q4_g64_block_argmax_f16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
 }
 
 // ── 3. Stage-2 Block-Argmax Shard Reduction (`HINT8_STEP == 7`) ─────────────

@@ -193,6 +193,15 @@ struct Fwht256StoreF16 {
     }
 };
 
+// Direct F32 store epilogue (`f32 -> f32`) for `Fwht256BlockCore` (`EPI-01` f32 variant matching v1 `epilogue.zig:1155`).
+struct Fwht256StoreF32 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_x_rot_out[ctx.col_idx] = v;
+        return v;
+    }
+};
+
 // GDN per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 sign loader for `Fwht256BlockCore`
 // (`EPI_MODE == 1` bf16/f16 rotation AND `EPI_MODE == 3` B256F prefill quant).
 struct Qwen4GdnHead128Loader {

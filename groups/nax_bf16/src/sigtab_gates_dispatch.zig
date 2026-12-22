@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CBC-validated typed runtime dispatchers for exact `sigtab[65536]` BF16 gates & SwiGLU
+//! CBC-validated typed runtime dispatchers for MLX-exact `sigtab[65536]` BF16 gates & SwiGLU
 //! (`nax_bf16_sigtab_sigmoid_gate_mul_bf16`, `nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16`,
 //!  `nax_bf16_sigtab_swiglu_bf16`, `nax_bf16_sigtab_swiglu_joined_bf16`).
+//! Single owner of `bf16SigmoidBits` / `buildSigtabHostBf16` (and `f16SigmoidBits` / `buildSigtabHostF16`)
+//! matching MLX Metal `Sigmoid<bfloat>` / `Sigmoid<half>` step-by-step rounding.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -46,10 +48,7 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
 
 fn bf16FromF32Rne(x: f32) u16 {
     const u: u32 = @bitCast(x);
-    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) {
-        // Quiet NaN
-        return @intCast((u >> 16) | 0x0040);
-    }
+    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0x7FC0;
     const lsb: u32 = (u >> 16) & 1;
     const rounded: u32 = u +% 0x7FFF +% lsb;
     return @intCast(rounded >> 16);
@@ -59,13 +58,45 @@ fn f32FromBf16(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
 
-/// Builds the exact 65,536-entry BF16 sigmoid LUT (`sigtab[bits] = bf16(1 / (1 + exp(-f32(bits))))`).
+/// Exact MLX Metal `Sigmoid<bfloat16_t>` step-by-step rounding:
+/// `T y = T(1) / (T(1) + T(exp(abs(x)))); return (x < T(0)) ? y : T(1) - y;`
+/// Matches served Qwen4 (`bf16SigmoidBits`), eliminating the 1,089/65,536 1-ULP differences
+/// produced by naive FP32 `bf16(1 / (1 + exp(-x)))`.
+pub fn bf16SigmoidBits(bits: u16) u16 {
+    const x = f32FromBf16(bits);
+    if (std.math.isNan(x)) return 0x7FC0;
+    const ax = @abs(x);
+    const ex = f32FromBf16(bf16FromF32Rne(@exp(ax)));
+    const den = f32FromBf16(bf16FromF32Rne(1.0 + ex));
+    const y_b = bf16FromF32Rne(1.0 / den);
+    if (x < 0.0) return y_b;
+    return bf16FromF32Rne(1.0 - f32FromBf16(y_b));
+}
+
+/// Exact MLX Metal `Sigmoid<half>` step-by-step rounding:
+/// `half y = half(1) / (half(1) + half(exp(abs(x)))); return (x < half(0)) ? y : half(1) - y;`
+pub fn f16SigmoidBits(bits: u16) u16 {
+    const x_h: f16 = @bitCast(bits);
+    if (std.math.isNan(x_h)) return 0x7E00;
+    const x_f: f32 = @floatCast(x_h);
+    const ex_h: f16 = @floatCast(@exp(@abs(x_f)));
+    const den_h: f16 = @as(f16, 1.0) + ex_h;
+    const y_h: f16 = @as(f16, 1.0) / den_h;
+    const out_h: f16 = if (x_h < 0.0) y_h else (@as(f16, 1.0) - y_h);
+    return @bitCast(out_h);
+}
+
+/// Builds the single-owner 65,536-entry MLX `Sigmoid<bfloat>` lookup table.
 pub fn buildSigtabHostBf16(out: *[SIGTAB_LEN]u16) void {
     for (0..SIGTAB_LEN) |raw| {
-        const bits: u16 = @intCast(raw);
-        const x = f32FromBf16(bits);
-        const sig: f32 = 1.0 / (1.0 + @exp(-x));
-        out[raw] = bf16FromF32Rne(sig);
+        out[raw] = bf16SigmoidBits(@intCast(raw));
+    }
+}
+
+/// Builds the single-owner 65,536-entry MLX `Sigmoid<half>` lookup table.
+pub fn buildSigtabHostF16(out: *[SIGTAB_LEN]u16) void {
+    for (0..SIGTAB_LEN) |raw| {
+        out[raw] = f16SigmoidBits(@intCast(raw));
     }
 }
 
@@ -429,13 +460,49 @@ pub fn encodeSwigluJoined(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-test "sigtab host builder special values (+0, -0, +inf, -inf, NaN)" {
+test "sigtab host builder exhaustive 65,536-pattern MLX Sigmoid<bfloat> & Sigmoid<half> (+ red-first f32 diff check)" {
     const tab = try std.testing.allocator.create([SIGTAB_LEN]u16);
     defer std.testing.allocator.destroy(tab);
     buildSigtabHostBf16(tab);
+
+    // Known MLX Sigmoid<bfloat> landmarks where step-by-step BF16 rounding differs from FP32 sigmoid
+    try std.testing.expectEqual(@as(u16, 0x3F00), tab[0x3C01]); // MLX BF16 = 0x3f00, naive FP32 = 0x3f01
+    try std.testing.expectEqual(@as(u16, 0x3DDA), tab[0xC008]); // -2.125: MLX BF16 = 0.10645 (0x3dda)
+    try std.testing.expectEqual(@as(u16, 0x3EC3), tab[0xBEFC]); // -0.4921875: MLX BF16 = 0.38086 (0x3ec3)
+    // Boundary & special values
     try std.testing.expectEqual(@as(u16, 0x3F00), tab[0x0000]); // sigmoid(+0.0) = 0.5
     try std.testing.expectEqual(@as(u16, 0x3F00), tab[0x8000]); // sigmoid(-0.0) = 0.5
     try std.testing.expectEqual(@as(u16, 0x3F80), tab[0x7F80]); // sigmoid(+inf) = 1.0
     try std.testing.expectEqual(@as(u16, 0x0000), tab[0xFF80]); // sigmoid(-inf) = 0.0
-    try std.testing.expect((tab[0x7FC0] & 0x7FFF) > 0x7F80); // sigmoid(NaN) = NaN
+    try std.testing.expectEqual(@as(u16, 0x7FC0), tab[0x7FC0]); // sigmoid(NaN) = qNaN
+
+    // Exhaustive 65,536-pattern verification against exact step-by-step MLX Sigmoid<bfloat>,
+    // AND red-first proof that naive FP32 `bf16(1 / (1 + exp(-x)))` differs on 1,089 non-NaN patterns!
+    var f32_diff_count: usize = 0;
+    for (0..SIGTAB_LEN) |raw| {
+        const bits: u16 = @intCast(raw);
+        const x = f32FromBf16(bits);
+        const expected: u16 = if (std.math.isNan(x)) 0x7FC0 else blk: {
+            const ex = f32FromBf16(bf16FromF32Rne(@exp(@abs(x))));
+            const den = f32FromBf16(bf16FromF32Rne(1.0 + ex));
+            const y_b = bf16FromF32Rne(1.0 / den);
+            break :blk if (x < 0.0) y_b else bf16FromF32Rne(1.0 - f32FromBf16(y_b));
+        };
+        try std.testing.expectEqual(expected, tab[raw]);
+        if (!std.math.isNan(x)) {
+            const naive_f32 = bf16FromF32Rne(1.0 / (1.0 + @exp(-x)));
+            if (naive_f32 != tab[raw]) f32_diff_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1089), f32_diff_count);
+
+    // FP16 MLX Sigmoid<half> boundary checks
+    const tab_f16 = try std.testing.allocator.create([SIGTAB_LEN]u16);
+    defer std.testing.allocator.destroy(tab_f16);
+    buildSigtabHostF16(tab_f16);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.5))), tab_f16[@as(u16, @bitCast(@as(f16, 0.0)))]);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.5))), tab_f16[0x8000]);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 1.0))), tab_f16[0x7C00]);
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 0.0))), tab_f16[0xFC00]);
+    try std.testing.expectEqual(@as(u16, 0x7E00), tab_f16[0x7E00]);
 }

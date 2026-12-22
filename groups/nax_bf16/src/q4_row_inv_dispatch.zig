@@ -5,6 +5,10 @@
 //! Guarantees 0-ULP row invariance across arbitrary batch sizes `M = 1..16+`
 //! (zero dependence on `M`, `#pragma clang fp reassociate(off)`, deterministic
 //! `simd_shuffle_xor(1, 2, 4)` butterfly).
+//!
+//! Dtype scope: enforces same-dtype `x_in`, `scales`, `biases`, and `y_out`
+//! (matching served `dflash2` and `draft_overlap` callers). Mixed-dtype output
+//! (v1 `gemvQ4G64RowInvariantWithDtype`, e.g. `bf16` in -> `f32` out) is refused.
 
 const std = @import("std");
 const qs = @import("quicksilver");

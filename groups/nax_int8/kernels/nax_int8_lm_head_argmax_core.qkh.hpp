@@ -19,9 +19,10 @@
 
 namespace qs_hooks {
 
-/// `Binding::in_t` coalesced HINT8 B256F LM-head dot loader (`LPR=16, NSG=8, BN=16`).
+/// `Binding::in_t` coalesced HINT8 B256F LM-head dot loader (`LPR=16, NSG=8, BN=16`, `XT` = `bfloat` or `half`).
 /// Exact match to TurboNAX v1 `hint8_decode.metal` `HINT8_STEP == 6` (`BMAX_NSG=8, BMAX_RPT=1`).
-struct LmHeadHint8B256Loader {
+template <typename XT>
+struct LmHeadHint8B256LoaderT {
     QS_STATIC_CONSTEXPR qs_u32 LPR = 16u;
     QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 2u;
     QS_STATIC_CONSTEXPR qs_u32 BN = 16u;
@@ -42,7 +43,7 @@ struct LmHeadHint8B256Loader {
         int lk,
         thread float (&acc)[16]
     ) {
-        const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
+        const device XT* x_rot = reinterpret_cast<const device XT*>(b.qs__op_x_rot);
         const device int8_t* wq = reinterpret_cast<const device int8_t*>(b.qs__op_wq);
         const device float* ws = reinterpret_cast<const device float*>(b.qs__op_ws);
 
@@ -80,10 +81,10 @@ struct LmHeadHint8B256Loader {
                     );
                     const uint4 u0 = xu[0];
                     const uint4 u1 = xu[1];
-                    const float4 x0 = float4(as_type<vec<bfloat, 4>>(u0.xy));
-                    const float4 x1 = float4(as_type<vec<bfloat, 4>>(u0.zw));
-                    const float4 x2 = float4(as_type<vec<bfloat, 4>>(u1.xy));
-                    const float4 x3 = float4(as_type<vec<bfloat, 4>>(u1.zw));
+                    const float4 x0 = float4(as_type<vec<XT, 4>>(u0.xy));
+                    const float4 x1 = float4(as_type<vec<XT, 4>>(u0.zw));
+                    const float4 x2 = float4(as_type<vec<XT, 4>>(u1.xy));
+                    const float4 x3 = float4(as_type<vec<XT, 4>>(u1.zw));
                     const float d = metal::dot(x0, w0) + metal::dot(x1, w1) +
                                     metal::dot(x2, w2) + metal::dot(x3, w3);
                     acc[m] = metal::fma(d, ws_cur, acc[m]);
@@ -103,9 +104,53 @@ struct LmHeadHint8B256Loader {
 #endif
 };
 
-/// `Binding::in_t` coalesced Q4-G64 LM-head dot loader (`LPR=8, NSG=8, BN=32`).
+#define QS_DEFINE_LM_HEAD_HINT8_LOADER(NAME_, METAL_XT_, HOST_XT_) \
+struct NAME_ { \
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 16u; \
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 2u; \
+    QS_STATIC_CONSTEXPR qs_u32 BN = 16u; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) { \
+        return LmHeadHint8B256LoaderT<HOST_XT_>::apply(ctx); \
+    } \
+    template <typename Bindings, typename Params> \
+    static QS_DEVICE QS_FORCEINLINE void dot_rows( \
+        QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) p, \
+        int n_safe, int m_rows, int K, int lk, thread float (&acc)[16] \
+    ) { \
+        LmHeadHint8B256LoaderT<METAL_XT_>::dot_rows(b, p, n_safe, m_rows, K, lk, acc); \
+    } \
+};
+
+#if defined(__METAL_VERSION__)
+QS_DEFINE_LM_HEAD_HINT8_LOADER(LmHeadHint8B256Loader, bfloat, bfloat)
+QS_DEFINE_LM_HEAD_HINT8_LOADER(LmHeadHint8B256F16Loader, half, half)
+#else
+struct LmHeadHint8B256Loader {
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 16u;
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 BN = 16u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return LmHeadHint8B256LoaderT<qs_bf16>::apply(ctx);
+    }
+};
+struct LmHeadHint8B256F16Loader {
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 16u;
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 2u;
+    QS_STATIC_CONSTEXPR qs_u32 BN = 16u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return LmHeadHint8B256LoaderT<qs_f16>::apply(ctx);
+    }
+};
+#endif
+#undef QS_DEFINE_LM_HEAD_HINT8_LOADER
+
+/// `Binding::in_t` coalesced Q4-G64 LM-head dot loader (`LPR=8, NSG=8, BN=32`, `XT` = `bfloat` or `half`).
 /// Exact match to TurboNAX v1 `hint8_decode.metal` `HINT8_STEP == 10` (IEEE-754 `0x6400u` FP16 bit-trick).
-struct LmHeadQ4G64Loader {
+template <typename XT>
+struct LmHeadQ4G64LoaderT {
     QS_STATIC_CONSTEXPR qs_u32 LPR = 8u;
     QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 4u;
     QS_STATIC_CONSTEXPR qs_u32 BN = 32u;
@@ -127,7 +172,7 @@ struct LmHeadQ4G64Loader {
         thread float (&acc)[16]
     ) {
         (void)p;
-        const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
+        const device XT* x_rot = reinterpret_cast<const device XT*>(b.qs__op_x_rot);
         const device uchar* wq_q4 = reinterpret_cast<const device uchar*>(b.qs__op_wq_q4);
         const device half* ws_q4 = reinterpret_cast<const device half*>(b.qs__op_ws_q4);
 
@@ -169,7 +214,7 @@ struct LmHeadQ4G64Loader {
 
                 const int k = blk * 256 + k_init;
                 for (int m = 0; m < m_rows; ++m) {
-                    const device vec<bfloat, 4>* xp = reinterpret_cast<const device vec<bfloat, 4>*>(
+                    const device vec<XT, 4>* xp = reinterpret_cast<const device vec<XT, 4>*>(
                         x_rot + size_t(m) * size_t(K) + size_t(k)
                     );
                     half4 ha = w0 * half4(xp[0]);
@@ -197,6 +242,49 @@ struct LmHeadQ4G64Loader {
     }
 #endif
 };
+
+#define QS_DEFINE_LM_HEAD_Q4_LOADER(NAME_, METAL_XT_, HOST_XT_) \
+struct NAME_ { \
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 8u; \
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 4u; \
+    QS_STATIC_CONSTEXPR qs_u32 BN = 32u; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) { \
+        return LmHeadQ4G64LoaderT<HOST_XT_>::apply(ctx); \
+    } \
+    template <typename Bindings, typename Params> \
+    static QS_DEVICE QS_FORCEINLINE void dot_rows( \
+        QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) p, \
+        int n_safe, int m_rows, int K, int lk, thread float (&acc)[16] \
+    ) { \
+        LmHeadQ4G64LoaderT<METAL_XT_>::dot_rows(b, p, n_safe, m_rows, K, lk, acc); \
+    } \
+};
+
+#if defined(__METAL_VERSION__)
+QS_DEFINE_LM_HEAD_Q4_LOADER(LmHeadQ4G64Loader, bfloat, bfloat)
+QS_DEFINE_LM_HEAD_Q4_LOADER(LmHeadQ4G64F16Loader, half, half)
+#else
+struct LmHeadQ4G64Loader {
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 8u;
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 BN = 32u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) {
+        return LmHeadQ4G64LoaderT<qs_bf16>::apply(ctx);
+    }
+};
+struct LmHeadQ4G64F16Loader {
+    QS_STATIC_CONSTEXPR qs_u32 LPR = 8u;
+    QS_STATIC_CONSTEXPR qs_u32 ROWS_SG = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 BN = 32u;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u8 apply(QS_CONST_REF(CtxT) ctx) {
+        return LmHeadQ4G64LoaderT<qs_f16>::apply(ctx);
+    }
+};
+#endif
+#undef QS_DEFINE_LM_HEAD_Q4_LOADER
 
 /// `Binding::store_t` tail node owning `out_i [M, NUM_TGS] int32` in `QsChain<LmHeadBlockArgmaxStore, LmHeadBlockArgmaxIdxStore>`.
 struct LmHeadBlockArgmaxIdxStore {

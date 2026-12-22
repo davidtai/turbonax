@@ -29,8 +29,8 @@ pub const GdnNormGateQuantParams = graphs.GdnNormGateQuantParams;
 pub const RmsNormRotParams = graphs.RmsNormRotParams;
 pub const H256RotParams = graphs.H256RotParams;
 
-test "turbonax-qwen4: all 17 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 17), graphs.GRAPHS.len);
+test "turbonax-qwen4: all 18 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 18), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(GdnChunkParams));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(HcMixParams));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(PleConvParams));

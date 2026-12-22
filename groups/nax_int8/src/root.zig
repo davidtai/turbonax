@@ -27,9 +27,10 @@ pub const BlockArgmaxReduceParams = graphs.BlockArgmaxReduceParams;
 pub const MoeRouterParams = graphs.MoeRouterParams;
 pub const MoePairTilesParams = graphs.MoePairTilesParams;
 pub const MoeDetI32FinalizeParams = graphs.MoeDetI32FinalizeParams;
+pub const MoeDet5HashBuildParams = graphs.MoeDet5HashBuildParams;
 
-test "turbonax-nax-int8: all 39 graphs validate comptime and derive exact ABI layouts" {
-    try std.testing.expectEqual(@as(usize, 39), graphs.GRAPHS.len);
+test "turbonax-nax-int8: all 47 graphs validate comptime and derive exact ABI layouts" {
+    try std.testing.expectEqual(@as(usize, 47), graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(NaxInt8GemmParams));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(NaxInt8MoeParams));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(Hint4lUnpackParams));
@@ -39,6 +40,7 @@ test "turbonax-nax-int8: all 39 graphs validate comptime and derive exact ABI la
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(MoeRouterParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(MoePairTilesParams));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(MoeDetI32FinalizeParams));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(MoeDet5HashBuildParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 14);

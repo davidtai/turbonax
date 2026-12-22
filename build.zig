@@ -360,6 +360,28 @@ pub fn build(b: *std.Build) void {
     run_gpu_ab_gate.has_side_effects = true;
     const gpu_ab_gate_step = b.step("gpu-ab-gate", "Run live 2.x KGDAG vs 1.x hand-written equivalence + fail-closed paired A/B/B/A no-regression gate");
     gpu_ab_gate_step.dependOn(&run_gpu_ab_gate.step);
+    const gpu_ab_compile_step = b.step("gpu-ab-compile", "Compile-check gpu-ab-gate without running GPU tests");
+    gpu_ab_compile_step.dependOn(&gpu_ab_gate.step);
+
+    // Complete Qwen4 hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 116-graph accounting.
+    const gpu_qwen4_hot_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qwen4_hot_abba_gate.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &gpu_imports,
+    });
+    const gpu_qwen4_hot = b.addTest(.{
+        .name = "turbonax-gpu-qwen4-hot-abba-gate",
+        .root_module = gpu_qwen4_hot_mod,
+        .filters = filters,
+    });
+    const run_gpu_qwen4_hot = b.addRunArtifact(gpu_qwen4_hot);
+    run_gpu_qwen4_hot.has_side_effects = true;
+    const gpu_qwen4_hot_step = b.step("gpu-qwen4-hot-gate", "Run complete Qwen4 hot-graph v2-vs-v1 A/B/B/A gate + HcMix vs v1 small-M NAX cost (Apple10)");
+    gpu_qwen4_hot_step.dependOn(&run_gpu_qwen4_hot.step);
+    const gpu_qwen4_hot_compile = b.step("gpu-qwen4-hot-compile", "Compile-check gpu-qwen4-hot-gate without running GPU timing");
+    gpu_qwen4_hot_compile.dependOn(&gpu_qwen4_hot.step);
 
     // Warmed-up paired interleaved A/B GPU speed benchmark suite (includes fail-closed v1 vs v2 A/B gate).
     const gpu_bench_mod = b.createModule(.{

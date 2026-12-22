@@ -44,6 +44,7 @@ pub const MoeEpilogueKind = enum(u8) {
     grouped_bf16,
     weighted_scatter_f32,
     det_i32_scatter,
+    det5_scatter,
 };
 
 pub const CoreKind = enum(u8) {
@@ -137,10 +138,19 @@ pub const MoeDetI32ScatterSpec = struct {
     y_row_ovf: qs.Tensor,
 };
 
+pub const MoeDet5ScatterSpec = struct {
+    scatter_indices: qs.Tensor,
+    route_weights: qs.Tensor,
+    ovf_idx: qs.Tensor, // [262144] u32
+    ovf_val: qs.Tensor, // [262144] i32
+    ovf_cnt: qs.Tensor, // [1] u32
+};
+
 pub const MoeEpilogueSpec = union(MoeEpilogueKind) {
     grouped_bf16: void,
     weighted_scatter_f32: MoeScatterSpec,
     det_i32_scatter: MoeDetI32ScatterSpec,
+    det5_scatter: MoeDet5ScatterSpec,
 
     pub fn kind(self: MoeEpilogueSpec) MoeEpilogueKind {
         return std.meta.activeTag(self);
@@ -593,6 +603,9 @@ pub const MoeArg = enum(u8) {
     y_hi = 10,
     y_ovf = 11,
     y_row_ovf = 12,
+    ovf_idx = 13,
+    ovf_val = 14,
+    ovf_cnt = 15,
 };
 
 pub const MoeScalars = struct {
@@ -642,6 +655,14 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
             if (yhf.ndim != 2 or yhf.shape[0] != num_tokens or yhf.shape[1] != n) return error.InvalidShape;
             if (yof.shape[0] < 1) return error.InvalidShape;
             if (yrf.shape[0] < ceilDiv(num_tokens, 32)) return error.InvalidShape;
+        },
+        .det5_scatter => {
+            if (yf.dtype != .int32 or y_rows != num_tokens) return error.InvalidShape;
+            const oif = facts.get(.ovf_idx) orelse return error.InvalidShape;
+            const ovf = facts.get(.ovf_val) orelse return error.InvalidShape;
+            const ocf = facts.get(.ovf_cnt) orelse return error.InvalidShape;
+            if (oif.shape[0] < 262144 or ovf.shape[0] < 262144) return error.InvalidShape;
+            if (ocf.shape[0] < 1) return error.InvalidShape;
         },
     }
 
@@ -694,6 +715,8 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
     const y_hi_elems: u64 = if (sc.epilogue == .det_i32_scatter) y_elems else 0;
     const y_ovf_elems: u64 = if (sc.epilogue == .det_i32_scatter) 1 else 0;
     const y_row_ovf_elems: u64 = if (sc.epilogue == .det_i32_scatter) ceilDiv(num_tokens, 32) else 0;
+    const ovf_log_elems: u64 = if (sc.epilogue == .det5_scatter) 262144 else 0;
+    const ovf_cnt_elems: u64 = if (sc.epilogue == .det5_scatter) 1 else 0;
     return .{
         .dims = .{ .num_experts = num_experts, .num_tokens = num_tokens, .total_assignments = total_assignments, .n = n, .k = k, .max_m_tiles_per_expert = sc.max_m_tiles_per_expert },
         .elems = .init(.{
@@ -710,6 +733,9 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
             .y_hi = y_hi_elems,
             .y_ovf = y_ovf_elems,
             .y_row_ovf = y_row_ovf_elems,
+            .ovf_idx = ovf_log_elems,
+            .ovf_val = ovf_log_elems,
+            .ovf_cnt = ovf_cnt_elems,
         }),
     };
 }
@@ -728,6 +754,9 @@ const MOE_ARGS: std.enums.EnumArray(MoeArg, op_contract.ArgContract(Route)) = .i
     .y_hi = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     .y_ovf = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     .y_row_ovf = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+    .ovf_idx = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+    .ovf_val = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+    .ovf_cnt = .{ .role = .buffer_rw, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
 });
 
 fn moeContract(comptime sym: [:0]const u8) op_contract.OpContract(MoeArg, Route, MoeScalars, MoeDims) {
@@ -741,6 +770,7 @@ fn moeContract(comptime sym: [:0]const u8) op_contract.OpContract(MoeArg, Route,
 fn encodeMoeCommon(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
+    comptime epilogue_kind: MoeEpilogueKind,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -777,11 +807,13 @@ fn encodeMoeCommon(
         .grouped_bf16 => null,
         .weighted_scatter_f32 => |s| s.scatter_indices,
         .det_i32_scatter => |s| s.scatter_indices,
+        .det5_scatter => |s| s.scatter_indices,
     };
     const route_w: ?qs.Tensor = switch (epilogue) {
         .grouped_bf16 => null,
         .weighted_scatter_f32 => |s| s.route_weights,
         .det_i32_scatter => |s| s.route_weights,
+        .det5_scatter => |s| s.route_weights,
     };
     const y_hi_t: ?qs.Tensor = switch (epilogue) {
         .det_i32_scatter => |s| s.y_hi,
@@ -793,6 +825,18 @@ fn encodeMoeCommon(
     };
     const y_row_ovf_t: ?qs.Tensor = switch (epilogue) {
         .det_i32_scatter => |s| s.y_row_ovf,
+        else => null,
+    };
+    const ovf_idx_t: ?qs.Tensor = switch (epilogue) {
+        .det5_scatter => |s| s.ovf_idx,
+        else => null,
+    };
+    const ovf_val_t: ?qs.Tensor = switch (epilogue) {
+        .det5_scatter => |s| s.ovf_val,
+        else => null,
+    };
+    const ovf_cnt_t: ?qs.Tensor = switch (epilogue) {
+        .det5_scatter => |s| s.ovf_cnt,
         else => null,
     };
 
@@ -810,6 +854,9 @@ fn encodeMoeCommon(
         .y_hi = if (y_hi_t) |t| t.facts() else null,
         .y_ovf = if (y_ovf_t) |t| t.facts() else null,
         .y_row_ovf = if (y_row_ovf_t) |t| t.facts() else null,
+        .ovf_idx = if (ovf_idx_t) |t| t.facts() else null,
+        .ovf_val = if (ovf_val_t) |t| t.facts() else null,
+        .ovf_cnt = if (ovf_cnt_t) |t| t.facts() else null,
     });
     const ct = comptime moeContract(bundle.fn_name_z);
     const v = try op_contract.validate(&ct, .metal, &facts, .{
@@ -853,26 +900,34 @@ fn encodeMoeCommon(
         },
         else => unreachable,
     }
-    switch (epilogue) {
-        .grouped_bf16 => {},
-        .weighted_scatter_f32 => |s| {
-            if (comptime optBufSlot(root, "scatter_indices")) |slot| try enc.setTensorReadOnly(s.scatter_indices, slot);
-            if (comptime optBufSlot(root, "route_weights")) |slot| try enc.setTensorReadOnly(s.route_weights, slot);
+    switch (epilogue_kind) {
+        .grouped_bf16 => {
+            try enc.setTensor(y_out, comptime bufSlot(root, "y_out"));
         },
-        .det_i32_scatter => |s| {
-            if (comptime optBufSlot(root, "scatter_indices")) |slot| try enc.setTensorReadOnly(s.scatter_indices, slot);
-            if (comptime optBufSlot(root, "route_weights")) |slot| try enc.setTensorReadOnly(s.route_weights, slot);
-            if (comptime optBufSlot(root, "y_hi")) |slot| try enc.setTensor(s.y_hi, slot);
-            if (comptime optBufSlot(root, "y_ovf")) |slot| try enc.setTensor(s.y_ovf, slot);
-            if (comptime optBufSlot(root, "y_row_ovf")) |slot| try enc.setTensor(s.y_row_ovf, slot);
+        .weighted_scatter_f32 => {
+            const s = epilogue.weighted_scatter_f32;
+            try enc.setTensorReadOnly(s.scatter_indices, comptime bufSlot(root, "scatter_indices"));
+            try enc.setTensorReadOnly(s.route_weights, comptime bufSlot(root, "route_weights"));
+            try enc.setTensor(y_out, comptime bufSlot(root, "y_out"));
         },
-    }
-    if (comptime optBufSlot(root, "y_out")) |slot| {
-        try enc.setTensor(y_out, slot);
-    } else if (comptime optBufSlot(root, "y_acc")) |slot| {
-        try enc.setTensor(y_out, slot);
-    } else {
-        @compileError("missing output buffer slot (y_out or y_acc)");
+        .det_i32_scatter => {
+            const s = epilogue.det_i32_scatter;
+            try enc.setTensorReadOnly(s.scatter_indices, comptime bufSlot(root, "scatter_indices"));
+            try enc.setTensorReadOnly(s.route_weights, comptime bufSlot(root, "route_weights"));
+            try enc.setTensor(s.y_hi, comptime bufSlot(root, "y_hi"));
+            try enc.setTensor(s.y_ovf, comptime bufSlot(root, "y_ovf"));
+            try enc.setTensor(s.y_row_ovf, comptime bufSlot(root, "y_row_ovf"));
+            try enc.setTensor(y_out, comptime bufSlot(root, "y_acc"));
+        },
+        .det5_scatter => {
+            const s = epilogue.det5_scatter;
+            try enc.setTensorReadOnly(s.scatter_indices, comptime bufSlot(root, "scatter_indices"));
+            try enc.setTensorReadOnly(s.route_weights, comptime bufSlot(root, "route_weights"));
+            try enc.setTensor(s.ovf_idx, comptime bufSlot(root, "ovf_idx"));
+            try enc.setTensor(s.ovf_val, comptime bufSlot(root, "ovf_val"));
+            try enc.setTensor(s.ovf_cnt, comptime bufSlot(root, "ovf_cnt"));
+            try enc.setTensor(y_out, comptime bufSlot(root, "y_acc"));
+        },
     }
     try enc.setValue(NaxInt8MoeParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -893,27 +948,30 @@ pub fn encodeMoe(
 ) DispatchError!DispatchResult {
     switch (weight.format()) {
         .i8_b256f => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
         },
         .hint4l_g16 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
         },
         .hint4m_g32 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4m_g32_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4m_g32_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             else => return error.UnsupportedComposition,
         },
         .hint8_packed => if (epilogue.kind() == .grouped_bf16)
-            return encodeMoeCommon(graphs.graph_nax_int8_moe_hint8_packed_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert)
+            return encodeMoeCommon(graphs.graph_nax_int8_moe_hint8_packed_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert)
         else
             return error.UnsupportedComposition,
         .mxfp4_int8 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_math_mode }, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .weighted_scatter_f32 => return encodeMoeCommon(graphs.graph_nax_int8_moe_mxfp4_scatter_f32, .{ .fn_name_z = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_mxfp4_scatter_f32_metal_math_mode }, .weighted_scatter_f32, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             else => return error.UnsupportedComposition,
         },
         else => return error.UnsupportedComposition,

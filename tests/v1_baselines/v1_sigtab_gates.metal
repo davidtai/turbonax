@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Verbatim v1 Metal baselines from mlx-serve kit/{sigmoid_gate_mul,strided_sigmoid_gate_mul,swiglu,swiglu_joined}.metal
+// BF16-specialized port of mlx-serve kit/{sigmoid_gate_mul,strided_sigmoid_gate_mul,swiglu,swiglu_joined}.metal
+// (upstream template parameter `T` specialized to `bfloat`; identical arithmetic and rounding order).
 // Used exclusively as 0-ULP GPU reference oracles for TurboNAX v2 composable sigtab graphs.
 
 #include <metal_stdlib>

@@ -885,6 +885,33 @@ pub const node_fwht256_store_f16: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_fwht256_store_f32: tree.KernelNode = tree.KernelNode.init(
+    "qwen4_fwht256_store_f32",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_QWEN4,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 32,
+        .cpp_symbol = "Fwht256StoreF32",
+        .cpp_header = "qwen4/int8/qwen4_int8_epilogues.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 fn makeAttnGateMulRotGraph(comptime id: []const u8, comptime store_node: *const tree.KernelNode) tree.Graph {
     return .{
         .single = .{
@@ -930,6 +957,11 @@ pub const graph_qwen4_int8_attn_gate_mul_rot_bf16: tree.Graph = makeAttnGateMulR
 pub const graph_qwen4_int8_attn_gate_mul_rot_f16: tree.Graph = makeAttnGateMulRotGraph(
     "qwen4_int8_attn_gate_mul_rot_f16",
     &node_fwht256_store_f16,
+);
+
+pub const graph_qwen4_int8_attn_gate_mul_rot_f32: tree.Graph = makeAttnGateMulRotGraph(
+    "qwen4_int8_attn_gate_mul_rot_f32",
+    &node_fwht256_store_f32,
 );
 
 // EPI_MODE == 4: strided q_proj attnGateMulQuantPrefill on shared Fwht256BlockCore (0 new core code)
@@ -1237,6 +1269,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_int8_attn_gate_rot_quant },
     .{ .graph = graph_qwen4_int8_attn_gate_mul_rot_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_int8_attn_gate_mul_rot_f16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_int8_attn_gate_mul_rot_f32, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_int8_strided_attn_gate_quant, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_int8_gdn_norm_gate_rot_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_int8_gdn_norm_gate_rot_f16, .math_mode = "mlx_safe" },

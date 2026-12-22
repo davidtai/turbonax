@@ -800,6 +800,64 @@ pub const node_nax_int8_moe_det_i32_ovf_flags: tree.KernelNode = tree.KernelNode
     &node_nax_int8_moe_det_i32_scatter_store,
 );
 
+pub const node_nax_int8_moe_det5_scatter_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_moe_det5_scatter_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32_MOE }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scatter_indices", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "route_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "y_acc", .spec = .{ .buffer_rw = .{ .value_type = VT_I32_MOE, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ovf_val", .spec = .{ .buffer_rw = .{ .value_type = VT_I32_MOE, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = 32,
+        .cpp_symbol = "NaxInt8MoeDet5ScatterStore",
+        .cpp_header = "nax_int8/nax_int8_moe_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_nax_int8_moe_det5_ovf_log: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_moe_det5_ovf_log",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ovf_idx", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ovf_cnt", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = 32,
+        .cpp_symbol = "NaxInt8MoeDet5OvfLog",
+        .cpp_header = "nax_int8/nax_int8_moe_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_nax_int8_moe_det5_scatter_store,
+);
+
 // ── Slot & Core Contracts ────────────────────────────────────────────────────
 
 const ACT_PREPASS_SLOT: c.SlotContract = .{
@@ -1090,6 +1148,9 @@ pub const graph_nax_int8_moe_mxfp4_scatter_f32 = makeMoeGraph("nax_int8_moe_mxfp
 pub const graph_nax_int8_moe_i8_b256f_scatter_det_i32 = makeMoeGraph("nax_int8_moe_i8_b256f_scatter_det_i32", 256, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
 pub const graph_nax_int8_moe_hint4l_g16_scatter_det_i32 = makeMoeGraph("nax_int8_moe_hint4l_g16_scatter_det_i32", 256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
 pub const graph_nax_int8_moe_hint4m_g32_scatter_det_i32 = makeMoeGraph("nax_int8_moe_hint4m_g32_scatter_det_i32", 256, &node_hint4m_g32_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
+pub const graph_nax_int8_moe_i8_b256f_scatter_det5 = makeMoeGraph("nax_int8_moe_i8_b256f_scatter_det5", 256, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det5_ovf_log);
+pub const graph_nax_int8_moe_hint4l_g16_scatter_det5 = makeMoeGraph("nax_int8_moe_hint4l_g16_scatter_det5", 256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det5_ovf_log);
+pub const graph_nax_int8_moe_hint4m_g32_scatter_det5 = makeMoeGraph("nax_int8_moe_hint4m_g32_scatter_det5", 256, &node_hint4m_g32_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det5_ovf_log);
 
 // ── HINT4L G16-M8 -> INT8 Unpack with SPLIT2 Row-Slice Support (1) ───────────
 
@@ -1262,6 +1323,35 @@ pub const node_lm_head_hint8_b256_loader: tree.KernelNode = tree.KernelNode.init
     null,
 );
 
+pub const node_lm_head_hint8_b256_f16_loader: tree.KernelNode = tree.KernelNode.init(
+    "lm_head_hint8_b256_f16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "LmHeadHint8B256F16Loader",
+        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
+    },
+    refAct,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_lm_head_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
     "lm_head_q4_g64_loader",
     .{
@@ -1283,6 +1373,35 @@ pub const node_lm_head_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
         .block_m = 1,
         .block_k = 16,
         .cpp_symbol = "LmHeadQ4G64Loader",
+        .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
+    },
+    refAct,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_lm_head_q4_g64_f16_loader: tree.KernelNode = tree.KernelNode.init(
+    "lm_head_q4_g64_f16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "wq_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ws_q4", .spec = .{ .buffer_ro = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "LmHeadQ4G64F16Loader",
         .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
     },
     refAct,
@@ -1346,126 +1465,135 @@ pub const node_lm_head_block_argmax_store: tree.KernelNode = tree.KernelNode.ini
     &node_lm_head_block_argmax_idx_store,
 );
 
-pub const graph_nax_int8_lm_head_hint8_block_argmax: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_lm_head_hint8_block_argmax",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .tile_2d,
-                .supported_tiles = &TILE_NAX_I8,
-                .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "vocab", .spec = .scalar_u32, .required = true },
-                    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-                    .{ .name = "n_tot", .spec = .scalar_u32, .required = true },
-                    .{ .name = "num_tgs", .spec = .scalar_u32, .required = true },
-                    .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
-                    .{ .name = "softcap_bits", .spec = .scalar_u32, .required = true },
-                    .{ .name = "inv_softcap_bits", .spec = .scalar_u32, .required = true },
+fn makeLmHeadHint8Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .tile_2d,
+                    .supported_tiles = &TILE_NAX_I8,
+                    .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                        .{ .name = "vocab", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+                        .{ .name = "n_tot", .spec = .scalar_u32, .required = true },
+                        .{ .name = "num_tgs", .spec = .scalar_u32, .required = true },
+                        .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
+                        .{ .name = "softcap_bits", .spec = .scalar_u32, .required = true },
+                        .{ .name = "inv_softcap_bits", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 16,
+                    .cpp_symbol = "LmHeadBlockArgmaxCore",
+                    .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
                 },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = 16,
-                .cpp_symbol = "LmHeadBlockArgmaxCore",
-                .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            1024,
-            refCore,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_lm_head_hint8_b256_loader, .store = &node_lm_head_block_argmax_store },
-            .{
-                .in = .{
-                    .accepted_granularity = .tile_2d,
-                    .accepted_tiles = &TILE_NAX_I8,
-                    .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = UNPACK_FULL_CTX,
-                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
-                    .supports_load_before_prologue = false,
+                ROOT_OPERAND_CONSTRAINTS,
+                1024,
+                refCore,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_lm_head_block_argmax_store },
+                .{
+                    .in = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &TILE_NAX_I8,
+                        .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = UNPACK_FULL_CTX,
+                        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &TILE_NAX_I8,
+                        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = UNPACK_FULL_CTX,
+                        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
                 },
-                .store = .{
-                    .accepted_granularity = .tile_2d,
-                    .accepted_tiles = &TILE_NAX_I8,
-                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = UNPACK_FULL_CTX,
-                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
-                    .supports_load_before_prologue = false,
-                },
-            },
-        ),
-    },
-};
+            ),
+        },
+    };
+}
 
-pub const graph_nax_int8_lm_head_q4_g64_block_argmax: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "nax_int8_lm_head_q4_g64_block_argmax",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .tile_2d,
-                .supported_tiles = &TILE_NAX_I8,
-                .type_pairs = &.{.{ .in = VT_U8, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "vocab", .spec = .scalar_u32, .required = true },
-                    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-                    .{ .name = "num_tgs", .spec = .scalar_u32, .required = true },
-                    .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
-                    .{ .name = "softcap_bits", .spec = .scalar_u32, .required = true },
-                    .{ .name = "inv_softcap_bits", .spec = .scalar_u32, .required = true },
+fn makeLmHeadQ4G64Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .tile_2d,
+                    .supported_tiles = &TILE_NAX_I8,
+                    .type_pairs = &.{.{ .in = VT_U8, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                        .{ .name = "vocab", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+                        .{ .name = "num_tgs", .spec = .scalar_u32, .required = true },
+                        .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
+                        .{ .name = "softcap_bits", .spec = .scalar_u32, .required = true },
+                        .{ .name = "inv_softcap_bits", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 16,
+                    .cpp_symbol = "LmHeadBlockArgmaxCore",
+                    .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
                 },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = 16,
-                .cpp_symbol = "LmHeadBlockArgmaxCore",
-                .cpp_header = "nax_int8/nax_int8_lm_head_argmax_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            1024,
-            refCore,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_lm_head_q4_g64_loader, .store = &node_lm_head_block_argmax_store },
-            .{
-                .in = .{
-                    .accepted_granularity = .tile_2d,
-                    .accepted_tiles = &TILE_NAX_I8,
-                    .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = UNPACK_FULL_CTX,
-                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
-                    .supports_load_before_prologue = false,
+                ROOT_OPERAND_CONSTRAINTS,
+                1024,
+                refCore,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_lm_head_block_argmax_store },
+                .{
+                    .in = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &TILE_NAX_I8,
+                        .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = UNPACK_FULL_CTX,
+                        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .tile_2d,
+                        .accepted_tiles = &TILE_NAX_I8,
+                        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = UNPACK_FULL_CTX,
+                        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                        .supports_load_before_prologue = false,
+                    },
                 },
-                .store = .{
-                    .accepted_granularity = .tile_2d,
-                    .accepted_tiles = &TILE_NAX_I8,
-                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = UNPACK_FULL_CTX,
-                    .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
-                    .supports_load_before_prologue = false,
-                },
-            },
-        ),
-    },
-};
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_lm_head_hint8_block_argmax: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax", &node_lm_head_hint8_b256_loader);
+pub const graph_nax_int8_lm_head_hint8_block_argmax_f16: tree.Graph = makeLmHeadHint8Graph("nax_int8_lm_head_hint8_block_argmax_f16", &node_lm_head_hint8_b256_f16_loader);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax", &node_lm_head_q4_g64_loader);
+pub const graph_nax_int8_lm_head_q4_g64_block_argmax_f16: tree.Graph = makeLmHeadQ4G64Graph("nax_int8_lm_head_q4_g64_block_argmax_f16", &node_lm_head_q4_g64_f16_loader);
 
 pub const node_block_argmax_pair_loader: tree.KernelNode = tree.KernelNode.init(
     "block_argmax_pair_loader",
@@ -2046,7 +2174,123 @@ pub const node_moe_det_i32_shared_gate_bf16_store: tree.KernelNode = tree.Kernel
     null,
 );
 
-fn makeMoeDetI32FinalizeGraph(comptime id: []const u8, comptime store_node: *const tree.KernelNode) tree.Graph {
+pub const node_moe_det5_acc_loader: tree.KernelNode = tree.KernelNode.init(
+    "moe_det5_acc_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_acc", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ht_key", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ht_val", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ovf_bloom", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ht_stat", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "MoeDet5AccLoader",
+        .cpp_header = "nax_int8/nax_int8_moe_det_i32_core.qkh.hpp",
+    },
+    refAct,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_det5_ovf_log_loader: tree.KernelNode = tree.KernelNode.init(
+    "moe_det5_ovf_log_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ovf_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ovf_val", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ovf_cnt", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "MoeDet5OvfLogLoader",
+        .cpp_header = "nax_int8/nax_int8_moe_det_i32_core.qkh.hpp",
+    },
+    refAct,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_det5_hash_val_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_det5_hash_val_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ht_val", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "MoeDet5HashValStore",
+        .cpp_header = "nax_int8/nax_int8_moe_det_i32_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_det5_hash_meta_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_det5_hash_meta_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ht_key", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ovf_bloom", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "ht_stat", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+        },
+        .needs_context = UNPACK_COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "MoeDet5HashMetaStore",
+        .cpp_header = "nax_int8/nax_int8_moe_det_i32_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_moe_det5_hash_val_store,
+);
+
+fn makeMoeDetFinalizeGraph(comptime id: []const u8, comptime loader_node: *const tree.KernelNode, comptime store_node: *const tree.KernelNode) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -2075,7 +2319,7 @@ fn makeMoeDetI32FinalizeGraph(comptime id: []const u8, comptime store_node: *con
                 0,
                 refCore,
                 METAL_ONLY_BACKEND,
-                .{ .in = &node_moe_det_i32_acc_loader, .store = store_node },
+                .{ .in = loader_node, .store = store_node },
                 .{
                     .in = .{
                         .accepted_granularity = .tile_2d,
@@ -2103,15 +2347,83 @@ fn makeMoeDetI32FinalizeGraph(comptime id: []const u8, comptime store_node: *con
     };
 }
 
-pub const graph_nax_int8_moe_det_i32_finalize_bf16: tree.Graph = makeMoeDetI32FinalizeGraph(
+pub const graph_nax_int8_moe_det_i32_finalize_bf16: tree.Graph = makeMoeDetFinalizeGraph(
     "nax_int8_moe_det_i32_finalize_bf16",
+    &node_moe_det_i32_acc_loader,
     &node_moe_det_i32_plain_bf16_store,
 );
 
-pub const graph_nax_int8_moe_det_i32_finalize_shared_bf16: tree.Graph = makeMoeDetI32FinalizeGraph(
+pub const graph_nax_int8_moe_det_i32_finalize_shared_bf16: tree.Graph = makeMoeDetFinalizeGraph(
     "nax_int8_moe_det_i32_finalize_shared_bf16",
+    &node_moe_det_i32_acc_loader,
     &node_moe_det_i32_shared_gate_bf16_store,
 );
+
+pub const graph_nax_int8_moe_det5_finalize_bf16: tree.Graph = makeMoeDetFinalizeGraph(
+    "nax_int8_moe_det5_finalize_bf16",
+    &node_moe_det5_acc_loader,
+    &node_moe_det_i32_plain_bf16_store,
+);
+
+pub const graph_nax_int8_moe_det5_finalize_shared_bf16: tree.Graph = makeMoeDetFinalizeGraph(
+    "nax_int8_moe_det5_finalize_shared_bf16",
+    &node_moe_det5_acc_loader,
+    &node_moe_det_i32_shared_gate_bf16_store,
+);
+
+pub const graph_nax_int8_moe_det5_hash_build: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_det5_hash_build",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .tile_2d,
+                .supported_tiles = &TILE_NAX_I8,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "max_log", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 16,
+                .cpp_symbol = "MoeDet5HashBuildCore",
+                .cpp_header = "nax_int8/nax_int8_moe_det_i32_core.qkh.hpp",
+            },
+            MOE_OPERAND_CONSTRAINTS,
+            0,
+            refCore,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_moe_det5_ovf_log_loader, .store = &node_moe_det5_hash_meta_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .tile_2d,
+                    .accepted_tiles = &TILE_NAX_I8,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = UNPACK_FULL_CTX,
+                    .operand_constraints = MOE_OPERAND_CONSTRAINTS,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .tile_2d,
+                    .accepted_tiles = &TILE_NAX_I8,
+                    .accepted_type_pairs = &.{ .{ .in = VT_U32, .out = VT_U32 }, .{ .in = VT_U32, .out = VT_I32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = UNPACK_FULL_CTX,
+                    .operand_constraints = MOE_OPERAND_CONSTRAINTS,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
 
 pub const NaxInt8GemmParams = params.HostParamsType(graph_nax_int8_gemm_i8_b256f_bf16.single);
 pub const NaxInt8MoeParams = params.HostParamsType(graph_nax_int8_moe_i8_b256f_bf16.single);
@@ -2122,6 +2434,7 @@ pub const BlockArgmaxReduceParams = params.HostParamsType(graph_nax_int8_block_a
 pub const MoeRouterParams = params.HostParamsType(graph_nax_int8_moe_router_decode_bf16.single);
 pub const MoePairTilesParams = params.HostParamsType(graph_nax_int8_moe_pair_tiles.single);
 pub const MoeDetI32FinalizeParams = params.HostParamsType(graph_nax_int8_moe_det_i32_finalize_bf16.single);
+pub const MoeDet5HashBuildParams = params.HostParamsType(graph_nax_int8_moe_det5_hash_build.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_gemm_i8_b256f_bf16, .gemv_tile = null },
@@ -2153,9 +2466,14 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_i8_b256f_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_hint4m_g32_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_i8_b256f_scatter_det5, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_hint4l_g16_scatter_det5, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_hint4m_g32_scatter_det5, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_hint4l_g16_m8_unpack_i8, .gemv_tile = null },
     .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax_f16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax_f16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_block_argmax_reduce_pmass, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_router_decode_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_router_decode_f32, .gemv_tile = null, .math_mode = "mlx_safe" },
@@ -2163,6 +2481,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_pair_tiles, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_det_i32_finalize_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_det_i32_finalize_shared_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_hash_build, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_finalize_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_finalize_shared_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
 };
 
 comptime {

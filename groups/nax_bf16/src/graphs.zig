@@ -158,6 +158,30 @@ fn refNaxBf16StoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_bf16_store_bf16");
 }
 
+fn refQ4RowInvCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("q4_g64_row_invariant_gemv_core");
+}
+
+fn refQ4RowInvActLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("q4_row_inv_act_loader");
+}
+
+fn refQ4RowInvStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("q4_row_inv_store");
+}
+
+fn refElemMap1DCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("elem_map_1d_core");
+}
+
+fn refSigtabLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("sigtab_loader");
+}
+
+fn refElemStoreBf16Hw(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("elem_store_bf16_hw");
+}
+
 pub const node_nax_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_bf16_act_loader",
     .{
@@ -1414,7 +1438,7 @@ fn makeQ4RowInvActNode(comptime id: []const u8, comptime vt: c.ValueType, compti
             .cpp_symbol = sym,
             .cpp_header = "nax_bf16/nax_bf16_q4_row_invariant_core.qkh.hpp",
         },
-        refNaxBf16ActLoader,
+        refQ4RowInvActLoader,
         METAL_ONLY_BACKEND,
         null,
         null,
@@ -1443,7 +1467,7 @@ fn makeQ4RowInvStoreNode(comptime id: []const u8, comptime vt: c.ValueType, comp
             .cpp_symbol = sym,
             .cpp_header = "nax_bf16/nax_bf16_q4_row_invariant_core.qkh.hpp",
         },
-        refNaxBf16StoreBf16,
+        refQ4RowInvStore,
         METAL_ONLY_BACKEND,
         null,
         null,
@@ -1492,7 +1516,7 @@ fn makeQ4RowInvGraph(
                 },
                 Q4_ROW_INV_CONSTRAINTS,
                 0,
-                refNaxBf16MatmulCore,
+                refQ4RowInvCore,
                 METAL_ONLY_BACKEND,
                 .{ .in = in_node, .store = store_node },
                 .{
@@ -1609,7 +1633,7 @@ fn makeSigtabLoaderNode(
             .cpp_symbol = sym,
             .cpp_header = SIGTAB_HDR,
         },
-        refNaxBf16ActLoader,
+        refSigtabLoader,
         METAL_ONLY_BACKEND,
         null,
         null,
@@ -1637,7 +1661,7 @@ const node_elem_store_bf16_hw: tree.KernelNode = tree.KernelNode.init(
         .cpp_symbol = "ElemStoreBf16Hw",
         .cpp_header = SIGTAB_HDR,
     },
-    refNaxBf16StoreBf16,
+    refElemStoreBf16Hw,
     METAL_ONLY_BACKEND,
     null,
     null,
@@ -1724,7 +1748,7 @@ fn makeSigtabElemGraph(
                 },
                 SIGTAB_CONSTRAINTS,
                 0,
-                refNaxBf16MatmulCore,
+                refElemMap1DCore,
                 METAL_ONLY_BACKEND,
                 .{ .in = in_node, .store = &node_elem_store_bf16_hw },
                 .{

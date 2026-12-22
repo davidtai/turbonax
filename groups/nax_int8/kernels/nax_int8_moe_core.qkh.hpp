@@ -98,15 +98,24 @@ struct NaxInt8MoeWeightedScatterStore {
 /// Overflow-flag companion node (`VT_F32 -> VT_U32`) chained ahead of `NaxInt8MoeDetI32ScatterStore`
 /// so `y_ovf` (`[1] u32`) and `y_row_ovf` (`[ceil(num_tokens / 32)] u32`) satisfy strict writable-buffer
 /// dtype typing alongside `y_acc` / `y_hi` (`i32`).
+/// Host `apply` forwards the raw IEEE-754 float bits to `NaxInt8MoeDetI32ScatterStore::apply` and
+/// records the destination-token overflow flags accurately for host/portable codegen.
 struct NaxInt8MoeDetI32OvfFlags {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u32 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 flag = (v >= 32.0f || v <= -32.0f) ? 1u : 0u;
-        if (flag != 0u) {
+#if defined(__METAL_VERSION__)
+        const qs_u32 bits = as_type<qs_u32>(v);
+#else
+        qs_u32 bits = 0u;
+        __builtin_memcpy(&bits, &v, sizeof(bits));
+#endif
+        const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
+        const float fv = v * ctx.qs__op_route_weights[ctx.row_idx];
+        if (fv >= 32.0f || fv <= -32.0f) {
             ctx.qs__op_y_ovf[0] = 1u;
-            ctx.qs__op_y_row_ovf[ctx.row_idx >> 5u] |= (1u << (ctx.row_idx & 31u));
+            ctx.qs__op_y_row_ovf[dst >> 5u] |= (1u << (dst & 31u));
         }
-        return flag;
+        return bits;
     }
 };
 
@@ -119,11 +128,28 @@ struct NaxInt8MoeDetI32OvfFlags {
 ///     `y_acc`, `y_hi`, `y_ovf[0] = 1`, and `y_row_ovf[dst_tok >> 5] |= 1 << (dst_tok & 31)`.
 struct NaxInt8MoeDetI32ScatterStore {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_u32 v, QS_CONST_REF(CtxT) ctx) {
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_u32 v_bits, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        const float raw = as_type<float>(v_bits);
+#else
+        float raw = 0.0f;
+        __builtin_memcpy(&raw, &v_bits, sizeof(raw));
+#endif
         const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
-        const qs_i32 lo = (qs_i32)v;
-        ctx.qs__op_y_acc[(qs_u64)dst + (qs_u64)ctx.col_idx] += lo;
-        ctx.qs__op_y_hi[(qs_u64)dst + (qs_u64)ctx.col_idx] += 0;
+        const float fv = raw * ctx.qs__op_route_weights[ctx.row_idx];
+        const qs_u64 off = (qs_u64)dst + (qs_u64)ctx.col_idx;
+        if (fv > -32.0f && fv < 32.0f) {
+            const float scaled = fv * 4194304.0f;
+            const qs_i32 lo = (qs_i32)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+            ctx.qs__op_y_acc[off] += lo;
+            return lo;
+        }
+        const float fc = (fv < -2147483648.0f) ? -2147483648.0f : ((fv > 2147483648.0f) ? 2147483648.0f : fv);
+        const qs_i32 hi = (qs_i32)(fc * 0.03125f);
+        const float rem = (fc - (float)hi * 32.0f) * 4194304.0f;
+        const qs_i32 lo = (qs_i32)(rem >= 0.0f ? (rem + 0.5f) : (rem - 0.5f));
+        ctx.qs__op_y_acc[off] += lo;
+        ctx.qs__op_y_hi[off] += hi;
         return lo;
     }
 
@@ -221,6 +247,195 @@ struct NaxInt8MoeDetI32ScatterStore {
                         scatter_det_i32_elem(b, dst_tok, off, val);
                     }
                 }
+            }
+        }
+        (void)row_end;
+    }
+#endif
+};
+
+/// Compact overflow-log companion node (`VT_F32 -> VT_U32`) chained ahead of `NaxInt8MoeDet5ScatterStore`
+/// so `ovf_idx` (`[262144] u32`) and `ovf_cnt` (`[1] u32`) satisfy strict writable-buffer dtype typing
+/// alongside `y_acc` / `ovf_val` (`i32`).
+struct NaxInt8MoeDet5OvfLog {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(float v, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        const qs_u32 bits = as_type<qs_u32>(v);
+#else
+        qs_u32 bits = 0u;
+        __builtin_memcpy(&bits, &v, sizeof(bits));
+#endif
+        (void)ctx;
+        return bits;
+    }
+};
+
+/// Served Qwen4 INT8 prefill compact-log deterministic Q31.22 (`DET_I32=5`, zero float atomics)
+/// cooperative-tensor scatter-add epilogue (`.store` slot on `NaxInt8MoeCore`, chained after
+/// `NaxInt8MoeDet5OvfLog`). Matches TurboNAX v1 `DET_I32_MODE == 5` (`TNX_M2_ATOMIC_SCATTER`,
+/// `25b193e:src/w8a8/hint8_moe_fused.metal:898-925`) bit-for-bit:
+///   - Fast-path `simd_any(is_ovf)`: when no lane overflows or is NaN, performs `atomic_add(y_acc, rint(fv * 2^22))`
+///   - `over || isnan(fv)`: sets bit 31 (`0x80000000u`) in `ovf_cnt[0]`
+///   - `|fv| >= 32.0f`: clamps to `[-2^31, 2^31]`, splits `hi = int(trunc(fc * 2^-5))`,
+///     `lo = int(rint((fc - float(hi) * 32.0f) * 2^22))`, adds `lo` to `y_acc[off]`, and appends
+///     `(uint(off), hi)` to `(ovf_idx, ovf_val)` at `pos = atomic_fetch_add(ovf_cnt[0], 1u)` when `pos < 262144u`.
+struct NaxInt8MoeDet5ScatterStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_u32 v_bits, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        const float raw = as_type<float>(v_bits);
+#else
+        float raw = 0.0f;
+        __builtin_memcpy(&raw, &v_bits, sizeof(raw));
+#endif
+        const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
+        const float fv = raw * ctx.qs__op_route_weights[ctx.row_idx];
+        const qs_u64 off = (qs_u64)dst + (qs_u64)ctx.col_idx;
+        if (!(fv == fv)) {
+            ctx.qs__op_ovf_cnt[0] |= 0x80000000u;
+            return 0;
+        }
+        if (fv > -32.0f && fv < 32.0f) {
+            const float scaled = fv * 4194304.0f;
+            const qs_i32 lo = (qs_i32)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+            ctx.qs__op_y_acc[off] += lo;
+            return lo;
+        }
+        const float fc = (fv < -2147483648.0f) ? -2147483648.0f : ((fv > 2147483648.0f) ? 2147483648.0f : fv);
+        const qs_i32 hi = (qs_i32)(fc * 0.03125f);
+        const float rem = (fc - (float)hi * 32.0f) * 4194304.0f;
+        const qs_i32 lo = (qs_i32)(rem >= 0.0f ? (rem + 0.5f) : (rem - 0.5f));
+        ctx.qs__op_y_acc[off] += lo;
+        const qs_u32 pos = ctx.qs__op_ovf_cnt[0]++;
+        if (pos < 262144u) {
+            ctx.qs__op_ovf_idx[pos] = (qs_u32)off;
+            ctx.qs__op_ovf_val[pos] = hi;
+        }
+        return lo;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void scatter_det5_elem(
+        QS_CONST_REF(Bindings) b,
+        size_t off,
+        float raw_val,
+        bool over,
+        bool live
+    ) {
+        device int* y_acc = reinterpret_cast<device int*>(b.qs__op_y_acc);
+        device uint* ovf_idx = reinterpret_cast<device uint*>(b.qs__op_ovf_idx);
+        device int* ovf_val = reinterpret_cast<device int*>(b.qs__op_ovf_val);
+        device uint* ovf_cnt = reinterpret_cast<device uint*>(b.qs__op_ovf_cnt);
+
+        const float fv = live ? raw_val : 0.0f;
+        const bool is_ovf = live && (over || !(metal::abs(fv) < 32.0f));
+        if (!simd_any(is_ovf)) {
+            if (live) {
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_int*>(y_acc + off),
+                    int(metal::rint(fv * 4194304.0f)),
+                    memory_order_relaxed
+                );
+            }
+        } else if (live) {
+            if (!is_ovf) {
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_int*>(y_acc + off),
+                    int(metal::rint(fv * 4194304.0f)),
+                    memory_order_relaxed
+                );
+            } else if (over || metal::isnan(fv)) {
+                atomic_fetch_or_explicit(
+                    reinterpret_cast<device atomic_uint*>(ovf_cnt),
+                    0x80000000u,
+                    memory_order_relaxed
+                );
+            } else {
+                const float fc = metal::clamp(fv, -2147483648.0f, 2147483648.0f);
+                const int hi = int(metal::trunc(fc * 0.03125f));
+                const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_int*>(y_acc + off),
+                    lo,
+                    memory_order_relaxed
+                );
+                const uint pos = atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_uint*>(ovf_cnt),
+                    1u,
+                    memory_order_relaxed
+                );
+                if (pos < 262144u) {
+                    atomic_store_explicit(
+                        reinterpret_cast<device atomic_uint*>(ovf_idx + pos),
+                        uint(off),
+                        memory_order_relaxed
+                    );
+                    atomic_store_explicit(
+                        reinterpret_cast<device atomic_int*>(ovf_val + pos),
+                        hi,
+                        memory_order_relaxed
+                    );
+                }
+            }
+        }
+    }
+
+    template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_tile(
+        thread Op&,
+        thread A0&,
+        thread B0&,
+        const thread float (&acc)[CAP],
+        const thread ushort (&rn_pack)[CAP],
+        ulong hm,
+        bool all_held,
+        bool over,
+        QS_CONST_REF(Bindings) b,
+        int row_end,
+        int N,
+        int m0,
+        int n0,
+        int rows,
+        int cols,
+        int /*ks*/
+    ) {
+        // Must invoke scatter_det5_elem uniformly across simdgroup for `simd_any(is_ovf)`.
+        if (all_held) {
+#pragma clang loop unroll(full)
+            for (short i = 0; i < (short)CAP; ++i) {
+                const int r = (int)(rn_pack[i] >> 8u);
+                const int c = (int)(rn_pack[i] & 0xFFu);
+                const bool live = (r < rows && c < cols);
+                size_t off = 0u;
+                float val = 0.0f;
+                if (live) {
+                    const qs_u32 sorted_row = (qs_u32)(m0 + r);
+                    const qs_u32 dst_tok = b.qs__op_scatter_indices[sorted_row];
+                    const float rw = b.qs__op_route_weights[sorted_row];
+                    val = acc[i] * rw;
+                    off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + c);
+                }
+                scatter_det5_elem(b, off, val, over, live);
+            }
+        } else {
+#pragma clang loop unroll(full)
+            for (short i = 0; i < (short)CAP; ++i) {
+                const bool held = (((hm >> i) & 1ul) != 0ul);
+                const int r = (int)(rn_pack[i] >> 8u);
+                const int c = (int)(rn_pack[i] & 0xFFu);
+                const bool live = held && (r < rows && c < cols);
+                size_t off = 0u;
+                float val = 0.0f;
+                if (live) {
+                    const qs_u32 sorted_row = (qs_u32)(m0 + r);
+                    const qs_u32 dst_tok = b.qs__op_scatter_indices[sorted_row];
+                    const float rw = b.qs__op_route_weights[sorted_row];
+                    val = acc[i] * rw;
+                    off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + c);
+                }
+                scatter_det5_elem(b, off, val, over, live);
             }
         }
         (void)row_end;

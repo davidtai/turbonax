@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Verbatim TurboNAX v1 (`25b193e:src/w8a8/hint8_decode.metal`) reference kernels for
-// `HINT8_STEP == 1` (H256 pure rotation bf16/f16), `HINT8_STEP == 6` (HINT8 B256F LM-head
+// Verbatim TurboNAX v1 reference kernels (`25b193e:src/w8a8/hint8_gemv.metal` `HINT8_STEP == 1`
+// for H256 pure rotation bf16/f16; `25b193e:src/w8a8/hint8_decode.metal` for `HINT8_STEP == 6` HINT8 B256F LM-head
 // block argmax), `HINT8_STEP == 10` (Q4-G64 LM-head block argmax), and `HINT8_STEP == 7`
 // (shard reduction -> `pmass [M, SHARDS, 4] f32`).
 
@@ -113,8 +113,9 @@ struct V1LmHeadArgmaxParams {
     uint inv_softcap_bits;
 };
 
-kernel void v1_step6_hint8_block_argmax(
-    const device bfloat* x_rot [[buffer(0)]],
+template <typename XT>
+kernel void v1_step6_hint8_block_argmax_t(
+    const device XT* x_rot [[buffer(0)]],
     const device int8_t* wq [[buffer(1)]],
     const device float* ws [[buffer(2)]],
     const device uchar* mask [[buffer(3)]],
@@ -174,10 +175,10 @@ kernel void v1_step6_hint8_block_argmax(
                 const device uint4* xu = (const device uint4*)(x_rot + size_t(m) * size_t(K) + k);
                 const uint4 u0 = xu[0];
                 const uint4 u1 = xu[1];
-                const float4 x0 = float4(as_type<vec<bfloat, 4>>(u0.xy));
-                const float4 x1 = float4(as_type<vec<bfloat, 4>>(u0.zw));
-                const float4 x2 = float4(as_type<vec<bfloat, 4>>(u1.xy));
-                const float4 x3 = float4(as_type<vec<bfloat, 4>>(u1.zw));
+                const float4 x0 = float4(as_type<vec<XT, 4>>(u0.xy));
+                const float4 x1 = float4(as_type<vec<XT, 4>>(u0.zw));
+                const float4 x2 = float4(as_type<vec<XT, 4>>(u1.xy));
+                const float4 x3 = float4(as_type<vec<XT, 4>>(u1.zw));
                 const float d = dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
                 acc[m] = fma(d, ws_cur, acc[m]);
             }
@@ -236,8 +237,19 @@ kernel void v1_step6_hint8_block_argmax(
     }
 }
 
-kernel void v1_step10_q4_g64_block_argmax(
-    const device bfloat* x_rot [[buffer(0)]],
+template [[host_name("v1_step6_hint8_block_argmax")]]
+kernel void v1_step6_hint8_block_argmax_t<bfloat>(
+    const device bfloat*, const device int8_t*, const device float*, const device uchar*,
+    device float*, device int*, constant V1LmHeadArgmaxParams&, uint3, uint, uint, uint);
+
+template [[host_name("v1_step6_hint8_block_argmax_f16")]]
+kernel void v1_step6_hint8_block_argmax_t<half>(
+    const device half*, const device int8_t*, const device float*, const device uchar*,
+    device float*, device int*, constant V1LmHeadArgmaxParams&, uint3, uint, uint, uint);
+
+template <typename XT>
+kernel void v1_step10_q4_g64_block_argmax_t(
+    const device XT* x_rot [[buffer(0)]],
     const device uchar* wq_q4 [[buffer(1)]],
     const device half* ws_q4 [[buffer(2)]],
     const device uchar* mask [[buffer(3)]],
@@ -303,7 +315,7 @@ kernel void v1_step10_q4_g64_block_argmax(
             const half4 w7 = as_type<half4>((ushort4(u3 >> 16, u3 >> 20, u3 >> 24, u3 >> 28) & ushort4(0xFu)) | q4_mask_h) - q4_bias_h;
             const int k = b * 256 + lk * 32;
             for (int m = 0; m < BM; ++m) {
-                const device vec<bfloat, 4>* xp = (const device vec<bfloat, 4>*)(x_rot + size_t(m) * size_t(K) + k);
+                const device vec<XT, 4>* xp = (const device vec<XT, 4>*)(x_rot + size_t(m) * size_t(K) + k);
                 half4 ha = w0 * half4(xp[0]);
                 ha = fma(w1, half4(xp[1]), ha);
                 ha = fma(w2, half4(xp[2]), ha);
@@ -376,6 +388,17 @@ struct V1ReducePmassParams {
     uint shards;
     uint vocab;
 };
+
+
+template [[host_name("v1_step10_q4_g64_block_argmax")]]
+kernel void v1_step10_q4_g64_block_argmax_t<bfloat>(
+    const device bfloat*, const device uchar*, const device half*, const device uchar*,
+    device float*, device int*, constant V1LmHeadArgmaxParams&, uint3, uint, uint, uint);
+
+template [[host_name("v1_step10_q4_g64_block_argmax_f16")]]
+kernel void v1_step10_q4_g64_block_argmax_t<half>(
+    const device half*, const device uchar*, const device half*, const device uchar*,
+    device float*, device int*, constant V1LmHeadArgmaxParams&, uint3, uint, uint, uint);
 
 kernel void v1_step7_reduce_pmass(
     const device float* out_v [[buffer(0)]],

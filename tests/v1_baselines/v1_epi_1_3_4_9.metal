@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Verbatim v1 Metal baselines from TurboNAX 25b193e `src/qwen4/epilogue.metal`:
 //   - EPI_MODE == 1: gdnNormGateRot (BF16 & F16)
-//   - EPI_MODE == 3: gdnNormGateQuantPrefill (NGQ_FAST=2)
-//   - EPI_MODE == 4: attnGateMulQuantPrefill (EPIQ_FAST=2, strided q_proj)
+//   - EPI_MODE == 3: gdnNormGateQuantPrefill (production default NGQ_FAST=0, :365-437)
+//   - EPI_MODE == 4: attnGateMulQuantPrefill (production default EPIQ_FAST=0, :548-590, strided q_proj)
 //   - EPI_MODE == 9: rmsNormRotH256 (BF16 & F16)
 // Used exclusively as 0-ULP GPU reference oracles for TurboNAX v2 composable graphs.
 
@@ -147,18 +147,19 @@ kernel void v1_epi1_gdn_norm_gate_rot_f16(
 }
 
 // ---------------------------------------------------------------------------
-// 2. EPI_MODE == 3: gdnNormGateQuantPrefill (NGQ_FAST=2)
+// 2. EPI_MODE == 3: gdnNormGateQuantPrefill (production default NGQ_FAST=0, 25b193e:365-437)
 // ---------------------------------------------------------------------------
 
-kernel void v1_epi3_gdn_norm_gate_quant(
-    device const bfloat* y [[buffer(0)]],
-    device const bfloat* z_buf [[buffer(1)]],
-    device const bfloat* norm_w [[buffer(2)]],
-    device int8_t* xq [[buffer(3)]],
-    device float* xs [[buffer(4)]],
-    constant V1GdnEpiParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+template <bool MUTANT_USE_ROUND>
+static inline void v1_epi3_body(
+    device const bfloat* y,
+    device const bfloat* z_buf,
+    device const bfloat* norm_w,
+    device int8_t* xq,
+    device float* xs,
+    constant V1GdnEpiParams& p,
+    uint2 tgid,
+    uint lane
 ) {
     const uint blk = tgid.x;
     const uint m = tgid.y;
@@ -177,11 +178,14 @@ kernel void v1_epi3_gdn_norm_gate_quant(
     const vec<bfloat, 4> nw0 = *(const device vec<bfloat, 4>*)(norm_w + d_base);
     const vec<bfloat, 4> nw1 = *(const device vec<bfloat, 4>*)(norm_w + d_base + 4u);
 
+    float yf[8];
     float sum_sq = 0.0f;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
         const float a = float(y0[r]);
         const float b = float(y1[r]);
+        yf[r] = a;
+        yf[4 + r] = b;
         sum_sq = metal::fma(a, a, sum_sq);
         sum_sq = metal::fma(b, b, sum_sq);
     }
@@ -191,39 +195,67 @@ kernel void v1_epi3_gdn_norm_gate_quant(
     sum_sq += simd_shuffle_xor(sum_sq, ushort(8));
 
     const float eps = as_type<float>(p.eps_bits);
-    const float inv_rms = metal::rsqrt(sum_sq * 0.0078125f + eps);
+    const float inv_rms = metal::rsqrt(sum_sq / 128.0f + eps);
     const size_t k_blk = size_t(blk) * 256u + size_t(lane) * 8u;
     float v[8];
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        const float n0 = float(bfloat(float(y0[r]) * inv_rms)) * float(nw0[r]);
-        const float n1 = float(bfloat(float(y1[r]) * inv_rms)) * float(nw1[r]);
+        const float n0 = float(bfloat(yf[r] * inv_rms)) * float(nw0[r]);
+        const float n1 = float(bfloat(yf[4 + r] * inv_rms)) * float(nw1[r]);
         const float g0 = 1.0f / (1.0f + metal::exp(-float(z0[r])));
         const float g1 = 1.0f / (1.0f + metal::exp(-float(z1[r])));
         v[r] = float(bfloat(n0 * g0)) * v1e_splitmix_sign(k_blk + size_t(r));
         v[4 + r] = float(bfloat(n1 * g1)) * v1e_splitmix_sign(k_blk + 4u + size_t(r));
     }
 
-    v1e_fwht256_unscaled(v, lane);
+    v1e_fwht256(v, lane);
     float amax = 0.0f;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
     amax = simd_max(amax);
-    const float sv = metal::max(metal::precise::divide(amax * 0.0625f, 127.0f), 1e-20f);
-    const float inv = metal::precise::divide(0.0625f, sv);
+    const float sv = metal::max(metal::precise::divide(amax, 127.0f), 1e-20f);
+    const float inv = metal::precise::divide(1.0f, sv);
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        q0[r] = char(metal::clamp(metal::rint(v[r] * inv), -127.0f, 127.0f));
-        q1[r] = char(metal::clamp(metal::rint(v[4 + r] * inv), -127.0f, 127.0f));
+        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::rint(v[r] * inv);
+        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::rint(v[4 + r] * inv);
+        q0[r] = char(metal::clamp(r0, -127.0f, 127.0f));
+        q1[r] = char(metal::clamp(r1, -127.0f, 127.0f));
     }
     const size_t out_off = size_t(m) * size_t(p.hv) * 128u + k_blk;
     *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
     if (lane == 0u) xs[size_t(blk) * size_t(p.m_rows) + size_t(m)] = sv;
 }
 
+kernel void v1_epi3_gdn_norm_gate_quant(
+    device const bfloat* y [[buffer(0)]],
+    device const bfloat* z_buf [[buffer(1)]],
+    device const bfloat* norm_w [[buffer(2)]],
+    device int8_t* xq [[buffer(3)]],
+    device float* xs [[buffer(4)]],
+    constant V1GdnEpiParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_epi3_body<false>(y, z_buf, norm_w, xq, xs, p, tgid, lane);
+}
+
+kernel void v1_epi3_gdn_norm_gate_quant_round_mutant(
+    device const bfloat* y [[buffer(0)]],
+    device const bfloat* z_buf [[buffer(1)]],
+    device const bfloat* norm_w [[buffer(2)]],
+    device int8_t* xq [[buffer(3)]],
+    device float* xs [[buffer(4)]],
+    constant V1GdnEpiParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_epi3_body<true>(y, z_buf, norm_w, xq, xs, p, tgid, lane);
+}
+
 // ---------------------------------------------------------------------------
-// 3. EPI_MODE == 4: attnGateMulQuantPrefill (EPIQ_FAST=2, strided q_proj)
+// 3. EPI_MODE == 4: attnGateMulQuantPrefill (production default EPIQ_FAST=0, 25b193e:548-590)
 // ---------------------------------------------------------------------------
 
 struct V1Epi4Params {
@@ -232,14 +264,15 @@ struct V1Epi4Params {
     uint q_stride;
 };
 
-kernel void v1_epi4_attn_gate_mul_quant(
-    device const bfloat* attn_out [[buffer(0)]],
-    device const bfloat* q_proj [[buffer(1)]],
-    device int8_t* xq [[buffer(2)]],
-    device float* xs [[buffer(3)]],
-    constant V1Epi4Params& p [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+template <bool MUTANT_USE_ROUND>
+static inline void v1_epi4_body(
+    device const bfloat* attn_out,
+    device const bfloat* q_proj,
+    device int8_t* xq,
+    device float* xs,
+    constant V1Epi4Params& p,
+    uint2 tgid,
+    uint lane
 ) {
     const uint h = tgid.x;
     const uint m = tgid.y;
@@ -262,22 +295,49 @@ kernel void v1_epi4_attn_gate_mul_quant(
         v[4 + r] = float(a1[r]) * sig1 * v1e_splitmix_sign(k_global + 4u + size_t(r));
     }
 
-    v1e_fwht256_unscaled(v, lane);
+    v1e_fwht256(v, lane);
     float amax = 0.0f;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 8; ++r) amax = metal::max(amax, metal::abs(v[r]));
     amax = simd_max(amax);
-    const float sv = metal::max(metal::precise::divide(amax * 0.0625f, 127.0f), 1e-20f);
-    const float inv = metal::precise::divide(0.0625f, sv);
+    const float sv = metal::max(metal::precise::divide(amax, 127.0f), 1e-20f);
+    const float inv = metal::precise::divide(1.0f, sv);
     char4 q0, q1;
 #pragma clang loop unroll(full)
     for (int r = 0; r < 4; ++r) {
-        q0[r] = char(metal::clamp(metal::rint(v[r] * inv), -127.0f, 127.0f));
-        q1[r] = char(metal::clamp(metal::rint(v[4 + r] * inv), -127.0f, 127.0f));
+        const float r0 = MUTANT_USE_ROUND ? metal::round(v[r] * inv) : metal::rint(v[r] * inv);
+        const float r1 = MUTANT_USE_ROUND ? metal::round(v[4 + r] * inv) : metal::rint(v[4 + r] * inv);
+        q0[r] = char(metal::clamp(r0, -127.0f, 127.0f));
+        q1[r] = char(metal::clamp(r1, -127.0f, 127.0f));
     }
     const size_t out_off = size_t(m) * size_t(p.h_cnt * 256u) + k_global;
-    *(device uint2*)(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    *(device char4*)(xq + out_off) = q0;
+    *(device char4*)(xq + out_off + 4u) = q1;
     if (lane == 0u) xs[size_t(h) * size_t(p.m_rows) + size_t(m)] = sv;
+}
+
+kernel void v1_epi4_attn_gate_mul_quant(
+    device const bfloat* attn_out [[buffer(0)]],
+    device const bfloat* q_proj [[buffer(1)]],
+    device int8_t* xq [[buffer(2)]],
+    device float* xs [[buffer(3)]],
+    constant V1Epi4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_epi4_body<false>(attn_out, q_proj, xq, xs, p, tgid, lane);
+}
+
+kernel void v1_epi4_attn_gate_mul_quant_round_mutant(
+    device const bfloat* attn_out [[buffer(0)]],
+    device const bfloat* q_proj [[buffer(1)]],
+    device int8_t* xq [[buffer(2)]],
+    device float* xs [[buffer(3)]],
+    constant V1Epi4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_epi4_body<true>(attn_out, q_proj, xq, xs, p, tgid, lane);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,15 +1,767 @@
 // SPDX-License-Identifier: Apache-2.0
-// Verbatim TurboNAX v1 reference baselines for:
-//   - `FUSED_MOE_MODE == 45` (`DET_I32_MODE == 2` plain & with_shared)
+// Verbatim TurboNAX v1 (`25b193e:src/w8a8/hint8_moe_fused.metal`) reference baselines for:
+//   - `FUSED_MOE_MODE == 45` (lines 10614-10777): `DET_I32_MODE == 2` and `DET_I32_MODE == 5` finalize (plain & with_shared)
+//   - `FUSED_MOE_MODE == 46` (lines 10783-10817): `DET_I32_MODE == 5` hash table & bloom builder
+//   - `TNX_M2_ATOMIC_SCATTER` (lines 827-845 for `DET_I32_MODE == 2`, lines 898-925 for `DET_I32_MODE == 5`)
 //   - `QSA_KERNEL == 43` (`qsaScoreDecodePooled`)
 
 #include <metal_stdlib>
+#include <metal_atomic>
+#include <metal_simdgroup>
 using namespace metal;
+
+#ifndef TNX_NAN
+#define TNX_NAN as_type<float>(0x7fc00000u)
+#endif
 
 struct V1DetI32Params {
     uint m_rows;
     uint k_out;
 };
+
+// ── 1. Verbatim `FUSED_MOE_MODE == 45` (`DET_I32_MODE == 2`, `WITH_SHARED == 0`) ─
+#define DET_I32_MODE 2
+#define WITH_SHARED 0
+template <int VEC_W, typename OUT_T>
+static inline void v1_mode45_det2_plain_body(
+    const device int* Y_ACC,
+    const device int* Y_HI,
+    const device uint* Y_OVF,
+    const device uint* Y_ROW_OVF,
+    device OUT_T* Y,
+    uint m_rows,
+    uint K_OUT,
+    uint2 thread_position_in_grid,
+    uint thread_index_in_simdgroup
+) {
+    const uint Y_ACC_shape[1] = { m_rows };
+    (void)thread_index_in_simdgroup;
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(Y_ACC_shape[0])) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint ovf_flags = Y_OVF[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((ovf_flags & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((ovf_flags & 1u) != 0u) {
+  if ((OVF_MASK[off >> 11u] & (1u << ((off >> 6u) & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+      }
+    }
+    if constexpr (VEC_W == 8) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#elif DET_I32_MODE == 5
+constexpr uint DET5_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint st = HT_STAT[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((st & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((st & 1u) != 0u) {
+  const uint b0 = (uint(off) >> 2u) & 131071u;
+  if ((OVF_BLOOM[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+      }
+    }
+  }
+  if constexpr (VEC_W == 8) {
+    const uint b1 = (uint(off + 4u) >> 2u) & 131071u;
+    if ((OVF_BLOOM[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
+  }
+}
+}
+#undef WITH_SHARED
+#undef DET_I32_MODE
+
+// ── 2. Verbatim `FUSED_MOE_MODE == 45` (`DET_I32_MODE == 2`, `WITH_SHARED == 1`) ─
+#define DET_I32_MODE 2
+#define WITH_SHARED 1
+template <int VEC_W, typename SH_T, typename OUT_T>
+static inline void v1_mode45_det2_shared_body(
+    const device int* Y_ACC,
+    const device int* Y_HI,
+    const device uint* Y_OVF,
+    const device uint* Y_ROW_OVF,
+    const device SH_T* SHARED,
+    const device bfloat* GATE,
+    device OUT_T* Y,
+    uint m_rows,
+    uint K_OUT,
+    uint2 thread_position_in_grid,
+    uint thread_index_in_simdgroup
+) {
+    const uint Y_ACC_shape[1] = { m_rows };
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(Y_ACC_shape[0])) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint ovf_flags = Y_OVF[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((ovf_flags & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((ovf_flags & 1u) != 0u) {
+  if ((OVF_MASK[off >> 11u] & (1u << ((off >> 6u) & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+      }
+    }
+    if constexpr (VEC_W == 8) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#elif DET_I32_MODE == 5
+constexpr uint DET5_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint st = HT_STAT[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((st & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((st & 1u) != 0u) {
+  const uint b0 = (uint(off) >> 2u) & 131071u;
+  if ((OVF_BLOOM[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+      }
+    }
+  }
+  if constexpr (VEC_W == 8) {
+    const uint b1 = (uint(off + 4u) >> 2u) & 131071u;
+    if ((OVF_BLOOM[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
+  }
+}
+}
+#undef WITH_SHARED
+#undef DET_I32_MODE
+
+// ── 3. Verbatim `FUSED_MOE_MODE == 45` (`DET_I32_MODE == 5`, `WITH_SHARED == 0`) ─
+#define DET_I32_MODE 5
+#define WITH_SHARED 0
+template <int VEC_W, typename OUT_T>
+static inline void v1_mode45_det5_plain_body(
+    const device int* Y_ACC,
+    const device uint* HT_KEY,
+    const device int* HT_VAL,
+    const device uint* OVF_BLOOM,
+    const device uint* HT_STAT,
+    device OUT_T* Y,
+    uint m_rows,
+    uint K_OUT,
+    uint2 thread_position_in_grid,
+    uint thread_index_in_simdgroup
+) {
+    const uint Y_ACC_shape[1] = { m_rows };
+    (void)thread_index_in_simdgroup;
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(Y_ACC_shape[0])) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint ovf_flags = Y_OVF[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((ovf_flags & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((ovf_flags & 1u) != 0u) {
+  if ((OVF_MASK[off >> 11u] & (1u << ((off >> 6u) & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+      }
+    }
+    if constexpr (VEC_W == 8) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#elif DET_I32_MODE == 5
+constexpr uint DET5_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint st = HT_STAT[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((st & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((st & 1u) != 0u) {
+  const uint b0 = (uint(off) >> 2u) & 131071u;
+  if ((OVF_BLOOM[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+      }
+    }
+  }
+  if constexpr (VEC_W == 8) {
+    const uint b1 = (uint(off + 4u) >> 2u) & 131071u;
+    if ((OVF_BLOOM[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
+  }
+}
+}
+#undef WITH_SHARED
+#undef DET_I32_MODE
+
+// ── 4. Verbatim `FUSED_MOE_MODE == 45` (`DET_I32_MODE == 5`, `WITH_SHARED == 1`) ─
+#define DET_I32_MODE 5
+#define WITH_SHARED 1
+template <int VEC_W, typename SH_T, typename OUT_T>
+static inline void v1_mode45_det5_shared_body(
+    const device int* Y_ACC,
+    const device uint* HT_KEY,
+    const device int* HT_VAL,
+    const device uint* OVF_BLOOM,
+    const device uint* HT_STAT,
+    const device SH_T* SHARED,
+    const device bfloat* GATE,
+    device OUT_T* Y,
+    uint m_rows,
+    uint K_OUT,
+    uint2 thread_position_in_grid,
+    uint thread_index_in_simdgroup
+) {
+    const uint Y_ACC_shape[1] = { m_rows };
+const uint c_idx = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+if (row >= uint(Y_ACC_shape[0])) return;
+
+#if WITH_SHARED != 0
+const float sg_lane0 = (thread_index_in_simdgroup == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
+const float sg = simd_broadcast(sg_lane0, 0);
+#endif
+if (c_idx * uint(VEC_W) >= uint(K_OUT)) return;
+
+const size_t col_off = size_t(c_idx) * size_t(VEC_W);
+const size_t off = size_t(row) * size_t(K_OUT) + col_off;
+#if DET_I32_MODE == 1
+constexpr float INV_Q18 = 3.814697265625e-6f; // 2^-18
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q18;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q18;
+}
+#elif DET_I32_MODE == 4
+constexpr uint DET4_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint ovf_flags = Y_OVF[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((ovf_flags & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((ovf_flags & 1u) != 0u) {
+  if ((OVF_MASK[off >> 11u] & (1u << ((off >> 6u) & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+      }
+    }
+    if constexpr (VEC_W == 8) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET4_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET4_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#elif DET_I32_MODE == 5
+constexpr uint DET5_HT_SIZE = 524288u;
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const uint st = HT_STAT[0];
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if ((st & 2u) != 0u) {
+  f0 = float4(TNX_NAN);
+  f1 = float4(TNX_NAN);
+} else if ((st & 1u) != 0u) {
+  const uint b0 = (uint(off) >> 2u) & 131071u;
+  if ((OVF_BLOOM[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      const uint key = uint(off + size_t(j)) + 1u;
+      uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+      for (uint p = 0u; p < 128u; ++p) {
+        const uint cur = HT_KEY[slot];
+        if (cur == key) {
+          f0[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f0[j]);
+          break;
+        }
+        if (cur == 0u) break;
+        slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+      }
+    }
+  }
+  if constexpr (VEC_W == 8) {
+    const uint b1 = (uint(off + 4u) >> 2u) & 131071u;
+    if ((OVF_BLOOM[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const uint key = uint(off + size_t(4 + j)) + 1u;
+        uint slot = (key * 2654435761u) & (DET5_HT_SIZE - 1u);
+        for (uint p = 0u; p < 128u; ++p) {
+          const uint cur = HT_KEY[slot];
+          if (cur == key) {
+            f1[j] = metal::fma(float(HT_VAL[slot]), 32.0f, f1[j]);
+            break;
+          }
+          if (cur == 0u) break;
+          slot = (slot + 1u) & (DET5_HT_SIZE - 1u);
+        }
+      }
+    }
+  }
+}
+#else
+constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
+const bool has_hi = (Y_OVF[0] != 0u);
+const int4 a0 = *(const device int4*)(Y_ACC + off);
+float4 f0 = float4(a0) * INV_Q22;
+float4 f1 = float4(0.0f);
+if constexpr (VEC_W == 8) {
+  const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
+  f1 = float4(a1) * INV_Q22;
+}
+if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
+  const int4 h0 = *(const device int4*)(Y_HI + off);
+  f0 = metal::fma(float4(h0), float4(32.0f), f0);
+  if constexpr (VEC_W == 8) {
+    const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
+    f1 = metal::fma(float4(h1), float4(32.0f), f1);
+  }
+}
+#endif
+
+#if WITH_SHARED != 0
+if constexpr (sizeof(SH_T) == 2 && VEC_W == 8) {
+  const uint4 su = *(const device uint4*)(SHARED + off);
+  f0 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.xy)), float4(sg), f0);
+  f1 = metal::fma(float4(as_type<vec<SH_T, 4>>(su.zw)), float4(sg), f1);
+} else {
+  const vec<SH_T, 4> s0 = *(const device vec<SH_T, 4>*)(SHARED + off);
+  f0 = metal::fma(float4(s0), float4(sg), f0);
+  if constexpr (VEC_W == 8) {
+    const vec<SH_T, 4> s1 = *(const device vec<SH_T, 4>*)(SHARED + off + 4u);
+    f1 = metal::fma(float4(s1), float4(sg), f1);
+  }
+}
+#endif
+
+if constexpr (sizeof(OUT_T) == 2 && VEC_W == 8) {
+  *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<OUT_T, 4>(f0)), as_type<uint2>(vec<OUT_T, 4>(f1)));
+} else {
+  *(device vec<OUT_T, 4>*)(Y + off) = vec<OUT_T, 4>(f0);
+  if constexpr (VEC_W == 8) {
+    *(device vec<OUT_T, 4>*)(Y + off + 4u) = vec<OUT_T, 4>(f1);
+  }
+}
+}
+#undef WITH_SHARED
+#undef DET_I32_MODE
 
 kernel void v1_det_i32_finalize_plain(
     const device int* Y_ACC [[buffer(0)]],
@@ -18,25 +770,10 @@ kernel void v1_det_i32_finalize_plain(
     const device uint* Y_ROW_OVF [[buffer(3)]],
     device bfloat* Y [[buffer(4)]],
     constant V1DetI32Params& p [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint c_idx = gid.x;
-    const uint row = gid.y;
-    if (row >= p.m_rows || c_idx * 8u >= p.k_out) return;
-    const size_t off = size_t(row) * size_t(p.k_out) + size_t(c_idx) * 8u;
-    constexpr float INV_Q22 = 2.384185791015625e-7f;
-    const bool has_hi = (Y_OVF[0] != 0u);
-    const int4 a0 = *(const device int4*)(Y_ACC + off);
-    const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
-    float4 f0 = float4(a0) * INV_Q22;
-    float4 f1 = float4(a1) * INV_Q22;
-    if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
-        const int4 h0 = *(const device int4*)(Y_HI + off);
-        const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
-        f0 = metal::fma(float4(h0), float4(32.0f), f0);
-        f1 = metal::fma(float4(h1), float4(32.0f), f1);
-    }
-    *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<bfloat, 4>(f0)), as_type<uint2>(vec<bfloat, 4>(f1)));
+    v1_mode45_det2_plain_body<8, bfloat>(Y_ACC, Y_HI, Y_OVF, Y_ROW_OVF, Y, p.m_rows, p.k_out, gid, lane);
 }
 
 kernel void v1_det_i32_finalize_shared(
@@ -51,30 +788,186 @@ kernel void v1_det_i32_finalize_shared(
     uint2 gid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint c_idx = gid.x;
-    const uint row = gid.y;
-    if (row >= p.m_rows) return;
-    const float sg_lane0 = (lane == 0u) ? (1.0f / (1.0f + metal::exp(-float(GATE[row])))) : 0.0f;
-    const float sg = simd_broadcast(sg_lane0, 0);
-    if (c_idx * 8u >= p.k_out) return;
-    const size_t off = size_t(row) * size_t(p.k_out) + size_t(c_idx) * 8u;
-    constexpr float INV_Q22 = 2.384185791015625e-7f;
-    const bool has_hi = (Y_OVF[0] != 0u);
-    const int4 a0 = *(const device int4*)(Y_ACC + off);
-    const int4 a1 = *(const device int4*)(Y_ACC + off + 4u);
-    float4 f0 = float4(a0) * INV_Q22;
-    float4 f1 = float4(a1) * INV_Q22;
-    if (has_hi && ((Y_ROW_OVF[row >> 5u] & (1u << (row & 31u))) != 0u)) {
-        const int4 h0 = *(const device int4*)(Y_HI + off);
-        const int4 h1 = *(const device int4*)(Y_HI + off + 4u);
-        f0 = metal::fma(float4(h0), float4(32.0f), f0);
-        f1 = metal::fma(float4(h1), float4(32.0f), f1);
-    }
-    const uint4 su = *(const device uint4*)(SHARED + off);
-    f0 = metal::fma(float4(as_type<vec<bfloat, 4>>(su.xy)), float4(sg), f0);
-    f1 = metal::fma(float4(as_type<vec<bfloat, 4>>(su.zw)), float4(sg), f1);
-    *(device uint4*)(Y + off) = uint4(as_type<uint2>(vec<bfloat, 4>(f0)), as_type<uint2>(vec<bfloat, 4>(f1)));
+    v1_mode45_det2_shared_body<8, bfloat, bfloat>(Y_ACC, Y_HI, Y_OVF, Y_ROW_OVF, SHARED, GATE, Y, p.m_rows, p.k_out, gid, lane);
 }
+
+kernel void v1_det5_finalize_plain(
+    const device int* Y_ACC [[buffer(0)]],
+    const device uint* HT_KEY [[buffer(1)]],
+    const device int* HT_VAL [[buffer(2)]],
+    const device uint* OVF_BLOOM [[buffer(3)]],
+    const device uint* HT_STAT [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant V1DetI32Params& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_mode45_det5_plain_body<8, bfloat>(Y_ACC, HT_KEY, HT_VAL, OVF_BLOOM, HT_STAT, Y, p.m_rows, p.k_out, gid, lane);
+}
+
+kernel void v1_det5_finalize_shared(
+    const device int* Y_ACC [[buffer(0)]],
+    const device uint* HT_KEY [[buffer(1)]],
+    const device int* HT_VAL [[buffer(2)]],
+    const device uint* OVF_BLOOM [[buffer(3)]],
+    const device uint* HT_STAT [[buffer(4)]],
+    const device bfloat* SHARED [[buffer(5)]],
+    const device bfloat* GATE [[buffer(6)]],
+    device bfloat* Y [[buffer(7)]],
+    constant V1DetI32Params& p [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    v1_mode45_det5_shared_body<8, bfloat, bfloat>(Y_ACC, HT_KEY, HT_VAL, OVF_BLOOM, HT_STAT, SHARED, GATE, Y, p.m_rows, p.k_out, gid, lane);
+}
+
+// ── 5. Verbatim `FUSED_MOE_MODE == 46` (`DET_I32_MODE == 5` Hash Builder) ───
+
+kernel void v1_det5_hash_build(
+    const device uint* OVF_IDX [[buffer(0)]],
+    const device int* OVF_VAL [[buffer(1)]],
+    const device uint* OVF_CNT [[buffer(2)]],
+    device atomic_uint* HT_KEY [[buffer(3)]],
+    device atomic_int* HT_VAL [[buffer(4)]],
+    device atomic_uint* OVF_BLOOM [[buffer(5)]],
+    device atomic_uint* HT_STAT [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]]
+) {
+const uint cnt = OVF_CNT[0];
+if (cnt == 0u) return;
+const uint tid = thread_position_in_grid.x;
+if (cnt > 262144u) {
+  if (tid == 0u) atomic_fetch_or_explicit(&HT_STAT[0], 2u, memory_order_relaxed);
+  return;
+}
+if (tid == 0u) atomic_fetch_or_explicit(&HT_STAT[0], 1u, memory_order_relaxed);
+if (tid >= cnt) return;
+const uint idx = OVF_IDX[tid];
+const int hi = OVF_VAL[tid];
+const uint key = idx + 1u;
+uint slot = (key * 2654435761u) & 524287u;
+bool ok = false;
+for (uint p = 0u; p < 128u; ++p) {
+  const uint cur = atomic_load_explicit(&HT_KEY[slot], memory_order_relaxed);
+  if (cur == key) { ok = true; break; }
+  if (cur == 0u) {
+    uint exp = 0u;
+    while (!atomic_compare_exchange_weak_explicit(&HT_KEY[slot], &exp, key, memory_order_relaxed, memory_order_relaxed)) {
+      if (exp == key) { ok = true; break; }
+      if (exp != 0u) break;
+    }
+    if (exp == 0u) { ok = true; break; }
+    if (ok) break;
+  }
+  slot = (slot + 1u) & 524287u;
+}
+if (ok) {
+  atomic_fetch_add_explicit(&HT_VAL[slot], hi, memory_order_relaxed);
+  const uint bbit = (idx >> 2u) & 131071u;
+  atomic_fetch_or_explicit(&OVF_BLOOM[bbit >> 5u], 1u << (bbit & 31u), memory_order_relaxed);
+} else {
+  atomic_fetch_or_explicit(&HT_STAT[0], 2u, memory_order_relaxed);
+}
+}
+
+// ── 6. Verbatim `TNX_M2_ATOMIC_SCATTER` (`DET_I32_MODE == 2` & `5`) ─────────
+
+struct V1DetScatterParams {
+    uint total_assignments;
+    uint n_out;
+};
+
+kernel void v1_det_i32_scatter_ref(
+    const device float* gemm_out [[buffer(0)]],
+    const device uint* scatter_indices [[buffer(1)]],
+    const device float* route_weights [[buffer(2)]],
+    device atomic_int* Y [[buffer(3)]],
+    device atomic_int* Y_HI [[buffer(4)]],
+    device atomic_uint* Y_OVF [[buffer(5)]],
+    device atomic_uint* Y_ROW_OVF [[buffer(6)]],
+    constant V1DetScatterParams& p [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    const uint N_OUT = p.n_out;
+    const bool live = (row < p.total_assignments) && (col < N_OUT);
+    const size_t dst_off = live ? (size_t(scatter_indices[row]) * size_t(N_OUT) + size_t(col)) : 0u;
+    const float raw_val = live ? (gemm_out[size_t(row) * size_t(N_OUT) + size_t(col)] * route_weights[row]) : 0.0f;
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
+  do {                                                                                                           \
+    if ((LIVE_) && !(HOVER_)) {                                                                                  \
+      const float fv_ = (RAW_VAL_);                                                                              \
+      if (metal::abs(fv_) < 32.0f) {                                                                             \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - (const device int*)Y);                            \
+        const uint row_idx_ = uint(idx_ / size_t(N_OUT));                                                        \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        atomic_fetch_add_explicit(&Y_HI[idx_], hi_, memory_order_relaxed);                                       \
+        atomic_store_explicit(&Y_OVF[0], 1u, memory_order_relaxed);                                              \
+        atomic_fetch_or_explicit(&Y_ROW_OVF[row_idx_ >> 5u], 1u << (row_idx_ & 31u), memory_order_relaxed);      \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+    TNX_M2_ATOMIC_SCATTER(&Y[dst_off], raw_val, false, live);
+#undef TNX_M2_ATOMIC_SCATTER
+}
+
+kernel void v1_det5_scatter_ref(
+    const device float* gemm_out [[buffer(0)]],
+    const device uint* scatter_indices [[buffer(1)]],
+    const device float* route_weights [[buffer(2)]],
+    device atomic_int* Y [[buffer(3)]],
+    device atomic_uint* TNX_M2_OVF_IDX_ARR [[buffer(4)]],
+    device atomic_int* TNX_M2_OVF_VAL_ARR [[buffer(5)]],
+    device atomic_uint* TNX_M2_OVF_CNT_ARR [[buffer(6)]],
+    constant V1DetScatterParams& p [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    const uint N_OUT = p.n_out;
+    const device int* TNX_M2_Y_INT_PTR = (const device int*)Y;
+    const bool live = (row < p.total_assignments) && (col < N_OUT);
+    const size_t dst_off = live ? (size_t(scatter_indices[row]) * size_t(N_OUT) + size_t(col)) : 0u;
+    const float raw_val = live ? (gemm_out[size_t(row) * size_t(N_OUT) + size_t(col)] * route_weights[row]) : 0.0f;
+#define TNX_M2_ATOMIC_SCATTER(PTR_, RAW_VAL_, HOVER_, LIVE_)                                                     \
+  do {                                                                                                           \
+    const bool tnx_m2_live = (LIVE_);                                                                            \
+    const float fv_ = tnx_m2_live ? (RAW_VAL_) : 0.0f;                                                           \
+    const bool is_ovf_ = tnx_m2_live && ((HOVER_) || !(metal::abs(fv_) < 32.0f));                                \
+    if (!simd_any(is_ovf_)) {                                                                                    \
+      if (tnx_m2_live) {                                                                                         \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      }                                                                                                          \
+    } else if (tnx_m2_live) {                                                                                    \
+      if (!is_ovf_) {                                                                                            \
+        atomic_fetch_add_explicit((PTR_), int(metal::rint(fv_ * 4194304.0f)), memory_order_relaxed);             \
+      } else if ((HOVER_) || metal::isnan(fv_)) {                                                                \
+        atomic_fetch_or_explicit(&TNX_M2_OVF_CNT_ARR[0], 0x80000000u, memory_order_relaxed);                     \
+      } else {                                                                                                   \
+        const size_t idx_ = size_t((const device int*)(PTR_) - TNX_M2_Y_INT_PTR);                                \
+        const float fc_ = metal::clamp(fv_, -2147483648.0f, 2147483648.0f);                                      \
+        const int hi_ = int(metal::trunc(fc_ * 0.03125f));                                                       \
+        const int lo_ = int(metal::rint((fc_ - float(hi_) * 32.0f) * 4194304.0f));                               \
+        atomic_fetch_add_explicit((PTR_), lo_, memory_order_relaxed);                                            \
+        const uint pos_ = atomic_fetch_add_explicit(&TNX_M2_OVF_CNT_ARR[0], 1u, memory_order_relaxed);           \
+        if (pos_ < 262144u) {                                                                                    \
+          atomic_store_explicit(&TNX_M2_OVF_IDX_ARR[pos_], uint(idx_), memory_order_relaxed);                    \
+          atomic_store_explicit(&TNX_M2_OVF_VAL_ARR[pos_], hi_, memory_order_relaxed);                           \
+        }                                                                                                        \
+      }                                                                                                          \
+    }                                                                                                            \
+  } while (0)
+    TNX_M2_ATOMIC_SCATTER(&Y[dst_off], raw_val, false, live);
+#undef TNX_M2_ATOMIC_SCATTER
+}
+
+// ── 7. Verbatim `QSA_KERNEL == 43` (`qsaScoreDecodePooled`) ─────────────────
 
 static inline void v1_k43_unpack8_f32(uint4 u, thread float (&dst)[8]) {
     const vec<bfloat, 4> lo = as_type<vec<bfloat, 4>>(u.xy);
@@ -245,3 +1138,4 @@ kernel void v1_qsa_k43_score_decode_pooled(
         }
     }
 }
+

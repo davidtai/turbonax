@@ -226,7 +226,7 @@ pub const AttnGateMulRotSpec = struct {
 };
 
 const Epi01Arg = enum(u8) { attn_out, q_proj, x_rot_out };
-const Epi01OutDType = enum(u8) { bf16, f16 };
+const Epi01OutDType = enum(u8) { bf16, f16, f32 };
 const Epi01Dims = struct { h: u32, m: u32, q_stride: u32, out_dt: Epi01OutDType };
 
 fn validateEpi01Dims(facts: *const op_contract.Facts(Epi01Arg), _: void) op_contract.Error!op_contract.Need(Epi01Arg, Epi01Dims) {
@@ -247,6 +247,7 @@ fn validateEpi01Dims(facts: *const op_contract.Facts(Epi01Arg), _: void) op_cont
     const out_dt: Epi01OutDType = switch (xf.dtype) {
         .bfloat16 => .bf16,
         .float16 => .f16,
+        .float32 => .f32,
         else => return error.InvalidDType,
     };
 
@@ -262,7 +263,7 @@ fn validateEpi01Dims(facts: *const op_contract.Facts(Epi01Arg), _: void) op_cont
     };
 }
 
-const EPI01_OUT_DTYPES: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 });
+const EPI01_OUT_DTYPES: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 });
 
 const EPI01_CONTRACT: op_contract.OpContract(Epi01Arg, Route, void, Epi01Dims) = .{
     .args = .init(.{
@@ -273,6 +274,7 @@ const EPI01_CONTRACT: op_contract.OpContract(Epi01Arg, Route, void, Epi01Dims) =
     .kernels = .init(.{ .metal = &.{
         fusion_gen.qwen4_int8_attn_gate_mul_rot_bf16_metal_fn,
         fusion_gen.qwen4_int8_attn_gate_mul_rot_f16_metal_fn,
+        fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_fn,
     } }),
     .dims = validateEpi01Dims,
 };
@@ -343,6 +345,19 @@ pub fn encodeAttnGateMulRot(
             v,
             spec,
         ),
+        .f32 => encodeEpi01Root(
+            graphs.graph_qwen4_int8_attn_gate_mul_rot_f32.single,
+            .{
+                .fn_name_z = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_fn,
+                .msl_source = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_msl,
+                .math_mode = fusion_gen.qwen4_int8_attn_gate_mul_rot_f32_metal_math_mode,
+            },
+            dev,
+            cache,
+            enc,
+            v,
+            spec,
+        ),
     };
 }
 
@@ -368,6 +383,7 @@ pub const StridedAttnGateQuantSpec = struct {
     q_proj: qs.Tensor,
     q_out: qs.Tensor,
     s_out: qs.Tensor,
+    /// Scale floor; default `1e-20` matches v1 constant `1e-20f` (non-default values leave v1 parity).
     floor_s: f32 = 1e-20,
 };
 
@@ -567,6 +583,8 @@ pub fn encodeGdnNormGateRot(
             .msl_source = fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_msl,
             .math_mode = fusion_gen.qwen4_int8_gdn_norm_gate_rot_f16_metal_math_mode,
         }, dev, cache, enc, v, spec),
+        // Note: `ROT_T = f32` (`MLX_SERVE_QWEN4_XROT_F32=1`) is inactive in served configs and unsupported here.
+        .f32 => return error.InvalidDType,
     };
 }
 
@@ -578,6 +596,7 @@ pub const GdnNormGateQuantSpec = struct {
     s_out: qs.Tensor,
     z_off: u32 = 0,
     eps: f32 = 1e-6,
+    /// Scale floor; default `1e-20` matches v1 constant `1e-20f` (non-default values leave v1 parity).
     floor_s: f32 = 1e-20,
 };
 
@@ -773,6 +792,8 @@ pub fn encodeRmsNormRot(
             .msl_source = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_msl,
             .math_mode = fusion_gen.qwen4_int8_rms_norm_rot_f16_metal_math_mode,
         }, dev, cache, enc, v, spec),
+        // Note: `ROT_T = f32` (`MLX_SERVE_QWEN4_XROT_F32=1`) is inactive in served configs and unsupported here.
+        .f32 => return error.InvalidDType,
     };
 }
 

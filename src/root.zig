@@ -38,11 +38,11 @@ pub const oracles = struct {
     pub const lane_attn_f64 = @import("oracles/lane_attn_f64.zig");
 };
 
-test "turbonax v2: root exports all 116 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
+test "turbonax v2: root exports all 125 generated Metal 4.0 DAG shaders across all 5 kernel groups" {
     try std.testing.expectEqual(@as(usize, 34), nax_bf16.graphs.GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 39), nax_int8.graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 47), nax_int8.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 18), attn.graphs.GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 17), qwen4.graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 18), qwen4.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 8), ds41.graphs.GRAPHS.len);
 
     // Spot-check generated MSL bundles from every group and verify zero MLX references.
@@ -66,9 +66,15 @@ test "turbonax v2: root exports all 116 generated Metal 4.0 DAG shaders across a
         fusion_generated.nax_int8_moe_pair_tiles_metal_msl,
         fusion_generated.nax_int8_moe_det_i32_finalize_bf16_metal_msl,
         fusion_generated.nax_int8_moe_det_i32_finalize_shared_bf16_metal_msl,
+        fusion_generated.nax_int8_moe_det5_hash_build_metal_msl,
+        fusion_generated.nax_int8_moe_det5_finalize_bf16_metal_msl,
+        fusion_generated.nax_int8_moe_det5_finalize_shared_bf16_metal_msl,
         fusion_generated.nax_int8_moe_i8_b256f_scatter_det_i32_metal_msl,
         fusion_generated.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_msl,
         fusion_generated.nax_int8_moe_hint4m_g32_scatter_det_i32_metal_msl,
+        fusion_generated.nax_int8_moe_i8_b256f_scatter_det5_metal_msl,
+        fusion_generated.nax_int8_moe_hint4l_g16_scatter_det5_metal_msl,
+        fusion_generated.nax_int8_moe_hint4m_g32_scatter_det5_metal_msl,
         fusion_generated.qsa_score_decode_pooled_bf16_metal_msl,
         fusion_generated.nax_int8_gemm_mxfp4_bf16_metal_msl,
         fusion_generated.nax_prefill_bf16_dk128_wn1_metal_msl,

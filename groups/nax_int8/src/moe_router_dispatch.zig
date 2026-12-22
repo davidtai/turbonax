@@ -132,7 +132,11 @@ fn encodeDecodeRoot(
     spec: DecodeRouterSpec,
 ) DispatchError!DispatchResult {
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    // Exact match with TurboNAX v1 (`25b193e:src/w8a8/hint8_moe_fused.zig:7425`):
+    // `nsg = 16` when `k_dim <= 2048 and e_cnt < 128`, else `8`.
+    const nsg: u32 = if (v.dims.k_dim <= 2048 and v.dims.e_cnt < 128) 16 else 8;
+    const tg_threads: u32 = nsg * 32;
+    if (pso.max_tg_threads < tg_threads) return error.OccupancyFloorViolated;
     const p: MoeRouterParams = .{
         .m_rows = v.dims.m_rows,
         .k_dim = v.dims.k_dim,
@@ -140,7 +144,7 @@ fn encodeDecodeRoot(
         .topk = v.dims.topk,
     };
     const grid = [3]u32{ 1, v.dims.m_rows, 1 };
-    const tg = [3]u32{ 256, 1, 1 };
+    const tg = [3]u32{ tg_threads, 1, 1 };
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.w_r, comptime bufSlot(root, "w_r"));
@@ -183,6 +187,8 @@ pub fn encodeMoeRouterDecode(
 }
 
 // ── 2. Prefill INT8 NAX 1-Launch Fused MoE Router (`FUSED_MOE_MODE == 35`) ─
+// Replaces TurboNAX v1 `FUSED_MOE_MODE == 35` (`BM_T=32`, non-split-N single-TG-per-32-rows path;
+// distinct from v1's split-N `MODE 51/52` `TNX_ROUTER_NAX_SPLITN` path).
 
 pub const PrefillI8RouterSpec = struct {
     xq: qs.Tensor, // [M, K] int8

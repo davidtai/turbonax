@@ -47,10 +47,12 @@ struct MoeRouterBf16DecodeLoader {
         threadgroup float* red_r,
         threadgroup float* sg_part
     ) {
-        constexpr int NSG = 8;
-        constexpr int TG = NSG * 32;
         const int K = int(p.qs__op_k_dim);
         const int E = int(p.qs__op_e_cnt);
+        // Exact match with TurboNAX v1 (`25b193e:src/w8a8/hint8_moe_fused.zig:7425`):
+        // `nsg = (k_dim <= 2048 && e_cnt < 128) ? 16 : 8`.
+        const int NSG = (K <= 2048 && E < 128) ? 16 : 8;
+        const int TG = NSG * 32;
 
         const device bfloat* X = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
         const device bfloat* W_R = reinterpret_cast<const device bfloat*>(b.qs__op_w_r);
@@ -120,8 +122,13 @@ struct MoeRouterBf16DecodeLoader {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int e = int(tid); e < E; e += TG) {
                 float tot = 0.0f;
+                if (NSG == 16) {
 #pragma clang loop unroll(full)
-                for (int g = 0; g < NSG; ++g) tot += red_r[g * E + e];
+                    for (int g = 0; g < 16; ++g) tot += red_r[g * E + e];
+                } else {
+#pragma clang loop unroll(full)
+                    for (int g = 0; g < 8; ++g) tot += red_r[g * E + e];
+                }
                 rk[e] = float(bfloat(tot));
             }
         } else {
@@ -143,8 +150,13 @@ struct MoeRouterBf16DecodeLoader {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int lc = int(tid); lc < E; lc += TG) {
                 float tot = 0.0f;
+                if (NSG == 16) {
 #pragma clang loop unroll(full)
-                for (int g = 0; g < NSG; ++g) tot += red_r[g * E + lc];
+                    for (int g = 0; g < 16; ++g) tot += red_r[g * E + lc];
+                } else {
+#pragma clang loop unroll(full)
+                    for (int g = 0; g < 8; ++g) tot += red_r[g * E + lc];
+                }
                 rk[lc] = float(bfloat(tot));
             }
         }
@@ -508,8 +520,11 @@ struct MoePairTilesStore {
 
 namespace qs_cores {
 
-/// Composable 1-Launch Decode MoE Router + Shared Gate Core (`FUSED_MOE_MODE == 27`, NSG=8, TG=256, smem=13568B).
-/// Grid: `(1, M, 1)`, TG: `(256, 1, 1)`. Supports `E <= 256`, `K <= 2048`, `NK <= 32`.
+/// Composable 1-Launch Decode MoE Router + Shared Gate Core (`FUSED_MOE_MODE == 27`, smem=13568B).
+/// Exact match with TurboNAX v1 (`25b193e:src/w8a8/hint8_moe_fused.zig:7425`):
+///   - `K <= 2048 && E < 128`: `NSG=16`, `TG=(512, 1, 1)` (`red_r <= 16*127*4 = 8128B <= 8192B`)
+///   - `E >= 128`:             `NSG=8`,  `TG=(256, 1, 1)` (`red_r <= 8*256*4 = 8192B`)
+/// Grid: `(1, M, 1)`. Supports `E <= 256`, `K <= 2048`, `NK <= 32`.
 struct MoeRouterDecodeCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -523,10 +538,11 @@ struct MoeRouterDecodeCore {
         typedef typename ::qs_hooks::MoeRouterStoreUnwrap<typename Binding::store_t>::score_t ScoreStore;
         typedef typename ::qs_hooks::MoeRouterStoreUnwrap<typename Binding::store_t>::inds_t IndsStore;
 
-        constexpr int NSG = 8;
         const int M = int(p.qs__op_m_rows);
+        const int K = int(p.qs__op_k_dim);
         const int E = int(p.qs__op_e_cnt);
         const int NK = int(p.qs__op_topk);
+        const int NSG = (K <= 2048 && E < 128) ? 16 : 8;
         const int m = int(qs_tgid3.y);
         if (m >= M || E <= 0 || E > 256 || NK <= 0 || NK > 32) return;
 
@@ -536,17 +552,22 @@ struct MoeRouterDecodeCore {
 
         threadgroup bfloat* x_tg = reinterpret_cast<threadgroup bfloat*>(smem); // 4096B (K<=2048)
         threadgroup float* rk = reinterpret_cast<threadgroup float*>(smem + 4096u); // 1024B (E<=256)
-        threadgroup float* red_r = reinterpret_cast<threadgroup float*>(smem + 5120u); // 8192B (8*256*4)
-        threadgroup float* sg_part = reinterpret_cast<threadgroup float*>(smem + 13312u); // 32B
-        threadgroup uint* sel = reinterpret_cast<threadgroup uint*>(smem + 13344u); // 128B
+        threadgroup float* red_r = reinterpret_cast<threadgroup float*>(smem + 5120u); // 8192B (8*256*4 or 16*128*4)
+        threadgroup float* sg_part = reinterpret_cast<threadgroup float*>(smem + 13312u); // 64B (up to 16 SGs)
+        threadgroup uint* sel = reinterpret_cast<threadgroup uint*>(smem + 13376u); // 128B (total 13504B <= 13568B)
 
         Loader::compute_logits_and_sg(b, p, m, sgid, lane, tid, x_tg, rk, red_r, sg_part);
 
         if (tid < 32u) {
             if (lane == 0u) {
                 float gt = 0.0f;
+                if (NSG == 16) {
 #pragma clang loop unroll(full)
-                for (int g = 0; g < NSG; ++g) gt += sg_part[g];
+                    for (int g = 0; g < 16; ++g) gt += sg_part[g];
+                } else {
+#pragma clang loop unroll(full)
+                    for (int g = 0; g < 8; ++g) gt += sg_part[g];
+                }
                 ScoreStore::write_sg(b, m, gt);
             }
 
