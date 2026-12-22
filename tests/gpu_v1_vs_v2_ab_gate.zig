@@ -2511,6 +2511,349 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
 }
 
 // ============================================================================
+// TEST 1b: Identical-Rows Row-Position Invariance (M=1..32) across HcMix & NAX Cores
+// ============================================================================
+// Replicates one realistic layer-scale input row identically across all M rows
+// (sweeping M = 1..32, crossing 8-row and 16-row NAX tile boundaries) and asserts
+// 0 bit mismatches between every output row r in 1..M-1 and row 0.
+
+fn replicateRowU16(dst: []u16, row0: []const u16, m: usize) void {
+    const stride = row0.len;
+    for (0..m) |r| @memcpy(dst[r * stride .. (r + 1) * stride], row0);
+}
+
+fn replicateRowI8(dst: []i8, row0: []const i8, m: usize) void {
+    const stride = row0.len;
+    for (0..m) |r| @memcpy(dst[r * stride .. (r + 1) * stride], row0);
+}
+
+fn replicateRowF32(dst: []f32, row0: []const f32, m: usize) void {
+    const stride = row0.len;
+    for (0..m) |r| @memcpy(dst[r * stride .. (r + 1) * stride], row0);
+}
+
+fn countRowDriftU16(buf: []const u16, m: usize, cols: usize) usize {
+    var bad: usize = 0;
+    const r0 = buf[0..cols];
+    for (1..m) |r| {
+        const rr = buf[r * cols .. (r + 1) * cols];
+        for (r0, rr) |a, b| {
+            if (a != b) bad += 1;
+        }
+    }
+    return bad;
+}
+
+fn countRowDriftU32(buf: []const u32, m: usize, cols: usize) usize {
+    var bad: usize = 0;
+    const r0 = buf[0..cols];
+    for (1..m) |r| {
+        const rr = buf[r * cols .. (r + 1) * cols];
+        for (r0, rr) |a, b| {
+            if (a != b) bad += 1;
+        }
+    }
+    return bad;
+}
+
+fn countRowDriftI32(buf: []const i32, m: usize, cols: usize) usize {
+    var bad: usize = 0;
+    const r0 = buf[0..cols];
+    for (1..m) |r| {
+        const rr = buf[r * cols .. (r + 1) * cols];
+        for (r0, rr) |a, b| {
+            if (a != b) bad += 1;
+        }
+    }
+    return bad;
+}
+
+test "v2 row-position invariance: identical rows in -> identical rows out (M=1..32) across HcMix and NAX cores" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qwen4 HcMixCore (HC=4, D=2048): EVERY M in 1..32 with heavy-tailed layer-2 scale inputs!
+    {
+        const HC: u32 = 4;
+        const D: u32 = 2048;
+        const EPS: f32 = 1e-6;
+        var h0: [HC * D]u16 = undefined;
+        var br0: [D]u16 = undefined;
+        var inj0: [HC]u16 = undefined;
+        var mix0: [HC]f32 = undefined;
+        fillRandomBf16(&h0, 0x2026_0101, 2.5);
+        // Inject realistic layer-2 outlier channels (small + large magnitudes -> stresses BF16 rounding boundary)
+        h0[17] = qs.f32ToBf16(18.75);
+        h0[D + 17] = qs.f32ToBf16(-11.25);
+        h0[2 * D + 17] = qs.f32ToBf16(0.00390625);
+        fillRandomBf16(&br0, 0x2026_0102, 1.8);
+        fillRandomBf16(&inj0, 0x2026_0103, 0.75);
+        fillRandomF32(&mix0, 0x2026_0104, 0.6);
+
+        var total_h_bad: usize = 0;
+        var total_m_bad: usize = 0;
+        for (1..33) |m_usize| {
+            const M: u32 = @intCast(m_usize);
+            try arena.reset();
+            const h_in = try arena.allocTensor(&.{ @intCast(M), HC, D }, .bfloat16);
+            const branch_out = try arena.allocTensor(&.{ @intCast(M), D }, .bfloat16);
+            const inj_w = try arena.allocTensor(&.{ @intCast(M), HC }, .bfloat16);
+            const mix_w = try arena.allocTensor(&.{ @intCast(M), HC }, .float32);
+            const norm_w = try arena.allocTensor(&.{ HC, D }, .bfloat16);
+            const h_next = try arena.allocTensor(&.{ @intCast(M), HC, D }, .bfloat16);
+            const mixed = try arena.allocTensor(&.{ @intCast(M), D }, .bfloat16);
+
+            replicateRowU16(h_in.hostSlice(u16).?, &h0, M);
+            replicateRowU16(branch_out.hostSlice(u16).?, &br0, M);
+            replicateRowU16(inj_w.hostSlice(u16).?, &inj0, M);
+            replicateRowF32(mix_w.hostSlice(f32).?, &mix0, M);
+            fillRandomBf16(norm_w.hostSlice(u16).?, 0x2026_0105, 1.2);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qwen4.shared.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{
+                .h_in = h_in,
+                .branch_out = branch_out,
+                .inj_w = inj_w,
+                .mix_w = mix_w,
+                .norm_w = norm_w,
+                .h_next = h_next,
+                .mixed_out = mixed,
+                .eps = EPS,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            total_h_bad += countRowDriftU16(h_next.hostSlice(u16).?, M, HC * D);
+            total_m_bad += countRowDriftU16(mixed.hostSlice(u16).?, M, D);
+        }
+        std.debug.print("[v2 row-pos M=1..32] qwen4 HcMixCore (HC=4, D=2048): h_next_drift={d} mixed_drift={d}\n", .{ total_h_bad, total_m_bad });
+        try std.testing.expectEqual(@as(usize, 0), total_h_bad);
+        try std.testing.expectEqual(@as(usize, 0), total_m_bad);
+    }
+
+    // 2. nax_bf16 dense NT & narrow BM16 across M = 1..32 (crossing 8/16/24/32 tile boundaries)
+    {
+        const N: u32 = 256;
+        const K: u32 = 256;
+        var x0: [K]u16 = undefined;
+        fillRandomBf16(&x0, 0x2026_0201, 1.4);
+        x0[5] = qs.f32ToBf16(12.5);
+        x0[131] = qs.f32ToBf16(-9.75);
+
+        var dense_bad: usize = 0;
+        var narrow_bad: usize = 0;
+        for (1..33) |m_usize| {
+            const M: u32 = @intCast(m_usize);
+            try arena.reset();
+            const x = try arena.allocTensor(&.{ @intCast(M), K }, .bfloat16);
+            const w = try arena.allocTensor(&.{ N, K }, .bfloat16);
+            const yd = try arena.allocTensor(&.{ @intCast(M), N }, .bfloat16);
+            const yn = try arena.allocTensor(&.{ @intCast(M), N }, .bfloat16);
+            replicateRowU16(x.hostSlice(u16).?, &x0, M);
+            fillRandomBf16(w.hostSlice(u16).?, 0x2026_0202, 0.5);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try bf16.dispatch.encodeForCore(.dense_bm64, ctx.dev, &ctx.pipelines, &enc, x, .{ .dense_bf16_nt = .{ .weight = w } }, .none, yd);
+            _ = try bf16.dispatch.encodeForCore(.narrow_bm16, ctx.dev, &ctx.pipelines, &enc, x, .{ .dense_bf16_nt = .{ .weight = w } }, .none, yn);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            dense_bad += countRowDriftU16(yd.hostSlice(u16).?, M, N);
+            narrow_bad += countRowDriftU16(yn.hostSlice(u16).?, M, N);
+        }
+        std.debug.print("[v2 row-pos M=1..32] nax_bf16 dense_bm64={d} narrow_bm16={d}\n", .{ dense_bad, narrow_bad });
+        try std.testing.expectEqual(@as(usize, 0), dense_bad);
+        try std.testing.expectEqual(@as(usize, 0), narrow_bad);
+    }
+
+    // 3. nax_int8 dense I8 B256F, narrow m16_bn64, MoeRouterPrefillI8Core, Fwht256BlockCore (EPI=9),
+    //    and NaxInt8MoeCore + DET_I32=2 across M = 1..32
+    {
+        const N: u32 = 256;
+        const K: u32 = 256;
+        const NB: u32 = 1;
+        var xq0: [K]i8 = undefined;
+        fillRandomI8(&xq0, 0x2026_0301);
+        const xs0: f32 = 0.037;
+
+        var i8_dense_bad: usize = 0;
+        var i8_narrow_bad: usize = 0;
+        var moe_det_bad: usize = 0;
+        for (1..33) |m_usize| {
+            const M: u32 = @intCast(m_usize);
+            try arena.reset();
+            const x_q = try arena.allocTensor(&.{ @intCast(M), K }, .int8);
+            const x_s = try arena.allocTensor(&.{ NB, @intCast(M) }, .float32);
+            const w_q = try arena.allocTensor(&.{ N, K }, .int8);
+            const w_s = try arena.allocTensor(&.{ NB, N }, .float32);
+            const yd = try arena.allocTensor(&.{ @intCast(M), N }, .bfloat16);
+            const yn = try arena.allocTensor(&.{ @intCast(M), N }, .bfloat16);
+
+            replicateRowI8(x_q.hostSlice(i8).?, &xq0, M);
+            @memset(x_s.hostSlice(f32).?, xs0);
+            fillRandomI8(w_q.hostSlice(i8).?, 0x2026_0302);
+            fillRandomPosF32(w_s.hostSlice(f32).?, 0x2026_0303, 0.01, 0.04);
+
+            // MoE DET_I32=2 with E=2 identical routing for all M rows
+            const E: u32 = 2;
+            const TA: u32 = M * E;
+            const mw_q = try arena.allocTensor(&.{ @intCast(E * N), K }, .int8);
+            const mw_s = try arena.allocTensor(&.{ NB, @intCast(E * N) }, .float32);
+            const offs = try arena.allocTensor(&.{@intCast(E + 1)}, .uint32);
+            const toks = try arena.allocTensor(&.{@intCast(TA)}, .uint32);
+            const rws = try arena.allocTensor(&.{@intCast(TA)}, .float32);
+            const y_acc = try arena.allocTensor(&.{ @intCast(M), N }, .int32);
+            const y_hi = try arena.allocTensor(&.{ @intCast(M), N }, .int32);
+            const y_ovf = try arena.allocTensor(&.{1}, .uint32);
+            const y_row_ovf = try arena.allocTensor(&.{@intCast((M + 31) / 32)}, .uint32);
+
+            fillRandomI8(mw_q.hostSlice(i8).?, 0x2026_0304);
+            fillRandomPosF32(mw_s.hostSlice(f32).?, 0x2026_0305, 0.01, 0.04);
+            offs.hostSlice(u32).?[0] = 0;
+            offs.hostSlice(u32).?[1] = M;
+            offs.hostSlice(u32).?[2] = 2 * M;
+            for (0..M) |r| {
+                toks.hostSlice(u32).?[r] = @intCast(r);
+                toks.hostSlice(u32).?[M + r] = @intCast(r);
+                rws.hostSlice(f32).?[r] = 0.625;
+                rws.hostSlice(f32).?[M + r] = 0.375;
+            }
+            @memset(y_acc.hostSlice(i32).?, 0);
+            @memset(y_hi.hostSlice(i32).?, 0);
+            @memset(y_ovf.hostSlice(u32).?, 0);
+            @memset(y_row_ovf.hostSlice(u32).?, 0);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try int8.dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = x_q, .x_scales = x_s }, .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } }, .none, yd);
+            _ = try int8.dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .narrow_m16_bn64, .{ .x_q = x_q, .x_scales = x_s }, .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } }, .none, yn);
+            _ = try int8.dispatch.encodeMoe(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                .{ .expert_offsets = offs, .token_indices = toks },
+                .{ .x_q = x_q, .x_scales = x_s },
+                .{ .i8_b256f = .{ .w_q = mw_q, .w_s = mw_s } },
+                .{ .det_i32_scatter = .{
+                    .scatter_indices = toks,
+                    .route_weights = rws,
+                    .y_hi = y_hi,
+                    .y_ovf = y_ovf,
+                    .y_row_ovf = y_row_ovf,
+                } },
+                y_acc,
+                (M + 31) / 32,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            i8_dense_bad += countRowDriftU16(yd.hostSlice(u16).?, M, N);
+            i8_narrow_bad += countRowDriftU16(yn.hostSlice(u16).?, M, N);
+            moe_det_bad += countRowDriftI32(y_acc.hostSlice(i32).?, M, N);
+        }
+        std.debug.print("[v2 row-pos M=1..32] nax_int8 dense_bm64={d} narrow_m16_bn64={d} moe_det_i32={d}\n", .{
+            i8_dense_bad, i8_narrow_bad, moe_det_bad,
+        });
+        try std.testing.expectEqual(@as(usize, 0), i8_dense_bad);
+        try std.testing.expectEqual(@as(usize, 0), i8_narrow_bad);
+        try std.testing.expectEqual(@as(usize, 0), moe_det_bad);
+    }
+
+    // 4. nax_int8 MoeRouterPrefillI8Core (MODE 35, M=1..32) + MoeRouterDecodeCore (MODE 27, M=1..16)
+    {
+        const K: u32 = 2048;
+        const E: u32 = 256;
+        const TOPK: u32 = 8;
+        const NB: u32 = K / 256;
+        var xq0: [K]i8 = undefined;
+        var xb0: [K]u16 = undefined;
+        fillRandomI8(&xq0, 0x2026_0401);
+        fillRandomBf16(&xb0, 0x2026_0402, 0.7);
+        var router_prefill_bad: usize = 0;
+        var router_decode_bad: usize = 0;
+
+        for (1..33) |m_usize| {
+            const M: u32 = @intCast(m_usize);
+            try arena.reset();
+            const x_q = try arena.allocTensor(&.{ @intCast(M), K }, .int8);
+            const x_s = try arena.allocTensor(&.{ NB, @intCast(M) }, .float32);
+            const w_q = try arena.allocTensor(&.{ E, K }, .int8);
+            const w_s = try arena.allocTensor(&.{ NB, E }, .float32);
+            const w_sg_f32 = try arena.allocTensor(&.{K}, .float32);
+            const inds = try arena.allocTensor(&.{@intCast(M * TOPK)}, .uint32);
+            const scores = try arena.allocTensor(&.{@intCast(M * TOPK)}, .bfloat16);
+            const sg_out = try arena.allocTensor(&.{@intCast(M)}, .bfloat16);
+
+            replicateRowI8(x_q.hostSlice(i8).?, &xq0, M);
+            @memset(x_s.hostSlice(f32).?, 0.025);
+            fillRandomI8(w_q.hostSlice(i8).?, 0x2026_0403);
+            fillRandomPosF32(w_s.hostSlice(f32).?, 0x2026_0404, 0.005, 0.02);
+            fillRandomF32(w_sg_f32.hostSlice(f32).?, 0x2026_0405, 0.5);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try int8.moe_router.encodeMoeRouterPrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .xq = x_q,
+                .xs = x_s,
+                .wr_q = w_q,
+                .wr_s = w_s,
+                .wsg_rot = w_sg_f32,
+                .inds = inds,
+                .scores = scores,
+                .sg_logit = sg_out,
+                .topk = TOPK,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            router_prefill_bad += countRowDriftU32(inds.hostSlice(u32).?, M, TOPK);
+            router_prefill_bad += countRowDriftU16(scores.hostSlice(u16).?, M, TOPK);
+            router_prefill_bad += countRowDriftU16(sg_out.hostSlice(u16).?, M, 1);
+
+            if (M <= 16) {
+                const x_bf = try arena.allocTensor(&.{ @intCast(M), K }, .bfloat16);
+                const w_bf = try arena.allocTensor(&.{ K, E }, .bfloat16);
+                const w_sg_bf = try arena.allocTensor(&.{K}, .bfloat16);
+                const inds_d = try arena.allocTensor(&.{@intCast(M * TOPK)}, .uint32);
+                const scores_d = try arena.allocTensor(&.{@intCast(M * TOPK)}, .bfloat16);
+                const sg_d = try arena.allocTensor(&.{@intCast(M)}, .bfloat16);
+                replicateRowU16(x_bf.hostSlice(u16).?, &xb0, M);
+                fillRandomBf16(w_bf.hostSlice(u16).?, 0x2026_0406, 0.35);
+                fillRandomBf16(w_sg_bf.hostSlice(u16).?, 0x2026_0407, 0.5);
+
+                var cb2 = try ctx.beginCommandBuffer(true);
+                var enc2 = try cb2.beginCompute();
+                _ = try int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc2, .{
+                    .x_in = x_bf,
+                    .w_r = w_bf,
+                    .w_sg = w_sg_bf,
+                    .inds = inds_d,
+                    .scores = scores_d,
+                    .sg_logit = sg_d,
+                    .topk = TOPK,
+                });
+                enc2.end();
+                _ = try cb2.commitAndWait();
+
+                router_decode_bad += countRowDriftU32(inds_d.hostSlice(u32).?, M, TOPK);
+                router_decode_bad += countRowDriftU16(scores_d.hostSlice(u16).?, M, TOPK);
+                router_decode_bad += countRowDriftU16(sg_d.hostSlice(u16).?, M, 1);
+            }
+        }
+        std.debug.print("[v2 row-pos M=1..32] moe_router_prefill_i8={d} moe_router_decode(M=1..16)={d}\n", .{
+            router_prefill_bad, router_decode_bad,
+        });
+        try std.testing.expectEqual(@as(usize, 0), router_prefill_bad);
+        try std.testing.expectEqual(@as(usize, 0), router_decode_bad);
+    }
+}
+
+// ============================================================================
 // TEST 2: v2-vs-v1 Paired Interleaved A/B/B/A Fail-Closed No-Regression Gate
 // ============================================================================
 
@@ -2521,21 +2864,35 @@ const GateRow = struct {
     ratio: f64,
     mismatches: usize,
     min_ratio: f64,
+    calls: usize = ABBA_SAMPLES_PER_ARM,
 };
 
 fn printSummaryTable(title: []const u8, rows: []const GateRow) void {
     std.debug.print("\n=== {s} ===\n", .{title});
-    std.debug.print("{s:<44} | {s:>9} | {s:>9} | {s:>13} | {s:>8} | {s}\n", .{
-        "pair", "v1 (us)", "v2 (us)", "ratio (v1/v2)", "parity", "status",
+    std.debug.print("{s:<44} | {s:>9} | {s:>9} | {s:>13} | {s:>10} | {s:>5} | {s}\n", .{
+        "pair", "v1 (us)", "v2 (us)", "ratio (v1/v2)", "mismatches", "calls", "status",
     });
-    std.debug.print("---------------------------------------------+-----------+-----------+---------------+----------+--------\n", .{});
+    std.debug.print("---------------------------------------------+-----------+-----------+---------------+------------+-------+--------\n", .{});
+    var under_99: usize = 0;
     for (rows) |r| {
         const pass = (r.mismatches == 0) and (r.ratio >= r.min_ratio);
-        const parity_str: []const u8 = if (r.mismatches == 0) "0-ULP" else "FAIL";
         const status_str: []const u8 = if (pass) "PASS" else "FAIL";
-        std.debug.print("{s:<44} | {d:9.1} | {d:9.1} | {d:12.2}x | {s:>8} | {s}\n", .{
-            r.name, r.v1_us, r.v2_us, r.ratio, parity_str, status_str,
+        if (r.min_ratio > 0.0 and r.ratio < 0.99) under_99 += 1;
+        std.debug.print("{s:<44} | {d:9.1} | {d:9.1} | {d:12.2}x | {d:10} | {d:5} | {s}\n", .{
+            r.name, r.v1_us, r.v2_us, r.ratio, r.mismatches, r.calls, status_str,
         });
+    }
+    if (under_99 > 0) {
+        std.debug.print("\n--- Kernels under 0.99x ({d}) ---\n", .{under_99});
+        for (rows) |r| {
+            if (r.min_ratio > 0.0 and r.ratio < 0.99) {
+                std.debug.print("  UNDER_0.99: {s} ratio={d:.3}x (v1={d:.1}us v2={d:.1}us mismatches={d} calls={d})\n", .{
+                    r.name, r.ratio, r.v1_us, r.v2_us, r.mismatches, r.calls,
+                });
+            }
+        }
+    } else {
+        std.debug.print("\n--- Kernels under 0.99x: NONE (0) ---\n", .{});
     }
     std.debug.print("\n", .{});
 }
