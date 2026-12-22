@@ -26,6 +26,8 @@ const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
+const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
+const v1_sign_lut = @import("v1_sign_lut");
 
 const SENTINEL_V1: u16 = 0x5A5A;
 const SENTINEL_V2: u16 = 0xA5A5;
@@ -230,6 +232,108 @@ fn compileVerbatimV1ViaCustomKernel(
     return .{ .gen = gen, .pso = pso };
 }
 
+/// Compiles verbatim v1 `hint8_moe_swiglu_rot` / `hint8_moe_swiglu_rot_dep` through
+/// `qs.custom_kernel.generateSource` over `src/w8a8/hint8_moe_fused.metal` +
+/// `row.swiglu_rot.?.v1_defines ++ SIGN_LUT_HEADER`, asserting `gen.fn_name_z == row.pipeline`.
+fn compileVerbatimV1SwigluRotViaCustomKernel(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    row: table.DispatchRow,
+    y1: qs.Tensor,
+    dep_opt: ?qs.Tensor,
+    act_rot: qs.Tensor,
+) !V1CompiledRow {
+    const sr = row.swiglu_rot orelse return error.MissingSwigluRotSpec;
+    const in_dt = try parseDType(sr.in_t);
+    const ot_dt = try parseDType(sr.ot);
+
+    const hdr_full = try std.fmt.allocPrint(allocator, "{s}{s}", .{ sr.v1_defines, v1_sign_lut.SIGN_LUT_HEADER });
+    defer allocator.free(hdr_full);
+
+    const in_names_1 = [_][]const u8{"Y1"};
+    const in_names_2 = [_][]const u8{ "Y1", "DEP" };
+    const out_names = [_][]const u8{"ACT_ROT"};
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = row.base_name,
+        .input_names = if (sr.has_dep) &in_names_2 else &in_names_1,
+        .output_names = &out_names,
+        .source = v1_hint8_moe_fused_src,
+        .header = hdr_full,
+        .atomic_outputs = false,
+        .math_mode = toQsMathMode(row.math_mode),
+    };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "IN_T", .value = .{ .dtype = in_dt } },
+        .{ .name = "OT", .value = .{ .dtype = ot_dt } },
+        .{ .name = "INTER", .value = .{ .int = @intCast(sr.inter) } },
+    };
+    var inputs_buf: [2]qs.Tensor = undefined;
+    const inputs: []const qs.Tensor = if (sr.has_dep) blk: {
+        inputs_buf = .{ y1, dep_opt orelse return error.MissingDepTensor };
+        break :blk inputs_buf[0..2];
+    } else blk: {
+        inputs_buf[0] = y1;
+        break :blk inputs_buf[0..1];
+    };
+    const outputs = [_]qs.Tensor{act_rot};
+
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
+    errdefer gen.deinit(allocator);
+
+    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn runOneTimedSwigluRotUs(
+    ctx: *qs.Context,
+    comptime is_v2: bool,
+    v1: *const V1CompiledRow,
+    y1: qs.Tensor,
+    dep_opt: ?qs.Tensor,
+    act_rot: qs.Tensor,
+    v1_grid_threads: [3]u32,
+    v1_tg_threads: [3]u32,
+) !f64 {
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    if (is_v2) {
+        _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{
+            .y1 = y1,
+            .act_rot = act_rot,
+        });
+    } else {
+        var inputs_buf: [2]qs.Tensor = undefined;
+        const inputs: []const qs.Tensor = if (dep_opt) |d| blk: {
+            inputs_buf = .{ y1, d };
+            break :blk inputs_buf[0..2];
+        } else blk: {
+            inputs_buf[0] = y1;
+            break :blk inputs_buf[0..1];
+        };
+        const outputs = [_]qs.Tensor{act_rot};
+        try qs.custom_kernel.dispatchPsoRw(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            v1.pso,
+            v1.gen.shape_infos,
+            inputs,
+            &outputs,
+            v1_grid_threads,
+            v1_tg_threads,
+            null,
+        );
+    }
+    enc.end();
+    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+}
+
 fn allocGuardedBf16Output(
     arena: *qs.Arena,
     m_i: i32,
@@ -316,6 +420,8 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     var covered_rows: usize = 0;
     var gemv_rows: usize = 0;
     var covered_gemv_rows: usize = 0;
+    var swrot_rows: usize = 0;
+    var covered_swrot_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -340,6 +446,18 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
                 try std.testing.expectEqualStrings("bfloat16", g.xt);
                 try std.testing.expectEqualStrings("bfloat16", g.ty);
             }
+        } else if (row.family == .moe_swiglu_rot) {
+            swrot_rows += 1;
+            const sr = row.swiglu_rot orelse return error.MissingSwigluRotSpec;
+            try std.testing.expectEqualStrings("src/w8a8/hint8_moe_fused.metal", sr.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
+            try std.testing.expect(row.shapes.len > 0);
+            if (row.v2_graph != null) {
+                covered_swrot_rows += 1;
+                try std.testing.expectEqual(@as(u32, 512), sr.inter);
+                try std.testing.expectEqualStrings("bfloat16", sr.in_t);
+                try std.testing.expectEqualStrings("bfloat16", sr.ot);
+            }
         }
     }
 
@@ -348,44 +466,62 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
     try std.testing.expectEqual(@as(usize, 25), gemv_rows);
     try std.testing.expectEqual(@as(usize, 12), covered_gemv_rows);
-    try std.testing.expectEqual(covered_rows, covered_gemv_rows);
+    try std.testing.expectEqual(@as(usize, 2), swrot_rows);
+    try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
+    try std.testing.expectEqual(covered_rows, covered_gemv_rows + covered_swrot_rows);
 }
 
-test "host: GEMV_CONTRACT accepts every covered row and refuses every uncovered hint8_gemv row in table.ROWS" {
+test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and refuse every uncovered row in table.ROWS" {
     const dispatch = nax_int8.dispatch;
+    const swrot = nax_int8.swiglu_rot;
     var covered_shapes: usize = 0;
     var refused_shapes: usize = 0;
 
     for (table.ROWS) |row| {
-        if (row.family != .hint8_gemv) continue;
-        const g = row.gemv orelse return error.MissingGemvSpec;
-        const xt_dt = try parseDType(g.xt);
-        const ty_dt = try parseDType(g.ty);
+        if (row.family == .hint8_gemv) {
+            const g = row.gemv orelse return error.MissingGemvSpec;
+            const xt_dt = try parseDType(g.xt);
+            const ty_dt = try parseDType(g.ty);
 
-        for (row.shapes) |sh| {
-            const nb: usize = @intCast(sh.k_dim / g.b_blk);
-            const facts: qs.op_contract.Facts(dispatch.GemvArg) = .init(.{
-                .x_in = dispatch.makeFakeFacts(&.{ g.bm, sh.k_dim }, xt_dt, 1),
-                .w_q = dispatch.makeFakeFacts(&.{ sh.n_dim, sh.k_dim }, .int8, 2),
-                .w_s = dispatch.makeFakeFacts(&.{ nb, sh.n_dim }, .float32, 3),
-                .y_out = dispatch.makeFakeFacts(&.{ g.bm, sh.n_dim }, ty_dt, 4),
-            });
-            if (row.v2_graph != null) {
-                const v = try qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {});
-                try std.testing.expectEqual(g.bm, v.dims.m);
-                try std.testing.expectEqual(sh.n_dim, v.dims.n);
-                try std.testing.expectEqual(sh.k_dim, v.dims.k);
+            for (row.shapes) |sh| {
+                const nb: usize = @intCast(sh.k_dim / g.b_blk);
+                const facts: qs.op_contract.Facts(dispatch.GemvArg) = .init(.{
+                    .x_in = dispatch.makeFakeFacts(&.{ g.bm, sh.k_dim }, xt_dt, 1),
+                    .w_q = dispatch.makeFakeFacts(&.{ sh.n_dim, sh.k_dim }, .int8, 2),
+                    .w_s = dispatch.makeFakeFacts(&.{ nb, sh.n_dim }, .float32, 3),
+                    .y_out = dispatch.makeFakeFacts(&.{ g.bm, sh.n_dim }, ty_dt, 4),
+                });
+                if (row.v2_graph != null) {
+                    const v = try qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {});
+                    try std.testing.expectEqual(g.bm, v.dims.m);
+                    try std.testing.expectEqual(sh.n_dim, v.dims.n);
+                    try std.testing.expectEqual(sh.k_dim, v.dims.k);
+                    covered_shapes += 1;
+                } else {
+                    const expected_err = if (xt_dt != .bfloat16 or ty_dt != .bfloat16)
+                        error.InvalidDType
+                    else
+                        error.InvalidShape;
+                    try std.testing.expectError(
+                        expected_err,
+                        qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {}),
+                    );
+                    refused_shapes += 1;
+                }
+            }
+        } else if (row.family == .moe_swiglu_rot) {
+            const sr = row.swiglu_rot orelse return error.MissingSwigluRotSpec;
+            const in_dt = try parseDType(sr.in_t);
+            const ot_dt = try parseDType(sr.ot);
+            for (row.shapes) |sh| {
+                const facts: qs.op_contract.Facts(swrot.SwigluRotArg) = .init(.{
+                    .y1 = dispatch.makeFakeFacts(&.{ sh.n_dim, sh.k_dim * 2 }, in_dt, 1),
+                    .act_rot = dispatch.makeFakeFacts(&.{ sh.n_dim, sh.k_dim }, ot_dt, 2),
+                });
+                const v = try qs.op_contract.validate(&swrot.SWIGLU_ROT_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(sh.n_dim, v.dims.m_rows);
+                try std.testing.expectEqual(sh.k_dim, v.dims.inter);
                 covered_shapes += 1;
-            } else {
-                const expected_err = if (xt_dt != .bfloat16 or ty_dt != .bfloat16)
-                    error.InvalidDType
-                else
-                    error.InvalidShape;
-                try std.testing.expectError(
-                    expected_err,
-                    qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {}),
-                );
-                refused_shapes += 1;
             }
         }
     }
@@ -437,11 +573,141 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         covered_rows += 1;
         if (row.family == .hint8_gemv) covered_gemv_rows += 1;
 
-        const g = row.gemv orelse return error.MissingGemvSpec;
-
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
         var row_weight_sum: f64 = 0.0;
+
+        if (row.family == .moe_swiglu_rot) {
+            const sr = row.swiglu_rot orelse return error.MissingSwigluRotSpec;
+            for (row.shapes) |shape| {
+                const m_rows = shape.n_dim;
+                const inter = shape.k_dim;
+                const v2_expected_grid: [3]u32 = .{ inter / 256, m_rows, 1 };
+                const v2_expected_tg: [3]u32 = .{ 32, 1, 1 };
+                try std.testing.expectEqual(shape.tg[0], v2_expected_tg[0]);
+
+                const shape_weight: f64 = @floatFromInt(shape.count);
+                try arena.reset();
+                const m_i: i32 = @intCast(m_rows);
+                const inter_i: i32 = @intCast(inter);
+
+                const y1 = try arena.allocTensor(&.{ m_i, inter_i * 2 }, .bfloat16);
+                const dep_opt: ?qs.Tensor = if (sr.has_dep) blk: {
+                    const d = try arena.allocTensor(&.{1}, .uint32);
+                    d.hostSlice(u32).?[0] = 0;
+                    break :blk d;
+                } else null;
+                const out1 = try allocGuardedBf16Output(&arena, m_i, inter_i, SENTINEL_V1);
+                const out2 = try allocGuardedBf16Output(&arena, m_i, inter_i, SENTINEL_V2);
+
+                fillDeterministicBf16(y1.hostSlice(u16).?, @as(u64, row.record_line) * 3001 + m_rows * 17 + inter);
+
+                var v1 = try compileVerbatimV1SwigluRotViaCustomKernel(allocator, &ctx, row, y1, dep_opt, out1.view);
+                defer v1.deinit(allocator);
+
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    var in_buf: [2]qs.Tensor = undefined;
+                    const inputs: []const qs.Tensor = if (dep_opt) |d| blk: {
+                        in_buf = .{ y1, d };
+                        break :blk in_buf[0..2];
+                    } else blk: {
+                        in_buf[0] = y1;
+                        break :blk in_buf[0..1];
+                    };
+                    const outputs = [_]qs.Tensor{out1.view};
+                    try qs.custom_kernel.dispatchPsoRw(
+                        ctx.dev,
+                        &ctx.pipelines,
+                        &enc,
+                        v1.pso,
+                        v1.gen.shape_infos,
+                        inputs,
+                        &outputs,
+                        shape.grid,
+                        shape.tg,
+                        null,
+                    );
+                    const res = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y1 = y1,
+                        .act_rot = out2.view,
+                    });
+                    try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                    try std.testing.expectEqual(v2_expected_grid, res.grid);
+                    try std.testing.expectEqual(v2_expected_tg, res.tg);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                const out_elems = @as(usize, m_rows) * @as(usize, inter);
+                const out_v1 = out1.view.hostSlice(u16).?;
+                const out_v2 = out2.view.hostSlice(u16).?;
+                var mismatches: usize = 0;
+                for (out_v1, out_v2) |a, b| {
+                    if (a != b) mismatches += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 0), mismatches);
+                try assertGuardUntouched(out1.raw, out_elems, SENTINEL_V1);
+                try assertGuardUntouched(out2.raw, out_elems, SENTINEL_V2);
+
+                if (run_timing) {
+                    for (0..ABBA_WARMUP) |_| {
+                        _ = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
+                        _ = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
+                    }
+                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var si: usize = 0;
+                    for (0..ABBA_ROUNDS) |_| {
+                        for (0..ABBA_ITERS_PER_ROUND) |_| {
+                            s_v1[si] = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
+                            s_v2[si] = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
+                            s_v2[si + 1] = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
+                            s_v1[si + 1] = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
+                            si += 2;
+                        }
+                    }
+
+                    const v1_us: f64 = medianUs(&s_v1);
+                    const v2_us: f64 = medianUs(&s_v2);
+                    const ratio: f64 = v1_us / v2_us;
+
+                    row_weighted_v1 += v1_us * shape_weight;
+                    row_weighted_v2 += v2_us * shape_weight;
+                    row_weight_sum += shape_weight;
+
+                    std.debug.print(
+                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
+                        .{ row.record_line, row.base_name, 0, m_rows, inter, shape_weight, v1_us, v2_us, ratio, mismatches },
+                    );
+                } else {
+                    std.debug.print(
+                        "  [0-ULP] L{d:<4} {s:<26} M={d:<3} INTER={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
+                        .{ row.record_line, row.base_name, m_rows, inter, shape.count, out_v1.len },
+                    );
+                }
+            }
+
+            if (run_timing) {
+                const row_v1_avg = row_weighted_v1 / row_weight_sum;
+                const row_v2_avg = row_weighted_v2 / row_weight_sum;
+                const row_ratio = row_v1_avg / row_v2_avg;
+                overall_weighted_v1 += row_weighted_v1;
+                overall_weighted_v2 += row_weighted_v2;
+                overall_weight_sum += row_weight_sum;
+
+                const row_ok = (row_ratio >= 0.95);
+                if (!row_ok) failed_rows += 1;
+                std.debug.print(
+                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
+                );
+            }
+            continue;
+        }
+
+        const g = row.gemv orelse return error.MissingGemvSpec;
 
         for (row.shapes) |shape| {
             const n_dim = shape.n_dim;
@@ -732,6 +998,125 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 .{ m_dim, n_dim, k_dim, stats.worst_idx, ref_out[stats.worst_idx], w_v1, w_v2, stats.worst_err, stats.worst_bound, stats.worst_ratio * 100.0, if (gpu_mutant_killed) "yes" else "n/a" },
             );
         }
+    }
+
+    // Independent pure-Zig f64 oracle for `moe_swiglu_rot` (odd M=7, INTER=512):
+    // computes exact f64 SwiGLU -> SplitMix64 sign -> 256-pt FWHT * (1/16), verifies BOTH v1 and v2
+    // bit-exact + within derived IEEE-754 bound, and kills a real GPU zeroed-`up` mutant.
+    {
+        var sw_row_opt: ?table.DispatchRow = null;
+        for (table.ROWS) |r| {
+            if (r.family == .moe_swiglu_rot and r.v2_graph != null and !r.swiglu_rot.?.has_dep) {
+                sw_row_opt = r;
+                break;
+            }
+        }
+        const sw_row = sw_row_opt orelse return error.MissingSwigluRotRow;
+        const m_rows: u32 = 7;
+        const inter: u32 = 512;
+        try arena.reset();
+        const y1 = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(inter * 2) }, .bfloat16);
+        const out1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(inter), SENTINEL_V1);
+        const out2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(inter), SENTINEL_V2);
+        fillDeterministicBf16(y1.hostSlice(u16).?, 77701);
+
+        var v1 = try compileVerbatimV1SwigluRotViaCustomKernel(allocator, &ctx, sw_row, y1, null, out1.view);
+        defer v1.deinit(allocator);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const ins = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{out1.view};
+            try qs.custom_kernel.dispatchPsoRw(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                v1.pso,
+                v1.gen.shape_infos,
+                &ins,
+                &outs,
+                .{ (inter / 256) * 32, m_rows, 1 },
+                .{ 32, 1, 1 },
+                null,
+            );
+            const res = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{
+                .y1 = y1,
+                .act_rot = out2.view,
+            });
+            try std.testing.expectEqualStrings(sw_row.v2_graph.?, res.graph_name);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const out_elems = @as(usize, m_rows) * @as(usize, inter);
+        const v1_bits = out1.view.hostSlice(u16).?;
+        const v2_bits = out2.view.hostSlice(u16).?;
+        for (v1_bits, v2_bits) |b1, b2| try std.testing.expectEqual(b1, b2);
+        try assertGuardUntouched(out1.raw, out_elems, SENTINEL_V1);
+        try assertGuardUntouched(out2.raw, out_elems, SENTINEL_V2);
+
+        const ref_out = try allocator.alloc(f64, out_elems);
+        defer allocator.free(ref_out);
+        const abs_dot_out = try allocator.alloc(f64, out_elems);
+        defer allocator.free(abs_dot_out);
+        const y1_bits = y1.hostSlice(u16).?;
+        for (0..m_rows) |mi| {
+            for (0..(inter / 256)) |blk_i| {
+                var buf: [256]f64 = undefined;
+                var blk_l1: f64 = 0.0;
+                const k_base = blk_i * 256;
+                for (0..256) |kk| {
+                    const g_val: f64 = @floatCast(bf16BitsToF32(y1_bits[mi * (2 * inter) + k_base + kk]));
+                    const u_val: f64 = @floatCast(bf16BitsToF32(y1_bits[mi * (2 * inter) + inter + k_base + kk]));
+                    const sw: f64 = (g_val / (1.0 + @exp(-g_val))) * u_val;
+                    const sgn: f64 = if (v1_sign_lut.splitmixSignBit(@intCast(k_base + kk)) == 0) 1.0 else -1.0;
+                    buf[kk] = sw * sgn;
+                    blk_l1 += @abs(sw);
+                }
+                var stride: usize = 1;
+                while (stride < 256) : (stride <<= 1) {
+                    var i: usize = 0;
+                    while (i < 256) : (i += stride * 2) {
+                        for (0..stride) |j| {
+                            const a = buf[i + j];
+                            const b = buf[i + j + stride];
+                            buf[i + j] = a + b;
+                            buf[i + j + stride] = a - b;
+                        }
+                    }
+                }
+                for (0..256) |kk| {
+                    const idx = mi * inter + k_base + kk;
+                    ref_out[idx] = buf[kk] * 0.0625;
+                    abs_dot_out[idx] = blk_l1 * 0.0625;
+                }
+            }
+        }
+        const stats = try verifyOracleOutput(v2_bits, ref_out, abs_dot_out, 1, m_rows, inter, inter, true);
+        // Real GPU-path mutant: zero the `up` half of y1 on GPU, run v2, assert oracle rejects!
+        for (0..m_rows) |mi| {
+            @memset(y1.hostSlice(u16).?[mi * (2 * inter) + inter .. mi * (2 * inter) + 2 * inter], 0);
+        }
+        @memset(out2.raw.hostSlice(u16).?, SENTINEL_V2);
+        {
+            var cb_m = try ctx.beginCommandBuffer(false);
+            var enc_m = try cb_m.beginCompute();
+            _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc_m, .{
+                .y1 = y1,
+                .act_rot = out2.view,
+            });
+            enc_m.end();
+            _ = try cb_m.commitAndWait();
+        }
+        try assertGuardUntouched(out2.raw, out_elems, SENTINEL_V2);
+        try std.testing.expectError(
+            error.OracleBoundExceeded,
+            verifyOracleOutput(out2.view.hostSlice(u16).?, ref_out, abs_dot_out, 1, m_rows, inter, inter, false),
+        );
+        std.debug.print(
+            "[SWIGLU-ROT-F64-ORACLE] M={d} INTER={d} v1==v2 worst(idx={d} f64={d:.4} err={e:.3} <= bound={e:.3} [{d:.1}%]) gpu_zero_up_killed=yes PASS\n",
+            .{ m_rows, inter, stats.worst_idx, ref_out[stats.worst_idx], stats.worst_err, stats.worst_bound, stats.worst_ratio * 100.0 },
+        );
     }
 
     // Complete per-row coverage accounting directly from table.ROWS.

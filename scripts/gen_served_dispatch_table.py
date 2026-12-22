@@ -39,9 +39,11 @@ from dataclasses import dataclass
 
 NSG_BASE_RE = re.compile(r"^tnx_hint8_gemv_(m3_)?(blk|row)_nsg(2|4)$")
 FAST_BASE_RE = re.compile(r"^tnx_hint8_gemv_(blk|row)_fast(1|2|3|5)$")
+SWIGLU_ROT_BASES = ("hint8_moe_swiglu_rot", "hint8_moe_swiglu_rot_dep")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
 B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
 B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
+B2_LEN_RE = re.compile(r"\bb2=(\d+)\b")
 
 DTYPE_BYTES = {
     "bfloat16": 2,
@@ -95,6 +97,16 @@ class GemvSpec:
 
 
 @dataclass(frozen=True)
+class SwigluRotSpec:
+    inter: int
+    in_t: str
+    ot: str
+    has_dep: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -105,6 +117,7 @@ class DispatchRow:
     math_mode: str  # "mlx_safe", "fast", or "precise"
     family: str
     gemv: GemvSpec | None
+    swiglu_rot: SwigluRotSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -328,13 +341,34 @@ def derive_gemv_spec(base: str, tmpl: dict[str, str]) -> GemvSpec:
     )
 
 
-def map_v2_graph(base: str, gemv: GemvSpec | None) -> str | None:
-    """PR 1 + PR 2 cover all 12 served hint8_gemv BM in {1..12} BF16 rows:
+def derive_swiglu_rot_spec(base: str, tmpl: dict[str, str]) -> SwigluRotSpec:
+    if base not in SWIGLU_ROT_BASES:
+        raise ValueError(f"Unknown swiglu_rot base_name: {base}")
+    return SwigluRotSpec(
+        inter=int(tmpl["INTER"]),
+        in_t=tmpl["IN_T"],
+        ot=tmpl["OT"],
+        has_dep=(base == "hint8_moe_swiglu_rot_dep"),
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines="#define FUSED_MOE_MODE 6\n",
+    )
+
+
+def map_v2_graph(
+    base: str,
+    gemv: GemvSpec | None,
+    swiglu_rot: SwigluRotSpec | None = None,
+) -> str | None:
+    """Maps covered served rows to their single-owner v2 KGDAG graph ids:
       - tnx_hint8_gemv_blk_fast3 (BM=1, B_BLK=256, XT=bfloat16, TY=bfloat16)
       - tnx_hint8_gemv_blk_nsg4  (BM in {2..12}, B_BLK=256, XT=bfloat16, TY=bfloat16)
-    Every other row in the recording (including fast1, TY=float32, and all
-    other families) gets `None` and counts as uncovered.
+      - hint8_moe_swiglu_rot / hint8_moe_swiglu_rot_dep (INTER=512 BF16)
+    Every other row in the recording gets `None` and counts as uncovered.
     """
+    if swiglu_rot is not None:
+        if swiglu_rot.in_t == "bfloat16" and swiglu_rot.ot == "bfloat16" and swiglu_rot.inter == 512:
+            return "nax_int8_moe_swiglu_rot_512_bf16"
+        return None
     if gemv is None:
         return None
     if gemv.b_blk != 256 or gemv.xt != "bfloat16" or gemv.ty != "bfloat16":
@@ -440,8 +474,14 @@ def parse_recording_texts(
         line_no, base, tmpl_s, sum_p01, sum_short, sum_mm = summary_meta[p]
         tmpl = parse_templates(tmpl_s)
         is_gemv = base.startswith("tnx_hint8_gemv_")
-        family = "hint8_gemv" if is_gemv else ("builtin" if base == "<builtin>" else "other")
+        is_swrot = base in SWIGLU_ROT_BASES
+        family = (
+            "hint8_gemv"
+            if is_gemv
+            else ("moe_swiglu_rot" if is_swrot else ("builtin" if base == "<builtin>" else "other"))
+        )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
+        swrot = derive_swiglu_rot_spec(base, tmpl) if is_swrot else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -502,6 +542,35 @@ def parse_recording_texts(
                     raise ValueError(
                         f"Detail line {dline_no} ({p}): recorded b1={wq_bytes} < N*K={n_dim * k_dim}"
                     )
+            elif swrot is not None:
+                if kind != "th" or tx != 32 or gx != (swrot.inter // 256) * 32 or gy <= 0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected moe_swiglu_rot grid/tg {kind}({gx}x{gy}/{tx}) for INTER={swrot.inter}"
+                    )
+                mb0 = B0_LEN_RE.search(bufs)
+                mb_out = (B2_LEN_RE if swrot.has_dep else B1_LEN_RE).search(bufs)
+                if not (mb0 and mb_out):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): missing b0 or output buffer len in '{bufs}'"
+                    )
+                in_bytes = int(mb0.group(1))
+                out_bytes = int(mb_out.group(1))
+                in_esz = DTYPE_BYTES.get(swrot.in_t)
+                ot_esz = DTYPE_BYTES.get(swrot.ot)
+                if in_esz is None or ot_esz is None:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unknown dtype in {swrot}")
+                exp_b0 = mlx_alloc_bucket(gy * 2 * swrot.inter * in_esz)
+                exp_out = mlx_alloc_bucket(gy * swrot.inter * ot_esz)
+                if in_bytes != exp_b0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={in_bytes} != mlx_alloc_bucket(M*2*INTER*sizeof(IN_T))={exp_b0} (M={gy}, INTER={swrot.inter})"
+                    )
+                if out_bytes != exp_out:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded out_buf={out_bytes} != mlx_alloc_bucket(M*INTER*sizeof(OT))={exp_out} (M={gy}, INTER={swrot.inter})"
+                    )
+                n_dim = gy
+                k_dim = swrot.inter
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
 
@@ -549,9 +618,10 @@ def parse_recording_texts(
                 math_mode=sum_mm,
                 family=family,
                 gemv=gemv,
+                swiglu_rot=swrot,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
-                v2_graph=map_v2_graph(base, gemv),
+                v2_graph=map_v2_graph(base, gemv, swrot),
             )
         )
 
@@ -650,9 +720,46 @@ def verify_define_rules_against_v1_texts(
                 )
 
 
+def verify_swiglu_rot_rules_against_v1_text(
+    fused_zig_src: str,
+    rows: list[DispatchRow],
+    fused_zig_label: str = "src/w8a8/hint8_moe_fused.zig",
+) -> None:
+    """Non-circular cross-check: parses `getSwigluRotKernel` and `getSwigluRotDepKernel`
+    directly from `src/w8a8/hint8_moe_fused.zig` and asserts exact defines match every
+    `moe_swiglu_rot` row.
+    """
+    expected_defs: dict[str, str] = {}
+    for fn_name, kname in (
+        ("getSwigluRotKernel", "hint8_moe_swiglu_rot"),
+        ("getSwigluRotDepKernel", "hint8_moe_swiglu_rot_dep"),
+    ):
+        m_fn = re.search(rf"fn {fn_name}\b.*?\n\}}", fused_zig_src, re.S)
+        if not m_fn:
+            raise ValueError(f"Could not locate `fn {fn_name}` in {fused_zig_label}")
+        body = m_fn.group(0)
+        if f'"{kname}"' not in body:
+            raise ValueError(f"Kernel name `{kname}` missing in `fn {fn_name}` ({fused_zig_label})")
+        m_def = re.search(r'"(#define FUSED_MOE_MODE \d+\\n)"\s*\+\+\s*SIGN_LUT_HEADER', body)
+        if not m_def:
+            raise ValueError(f"Could not extract FUSED_MOE_MODE define in `fn {fn_name}` ({fused_zig_label})")
+        expected_defs[kname] = m_def.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.swiglu_rot is None:
+            continue
+        exp = expected_defs.get(r.base_name)
+        if exp is None or r.swiglu_rot.v1_defines != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): swiglu_rot defines mismatch vs {fused_zig_label}: "
+                f"got={r.swiglu_rot.v1_defines!r} expected={exp!r}"
+            )
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
+    v1_fused_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
     verify_define_rules_against_v1_texts(
@@ -661,6 +768,11 @@ def verify_define_rules_against_v1_zig(
         rows,
         str(v1_zig_path),
         str(v1_metal_path),
+    )
+    verify_swiglu_rot_rules_against_v1_text(
+        v1_fused_zig_path.read_text(encoding="utf-8"),
+        rows,
+        str(v1_fused_zig_path),
     )
 
 
@@ -684,7 +796,7 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("")
     out.append(f"pub const RECORDED_ROW_COUNT: usize = {expected_unique};")
     out.append("pub const GridKind = enum { th, tg };")
-    out.append("pub const Family = enum { hint8_gemv, builtin, other };")
+    out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, builtin, other };")
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
     out.append("")
     out.append("pub const RecordedShape = struct {")
@@ -714,6 +826,15 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const SwigluRotSpec = struct {")
+    out.append("    inter: u32,")
+    out.append("    in_t: []const u8,")
+    out.append("    ot: []const u8,")
+    out.append("    has_dep: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -724,6 +845,7 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append("    math_mode: MathMode,")
     out.append("    family: Family,")
     out.append("    gemv: ?GemvSpec,")
+    out.append("    swiglu_rot: ?SwigluRotSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -759,6 +881,18 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
             out.append(f"            .bn = {g.bn},")
             out.append(f'            .v1_source = "{zig_escape(g.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(g.v1_defines)}",')
+            out.append("        },")
+        if r.swiglu_rot is None:
+            out.append("        .swiglu_rot = null,")
+        else:
+            sr = r.swiglu_rot
+            out.append("        .swiglu_rot = .{")
+            out.append(f"            .inter = {sr.inter},")
+            out.append(f'            .in_t = "{zig_escape(sr.in_t)}",')
+            out.append(f'            .ot = "{zig_escape(sr.ot)}",')
+            out.append(f"            .has_dep = {'true' if sr.has_dep else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(sr.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(sr.v1_defines)}",')
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
@@ -800,11 +934,13 @@ def run_negative_self_tests(
     summary_path: pathlib.Path,
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
+    v1_fused_zig_path: pathlib.Path,
     rows: list[DispatchRow],
     rendered: str,
 ) -> None:
     zig_src = v1_zig_path.read_text(encoding="utf-8")
     metal_src = v1_metal_path.read_text(encoding="utf-8")
+    fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
@@ -840,6 +976,7 @@ def run_negative_self_tests(
                     math_mode=r.math_mode,
                     family=r.family,
                     gemv=bad_gemv,
+                    swiglu_rot=r.swiglu_rot,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -887,6 +1024,7 @@ def run_negative_self_tests(
                     math_mode=r.math_mode,
                     family=r.family,
                     gemv=bad_gemv,
+                    swiglu_rot=r.swiglu_rot,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -955,6 +1093,29 @@ def run_negative_self_tests(
         else:
             raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")
 
+    # Negative test 1d (non-circular): mutate FUSED_MOE_MODE 6 -> 7 in hint8_moe_fused.zig source!
+    mut_fused = fused_zig_src.replace('#define FUSED_MOE_MODE 6\\n" ++ SIGN_LUT_HEADER', '#define FUSED_MOE_MODE 7\\n" ++ SIGN_LUT_HEADER', 1)
+    assert mut_fused != fused_zig_src
+    try:
+        verify_swiglu_rot_rules_against_v1_text(mut_fused, rows, "<mutated-fused-mode-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS swiglu_rot FUSED_MOE_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: swiglu_rot FUSED_MOE_MODE mutant was NOT caught!")
+
+    # Negative test 2c-swrot (pre-parse): edit gy on hint8_moe_swiglu_rot in raw detail TSV BEFORE parsing!
+    sw_mut_lines = list(det_lines)
+    sw_idx = next(i for i, ln in enumerate(sw_mut_lines) if i >= 2 and "qs_ck_hint8_moe_swiglu_rot_bfloat16_t_" in ln and "\t64\t32\t1\t" in ln)
+    sw_mut_lines[sw_idx] = sw_mut_lines[sw_idx].replace("\t64\t32\t1\t", "\t64\t16\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(sw_mut_lines) + "\n", sum_text, "<pre-parse-swrot-gy-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: swiglu_rot gy mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse swiglu_rot gy mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse swiglu_rot gy mutant was NOT caught!")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
@@ -999,6 +1160,12 @@ def main() -> int:
         help="Verbatim v1 Metal shader source for #ifndef default cross-check",
     )
     ap.add_argument(
+        "--v1-fused-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/w8a8/hint8_moe_fused.zig"),
+        help="Verbatim v1 MoE fused host dispatch source for swiglu_rot define cross-check",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="Check that --out matches freshly generated output without writing",
@@ -1011,11 +1178,11 @@ def main() -> int:
     args = ap.parse_args()
 
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv)
-    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, rows)
+    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, args.v1_fused_zig, rows)
     rendered = render_zig(runs_hdr, expected_unique, rows)
 
     if args.self_test:
-        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, rows, rendered)
+        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, rows, rendered)
 
     if args.check:
         if not args.out.exists():
