@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Apple Metal 4.0 HINT8 Decode GEMV Core (`NaxInt8GemvCore`) and swappable hooks.
 //
-// Zero threadgroup memory (`smem_bytes() == 0`), zero barriers, zero stack allocas.
+// Zero threadgroup memory (`smem_bytes() == 0`), zero barriers.
+//   - `BM in {1..4}`: scalar SSA accumulators (strictly 0 AIR stack allocas).
+//   - `BM in {5..12}`: 1 `[BM x float]` AIR alloca with `#pragma clang loop unroll(full)` matching
+//     verbatim v1 so the AGX backend unrolls and promotes `acc[BM]` without mid-end LICM hoisting
+//     `BM - 1` 64-bit row pointers across the K loop.
 // Exact 0-ULP equivalence with verbatim `src/w8a8/hint8_gemv.metal`:
 //   - `Tile::PAIR == true`  (`BM=1`): matches `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`,
 //     2-block lookahead `w4_c0/w4_c1` prefetching `w4_n0/w4_n1`).
@@ -51,6 +55,32 @@ struct Bf16DenseActLoader {
         const device bfloat* ptr =
             reinterpret_cast<const device bfloat*>(b.qs__op_x_in) + (size_t)m * (size_t)K + (size_t)k_offset;
         const device uint4* xu = reinterpret_cast<const device uint4*>(ptr);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0_f = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        x1_f = float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        x2_f = float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        x3_f = float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* x_base_at_k(
+        QS_CONST_REF(Bindings) b,
+        int k_offset
+    ) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_x_in) + (size_t)k_offset;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void load_x_block16_from_base(
+        const device bfloat* x_base,
+        int m,
+        int K,
+        thread float4& x0_f,
+        thread float4& x1_f,
+        thread float4& x2_f,
+        thread float4& x3_f
+    ) {
+        const device uint4* xu = reinterpret_cast<const device uint4*>(x_base + (size_t)m * (size_t)K);
         const uint4 u0 = xu[0];
         const uint4 u1 = xu[1];
         x0_f = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
@@ -292,13 +322,13 @@ struct NaxInt8GemvCore {
                 accum_all(k, w0, w1, w2, w3, w_scale);
             }
         } else {
-            // Exact `tnx_hint8_gemv_blk_nsg4` for BM in 5..12: roll M in 4-row groups so LLVM
-            // does NOT hoist (BM - 1) 64-bit row pointers across the K loop or overlap 2*BM
-            // uint4 loads in one basic block (preserving 0-alloca AIR and full M5 occupancy).
-            constexpr qs_u32 N_GROUPS = (BM + 3u) / 4u; // 2 for 5..8, 3 for 9..12
-            float4 va0 = float4(0.0f);
-            float4 va1 = float4(0.0f);
-            float4 va2 = float4(0.0f);
+            // Exact `tnx_hint8_gemv_blk_nsg4` loop layout for BM in 5..12. Emits 1 `[BM x float]`
+            // AIR alloca tagged with `!llvm.loop.unroll.full` so the AGX backend unrolls and
+            // promotes `acc[BM]` to registers without mid-end LICM hoisting `BM - 1` 64-bit row
+            // pointers across the K loop.
+            float acc[BM];
+#pragma clang loop unroll(full)
+            for (int m = 0; m < (int)BM; ++m) acc[m] = 0.0f;
             for (int blk = 0; blk < nb; ++blk) {
                 const int k = blk * (int)FG + lk * 16;
                 const uint4 w4 = WeightLoader::load_gemv_16(b, n_safe, k, K);
@@ -307,53 +337,32 @@ struct NaxInt8GemvCore {
                 const float4 w2 = float4(as_type<char4>(w4.z));
                 const float4 w3 = float4(as_type<char4>(w4.w));
                 const float w_scale = WeightLoader::load_gemv_scale(b, n_safe, blk, N);
-#pragma clang loop unroll(disable)
-                for (int g = 0; g < (int)N_GROUPS; ++g) {
-                    const int mb = g * 4;
-                    float4 acc_g = (g == 0) ? va0 : ((N_GROUPS > 2u && g == 1) ? va1 : ((N_GROUPS > 2u) ? va2 : va1));
-                    {
-                        float4 x0_f, x1_f, x2_f, x3_f;
-                        ActLoader::load_x_block16(b, mb + 0, k, K, x0_f, x1_f, x2_f, x3_f);
-                        const float d0 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                        acc_g.x = KFold::fold_gemv(acc_g.x, d0, w_scale);
-                    }
-                    if ((BM % 4u == 0u) || (mb + 1 < (int)BM)) {
-                        float4 x0_f, x1_f, x2_f, x3_f;
-                        ActLoader::load_x_block16(b, mb + 1, k, K, x0_f, x1_f, x2_f, x3_f);
-                        const float d1 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                        acc_g.y = KFold::fold_gemv(acc_g.y, d1, w_scale);
-                    }
-                    if ((BM % 4u == 0u) || (mb + 2 < (int)BM)) {
-                        float4 x0_f, x1_f, x2_f, x3_f;
-                        ActLoader::load_x_block16(b, mb + 2, k, K, x0_f, x1_f, x2_f, x3_f);
-                        const float d2 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                        acc_g.z = KFold::fold_gemv(acc_g.z, d2, w_scale);
-                    }
-                    if ((BM % 4u == 0u) || (mb + 3 < (int)BM)) {
-                        float4 x0_f, x1_f, x2_f, x3_f;
-                        ActLoader::load_x_block16(b, mb + 3, k, K, x0_f, x1_f, x2_f, x3_f);
-                        const float d3 = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                                         metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-                        acc_g.w = KFold::fold_gemv(acc_g.w, d3, w_scale);
-                    }
-                    if (g == 0) va0 = acc_g;
-                    else if (N_GROUPS > 2u && g == 1) va1 = acc_g;
-                    else if (N_GROUPS > 2u) va2 = acc_g;
-                    else va1 = acc_g;
+                const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
+#pragma clang loop unroll(full)
+                for (int m = 0; m < (int)BM; ++m) {
+                    float4 x0_f, x1_f, x2_f, x3_f;
+                    ActLoader::load_x_block16_from_base(x_base, m, K, x0_f, x1_f, x2_f, x3_f);
+                    const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                    metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                    acc[m] = KFold::fold_gemv(acc[m], d, w_scale);
                 }
             }
-            a0 = va0.x; a1 = va0.y; a2 = va0.z; a3 = va0.w;
-            a4 = va1.x;
-            if constexpr (BM >= 6u) a5 = va1.y;
-            if constexpr (BM >= 7u) a6 = va1.z;
-            if constexpr (BM >= 8u) a7 = va1.w;
-            if constexpr (BM >= 9u) a8 = va2.x;
-            if constexpr (BM >= 10u) a9 = va2.y;
-            if constexpr (BM >= 11u) a10 = va2.z;
-            if constexpr (BM >= 12u) a11 = va2.w;
+#pragma clang loop unroll(full)
+            for (int m = 0; m < (int)BM; ++m) {
+                float v = acc[m];
+#pragma clang loop unroll(full)
+                for (ushort off = 1u; off < (ushort)LPR; off <<= 1u) {
+                    v += metal::simd_shuffle_xor(v, off);
+                }
+                acc[m] = v;
+            }
+            if (lk == 0 && live_n) {
+#pragma clang loop unroll(full)
+                for (int m = 0; m < (int)BM; ++m) {
+                    Store::store_gemv_elem(b, m, n_row, N, acc[m]);
+                }
+            }
+            return;
         }
 
 #pragma clang loop unroll(full)

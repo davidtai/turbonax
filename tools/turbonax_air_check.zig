@@ -126,8 +126,20 @@ const AirLintError = error{
     FastMathMissingInFastShader,
 };
 
-/// Strict zero-spill ratchet: PR 1 `hint8_gemv` shaders allow 0 stack allocas.
-const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{});
+/// Strict zero-spill ratchet: `BM=1..4` and all future shaders allow 0 stack allocas.
+/// `BM=5..12` explicitly allow 1 `[BM x float]` AIR alloca matching verbatim v1 (`#pragma clang
+/// loop unroll(full)` rolled in mid-end AIR and promoted by the AGX backend, avoiding mid-end LICM
+/// hoisting `BM - 1` 64-bit row pointers across the K loop).
+const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
+    .{ "nax_int8_gemv_i8_b256f_m5_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m6_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m7_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m8_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m9_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m10_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m11_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
+});
 
 fn stackAllocaBudget(id: []const u8) usize {
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
