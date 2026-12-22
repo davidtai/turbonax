@@ -2,18 +2,24 @@
 //! Single-Owner Served-Dispatch Per-Row Verification & Count-Weighted A/B/B/A Gate (PR 1).
 //!
 //! Reads ONLY `tests/generated_served_dispatch_table.zig` (generated directly from
-//! `tests/data/qwen4-served-dispatches.tsv`). Zero hand-kept lists, zero compile-time row counts.
+//! `tests/data/qwen4-served-dispatches.tsv`). Zero hand-kept lists, zero hand-written v1
+//! Metal wrappers.
 //!
 //! For every covered row (`row.v2_graph != null`):
-//!   1. Compiles the v1 arm directly from this repository's verbatim `src/w8a8/hint8_gemv.metal`
-//!      with the exact `row.gemv.?.v1_defines` string from the generated table under `.mlx_safe`.
-//!   2. Pre-fills v1 output with sentinel `0x5A5A` and v2 output with distinct sentinel `0xA5A5`
-//!      before every launch so any unwritten output element guarantees a mismatch.
-//!   3. Checks EVERY output element `0 .. M * N - 1` bit-for-bit (0-ULP, 0 mismatches).
-//!   4. Times EVERY recorded `(grid, tg, count)` shape at its served `qwen4_moe` `K` dims using
-//!      paired interleaved `A/B/B/A` (42 timed calls/arm) and reports both per-shape results and
-//!      the count-weighted aggregate per row.
-//!   5. Reports exact per-row coverage across all recorded rows and across the `hint8_gemv` family.
+//!   1. Compiles the v1 arm via Quicksilver's ACTUAL `qs.custom_kernel.generateSource` over
+//!      verbatim `src/w8a8/hint8_gemv.metal` + `row.gemv.?.v1_defines` with the row's recorded
+//!      template args (`BM`, `B_BLK`, `XT`, `TY`) and recorded `row.math_mode`, and asserts
+//!      `gen.fn_name_z == row.pipeline`.
+//!   2. Dispatches v2 and asserts `res.graph_name == row.v2_graph.?`, `res.grid == v1_grid`,
+//!      `res.tg == v1_tg`.
+//!   3. Allocates `+ GUARD_ELEMS` sentinel tail elements after `M * N` on both `y_v1` and `y_v2`,
+//!      pre-fills with distinct sentinels (`0x5A5A` vs `0xA5A5`), asserts 0 mismatches over
+//!      `0 .. M * N - 1`, and asserts EVERY guard element is untouched after launch.
+//!   4. Runs an `f64` oracle check on `BM in {1, 2, 3, 4}`, `N = 37`, `K in {256, 512}` against
+//!      BOTH v1 and v2 with a derived per-element IEEE-754 bound (`0.5 * bf16_ulp(want) +
+//!      (256 + nb + 4) * f32_u * abs_dot`) and proves a dropped-block mutant fails that bound.
+//!   5. Times every recorded shape using paired interleaved `A/B/B/A` (42 timed calls/arm),
+//!      gating `>= 0.95x` per row and reporting the count-weighted total next to it.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -23,6 +29,7 @@ const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 
 const SENTINEL_V1: u16 = 0x5A5A;
 const SENTINEL_V2: u16 = 0xA5A5;
+const GUARD_ELEMS: usize = 256;
 
 const ABBA_WARMUP: usize = 2;
 const ABBA_ROUNDS: usize = 3;
@@ -38,6 +45,41 @@ fn f32ToBf16Bits(x: f32) u16 {
 
 fn bf16BitsToF32(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
+}
+
+/// Exact bfloat16 ULP at `x`: `max(2^-133, 2^(floor(log2(|x|)) - 7))`.
+fn bf16Ulp(x: f64) f64 {
+    const ax = @abs(x);
+    const min_subnormal = std.math.ldexp(@as(f64, 1.0), -133);
+    if (ax <= std.math.ldexp(@as(f64, 1.0), -126)) return min_subnormal;
+    const exp: i32 = @intFromFloat(@floor(@log2(ax)));
+    return @max(min_subnormal, std.math.ldexp(@as(f64, 1.0), exp - 7));
+}
+
+/// Derived per-element error bound for BF16 output of block-scaled f32 dot product over `k_dim`:
+///   - `0.5 * bf16Ulp(want)`: round-to-nearest-even error of the final f32 -> bf16 cast
+///   - `(256 + nb + 4) * 2^-24 * abs_dot`: Higham f32 accumulation + block-scale multiply bound
+/// Zero guessed constants; grows strictly with `|want|` and `abs_dot`.
+fn derivedElementBound(want: f64, abs_dot: f64, nb: u32) f64 {
+    const f32_u: f64 = std.math.ldexp(@as(f64, 1.0), -24);
+    const acc_err: f64 = (@as(f64, @floatFromInt(256 + nb + 4))) * f32_u * abs_dot;
+    return 0.5 * bf16Ulp(want) + acc_err;
+}
+
+fn parseDType(name: []const u8) !qs.DType {
+    if (std.mem.eql(u8, name, "bfloat16")) return .bfloat16;
+    if (std.mem.eql(u8, name, "float16")) return .float16;
+    if (std.mem.eql(u8, name, "float32") or std.mem.eql(u8, name, "float")) return .float32;
+    if (std.mem.eql(u8, name, "int8")) return .int8;
+    return error.UnsupportedDType;
+}
+
+fn toQsMathMode(m: table.MathMode) qs.MathMode {
+    return switch (m) {
+        .mlx_safe => .mlx_safe,
+        .fast => .fast,
+        .precise => .precise,
+    };
 }
 
 fn fillDeterministicBf16(dst: []u16, seed: u64) void {
@@ -61,7 +103,6 @@ fn fillDeterministicI8(dst: []i8, seed: u64) void {
         st ^= st >> 27;
         const r = st *% 0x94D049BB133111EB;
         const raw: i16 = @intCast((r >> 56) & 0xFF);
-        // Range [-127, 127]
         elem.* = @intCast(@mod(raw, 255) - 127);
     }
 }
@@ -78,77 +119,101 @@ fn fillDeterministicScales(dst: []f32, seed: u64) void {
     }
 }
 
-/// Builds the verbatim MLX-equivalent Metal kernel source wrapping `src/w8a8/hint8_gemv.metal`
-/// with the exact `row.gemv.?.v1_defines` string from the generated dispatch table.
-fn buildVerbatimV1Source(
-    allocator: std.mem.Allocator,
-    fn_name: []const u8,
-    gemv: table.GemvSpec,
-) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-    try w.writeAll(
-        "#include <metal_stdlib>\n" ++
-            "#include <metal_simdgroup>\n" ++
-            "using namespace metal;\n",
-    );
-    try w.writeAll(gemv.v1_defines);
-    try w.print(
-        "struct V1GemvShape {{ int n_dim; int k_dim; }};\n" ++
-            "template <int BM, int B_BLK, typename XT, typename TY>\n" ++
-            "kernel void v1_hint8_gemv_tmpl(\n" ++
-            "    const device XT* x_rot [[buffer(0)]],\n" ++
-            "    const device int8_t* wq [[buffer(1)]],\n" ++
-            "    const device float* ws [[buffer(2)]],\n" ++
-            "    device TY* y [[buffer(3)]],\n" ++
-            "    constant V1GemvShape& sh [[buffer(4)]],\n" ++
-            "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n" ++
-            "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n" ++
-            "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]\n" ++
-            ") {{\n" ++
-            "    const int wq_shape[2] = {{ sh.n_dim, sh.k_dim }};\n",
-        .{},
-    );
-    try w.writeAll(v1_hint8_gemv_src);
-    try w.print(
-        "\n}}\n" ++
-            "template [[host_name(\"{s}\")]] kernel void v1_hint8_gemv_tmpl<{d}, {d}, bfloat, bfloat>(\n" ++
-            "    const device bfloat*, const device int8_t*, const device float*, device bfloat*,\n" ++
-            "    constant V1GemvShape&, uint3, uint, uint);\n",
-        .{ fn_name, gemv.bm, gemv.b_blk },
-    );
-    return aw.toOwnedSlice();
-}
+const V1CompiledRow = struct {
+    gen: qs.custom_kernel.GeneratedKernel,
+    pso: qs.Pipeline,
 
-const V1GemvShape = extern struct {
-    n_dim: i32,
-    k_dim: i32,
+    fn deinit(self: *V1CompiledRow, allocator: std.mem.Allocator) void {
+        self.gen.deinit(allocator);
+    }
 };
 
-fn dispatchV1(
-    enc: *qs.Encoder,
-    pso: qs.Pipeline,
+/// Compiles v1 through Quicksilver's ACTUAL `qs.custom_kernel.generateSource` over verbatim
+/// `src/w8a8/hint8_gemv.metal` + `row.gemv.?.v1_defines` with the row's recorded templates and
+/// math mode, and asserts `gen.fn_name_z == row.pipeline`.
+fn compileVerbatimV1ViaCustomKernel(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    row: table.DispatchRow,
     x_rot: qs.Tensor,
     wq: qs.Tensor,
     ws: qs.Tensor,
     y_v1: qs.Tensor,
-    n_dim: u32,
-    k_dim: u32,
-    grid: [3]u32,
-    tg: [3]u32,
-) !void {
-    const sh: V1GemvShape = .{
-        .n_dim = @intCast(n_dim),
-        .k_dim = @intCast(k_dim),
+) !V1CompiledRow {
+    const g = row.gemv orelse return error.MissingGemvSpec;
+    const xt_dt = try parseDType(g.xt);
+    const ty_dt = try parseDType(g.ty);
+
+    const src_full = try std.fmt.allocPrint(allocator, "{s}{s}", .{ g.v1_defines, v1_hint8_gemv_src });
+    defer allocator.free(src_full);
+
+    const in_names = [_][]const u8{ "x_rot", "wq", "ws" };
+    const out_names = [_][]const u8{"y"};
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = row.base_name,
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = src_full,
+        .header = "",
+        .atomic_outputs = false,
+        .math_mode = toQsMathMode(row.math_mode),
     };
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_rot, 0);
-    try enc.setTensorReadOnly(wq, 1);
-    try enc.setTensorReadOnly(ws, 2);
-    try enc.setTensor(y_v1, 3);
-    try enc.setValue(V1GemvShape, &sh, 4);
-    try enc.dispatchThreadgroups(grid, tg);
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "BM", .value = .{ .int = @intCast(g.bm) } },
+        .{ .name = "B_BLK", .value = .{ .int = @intCast(g.b_blk) } },
+        .{ .name = "XT", .value = .{ .dtype = xt_dt } },
+        .{ .name = "TY", .value = .{ .dtype = ty_dt } },
+    };
+    const inputs = [_]qs.Tensor{ x_rot, wq, ws };
+    const outputs = [_]qs.Tensor{y_v1};
+
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    errdefer gen.deinit(allocator);
+
+    // Tying invariant: generated Metal kernel function name MUST match the recorded pipeline name!
+    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn allocGuardedBf16Output(
+    arena: *qs.Arena,
+    m_i: i32,
+    n_i: i32,
+    sentinel: u16,
+) !struct { view: qs.Tensor, raw: qs.Tensor } {
+    const out_elems: usize = @as(usize, @intCast(m_i)) * @as(usize, @intCast(n_i));
+    const total_elems: i32 = @intCast(out_elems + GUARD_ELEMS);
+    const raw = try arena.allocTensor(&.{total_elems}, .bfloat16);
+    @memset(raw.hostSlice(u16).?, sentinel);
+    var view = try qs.Tensor.initContiguous(
+        raw.mtl_buf,
+        raw.byte_offset,
+        raw.host_ptr,
+        &.{ m_i, n_i },
+        .bfloat16,
+    );
+    view.owner = raw.owner;
+    return .{ .view = view, .raw = raw };
+}
+
+fn assertGuardUntouched(raw: qs.Tensor, out_elems: usize, sentinel: u16) !void {
+    const slice = raw.hostSlice(u16).?;
+    try std.testing.expectEqual(out_elems + GUARD_ELEMS, slice.len);
+    for (slice[out_elems..], 0..) |v, gi| {
+        if (v != sentinel) {
+            std.debug.print(
+                "GUARD OVERWRITE at guard_idx={d} (elem={d}): got=0x{x:0>4} want=0x{x:0>4}\n",
+                .{ gi, out_elems + gi, v, sentinel },
+            );
+            return error.GuardRegionCorrupted;
+        }
+    }
 }
 
 fn medianUs(samples: []f64) f64 {
@@ -160,15 +225,13 @@ fn medianUs(samples: []f64) f64 {
 fn runOneTimedUs(
     ctx: *qs.Context,
     comptime is_v2: bool,
-    v1_pso: qs.Pipeline,
+    v1: *const V1CompiledRow,
     x_rot: qs.Tensor,
     wq: qs.Tensor,
     ws: qs.Tensor,
     y_buf: qs.Tensor,
-    n_dim: u32,
-    k_dim: u32,
-    v1_grid: [3]u32,
-    v1_tg: [3]u32,
+    v1_grid_threads: [3]u32,
+    v1_tg_threads: [3]u32,
 ) !f64 {
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
@@ -180,7 +243,20 @@ fn runOneTimedUs(
             .y_out = y_buf,
         });
     } else {
-        try dispatchV1(&enc, v1_pso, x_rot, wq, ws, y_buf, n_dim, k_dim, v1_grid, v1_tg);
+        const inputs = [_]qs.Tensor{ x_rot, wq, ws };
+        const outputs = [_]qs.Tensor{y_buf};
+        try qs.custom_kernel.dispatchPso(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            v1.pso,
+            v1.gen.shape_infos,
+            &inputs,
+            &outputs,
+            v1_grid_threads,
+            v1_tg_threads,
+            null,
+        );
     }
     enc.end();
     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
@@ -194,14 +270,18 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
 
     for (table.ROWS) |row| {
         total_rows += 1;
+        try std.testing.expectEqual(@as(u32, 0), row.shape_count_remainder);
         if (row.v2_graph != null) covered_rows += 1;
         if (row.family == .hint8_gemv) {
             gemv_rows += 1;
             const g = row.gemv orelse return error.MissingGemvSpec;
             try std.testing.expectEqualStrings("src/w8a8/hint8_gemv.metal", g.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
             try std.testing.expect(row.shapes.len > 0);
+            for (row.shapes) |sh| {
+                try std.testing.expect(sh.n_dim > 0 and sh.k_dim > 0);
+            }
             if (std.mem.startsWith(u8, row.base_name, "tnx_hint8_gemv_blk_nsg")) {
-                // nsg4 must NOT define GEMV_SMEM_X
                 try std.testing.expect(std.mem.indexOf(u8, g.v1_defines, "GEMV_SMEM_X") == null);
                 try std.testing.expectEqual(@as(u32, 0), g.gemv_smem_x);
             }
@@ -214,9 +294,20 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
         }
     }
 
-    try std.testing.expect(total_rows > 0);
-    try std.testing.expect(gemv_rows > covered_gemv_rows);
+    // Assert exact recorded row count (non-vacuous).
+    try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
+    try std.testing.expectEqual(@as(usize, 25), gemv_rows);
+    try std.testing.expectEqual(@as(usize, 4), covered_gemv_rows);
     try std.testing.expectEqual(covered_rows, covered_gemv_rows);
+}
+
+fn findCoveredRowForBm(bm: u32) !table.DispatchRow {
+    for (table.ROWS) |row| {
+        if (row.family == .hint8_gemv and row.v2_graph != null) {
+            if (row.gemv.?.bm == bm) return row;
+        }
+    }
+    return error.MissingCoveredRow;
 }
 
 fn runPerRowVerification(comptime run_timing: bool) !void {
@@ -228,7 +319,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     defer arena.deinit();
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
-    std.debug.print("\n=== TurboNAX PR 1 Served-Dispatch Per-Row Verification ({s}; verbatim src/w8a8/hint8_gemv.metal, .mlx_safe) ===\n", .{mode_label});
+    std.debug.print("\n=== TurboNAX PR 1 Served-Dispatch Per-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/w8a8/hint8_gemv.metal) ===\n", .{mode_label});
     if (run_timing) {
         std.debug.print(
             "{s:<6} | {s:<26} | {s:<3} | {s:<6} | {s:<5} | {s:>8} | {s:>8} | {s:>8} | {s:>6} | {s:>4}\n",
@@ -253,118 +344,129 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         if (row.family == .hint8_gemv) covered_gemv_rows += 1;
 
         const g = row.gemv orelse return error.MissingGemvSpec;
-        const fn_name = try std.fmt.allocPrintSentinel(allocator, "v1_hint8_gemv_row_{d}", .{row.record_line}, 0);
-        defer allocator.free(fn_name);
-        const v1_src = try buildVerbatimV1Source(allocator, fn_name, g);
-        defer allocator.free(v1_src);
-
-        const v1_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fn_name,
-            .msl_source = v1_src,
-            .math_mode = .mlx_safe,
-        });
 
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
         var row_weight_sum: f64 = 0.0;
 
         for (row.shapes) |shape| {
-            const n_dim = shape.derived_n;
+            const n_dim = shape.n_dim;
+            const k_dim = shape.k_dim;
             const tgs_x = shape.grid[0] / shape.tg[0];
-            const v1_grid: [3]u32 = .{ tgs_x, shape.grid[1], shape.grid[2] };
-            const v1_tg: [3]u32 = .{ 32, g.gemv_nsg, 1 };
-            try std.testing.expectEqual(shape.tg[0], v1_tg[0] * v1_tg[1] * v1_tg[2]);
+            const v2_expected_grid: [3]u32 = .{ tgs_x, shape.grid[1], shape.grid[2] };
+            const v2_expected_tg: [3]u32 = .{ 32, g.gemv_nsg, 1 };
+            try std.testing.expectEqual(shape.tg[0], v2_expected_tg[0] * v2_expected_tg[1] * v2_expected_tg[2]);
 
-            const per_k_weight: f64 = @as(f64, @floatFromInt(shape.count)) / @as(f64, @floatFromInt(shape.k_dims.len));
+            const shape_weight: f64 = @floatFromInt(shape.count);
 
-            for (shape.k_dims) |k_dim| {
-                try arena.reset();
-                const m_dim = g.bm;
-                const nb = k_dim / g.b_blk;
+            try arena.reset();
+            const m_dim = g.bm;
+            const nb = k_dim / g.b_blk;
 
-                const m_i: i32 = @intCast(m_dim);
-                const n_i: i32 = @intCast(n_dim);
-                const k_i: i32 = @intCast(k_dim);
-                const nb_i: i32 = @intCast(nb);
+            const m_i: i32 = @intCast(m_dim);
+            const n_i: i32 = @intCast(n_dim);
+            const k_i: i32 = @intCast(k_dim);
+            const nb_i: i32 = @intCast(nb);
 
-                const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
-                const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
-                const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
-                const y_v1 = try arena.allocTensor(&.{ m_i, n_i }, .bfloat16);
-                const y_v2 = try arena.allocTensor(&.{ m_i, n_i }, .bfloat16);
+            const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
+            const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
+            const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+            const y1 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V1);
+            const y2 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V2);
 
-                fillDeterministicBf16(x_rot.hostSlice(u16).?, @as(u64, row.record_line) * 1009 + n_dim + k_dim);
-                fillDeterministicI8(wq.hostSlice(i8).?, @as(u64, row.record_line) * 2017 + n_dim * 3 + k_dim);
-                fillDeterministicScales(ws.hostSlice(f32).?, @as(u64, row.record_line) * 4099 + n_dim + k_dim * 5);
+            fillDeterministicBf16(x_rot.hostSlice(u16).?, @as(u64, row.record_line) * 1009 + n_dim + k_dim);
+            fillDeterministicI8(wq.hostSlice(i8).?, @as(u64, row.record_line) * 2017 + n_dim * 3 + k_dim);
+            fillDeterministicScales(ws.hostSlice(f32).?, @as(u64, row.record_line) * 4099 + n_dim + k_dim * 5);
 
-                // Distinct sentinel fills on both output buffers before launch!
-                @memset(y_v1.hostSlice(u16).?, SENTINEL_V1);
-                @memset(y_v2.hostSlice(u16).?, SENTINEL_V2);
+            var v1 = try compileVerbatimV1ViaCustomKernel(allocator, &ctx, row, x_rot, wq, ws, y1.view);
+            defer v1.deinit(allocator);
 
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try dispatchV1(&enc, v1_pso, x_rot, wq, ws, y_v1, n_dim, k_dim, v1_grid, v1_tg);
-                    const res = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_in = x_rot,
-                        .w_q = wq,
-                        .w_s = ws,
-                        .y_out = y_v2,
-                    });
-                    // Verify v2 launches the EXACT recorded grid and threadgroup size!
-                    try std.testing.expectEqual(v1_grid, res.grid);
-                    try std.testing.expectEqual(v1_tg, res.tg);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-
-                // Exact 0-ULP bit-for-bit verification over EVERY output element.
-                const out_v1 = y_v1.hostSlice(u16).?;
-                const out_v2 = y_v2.hostSlice(u16).?;
-                var mismatches: usize = 0;
-                for (out_v1, out_v2) |a, b| {
-                    if (a != b) mismatches += 1;
-                }
-                try std.testing.expectEqual(@as(usize, 0), mismatches);
-
-                if (run_timing) {
-                    // Warmup + Paired Interleaved A/B/B/A GPU-timestamp timing (42 calls/arm).
-                    for (0..ABBA_WARMUP) |_| {
-                        _ = try runOneTimedUs(&ctx, false, v1_pso, x_rot, wq, ws, y_v1, n_dim, k_dim, v1_grid, v1_tg);
-                        _ = try runOneTimedUs(&ctx, true, v1_pso, x_rot, wq, ws, y_v2, n_dim, k_dim, v1_grid, v1_tg);
-                    }
-                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var si: usize = 0;
-                    for (0..ABBA_ROUNDS) |_| {
-                        for (0..ABBA_ITERS_PER_ROUND) |_| {
-                            s_v1[si] = try runOneTimedUs(&ctx, false, v1_pso, x_rot, wq, ws, y_v1, n_dim, k_dim, v1_grid, v1_tg);
-                            s_v2[si] = try runOneTimedUs(&ctx, true, v1_pso, x_rot, wq, ws, y_v2, n_dim, k_dim, v1_grid, v1_tg);
-                            s_v2[si + 1] = try runOneTimedUs(&ctx, true, v1_pso, x_rot, wq, ws, y_v2, n_dim, k_dim, v1_grid, v1_tg);
-                            s_v1[si + 1] = try runOneTimedUs(&ctx, false, v1_pso, x_rot, wq, ws, y_v1, n_dim, k_dim, v1_grid, v1_tg);
-                            si += 2;
-                        }
-                    }
-
-                    const v1_us: f64 = medianUs(&s_v1);
-                    const v2_us: f64 = medianUs(&s_v2);
-                    const ratio: f64 = v1_us / v2_us;
-
-                    row_weighted_v1 += v1_us * per_k_weight;
-                    row_weighted_v2 += v2_us * per_k_weight;
-                    row_weight_sum += per_k_weight;
-
-                    std.debug.print(
-                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
-                        .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, per_k_weight, v1_us, v2_us, ratio, mismatches },
-                    );
-                } else {
-                    std.debug.print(
-                        "  [0-ULP] L{d:<4} {s:<26} BM={d} N={d:<6} K={d:<5} elems={d:<6} mismatches=0 PASS\n",
-                        .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, out_v1.len },
-                    );
-                }
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                const inputs = [_]qs.Tensor{ x_rot, wq, ws };
+                const outputs = [_]qs.Tensor{y1.view};
+                try qs.custom_kernel.dispatchPso(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    v1.pso,
+                    v1.gen.shape_infos,
+                    &inputs,
+                    &outputs,
+                    shape.grid,
+                    shape.tg,
+                    null,
+                );
+                const res = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_rot,
+                    .w_q = wq,
+                    .w_s = ws,
+                    .y_out = y2.view,
+                });
+                // Assert dispatched v2 graph name and geometry match the table!
+                try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                try std.testing.expectEqual(v2_expected_grid, res.grid);
+                try std.testing.expectEqual(v2_expected_tg, res.tg);
+                enc.end();
+                _ = try cb.commitAndWait();
             }
+
+            // Exact 0-ULP bit-for-bit verification + guard tail checks.
+            const out_elems = @as(usize, m_dim) * @as(usize, n_dim);
+            const out_v1 = y1.view.hostSlice(u16).?;
+            const out_v2 = y2.view.hostSlice(u16).?;
+            var mismatches: usize = 0;
+            for (out_v1, out_v2) |a, b| {
+                if (a != b) mismatches += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 0), mismatches);
+            try assertGuardUntouched(y1.raw, out_elems, SENTINEL_V1);
+            try assertGuardUntouched(y2.raw, out_elems, SENTINEL_V2);
+
+            if (run_timing) {
+                for (0..ABBA_WARMUP) |_| {
+                    _ = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
+                    _ = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
+                }
+                var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                var si: usize = 0;
+                for (0..ABBA_ROUNDS) |_| {
+                    for (0..ABBA_ITERS_PER_ROUND) |_| {
+                        s_v1[si] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
+                        s_v2[si] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
+                        s_v2[si + 1] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
+                        s_v1[si + 1] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
+                        si += 2;
+                    }
+                }
+
+                const v1_us: f64 = medianUs(&s_v1);
+                const v2_us: f64 = medianUs(&s_v2);
+                const ratio: f64 = v1_us / v2_us;
+
+                row_weighted_v1 += v1_us * shape_weight;
+                row_weighted_v2 += v2_us * shape_weight;
+                row_weight_sum += shape_weight;
+
+                std.debug.print(
+                    "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
+                    .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape_weight, v1_us, v2_us, ratio, mismatches },
+                );
+            } else {
+                std.debug.print(
+                    "  [0-ULP] L{d:<4} {s:<26} BM={d} N={d:<6} K={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
+                    .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape.count, out_v1.len },
+                );
+            }
+        }
+
+        if (row.shape_count_remainder > 0) {
+            std.debug.print(
+                "  [ROW-REMAINDER] L{d} {s}: unaccounted_calls={d} (total={d})\n",
+                .{ row.record_line, row.base_name, row.shape_count_remainder, row.p01_cnt + row.short_cnt },
+            );
         }
 
         if (run_timing) {
@@ -393,76 +495,161 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         try std.testing.expect((tot_v1 / tot_v2) >= 0.95);
     }
 
-    // f64 oracle parity for all 4 compiled BM in {1, 2, 3, 4} (including non-multiple-of-8 tail N=37).
+    // f64 oracle parity for all 4 compiled BM in {1, 2, 3, 4} at odd tail N=37 and K in {256, 512}:
+    // runs BOTH v1 and v2, verifies v1 == v2 bit-for-bit, verifies every element against the
+    // IEEE-754 derived bound (bf16 half-ULP + f32 K-accumulation bound), and proves that a
+    // dropped-block mutant is killed by that same derived bound.
     for ([_]u32{ 1, 2, 3, 4 }) |m_dim| {
-        try arena.reset();
-        const n_dim: u32 = 37;
-        const k_dim: u32 = 512;
-        const nb: u32 = k_dim / 256;
+        const row = try findCoveredRowForBm(m_dim);
+        const g = row.gemv.?;
+        for ([_]u32{ 256, 512 }) |k_dim| {
+            try arena.reset();
+            const n_dim: u32 = 37;
+            const nb: u32 = k_dim / 256;
 
-        const m_i: i32 = @intCast(m_dim);
-        const n_i: i32 = @intCast(n_dim);
-        const k_i: i32 = @intCast(k_dim);
-        const nb_i: i32 = @intCast(nb);
+            const m_i: i32 = @intCast(m_dim);
+            const n_i: i32 = @intCast(n_dim);
+            const k_i: i32 = @intCast(k_dim);
+            const nb_i: i32 = @intCast(nb);
 
-        const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
-        const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
-        const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
-        const y_v2 = try arena.allocTensor(&.{ m_i, n_i }, .bfloat16);
+            const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
+            const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
+            const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+            const y1 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V1);
+            const y2 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V2);
 
-        fillDeterministicBf16(x_rot.hostSlice(u16).?, 9001 + m_dim);
-        fillDeterministicI8(wq.hostSlice(i8).?, 9101 + m_dim);
-        fillDeterministicScales(ws.hostSlice(f32).?, 9201 + m_dim);
-        @memset(y_v2.hostSlice(u16).?, SENTINEL_V2);
+            fillDeterministicBf16(x_rot.hostSlice(u16).?, 9001 + m_dim + k_dim);
+            fillDeterministicI8(wq.hostSlice(i8).?, 9101 + m_dim + k_dim);
+            fillDeterministicScales(ws.hostSlice(f32).?, 9201 + m_dim + k_dim);
 
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_in = x_rot,
-                .w_q = wq,
-                .w_s = ws,
-                .y_out = y_v2,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
+            var v1 = try compileVerbatimV1ViaCustomKernel(allocator, &ctx, row, x_rot, wq, ws, y1.view);
+            defer v1.deinit(allocator);
 
-        const x_f64 = try allocator.alloc(f64, m_dim * k_dim);
-        defer allocator.free(x_f64);
-        for (x_rot.hostSlice(u16).?, x_f64) |b, *d| d.* = @floatCast(bf16BitsToF32(b));
+            const tgs_x: u32 = (n_dim + g.bn - 1) / g.bn;
+            const tg_x: u32 = g.gemv_nsg * 32;
+            const grid_th: [3]u32 = .{ tgs_x * tg_x, 1, 1 };
+            const tg_th: [3]u32 = .{ tg_x, 1, 1 };
 
-        const ws_f64 = try allocator.alloc(f64, nb * n_dim);
-        defer allocator.free(ws_f64);
-        for (ws.hostSlice(f32).?, ws_f64) |s, *d| d.* = @floatCast(s);
-
-        const ref_out = try allocator.alloc(f64, m_dim * n_dim);
-        defer allocator.free(ref_out);
-        const wq_s = wq.hostSlice(i8).?;
-        for (0..m_dim) |mi| {
-            for (0..n_dim) |ni| {
-                var acc: f64 = 0.0;
-                for (0..nb) |bi| {
-                    var bsum: f64 = 0.0;
-                    const k_base = bi * 256;
-                    for (0..256) |kk| {
-                        const xv = x_f64[mi * k_dim + k_base + kk];
-                        const wv: f64 = @floatFromInt(wq_s[ni * k_dim + k_base + kk]);
-                        bsum += xv * wv;
-                    }
-                    acc += bsum * ws_f64[bi * n_dim + ni];
-                }
-                ref_out[mi * n_dim + ni] = acc;
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                const inputs = [_]qs.Tensor{ x_rot, wq, ws };
+                const outputs = [_]qs.Tensor{y1.view};
+                try qs.custom_kernel.dispatchPso(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    v1.pso,
+                    v1.gen.shape_infos,
+                    &inputs,
+                    &outputs,
+                    grid_th,
+                    tg_th,
+                    null,
+                );
+                const res = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_rot,
+                    .w_q = wq,
+                    .w_s = ws,
+                    .y_out = y2.view,
+                });
+                try std.testing.expectEqualStrings(row.v2_graph.?, res.graph_name);
+                enc.end();
+                _ = try cb.commitAndWait();
             }
-        }
 
-        var max_abs_err: f64 = 0.0;
-        for (y_v2.hostSlice(u16).?, ref_out) |got_b, want| {
-            const got: f64 = @floatCast(bf16BitsToF32(got_b));
-            max_abs_err = @max(max_abs_err, @abs(got - want));
+            const out_elems = @as(usize, m_dim) * @as(usize, n_dim);
+            const v1_bits = y1.view.hostSlice(u16).?;
+            const v2_bits = y2.view.hostSlice(u16).?;
+            for (v1_bits, v2_bits) |b1, b2| try std.testing.expectEqual(b1, b2);
+            try assertGuardUntouched(y1.raw, out_elems, SENTINEL_V1);
+            try assertGuardUntouched(y2.raw, out_elems, SENTINEL_V2);
+
+            const x_f64 = try allocator.alloc(f64, m_dim * k_dim);
+            defer allocator.free(x_f64);
+            for (x_rot.hostSlice(u16).?, x_f64) |b, *d| d.* = @floatCast(bf16BitsToF32(b));
+
+            const ws_f64 = try allocator.alloc(f64, nb * n_dim);
+            defer allocator.free(ws_f64);
+            for (ws.hostSlice(f32).?, ws_f64) |s, *d| d.* = @floatCast(s);
+
+            const ref_out = try allocator.alloc(f64, out_elems);
+            defer allocator.free(ref_out);
+            const abs_dot_out = try allocator.alloc(f64, out_elems);
+            defer allocator.free(abs_dot_out);
+            const dropped_block_out = try allocator.alloc(f64, out_elems);
+            defer allocator.free(dropped_block_out);
+
+            const wq_s = wq.hostSlice(i8).?;
+            for (0..m_dim) |mi| {
+                for (0..n_dim) |ni| {
+                    var acc: f64 = 0.0;
+                    var abs_acc: f64 = 0.0;
+                    var mut_acc: f64 = 0.0;
+                    for (0..nb) |bi| {
+                        var bsum: f64 = 0.0;
+                        var babs: f64 = 0.0;
+                        const k_base = bi * 256;
+                        for (0..256) |kk| {
+                            const xv = x_f64[mi * k_dim + k_base + kk];
+                            const wv: f64 = @floatFromInt(wq_s[ni * k_dim + k_base + kk]);
+                            bsum += xv * wv;
+                            babs += @abs(xv * wv);
+                        }
+                        const s = ws_f64[bi * n_dim + ni];
+                        acc += bsum * s;
+                        abs_acc += babs * @abs(s);
+                        if (bi > 0) mut_acc += bsum * s; // mutant drops block 0
+                    }
+                    const idx = mi * n_dim + ni;
+                    ref_out[idx] = acc;
+                    abs_dot_out[idx] = abs_acc;
+                    dropped_block_out[idx] = mut_acc;
+                }
+            }
+
+            var worst_ratio: f64 = 0.0;
+            var worst_idx: usize = 0;
+            var worst_err: f64 = 0.0;
+            var worst_bound: f64 = 0.0;
+            var mutant_killed: usize = 0;
+
+            for (0..out_elems) |idx| {
+                const want = ref_out[idx];
+                const got_v1: f64 = @floatCast(bf16BitsToF32(v1_bits[idx]));
+                const got_v2: f64 = @floatCast(bf16BitsToF32(v2_bits[idx]));
+                const err = @abs(got_v2 - want);
+                const bound = derivedElementBound(want, abs_dot_out[idx], nb);
+                if (err > bound) {
+                    std.debug.print(
+                        "[PR1-F64-ORACLE FAIL] BM={d} N={d} K={d} idx={d} f64={d:.6} v1={d:.6} v2={d:.6} err={e:.3} bound={e:.3}\n",
+                        .{ m_dim, n_dim, k_dim, idx, want, got_v1, got_v2, err, bound },
+                    );
+                    return error.OracleBoundExceeded;
+                }
+                const r = if (bound > 0.0) err / bound else 0.0;
+                if (r >= worst_ratio) {
+                    worst_ratio = r;
+                    worst_idx = idx;
+                    worst_err = err;
+                    worst_bound = bound;
+                }
+                if (nb >= 2) {
+                    const mut_err = @abs(dropped_block_out[idx] - want);
+                    if (mut_err > bound) mutant_killed += 1;
+                }
+            }
+
+            if (nb >= 2) {
+                try std.testing.expect(mutant_killed > 0);
+            }
+            const w_v1: f64 = @floatCast(bf16BitsToF32(v1_bits[worst_idx]));
+            const w_v2: f64 = @floatCast(bf16BitsToF32(v2_bits[worst_idx]));
+            std.debug.print(
+                "[PR1-F64-ORACLE] BM={d} N={d} K={d} v1==v2 worst(idx={d} f64={d:.4} v1={d:.4} v2={d:.4} err={e:.3} <= bound={e:.3} [{d:.1}%]) drop_blk_killed={d}/{d} PASS\n",
+                .{ m_dim, n_dim, k_dim, worst_idx, ref_out[worst_idx], w_v1, w_v2, worst_err, worst_bound, worst_ratio * 100.0, mutant_killed, out_elems },
+            );
         }
-        try std.testing.expect(max_abs_err < 0.05);
-        std.debug.print("[PR1-F64-ORACLE] BM={d} N={d} K={d} max_err={e:.3} PASS\n", .{ m_dim, n_dim, k_dim, max_abs_err });
     }
 
     // Complete per-row coverage accounting directly from table.ROWS.
@@ -475,14 +662,14 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         if (row.family == .hint8_gemv and row.v2_graph == null) {
             const g = row.gemv.?;
             std.debug.print(
-                "  L{d:<3} p01={d:<5} sh={d:<4} {s:<26} BM={d:<2} TY={s:<8} v2=none\n",
-                .{ row.record_line, row.p01_cnt, row.short_cnt, row.base_name, g.bm, g.ty },
+                "  L{d:<3} p01={d:<5} sh={d:<4} {s:<26} BM={d:<2} TY={s:<8} rem={d} v2=none\n",
+                .{ row.record_line, row.p01_cnt, row.short_cnt, row.base_name, g.bm, g.ty, row.shape_count_remainder },
             );
         }
     }
 }
 
-test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels) + f64 oracle" {
+test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle" {
     try runPerRowVerification(false);
 }
 

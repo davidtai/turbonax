@@ -36,6 +36,7 @@ pub const OccupancyError = error{
 pub const DispatchError = qs.Error || OccupancyError;
 
 pub const DispatchResult = struct {
+    graph_name: []const u8,
     grid: [3]u32,
     tg: [3]u32,
     metrics: PsoMetrics,
@@ -129,6 +130,16 @@ const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
     .dims = validateGemvDims,
 };
 
+fn graphNameForBm(bm: u32) []const u8 {
+    return switch (bm) {
+        1 => "nax_int8_gemv_i8_b256f_m1_bf16",
+        2 => "nax_int8_gemv_i8_b256f_m2_bf16",
+        3 => "nax_int8_gemv_i8_b256f_m3_bf16",
+        4 => "nax_int8_gemv_i8_b256f_m4_bf16",
+        else => unreachable,
+    };
+}
+
 fn bundleForBm(bm: u32) qs.KernelBundle {
     return switch (bm) {
         1 => .{
@@ -194,7 +205,7 @@ pub fn encodeGemv(
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.GemvParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .grid = grid, .tg = tg, .metrics = metrics };
+    return .{ .graph_name = graphNameForBm(v.dims.m), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
 fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
@@ -288,5 +299,47 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
             .y_out = makeFakeFacts(&.{ 4, 2048 }, .float32, 4),
         });
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+
+    // Fail-closed: XT=float32 input MUST be refused.
+    {
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 4, 2048 }, .float32, 1),
+            .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+
+    // Fail-closed: rank-1 ws (row-mode scale, uncompiled in PR 1) MUST be refused.
+    {
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+
+    // Boundary: K=256 (single 256-element block, nb=1) is legal and accepted; K=0 is refused.
+    {
+        const facts_ok: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 256 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 2048, 256 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 1, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 4),
+        });
+        const v_ok = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts_ok, {});
+        try std.testing.expectEqual(@as(u32, 256), v_ok.dims.k);
+
+        const facts_zero: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 1, 0 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 2048, 0 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 0, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts_zero, {}));
     }
 }
