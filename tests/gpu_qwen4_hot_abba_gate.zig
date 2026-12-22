@@ -9,8 +9,8 @@
 //!   2. Direct M=4, 8, 12, 16, 32 cost measurement of v2 exact `HcMixCore` (and full exact non-tile-split
 //!      v2 HC read composition) against verbatim v1 small-M NAX HC read (`HC_MODE 25 + HC_MODE 24`).
 //!   3. Standalone v2 timing for hot Qwen4 graphs without a separate v1 baseline file (clearly labeled).
-//!   4. Complete 116-graph accounting: every non-hot graph listed with a 1-word reason (`DS41`,
-//!      `unused`, or `cold`), never counted as passed, ending with `timed N of 116`.
+//!   4. Complete 125-graph accounting: every non-hot graph listed with a 1-word reason (`DS41`,
+//!      `unused`, or `cold`), never counted as passed, ending with `timed N of 125`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -67,7 +67,7 @@ const UntimedEntry = struct {
     reason: []const u8, // 1 word: DS41, unused, or cold
 };
 
-// Every single one of the 122 graphs is partitioned cleanly into TIMED_GRAPH_IDS vs UNTIMED_GRAPHS.
+// Every single one of the 125 graphs is partitioned cleanly into TIMED_GRAPH_IDS vs UNTIMED_GRAPHS.
 const TIMED_GRAPH_IDS = [_][]const u8{
     // nax_bf16 (10 hot Qwen4 oq4e/shared graphs)
     "nax_bf16_gemm_nt_bf16",
@@ -222,6 +222,64 @@ fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
     for (dst) |*v| v.* = qs.f32ToBf16((r.float(f32) * 2.0 - 1.0) * scale);
 }
 
+fn fillF16(dst: []u16, seed: u64, scale: f32) void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    for (dst) |*v| v.* = @bitCast(@as(f16, @floatCast((r.float(f32) * 2.0 - 1.0) * scale)));
+}
+
+fn fillByDType(t: qs.Tensor, seed: u64, scale: f32) void {
+    switch (t.dtype) {
+        .bfloat16 => fillBf16(t.hostSlice(u16).?, seed, scale),
+        .float16 => fillF16(t.hostSlice(u16).?, seed, scale),
+        .float32 => fillF32(t.hostSlice(f32).?, seed, scale),
+        else => unreachable,
+    }
+}
+
+fn appendAndPrintRow(rows: *std.ArrayList(GateRow), alloc: std.mem.Allocator, r: GateRow) !void {
+    try rows.append(alloc, r);
+    const status_str: []const u8 = if (r.min_ratio == 0.0)
+        "INFO"
+    else if (r.mismatches == 0 and r.ratio >= r.min_ratio)
+        "PASS"
+    else
+        "FAIL";
+    std.debug.print("[HOT-ROW] {s:<52} | v1={d:8.1}us | v2={d:8.1}us | ratio={d:6.2}x | mis={d} | calls={d} | {s}\n", .{
+        r.name, r.v1_us, r.v2_us, r.ratio, r.mismatches, r.calls, status_str,
+    });
+}
+
+fn appendAndPrintStandalone(rows: *std.ArrayList(StandaloneRow), alloc: std.mem.Allocator, sr: StandaloneRow) !void {
+    try rows.append(alloc, sr);
+    std.debug.print("[HOT-STANDALONE] {s:<52} | v2={d:8.1}us | calls={d}\n", .{ sr.name, sr.v2_us, sr.calls });
+}
+
+fn runPairedOrLog(
+    graph_name: []const u8,
+    arm_a: anytype,
+    arm_b: anytype,
+    err_count: *usize,
+) ?AbbaResult {
+    return pairedABBA(arm_a, arm_b) catch |err| {
+        std.debug.print("[HOT-ERR] graph={s} err={s}\n", .{ graph_name, @errorName(err) });
+        err_count.* += 1;
+        return null;
+    };
+}
+
+fn runStandaloneOrLog(
+    graph_name: []const u8,
+    arm: anytype,
+    err_count: *usize,
+) ?f64 {
+    return timeStandalone(arm) catch |err| {
+        std.debug.print("[HOT-ERR] graph={s} err={s}\n", .{ graph_name, @errorName(err) });
+        err_count.* += 1;
+        return null;
+    };
+}
+
 fn fillI8(dst: []i8, seed: u64) void {
     var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
@@ -306,12 +364,16 @@ fn requireNaxDevice(ctx: *qs.Context) bool {
     return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();
 }
 
-test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 116-graph accounting" {
+test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 125-graph accounting" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
     var arena = try ctx.createArena(192 * 1024 * 1024);
     defer arena.deinit();
+
+    var label_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer label_arena.deinit();
+    const label_alloc = label_arena.allocator();
 
     var rows: std.ArrayList(GateRow) = .empty;
     defer rows.deinit(std.testing.allocator);
@@ -319,6 +381,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     defer hc_cost_rows.deinit(std.testing.allocator);
     var standalone_rows: std.ArrayList(StandaloneRow) = .empty;
     defer standalone_rows.deinit(std.testing.allocator);
+    var err_count: usize = 0;
 
     const MIN_RATIO: f64 = 0.95;
 
@@ -377,26 +440,27 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_bf, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y1, .m = M }, B{ .c = &ctx, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y2 });
-            const bad = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?);
-            const label = try std.fmt.allocPrint(std.testing.allocator, "nax_bf16 q4_g64_row_inv_bf16 (M={d}, 2048x2048)", .{M});
-            try rows.append(std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            const label = try std.fmt.allocPrint(label_alloc, "nax_bf16 q4_g64_row_inv_bf16 (M={d}, 2048x2048)", .{M});
+            if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_bf, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y1, .m = M }, B{ .c = &ctx, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y2 }, &err_count)) |res| {
+                const bad = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
-        // f16 and f32 at M=16
+        // f16 and f32 at M=16 (matching dtype across x_in, scales, biases, y_out!)
         inline for (.{ .{ "f16", qs.DType.float16, pso_f16 }, .{ "f32", qs.DType.float32, pso_f32 } }) |spec| {
             try arena.reset();
             const M: u32 = 16;
-            const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+            const x = try arena.allocTensor(&.{ M, K }, spec[1]);
             const wq = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
-            const sc = try arena.allocTensor(&.{ N, NG }, .bfloat16);
-            const bi = try arena.allocTensor(&.{ N, NG }, .bfloat16);
+            const sc = try arena.allocTensor(&.{ N, NG }, spec[1]);
+            const bi = try arena.allocTensor(&.{ N, NG }, spec[1]);
             const y1 = try arena.allocTensor(&.{ M, N }, spec[1]);
             const y2 = try arena.allocTensor(&.{ M, N }, spec[1]);
-            fillBf16(x.hostSlice(u16).?, 0x4400, 0.5);
+            fillByDType(x, 0x4400, 0.5);
             @memset(wq.hostSlice(u32).?, 0x1234_5678);
-            fillBf16(sc.hostSlice(u16).?, 0x4500, 0.05);
-            fillBf16(bi.hostSlice(u16).?, 0x4600, 0.02);
+            fillByDType(sc, 0x4500, 0.05);
+            fillByDType(bi, 0x4600, 0.02);
             const A = struct {
                 c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, wq: qs.Tensor, sc: qs.Tensor, bi: qs.Tensor, y: qs.Tensor,
                 pub fn run(self: @This()) !f64 {
@@ -427,9 +491,11 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = spec[2], .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y1 }, B{ .c = &ctx, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y2 });
-            const bad = if (spec[1] == .float16) diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?) else diffF32(y1.hostSlice(f32).?, y2.hostSlice(f32).?);
-            try rows.append(std.testing.allocator, .{ .name = "nax_bf16 q4_g64_row_inv_" ++ spec[0] ++ " (M=16, 2048x2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            const gname = "nax_bf16 q4_g64_row_inv_" ++ spec[0] ++ " (M=16, 2048x2048)";
+            if (runPairedOrLog(gname, A{ .c = &ctx, .pso = spec[2], .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y1 }, B{ .c = &ctx, .x = x, .wq = wq, .sc = sc, .bi = bi, .y = y2 }, &err_count)) |res| {
+                const bad = if (spec[1] == .float16) diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?) else diffF32(y1.hostSlice(f32).?, y2.hostSlice(f32).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = gname, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
     }
 
@@ -501,8 +567,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_gm, .x = a_t, .g = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .x = a_t, .g = b_t, .st = sigtab, .y = y2 });
-            try rows.append(std.testing.allocator, .{ .name = "nax_bf16 sigtab_sigmoid_gate_mul (M=512, D=2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_bf16 sigtab_sigmoid_gate_mul (M=512, D=2048)", A{ .c = &ctx, .pso = pso_gm, .x = a_t, .g = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .x = a_t, .g = b_t, .st = sigtab, .y = y2 }, &err_count)) |res| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_bf16 sigtab_sigmoid_gate_mul (M=512, D=2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // 2) sigtab_strided_sigmoid_gate_mul ([1, 512, 16, 128] transposed)
@@ -545,8 +612,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_sgm, .x = a_t, .g = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .x = a_t, .g = b_t, .st = sigtab, .y = y2 });
-            try rows.append(std.testing.allocator, .{ .name = "nax_bf16 sigtab_strided_gate_mul (512x16x128)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_bf16 sigtab_strided_gate_mul (512x16x128)", A{ .c = &ctx, .pso = pso_sgm, .x = a_t, .g = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .x = a_t, .g = b_t, .st = sigtab, .y = y2 }, &err_count)) |res| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_bf16 sigtab_strided_gate_mul (512x16x128)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // 3) sigtab_swiglu
@@ -578,8 +646,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_sw, .g = a_t, .u = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .g = a_t, .u = b_t, .st = sigtab, .y = y2 });
-            try rows.append(std.testing.allocator, .{ .name = "nax_bf16 sigtab_swiglu (M=512, F=2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_bf16 sigtab_swiglu (M=512, F=2048)", A{ .c = &ctx, .pso = pso_sw, .g = a_t, .u = b_t, .st = sigtab, .y = y1 }, B{ .c = &ctx, .g = a_t, .u = b_t, .st = sigtab, .y = y2 }, &err_count)) |res| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_bf16 sigtab_swiglu (M=512, F=2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // 4) sigtab_swiglu_joined ([512, 2048] -> [512, 1024])
@@ -614,8 +683,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_swj, .both = both, .st = sigtab, .y = j1 }, B{ .c = &ctx, .both = both, .st = sigtab, .y = j2 });
-            try rows.append(std.testing.allocator, .{ .name = "nax_bf16 sigtab_swiglu_joined (M=512, F=1024)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(j1.hostSlice(u16).?, j2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_bf16 sigtab_swiglu_joined (M=512, F=1024)", A{ .c = &ctx, .pso = pso_swj, .both = both, .st = sigtab, .y = j1 }, B{ .c = &ctx, .both = both, .st = sigtab, .y = j2 }, &err_count)) |res| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_bf16 sigtab_swiglu_joined (M=512, F=1024)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(j1.hostSlice(u16).?, j2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
     }
 
@@ -663,8 +733,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 return (try cb.commitAndWait()).elapsedMs() * 1000.0;
             }
         };
-        const res = try pairedABBA(A{ .c = &ctx, .pso = pso_u, .wp = wp, .ms = ms, .y = y1 }, B{ .c = &ctx, .wp = wp, .ms = ms, .y = y2 });
-        try rows.append(std.testing.allocator, .{ .name = "nax_int8 hint4l_g16_m8_unpack (MOE-19, 256x2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffI8(y1.hostSlice(i8).?, y2.hostSlice(i8).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+        if (runPairedOrLog("nax_int8 hint4l_g16_m8_unpack (MOE-19, 256x2048)", A{ .c = &ctx, .pso = pso_u, .wp = wp, .ms = ms, .y = y1 }, B{ .c = &ctx, .wp = wp, .ms = ms, .y = y2 }, &err_count)) |res| {
+            try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 hint4l_g16_m8_unpack (MOE-19, 256x2048)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffI8(y1.hostSlice(i8).?, y2.hostSlice(i8).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+        }
     }
 
     // C2) Wave-31B GEMV M=1 and M=4 (4096x4096)
@@ -715,15 +786,16 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = sp.pso, .x = x, .wq = wq, .ws = ws, .y = y1, .m = sp.m }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .y = y2 });
-            try rows.append(std.testing.allocator, .{ .name = sp.label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog(sp.label, A{ .c = &ctx, .pso = sp.pso, .x = x, .wq = wq, .ws = ws, .y = y1, .m = sp.m }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .y = y2 }, &err_count)) |res| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = sp.label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
     }
 
     // C3) LM-Head Block Argmax (HINT8 M=1,4,8,16 + Q4-G64 M=1,16) + BlockArgmaxReducePmass (V=16384, K=2048)
     {
         const V1S6P = extern struct { m: u32, vocab: u32, k: u32, n_tot: u32, num_tgs: u32, has_mask: u32, sc: u32, isc: u32 };
-        const V1S10P = extern struct { m: u32, vocab: u32, k: u32, num_tgs: u32, has_mask: u32, sc: u32, isc: u32 };
+        const V1S10P = V1S6P;
         const V1S7P = extern struct { m: u32, num_tgs: u32, shards: u32, vocab: u32 };
         const pso_s6 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step6_hint8_block_argmax", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
         const pso_s10 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_step10_q4_g64_block_argmax", .msl_source = V1_LM_HEAD_ARGMAX_SRC, .math_mode = .mlx_safe });
@@ -782,10 +854,11 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_s6, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = idx1, .m = M }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = idx2 });
-            const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(idx1.hostSlice(i32).?, idx2.hostSlice(i32).?);
-            const label = try std.fmt.allocPrint(std.testing.allocator, "nax_int8 lm_head_hint8_argmax (M={d}, V=16384)", .{M});
-            try rows.append(std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            const label = try std.fmt.allocPrint(label_alloc, "nax_int8 lm_head_hint8_argmax (M={d}, V=16384)", .{M});
+            if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_s6, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = idx1, .m = M }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = idx2 }, &err_count)) |res| {
+                const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(idx1.hostSlice(i32).?, idx2.hostSlice(i32).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             if (M == 16) {
                 const pm1 = try arena.allocTensor(&.{ 16, SHARDS, 4 }, .float32);
@@ -818,8 +891,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     }
                 };
-                const rr = try pairedABBA(AR{ .c = &ctx, .pso = pso_s7, .ov = v1, .oi = idx1, .pm = pm1 }, BR{ .c = &ctx, .ov = v1, .oi = idx1, .pm = pm2 });
-                try rows.append(std.testing.allocator, .{ .name = "nax_int8 block_argmax_reduce_pmass (M=16, T=1024)", .v1_us = rr.arm_a_us, .v2_us = rr.arm_b_us, .ratio = rr.ratio, .mismatches = diffF32(pm1.hostSlice(f32).?, pm2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                if (runPairedOrLog("nax_int8 block_argmax_reduce_pmass (M=16, T=1024)", AR{ .c = &ctx, .pso = pso_s7, .ov = v1, .oi = idx1, .pm = pm1 }, BR{ .c = &ctx, .ov = v1, .oi = idx1, .pm = pm2 }, &err_count)) |rr| {
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 block_argmax_reduce_pmass (M=16, T=1024)", .v1_us = rr.arm_a_us, .v2_us = rr.arm_b_us, .ratio = rr.ratio, .mismatches = diffF32(pm1.hostSlice(f32).?, pm2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
         }
 
@@ -845,7 +919,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 pub fn run(self: @This()) !f64 {
                     var cb = try self.c.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    const p = V1S10P{ .m = M, .vocab = V, .k = K, .num_tgs = NTG_Q4, .has_mask = 0, .sc = 0, .isc = 0 };
+                    const p = V1S10P{ .m = M, .vocab = V, .k = K, .n_tot = V, .num_tgs = NTG_Q4, .has_mask = 0, .sc = 0, .isc = 0 };
                     enc.setPipeline(self.pso);
                     try enc.setTensorReadOnly(self.x, 0);
                     try enc.setTensorReadOnly(self.wq, 1);
@@ -871,9 +945,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_s10, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = qidx1 }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = qidx2 });
-            const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(qidx1.hostSlice(i32).?, qidx2.hostSlice(i32).?);
-            try rows.append(std.testing.allocator, .{ .name = "nax_int8 lm_head_q4_g64_argmax (M=16, V=16384)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_int8 lm_head_q4_g64_argmax (M=16, V=16384)", A{ .c = &ctx, .pso = pso_s10, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v1, .oi = qidx1 }, B{ .c = &ctx, .x = x, .wq = wq, .ws = ws, .mk = mask, .ov = v2, .oi = qidx2 }, &err_count)) |res| {
+                const bad = diffF32(v1.hostSlice(f32).?, v2.hostSlice(f32).?) + diffI32(qidx1.hostSlice(i32).?, qidx2.hostSlice(i32).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 lm_head_q4_g64_argmax (M=16, V=16384)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
     }
 
@@ -940,19 +1015,21 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_m27_bf, .x = x, .wr = wr, .wsg = wsg, .i = ridx1, .s = s1, .g = g1, .m = M }, B{ .c = &ctx, .x = x, .wr = wr, .wsg = wsg, .i = ridx2, .s = s2, .g = g2 });
-            const bad = diffU32(ridx1.hostSlice(u32).?, ridx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
-            const label = try std.fmt.allocPrint(std.testing.allocator, "nax_int8 moe_router_decode_bf16 (M={d}, E=256)", .{M});
-            try rows.append(std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            const label = try std.fmt.allocPrint(label_alloc, "nax_int8 moe_router_decode_bf16 (M={d}, E=256)", .{M});
+            if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_m27_bf, .x = x, .wr = wr, .wsg = wsg, .i = ridx1, .s = s1, .g = g1, .m = M }, B{ .c = &ctx, .x = x, .wr = wr, .wsg = wsg, .i = ridx2, .s = s2, .g = g2 }, &err_count)) |res| {
+                const bad = diffU32(ridx1.hostSlice(u32).?, ridx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             if (M == 16) {
                 const sf1 = try arena.allocTensor(&.{16 * TOPK}, .float32);
                 const gf1 = try arena.allocTensor(&.{16}, .float32);
                 const sf2 = try arena.allocTensor(&.{16 * TOPK}, .float32);
                 const gf2 = try arena.allocTensor(&.{16}, .float32);
-                const rf = try pairedABBA(A{ .c = &ctx, .pso = pso_m27_f32, .x = x, .wr = wr, .wsg = wsg, .i = ridx1, .s = sf1, .g = gf1, .m = M }, B{ .c = &ctx, .x = x, .wr = wr, .wsg = wsg, .i = ridx2, .s = sf2, .g = gf2 });
-                const b2 = diffU32(ridx1.hostSlice(u32).?, ridx2.hostSlice(u32).?) + diffF32(sf1.hostSlice(f32).?, sf2.hostSlice(f32).?) + diffF32(gf1.hostSlice(f32).?, gf2.hostSlice(f32).?);
-                try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_router_decode_f32 (M=16, E=256)", .v1_us = rf.arm_a_us, .v2_us = rf.arm_b_us, .ratio = rf.ratio, .mismatches = b2, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                if (runPairedOrLog("nax_int8 moe_router_decode_f32 (M=16, E=256)", A{ .c = &ctx, .pso = pso_m27_f32, .x = x, .wr = wr, .wsg = wsg, .i = ridx1, .s = sf1, .g = gf1, .m = M }, B{ .c = &ctx, .x = x, .wr = wr, .wsg = wsg, .i = ridx2, .s = sf2, .g = gf2 }, &err_count)) |rf| {
+                    const b2 = diffU32(ridx1.hostSlice(u32).?, ridx2.hostSlice(u32).?) + diffF32(sf1.hostSlice(f32).?, sf2.hostSlice(f32).?) + diffF32(gf1.hostSlice(f32).?, gf2.hostSlice(f32).?);
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_router_decode_f32 (M=16, E=256)", .v1_us = rf.arm_a_us, .v2_us = rf.arm_b_us, .ratio = rf.ratio, .mismatches = b2, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
         }
 
@@ -1010,9 +1087,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_m35, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx1, .s = s1, .g = g1 }, B{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx2, .s = s2, .g = g2 });
-            const bad = diffU32(p_idx1.hostSlice(u32).?, p_idx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
-            try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_router_prefill_i8 (M=512, E=256)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_int8 moe_router_prefill_i8 (M=512, E=256)", A{ .c = &ctx, .pso = pso_m35, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx1, .s = s1, .g = g1 }, B{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .wsg = wsg, .i = p_idx2, .s = s2, .g = g2 }, &err_count)) |res| {
+                const bad = diffU32(p_idx1.hostSlice(u32).?, p_idx2.hostSlice(u32).?) + diffU16(s1.hostSlice(u16).?, s2.hostSlice(u16).?) + diffU16(g1.hostSlice(u16).?, g2.hostSlice(u16).?);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_router_prefill_i8 (M=512, E=256)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // MODE 28 PairTiles (tc=4096)
@@ -1058,10 +1136,11 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const res = try pairedABBA(A{ .c = &ctx, .pso = pso_m28, .t = tiles, .tc = tc_t, .pt = pt1, .pc = pc1 }, B{ .c = &ctx, .t = tiles, .tc = tc_t, .pt = pt2, .pc = pc2 });
-            const cnt = pc1.hostSlice(u32).?[0];
-            const bad = @as(usize, if (cnt != pc2.hostSlice(u32).?[0]) 1 else 0) + diffU32(pt1.hostSlice(u32).?[0 .. cnt * 4], pt2.hostSlice(u32).?[0 .. cnt * 4]);
-            try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_pair_tiles (MODE 28, tc=4096)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_int8 moe_pair_tiles (MODE 28, tc=4096)", A{ .c = &ctx, .pso = pso_m28, .t = tiles, .tc = tc_t, .pt = pt1, .pc = pc1 }, B{ .c = &ctx, .t = tiles, .tc = tc_t, .pt = pt2, .pc = pc2 }, &err_count)) |res| {
+                const cnt = pc1.hostSlice(u32).?[0];
+                const bad = @as(usize, if (cnt != pc2.hostSlice(u32).?[0]) 1 else 0) + diffU32(pt1.hostSlice(u32).?[0 .. cnt * 4], pt2.hostSlice(u32).?[0 .. cnt * 4]);
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_pair_tiles (MODE 28, tc=4096)", .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = bad, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // DET_I32=2 Finalize plain & shared (M=32 & M=512, K=2048)
@@ -1115,9 +1194,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     }
                 };
-                const res = try pairedABBA(A{ .c = &ctx, .pso = pso_dp, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .y = y1, .m = M }, B{ .c = &ctx, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .y = y2 });
-                const label = try std.fmt.allocPrint(std.testing.allocator, "nax_int8 moe_det_i32_finalize_plain (M={d}, K=2048)", .{M});
-                try rows.append(std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                const label = try std.fmt.allocPrint(label_alloc, "nax_int8 moe_det_i32_finalize_plain (M={d}, K=2048)", .{M});
+                if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_dp, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .y = y1, .m = M }, B{ .c = &ctx, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .y = y2 }, &err_count)) |res| {
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
 
             // Shared
@@ -1154,9 +1234,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     }
                 };
-                const res = try pairedABBA(A{ .c = &ctx, .pso = pso_ds, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .sh = sh, .gt = gt, .y = y1, .m = M }, B{ .c = &ctx, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .sh = sh, .gt = gt, .y = y2 });
-                const label = try std.fmt.allocPrint(std.testing.allocator, "nax_int8 moe_det_i32_finalize_shared (M={d}, K=2048)", .{M});
-                try rows.append(std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                const label = try std.fmt.allocPrint(label_alloc, "nax_int8 moe_det_i32_finalize_shared (M={d}, K=2048)", .{M});
+                if (runPairedOrLog(label, A{ .c = &ctx, .pso = pso_ds, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .sh = sh, .gt = gt, .y = y1, .m = M }, B{ .c = &ctx, .ya = ya, .yh = yh, .yo = yo, .yr = yr, .sh = sh, .gt = gt, .y = y2 }, &err_count)) |res| {
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = label, .v1_us = res.arm_a_us, .v2_us = res.arm_b_us, .ratio = res.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
         }
 
@@ -1186,9 +1267,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
             @memset(ya.hostSlice(i32).?, 123456);
             fillBf16(sh.hostSlice(u16).?, 0x8701, 1.0);
             fillBf16(gt.hostSlice(u16).?, 0x8702, 1.5);
-            oc.hostSlice(u32).?[0] = 64;
-            for (0..64) |idx| {
-                oi.hostSlice(u32).?[idx] = @intCast(idx * 1021);
+            oc.hostSlice(u32).?[0] = 4096;
+            for (0..4096) |idx| {
+                oi.hostSlice(u32).?[idx] = @intCast(idx * 61);
                 ov.hostSlice(i32).?[idx] = 2;
             }
             @memset(hk1.hostSlice(u32).?, 0);
@@ -1228,8 +1309,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const rb = try pairedABBA(AB{ .c = &ctx, .pso = pso_d5b, .oi = oi, .ov = ov, .oc = oc, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1 }, BB{ .c = &ctx, .oi = oi, .ov = ov, .oc = oc, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2 });
-            try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_det5_hash_build (cnt=64)", .v1_us = rb.arm_a_us, .v2_us = rb.arm_b_us, .ratio = rb.ratio, .mismatches = diffU32(bl1.hostSlice(u32).?, bl2.hostSlice(u32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("nax_int8 moe_det5_hash_build (cnt=4096)", AB{ .c = &ctx, .pso = pso_d5b, .oi = oi, .ov = ov, .oc = oc, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1 }, BB{ .c = &ctx, .oi = oi, .ov = ov, .oc = oc, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2 }, &err_count)) |rb| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_hash_build (cnt=4096)", .v1_us = rb.arm_a_us, .v2_us = rb.arm_b_us, .ratio = rb.ratio, .mismatches = diffU32(bl1.hostSlice(u32).?, bl2.hostSlice(u32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             // Finalize plain
             {
@@ -1262,8 +1344,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     }
                 };
-                const rp = try pairedABBA(AP{ .c = &ctx, .pso = pso_d5p, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .y = y1 }, BP{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .y = y2 });
-                try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_plain (M=512, K=2048)", .v1_us = rp.arm_a_us, .v2_us = rp.arm_b_us, .ratio = rp.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                if (runPairedOrLog("nax_int8 moe_det5_finalize_plain (M=512, K=2048)", AP{ .c = &ctx, .pso = pso_d5p, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .y = y1 }, BP{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .y = y2 }, &err_count)) |rp| {
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_plain (M=512, K=2048)", .v1_us = rp.arm_a_us, .v2_us = rp.arm_b_us, .ratio = rp.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
 
             // Finalize shared
@@ -1299,8 +1382,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     }
                 };
-                const rs = try pairedABBA(AS{ .c = &ctx, .pso = pso_d5s, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .sh = sh, .gt = gt, .y = y1 }, BS{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .sh = sh, .gt = gt, .y = y2 });
-                try rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_shared (M=512, K=2048)", .v1_us = rs.arm_a_us, .v2_us = rs.arm_b_us, .ratio = rs.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                if (runPairedOrLog("nax_int8 moe_det5_finalize_shared (M=512, K=2048)", AS{ .c = &ctx, .pso = pso_d5s, .ya = ya, .hk = hk1, .hv = hv1, .bl = bl1, .st = st1, .sh = sh, .gt = gt, .y = y1 }, BS{ .c = &ctx, .ya = ya, .hk = hk2, .hv = hv2, .bl = bl2, .st = st2, .sh = sh, .gt = gt, .y = y2 }, &err_count)) |rs| {
+                    try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "nax_int8 moe_det5_finalize_shared (M=512, K=2048)", .v1_us = rs.arm_a_us, .v2_us = rs.arm_b_us, .ratio = rs.ratio, .mismatches = diffU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                }
             }
         }
     }
@@ -1367,8 +1451,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const r1 = try pairedABBA(A{ .c = &ctx, .pso = pso_e1_bf, .y = y_g, .z = z_g, .nw = nw, .o = o1 }, B{ .c = &ctx, .y = y_g, .z = z_g, .nw = nw, .o = o2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 epi1_gdn_norm_gate_rot_bf16 (M=16, HV=32)", .v1_us = r1.arm_a_us, .v2_us = r1.arm_b_us, .ratio = r1.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 epi1_gdn_norm_gate_rot_bf16 (M=16, HV=32)", A{ .c = &ctx, .pso = pso_e1_bf, .y = y_g, .z = z_g, .nw = nw, .o = o1 }, B{ .c = &ctx, .y = y_g, .z = z_g, .nw = nw, .o = o2 }, &err_count)) |r1| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi1_gdn_norm_gate_rot_bf16 (M=16, HV=32)", .v1_us = r1.arm_a_us, .v2_us = r1.arm_b_us, .ratio = r1.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             // EPI=3 GDN norm-gate-quant (M=512, HV=32)
             try arena.reset();
@@ -1413,8 +1498,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const r3 = try pairedABBA(A3{ .c = &ctx, .pso = pso_e3, .y = y3, .z = z3, .nw = nw3, .qo = q1, .so = s1 }, B3{ .c = &ctx, .y = y3, .z = z3, .nw = nw3, .qo = q2, .so = s2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 epi3_gdn_norm_gate_quant (M=512, HV=32)", .v1_us = r3.arm_a_us, .v2_us = r3.arm_b_us, .ratio = r3.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 epi3_gdn_norm_gate_quant (M=512, HV=32)", A3{ .c = &ctx, .pso = pso_e3, .y = y3, .z = z3, .nw = nw3, .qo = q1, .so = s1 }, B3{ .c = &ctx, .y = y3, .z = z3, .nw = nw3, .qo = q2, .so = s2 }, &err_count)) |r3| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi3_gdn_norm_gate_quant (M=512, HV=32)", .v1_us = r3.arm_a_us, .v2_us = r3.arm_b_us, .ratio = r3.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // EPI-01 attn_gate_mul_rot_bf16 (M=16, H=16) & EPI=4 strided_attn_gate_quant (M=512, H=16)
@@ -1457,8 +1543,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const r01 = try pairedABBA(A{ .c = &ctx, .pso = pso_e01_bf, .a = attn_t, .qg = qgate, .o = o1 }, B{ .c = &ctx, .a = attn_t, .qg = qgate, .o = o2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 epi01_attn_gate_mul_rot_bf16 (M=16, H=16)", .v1_us = r01.arm_a_us, .v2_us = r01.arm_b_us, .ratio = r01.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 epi01_attn_gate_mul_rot_bf16 (M=16, H=16)", A{ .c = &ctx, .pso = pso_e01_bf, .a = attn_t, .qg = qgate, .o = o1 }, B{ .c = &ctx, .a = attn_t, .qg = qgate, .o = o2 }, &err_count)) |r01| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi01_attn_gate_mul_rot_bf16 (M=16, H=16)", .v1_us = r01.arm_a_us, .v2_us = r01.arm_b_us, .ratio = r01.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             // EPI=4 (M=512, H=16)
             try arena.reset();
@@ -1500,8 +1587,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const r4 = try pairedABBA(A4{ .c = &ctx, .pso = pso_e4, .a = a4, .qg = qg4, .qo = q1, .so = s1 }, B4{ .c = &ctx, .a = a4, .qg = qg4, .qo = q2, .so = s2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 epi4_strided_attn_gate_quant (M=512, H=16)", .v1_us = r4.arm_a_us, .v2_us = r4.arm_b_us, .ratio = r4.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 epi4_strided_attn_gate_quant (M=512, H=16)", A4{ .c = &ctx, .pso = pso_e4, .a = a4, .qg = qg4, .qo = q1, .so = s1 }, B4{ .c = &ctx, .a = a4, .qg = qg4, .qo = q2, .so = s2 }, &err_count)) |r4| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi4_strided_attn_gate_quant (M=512, H=16)", .v1_us = r4.arm_a_us, .v2_us = r4.arm_b_us, .ratio = r4.ratio, .mismatches = diffI8(q1.hostSlice(i8).?, q2.hostSlice(i8).?) + diffF32(s1.hostSlice(f32).?, s2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // EPI=9 rms_norm_rot_bf16 (M=16, D=2048) & h256_rot_bf16 (M=16, K=2048)
@@ -1542,8 +1630,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const r9 = try pairedABBA(A9{ .c = &ctx, .pso = pso_e9_bf, .x = x, .nw = nw, .o = o1 }, B9{ .c = &ctx, .x = x, .nw = nw, .o = o2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 epi9_rms_norm_rot_bf16 (M=16, D=2048)", .v1_us = r9.arm_a_us, .v2_us = r9.arm_b_us, .ratio = r9.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 epi9_rms_norm_rot_bf16 (M=16, D=2048)", A9{ .c = &ctx, .pso = pso_e9_bf, .x = x, .nw = nw, .o = o1 }, B9{ .c = &ctx, .x = x, .nw = nw, .o = o2 }, &err_count)) |r9| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 epi9_rms_norm_rot_bf16 (M=16, D=2048)", .v1_us = r9.arm_a_us, .v2_us = r9.arm_b_us, .ratio = r9.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
 
             const AH = struct {
                 c: *qs.Context, pso: qs.Pipeline, x: qs.Tensor, o: qs.Tensor,
@@ -1570,8 +1659,9 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const rh = try pairedABBA(AH{ .c = &ctx, .pso = pso_h2_bf, .x = x, .o = o1 }, BH{ .c = &ctx, .x = x, .o = o2 });
-            try rows.append(std.testing.allocator, .{ .name = "qwen4 h256_rot_bf16 (M=16, K=2048)", .v1_us = rh.arm_a_us, .v2_us = rh.arm_b_us, .ratio = rh.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            if (runPairedOrLog("qwen4 h256_rot_bf16 (M=16, K=2048)", AH{ .c = &ctx, .pso = pso_h2_bf, .x = x, .o = o1 }, BH{ .c = &ctx, .x = x, .o = o2 }, &err_count)) |rh| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "qwen4 h256_rot_bf16 (M=16, K=2048)", .v1_us = rh.arm_a_us, .v2_us = rh.arm_b_us, .ratio = rh.ratio, .mismatches = diffU16(o1.hostSlice(u16).?, o2.hostSlice(u16).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
 
         // QSA K43 Pooled Decode Scorer (B=8, W=4, NB=512)
@@ -1676,11 +1766,14 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const rk = try pairedABBA(
+            if (runPairedOrLog(
+                "attn qsa_k43_score_decode_pooled (B=8, W=4, NB=512)",
                 AK{ .c = &ctx, .pso = pso_k43, .q = q_bat, .kr = kraw_bat, .pk = pooled_k_pool, .rt = raw_tail_pool, .kn = knorm_b, .g = gids_b, .vf = vflags_b, .sr = slot_rows, .mb = meta_b, .dp = dep_in, .o = o1 },
                 BK{ .c = &ctx, .q = q_bat, .kr = kraw_bat, .pk = pooled_k_pool, .rt = raw_tail_pool, .kn = knorm_b, .g = gids_b, .vf = vflags_b, .sr = slot_rows, .mb = meta_b, .dp = dep_in, .o = o2 },
-            );
-            try rows.append(std.testing.allocator, .{ .name = "attn qsa_k43_score_decode_pooled (B=8, W=4, NB=512)", .v1_us = rk.arm_a_us, .v2_us = rk.arm_b_us, .ratio = rk.ratio, .mismatches = diffF32(o1.hostSlice(f32).?, o2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+                &err_count,
+            )) |rk| {
+                try appendAndPrintRow(&rows, std.testing.allocator, .{ .name = "attn qsa_k43_score_decode_pooled (B=8, W=4, NB=512)", .v1_us = rk.arm_a_us, .v2_us = rk.arm_b_us, .ratio = rk.ratio, .mismatches = diffF32(o1.hostSlice(f32).?, o2.hostSlice(f32).?), .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = MIN_RATIO });
+            }
         }
     }
 
@@ -1800,18 +1893,24 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                 }
             };
 
-            const r_mix = try pairedABBA(
+            const l1 = try std.fmt.allocPrint(label_alloc, "HC v1_smallm_nax vs v2_HcMixCore_only (M={d})", .{M});
+            const l2 = try std.fmt.allocPrint(label_alloc, "HC v1_smallm_nax vs v2_full_exact_hc  (M={d})", .{M});
+            if (runPairedOrLog(
+                l1,
                 ArmV1SmallMNax{ .c = &ctx, .p25 = pso_hc25, .p24 = pso_hc24, .h = h_in, .nw = norm_w, .dq = down_q, .ds = down_s, .uq = up_q, .us = up_s, .ir = inv_rms, .dp = down_part, .mx = mixed_v1, .m = M },
                 ArmV2HcMixOnly{ .c = &ctx, .h = h_in, .br = br_out, .inj = inj_w, .mxw = mix_w, .nw = norm_w, .hn = h_next, .mx = mixed_v2 },
-            );
-            const r_full = try pairedABBA(
+                &err_count,
+            )) |r_mix| {
+                try appendAndPrintRow(&hc_cost_rows, std.testing.allocator, .{ .name = l1, .v1_us = r_mix.arm_a_us, .v2_us = r_mix.arm_b_us, .ratio = r_mix.ratio, .mismatches = 0, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = 0.0 });
+            }
+            if (runPairedOrLog(
+                l2,
                 ArmV1SmallMNax{ .c = &ctx, .p25 = pso_hc25, .p24 = pso_hc24, .h = h_in, .nw = norm_w, .dq = down_q, .ds = down_s, .uq = up_q, .us = up_s, .ir = inv_rms, .dp = down_part, .mx = mixed_v1, .m = M },
                 ArmV2FullExactHc{ .c = &ctx, .h = h_in, .br = br_out, .inj = inj_w, .mxw = mix_w, .nw = norm_w, .hn = h_next, .mx = mixed_v2, .xq8 = x_q_8k, .xs8 = x_s_8k, .dq = down_q, .ds = down_s, .dbf = down_bf, .diq = down_iq, .dis = down_is, .uq = up_q, .us = up_s, .ubf = up_bf },
-            );
-            const l1 = try std.fmt.allocPrint(std.testing.allocator, "HC v1_smallm_nax vs v2_HcMixCore_only (M={d})", .{M});
-            const l2 = try std.fmt.allocPrint(std.testing.allocator, "HC v1_smallm_nax vs v2_full_exact_hc  (M={d})", .{M});
-            try hc_cost_rows.append(std.testing.allocator, .{ .name = l1, .v1_us = r_mix.arm_a_us, .v2_us = r_mix.arm_b_us, .ratio = r_mix.ratio, .mismatches = 0, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = 0.0 });
-            try hc_cost_rows.append(std.testing.allocator, .{ .name = l2, .v1_us = r_full.arm_a_us, .v2_us = r_full.arm_b_us, .ratio = r_full.ratio, .mismatches = 0, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = 0.0 });
+                &err_count,
+            )) |r_full| {
+                try appendAndPrintRow(&hc_cost_rows, std.testing.allocator, .{ .name = l2, .v1_us = r_full.arm_a_us, .v2_us = r_full.arm_b_us, .ratio = r_full.ratio, .mismatches = 0, .calls = ABBA_SAMPLES_PER_ARM, .min_ratio = 0.0 });
+            }
         }
     }
 
@@ -1841,9 +1940,10 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            const us = try timeStandalone(Arm{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y });
-            const label = try std.fmt.allocPrint(std.testing.allocator, "nax_int8 narrow_m16_bn64 (M={d}, 2048x2048)", .{M});
-            try standalone_rows.append(std.testing.allocator, .{ .name = label, .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            const label = try std.fmt.allocPrint(label_alloc, "nax_int8 narrow_m16_bn64 (M={d}, 2048x2048)", .{M});
+            if (runStandaloneOrLog(label, Arm{ .c = &ctx, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .y = y }, &err_count)) |us| {
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = label, .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
         }
 
         // MoE Stage-2 DET_I32=2 scatter (i8_b256f & hint4l_g16, M=32, E=8, N=2048, K=512)
@@ -1906,8 +2006,12 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            try standalone_rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_scatter_det_i32 (M=32, E=8)", .v2_us = try timeStandalone(ArmI8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .rws = rws, .ya = ya, .yh = yh, .yo = yo, .yr = yr }), .calls = ABBA_SAMPLES_PER_ARM });
-            try standalone_rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_hint4l_g16_scatter_det_i32 (M=32, E=8)", .v2_us = try timeStandalone(ArmH4{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wp = wp4, .ms = ms4, .ws = ws, .rws = rws, .ya = ya, .yh = yh, .yo = yo, .yr = yr }), .calls = ABBA_SAMPLES_PER_ARM });
+            if (runStandaloneOrLog("nax_int8 moe_i8_b256f_scatter_det_i32 (M=32, E=8)", ArmI8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .rws = rws, .ya = ya, .yh = yh, .yo = yo, .yr = yr }, &err_count)) |us| {
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_scatter_det_i32 (M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
+            if (runStandaloneOrLog("nax_int8 moe_hint4l_g16_scatter_det_i32 (M=32, E=8)", ArmH4{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wp = wp4, .ms = ms4, .ws = ws, .rws = rws, .ya = ya, .yh = yh, .yo = yo, .yr = yr }, &err_count)) |us| {
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_hint4l_g16_scatter_det_i32 (M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
 
             // Served DET_I32=5 scatter (i8_b256f & hint4l_g16, M=32, E=8)
             const d5_oi = try arena.allocTensor(&.{int8.moe_det_i32.DET5_LOG_CAP}, .uint32);
@@ -1934,8 +2038,12 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 }
             };
-            try standalone_rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_scatter_det5 (M=32, E=8)", .v2_us = try timeStandalone(ArmD5I8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }), .calls = ABBA_SAMPLES_PER_ARM });
-            try standalone_rows.append(std.testing.allocator, .{ .name = "nax_int8 moe_hint4l_g16_scatter_det5 (M=32, E=8)", .v2_us = try timeStandalone(ArmD5H4{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wp = wp4, .ms = ms4, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }), .calls = ABBA_SAMPLES_PER_ARM });
+            if (runStandaloneOrLog("nax_int8 moe_i8_b256f_scatter_det5 (M=32, E=8)", ArmD5I8{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wq = wq, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }, &err_count)) |us| {
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_i8_b256f_scatter_det5 (M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
+            if (runStandaloneOrLog("nax_int8 moe_hint4l_g16_scatter_det5 (M=32, E=8)", ArmD5H4{ .c = &ctx, .offs = offs, .toks = toks, .xq = xq, .xs = xs, .wp = wp4, .ms = ms4, .ws = ws, .rws = rws, .ya = ya, .oi = d5_oi, .ov = d5_ov, .oc = d5_oc }, &err_count)) |us| {
+                try appendAndPrintStandalone(&standalone_rows, std.testing.allocator, .{ .name = "nax_int8 moe_hint4l_g16_scatter_det5 (M=32, E=8)", .v2_us = us, .calls = ABBA_SAMPLES_PER_ARM });
+            }
         }
     }
 
@@ -1947,7 +2055,7 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
         std.debug.print("  {s:<52} | v2={d:8.1} us | calls={d}\n", .{ sr.name, sr.v2_us, sr.calls });
     }
 
-    // Complete 122-graph untimed listing (never counted as passed)
+    // Complete 125-graph untimed listing (never counted as passed)
     std.debug.print("\n=== Non-Hot / Untimed Graphs (NOT counted as passed) ===\n", .{});
     var untimed_count: usize = 0;
     inline for (.{
@@ -1970,7 +2078,14 @@ test "v2-vs-v1 Qwen4 complete hot-graph paired A/B/B/A gate + HcMix vs v1 small-
     try std.testing.expectEqual(@as(usize, 125), timed_count + untimed_count);
 
     // Fail-closed assertions on ALL v2-vs-v1 hot Qwen4 pairs
+    try std.testing.expectEqual(@as(usize, 0), err_count);
     for (rows.items) |r| {
+        if (r.mismatches != 0) {
+            std.debug.print("[HOT-FAIL-MISMATCH] graph={s} mismatches={d}\n", .{ r.name, r.mismatches });
+        }
+        if (r.ratio < r.min_ratio) {
+            std.debug.print("[HOT-FAIL-SPEED] graph={s} ratio={d:.3}x < min={d:.2}x\n", .{ r.name, r.ratio, r.min_ratio });
+        }
         try std.testing.expectEqual(@as(usize, 0), r.mismatches);
         try std.testing.expect(r.ratio >= r.min_ratio);
     }

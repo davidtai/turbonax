@@ -58,6 +58,60 @@ struct MoeRouterBf16DecodeLoader {
         const device bfloat* W_R = reinterpret_cast<const device bfloat*>(b.qs__op_w_r);
         const device bfloat* W_SG = reinterpret_cast<const device bfloat*>(b.qs__op_w_sg);
 
+        // Specialized zero-division fast path for served Qwen4 shape (K=2048, E=256, NSG=8)
+        if (K == 2048 && E == 256) {
+            constexpr int KC = 2048;
+            constexpr int EC = 256;
+            constexpr int NSGC = 8;
+            constexpr int TGC = 256;
+            const size_t x_row = size_t(m) * size_t(KC);
+            float sg_acc = 0.0f;
+            for (int k = int(tid) * 8; k < KC; k += TGC * 8) {
+                const uint4 xv = *(const device uint4*)(X + x_row + size_t(k));
+                const uint4 wv = *(const device uint4*)(W_SG + size_t(k));
+                *(threadgroup uint4*)(x_tg + k) = xv;
+                const vec<bfloat, 4> x0 = as_type<vec<bfloat, 4>>(xv.xy);
+                const vec<bfloat, 4> x1 = as_type<vec<bfloat, 4>>(xv.zw);
+                const vec<bfloat, 4> w0 = as_type<vec<bfloat, 4>>(wv.xy);
+                const vec<bfloat, 4> w1 = as_type<vec<bfloat, 4>>(wv.zw);
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                    sg_acc = metal::fma(float(x0[r]), float(w0[r]), sg_acc);
+                    sg_acc = metal::fma(float(x1[r]), float(w1[r]), sg_acc);
+                }
+            }
+            sg_acc = simd_sum(sg_acc);
+            if (lane == 0u) sg_part[sgid] = sg_acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const size_t col_off = size_t(lane) * 8u;
+            for (int k = int(sgid); k < KC; k += NSGC) {
+                const float xv = float(x_tg[k]);
+                const uint4 wv = *(const device uint4*)(W_R + size_t(k) * size_t(EC) + col_off);
+                const vec<bfloat, 4> w0 = as_type<vec<bfloat, 4>>(wv.xy);
+                const vec<bfloat, 4> w1 = as_type<vec<bfloat, 4>>(wv.zw);
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                    acc[r] = metal::fma(xv, float(w0[r]), acc[r]);
+                    acc[4 + r] = metal::fma(xv, float(w1[r]), acc[4 + r]);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 8; ++r) {
+                red_r[int(sgid) * EC + int(lane) * 8 + r] = acc[r];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                float tot = 0.0f;
+#pragma clang loop unroll(full)
+                for (int g = 0; g < NSGC; ++g) tot += red_r[g * EC + int(tid)];
+                rk[tid] = float(bfloat(tot));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            return;
+        }
+
         const size_t x_row = size_t(m) * size_t(K);
         float sg_acc = 0.0f;
         if ((K & 7) == 0) {
@@ -187,7 +241,7 @@ struct MoeRouterNaxI8PrefillLoader {
         return m;
     }
 
-    template <typename Bindings, typename Params, typename Op, typename C0>
+    template <typename Bindings, typename Params, typename MatT, typename Op, typename C0>
     static QS_DEVICE QS_FORCEINLINE void run_nax_and_sg(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
@@ -198,6 +252,8 @@ struct MoeRouterNaxI8PrefillLoader {
         int rows,
         uint tid,
         QS_SHARED_PTR(qs_u8) smem,
+        thread MatT& tX,
+        thread MatT& tW,
         thread Op& op_m,
         thread C0& c0,
         thread float (&acc)[32],
@@ -219,16 +275,11 @@ struct MoeRouterNaxI8PrefillLoader {
 
         const device int8_t* XQ = reinterpret_cast<const device int8_t*>(b.qs__op_xq);
         const device float* XS = reinterpret_cast<const device float*>(b.qs__op_xs);
-        const device int8_t* WR_Q = reinterpret_cast<const device int8_t*>(b.qs__op_wr_q);
         const device float* WR_S = reinterpret_cast<const device float*>(b.qs__op_wr_s);
         const device float* WSG_ROT = reinterpret_cast<const device float*>(b.qs__op_wsg_rot);
 
         const int KG = K / FG;
         const int sg_b = (KG < 8) ? KG : 8;
-
-        using mat_i8_t = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-        mat_i8_t tX(const_cast<device int8_t*>(XQ) + size_t(m0) * size_t(K), dextents<int32_t, 2>(K, rows), array<int32_t, 2>({1, K}));
-        mat_i8_t tW(const_cast<device int8_t*>(WR_Q), dextents<int32_t, 2>(K, E), array<int32_t, 2>({1, K}));
 
         hover = false;
         hm = held_mask<CAP>(c0, hover);
@@ -242,6 +293,8 @@ struct MoeRouterNaxI8PrefillLoader {
 
         threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem);
         threadgroup float* sw = sx + sg_b * BM;
+#pragma clang loop unroll(full)
+        for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
 
         for (int g0 = 0; g0 < KG; g0 += sg_b) {
             if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -266,75 +319,7 @@ struct MoeRouterNaxI8PrefillLoader {
                 }
             }
 
-            auto sa0 = tX.template slice<FG, BM>(g0 * FG, 0);
-            auto sb0 = tW.template slice<FG, BN>(g0 * FG, 0);
-            op_m.run(sa0, sb0, c0);
-
-            float sg_dot0 = 0.0f;
-            if (sg_row_valid) {
-                const size_t k_off = size_t(g0) * size_t(FG);
-                const device uint4* xp = reinterpret_cast<const device uint4*>(XQ + x_sg_base + k_off);
-                const device float4* wp = reinterpret_cast<const device float4*>(WSG_ROT + k_off + size_t(k_sg));
-#pragma clang loop unroll(full)
-                for (int j = 0; j < KPT / 16; ++j) {
-                    const uint4 xv = xp[j];
-#pragma clang loop unroll(full)
-                    for (int cc = 0; cc < 4; ++cc) {
-                        const char4 q4 = as_type<char4>(xv[cc]);
-                        const float4 w4 = wp[j * 4 + cc];
-                        sg_dot0 = metal::fma(float(q4.x), w4.x, sg_dot0);
-                        sg_dot0 = metal::fma(float(q4.y), w4.y, sg_dot0);
-                        sg_dot0 = metal::fma(float(q4.z), w4.z, sg_dot0);
-                        sg_dot0 = metal::fma(float(q4.w), w4.w, sg_dot0);
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg_row_valid) sg_acc = metal::fma(sg_dot0, sx[r_sg], sg_acc);
-
-            if (g0 == 0) {
-                if (all_held) {
-#pragma clang loop unroll(full)
-                    for (short i = 0; i < CAP; ++i) {
-                        const auto coord = c0.get_multidimensional_index(i);
-                        const int r_c = int(coord[1]);
-                        const int n_c = int(coord[0]);
-                        if (r_c < rows && n_c < E) acc[i] = float(c0[i]) * (sx[r_c] * sw[n_c]);
-                    }
-                } else {
-#pragma clang loop unroll(full)
-                    for (short i = 0; i < CAP; ++i) {
-                        if (((hm >> i) & 1ul) != 0ul) {
-                            const auto coord = c0.get_multidimensional_index(i);
-                            const int r_c = int(coord[1]);
-                            const int n_c = int(coord[0]);
-                            if (r_c < rows && n_c < E) acc[i] = float(c0[i]) * (sx[r_c] * sw[n_c]);
-                        }
-                    }
-                }
-            } else {
-                if (all_held) {
-#pragma clang loop unroll(full)
-                    for (short i = 0; i < CAP; ++i) {
-                        const auto coord = c0.get_multidimensional_index(i);
-                        const int r_c = int(coord[1]);
-                        const int n_c = int(coord[0]);
-                        if (r_c < rows && n_c < E) acc[i] = metal::fma(float(c0[i]), sx[r_c] * sw[n_c], acc[i]);
-                    }
-                } else {
-#pragma clang loop unroll(full)
-                    for (short i = 0; i < CAP; ++i) {
-                        if (((hm >> i) & 1ul) != 0ul) {
-                            const auto coord = c0.get_multidimensional_index(i);
-                            const int r_c = int(coord[1]);
-                            const int n_c = int(coord[0]);
-                            if (r_c < rows && n_c < E) acc[i] = metal::fma(float(c0[i]), sx[r_c] * sw[n_c], acc[i]);
-                        }
-                    }
-                }
-            }
-
-            for (int bi = 1; bi < cnt; ++bi) {
+            for (int bi = 0; bi < cnt; ++bi) {
                 const int g = g0 + bi;
                 auto sa = tX.template slice<FG, BM>(g * FG, 0);
                 auto sb = tW.template slice<FG, BN>(g * FG, 0);
@@ -358,6 +343,7 @@ struct MoeRouterNaxI8PrefillLoader {
                         }
                     }
                 }
+                if (bi == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg_row_valid) sg_acc = metal::fma(sg_dot_b, sx[bi * BM + r_sg], sg_acc);
 
                 const threadgroup float* sxb = sx + bi * BM;
@@ -368,7 +354,7 @@ struct MoeRouterNaxI8PrefillLoader {
                         const auto coord = c0.get_multidimensional_index(i);
                         const int r_c = int(coord[1]);
                         const int n_c = int(coord[0]);
-                        if (r_c < rows && n_c < E) acc[i] = metal::fma(float(c0[i]), sxb[r_c] * swb[n_c], acc[i]);
+                        if (r_c < rows) acc[i] = metal::fma(float(c0[i]), sxb[r_c] * swb[n_c], acc[i]);
                     }
                 } else {
 #pragma clang loop unroll(full)
@@ -377,7 +363,7 @@ struct MoeRouterNaxI8PrefillLoader {
                             const auto coord = c0.get_multidimensional_index(i);
                             const int r_c = int(coord[1]);
                             const int n_c = int(coord[0]);
-                            if (r_c < rows && n_c < E) acc[i] = metal::fma(float(c0[i]), sxb[r_c] * swb[n_c], acc[i]);
+                            if (r_c < rows) acc[i] = metal::fma(float(c0[i]), sxb[r_c] * swb[n_c], acc[i]);
                         }
                     }
                 }
@@ -599,16 +585,19 @@ struct MoeRouterDecodeCore {
             }
             const float snorm = 1.0f / simd_sum(lane_sum);
 
+            // Zero-spill register-resident top-K selection (unrolled over max 8 slots/lane)
             const uint epl = uint((E + 31) / 32);
             float mine[8];
-            for (uint i = 0u; i < epl; ++i) {
+#pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
                 const uint e = lane + 32u * i;
-                mine[i] = (e < uint(E)) ? rk[e] : -INFINITY;
+                mine[i] = (i < epl && e < uint(E)) ? rk[e] : -INFINITY;
             }
             for (int r = 0; r < NK; ++r) {
                 float best = -INFINITY;
                 uint bslot = 0xFFFFFFFFu;
-                for (uint i = 0u; i < epl; ++i) {
+#pragma clang loop unroll(full)
+                for (uint i = 0u; i < 8u; ++i) {
                     if (mine[i] > best) {
                         best = mine[i];
                         bslot = i;
@@ -617,7 +606,13 @@ struct MoeRouterDecodeCore {
                 const float gmax = simd_max(best);
                 const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
                 const uint gidx = metal::min(simd_min(cand), uint(E - 1));
-                if ((gidx & 31u) == lane) mine[gidx >> 5u] = -INFINITY;
+                if ((gidx & 31u) == lane) {
+                    const uint kill_slot = gidx >> 5u;
+#pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 8u; ++i) {
+                        if (i == kill_slot) mine[i] = -INFINITY;
+                    }
+                }
                 if (lane == 0u) sel[r] = gidx;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -703,7 +698,7 @@ struct MoeRouterPrefillI8Core {
         bool sg_row_valid = false;
         int r_sg = 0;
 
-        Loader::run_nax_and_sg(b, p, M, K, E, m0, rows, tid, smem, op_m, c0, acc, hm, all_held, hover, sg_acc, sg_row_valid, r_sg);
+        Loader::run_nax_and_sg(b, p, M, K, E, m0, rows, tid, smem, tX, tW, op_m, c0, acc, hm, all_held, hover, sg_acc, sg_row_valid, r_sg);
 
 #pragma clang loop unroll(full)
         for (ushort sh = 1u; sh < ushort(TPR); sh <<= 1) {
@@ -760,17 +755,19 @@ struct MoeRouterPrefillI8Core {
                 const threadgroup float* rk = s_logits + lr * E;
                 float mine[8];
                 float mx = -INFINITY;
-                for (uint i = 0u; i < epl; ++i) {
+#pragma clang loop unroll(full)
+                for (uint i = 0u; i < 8u; ++i) {
                     const uint e = lane + 32u * i;
-                    const float v = (e < uint(E)) ? rk[e] : -INFINITY;
+                    const float v = (i < epl && e < uint(E)) ? rk[e] : -INFINITY;
                     mine[i] = v;
                     mx = metal::max(mx, v);
                 }
                 const float smax = simd_max(mx);
                 float acc_s = 0.0f;
-                for (uint i = 0u; i < epl; ++i) {
+#pragma clang loop unroll(full)
+                for (uint i = 0u; i < 8u; ++i) {
                     const uint e = lane + 32u * i;
-                    acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
+                    acc_s += (i < epl && e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
                 }
                 const float snorm = 1.0f / simd_sum(acc_s);
 
@@ -779,7 +776,8 @@ struct MoeRouterPrefillI8Core {
                 for (int k_r = 0; k_r < NK; ++k_r) {
                     float best = -INFINITY;
                     uint bslot = 0xFFFFFFFFu;
-                    for (uint i = 0u; i < epl; ++i) {
+#pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 8u; ++i) {
                         if (mine[i] > best) {
                             best = mine[i];
                             bslot = i;
@@ -788,7 +786,13 @@ struct MoeRouterPrefillI8Core {
                     const float gmax = simd_max(best);
                     const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
                     const uint gidx = metal::min(simd_min(cand), uint(E - 1));
-                    if ((gidx & 31u) == lane) mine[gidx >> 5u] = -INFINITY;
+                    if ((gidx & 31u) == lane) {
+                        const uint kill_slot = gidx >> 5u;
+#pragma clang loop unroll(full)
+                        for (uint i = 0u; i < 8u; ++i) {
+                            if (i == kill_slot) mine[i] = -INFINITY;
+                        }
+                    }
                     if (int(lane) == k_r) {
                         my_sel_idx = gidx;
                         my_sel_val = rk[gidx];

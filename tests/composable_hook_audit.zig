@@ -258,9 +258,9 @@ test "composable_hook_audit: 100% of walked group kernel headers invoke real Bin
         }
     }
     // Walk must discover every `.qkh.hpp` across all 4 active groups (`nax_bf16`, `nax_int8`, `attn`, `qwen4`)
-    // and audit all 37+ active `struct *Core` definitions (DS41 is deferred).
+    // and audit all 37 active `struct *Core` definitions (DS41 is deferred).
     try testing.expect(total_files >= 30);
-    try testing.expect(total_cores >= 37);
+    try testing.expectEqual(@as(usize, 37), total_cores);
 }
 
 test "composable_hook_audit: red-first mutants catch stub, comment-only, and unused-typedef cores" {
