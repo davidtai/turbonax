@@ -48,11 +48,13 @@ struct LmHeadHint8B256LoaderT {
         const device float* ws = reinterpret_cast<const device float*>(b.qs__op_ws);
 
         const int n_tot = int(p.qs__op_n_tot);
-        const int nb = K / 256;
+        const int nb = K >> 8;
         const size_t w_off = size_t(n_safe) * size_t(K);
 
-#pragma clang loop unroll(full)
-        for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+        float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
 
         if (nb > 0) {
             const int k_init = lk * 16;
@@ -74,32 +76,81 @@ struct LmHeadHint8B256LoaderT {
                 const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
                 const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
                 const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
-                const int k = blk * 256 + k_init;
-                for (int m = 0; m < m_rows; ++m) {
-                    const device uint4* xu = reinterpret_cast<const device uint4*>(
-                        x_rot + size_t(m) * size_t(K) + size_t(k)
-                    );
-                    const uint4 u0 = xu[0];
-                    const uint4 u1 = xu[1];
-                    const float4 x0 = float4(as_type<vec<XT, 4>>(u0.xy));
-                    const float4 x1 = float4(as_type<vec<XT, 4>>(u0.zw));
-                    const float4 x2 = float4(as_type<vec<XT, 4>>(u1.xy));
-                    const float4 x3 = float4(as_type<vec<XT, 4>>(u1.zw));
-                    const float d = metal::dot(x0, w0) + metal::dot(x1, w1) +
-                                    metal::dot(x2, w2) + metal::dot(x3, w3);
-                    acc[m] = metal::fma(d, ws_cur, acc[m]);
+                const size_t k_off = size_t(blk * 256 + k_init);
+                const device XT* x_base = x_rot + k_off;
+#define QS_H8_DOT_ROW(M_IDX_, ACC_) \
+                do { \
+                    const device uint4* xu = reinterpret_cast<const device uint4*>(x_base + size_t(M_IDX_) * size_t(K)); \
+                    const uint4 u0 = xu[0]; \
+                    const uint4 u1 = xu[1]; \
+                    const float4 x0 = float4(as_type<vec<XT, 4>>(u0.xy)); \
+                    const float4 x1 = float4(as_type<vec<XT, 4>>(u0.zw)); \
+                    const float4 x2 = float4(as_type<vec<XT, 4>>(u1.xy)); \
+                    const float4 x3 = float4(as_type<vec<XT, 4>>(u1.zw)); \
+                    const float d = metal::dot(x0, w0) + metal::dot(x1, w1) + \
+                                    metal::dot(x2, w2) + metal::dot(x3, w3); \
+                    (ACC_) = metal::fma(d, ws_cur, (ACC_)); \
+                } while (0)
+                QS_H8_DOT_ROW(0, a0);
+                if (m_rows > 1) {
+                    QS_H8_DOT_ROW(1, a1);
+                    if (m_rows > 2) QS_H8_DOT_ROW(2, a2);
+                    if (m_rows > 3) QS_H8_DOT_ROW(3, a3);
+                    if (m_rows > 4) {
+                        QS_H8_DOT_ROW(4, a4);
+                        if (m_rows > 5) QS_H8_DOT_ROW(5, a5);
+                        if (m_rows > 6) QS_H8_DOT_ROW(6, a6);
+                        if (m_rows > 7) QS_H8_DOT_ROW(7, a7);
+                        if (m_rows > 8) {
+                            QS_H8_DOT_ROW(8, a8);
+                            if (m_rows > 9) QS_H8_DOT_ROW(9, a9);
+                            if (m_rows > 10) QS_H8_DOT_ROW(10, a10);
+                            if (m_rows > 11) QS_H8_DOT_ROW(11, a11);
+                            if (m_rows > 12) QS_H8_DOT_ROW(12, a12);
+                            if (m_rows > 13) QS_H8_DOT_ROW(13, a13);
+                            if (m_rows > 14) QS_H8_DOT_ROW(14, a14);
+                            if (m_rows > 15) QS_H8_DOT_ROW(15, a15);
+                        }
+                    }
                 }
+#undef QS_H8_DOT_ROW
                 w4_cur = w4_nxt;
                 ws_cur = ws_nxt;
             }
         }
 
-        for (int m = 0; m < m_rows; ++m) {
-#pragma clang loop unroll(full)
-            for (ushort off = 1; off < 16u; off <<= 1) {
-                acc[m] += simd_shuffle_xor(acc[m], off);
+#define QS_H8_RED(M_IDX_, ACC_) \
+        do { \
+            float v_ = (ACC_); \
+            v_ += simd_shuffle_xor(v_, ushort(1)); \
+            v_ += simd_shuffle_xor(v_, ushort(2)); \
+            v_ += simd_shuffle_xor(v_, ushort(4)); \
+            v_ += simd_shuffle_xor(v_, ushort(8)); \
+            acc[(M_IDX_)] = v_; \
+        } while (0)
+        QS_H8_RED(0, a0);
+        if (m_rows > 1) {
+            QS_H8_RED(1, a1);
+            if (m_rows > 2) QS_H8_RED(2, a2);
+            if (m_rows > 3) QS_H8_RED(3, a3);
+            if (m_rows > 4) {
+                QS_H8_RED(4, a4);
+                if (m_rows > 5) QS_H8_RED(5, a5);
+                if (m_rows > 6) QS_H8_RED(6, a6);
+                if (m_rows > 7) QS_H8_RED(7, a7);
+                if (m_rows > 8) {
+                    QS_H8_RED(8, a8);
+                    if (m_rows > 9) QS_H8_RED(9, a9);
+                    if (m_rows > 10) QS_H8_RED(10, a10);
+                    if (m_rows > 11) QS_H8_RED(11, a11);
+                    if (m_rows > 12) QS_H8_RED(12, a12);
+                    if (m_rows > 13) QS_H8_RED(13, a13);
+                    if (m_rows > 14) QS_H8_RED(14, a14);
+                    if (m_rows > 15) QS_H8_RED(15, a15);
+                }
             }
         }
+#undef QS_H8_RED
     }
 #endif
 };
@@ -176,16 +227,18 @@ struct LmHeadQ4G64LoaderT {
         const device uchar* wq_q4 = reinterpret_cast<const device uchar*>(b.qs__op_wq_q4);
         const device half* ws_q4 = reinterpret_cast<const device half*>(b.qs__op_ws_q4);
 
-        const int nb = K / 256;
-        const int ng64 = K / 64;
-        const device uchar* w_row = wq_q4 + size_t(n_safe) * size_t(K / 2);
+        const int nb = K >> 8;
+        const int ng64 = K >> 6;
+        const device uchar* w_row = wq_q4 + size_t(n_safe) * size_t(K >> 1);
         const device half* ws_row = ws_q4 + size_t(n_safe) * size_t(ng64);
 
         const ushort4 q4_mask_h = ushort4(0x6400u);
         const half4 q4_bias_h = half4(1032.0h);
 
-#pragma clang loop unroll(full)
-        for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+        float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
 
         if (nb > 0) {
             const int k_init = lk * 32;
@@ -212,33 +265,81 @@ struct LmHeadQ4G64LoaderT {
                 const half4 w6 = as_type<half4>((ushort4(u3, u3 >> 4, u3 >> 8, u3 >> 12) & ushort4(0xFu)) | q4_mask_h) - q4_bias_h;
                 const half4 w7 = as_type<half4>((ushort4(u3 >> 16, u3 >> 20, u3 >> 24, u3 >> 28) & ushort4(0xFu)) | q4_mask_h) - q4_bias_h;
 
-                const int k = blk * 256 + k_init;
-                for (int m = 0; m < m_rows; ++m) {
-                    const device vec<XT, 4>* xp = reinterpret_cast<const device vec<XT, 4>*>(
-                        x_rot + size_t(m) * size_t(K) + size_t(k)
-                    );
-                    half4 ha = w0 * half4(xp[0]);
-                    ha = metal::fma(w1, half4(xp[1]), ha);
-                    ha = metal::fma(w2, half4(xp[2]), ha);
-                    ha = metal::fma(w3, half4(xp[3]), ha);
-                    ha = metal::fma(w4, half4(xp[4]), ha);
-                    ha = metal::fma(w5, half4(xp[5]), ha);
-                    ha = metal::fma(w6, half4(xp[6]), ha);
-                    ha = metal::fma(w7, half4(xp[7]), ha);
-                    const float d = float(ha.x) + float(ha.y) + float(ha.z) + float(ha.w);
-                    acc[m] = metal::fma(d, ws_cur, acc[m]);
+                const size_t k_off = size_t(blk * 256 + k_init);
+                const device XT* x_base = x_rot + k_off;
+#define QS_Q4_DOT_ROW(M_IDX_, ACC_) \
+                do { \
+                    const device vec<XT, 4>* xp = reinterpret_cast<const device vec<XT, 4>*>(x_base + size_t(M_IDX_) * size_t(K)); \
+                    half4 ha = w0 * half4(xp[0]); \
+                    ha = metal::fma(w1, half4(xp[1]), ha); \
+                    ha = metal::fma(w2, half4(xp[2]), ha); \
+                    ha = metal::fma(w3, half4(xp[3]), ha); \
+                    ha = metal::fma(w4, half4(xp[4]), ha); \
+                    ha = metal::fma(w5, half4(xp[5]), ha); \
+                    ha = metal::fma(w6, half4(xp[6]), ha); \
+                    ha = metal::fma(w7, half4(xp[7]), ha); \
+                    const float d = float(ha.x) + float(ha.y) + float(ha.z) + float(ha.w); \
+                    (ACC_) = metal::fma(d, ws_cur, (ACC_)); \
+                } while (0)
+                QS_Q4_DOT_ROW(0, a0);
+                if (m_rows > 1) {
+                    QS_Q4_DOT_ROW(1, a1);
+                    if (m_rows > 2) QS_Q4_DOT_ROW(2, a2);
+                    if (m_rows > 3) QS_Q4_DOT_ROW(3, a3);
+                    if (m_rows > 4) {
+                        QS_Q4_DOT_ROW(4, a4);
+                        if (m_rows > 5) QS_Q4_DOT_ROW(5, a5);
+                        if (m_rows > 6) QS_Q4_DOT_ROW(6, a6);
+                        if (m_rows > 7) QS_Q4_DOT_ROW(7, a7);
+                        if (m_rows > 8) {
+                            QS_Q4_DOT_ROW(8, a8);
+                            if (m_rows > 9) QS_Q4_DOT_ROW(9, a9);
+                            if (m_rows > 10) QS_Q4_DOT_ROW(10, a10);
+                            if (m_rows > 11) QS_Q4_DOT_ROW(11, a11);
+                            if (m_rows > 12) QS_Q4_DOT_ROW(12, a12);
+                            if (m_rows > 13) QS_Q4_DOT_ROW(13, a13);
+                            if (m_rows > 14) QS_Q4_DOT_ROW(14, a14);
+                            if (m_rows > 15) QS_Q4_DOT_ROW(15, a15);
+                        }
+                    }
                 }
+#undef QS_Q4_DOT_ROW
                 pw_cur = pw_nxt;
                 ws_cur = ws_nxt;
             }
         }
 
-        for (int m = 0; m < m_rows; ++m) {
-#pragma clang loop unroll(full)
-            for (ushort off = 1; off < 8u; off <<= 1) {
-                acc[m] += simd_shuffle_xor(acc[m], off);
+#define QS_Q4_RED(M_IDX_, ACC_) \
+        do { \
+            float v_ = (ACC_); \
+            v_ += simd_shuffle_xor(v_, ushort(1)); \
+            v_ += simd_shuffle_xor(v_, ushort(2)); \
+            v_ += simd_shuffle_xor(v_, ushort(4)); \
+            acc[(M_IDX_)] = v_; \
+        } while (0)
+        QS_Q4_RED(0, a0);
+        if (m_rows > 1) {
+            QS_Q4_RED(1, a1);
+            if (m_rows > 2) QS_Q4_RED(2, a2);
+            if (m_rows > 3) QS_Q4_RED(3, a3);
+            if (m_rows > 4) {
+                QS_Q4_RED(4, a4);
+                if (m_rows > 5) QS_Q4_RED(5, a5);
+                if (m_rows > 6) QS_Q4_RED(6, a6);
+                if (m_rows > 7) QS_Q4_RED(7, a7);
+                if (m_rows > 8) {
+                    QS_Q4_RED(8, a8);
+                    if (m_rows > 9) QS_Q4_RED(9, a9);
+                    if (m_rows > 10) QS_Q4_RED(10, a10);
+                    if (m_rows > 11) QS_Q4_RED(11, a11);
+                    if (m_rows > 12) QS_Q4_RED(12, a12);
+                    if (m_rows > 13) QS_Q4_RED(13, a13);
+                    if (m_rows > 14) QS_Q4_RED(14, a14);
+                    if (m_rows > 15) QS_Q4_RED(15, a15);
+                }
             }
         }
+#undef QS_Q4_RED
     }
 #endif
 };

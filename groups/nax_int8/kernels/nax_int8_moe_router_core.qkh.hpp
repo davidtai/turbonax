@@ -278,49 +278,97 @@ struct MoeRouterNaxI8PrefillLoader {
         const device float* WR_S = reinterpret_cast<const device float*>(b.qs__op_wr_s);
         const device float* WSG_ROT = reinterpret_cast<const device float*>(b.qs__op_wsg_rot);
 
-        const int KG = K / FG;
-        const int sg_b = (KG < 8) ? KG : 8;
+        const uint KG = uint(K) >> 8u;
+        const uint sg_b = (KG < 8u) ? KG : 8u;
 
         hover = false;
         hm = held_mask<CAP>(c0, hover);
         all_held = (hm == 0xFFFFFFFFul);
 
-        r_sg = int(tid) / TPR;
-        const int k_sg = (int(tid) % TPR) * KPT;
+        r_sg = int(tid >> 3u);
+        const int k_sg = int(tid & 7u) * KPT;
         sg_row_valid = (r_sg < rows);
         const size_t x_sg_base = sg_row_valid ? (size_t(m0 + r_sg) * size_t(K) + size_t(k_sg)) : 0u;
         sg_acc = 0.0f;
 
         threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem);
-        threadgroup float* sw = sx + sg_b * BM;
+        threadgroup float* sw = sx + sg_b * uint(BM);
 #pragma clang loop unroll(full)
         for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
 
-        for (int g0 = 0; g0 < KG; g0 += sg_b) {
-            if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            const int cnt = metal::min(sg_b, KG - g0);
-            for (int idx = int(tid); idx < cnt * BM; idx += NT) {
-                const int bi = idx / BM;
-                const int ri = idx % BM;
-                sx[bi * BM + ri] = XS[size_t(g0 + bi) * size_t(M) + size_t(metal::min(m0 + ri, M - 1))];
+        for (uint g0 = 0u; g0 < KG; g0 += sg_b) {
+            if (g0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint cnt = metal::min(sg_b, KG - g0);
+            for (uint idx = tid; idx < cnt * uint(BM); idx += uint(NT)) {
+                const uint bi = idx >> 5u;
+                const uint ri = idx & 31u;
+                sx[bi * uint(BM) + ri] = XS[size_t(g0 + bi) * size_t(M) + size_t(metal::min(m0 + int(ri), M - 1))];
             }
             if (E == BN) {
-                for (int idx = int(tid); idx < cnt * 64; idx += NT) {
-                    const int bi = idx / 64;
-                    const int c4 = (idx % 64) * 4;
-                    *(threadgroup float4*)(sw + bi * BN + c4) =
-                        *(const device float4*)(WR_S + size_t(g0 + bi) * size_t(E) + size_t(c4));
+                for (uint idx = tid; idx < cnt * 64u; idx += uint(NT)) {
+                    const uint bi = idx >> 6u;
+                    const uint c4 = (idx & 63u) << 2u;
+                    *(threadgroup float4*)(sw + (bi << 8u) + c4) =
+                        *(const device float4*)(WR_S + (size_t(g0 + bi) << 8u) + size_t(c4));
                 }
             } else {
-                for (int idx = int(tid); idx < cnt * BN; idx += NT) {
-                    const int bi = idx / BN;
-                    const int ci = idx % BN;
-                    sw[bi * BN + ci] = (ci < E) ? WR_S[size_t(g0 + bi) * size_t(E) + size_t(ci)] : 0.0f;
+                for (uint idx = tid; idx < cnt * uint(BN); idx += uint(NT)) {
+                    const uint bi = idx >> 8u;
+                    const uint ci = idx & 255u;
+                    sw[bi * uint(BN) + ci] = (int(ci) < E) ? WR_S[size_t(g0 + bi) * size_t(E) + size_t(ci)] : 0.0f;
                 }
             }
 
-            for (int bi = 0; bi < cnt; ++bi) {
-                const int g = g0 + bi;
+            // Peel bi == 0 BEFORE threadgroup_barrier to overlap DRAM scale loads with first NAX op + sg_dot.
+            {
+                const int g = int(g0);
+                auto sa0 = tX.template slice<FG, BM>(g * FG, 0);
+                auto sb0 = tW.template slice<FG, BN>(g * FG, 0);
+                op_m.run(sa0, sb0, c0);
+                float sg_dot0 = 0.0f;
+                if (sg_row_valid) {
+                    const size_t k_off = size_t(g) * size_t(FG);
+                    const device uint4* xp = reinterpret_cast<const device uint4*>(XQ + x_sg_base + k_off);
+                    const device float4* wp = reinterpret_cast<const device float4*>(WSG_ROT + k_off + size_t(k_sg));
+#pragma clang loop unroll(full)
+                    for (int j = 0; j < KPT / 16; ++j) {
+                        const uint4 xv = xp[j];
+#pragma clang loop unroll(full)
+                        for (int cc = 0; cc < 4; ++cc) {
+                            const char4 q4 = as_type<char4>(xv[cc]);
+                            const float4 w4 = wp[j * 4 + cc];
+                            sg_dot0 = metal::fma(float(q4.x), w4.x, sg_dot0);
+                            sg_dot0 = metal::fma(float(q4.y), w4.y, sg_dot0);
+                            sg_dot0 = metal::fma(float(q4.z), w4.z, sg_dot0);
+                            sg_dot0 = metal::fma(float(q4.w), w4.w, sg_dot0);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_row_valid) sg_acc = metal::fma(sg_dot0, sx[uint(r_sg)], sg_acc);
+                if (all_held) {
+#pragma clang loop unroll(full)
+                    for (short i = 0; i < CAP; ++i) {
+                        const auto coord = c0.get_multidimensional_index(i);
+                        const int r_c = int(coord[1]);
+                        const int n_c = int(coord[0]);
+                        if (r_c < rows) acc[i] = metal::fma(float(c0[i]), sx[r_c] * sw[n_c], acc[i]);
+                    }
+                } else {
+#pragma clang loop unroll(full)
+                    for (short i = 0; i < CAP; ++i) {
+                        if (((hm >> i) & 1ul) != 0ul) {
+                            const auto coord = c0.get_multidimensional_index(i);
+                            const int r_c = int(coord[1]);
+                            const int n_c = int(coord[0]);
+                            if (r_c < rows) acc[i] = metal::fma(float(c0[i]), sx[r_c] * sw[n_c], acc[i]);
+                        }
+                    }
+                }
+            }
+
+            for (uint bi = 1u; bi < cnt; ++bi) {
+                const int g = int(g0 + bi);
                 auto sa = tX.template slice<FG, BM>(g * FG, 0);
                 auto sb = tW.template slice<FG, BN>(g * FG, 0);
                 op_m.run(sa, sb, c0);
@@ -342,12 +390,11 @@ struct MoeRouterNaxI8PrefillLoader {
                             sg_dot_b = metal::fma(float(q4.w), w4.w, sg_dot_b);
                         }
                     }
+                    sg_acc = metal::fma(sg_dot_b, sx[bi * uint(BM) + uint(r_sg)], sg_acc);
                 }
-                if (bi == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg_row_valid) sg_acc = metal::fma(sg_dot_b, sx[bi * BM + r_sg], sg_acc);
 
-                const threadgroup float* sxb = sx + bi * BM;
-                const threadgroup float* swb = sw + bi * BN;
+                const threadgroup float* sxb = sx + bi * uint(BM);
+                const threadgroup float* swb = sw + bi * uint(BN);
                 if (all_held) {
 #pragma clang loop unroll(full)
                     for (short i = 0; i < CAP; ++i) {
@@ -717,7 +764,7 @@ struct MoeRouterPrefillI8Core {
                 const auto coord = c0.get_multidimensional_index(i);
                 const int r_c = int(coord[1]);
                 const int n_c = int(coord[0]);
-                if (r_c < rows && n_c < E) ot_mask[r_c / OT_ROWS] |= (1ul << i);
+                if (r_c < rows && n_c < E) ot_mask[uint(r_c) >> 4u] |= (1ul << i);
             }
         } else {
 #pragma clang loop unroll(full)
@@ -726,13 +773,12 @@ struct MoeRouterPrefillI8Core {
                     const auto coord = c0.get_multidimensional_index(i);
                     const int r_c = int(coord[1]);
                     const int n_c = int(coord[0]);
-                    if (r_c < rows && n_c < E) ot_mask[r_c / OT_ROWS] |= (1ul << i);
+                    if (r_c < rows && n_c < E) ot_mask[uint(r_c) >> 4u] |= (1ul << i);
                 }
             }
         }
 
         threadgroup float* s_logits = reinterpret_cast<threadgroup float*>(smem);
-        const uint epl = uint((E + 31) / 32);
 
         for (int h = 0; h < N_CH; ++h) {
             const int rb = h * OT_ROWS;
@@ -758,7 +804,7 @@ struct MoeRouterPrefillI8Core {
 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 8u; ++i) {
                     const uint e = lane + 32u * i;
-                    const float v = (i < epl && e < uint(E)) ? rk[e] : -INFINITY;
+                    const float v = (e < uint(E)) ? rk[e] : -INFINITY;
                     mine[i] = v;
                     mx = metal::max(mx, v);
                 }
@@ -767,7 +813,7 @@ struct MoeRouterPrefillI8Core {
 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 8u; ++i) {
                     const uint e = lane + 32u * i;
-                    acc_s += (i < epl && e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
+                    acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
                 }
                 const float snorm = 1.0f / simd_sum(acc_s);
 
@@ -786,13 +832,7 @@ struct MoeRouterPrefillI8Core {
                     const float gmax = simd_max(best);
                     const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
                     const uint gidx = metal::min(simd_min(cand), uint(E - 1));
-                    if ((gidx & 31u) == lane) {
-                        const uint kill_slot = gidx >> 5u;
-#pragma clang loop unroll(full)
-                        for (uint i = 0u; i < 8u; ++i) {
-                            if (i == kill_slot) mine[i] = -INFINITY;
-                        }
-                    }
+                    if ((gidx & 31u) == lane) mine[gidx >> 5u] = -INFINITY;
                     if (int(lane) == k_r) {
                         my_sel_idx = gidx;
                         my_sel_val = rk[gidx];
@@ -804,7 +844,12 @@ struct MoeRouterPrefillI8Core {
                     w = metal::exp(my_sel_val - smax) * snorm;
                 }
                 float tot = 0.0f;
-                for (int j = 0; j < NK; ++j) tot += simd_shuffle(w, ushort(j));
+                if (NK == 8) {
+#pragma clang loop unroll(full)
+                    for (int j = 0; j < 8; ++j) tot += simd_shuffle(w, ushort(j));
+                } else {
+                    for (int j = 0; j < NK; ++j) tot += simd_shuffle(w, ushort(j));
+                }
                 w = w / tot;
                 if (int(lane) < NK) {
                     const size_t out_off = size_t(m_g) * size_t(NK) + size_t(lane);

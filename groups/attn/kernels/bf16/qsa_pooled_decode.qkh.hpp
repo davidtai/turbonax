@@ -53,24 +53,16 @@ struct SparsePooledKvLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void score_hist_block(
+    static QS_DEVICE QS_FORCEINLINE void load_hist_pk(
         QS_CONST_REF(Bindings) b,
         int slot_row,
         int nb_cap,
         uint blk,
         uint lk,
-        int q_is_3d,
-        int m_tot,
-        int row_off_b,
-        int n_q_b,
-        int max_rows,
-        thread float (&out_scores)[16]
+        thread float (&pk)[8]
     ) {
         const device bfloat* pooled_k_pool = reinterpret_cast<const device bfloat*>(b.qs__op_pooled_k_pool);
-        const device bfloat* q_bat = reinterpret_cast<const device bfloat*>(b.qs__op_q_bat);
         const device bfloat* pool_b = pooled_k_pool + ulong(slot_row) * ulong(nb_cap) * 128ul;
-
-        float pk[8];
         const device bfloat* p_ptr = pool_b + ulong(blk) * 128ul + ulong(lk * 8u);
         if ((reinterpret_cast<ulong>(p_ptr) & 15ul) == 0ul) {
             qsa_k43_unpack8_f32(*reinterpret_cast<const device uint4*>(p_ptr), pk);
@@ -78,40 +70,49 @@ struct SparsePooledKvLoader {
 #pragma clang loop unroll(full)
             for (int d = 0; d < 8; ++d) pk[d] = float(p_ptr[d]);
         }
+    }
 
-        const int lim = metal::min(max_rows, n_q_b);
-        for (int r = 0; r < lim; ++r) {
-            float sum_r = 0.0f;
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float score_hist_row(
+        QS_CONST_REF(Bindings) b,
+        const thread float (&pk)[8],
+        uint lk,
+        int q_is_3d,
+        int m_tot,
+        int row_off_b,
+        int r
+    ) {
+        const device bfloat* q_bat = reinterpret_cast<const device bfloat*>(b.qs__op_q_bat);
+        float sum_r = 0.0f;
 #pragma clang loop unroll(full)
-            for (int h = 0; h < 4; ++h) {
-                const ulong q_row_off = (q_is_3d != 0)
-                    ? ((ulong(row_off_b + r) * 4ul + ulong(h)) * 128ul)
-                    : ((ulong(h) * ulong(m_tot) + ulong(row_off_b + r)) * 128ul);
-                const device bfloat* q_ptr = q_bat + q_row_off + ulong(lk) * 8ul;
-                float qf[8];
-                if ((reinterpret_cast<ulong>(q_ptr) & 15ul) == 0ul) {
-                    qsa_k43_unpack8_f32(*reinterpret_cast<const device uint4*>(q_ptr), qf);
-                } else {
+        for (int h = 0; h < 4; ++h) {
+            const ulong q_row_off = (q_is_3d != 0)
+                ? ((ulong(row_off_b + r) * 4ul + ulong(h)) * 128ul)
+                : ((ulong(h) * ulong(m_tot) + ulong(row_off_b + r)) * 128ul);
+            const device bfloat* q_ptr = q_bat + q_row_off + ulong(lk) * 8ul;
+            float qf[8];
+            if ((reinterpret_cast<ulong>(q_ptr) & 15ul) == 0ul) {
+                qsa_k43_unpack8_f32(*reinterpret_cast<const device uint4*>(q_ptr), qf);
+            } else {
 #pragma clang loop unroll(full)
-                    for (int d = 0; d < 8; ++d) qf[d] = float(q_ptr[d]);
-                }
-                float d0 = qf[0] * pk[0];
-                float d1 = qf[1] * pk[1];
-                d0 = metal::fma(qf[2], pk[2], d0);
-                d1 = metal::fma(qf[3], pk[3], d1);
-                d0 = metal::fma(qf[4], pk[4], d0);
-                d1 = metal::fma(qf[5], pk[5], d1);
-                d0 = metal::fma(qf[6], pk[6], d0);
-                d1 = metal::fma(qf[7], pk[7], d1);
-                float d = d0 + d1;
-                d += simd_shuffle_xor(d, ushort(1));
-                d += simd_shuffle_xor(d, ushort(2));
-                d += simd_shuffle_xor(d, ushort(4));
-                d += simd_shuffle_xor(d, ushort(8));
-                sum_r += metal::max(d, 0.0f);
+                for (int d = 0; d < 8; ++d) qf[d] = float(q_ptr[d]);
             }
-            out_scores[r] = sum_r;
+            float d0 = qf[0] * pk[0];
+            float d1 = qf[1] * pk[1];
+            d0 = metal::fma(qf[2], pk[2], d0);
+            d1 = metal::fma(qf[3], pk[3], d1);
+            d0 = metal::fma(qf[4], pk[4], d0);
+            d1 = metal::fma(qf[5], pk[5], d1);
+            d0 = metal::fma(qf[6], pk[6], d0);
+            d1 = metal::fma(qf[7], pk[7], d1);
+            float d = d0 + d1;
+            d += simd_shuffle_xor(d, ushort(1));
+            d += simd_shuffle_xor(d, ushort(2));
+            d += simd_shuffle_xor(d, ushort(4));
+            d += simd_shuffle_xor(d, ushort(8));
+            sum_r += metal::max(d, 0.0f);
         }
+        return sum_r;
     }
 
     template <typename Bindings>
@@ -284,13 +285,14 @@ struct SparseScoreDecodePooledCore {
             const uint blk = tg_x * 16u + sgid * 2u + half_sg;
             if (blk >= uint(nb_hist_b)) return;
 
-            float scores[16];
-            Loader::score_hist_block(b, slot_row, nb_cap, blk, lk, q_is_3d, m_tot, row_off_b, n_q_b, max_rows, scores);
-            if (lk == 0u) {
-                const int lim = metal::min(max_rows, n_q_b);
-                for (int r = 0; r < lim; ++r) {
+            float pk[8];
+            Loader::load_hist_pk(b, slot_row, nb_cap, blk, lk, pk);
+            const int lim = metal::min(max_rows, n_q_b);
+            for (int r = 0; r < lim; ++r) {
+                const float sum_r = Loader::score_hist_row(b, pk, lk, q_is_3d, m_tot, row_off_b, r);
+                if (lk == 0u) {
                     const ulong out_idx = (ulong(b_lane) * ulong(w_max) + ulong(r)) * ulong(nb_max) + ulong(blk);
-                    Store::write_score(b, out_idx, scores[r]);
+                    Store::write_score(b, out_idx, sum_r);
                 }
             }
         } else {

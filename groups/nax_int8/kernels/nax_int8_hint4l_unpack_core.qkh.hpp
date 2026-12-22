@@ -113,14 +113,33 @@ struct Hint4lUnpackV43Core {
         const size_t w_off16 = size_t(p.qs__op_row_off) * chunks_per_row;
         const size_t base16 = size_t(qs_tgid3.x) * (256u * CHUNKS16_PER_THREAD) + size_t(tid);
 
-        for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
-            const size_t idx16 = base16 + size_t(u) * 256u;
-            if (idx16 >= total_chunks16) break;
-            uint2 pw;
-            uint m_idx;
-            PackLoader::load_chunk16(b, w_off16 + idx16, pw, m_idx);
-            const uint4 wr = qs_hint4l_decode_pack16(pw, m_idx, lut_u8);
-            OutStore::store_chunk16(b, idx16, wr);
+        if (base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u < total_chunks16) {
+            uint2 pw_cur;
+            uint m_cur;
+            PackLoader::load_chunk16(b, w_off16 + base16, pw_cur, m_cur);
+#pragma clang loop unroll(full)
+            for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
+                const size_t idx16 = base16 + size_t(u) * 256u;
+                uint2 pw_nxt = uint2(0u);
+                uint m_nxt = 0u;
+                if (u + 1u < CHUNKS16_PER_THREAD) {
+                    PackLoader::load_chunk16(b, w_off16 + idx16 + 256u, pw_nxt, m_nxt);
+                }
+                const uint4 wr = qs_hint4l_decode_pack16(pw_cur, m_cur, lut_u8);
+                OutStore::store_chunk16(b, idx16, wr);
+                pw_cur = pw_nxt;
+                m_cur = m_nxt;
+            }
+        } else {
+            for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
+                const size_t idx16 = base16 + size_t(u) * 256u;
+                if (idx16 >= total_chunks16) break;
+                uint2 pw;
+                uint m_idx;
+                PackLoader::load_chunk16(b, w_off16 + idx16, pw, m_idx);
+                const uint4 wr = qs_hint4l_decode_pack16(pw, m_idx, lut_u8);
+                OutStore::store_chunk16(b, idx16, wr);
+            }
         }
 #else
         (void)b;

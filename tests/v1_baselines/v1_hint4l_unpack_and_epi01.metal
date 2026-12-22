@@ -296,23 +296,53 @@ kernel void v1_hint4l_g16_m8_unpack_i8(
     const size_t w_off16 = size_t(p.row_off) * (size_t(p.k_dim) / 16u);
     const size_t base16 = size_t(tgid) * (256u * CHUNKS16_PER_THREAD) + size_t(tid);
 
-    for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
-        const size_t idx16 = base16 + size_t(u) * 256u;
-        if (idx16 >= total_chunks16) break;
-        const uint2 pw = ((const device uint2*)W)[w_off16 + idx16];
-        const uint m_idx = uint(MS[w_off16 + idx16]);
-        const threadgroup uchar* r = lut_u8 + (m_idx << 4);
-        const uint a = pw.x;
-        const uint b = pw.y;
-        const uint p0 = uint(r[a & 0xFu]) | (uint(r[(a >> 4) & 0xFu]) << 8)
-                      | (uint(r[(a >> 8) & 0xFu]) << 16) | (uint(r[(a >> 12) & 0xFu]) << 24);
-        const uint p1 = uint(r[(a >> 16) & 0xFu]) | (uint(r[(a >> 20) & 0xFu]) << 8)
-                      | (uint(r[(a >> 24) & 0xFu]) << 16) | (uint(r[a >> 28]) << 24);
-        const uint p2 = uint(r[b & 0xFu]) | (uint(r[(b >> 4) & 0xFu]) << 8)
-                      | (uint(r[(b >> 8) & 0xFu]) << 16) | (uint(r[(b >> 12) & 0xFu]) << 24);
-        const uint p3 = uint(r[(b >> 16) & 0xFu]) | (uint(r[(b >> 20) & 0xFu]) << 8)
-                      | (uint(r[(b >> 24) & 0xFu]) << 16) | (uint(r[b >> 28]) << 24);
-        ((device uint4*)Q)[idx16] = uint4(p0, p1, p2, p3);
+    if (base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u < total_chunks16) {
+        uint2 pw_cur = ((const device uint2*)W)[w_off16 + base16];
+        uint m_cur = uint(MS[w_off16 + base16]);
+#pragma clang loop unroll(full)
+        for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
+            const size_t idx16 = base16 + size_t(u) * 256u;
+            uint2 pw_nxt = uint2(0u);
+            uint m_nxt = 0u;
+            if (u + 1u < CHUNKS16_PER_THREAD) {
+                const size_t nxt16 = idx16 + 256u;
+                pw_nxt = ((const device uint2*)W)[w_off16 + nxt16];
+                m_nxt = uint(MS[w_off16 + nxt16]);
+            }
+            const threadgroup uchar* r = lut_u8 + (m_cur << 4);
+            const uint a = pw_cur.x;
+            const uint b = pw_cur.y;
+            const uint p0 = uint(r[a & 0xFu]) | (uint(r[(a >> 4) & 0xFu]) << 8)
+                          | (uint(r[(a >> 8) & 0xFu]) << 16) | (uint(r[(a >> 12) & 0xFu]) << 24);
+            const uint p1 = uint(r[(a >> 16) & 0xFu]) | (uint(r[(a >> 20) & 0xFu]) << 8)
+                          | (uint(r[(a >> 24) & 0xFu]) << 16) | (uint(r[a >> 28]) << 24);
+            const uint p2 = uint(r[b & 0xFu]) | (uint(r[(b >> 4) & 0xFu]) << 8)
+                          | (uint(r[(b >> 8) & 0xFu]) << 16) | (uint(r[(b >> 12) & 0xFu]) << 24);
+            const uint p3 = uint(r[(b >> 16) & 0xFu]) | (uint(r[(b >> 20) & 0xFu]) << 8)
+                          | (uint(r[(b >> 24) & 0xFu]) << 16) | (uint(r[b >> 28]) << 24);
+            ((device uint4*)Q)[idx16] = uint4(p0, p1, p2, p3);
+            pw_cur = pw_nxt;
+            m_cur = m_nxt;
+        }
+    } else {
+        for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
+            const size_t idx16 = base16 + size_t(u) * 256u;
+            if (idx16 >= total_chunks16) break;
+            const uint2 pw = ((const device uint2*)W)[w_off16 + idx16];
+            const uint m_idx = uint(MS[w_off16 + idx16]);
+            const threadgroup uchar* r = lut_u8 + (m_idx << 4);
+            const uint a = pw.x;
+            const uint b = pw.y;
+            const uint p0 = uint(r[a & 0xFu]) | (uint(r[(a >> 4) & 0xFu]) << 8)
+                          | (uint(r[(a >> 8) & 0xFu]) << 16) | (uint(r[(a >> 12) & 0xFu]) << 24);
+            const uint p1 = uint(r[(a >> 16) & 0xFu]) | (uint(r[(a >> 20) & 0xFu]) << 8)
+                          | (uint(r[(a >> 24) & 0xFu]) << 16) | (uint(r[a >> 28]) << 24);
+            const uint p2 = uint(r[b & 0xFu]) | (uint(r[(b >> 4) & 0xFu]) << 8)
+                          | (uint(r[(b >> 8) & 0xFu]) << 16) | (uint(r[(b >> 12) & 0xFu]) << 24);
+            const uint p3 = uint(r[(b >> 16) & 0xFu]) | (uint(r[(b >> 20) & 0xFu]) << 8)
+                          | (uint(r[(b >> 24) & 0xFu]) << 16) | (uint(r[b >> 28]) << 24);
+            ((device uint4*)Q)[idx16] = uint4(p0, p1, p2, p3);
+        }
     }
 }
 
