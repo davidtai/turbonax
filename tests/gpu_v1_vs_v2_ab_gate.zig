@@ -2301,6 +2301,213 @@ test "v2-vs-v1 equivalence: 0-ULP bit-exact parity across nax_bf16, nax_int8, Wa
             }
         }
     }
+
+    // 14. Composable `NaxInt8MoeCore` + `NaxInt8MoeDetI32ScatterStore` (`DET_I32=2`, zero float atomics)
+    //     + `MoeDetI32FinalizeCore`: 0-ULP permutation invariance across expert order (normal + |v|>=32 outliers!)
+    {
+        try arena.reset();
+        const E: u32 = 4;
+        const M: u32 = 37; // crosses 32-row Y_ROW_OVF word boundary
+        const N: u32 = 128;
+        const K: u32 = 256;
+        const NB: u32 = K / 256;
+        const TOPK: u32 = 4;
+        const TA: u32 = M * TOPK;
+        const RW: u32 = (M + 31) / 32;
+
+        const x_q = try arena.allocTensor(&.{ @as(i32, M), @as(i32, K) }, .int8);
+        const x_s = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, M) }, .float32);
+        const w_q_fwd = try arena.allocTensor(&.{ @as(i32, E * N), @as(i32, K) }, .int8);
+        const w_s_fwd = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, E * N) }, .float32);
+        const w_q_rev = try arena.allocTensor(&.{ @as(i32, E * N), @as(i32, K) }, .int8);
+        const w_s_rev = try arena.allocTensor(&.{ @as(i32, NB), @as(i32, E * N) }, .float32);
+
+        const off_t = try arena.allocTensor(&.{@as(i32, E + 1)}, .uint32);
+        const tok_fwd = try arena.allocTensor(&.{@as(i32, TA)}, .uint32);
+        const tok_rev = try arena.allocTensor(&.{@as(i32, TA)}, .uint32);
+        const rw_fwd = try arena.allocTensor(&.{@as(i32, TA)}, .float32);
+        const rw_rev = try arena.allocTensor(&.{@as(i32, TA)}, .float32);
+
+        const y_acc_a = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .int32);
+        const y_hi_a = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .int32);
+        const y_ovf_a = try arena.allocTensor(&.{1}, .uint32);
+        const y_row_ovf_a = try arena.allocTensor(&.{@as(i32, RW)}, .uint32);
+        const y_bf16_a = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .bfloat16);
+
+        const y_acc_b = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .int32);
+        const y_hi_b = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .int32);
+        const y_ovf_b = try arena.allocTensor(&.{1}, .uint32);
+        const y_row_ovf_b = try arena.allocTensor(&.{@as(i32, RW)}, .uint32);
+        const y_bf16_b = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N) }, .bfloat16);
+
+        fillRandomI8(x_q.hostSlice(i8).?, 0xD140_0001);
+        fillRandomPosF32(x_s.hostSlice(f32).?, 0xD140_0002, 0.01, 0.04);
+        // Amplify row 5 (word 0) and row 35 (word 1) so |val| >= 32.0f triggers the unbounded Y_HI path!
+        x_s.hostSlice(f32).?[5] = 0.85;
+        x_s.hostSlice(f32).?[35] = 0.95;
+
+        fillRandomI8(w_q_fwd.hostSlice(i8).?, 0xD140_0003);
+        fillRandomPosF32(w_s_fwd.hostSlice(f32).?, 0xD140_0004, 0.01, 0.04);
+        // Reverse expert slices into w_q_rev / w_s_rev (expert e -> E-1-e)
+        for (0..E) |e| {
+            const re = E - 1 - e;
+            const src_q = w_q_fwd.hostSlice(i8).?[e * N * K .. (e + 1) * N * K];
+            const dst_q = w_q_rev.hostSlice(i8).?[re * N * K .. (re + 1) * N * K];
+            @memcpy(dst_q, src_q);
+            const src_s = w_s_fwd.hostSlice(f32).?[e * N .. (e + 1) * N];
+            const dst_s = w_s_rev.hostSlice(f32).?[re * N .. (re + 1) * N];
+            @memcpy(dst_s, src_s);
+        }
+
+        const offs = off_t.hostSlice(u32).?;
+        for (0..E + 1) |e| offs[e] = @intCast(e * M);
+        var rng = std.Random.DefaultPrng.init(0xD140_0005);
+        const rr = rng.random();
+        for (0..E) |e| {
+            const re = E - 1 - e;
+            for (0..M) |m| {
+                const tok_idx: u32 = @intCast(m);
+                const w_val: f32 = 0.1 + rr.float(f32) * 0.4;
+                tok_fwd.hostSlice(u32).?[e * M + m] = tok_idx;
+                rw_fwd.hostSlice(f32).?[e * M + m] = w_val;
+                // Reversed expert order AND reversed token order within each expert
+                const rm = M - 1 - m;
+                tok_rev.hostSlice(u32).?[re * M + rm] = tok_idx;
+                rw_rev.hostSlice(f32).?[re * M + rm] = w_val;
+            }
+        }
+
+        @memset(y_acc_a.hostSlice(i32).?, 0);
+        @memset(y_hi_a.hostSlice(i32).?, 0);
+        @memset(y_ovf_a.hostSlice(u32).?, 0);
+        @memset(y_row_ovf_a.hostSlice(u32).?, 0);
+        @memset(y_acc_b.hostSlice(i32).?, 0);
+        @memset(y_hi_b.hostSlice(i32).?, 0);
+        @memset(y_ovf_b.hostSlice(u32).?, 0);
+        @memset(y_row_ovf_b.hostSlice(u32).?, 0);
+
+        const max_m_tiles: u32 = (M + 31) / 32;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try int8.dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .{ .expert_offsets = off_t, .token_indices = tok_fwd },
+            .{ .x_q = x_q, .x_scales = x_s },
+            .{ .i8_b256f = .{ .w_q = w_q_fwd, .w_s = w_s_fwd } },
+            .{ .det_i32_scatter = .{
+                .scatter_indices = tok_fwd,
+                .route_weights = rw_fwd,
+                .y_hi = y_hi_a,
+                .y_ovf = y_ovf_a,
+                .y_row_ovf = y_row_ovf_a,
+            } },
+            y_acc_a,
+            max_m_tiles,
+        );
+        _ = try int8.dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .{ .expert_offsets = off_t, .token_indices = tok_rev },
+            .{ .x_q = x_q, .x_scales = x_s },
+            .{ .i8_b256f = .{ .w_q = w_q_rev, .w_s = w_s_rev } },
+            .{ .det_i32_scatter = .{
+                .scatter_indices = tok_rev,
+                .route_weights = rw_rev,
+                .y_hi = y_hi_b,
+                .y_ovf = y_ovf_b,
+                .y_row_ovf = y_row_ovf_b,
+            } },
+            y_acc_b,
+            max_m_tiles,
+        );
+        enc.memoryBarrierBuffers();
+        _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_acc = y_acc_a,
+            .y_hi = y_hi_a,
+            .y_ovf = y_ovf_a,
+            .y_row_ovf = y_row_ovf_a,
+            .y_out = y_bf16_a,
+        });
+        _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_acc = y_acc_b,
+            .y_hi = y_hi_b,
+            .y_ovf = y_ovf_b,
+            .y_row_ovf = y_row_ovf_b,
+            .y_out = y_bf16_b,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const acc_bad = countBitMismatchesI32(y_acc_a.hostSlice(i32).?, y_acc_b.hostSlice(i32).?);
+        const hi_bad = countBitMismatchesI32(y_hi_a.hostSlice(i32).?, y_hi_b.hostSlice(i32).?);
+        const bf_bad = countBitMismatchesU16(y_bf16_a.hostSlice(u16).?, y_bf16_b.hostSlice(u16).?);
+        const ovf_a = y_ovf_a.hostSlice(u32).?[0];
+        const ovf_b = y_ovf_b.hostSlice(u32).?[0];
+        const row0_ok = (y_row_ovf_a.hostSlice(u32).?[0] == y_row_ovf_b.hostSlice(u32).?[0]) and ((y_row_ovf_a.hostSlice(u32).?[0] & (@as(u32, 1) << 5)) != 0);
+        const row1_ok = (y_row_ovf_a.hostSlice(u32).?[1] == y_row_ovf_b.hostSlice(u32).?[1]) and ((y_row_ovf_a.hostSlice(u32).?[1] & (@as(u32, 1) << 3)) != 0);
+        std.debug.print("[v2 det_i32 perm-inv] nax_int8 moe_i8_b256f_scatter_det_i32 (M={d}, E={d}, ovf={d}/{d}, row_ovf_ok={}/{}, acc_bad={d}, hi_bad={d}, bf16_bad={d})\n", .{
+            M, E, ovf_a, ovf_b, row0_ok, row1_ok, acc_bad, hi_bad, bf_bad,
+        });
+        try std.testing.expectEqual(@as(u32, 1), ovf_a);
+        try std.testing.expectEqual(@as(u32, 1), ovf_b);
+        try std.testing.expect(row0_ok);
+        try std.testing.expect(row1_ok);
+        try std.testing.expectEqual(@as(usize, 0), acc_bad);
+        try std.testing.expectEqual(@as(usize, 0), hi_bad);
+        try std.testing.expectEqual(@as(usize, 0), bf_bad);
+
+        // Exact host oracle check against direct int32 dot + exact IEEE-754 rint-even DET_I32=2 Q31.22 quantize!
+        const rintEvenI32 = struct {
+            fn f(x: f32) i32 {
+                const fl = @floor(x);
+                const frac = x - fl;
+                if (frac > 0.5) return @intFromFloat(fl + 1.0);
+                if (frac < 0.5) return @intFromFloat(fl);
+                const i: i64 = @intFromFloat(fl);
+                return @intCast(if ((i & 1) != 0) i + 1 else i);
+            }
+        }.f;
+        var oracle_acc_bad: usize = 0;
+        var oracle_hi_bad: usize = 0;
+        const xq_h = x_q.hostSlice(i8).?;
+        const xs_h = x_s.hostSlice(f32).?;
+        const wq_h = w_q_fwd.hostSlice(i8).?;
+        const ws_h = w_s_fwd.hostSlice(f32).?;
+        const rwf_h = rw_fwd.hostSlice(f32).?;
+        const ya_h = y_acc_a.hostSlice(i32).?;
+        const yh_h = y_hi_a.hostSlice(i32).?;
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var exp_lo: i32 = 0;
+                var exp_hi: i32 = 0;
+                for (0..E) |e| {
+                    var dot_i32: i32 = 0;
+                    for (0..K) |k| {
+                        dot_i32 += @as(i32, xq_h[m * K + k]) * @as(i32, wq_h[(e * N + n) * K + k]);
+                    }
+                    const dot_f: f32 = @as(f32, @floatFromInt(dot_i32)) * (xs_h[m] * ws_h[e * N + n]);
+                    const val: f32 = dot_f * rwf_h[e * M + m];
+                    if (@abs(val) < 32.0) {
+                        exp_lo +%= rintEvenI32(val * 4194304.0);
+                    } else {
+                        const fc = std.math.clamp(val, -2147483648.0, 2147483648.0);
+                        const hi: i32 = @intFromFloat(@trunc(fc * 0.03125));
+                        const lo: i32 = rintEvenI32((fc - @as(f32, @floatFromInt(hi)) * 32.0) * 4194304.0);
+                        exp_lo +%= lo;
+                        exp_hi +%= hi;
+                    }
+                }
+                if (ya_h[m * N + n] != exp_lo) oracle_acc_bad += 1;
+                if (yh_h[m * N + n] != exp_hi) oracle_hi_bad += 1;
+            }
+        }
+        std.debug.print("[v2 det_i32 oracle] nax_int8 moe_i8_b256f_scatter_det_i32 vs exact Q31.22 oracle: acc_bad={d}, hi_bad={d}\n", .{ oracle_acc_bad, oracle_hi_bad });
+        try std.testing.expectEqual(@as(usize, 0), oracle_acc_bad);
+        try std.testing.expectEqual(@as(usize, 0), oracle_hi_bad);
+    }
 }
 
 // ============================================================================

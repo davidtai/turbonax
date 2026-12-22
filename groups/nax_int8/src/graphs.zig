@@ -110,13 +110,14 @@ const MOE_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
     .allowed_value_types = ALL_VT,
     .allowed_addr_spaces = ALL_ADDR,
     .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED,
-    .max_buffers = 10,
+    .max_buffers = 14,
 };
 
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_I32_MOE: c.ValueType = .{ .dtype = .int32 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 const VT_U64: c.ValueType = .{ .dtype = .uint64 };
 const VT_HINT8: c.ValueType = .{ .quant = .hint8_h256 };
@@ -741,6 +742,64 @@ pub const node_nax_int8_moe_weighted_scatter_store: tree.KernelNode = tree.Kerne
     null,
 );
 
+pub const node_nax_int8_moe_det_i32_scatter_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_moe_det_i32_scatter_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32_MOE }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scatter_indices", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "route_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "y_acc", .spec = .{ .buffer_rw = .{ .value_type = VT_I32_MOE, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "y_hi", .spec = .{ .buffer_rw = .{ .value_type = VT_I32_MOE, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = 32,
+        .cpp_symbol = "NaxInt8MoeDetI32ScatterStore",
+        .cpp_header = "nax_int8/nax_int8_moe_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_nax_int8_moe_det_i32_ovf_flags: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_moe_det_i32_ovf_flags",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_ovf", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "y_row_ovf", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = 32,
+        .cpp_symbol = "NaxInt8MoeDetI32OvfFlags",
+        .cpp_header = "nax_int8/nax_int8_moe_core.qkh.hpp",
+    },
+    refStore,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_nax_int8_moe_det_i32_scatter_store,
+);
+
 // ── Slot & Core Contracts ────────────────────────────────────────────────────
 
 const ACT_PREPASS_SLOT: c.SlotContract = .{
@@ -798,11 +857,17 @@ pub const NAX_INT8_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     .store = .{
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILE_NAX_I8,
-        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_U32 },
+            .{ .in = VT_U32, .out = VT_I32_MOE },
+            .{ .in = VT_F32, .out = VT_I32_MOE },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = true, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
-        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 4 },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 8 },
         .supports_load_before_prologue = false,
     },
 };
@@ -1022,6 +1087,9 @@ pub const graph_nax_int8_moe_hint4m_g32_bf16 = makeMoeGraph("nax_int8_moe_hint4m
 pub const graph_nax_int8_moe_hint8_packed_bf16 = makeMoeGraph("nax_int8_moe_hint8_packed_bf16", 256, &node_hint8_packed_tgp_weight_loader, &node_hint8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_mxfp4_bf16 = makeMoeGraph("nax_int8_moe_mxfp4_bf16", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_mxfp4_scatter_f32 = makeMoeGraph("nax_int8_moe_mxfp4_scatter_f32", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_int8_moe_weighted_scatter_store);
+pub const graph_nax_int8_moe_i8_b256f_scatter_det_i32 = makeMoeGraph("nax_int8_moe_i8_b256f_scatter_det_i32", 256, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
+pub const graph_nax_int8_moe_hint4l_g16_scatter_det_i32 = makeMoeGraph("nax_int8_moe_hint4l_g16_scatter_det_i32", 256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
+pub const graph_nax_int8_moe_hint4m_g32_scatter_det_i32 = makeMoeGraph("nax_int8_moe_hint4m_g32_scatter_det_i32", 256, &node_hint4m_g32_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_det_i32_ovf_flags);
 
 // ── HINT4L G16-M8 -> INT8 Unpack with SPLIT2 Row-Slice Support (1) ───────────
 
@@ -2082,6 +2150,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_hint8_packed_bf16, .gemv_tile = null },
     .{ .graph = graph_nax_int8_moe_mxfp4_bf16, .gemv_tile = null },
     .{ .graph = graph_nax_int8_moe_mxfp4_scatter_f32, .gemv_tile = null },
+    .{ .graph = graph_nax_int8_moe_i8_b256f_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_hint4m_g32_scatter_det_i32, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_hint4l_g16_m8_unpack_i8, .gemv_tile = null },
     .{ .graph = graph_nax_int8_lm_head_hint8_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_lm_head_q4_g64_block_argmax, .gemv_tile = null, .math_mode = "mlx_safe" },
