@@ -28,6 +28,7 @@ const qsa = @import("turbonax_qsa");
 const qsa_gate = @import("qsa_served_gate.zig");
 const gdn_gate = @import("gpu_gdn_gate.zig");
 const router_sort_gate = @import("gpu_router_sort_gate.zig");
+const hc_gate = @import("gpu_hc_gate.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -954,9 +955,10 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 15), covered_qsa_rows);
     try gdn_gate.runGdnHostContractTests();
     try router_sort_gate.runRouterSortHostContractTests();
+    try hc_gate.runHcHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29,
     );
 }
 
@@ -1209,6 +1211,11 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             .gdn_norm_gate_quant,
             .gdn_wy_prep_v6,
             .gdn_wy_state_out_v6_dv8,
+            .hc_l1_fast,
+            .hc_l2_u2v,
+            .hc_prefill_down,
+            .hc_silu_quant_rf_part,
+            .hc_up_mix_prefill_from_h,
             => continue,
             else => {},
         }
@@ -2536,12 +2543,14 @@ test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + gu
     try runPerRowVerification(false);
     try gdn_gate.runGdnPerRowVerification(false);
     try router_sort_gate.runRouterSortPerRowVerification(false);
+    try hc_gate.runHcPerRowVerification(false);
 }
 
 test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" {
     try runPerRowVerification(true);
     try gdn_gate.runGdnPerRowVerification(true);
     try router_sort_gate.runRouterSortPerRowVerification(true);
+    try hc_gate.runHcPerRowVerification(true);
 }
 
 test "gpu-gdn-parity: served-dispatch PR6 GDN 12-row bit-exact (distinct sentinels + guard) + f64 oracle + GPU mutants" {
@@ -2558,4 +2567,12 @@ test "gpu-router-sort-parity: served-dispatch PR7 decode router/sort 3-row bit-e
 
 test "gpu-router-sort-abba: served-dispatch PR7 decode router/sort 3-row bit-exact + paired A/B/B/A" {
     try router_sort_gate.runRouterSortPerRowVerification(true);
+}
+
+test "gpu-hc-parity: served-dispatch HC 29-row bit-exact (distinct sentinels + guard) + f64 oracles + 5 GPU mutants" {
+    try hc_gate.runHcPerRowVerification(false);
+}
+
+test "gpu-hc-abba: served-dispatch HC 29-row bit-exact + paired A/B/B/A" {
+    try hc_gate.runHcPerRowVerification(true);
 }
