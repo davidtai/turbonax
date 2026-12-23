@@ -665,7 +665,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_decode_replay_dir.metal",
         .file_mut = "air_gdn_decode_replay_mut.metal",
     },
-    // Proof 9: GDN Prologue Rot + AB (`GdnRotAndAbCore`, `tnx_gdn_rot_and_ab` counterpart).
+    // Proof 16: GDN Prologue Rot + AB (`GdnRotAndAbCore`, `tnx_gdn_rot_and_ab` counterpart).
     .{
         .name = "gdn_rot_and_ab_2048_32_bf16",
         .filename = "gdn_rot_and_ab_2048_32_bf16_metal.metal",
@@ -698,7 +698,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_rot_and_ab_dir.metal",
         .file_mut = "air_gdn_rot_and_ab_mut.metal",
     },
-    // Proof 10: GDN Prefill Norm-Gate-Quant RPS=4 (`GdnNormGateQuantCore`, `tnx_gdn_norm_gate_quant_prefill` counterpart).
+    // Proof 17: GDN Prefill Norm-Gate-Quant RPS=4 (`GdnNormGateQuantCore`, `tnx_gdn_norm_gate_quant_prefill` counterpart).
     .{
         .name = "gdn_norm_gate_quant_prefill_rps4_bf16",
         .filename = "gdn_norm_gate_quant_prefill_rps4_bf16_metal.metal",
@@ -730,7 +730,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_ngq_rps4_dir.metal",
         .file_mut = "air_gdn_ngq_rps4_mut.metal",
     },
-    // Proof 11: GDN Prefill Stage 1 WY-Prep v6 (`GdnWyPrepV6Core`, `tnx_gdn_wy_prep_prework_fused_v6` counterpart).
+    // Proof 18: GDN Prefill Stage 1 WY-Prep v6 (`GdnWyPrepV6Core`, `tnx_gdn_wy_prep_prework_fused_v6` counterpart).
     .{
         .name = "gdn_wy_prep_v6_bf16",
         .filename = "gdn_wy_prep_v6_bf16_metal.metal",
@@ -773,7 +773,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_wy_prep_dir.metal",
         .file_mut = "air_gdn_wy_prep_mut.metal",
     },
-    // Proof 12: GDN Prefill Stage 2 WY State-Out v6 dv8 smem (`GdnWyStateOutV6Dv8Core`).
+    // Proof 19: GDN Prefill Stage 2 WY State-Out v6 dv8 smem (`GdnWyStateOutV6Dv8Core`).
     .{
         .name = "gdn_wy_state_out_v6_dv8_bf16_tail",
         .filename = "gdn_wy_state_out_v6_dv8_bf16_tail_metal.metal",
@@ -808,6 +808,107 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_gdn_wy_state_out_gen.metal",
         .file_dir = "air_gdn_wy_state_out_dir.metal",
         .file_mut = "air_gdn_wy_state_out_mut.metal",
+    },
+    // Proof 20: Decode Router Softmax (`MoeRouterSoftmaxCore` + `NoSharedGateHook`, L29).
+    .{
+        .name = "nax_int8_moe_router_softmax_e256_k8_bf16",
+        .filename = "nax_int8_moe_router_softmax_e256_k8_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_router_softmax_e256_k8_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_router_softmax_e256_k8_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_router_softmax_e256_k8_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeRouterSoftmaxBinding {
+        \\    typedef ::QsChain<::QsIdentityPrologue, ::qs_hooks::RouterLogitsBf16Loader, ::qs_hooks::NoSharedGateHook> in_t;
+        \\    typedef ::qs_hooks::RouterTopkStore store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_router_softmax_e256_k8_bf16__metal::Params qs__direct_empty_params__router_softmax = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_router_softmax_e256_k8_bf16(
+        \\    QS_BUF_CONST(qs_bf16, qs__op_logits, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inds, 1),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_scores, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_router_softmax_e256_k8_bf16__metal::Bindings qs__b = { qs__op_logits, qs__op_inds, qs__op_scores };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouterSoftmaxCore::template smem_bytes<QsDirectMoeRouterSoftmaxBinding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouterSoftmaxCore::template run<QsDirectMoeRouterSoftmaxBinding>(qs__b, qs__direct_empty_params__router_softmax, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "w = w / float(static_cast<bfloat>(tot));",
+        .mut_replacement = "w = (w + 1.0f) / float(static_cast<bfloat>(tot));",
+        .file_gen = "air_moe_router_softmax_gen.metal",
+        .file_dir = "air_moe_router_softmax_dir.metal",
+        .file_mut = "air_moe_router_softmax_mut.metal",
+    },
+    // Proof 21: Decode Router Softmax + Shared Gate (`MoeRouterSoftmaxCore` + `SharedGateDotHook`, L12).
+    .{
+        .name = "nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16",
+        .filename = "nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeRouterSoftmaxGateBinding {
+        \\    typedef ::QsChain<::QsIdentityPrologue, ::qs_hooks::RouterLogitsAndGateBf16Loader, ::qs_hooks::SharedGateDotHook> in_t;
+        \\    typedef ::qs_hooks::RouterTopkGateStore store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16__metal::Params qs__direct_empty_params__router_softmax_gate = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16(
+        \\    QS_BUF_CONST(qs_bf16, qs__op_logits, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gx, 1),
+        \\    QS_BUF_CONST(qs_bf16, qs__op_gw, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inds, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_scores, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_glogit, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16__metal::Bindings qs__b = { qs__op_logits, qs__op_gx, qs__op_gw, qs__op_inds, qs__op_scores, qs__op_glogit };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouterSoftmaxCore::template smem_bytes<QsDirectMoeRouterSoftmaxGateBinding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouterSoftmaxCore::template run<QsDirectMoeRouterSoftmaxGateBinding>(qs__b, qs__direct_empty_params__router_softmax_gate, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::store_gate(b, row, static_cast<bfloat>(gt));",
+        .mut_replacement = "Store::store_gate(b, row, static_cast<bfloat>(gt + 1.0f));",
+        .file_gen = "air_moe_router_softmax_gate_gen.metal",
+        .file_dir = "air_moe_router_softmax_gate_dir.metal",
+        .file_mut = "air_moe_router_softmax_gate_mut.metal",
+    },
+    // Proof 22: Small-M Hybrid Grouping (`MoeGroupSmallMHybridCore`, L164).
+    .{
+        .name = "nax_int8_moe_group_small_m_hybrid_e256_th4",
+        .filename = "nax_int8_moe_group_small_m_hybrid_e256_th4_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_group_small_m_hybrid_e256_th4(",
+        .gen_fn = "qs_fus__nax_int8_moe_group_small_m_hybrid_e256_th4",
+        .dir_fn = "qs_direct__nax_int8_moe_group_small_m_hybrid_e256_th4",
+        .direct_tail =
+        \\struct QsDirectMoeGroupSmallMHybridBinding {
+        \\    typedef ::qs_hooks::RouteIndsU32Loader in_t;
+        \\    typedef ::qs_hooks::RouteHybridStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_group_small_m_hybrid_e256_th4(
+        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_active_exp, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_exp_off, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_num_active, 3),
+        \\    QS_BUF_OUT(qs_u32, qs__op_sorted_pair, 4),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inv_pair, 5),
+        \\    QS_BUF_OUT(qs_u32, qs__op_hot_tiles, 6),
+        \\    QS_BUF_OUT(qs_u32, qs__op_hot_meta, 7),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_group_small_m_hybrid_e256_th4__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_group_small_m_hybrid_e256_th4__metal::Bindings qs__b = { qs__op_inds, qs__op_active_exp, qs__op_exp_off, qs__op_num_active, qs__op_sorted_pair, qs__op_inv_pair, qs__op_hot_tiles, qs__op_hot_meta };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeGroupSmallMHybridCore::template smem_bytes<QsDirectMoeGroupSmallMHybridBinding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeGroupSmallMHybridCore::template run<QsDirectMoeGroupSmallMHybridBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::emit_pair_and_inv(b, wp++, pi);",
+        .mut_replacement = "Store::emit_pair_and_inv(b, wp++, pi ^ 1u);",
+        .file_gen = "air_moe_group_small_m_hybrid_gen.metal",
+        .file_dir = "air_moe_group_small_m_hybrid_dir.metal",
+        .file_mut = "air_moe_group_small_m_hybrid_mut.metal",
     },
 };
 

@@ -16,9 +16,15 @@ pub const encodeSumTopkSharedInv = sum_topk_shared.encodeSumTopkSharedInv;
 pub const SumTopkSpec = sum_topk_shared.SumTopkSpec;
 pub const SumTopkInvSpec = sum_topk_shared.SumTopkInvSpec;
 pub const encodeMoeGroupSmallMDesc = moe_route_gate.encodeMoeGroupSmallMDesc;
+pub const encodeMoeGroupSmallMHybrid = moe_route_gate.encodeMoeGroupSmallMHybrid;
 pub const encodeMoeRotRouterGate = moe_route_gate.encodeMoeRotRouterGate;
+pub const encodeMoeRouterSoftmax = moe_route_gate.encodeMoeRouterSoftmax;
+pub const encodeMoeRouterSoftmaxGate = moe_route_gate.encodeMoeRouterSoftmaxGate;
 pub const GroupSmallMSpec = moe_route_gate.GroupSmallMSpec;
+pub const GroupSmallMHybridSpec = moe_route_gate.GroupSmallMHybridSpec;
 pub const RotRouterGateSpec = moe_route_gate.RotRouterGateSpec;
+pub const RouterSoftmaxSpec = moe_route_gate.RouterSoftmaxSpec;
+pub const RouterSoftmaxGateSpec = moe_route_gate.RouterSoftmaxGateSpec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
