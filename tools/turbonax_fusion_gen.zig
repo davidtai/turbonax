@@ -13,6 +13,7 @@ const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
 const qsa_graphs = @import("qsa_graphs");
 const gdn_graphs = @import("gdn_graphs");
+const hc_graphs = @import("hc_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -286,6 +287,21 @@ fn emitOneGraph(
     );
     defer allocator.free(gdn_defs);
     try msl.appendSlice(allocator, gdn_defs);
+    const hc_defs = try std.fmt.allocPrint(
+        allocator,
+        "#define TNX_HC_COUNT {d}\n" ++
+            "#define TNX_HC_HIDDEN {d}\n" ++
+            "#define TNX_HC_N_DOWN {d}\n" ++
+            "#define TNX_HC_EPS_BITS {d}u\n",
+        .{
+            hc_graphs.SUPPORTED_HC,
+            hc_graphs.SUPPORTED_HIDDEN,
+            hc_graphs.SUPPORTED_N_DOWN,
+            hc_graphs.SUPPORTED_EPS_BITS,
+        },
+    );
+    defer allocator.free(hc_defs);
+    try msl.appendSlice(allocator, hc_defs);
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }
@@ -384,6 +400,9 @@ pub fn main(init: std.process.Init) !void {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (gdn_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (hc_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 
