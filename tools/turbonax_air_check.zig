@@ -169,6 +169,12 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // with v1 `FUSED_MOE_MODE == 46`; promoted to a register by AGX). Both DET5 finalize shaders
     // (`L158`, `L316`) enforce 0 allocas.
     .{ "nax_int8_moe_det5_build_table", 1 },
+    // Prefill Coop B256 Stage-1 (`acc_g[16]`, `acc_u[16]`; `xq_row_off[2]` scalar-unrolled to 0 allocas)
+    // and Stage-2 DET5 (`acc[16]` BM=32 / `acc[32]` BM=64), verbatim-v1-matched MPP accumulators.
+    .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", 2 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -178,6 +184,10 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", " = alloca [8 x float]," },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", " = alloca [8 x float]," },
     .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
+    .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {

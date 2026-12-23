@@ -89,6 +89,11 @@ QUANT_ROT_BASES = (
     "tnx_quant_smallm_b256f_bf16",
     "hint8_moe_rot_quant256_fast2",
 )
+COOP_B256_BASES = (
+    "hint8_moe_coop_stage1_split_sw_direct_b256",
+    "hint8_moe_coop_stage1_split_sw_direct_b256_splitw",
+    "hint8_moe_coop_stage2_det_i32_det5_rc_b256",
+)
 GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"^qs_ck_tnx_gdn_wy_prep_prework_fused_v6_"
     r"(bfloat16_t|float)_"
@@ -127,6 +132,7 @@ C6_SHAPE3_RE = re.compile(r"c6:12=\[(\d+),(\d+),(\d+)\]")
 C6_16_SHAPE_RE = re.compile(r"c6:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
 C3_SHAPE_RE = re.compile(r"c3:8=\[(\d+),(\d+)\]")
+C4_SHAPE_RE = re.compile(r"c4:8=\[(\d+),(\d+)\]")
 C4_SHAPE3_RE = re.compile(r"c4:12=\[(\d+),(\d+),(\d+)\]")
 B_ANY_LEN_RE = re.compile(r"\b(b\d+)=(\d+)\b")
 B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
@@ -537,6 +543,15 @@ class QuantRotSpec:
 
 
 @dataclass(frozen=True)
+class CoopB256Spec:
+    kind: str  # "stage1", "stage1_splitw", "stage2_bm32", "stage2_bm64"
+    bm_t: int
+    e_half: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -576,6 +591,7 @@ class DispatchRow:
     shape_count_remainder: int
     v2_graph: str | None
     quant_rot: QuantRotSpec | None = None
+    coop_b256: CoopB256Spec | None = None
 
 
 @dataclass(frozen=True)
@@ -1640,6 +1656,36 @@ def derive_quant_rot_spec(base: str, tmpl: dict[str, str]) -> QuantRotSpec:
     raise ValueError(f"Unknown quant_rot base: {base}")
 
 
+def derive_coop_b256_spec(base: str, tmpl: dict[str, str]) -> CoopB256Spec:
+    if base == "hint8_moe_coop_stage1_split_sw_direct_b256":
+        return CoopB256Spec(
+            kind="stage1",
+            bm_t=int(tmpl["BM_T"]),
+            e_half=0,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 36\n",
+        )
+    if base == "hint8_moe_coop_stage1_split_sw_direct_b256_splitw":
+        return CoopB256Spec(
+            kind="stage1_splitw",
+            bm_t=int(tmpl["BM_T"]),
+            e_half=int(tmpl["E_HALF"]),
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 36\n#define SPLIT_W 1\n",
+        )
+    if base == "hint8_moe_coop_stage2_det_i32_det5_rc_b256":
+        bm_t = int(tmpl["BM_T"])
+        kind = "stage2_bm32" if bm_t == 32 else "stage2_bm64"
+        return CoopB256Spec(
+            kind=kind,
+            bm_t=bm_t,
+            e_half=0,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 2\n#define DET_I32_MODE 5\n#define DET5_ROWCHECK 1\n#include <metal_atomic>\n",
+        )
+    raise ValueError(f"Unknown coop_b256 base: {base}")
+
+
 def map_v2_graph(
     base: str,
     gemv: GemvSpec | None,
@@ -1670,7 +1716,18 @@ def map_v2_graph(
     dense_i8_narrow: DenseNarrowSpec | None = None,
     sizes: V2SupportedSizes | None = None,
     quant_rot: QuantRotSpec | None = None,
+    coop_b256: CoopB256Spec | None = None,
 ) -> str | None:
+    if coop_b256 is not None:
+        if coop_b256.kind == "stage1" and coop_b256.bm_t == 64:
+            return "nax_int8_moe_coop_stage1_direct_b256_bf16"
+        if coop_b256.kind == "stage1_splitw" and coop_b256.bm_t == 64 and coop_b256.e_half >= 1:
+            return "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"
+        if coop_b256.kind == "stage2_bm32":
+            return "nax_int8_moe_coop_stage2_det5_rc_b256_bm32"
+        if coop_b256.kind == "stage2_bm64":
+            return "nax_int8_moe_coop_stage2_det5_rc_b256_bm64"
+        return None
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
     supported sizes parsed from `groups/*/src/graphs.zig`.
     Every other row in the recording gets `None` and counts as uncovered.
@@ -2275,6 +2332,7 @@ def parse_recording_texts(
         is_dense_fold = DENSE_FOLD_BASE_RE.match(base) is not None
         is_dense_narrow = DENSE_NARROW_BASE_RE.match(base) is not None
         is_quant_rot = base in QUANT_ROT_BASES
+        is_coop_b256 = base in COOP_B256_BASES
         family = (
             qsa_family
             if qsa_family is not None
@@ -2330,6 +2388,8 @@ def parse_recording_texts(
             if is_dense_narrow
             else "quant_rot"
             if is_quant_rot
+            else "moe_coop_b256"
+            if is_coop_b256
             else ("builtin" if base == "<builtin>" else "other")
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
@@ -2359,6 +2419,7 @@ def parse_recording_texts(
         dense_fold = derive_dense_fold_spec(base, tmpl) if is_dense_fold else None
         dense_narrow = derive_dense_narrow_spec(base, tmpl) if is_dense_narrow else None
         quant_rot = derive_quant_rot_spec(base, tmpl) if is_quant_rot else None
+        coop_b256 = derive_coop_b256_spec(base, tmpl) if is_coop_b256 else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -2499,6 +2560,22 @@ def parse_recording_texts(
                         )
                 n_dim = rec_m
                 k_dim = rec_k
+            elif coop_b256 is not None:
+                if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gz != 1 or (gx % 256) != 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected coop_b256 grid/tg")
+                if coop_b256.kind in ("stage1", "stage1_splitw"):
+                    mc = C4_SHAPE_RE.search(cbytes) if coop_b256.kind == "stage1_splitw" else C3_SHAPE_RE.search(cbytes)
+                    if not mc or int(mc.group(1)) != 8 or gy != 8:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage1 shape/gy in '{cbytes}'")
+                    n_dim = int(mc.group(2))  # M
+                    k_dim = gx // 256  # max_tiles
+                else:
+                    mc = C3_SHAPE_RE.search(cbytes)
+                    sub_n = 2 if coop_b256.bm_t == 32 else 1
+                    if not mc or int(mc.group(1)) != 2 or gy != 16 or (int(mc.group(2)) % 8) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage2 shape/gy in '{cbytes}'")
+                    n_dim = int(mc.group(2)) // 8  # M
+                    k_dim = (gx // 256) // sub_n  # max_tiles
             elif group_sm is not None:
                 if kind != "th" or gx != 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
                     raise ValueError(
@@ -3450,6 +3527,22 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): quant_moe_rot256_fast2 buf mismatch '{bufs}' (exp b2={exp_q}, b3={exp_s} for M={rec_m}, K={rec_k})")
                 n_dim = rec_m
                 k_dim = rec_k
+            elif coop_b256 is not None:
+                if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gz != 1 or (gx % 256) != 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected coop_b256 grid/tg")
+                if coop_b256.kind in ("stage1", "stage1_splitw"):
+                    mc = C4_SHAPE_RE.search(cbytes) if coop_b256.kind == "stage1_splitw" else C3_SHAPE_RE.search(cbytes)
+                    if not mc or int(mc.group(1)) != 8 or gy != 8:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage1 shape/gy in '{cbytes}'")
+                    n_dim = int(mc.group(2))  # M
+                    k_dim = gx // 256  # max_tiles
+                else:
+                    mc = C3_SHAPE_RE.search(cbytes)
+                    sub_n = 2 if coop_b256.bm_t == 32 else 1
+                    if not mc or int(mc.group(1)) != 2 or gy != 16 or (int(mc.group(2)) % 8) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage2 shape/gy in '{cbytes}'")
+                    n_dim = int(mc.group(2)) // 8  # M
+                    k_dim = (gx // 256) // sub_n  # max_tiles
 
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][1] += sc
@@ -3525,6 +3618,7 @@ def parse_recording_texts(
                 dense_i8_fold=dense_fold,
                 dense_i8_narrow=dense_narrow,
                 quant_rot=quant_rot,
+                coop_b256=coop_b256,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -3557,6 +3651,7 @@ def parse_recording_texts(
                     dense_narrow,
                     sizes,
                     quant_rot=quant_rot,
+                    coop_b256=coop_b256,
                 ),
             )
         )
@@ -4401,7 +4496,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
-        "dense_i8_fold, dense_i8_narrow, quant_rot, "
+        "dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -4760,6 +4855,16 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const CoopB256Kind = enum { stage1, stage1_splitw, stage2_bm32, stage2_bm64 };")
+    out.append("")
+    out.append("pub const CoopB256Spec = struct {")
+    out.append("    kind: CoopB256Kind,")
+    out.append("    bm_t: u32,")
+    out.append("    e_half: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -4796,6 +4901,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    dense_i8_fold: ?DenseFoldSpec = null,")
     out.append("    dense_i8_narrow: ?DenseNarrowSpec = null,")
     out.append("    quant_rot: ?QuantRotSpec,")
+    out.append("    coop_b256: ?CoopB256Spec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -5221,6 +5327,17 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(qr.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(qr.v1_defines)}",')
             out.append(f"            .v1_needs_sign_lut = {'true' if qr.v1_needs_sign_lut else 'false'},")
+            out.append("        },")
+        if r.coop_b256 is None:
+            out.append("        .coop_b256 = null,")
+        else:
+            cb = r.coop_b256
+            out.append("        .coop_b256 = .{")
+            out.append(f"            .kind = .{cb.kind},")
+            out.append(f"            .bm_t = {cb.bm_t},")
+            out.append(f"            .e_half = {cb.e_half},")
+            out.append(f'            .v1_source = "{zig_escape(cb.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(cb.v1_defines)}",')
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
