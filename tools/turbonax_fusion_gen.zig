@@ -371,7 +371,7 @@ fn emitOneGraph(
     );
     defer allocator.free(hc_defs);
     try msl.appendSlice(allocator, hc_defs);
-    // Emit GDN decode_1disp defines only for units that consume them so unrelated shaders stay byte-identical.
+    // Emit GDN decode_1disp / verify_1disp defines only for units that consume them so unrelated shaders stay byte-identical.
     const needs_gdn_d1d_defs = comptime blk_d1d: {
         for (unique_headers) |hname| {
             if (std.mem.eql(u8, hname, "gdn/gdn_decode_1disp_core.qkh.hpp")) {
@@ -379,6 +379,14 @@ fn emitOneGraph(
             }
         }
         break :blk_d1d false;
+    };
+    const needs_gdn_v1d_defs = comptime blk_v1d: {
+        for (unique_headers) |hname| {
+            if (std.mem.eql(u8, hname, "gdn/gdn_verify_1disp_core.qkh.hpp")) {
+                break :blk_v1d true;
+            }
+        }
+        break :blk_v1d false;
     };
     if (needs_gdn_d1d_defs) {
         const d1d_defs = try std.fmt.allocPrint(
@@ -388,6 +396,19 @@ fn emitOneGraph(
         );
         defer allocator.free(d1d_defs);
         try msl.appendSlice(allocator, d1d_defs);
+    }
+    if (needs_gdn_v1d_defs) {
+        const v1d_defs = try std.fmt.allocPrint(
+            allocator,
+            "#define TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES {d}u\n" ++
+                "#define TNX_GDN_VERIFY_AB_SMEM_BYTES {d}u\n",
+            .{
+                gdn_graphs.DECODE_1DISP_ROW_SMEM_BYTES,
+                gdn_graphs.VERIFY_1DISP_AB_SMEM_BYTES,
+            },
+        );
+        defer allocator.free(v1d_defs);
+        try msl.appendSlice(allocator, v1d_defs);
     }
     // Emit HINT4L decode MoE defines only for units that consume them so unrelated shaders stay byte-identical.
     const needs_h4_decode_defs = comptime blk_h4: {

@@ -584,28 +584,45 @@ fn compileV1PleV2(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn dispatchPleGnV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormJoinedSpec, timed: bool) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
-    var enc = try cb.beginCompute();
-    _ = try ple.encodePleGateNormJoinedWithPso(&enc, pso, spec);
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+const TimedDispatch = struct {
+    us: f64,
+    grid: [3]u32,
+    tg: [3]u32,
+};
+
+fn assertDispatchMatchesRecorded(got_grid: [3]u32, got_tg: [3]u32, sh: table.RecordedShape) !void {
+    for (0..3) |d| {
+        try std.testing.expectEqual(sh.tg[d], got_tg[d]);
+        const expected_threads = switch (sh.kind) {
+            .th => sh.grid[d],
+            .tg => sh.grid[d] * sh.tg[d],
+        };
+        try std.testing.expectEqual(expected_threads, got_grid[d] * got_tg[d]);
+    }
 }
 
-fn dispatchPleConvV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleDilatedConvAddSpec, timed: bool) !f64 {
+fn dispatchPleGnV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormJoinedSpec, timed: bool) !TimedDispatch {
     var cb = try ctx.beginCommandBuffer(timed);
     var enc = try cb.beginCompute();
-    _ = try ple.encodePleDilatedConvAddWithPso(&enc, pso, spec);
+    const res = try ple.encodePleGateNormJoinedWithPso(&enc, pso, spec);
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
 }
 
-fn dispatchPleV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormConvAddV2Spec, timed: bool) !f64 {
+fn dispatchPleConvV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleDilatedConvAddSpec, timed: bool) !TimedDispatch {
     var cb = try ctx.beginCommandBuffer(timed);
     var enc = try cb.beginCompute();
-    _ = try ple.encodePleGateNormConvAddV2WithPso(&enc, pso, spec);
+    const res = try ple.encodePleDilatedConvAddWithPso(&enc, pso, spec);
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
+}
+
+fn dispatchPleV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormConvAddV2Spec, timed: bool) !TimedDispatch {
+    var cb = try ctx.beginCommandBuffer(timed);
+    var enc = try cb.beginCompute();
+    const res = try ple.encodePleGateNormConvAddV2WithPso(&enc, pso, spec);
+    enc.end();
+    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
 }
 
 fn verifyPleGateNormF64Oracle(
@@ -752,8 +769,18 @@ fn verifyPleFamily(
 
         switch (ps.kind) {
             .gate_norm_joined => {
-                for (row.shapes, 0..) |sh, si| {
-                    const m: u32 = sh.n_dim;
+                var items: [32]struct { m: u32, count: u32, sh: ?table.RecordedShape } = undefined;
+                var n_items: usize = 0;
+                for (row.shapes) |sh| {
+                    items[n_items] = .{ .m = sh.n_dim, .count = sh.count, .sh = sh };
+                    n_items += 1;
+                }
+                // Compare contract max boundary (M=64) even though served rows stop at M=12.
+                items[n_items] = .{ .m = ple.JOINED_MAX_M, .count = 0, .sh = null };
+                n_items += 1;
+
+                for (items[0..n_items], 0..) |item, si| {
+                    const m: u32 = item.m;
                     const m_i: i32 = @intCast(m);
                     try arena.reset();
                     const j_out = try arena.allocTensor(&.{ 1, m_i, @intCast(ple.JOINED_COLS) }, .bfloat16);
@@ -790,7 +817,8 @@ fn verifyPleFamily(
                     };
 
                     _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    _ = try dispatchPleGnV2(ctx, pso_gn, v2_spec, false);
+                    const d2 = try dispatchPleGnV2(ctx, pso_gn, v2_spec, false);
+                    if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
                         .{ .name = "gv", .v1 = gv1, .v2 = gv2 },
@@ -843,12 +871,12 @@ fn verifyPleFamily(
                         );
                     }
 
-                    if (run_timing) {
+                    if (run_timing and item.count > 0) {
                         var warm_us: f64 = 0.0;
                         var warm_n: usize = 0;
                         while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
                             warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += try dispatchPleGnV2(ctx, pso_gn, v2_spec, true);
+                            warm_us += (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
                         }
                         var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
                         var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
@@ -856,16 +884,16 @@ fn verifyPleFamily(
                         for (0..ABBA_ROUNDS) |_| {
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = try dispatchPleGnV2(ctx, pso_gn, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
                                 idx_s += 1;
                             }
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = try dispatchPleGnV2(ctx, pso_gn, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
                                 idx_s += 1;
                             }
                         }
-                        const cnt: f64 = @floatFromInt(sh.count);
+                        const cnt: f64 = @floatFromInt(item.count);
                         w_v1_sum += medianUs(&t1) * cnt;
                         w_v2_sum += medianUs(&t2) * cnt;
                         w_cnt_sum += cnt;
@@ -875,8 +903,18 @@ fn verifyPleFamily(
             .dilated_conv_add, .dilated_conv_add_noprev => {
                 const has_prev = ps.kind == .dilated_conv_add;
                 const pso_v2 = if (has_prev) pso_conv_prev else pso_conv_noprev;
-                for (row.shapes, 0..) |sh, si| {
-                    const s_len: u32 = sh.n_dim;
+                var items: [32]struct { s_len: u32, count: u32, sh: ?table.RecordedShape } = undefined;
+                var n_items: usize = 0;
+                for (row.shapes) |sh| {
+                    items[n_items] = .{ .s_len = sh.n_dim, .count = sh.count, .sh = sh };
+                    n_items += 1;
+                }
+                // Compare contract max boundary (S=64) even though served rows stop at S=12.
+                items[n_items] = .{ .s_len = ple.CONV_MAX_S, .count = 0, .sh = null };
+                n_items += 1;
+
+                for (items[0..n_items], 0..) |item, si| {
+                    const s_len: u32 = item.s_len;
                     const s_i: i32 = @intCast(s_len);
                     try arena.reset();
                     const prev_opt: ?qs.Tensor = if (has_prev) try arena.allocTensor(&.{ 1, @intCast(ple.STATE_LEN), @intCast(ple.SUPPORTED_K) }, .bfloat16) else null;
@@ -915,7 +953,8 @@ fn verifyPleFamily(
                     };
 
                     _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    _ = try dispatchPleConvV2(ctx, pso_v2, v2_spec, false);
+                    const d2 = try dispatchPleConvV2(ctx, pso_v2, v2_spec, false);
+                    if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
                         .{ .name = "out", .v1 = out1, .v2 = out2 },
@@ -966,12 +1005,12 @@ fn verifyPleFamily(
                         );
                     }
 
-                    if (run_timing) {
+                    if (run_timing and item.count > 0) {
                         var warm_us: f64 = 0.0;
                         var warm_n: usize = 0;
                         while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
                             warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += try dispatchPleConvV2(ctx, pso_v2, v2_spec, true);
+                            warm_us += (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
                         }
                         var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
                         var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
@@ -979,16 +1018,16 @@ fn verifyPleFamily(
                         for (0..ABBA_ROUNDS) |_| {
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = try dispatchPleConvV2(ctx, pso_v2, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
                                 idx_s += 1;
                             }
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = try dispatchPleConvV2(ctx, pso_v2, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
                                 idx_s += 1;
                             }
                         }
-                        const cnt: f64 = @floatFromInt(sh.count);
+                        const cnt: f64 = @floatFromInt(item.count);
                         w_v1_sum += medianUs(&t1) * cnt;
                         w_v2_sum += medianUs(&t2) * cnt;
                         w_cnt_sum += cnt;
@@ -999,12 +1038,22 @@ fn verifyPleFamily(
                 const has_write = ps.kind == .gate_norm_conv_add_v2_write;
                 const pso_v2 = if (has_write) pso_v2_wr else pso_v2_nw;
 
-                var test_lens: [8]struct { s_len: u32, count: u32 } = undefined;
+                var test_lens: [12]struct { s_len: u32, count: u32, sh: ?table.RecordedShape } = undefined;
                 var n_lens: usize = 0;
-                test_lens[n_lens] = .{ .s_len = ple.V2_MIN_S, .count = 0 };
+                test_lens[n_lens] = .{ .s_len = ple.V2_MIN_S, .count = 0, .sh = null };
                 n_lens += 1;
+                if (has_write) {
+                    // Multi-block S=128 (>= 96) exercises the 3-slot rolling window & warmup shift.
+                    test_lens[n_lens] = .{ .s_len = 128, .count = 0, .sh = null };
+                    n_lens += 1;
+                }
                 for (row.shapes) |sh| {
-                    test_lens[n_lens] = .{ .s_len = sh.n_dim, .count = sh.count };
+                    test_lens[n_lens] = .{ .s_len = sh.n_dim, .count = sh.count, .sh = sh };
+                    n_lens += 1;
+                }
+                if (!has_write) {
+                    // Compare contract max boundary (S=32768).
+                    test_lens[n_lens] = .{ .s_len = ple.V2_MAX_S, .count = 0, .sh = null };
                     n_lens += 1;
                 }
 
@@ -1013,7 +1062,8 @@ fn verifyPleFamily(
                     const s_i: i32 = @intCast(s_len);
 
                     const needs_big = s_len > 2048;
-                    var big_arena: ?qs.Arena = if (needs_big) try ctx.createArena(1600 * 1024 * 1024) else null;
+                    const big_bytes: usize = if (s_len > 20000) 2560 * 1024 * 1024 else 1600 * 1024 * 1024;
+                    var big_arena: ?qs.Arena = if (needs_big) try ctx.createArena(big_bytes) else null;
                     defer if (big_arena) |*ba| ba.deinit();
                     const cur_arena: *qs.Arena = if (big_arena) |*ba| ba else arena;
                     if (!needs_big) try cur_arena.reset();
@@ -1064,7 +1114,8 @@ fn verifyPleFamily(
                     };
 
                     _ = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    _ = try dispatchPleV2(ctx, pso_v2, v2_spec, false);
+                    const d2 = try dispatchPleV2(ctx, pso_v2, v2_spec, false);
+                    if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
                         .{ .name = "out", .v1 = out1, .v2 = out2 },
@@ -1072,25 +1123,37 @@ fn verifyPleFamily(
                     };
                     try harness.verifyAllOutputsExact(&outs, if (has_write) "ple_v2_write" else "ple_v2");
 
-                    if (has_write and s_len == ple.V2_MIN_S) {
+                    if (has_write and s_len == 128) {
                         const MutCtx = struct { spec: ple.PleGateNormConvAddV2Spec };
                         const m_dispatch = struct {
                             fn run(c_ptr: *qs.Context, pso: qs.Pipeline, mc: MutCtx) anyerror!void {
                                 _ = try dispatchPleV2(c_ptr, pso, mc.spec, false);
                             }
                         }.run;
-                        const muts = [_]harness.MutantExpectation{.{
-                            .patch = .{
-                                .name = "ple_v2_gate_sign",
-                                .site_class = .sign_or_scale,
-                                .needle = "gv0[r] = bfloat(g_sig * float(v0[r]));",
-                                .replacement = "gv0[r] = bfloat(-g_sig * float(v0[r]));",
+                        const muts = [_]harness.MutantExpectation{
+                            .{
+                                .patch = .{
+                                    .name = "ple_v2_gate_sign",
+                                    .site_class = .sign_or_scale,
+                                    .needle = "gv0[r] = bfloat(g_sig * float(v0[r]));",
+                                    .replacement = "gv0[r] = bfloat(-g_sig * float(v0[r]));",
+                                },
+                                .killed_outputs = &.{
+                                    .{ .output_idx = 0, .min_kills = 64 },
+                                    .{ .output_idx = 1, .min_kills = 64 },
+                                },
                             },
-                            .killed_outputs = &.{
-                                .{ .output_idx = 0, .min_kills = 64 },
-                                .{ .output_idx = 1, .min_kills = 64 },
+                            .{
+                                .patch = .{
+                                    .name = "ple_v2_window_slot_swap",
+                                    .site_class = .indexing,
+                                    .needle = "acc0[0] = metal::fma(float(win0_1[0]), cw0_0[1], acc0[0]);",
+                                    .replacement = "acc0[0] = metal::fma(float(win0_2[0]), cw0_0[1], acc0[0]);",
+                                },
+                                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
+                                .unchanged_outputs = &.{1},
                             },
-                        }};
+                        };
                         const v2_bundle = ple.pleGateNormConvAddV2Bundle(true);
                         try harness.runGpuMutantSuite(
                             MutCtx,
@@ -1112,7 +1175,7 @@ fn verifyPleFamily(
                         var warm_n: usize = 0;
                         while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
                             warm_us += try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += try dispatchPleV2(ctx, pso_v2, v2_spec, true);
+                            warm_us += (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
                         }
                         var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
                         var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
@@ -1120,11 +1183,11 @@ fn verifyPleFamily(
                         for (0..ABBA_ROUNDS) |_| {
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = try dispatchPleV2(ctx, pso_v2, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
                                 idx_s += 1;
                             }
                             for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = try dispatchPleV2(ctx, pso_v2, v2_spec, true);
+                                t2[idx_s] = (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
                                 t1[idx_s] = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
                                 idx_s += 1;
                             }
@@ -1155,10 +1218,11 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
     defer arena.deinit();
 
     var speed_gate: harness.SpeedGateTracker = .{};
+    // Run the kit-free PLE family first so missing -Dv1-kit does not block PLE verification.
+    try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
+    std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 + M/S max boundaries + S=128 window mutant)\n", .{});
     try verifyQk256Family(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-QK256] PASS (3/3 served rows L123/L243/L242 0-ULP + f64 oracle + GPU mutant)\n", .{});
-    try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
-    std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 all shapes + S=9 boundary 0-ULP + f64 oracles + 3 GPU mutants)\n", .{});
 
     if (run_timing) {
         try speed_gate.finish(8, "PR13-ATTN-PLE");
