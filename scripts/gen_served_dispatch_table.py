@@ -329,10 +329,10 @@ def derive_gemv_spec(base: str, tmpl: dict[str, str]) -> GemvSpec:
 
 
 def map_v2_graph(base: str, gemv: GemvSpec | None) -> str | None:
-    """PR 1 covers ONLY the served hint8_gemv BM in {1, 2, 3, 4} BF16 rows:
+    """PR 1 + PR 2 cover all 12 served hint8_gemv BM in {1..12} BF16 rows:
       - tnx_hint8_gemv_blk_fast3 (BM=1, B_BLK=256, XT=bfloat16, TY=bfloat16)
-      - tnx_hint8_gemv_blk_nsg4  (BM in {2,3,4}, B_BLK=256, XT=bfloat16, TY=bfloat16)
-    Every other row in the recording (including BM 5..12, fast1, TY=float32, and all
+      - tnx_hint8_gemv_blk_nsg4  (BM in {2..12}, B_BLK=256, XT=bfloat16, TY=bfloat16)
+    Every other row in the recording (including fast1, TY=float32, and all
     other families) gets `None` and counts as uncovered.
     """
     if gemv is None:
@@ -341,7 +341,7 @@ def map_v2_graph(base: str, gemv: GemvSpec | None) -> str | None:
         return None
     if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
         return "nax_int8_gemv_i8_b256f_m1_bf16"
-    if base == "tnx_hint8_gemv_blk_nsg4" and gemv.bm in (2, 3, 4):
+    if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= 12:
         return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
     return None
 
@@ -949,6 +949,8 @@ def run_negative_self_tests(
         try:
             parse_recording_texts("\n".join(k_mut_lines) + "\n", sum_text, f"<pre-parse-K-mutant-{label}>")
         except ValueError as exc:
+            if "recorded b0=" not in exc.args[0]:
+                raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) failed for wrong reason: {exc.args[0]}")
             print(f"[self-test] PASS pre-parse c2:8 K mutant ({label}) caught by b0 check: {exc.args[0]}")
         else:
             raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")

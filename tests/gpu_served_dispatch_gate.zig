@@ -336,7 +336,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             }
             if (row.v2_graph != null) {
                 covered_gemv_rows += 1;
-                try std.testing.expect(g.bm >= 1 and g.bm <= 4);
+                try std.testing.expect(g.bm >= 1 and g.bm <= 12);
                 try std.testing.expectEqualStrings("bfloat16", g.xt);
                 try std.testing.expectEqualStrings("bfloat16", g.ty);
             }
@@ -347,7 +347,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 791), total_rows);
     try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
     try std.testing.expectEqual(@as(usize, 25), gemv_rows);
-    try std.testing.expectEqual(@as(usize, 4), covered_gemv_rows);
+    try std.testing.expectEqual(@as(usize, 12), covered_gemv_rows);
     try std.testing.expectEqual(covered_rows, covered_gemv_rows);
 }
 
@@ -428,6 +428,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var overall_weighted_v1: f64 = 0.0;
     var overall_weighted_v2: f64 = 0.0;
     var overall_weight_sum: f64 = 0.0;
+    var failed_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -570,29 +571,32 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             overall_weighted_v2 += row_weighted_v2;
             overall_weight_sum += row_weight_sum;
 
+            const row_ok = (row_ratio >= 0.95);
+            if (!row_ok) failed_rows += 1;
             std.debug.print(
-                "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | PASS (0-ULP)\n",
-                .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio },
+                "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+                .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
             );
-            try std.testing.expect(row_ratio >= 0.95);
         }
     }
 
     if (run_timing) {
         const tot_v1 = overall_weighted_v1 / overall_weight_sum;
         const tot_v2 = overall_weighted_v2 / overall_weight_sum;
+        const tot_ratio = tot_v1 / tot_v2;
         std.debug.print(
-            "\n[PR1-WEIGHTED-TOTAL] covered_calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x\n",
-            .{ overall_weight_sum, tot_v1, tot_v2, tot_v1 / tot_v2 },
+            "\n[PR1-WEIGHTED-TOTAL] covered_calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | failed_rows={d}\n",
+            .{ overall_weight_sum, tot_v1, tot_v2, tot_ratio, failed_rows },
         );
-        try std.testing.expect((tot_v1 / tot_v2) >= 0.95);
+        try std.testing.expectEqual(@as(usize, 0), failed_rows);
+        try std.testing.expect(tot_ratio >= 0.95);
     }
 
-    // f64 oracle parity for all 4 compiled BM in {1, 2, 3, 4} at odd tail N=37 and K in {256, 512}:
+    // f64 oracle parity for all 12 compiled BM in {1..12} at odd tail N=37 and K in {256, 512}:
     // runs BOTH v1 and v2, verifies v1 == v2 bit-for-bit, verifies every element against the
     // IEEE-754 derived bound (bf16 half-ULP + f32 K-accumulation bound), and proves that a
-    // dropped-block mutant is killed by that same derived bound.
-    for ([_]u32{ 1, 2, 3, 4 }) |m_dim| {
+    // GPU-path dropped-block mutant is killed by that same derived bound.
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |m_dim| {
         const row = try findCoveredRowForBm(m_dim);
         const g = row.gemv.?;
         for ([_]u32{ 256, 512 }) |k_dim| {

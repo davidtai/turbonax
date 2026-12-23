@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
-//! PR 1 covers the 4 served `hint8_gemv` BF16 decode/verify rows (`BM in {1, 2, 3, 4}`, `B_BLK=256`):
+//! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
 //! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
-//! - `nax_int8_gemv_i8_b256f_m2_bf16`: `BM=2, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=2`)
-//! - `nax_int8_gemv_i8_b256f_m3_bf16`: `BM=3, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=3`)
-//! - `nax_int8_gemv_i8_b256f_m4_bf16`: `BM=4, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4 BM=4`)
+//! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
 
+const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
 const params = fusion.params;
+
+pub const MAX_COMPILED_BM: u32 = 12;
 
 pub const GemvTileSpec = struct {
     bm: u32,
@@ -72,11 +73,12 @@ const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .rdna4_hsa = null,
 };
 
-const TILES_GEMV = [_]c.TileShape{
-    .{ .m = 1, .n = 8, .k = 256 },
-    .{ .m = 2, .n = 8, .k = 256 },
-    .{ .m = 3, .n = 8, .k = 256 },
-    .{ .m = 4, .n = 8, .k = 256 },
+const TILES_GEMV: [MAX_COMPILED_BM]c.TileShape = blk: {
+    var tiles: [MAX_COMPILED_BM]c.TileShape = undefined;
+    for (0..MAX_COMPILED_BM) |i| {
+        tiles[i] = .{ .m = @intCast(i + 1), .n = 8, .k = 256 };
+    }
+    break :blk tiles;
 };
 
 const FULL_CONTEXT: c.ContextMask = .{
@@ -338,33 +340,21 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
     };
 }
 
-pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m1_bf16", 1);
-pub const graph_nax_int8_gemv_i8_b256f_m2_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m2_bf16", 2);
-pub const graph_nax_int8_gemv_i8_b256f_m3_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m3_bf16", 3);
-pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", 4);
-
-pub const GRAPHS = [_]GraphEntry{
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m1_bf16,
-        .gemv_tile = .{ .bm = 1, .bn = 8, .fg = 256, .nsg = 4, .pair = true },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m2_bf16,
-        .gemv_tile = .{ .bm = 2, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m3_bf16,
-        .gemv_tile = .{ .bm = 3, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
-    .{
-        .graph = graph_nax_int8_gemv_i8_b256f_m4_bf16,
-        .gemv_tile = .{ .bm = 4, .bn = 8, .fg = 256, .nsg = 4, .pair = false },
-        .math_mode = "mlx_safe",
-    },
+pub const GRAPHS: [MAX_COMPILED_BM]GraphEntry = blk: {
+    var entries: [MAX_COMPILED_BM]GraphEntry = undefined;
+    for (0..MAX_COMPILED_BM) |i| {
+        const bm: u32 = @intCast(i + 1);
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
+        entries[i] = .{
+            .graph = makeGemvGraph(name, bm),
+            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .pair = (bm == 1) },
+            .math_mode = "mlx_safe",
+        };
+    }
+    break :blk entries;
 };
+
+pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = GRAPHS[0].graph;
 
 pub const GemvParams = extern struct {
     m_dim: u32,

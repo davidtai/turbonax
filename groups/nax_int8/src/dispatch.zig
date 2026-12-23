@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` PR 1 (`hint8_gemv`).
+//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` (`hint8_gemv`, `BM=1..12`).
 //!
-//! Refuses any `M` (`BM`) not compiled (`M not in {1, 2, 3, 4}`), any `N` outside the
-//! compiled `nsg4`/`fast3` regime (`N == 0` or `N >= 65536`; `N >= 65536` belongs to the
-//! unported `fast1` `RPT=2` regime), any `K` not a positive multiple of `256`, wrong dtypes,
-//! non-contiguous layouts, under-sized extents, or aliasing output buffers.
+//! Refuses any `M` (`BM`) outside `1..MAX_COMPILED_BM`, any `N` outside `1..MAX_SERVED_NSG4_N`
+//! (`N >= 65536` covers vocab/LM-head shapes: v1 picks `fast1` for `m <= 6` and `nsg4` `float32`
+//! at `N = 248320` for `m in 7..12`, all unported here), any `K` not a positive multiple of `256`,
+//! wrong dtypes, non-contiguous layouts, under-sized extents, or aliasing output buffers.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -18,8 +18,9 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const GEMV_NSG: u32 = 4;
 pub const GEMV_BN: u32 = 8;
 pub const GEMV_FG: u32 = 256;
-pub const MAX_COMPILED_BM: u32 = 4;
-/// Served `fast3`/`nsg4` regime ceiling (`N >= 65536` dispatches `fast1` RPT=2 in v1, unported in PR 1).
+pub const MAX_COMPILED_BM: u32 = graphs.MAX_COMPILED_BM;
+/// Served non-vocab `fast3`/`nsg4` BF16 ceiling (`N >= 65536` hits vocab/LM-head rows: v1 picks
+/// `fast1` for `m <= 6` in `hint8_gemv.zig` and `nsg4` `TY=float32` at `N=248320` for `m=7..12`).
 pub const MAX_SERVED_NSG4_N: u32 = 65535;
 
 pub const PsoMetrics = struct {
@@ -63,7 +64,7 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
 }
 
 pub const GemvSpec = struct {
-    /// Pre-rotated BF16 activations `[M, K]`, row-contiguous. `M` must be in `{1, 2, 3, 4}`.
+    /// Pre-rotated BF16 activations `[M, K]`, row-contiguous. `M` must be in `1..MAX_COMPILED_BM`.
     x_in: qs.Tensor,
     /// Quantized INT8 weights `[N, K]`, row-contiguous. `1 <= N <= 65535`, `K % 256 == 0`.
     w_q: qs.Tensor,
@@ -91,7 +92,7 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
 
-    // Fail-closed: refuse any BM or N that was not compiled for this PR 1 family.
+    // Fail-closed: refuse any BM or N that was not compiled for this family.
     if (m < 1 or m > MAX_COMPILED_BM) return error.InvalidShape;
     if (n > MAX_SERVED_NSG4_N) return error.InvalidShape;
     if ((k % GEMV_FG) != 0) return error.InvalidShape;
@@ -112,6 +113,29 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
+const GEMV_METAL_KERNELS: [graphs.GRAPHS.len][:0]const u8 = blk: {
+    var fns: [graphs.GRAPHS.len][:0]const u8 = undefined;
+    for (graphs.GRAPHS, 0..) |entry, idx| {
+        const rid = entry.graph.single.id();
+        fns[idx] = @field(fusion_gen, rid ++ "_metal_fn");
+    }
+    break :blk fns;
+};
+
+const GEMV_BUNDLES_BY_BM: [graphs.GRAPHS.len]qs.KernelBundle = blk: {
+    var bundles: [graphs.GRAPHS.len]qs.KernelBundle = undefined;
+    for (graphs.GRAPHS) |entry| {
+        const rid = entry.graph.single.id();
+        const bm_idx = entry.gemv_tile.bm - 1;
+        bundles[bm_idx] = .{
+            .fn_name_z = @field(fusion_gen, rid ++ "_metal_fn"),
+            .msl_source = @field(fusion_gen, rid ++ "_metal_msl"),
+            .math_mode = @field(fusion_gen, rid ++ "_metal_math_mode"),
+        };
+    }
+    break :blk bundles;
+};
+
 pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
     .args = .init(.{
         .x_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -120,40 +144,14 @@ pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) 
         .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .metal = &.{
-            fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_fn,
-            fusion_gen.nax_int8_gemv_i8_b256f_m2_bf16_metal_fn,
-            fusion_gen.nax_int8_gemv_i8_b256f_m3_bf16_metal_fn,
-            fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn,
-        },
+        .metal = &GEMV_METAL_KERNELS,
     }),
     .dims = validateGemvDims,
 };
 
 fn bundleForBm(bm: u32) qs.KernelBundle {
-    return switch (bm) {
-        1 => .{
-            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_math_mode,
-        },
-        2 => .{
-            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m2_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m2_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m2_bf16_metal_math_mode,
-        },
-        3 => .{
-            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m3_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m3_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m3_bf16_metal_math_mode,
-        },
-        4 => .{
-            .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn,
-            .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_math_mode,
-        },
-        else => unreachable,
-    };
+    std.debug.assert(bm >= 1 and bm <= MAX_COMPILED_BM);
+    return GEMV_BUNDLES_BY_BM[bm - 1];
 }
 
 fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
@@ -227,7 +225,7 @@ pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usi
 }
 
 test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
-    // All 4 compiled BM graphs share the exact same buffer & params ABI layout.
+    // All compiled BM graphs share the exact same buffer & params ABI layout.
     inline for (graphs.GRAPHS) |entry| {
         const root = entry.graph.single;
         try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
@@ -237,10 +235,10 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
     }
 
-    // Boundary valid shapes: BM in {1..4}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
+    // Boundary valid shapes: BM in {1..12}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
     // (Exhaustive per-row recorded-table acceptance and uncovered-row refusal live in
     // `tests/gpu_served_dispatch_gate.zig`, directly over `generated_served_dispatch_table.ROWS`.)
-    for ([_]usize{ 1, 2, 3, 4 }) |m| {
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |m| {
         for ([_]usize{ 1, MAX_SERVED_NSG4_N }) |n| {
             const k: usize = 256;
             const facts: op_contract.Facts(GemvArg) = .init(.{
