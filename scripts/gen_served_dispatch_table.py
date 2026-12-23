@@ -64,6 +64,11 @@ ROUTE_PAR_BASES = (
     "hint4l_moe_route_par_pass1",
     "hint4l_moe_route_par_pass2_inv",
 )
+DET5_BUILD_TABLE_BASE = "hint8_moe_det5_build_table"
+DET5_FIN_BASES = (
+    "hint8_moe_det_i32_fin_det5",
+    "hint8_moe_det_i32_fin_det5_shared",
+)
 QSA_BASES = {
     "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
     "tnx_qsa_kvstats_part": "qsa_kvstats_part",
@@ -272,6 +277,26 @@ class RouteParSpec:
     tile_bm: int
     topk: int
     hot_min_m: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class Det5BuildTableSpec:
+    ht_size: int
+    max_ovf: int
+    bloom_words: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class Det5FinSpec:
+    k_out: int
+    vec_w: int
+    out_t: str
+    sh_t: str
+    with_shared: bool
     v1_source: str
     v1_defines: str
 
@@ -530,6 +555,8 @@ class DispatchRow:
     prefill_router_i8: PrefillRouterI8Spec | None
     route_b256: RouteB256Spec | None
     route_par: RouteParSpec | None
+    det5_build_table: Det5BuildTableSpec | None
+    det5_fin: Det5FinSpec | None
     qsa: QsaSpec | None
     router_softmax: RouterSoftmaxSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
@@ -972,6 +999,37 @@ def derive_route_par_spec(base: str, tmpl: dict[str, str]) -> RouteParSpec:
     raise ValueError(f"Unknown route_par base_name: {base}")
 
 
+def derive_det5_build_table_spec(base: str, sizes: "V2SupportedSizes") -> Det5BuildTableSpec:
+    if base != DET5_BUILD_TABLE_BASE:
+        raise ValueError(f"Unknown det5_build_table base_name: {base}")
+    return Det5BuildTableSpec(
+        ht_size=sizes.det5_ht_size,
+        max_ovf=sizes.det5_max_ovf,
+        bloom_words=sizes.det5_bloom_words,
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines="#define FUSED_MOE_MODE 46\n#include <metal_atomic>\n",
+    )
+
+
+def derive_det5_fin_spec(base: str, tmpl: dict[str, str]) -> Det5FinSpec:
+    if base not in DET5_FIN_BASES:
+        raise ValueError(f"Unknown det5_fin base_name: {base}")
+    with_shared = base == "hint8_moe_det_i32_fin_det5_shared"
+    return Det5FinSpec(
+        k_out=int(tmpl["K_OUT"]),
+        vec_w=int(tmpl["VEC_W"]),
+        out_t=tmpl["OUT_T"],
+        sh_t=tmpl["SH_T"] if with_shared else "none",
+        with_shared=with_shared,
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines=(
+            "#define FUSED_MOE_MODE 45\n"
+            "#define DET_I32_MODE 5\n"
+            f"#define WITH_SHARED {1 if with_shared else 0}\n"
+        ),
+    )
+
+
 def derive_qsa_spec(base: str, tmpl: dict[str, str]) -> QsaSpec:
     if base == "tnx_qsa_prep_idx_q":
         return QsaSpec(
@@ -1369,6 +1427,14 @@ class V2SupportedSizes:
     route_par_hot_min_m: int
     route_par_fast_max_pairs: int
     route_par_max_pairs: int
+    det5_ht_size: int
+    det5_max_ovf: int
+    det5_bloom_words: int
+    det5_max_probe: int
+    det5_hash_mul: int
+    det5_k_out: int
+    det5_vec_w: int
+    det5_max_m: int
     qsa_idx_heads: int
     qsa_idx_dim: int
     qsa_head_dim: int
@@ -1463,6 +1529,14 @@ def read_v2_supported_sizes(
         route_par_hot_min_m=extract(src, graphs_zig_path, "ROUTE_PAR_HOT_MIN_M"),
         route_par_fast_max_pairs=extract(src, graphs_zig_path, "ROUTE_PAR_FAST_MAX_PAIRS"),
         route_par_max_pairs=extract(src, graphs_zig_path, "ROUTE_PAR_MAX_PAIRS"),
+        det5_ht_size=extract(src, graphs_zig_path, "DET5_HT_SIZE"),
+        det5_max_ovf=extract(src, graphs_zig_path, "DET5_MAX_OVF"),
+        det5_bloom_words=extract(src, graphs_zig_path, "DET5_BLOOM_WORDS"),
+        det5_max_probe=extract(src, graphs_zig_path, "DET5_MAX_PROBE"),
+        det5_hash_mul=extract(src, graphs_zig_path, "DET5_HASH_MUL"),
+        det5_k_out=extract(src, graphs_zig_path, "DET5_K_OUT"),
+        det5_vec_w=extract(src, graphs_zig_path, "DET5_VEC_W"),
+        det5_max_m=extract(src, graphs_zig_path, "DET5_MAX_M"),
         qsa_idx_heads=extract(qsa_src, qsa_graphs_zig_path, "IDX_HEADS"),
         qsa_idx_dim=extract(qsa_src, qsa_graphs_zig_path, "IDX_DIM"),
         qsa_head_dim=extract(qsa_src, qsa_graphs_zig_path, "HEAD_DIM"),
@@ -1577,6 +1651,8 @@ def map_v2_graph(
     prefill_router_i8: PrefillRouterI8Spec | None = None,
     route_b256: RouteB256Spec | None = None,
     route_par: RouteParSpec | None = None,
+    det5_build_table: Det5BuildTableSpec | None = None,
+    det5_fin: Det5FinSpec | None = None,
     qsa: QsaSpec | None = None,
     router_softmax: RouterSoftmaxSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
@@ -2011,6 +2087,21 @@ def map_v2_graph(
                     f"e{sizes.supported_experts}_bm{sizes.route_par_tile_bm}_k{sizes.prefill_router_topk}_h{sizes.route_par_hot_min_m}"
                 )
         return None
+    if det5_build_table is not None:
+        if (
+            det5_build_table.ht_size == sizes.det5_ht_size
+            and det5_build_table.max_ovf == sizes.det5_max_ovf
+            and det5_build_table.bloom_words == sizes.det5_bloom_words
+        ):
+            return "nax_int8_moe_det5_build_table"
+        return None
+    if det5_fin is not None:
+        if det5_fin.k_out == sizes.det5_k_out and det5_fin.vec_w == sizes.det5_vec_w:
+            if det5_fin.with_shared and det5_fin.out_t == "bfloat16" and det5_fin.sh_t == "bfloat16":
+                return f"nax_int8_moe_det_i32_fin_det5_shared_k{sizes.det5_k_out}_v{sizes.det5_vec_w}_bf16"
+            if (not det5_fin.with_shared) and det5_fin.out_t == "float32":
+                return f"nax_int8_moe_det_i32_fin_det5_k{sizes.det5_k_out}_v{sizes.det5_vec_w}_f32"
+        return None
     if gemv is None:
         return None
     if gemv.b_blk != 256 or gemv.xt != "bfloat16":
@@ -2177,6 +2268,8 @@ def parse_recording_texts(
         is_prefill_ri8 = base in PREFILL_ROUTER_I8_BASES
         is_route_b256 = base in ROUTE_B256_BASES
         is_route_par = base in ROUTE_PAR_BASES
+        is_det5_bt = base == DET5_BUILD_TABLE_BASE
+        is_det5_fin = base in DET5_FIN_BASES
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
@@ -2216,6 +2309,10 @@ def parse_recording_texts(
             if is_route_b256
             else "moe_route_par"
             if is_route_par
+            else "moe_det5_build_table"
+            if is_det5_bt
+            else "moe_det_i32_fin_det5"
+            if is_det5_fin
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_decode_1disp_strided"
@@ -2255,6 +2352,8 @@ def parse_recording_texts(
         prefill_ri8 = derive_prefill_router_i8_spec(base, tmpl) if is_prefill_ri8 else None
         route_b256 = derive_route_b256_spec(base, tmpl) if is_route_b256 else None
         route_par = derive_route_par_spec(base, tmpl) if is_route_par else None
+        det5_bt = derive_det5_build_table_spec(base, sizes) if is_det5_bt else None
+        det5_fin = derive_det5_fin_spec(base, tmpl) if is_det5_fin else None
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
@@ -2681,6 +2780,86 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): route_par_pass2_inv buffer mismatch in '{bufs}' (P={pairs}, nb={nb}, max_t={max_t})")
                     n_dim = pairs
                     k_dim = max_t
+            elif det5_bt is not None:
+                if kind != "th" or gx != det5_bt.max_ovf or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected det5_build_table grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                exp_ovf = max(4096, mlx_alloc_bucket(det5_bt.max_ovf * 4))
+                exp_ht = max(4096, mlx_alloc_bucket(det5_bt.ht_size * 4))
+                exp_bl = max(4096, mlx_alloc_bucket(det5_bt.bloom_words * 4))
+                if (
+                    bm.get("b0") != exp_ovf
+                    or bm.get("b1") != exp_ovf
+                    or bm.get("b2") != 4096
+                    or bm.get("b3") != exp_ht
+                    or bm.get("b4") != exp_ht
+                    or bm.get("b5") != exp_bl
+                    or bm.get("b6") != 4096
+                ):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): det5_build_table buffer mismatch in '{bufs}' "
+                        f"(expected b0/b1={exp_ovf}, b2/b6=4096, b3/b4={exp_ht}, b5={exp_bl})"
+                    )
+                n_dim = det5_bt.max_ovf
+                k_dim = det5_bt.ht_size
+            elif det5_fin is not None:
+                exp_c_tot = det5_fin.k_out // det5_fin.vec_w
+                if (
+                    kind != "th"
+                    or gx != exp_c_tot
+                    or gz != 1
+                    or tx != exp_c_tot
+                    or ty != 1
+                    or tz != 1
+                    or gy <= 0
+                    or gy > sizes.det5_max_m
+                ):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected det5_fin grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                mc = C1_SHAPE2_RE.search(cbytes)
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K_OUT] in '{cbytes}'")
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                if rec_m != gy or rec_k != det5_fin.k_out:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded shape [{rec_m},{rec_k}] != [gy={gy},K_OUT={det5_fin.k_out}]"
+                    )
+                exp_ya = max(4096, mlx_alloc_bucket(rec_m * rec_k * 4))
+                exp_ht = max(4096, mlx_alloc_bucket(sizes.det5_ht_size * 4))
+                exp_bl = max(4096, mlx_alloc_bucket(sizes.det5_bloom_words * 4))
+                exp_y = max(4096, mlx_alloc_bucket(rec_m * rec_k * DTYPE_BYTES[det5_fin.out_t]))
+                if (
+                    bm.get("b0") != exp_ya
+                    or bm.get("b2") != exp_ht
+                    or bm.get("b3") != exp_ht
+                    or bm.get("b4") != exp_bl
+                    or bm.get("b5") != 4096
+                ):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): det5_fin buffer mismatch in '{bufs}' "
+                        f"(expected b0={exp_ya}, b2/b3={exp_ht}, b4={exp_bl}, b5=4096 for M={rec_m})"
+                    )
+                if det5_fin.with_shared:
+                    sh_b = DTYPE_BYTES[det5_fin.sh_t]
+                    exp_sh = max(4096, mlx_alloc_bucket(rec_m * rec_k * sh_b))
+                    exp_gt = max(4096, mlx_alloc_bucket(rec_m * sh_b))
+                    if bm.get("b6") != exp_sh or bm.get("b7") != exp_gt or bm.get("b8") != exp_y:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): det5_fin_shared buffer mismatch in '{bufs}' "
+                            f"(expected b6={exp_sh}, b7={exp_gt}, b8={exp_y} for M={rec_m})"
+                        )
+                else:
+                    if bm.get("b6") != exp_y:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): det5_fin buffer mismatch in '{bufs}' "
+                            f"(expected b6={exp_y} for M={rec_m})"
+                        )
+                n_dim = rec_m
+                k_dim = rec_k
             elif qsa is not None:
                 if base == "tnx_qsa_prep_idx_q":
                     if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 128) != 0:
@@ -3339,6 +3518,8 @@ def parse_recording_texts(
                 prefill_router_i8=prefill_ri8,
                 route_b256=route_b256,
                 route_par=route_par,
+                det5_build_table=det5_bt,
+                det5_fin=det5_fin,
                 qsa=qsa,
                 router_softmax=router_sm,
                 gdn_decode_replay=gdn_replay,
@@ -3368,6 +3549,8 @@ def parse_recording_texts(
                     prefill_ri8,
                     route_b256,
                     route_par,
+                    det5_bt,
+                    det5_fin,
                     qsa,
                     router_sm,
                     gdn_replay,
@@ -3891,6 +4074,7 @@ def verify_define_rules_against_v1_zig(
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_moe_det5_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_prefill_router_sort_rules_against_v1_texts(
         fused_src,
         hint4l_src,
@@ -3947,6 +4131,56 @@ def verify_group_small_m_hybrid_rules_against_v1_text(
             raise ValueError(
                 f"Line {r.record_line} ({r.base_name}): group_small_m_hybrid v1_defines mismatch vs {v1_hint4l_label}.\n"
                 f"  got:      {r.group_small_m_hybrid.v1_defines!r}\n  expected: {exp_hyb!r}"
+            )
+
+
+def verify_moe_det5_rules_against_v1_text(
+    fused_zig_src: str,
+    rows: list[DispatchRow],
+    v1_fused_label: str = "src/w8a8/hint8_moe_fused.zig",
+) -> None:
+    """Non-circular cross-check of `Det5BuildTableSpec.v1_defines` and `Det5FinSpec.v1_defines`
+    directly against `getDet5BuildTableKernel` and `getDetI32FinKernel` in `src/w8a8/hint8_moe_fused.zig`.
+    """
+    m_bt = re.search(r"fn getDet5BuildTableKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_bt:
+        raise ValueError(f"Could not locate `fn getDet5BuildTableKernel` in {v1_fused_label}")
+    m_bt_hdr = re.search(r'const hdr:\s*\[\*:0\]const u8\s*=\s*"([^"]+)";', m_bt.group(0))
+    if not m_bt_hdr or '"hint8_moe_det5_build_table"' not in m_bt.group(0):
+        raise ValueError(f"Could not parse build_table header in `getDet5BuildTableKernel` ({v1_fused_label})")
+    exp_bt = m_bt_hdr.group(1).replace("\\n", "\n")
+
+    m_fin = re.search(r"fn getDetI32FinKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_fin:
+        raise ValueError(f"Could not locate `fn getDetI32FinKernel` in {v1_fused_label}")
+    fin_body = m_fin.group(0)
+    m_fin_sh = re.search(
+        r'buildKernel\(\s*"hint8_moe_det_i32_fin_det5_shared",.*?"(#define FUSED_MOE_MODE [^"]+)"',
+        fin_body,
+        re.S,
+    )
+    m_fin_nosh = re.search(
+        r'buildKernel\(\s*"hint8_moe_det_i32_fin_det5",.*?"(#define FUSED_MOE_MODE [^"]+)"',
+        fin_body,
+        re.S,
+    )
+    if not (m_fin_sh and m_fin_nosh):
+        raise ValueError(f"Could not parse DET5 finalize headers in `getDetI32FinKernel` ({v1_fused_label})")
+    exp_fin = {
+        True: m_fin_sh.group(1).replace("\\n", "\n"),
+        False: m_fin_nosh.group(1).replace("\\n", "\n"),
+    }
+
+    for r in rows:
+        if r.det5_build_table is not None and r.det5_build_table.v1_defines != exp_bt:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): det5_build_table v1_defines mismatch vs {v1_fused_label}.\n"
+                f"  got:      {r.det5_build_table.v1_defines!r}\n  expected: {exp_bt!r}"
+            )
+        if r.det5_fin is not None and r.det5_fin.v1_defines != exp_fin[r.det5_fin.with_shared]:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): det5_fin v1_defines mismatch vs {v1_fused_label}.\n"
+                f"  got:      {r.det5_fin.v1_defines!r}\n  expected: {exp_fin[r.det5_fin.with_shared]!r}"
             )
 
 
@@ -4141,6 +4375,14 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const ROUTE_PAR_HOT_MIN_M: u32 = {sizes.route_par_hot_min_m};")
     out.append(f"pub const ROUTE_PAR_FAST_MAX_PAIRS: u32 = {sizes.route_par_fast_max_pairs};")
     out.append(f"pub const ROUTE_PAR_MAX_PAIRS: u32 = {sizes.route_par_max_pairs};")
+    out.append(f"pub const DET5_HT_SIZE: u32 = {sizes.det5_ht_size};")
+    out.append(f"pub const DET5_MAX_OVF: u32 = {sizes.det5_max_ovf};")
+    out.append(f"pub const DET5_BLOOM_WORDS: u32 = {sizes.det5_bloom_words};")
+    out.append(f"pub const DET5_MAX_PROBE: u32 = {sizes.det5_max_probe};")
+    out.append(f"pub const DET5_HASH_MUL: u32 = {sizes.det5_hash_mul};")
+    out.append(f"pub const DET5_K_OUT: u32 = {sizes.det5_k_out};")
+    out.append(f"pub const DET5_VEC_W: u32 = {sizes.det5_vec_w};")
+    out.append(f"pub const DET5_MAX_M: u32 = {sizes.det5_max_m};")
     out.append(f"pub const QSA_IDX_HEADS: u32 = {sizes.qsa_idx_heads};")
     out.append(f"pub const QSA_IDX_DIM: u32 = {sizes.qsa_idx_dim};")
     out.append(f"pub const QSA_HEAD_DIM: u32 = {sizes.qsa_head_dim};")
@@ -4164,7 +4406,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(
         "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
         "moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, "
-        "moe_prefill_router_i8, moe_route_b256, moe_route_par, "
+        "moe_prefill_router_i8, moe_route_b256, moe_route_par, moe_det5_build_table, moe_det_i32_fin_det5, "
         "qsa_prep_idx_q, qsa_kvstats_part, "
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
@@ -4278,6 +4520,24 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    tile_bm: u32,")
     out.append("    topk: u32,")
     out.append("    hot_min_m: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const Det5BuildTableSpec = struct {")
+    out.append("    ht_size: u32,")
+    out.append("    max_ovf: u32,")
+    out.append("    bloom_words: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const Det5FinSpec = struct {")
+    out.append("    k_out: u32,")
+    out.append("    vec_w: u32,")
+    out.append("    out_t: []const u8,")
+    out.append("    sh_t: []const u8,")
+    out.append("    with_shared: bool,")
     out.append("    v1_source: []const u8,")
     out.append("    v1_defines: []const u8,")
     out.append("};")
@@ -4529,6 +4789,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    prefill_router_i8: ?PrefillRouterI8Spec,")
     out.append("    route_b256: ?RouteB256Spec,")
     out.append("    route_par: ?RouteParSpec,")
+    out.append("    det5_build_table: ?Det5BuildTableSpec,")
+    out.append("    det5_fin: ?Det5FinSpec,")
     out.append("    qsa: ?QsaSpec,")
     out.append("    router_softmax: ?RouterSoftmaxSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
@@ -4683,6 +4945,30 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .hot_min_m = {rp.hot_min_m},")
             out.append(f'            .v1_source = "{zig_escape(rp.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(rp.v1_defines)}",')
+            out.append("        },")
+        if r.det5_build_table is None:
+            out.append("        .det5_build_table = null,")
+        else:
+            bt = r.det5_build_table
+            out.append("        .det5_build_table = .{")
+            out.append(f"            .ht_size = {bt.ht_size},")
+            out.append(f"            .max_ovf = {bt.max_ovf},")
+            out.append(f"            .bloom_words = {bt.bloom_words},")
+            out.append(f'            .v1_source = "{zig_escape(bt.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(bt.v1_defines)}",')
+            out.append("        },")
+        if r.det5_fin is None:
+            out.append("        .det5_fin = null,")
+        else:
+            df = r.det5_fin
+            out.append("        .det5_fin = .{")
+            out.append(f"            .k_out = {df.k_out},")
+            out.append(f"            .vec_w = {df.vec_w},")
+            out.append(f'            .out_t = "{zig_escape(df.out_t)}",')
+            out.append(f'            .sh_t = "{zig_escape(df.sh_t)}",')
+            out.append(f"            .with_shared = {'true' if df.with_shared else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(df.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(df.v1_defines)}",')
             out.append("        },")
         if r.qsa is None:
             out.append("        .qsa = null,")
@@ -5052,6 +5338,8 @@ def run_negative_self_tests(
                     prefill_router_i8=r.prefill_router_i8,
                     route_b256=r.route_b256,
                     route_par=r.route_par,
+                    det5_build_table=r.det5_build_table,
+                    det5_fin=r.det5_fin,
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
@@ -5122,6 +5410,8 @@ def run_negative_self_tests(
                     prefill_router_i8=r.prefill_router_i8,
                     route_b256=r.route_b256,
                     route_par=r.route_par,
+                    det5_build_table=r.det5_build_table,
+                    det5_fin=r.det5_fin,
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
@@ -5673,6 +5963,69 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse quant_b256_fast M mutant caught by buf bucket check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse quant_b256_fast M mutant was NOT caught!")
+
+    # Negative test 1m (non-circular): mutate DET5 build_table MODE 46 and finalize DET_I32_MODE 5 in hint8_moe_fused.zig!
+    mut_det5_bt = fused_zig_src.replace(
+        '"#define FUSED_MOE_MODE 46\\n#include <metal_atomic>\\n"',
+        '"#define FUSED_MOE_MODE 47\\n#include <metal_atomic>\\n"',
+        1,
+    )
+    assert mut_det5_bt != fused_zig_src
+    try:
+        verify_moe_det5_rules_against_v1_text(mut_det5_bt, rows, "<mutated-det5-bt-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS det5_build_table MODE 46 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: det5_build_table MODE 46 mutant was NOT caught!")
+
+    mut_det5_fin = fused_zig_src.replace(
+        '"#define FUSED_MOE_MODE 45\\n#define DET_I32_MODE 5\\n#define WITH_SHARED 1\\n"',
+        '"#define FUSED_MOE_MODE 45\\n#define DET_I32_MODE 4\\n#define WITH_SHARED 1\\n"',
+        1,
+    )
+    assert mut_det5_fin != fused_zig_src
+    try:
+        verify_moe_det5_rules_against_v1_text(mut_det5_fin, rows, "<mutated-det5-fin-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS det5_fin DET_I32_MODE 5 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: det5_fin DET_I32_MODE 5 mutant was NOT caught!")
+
+    # Negative test 2c-det5 (pre-parse): mutate b3 on L154 build_table and M on L158 fin_det5_shared!
+    bt_mut = list(det_lines)
+    bt_idx = next(i for i, ln in enumerate(bt_mut) if i >= 2 and "qs_ck_hint8_moe_det5_build_table_" in ln and "b3=2097152" in ln)
+    bt_mut[bt_idx] = bt_mut[bt_idx].replace("b3=2097152", "b3=1048576", 1)
+    try:
+        parse_recording_texts("\n".join(bt_mut) + "\n", sum_text, sizes, "<pre-parse-det5-bt-b3-mutant>")
+    except ValueError as exc:
+        if "det5_build_table buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: det5_build_table b3 mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse det5_build_table b3 mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse det5_build_table b3 mutant was NOT caught!")
+
+    df_mut = list(det_lines)
+    df_idx = next(i for i, ln in enumerate(df_mut) if i >= 2 and "qs_ck_hint8_moe_det_i32_fin_det5_shared_" in ln and "c1:8=[1279,2048]" in ln)
+    df_mut[df_idx] = df_mut[df_idx].replace("c1:8=[1279,2048]", "c1:8=[64,2048]", 1).replace("\t256\t1279\t1\t", "\t256\t64\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(df_mut) + "\n", sum_text, sizes, "<pre-parse-det5-fin-m-mutant>")
+    except ValueError as exc:
+        if "det5_fin buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: det5_fin M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse det5_fin M mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse det5_fin M mutant was NOT caught!")
+
+    bad_det5_bt = Det5BuildTableSpec(ht_size=262144, max_ovf=262144, bloom_words=4096, v1_source="src/w8a8/hint8_moe_fused.metal", v1_defines="")
+    bad_det5_fin_f16 = Det5FinSpec(k_out=2048, vec_w=8, out_t="float16", sh_t="none", with_shared=False, v1_source="src/w8a8/hint8_moe_fused.metal", v1_defines="")
+    bad_det5_fin_v4 = Det5FinSpec(k_out=2048, vec_w=4, out_t="float32", sh_t="none", with_shared=False, v1_source="src/w8a8/hint8_moe_fused.metal", v1_defines="")
+    if map_v2_graph(DET5_BUILD_TABLE_BASE, None, det5_build_table=bad_det5_bt, sizes=sizes) is not None:
+        raise RuntimeError("FAIL: map_v2_graph accepted unsupported det5_build_table HT_SIZE=262144")
+    if map_v2_graph("hint8_moe_det_i32_fin_det5", None, det5_fin=bad_det5_fin_f16, sizes=sizes) is not None:
+        raise RuntimeError("FAIL: map_v2_graph accepted unsupported det5_fin OUT_T=float16")
+    if map_v2_graph("hint8_moe_det_i32_fin_det5", None, det5_fin=bad_det5_fin_v4, sizes=sizes) is not None:
+        raise RuntimeError("FAIL: map_v2_graph accepted unsupported det5_fin VEC_W=4")
+    print("[self-test] PASS map_v2_graph negative det5 specs rejected (HT_SIZE=262144, OUT_T=float16, VEC_W=4)")
 
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)

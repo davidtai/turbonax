@@ -69,6 +69,15 @@ pub const ROUTE_PAR_TILE_BM: u32 = 32;
 pub const ROUTE_PAR_HOT_MIN_M: u32 = 17;
 pub const ROUTE_PAR_FAST_MAX_PAIRS: u32 = 512;
 pub const ROUTE_PAR_MAX_PAIRS: u32 = 8192;
+/// Single-owner constants for HINT8 MoE Stage-2 DET5 overflow table & finalize (`L154`, `L158`, `L316`).
+pub const DET5_HT_SIZE: u32 = 524288;
+pub const DET5_MAX_OVF: u32 = 262144;
+pub const DET5_BLOOM_WORDS: u32 = 4096;
+pub const DET5_MAX_PROBE: u32 = 128;
+pub const DET5_HASH_MUL: u32 = 2654435761;
+pub const DET5_K_OUT: u32 = 2048;
+pub const DET5_VEC_W: u32 = 8;
+pub const DET5_MAX_M: u32 = 65536;
 
 comptime {
     if (SUPPORTED_INTER == 0 or (SUPPORTED_INTER % 256) != 0 or SUPPORTED_INTER > 16384)
@@ -109,7 +118,7 @@ pub const GraphEntry = struct {
     math_mode: []const u8 = "mlx_safe",
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint8, .uint32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint8, .uint32, .int32 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
 
 const ALL_VT: c.ValueTypeSet = .{
@@ -149,6 +158,7 @@ const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -1319,6 +1329,420 @@ pub const graph_nax_int8_moe_group_small_m_hybrid_e256_th4: tree.Graph = .{
                 .store = &node_route_hybrid_store,
             },
             MAP_SLOTS_GROUP_SMALL_M_HYBRID,
+        ),
+    },
+};
+
+// ── HINT8 MoE DET5 Overflow Table Build & Finalize (`L154`, `L158`, `L316`) ──
+
+const TILES_DET5 = [_]c.TileShape{.{ .m = 1, .n = DET5_VEC_W, .k = DET5_K_OUT }};
+
+const DET5_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 12,
+};
+
+const MAP_SLOTS_DET5_BUILD: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+const MAP_SLOTS_DET5_FIN_BF16: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{ .{ .in = VT_I32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+const MAP_SLOTS_DET5_FIN_F32: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{ .{ .in = VT_I32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DET5,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = DET5_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const node_det5_ovf_log_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_ovf_log_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ovf_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ovf_val", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ovf_cnt", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5OvfLogLoader",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_det5_table_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_table_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ht_key", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_val", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ovf_bloom", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_stat", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5TableStore",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_moe_det5_build_table: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_det5_build_table",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_DET5,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = DET5_K_OUT,
+                .cpp_symbol = "MoeDet5BuildTableCore",
+                .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+            },
+            DET5_OPERAND_CONSTRAINTS,
+            0,
+            refRouterStub,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_det5_ovf_log_loader,
+                .store = &node_det5_table_store,
+            },
+            MAP_SLOTS_DET5_BUILD,
+        ),
+    },
+};
+
+pub const node_det5_shared_bf16_policy: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_shared_bf16_policy",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "shared", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5SharedBf16PolicyHook",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_det5_no_shared_policy: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_no_shared_policy",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5NoSharedPolicyHook",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_det5_acc_shared_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_acc_shared_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_acc", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "ht_key", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_val", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ovf_bloom", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_stat", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5AccLoader",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_det5_shared_bf16_policy,
+);
+
+pub const node_det5_acc_noshared_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_acc_noshared_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_acc", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "ht_key", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_val", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ovf_bloom", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "ht_stat", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5AccLoader",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_det5_no_shared_policy,
+);
+
+pub const node_det5_out_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_out_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5OutBf16Store",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_det5_out_f32_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_det5_out_f32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DET5,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = DET5_K_OUT,
+        .cpp_symbol = "Det5OutF32Store",
+        .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+    },
+    refRouterStub,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_DET5,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = DET5_K_OUT,
+                .cpp_symbol = "MoeDetI32FinDet5Core",
+                .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+            },
+            DET5_OPERAND_CONSTRAINTS,
+            0,
+            refRouterStub,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_det5_acc_shared_loader,
+                .store = &node_det5_out_bf16_store,
+            },
+            MAP_SLOTS_DET5_FIN_BF16,
+        ),
+    },
+};
+
+pub const graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_det_i32_fin_det5_k2048_v8_f32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_DET5,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = DET5_K_OUT,
+                .cpp_symbol = "MoeDetI32FinDet5Core",
+                .cpp_header = "nax_int8/moe_det5_finalize_core.qkh.hpp",
+            },
+            DET5_OPERAND_CONSTRAINTS,
+            0,
+            refRouterStub,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_det5_acc_noshared_loader,
+                .store = &node_det5_out_f32_store,
+            },
+            MAP_SLOTS_DET5_FIN_F32,
         ),
     },
 };
@@ -2611,8 +3035,8 @@ const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
 const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 23]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + 23]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -2675,6 +3099,9 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = blk: {
         graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17,
         graph_nax_int8_moe_route_par_pass1_e256,
         graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17,
+        graph_nax_int8_moe_det5_build_table,
+        graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16,
+        graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32,
     };
     for (extra_graphs) |eg| {
         entries[idx] = .{ .graph = eg, .gemv_tile = null, .math_mode = "mlx_safe" };
@@ -2713,9 +3140,12 @@ comptime {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
         const rid = root.id();
-        if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax")) {
+        if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
+            std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
+            std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16"))
+        {
             if (abi.hasParamsBinding()) {
-                @compileError("router softmax graphs must elide QS_PARAM binding (zero scalar params)");
+                @compileError("zero-param graphs must elide QS_PARAM binding");
             }
             continue;
         }
@@ -2727,9 +3157,8 @@ comptime {
         if (abi.params_size != expected_size) {
             @compileError("Params ABI size mismatch");
         }
-        const is_zero_param = std.mem.eql(u8, root.id(), "nax_int8_moe_route_scan_b256_e256_bm64_ntg16");
-        if (abi.hasParamsBinding() == is_zero_param) {
-            @compileError("unexpected params binding presence");
+        if (!abi.hasParamsBinding()) {
+            @compileError("expected params binding presence");
         }
     }
 }

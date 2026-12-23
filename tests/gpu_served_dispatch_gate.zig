@@ -31,6 +31,7 @@ const router_sort_gate = @import("gpu_router_sort_gate.zig");
 const prefill_rs_gate = @import("gpu_prefill_router_sort_gate.zig");
 const hc_gate = @import("gpu_hc_gate.zig");
 const dense_int8_gate = @import("gpu_dense_int8_gate.zig");
+const det5_gate = @import("gpu_moe_det5_finalize_gate.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -960,9 +961,10 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try prefill_rs_gate.runPrefillRouterSortHostContractTests();
     try hc_gate.runHcHostContractTests();
     try dense_int8_gate.runDenseInt8HostContractTests();
+    try det5_gate.runMoeDet5FinalizeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8 + 3,
     );
 }
 
@@ -2569,6 +2571,7 @@ test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + gu
     try prefill_rs_gate.runPrefillRouterSortPerRowVerification(false);
     try hc_gate.runHcPerRowVerification(false);
     try dense_int8_gate.runDenseInt8PerRowVerification(false);
+    try det5_gate.runMoeDet5FinalizePerRowVerification(false);
 }
 
 test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" {
@@ -2578,6 +2581,7 @@ test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" 
     try prefill_rs_gate.runPrefillRouterSortPerRowVerification(true);
     try hc_gate.runHcPerRowVerification(true);
     try dense_int8_gate.runDenseInt8PerRowVerification(true);
+    try det5_gate.runMoeDet5FinalizePerRowVerification(true);
 }
 
 test "gpu-gdn-parity: served-dispatch GDN 14-row + BF16 state + #12/#13 bit-exact (distinct sentinels + guard) + f64 oracles + GPU mutants" {
@@ -2618,4 +2622,12 @@ test "gpu-dense-int8-parity: served-dispatch PR2 dense_int8 17-row bit-exact + e
 
 test "gpu-dense-int8-abba: served-dispatch PR2 dense_int8 17-row bit-exact + >=60ms warmup A/B/B/A" {
     try dense_int8_gate.runDenseInt8PerRowVerification(true);
+}
+
+test "gpu-moe-det5-parity: served-dispatch PR9 DET5 build_table & finalize 3-row bit-exact + oracles + GPU mutants" {
+    try det5_gate.runMoeDet5FinalizePerRowVerification(false);
+}
+
+test "gpu-moe-det5-abba: served-dispatch PR9 DET5 build_table & finalize 3-row bit-exact + paired A/B/B/A" {
+    try det5_gate.runMoeDet5FinalizePerRowVerification(true);
 }

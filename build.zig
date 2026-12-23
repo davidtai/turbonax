@@ -22,6 +22,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp",
+    "groups/nax_int8/kernels/moe_det5_finalize_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",

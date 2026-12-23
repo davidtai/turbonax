@@ -221,6 +221,13 @@ fn emitOneGraph(
             "#define TNX_ROUTE_B256_NTG {d}\n" ++
             "#define TNX_ROUTE_PAR_TILE_BM {d}\n" ++
             "#define TNX_ROUTE_PAR_HOT_MIN_M {d}\n" ++
+            "#define TNX_DET5_HT_SIZE {d}u\n" ++
+            "#define TNX_DET5_MAX_OVF {d}u\n" ++
+            "#define TNX_DET5_BLOOM_WORDS {d}u\n" ++
+            "#define TNX_DET5_MAX_PROBE {d}u\n" ++
+            "#define TNX_DET5_HASH_MUL {d}u\n" ++
+            "#define TNX_DET5_K_OUT {d}u\n" ++
+            "#define TNX_DET5_VEC_W {d}u\n" ++
             "#define TNX_QSA_IDX_HEADS {d}\n" ++
             "#define TNX_QSA_IDX_DIM {d}\n" ++
             "#define TNX_QSA_HEAD_DIM {d}\n" ++
@@ -246,6 +253,13 @@ fn emitOneGraph(
             nax_int8_graphs.ROUTE_B256_NTG,
             nax_int8_graphs.ROUTE_PAR_TILE_BM,
             nax_int8_graphs.ROUTE_PAR_HOT_MIN_M,
+            nax_int8_graphs.DET5_HT_SIZE,
+            nax_int8_graphs.DET5_MAX_OVF,
+            nax_int8_graphs.DET5_BLOOM_WORDS,
+            nax_int8_graphs.DET5_MAX_PROBE,
+            nax_int8_graphs.DET5_HASH_MUL,
+            nax_int8_graphs.DET5_K_OUT,
+            nax_int8_graphs.DET5_VEC_W,
             qsa_graphs.IDX_HEADS,
             qsa_graphs.IDX_DIM,
             qsa_graphs.HEAD_DIM,

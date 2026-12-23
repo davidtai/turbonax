@@ -8,6 +8,7 @@ pub const sum_topk_shared = @import("sum_topk_shared.zig");
 pub const moe_route_gate = @import("moe_route_gate.zig");
 pub const prefill_router_i8 = @import("prefill_router_i8.zig");
 pub const prefill_route_sort = @import("prefill_route_sort.zig");
+pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -22,6 +23,12 @@ pub const encodeMoeGroupSmallMHybrid = moe_route_gate.encodeMoeGroupSmallMHybrid
 pub const encodeMoeRotRouterGate = moe_route_gate.encodeMoeRotRouterGate;
 pub const encodeMoeRouterSoftmax = moe_route_gate.encodeMoeRouterSoftmax;
 pub const encodeMoeRouterSoftmaxGate = moe_route_gate.encodeMoeRouterSoftmaxGate;
+pub const encodeMoeDet5BuildTable = moe_det5_finalize.encodeMoeDet5BuildTable;
+pub const encodeMoeDetI32FinDet5SharedBf16 = moe_det5_finalize.encodeMoeDetI32FinDet5SharedBf16;
+pub const encodeMoeDetI32FinDet5F32 = moe_det5_finalize.encodeMoeDetI32FinDet5F32;
+pub const Det5BuildTableSpec = moe_det5_finalize.Det5BuildTableSpec;
+pub const Det5FinSharedBf16Spec = moe_det5_finalize.Det5FinSharedBf16Spec;
+pub const Det5FinF32Spec = moe_det5_finalize.Det5FinF32Spec;
 pub const GroupSmallMSpec = moe_route_gate.GroupSmallMSpec;
 pub const GroupSmallMHybridSpec = moe_route_gate.GroupSmallMHybridSpec;
 pub const RotRouterGateSpec = moe_route_gate.RotRouterGateSpec;
@@ -58,4 +65,5 @@ test {
     _ = moe_route_gate;
     _ = prefill_router_i8;
     _ = prefill_route_sort;
+    _ = moe_det5_finalize;
 }

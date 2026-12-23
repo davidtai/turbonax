@@ -253,6 +253,21 @@ pub const GuardedTensor = struct {
             else => return error.UnsupportedDType,
         }
     }
+
+    /// Fills the guard tail with the active sentinel (`primary` or `alt`) and zeros `0..self.elems`,
+    /// for atomic/scatter outputs that require zero-initialized logical storage before launch.
+    pub fn resetZeroPrefixWith(self: GuardedTensor, kind: SentinelKind) !void {
+        try self.resetSentinelWith(kind);
+        switch (self.dtype) {
+            .bfloat16 => @memset(self.raw.hostSlice(u16).?[0..self.elems], 0),
+            .uint32 => @memset(self.raw.hostSlice(u32).?[0..self.elems], 0),
+            .int32 => @memset(self.raw.hostSlice(i32).?[0..self.elems], 0),
+            .float32 => @memset(self.raw.hostSlice(u32).?[0..self.elems], 0),
+            .int8 => @memset(self.raw.hostSlice(i8).?[0..self.elems], 0),
+            .uint8 => @memset(self.raw.hostSlice(u8).?[0..self.elems], 0),
+            else => return error.UnsupportedDType,
+        }
+    }
 };
 
 pub fn allocGuardedTensor(
@@ -369,6 +384,117 @@ fn compareSlicesMaskedAndUnwritten(
     try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
     try checkGuardTailSlice(T, v2_raw, logical_elems, v2_sentinel);
     return mis;
+}
+
+fn compareSlicesPrefixZeroInit(
+    comptime T: type,
+    v1_raw: []const T,
+    v2_raw: []const T,
+    logical_elems: usize,
+    written_elems: usize,
+    v1_sentinel: T,
+    v2_sentinel: T,
+    label: []const u8,
+) !usize {
+    if (written_elems > logical_elems) return error.InvalidWrittenLength;
+    if (v1_raw.len < logical_elems or v2_raw.len < logical_elems) return error.GuardTailCorrupted;
+    var mis: usize = 0;
+    for (0..written_elems) |idx| {
+        if (v1_raw[idx] != v2_raw[idx]) {
+            if (mis < 3) {
+                std.debug.print("  [MISMATCH {s}] idx={d} v1={any} v2={any}\n", .{ label, idx, v1_raw[idx], v2_raw[idx] });
+            }
+            mis += 1;
+        }
+    }
+    for (written_elems..logical_elems) |idx| {
+        if (v1_raw[idx] != 0 or v2_raw[idx] != 0) {
+            std.debug.print(
+                "  [UNWRITTEN-SLOT {s}] idx={d} v1={any} v2={any} (want 0)\n",
+                .{ label, idx, v1_raw[idx], v2_raw[idx] },
+            );
+            return error.UnwrittenLogicalSlotModified;
+        }
+    }
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, v2_raw, logical_elems, v2_sentinel);
+    return mis;
+}
+
+fn compareSlicesMaskedZeroInit(
+    comptime T: type,
+    v1_raw: []const T,
+    v2_raw: []const T,
+    logical_elems: usize,
+    written_mask: []const bool,
+    v1_sentinel: T,
+    v2_sentinel: T,
+    label: []const u8,
+) !usize {
+    if (written_mask.len != logical_elems) return error.InvalidWrittenMask;
+    if (v1_raw.len < logical_elems or v2_raw.len < logical_elems) return error.GuardTailCorrupted;
+    var mis: usize = 0;
+    for (0..logical_elems) |idx| {
+        if (written_mask[idx]) {
+            if (v1_raw[idx] != v2_raw[idx]) {
+                if (mis < 3) {
+                    std.debug.print("  [MISMATCH {s}] idx={d} v1={any} v2={any}\n", .{ label, idx, v1_raw[idx], v2_raw[idx] });
+                }
+                mis += 1;
+            }
+        } else {
+            if (v1_raw[idx] != 0 or v2_raw[idx] != 0) {
+                std.debug.print(
+                    "  [UNWRITTEN-SLOT {s}] idx={d} v1={any} v2={any} (want 0)\n",
+                    .{ label, idx, v1_raw[idx], v2_raw[idx] },
+                );
+                return error.UnwrittenLogicalSlotModified;
+            }
+        }
+    }
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, v2_raw, logical_elems, v2_sentinel);
+    return mis;
+}
+
+fn assertPrefixZeroInitWith(
+    v1: GuardedTensor,
+    v2: GuardedTensor,
+    written_elems: usize,
+    v2_kind: SentinelKind,
+    label: []const u8,
+) !usize {
+    if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
+    if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
+    return switch (v1.dtype) {
+        .bfloat16 => compareSlicesPrefixZeroInit(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_elems, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .uint32 => compareSlicesPrefixZeroInit(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
+        .int32 => compareSlicesPrefixZeroInit(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_elems, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
+        .float32 => compareSlicesPrefixZeroInit(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
+        .int8 => compareSlicesPrefixZeroInit(i8, v1.raw.hostSlice(i8).?, v2.raw.hostSlice(i8).?, v1.elems, written_elems, SENTINEL_I8_V1, if (v2_kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2, label),
+        .uint8 => compareSlicesPrefixZeroInit(u8, v1.raw.hostSlice(u8).?, v2.raw.hostSlice(u8).?, v1.elems, written_elems, SENTINEL_U8_V1, if (v2_kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2, label),
+        else => error.UnsupportedDType,
+    };
+}
+
+fn assertMaskedZeroInitWith(
+    v1: GuardedTensor,
+    v2: GuardedTensor,
+    written_mask: []const bool,
+    v2_kind: SentinelKind,
+    label: []const u8,
+) !usize {
+    if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
+    if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
+    return switch (v1.dtype) {
+        .bfloat16 => compareSlicesMaskedZeroInit(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_mask, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .uint32 => compareSlicesMaskedZeroInit(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
+        .int32 => compareSlicesMaskedZeroInit(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_mask, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
+        .float32 => compareSlicesMaskedZeroInit(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
+        .int8 => compareSlicesMaskedZeroInit(i8, v1.raw.hostSlice(i8).?, v2.raw.hostSlice(i8).?, v1.elems, written_mask, SENTINEL_I8_V1, if (v2_kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2, label),
+        .uint8 => compareSlicesMaskedZeroInit(u8, v1.raw.hostSlice(u8).?, v2.raw.hostSlice(u8).?, v1.elems, written_mask, SENTINEL_U8_V1, if (v2_kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2, label),
+        else => error.UnsupportedDType,
+    };
 }
 
 pub fn assertGuardedEqualAndUntouched(
@@ -544,16 +670,60 @@ fn countStrictNonSentinelKills(v1_out: GuardedTensor, mut_out: GuardedTensor) !S
     };
 }
 
+fn countStrictZeroInitKillsSlice(
+    comptime T: type,
+    v1_raw: []const T,
+    mut_raw: []const T,
+    logical_elems: usize,
+    v1_sentinel: T,
+    v2_sentinel: T,
+) !StrictKillReport {
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, mut_raw, logical_elems, v2_sentinel);
+    var rep: StrictKillReport = .{};
+    for (0..logical_elems) |i| {
+        const va = v1_raw[i];
+        const vb = mut_raw[i];
+        const v1_w = (va != 0);
+        const mut_w = (vb != 0);
+        if (mut_w) rep.mut_written_cells += 1;
+        if ((v1_w or mut_w) and va != vb) {
+            rep.strict_kills += 1;
+        }
+        if (v1_w and !mut_w) {
+            rep.v1_written_mut_dropped += 1;
+        }
+    }
+    return rep;
+}
+
+fn countStrictZeroInitKills(v1_out: GuardedTensor, mut_out: GuardedTensor) !StrictKillReport {
+    if (v1_out.elems != mut_out.elems or v1_out.dtype != mut_out.dtype) return error.GuardedShapeMismatch;
+    if (v1_out.is_v2 or !mut_out.is_v2) return error.GuardedArmMismatch;
+    return switch (v1_out.dtype) {
+        .bfloat16 => countStrictZeroInitKillsSlice(u16, v1_out.raw.hostSlice(u16).?, mut_out.raw.hostSlice(u16).?, v1_out.elems, SENTINEL_BF16_V1, SENTINEL_BF16_V2),
+        .uint32 => countStrictZeroInitKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_U32_V1, SENTINEL_U32_V2),
+        .int32 => countStrictZeroInitKillsSlice(i32, v1_out.raw.hostSlice(i32).?, mut_out.raw.hostSlice(i32).?, v1_out.elems, SENTINEL_I32_V1, SENTINEL_I32_V2),
+        .float32 => countStrictZeroInitKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_F32_BITS_V1, SENTINEL_F32_BITS_V2),
+        .int8 => countStrictZeroInitKillsSlice(i8, v1_out.raw.hostSlice(i8).?, mut_out.raw.hostSlice(i8).?, v1_out.elems, SENTINEL_I8_V1, SENTINEL_I8_V2),
+        .uint8 => countStrictZeroInitKillsSlice(u8, v1_out.raw.hostSlice(u8).?, mut_out.raw.hostSlice(u8).?, v1_out.elems, SENTINEL_U8_V1, SENTINEL_U8_V2),
+        else => error.UnsupportedDType,
+    };
+}
+
 pub const OutputPair = struct {
     name: []const u8,
     v1: GuardedTensor,
     v2: GuardedTensor,
-    /// When set, checks `0..written_elems` bit-exact and `written_elems..elems` still at sentinels.
+    /// When set, checks `0..written_elems` bit-exact and `written_elems..elems` still at sentinels (or 0 when `zero_init_prefix`).
     /// Mutually exclusive with `written_mask`.
     written_elems: ?usize = null,
-    /// When set, checks `written_mask[i] == true` bit-exact and `false` still at sentinels.
+    /// When set, checks `written_mask[i] == true` bit-exact and `false` still at sentinels (or 0 when `zero_init_prefix`).
     /// Mutually exclusive with `written_elems`.
     written_mask: ?[]const bool = null,
+    /// For atomic/scatter outputs whose logical prefix `0..elems` must start zero-initialized
+    /// while the guard tail `elems..elems+GUARD_ELEMS` stays filled with the active sentinel.
+    zero_init_prefix: bool = false,
 };
 
 fn validateOutputPair(out: OutputPair) !void {
@@ -563,19 +733,37 @@ fn validateOutputPair(out: OutputPair) !void {
 }
 
 fn resetAllV2OutputsWith(outputs: []const OutputPair, kind: SentinelKind) !void {
-    for (outputs) |out| try out.v2.resetSentinelWith(kind);
+    for (outputs) |out| {
+        if (out.zero_init_prefix) {
+            try out.v2.resetZeroPrefixWith(kind);
+        } else {
+            try out.v2.resetSentinelWith(kind);
+        }
+    }
+}
+
+fn compareOutputPairWith(out: OutputPair, v2_kind: SentinelKind) !usize {
+    if (out.zero_init_prefix) {
+        return if (out.written_mask) |mask|
+            try assertMaskedZeroInitWith(out.v1, out.v2, mask, v2_kind, out.name)
+        else if (out.written_elems) |we|
+            try assertPrefixZeroInitWith(out.v1, out.v2, we, v2_kind, out.name)
+        else
+            try assertPrefixZeroInitWith(out.v1, out.v2, out.v1.elems, v2_kind, out.name);
+    }
+    return if (out.written_mask) |mask|
+        try assertMaskedAndUnwrittenSentinelsWith(out.v1, out.v2, mask, v2_kind, out.name)
+    else if (out.written_elems) |we|
+        try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, we, v2_kind, out.name)
+    else
+        try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, out.v1.elems, v2_kind, out.name);
 }
 
 fn verifyAllOutputsControlWith(outputs: []const OutputPair, v2_kind: SentinelKind, label: []const u8) !void {
     if (outputs.len == 0) return error.EmptyOutputList;
     for (outputs) |out| {
         try validateOutputPair(out);
-        const mis = if (out.written_mask) |mask|
-            try assertMaskedAndUnwrittenSentinelsWith(out.v1, out.v2, mask, v2_kind, out.name)
-        else if (out.written_elems) |we|
-            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, we, v2_kind, out.name)
-        else
-            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, out.v1.elems, v2_kind, out.name);
+        const mis = try compareOutputPairWith(out, v2_kind);
         if (mis != 0) {
             std.debug.print("[POSITIVE-CTRL {s}] FAIL: output '{s}' had {d} mismatches\n", .{ label, out.name, mis });
             return error.PositiveControlMismatch;
@@ -655,26 +843,25 @@ fn evaluateMutantOutputs(
 
     var agg: StrictKillReport = .{};
     for (exp.killed_outputs) |req| {
-        const rep = try countStrictNonSentinelKills(outputs[req.output_idx].v1, outputs[req.output_idx].v2);
+        const out = outputs[req.output_idx];
+        const rep = if (out.zero_init_prefix)
+            try countStrictZeroInitKills(out.v1, out.v2)
+        else
+            try countStrictNonSentinelKills(out.v1, out.v2);
         agg.strict_kills += rep.strict_kills;
         agg.mut_written_cells += rep.mut_written_cells;
         agg.v1_written_mut_dropped += rep.v1_written_mut_dropped;
         if (req.min_kills > 0 and (rep.mut_written_cells == 0 or rep.strict_kills < req.min_kills)) {
             std.debug.print(
                 "[MUTANT {s} ({s})] FAIL on output '{s}': strict_kills={d} (need >= {d}), mut_written={d}, dropped={d}\n",
-                .{ exp.patch.name, @tagName(exp.patch.site_class), outputs[req.output_idx].name, rep.strict_kills, req.min_kills, rep.mut_written_cells, rep.v1_written_mut_dropped },
+                .{ exp.patch.name, @tagName(exp.patch.site_class), out.name, rep.strict_kills, req.min_kills, rep.mut_written_cells, rep.v1_written_mut_dropped },
             );
             return error.MutantSurvived;
         }
     }
     for (exp.unchanged_outputs) |idx| {
         const out = outputs[idx];
-        const mis = if (out.written_mask) |mask|
-            try assertMaskedAndUnwrittenSentinelsWith(out.v1, out.v2, mask, .primary, out.name)
-        else if (out.written_elems) |we|
-            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, we, .primary, out.name)
-        else
-            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, out.v1.elems, .primary, out.name);
+        const mis = try compareOutputPairWith(out, .primary);
         if (mis != 0) {
             std.debug.print("[MUTANT {s}] FAIL: expected unchanged output '{s}' had {d} mismatches\n", .{ exp.patch.name, out.name, mis });
             return error.UnexpectedMutantSideEffect;
@@ -1524,6 +1711,49 @@ test "host: evaluateMutantOutputs and control checks refuse MutantSurvived, mism
         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
     }));
     v2_b[5] = SENTINEL_U32_V2;
+}
+
+test "host: zero_init_prefix outputs enforce zero unwritten slots, guard tails, and reject no-write mutants" {
+    var v1_ht = [_]u32{ 0, 17, 0, 99, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var v2_ht = [_]u32{ 0, 17, 0, 99, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+    const mask = [_]bool{ false, true, false, true };
+    const outs = [_]OutputPair{.{
+        .name = "ht_key",
+        .v1 = makeHostGuardedU32(&v1_ht, 4, false),
+        .v2 = makeHostGuardedU32(&v2_ht, 4, true),
+        .written_mask = &mask,
+        .zero_init_prefix = true,
+    }};
+    try verifyAllOutputsExact(&outs, "zero_init_clean");
+
+    // Unwritten slot modified from 0 -> fails closed.
+    v2_ht[0] = 1;
+    try std.testing.expectError(error.UnwrittenLogicalSlotModified, verifyAllOutputsExact(&outs, "zero_init_unwritten"));
+    v2_ht[0] = 0;
+
+    // Silent no-write mutant (all zeros) -> mut_written_cells == 0 -> MutantSurvived!
+    const dummy_patch: MutantPatch = .{ .name = "zm", .site_class = .indexing, .needle = "a", .replacement = "b" };
+    @memset(v2_ht[0..4], 0);
+    try std.testing.expectError(error.MutantSurvived, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    }));
+
+    // Real non-zero mutation (shifted slot 1 -> slot 2) -> killed cleanly!
+    v2_ht[2] = 17;
+    v2_ht[3] = 99;
+    const rep = try evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    });
+    try std.testing.expect(rep.strict_kills >= 2 and rep.mut_written_cells == 2);
+
+    // Guard tail corruption still fails closed even on zero_init_prefix.
+    v2_ht[5] = 0;
+    try std.testing.expectError(error.GuardTailCorrupted, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    }));
 }
 
 test "host: prefix and masked unwritten-slot checks catch unwritten writes and guard corruption" {

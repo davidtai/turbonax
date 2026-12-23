@@ -164,6 +164,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", 1 },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", 1 },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", 1 },
+    // DET5 overflow hash-table builder (`L154`): MSL `metal::atomic_compare_exchange_weak_explicit`
+    // takes `thread uint* expected` by pointer, emitting 1 scalar 4-byte `alloca i32` (exact match
+    // with v1 `FUSED_MOE_MODE == 46`; promoted to a register by AGX). Both DET5 finalize shaders
+    // (`L158`, `L316`) enforce 0 allocas.
+    .{ "nax_int8_moe_det5_build_table", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -172,6 +177,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", " = alloca [32 x float]," },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", " = alloca [8 x float]," },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {
@@ -1103,6 +1109,75 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_hc_up_mix_gen.metal",
         .file_dir = "air_hc_up_mix_dir.metal",
         .file_mut = "air_hc_up_mix_mut.metal",
+    },
+    // Proof 28: HINT8 MoE DET5 Overflow Table Build (`MoeDet5BuildTableCore`, L154, zero params).
+    .{
+        .name = "nax_int8_moe_det5_build_table",
+        .filename = "nax_int8_moe_det5_build_table_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_det5_build_table(",
+        .gen_fn = "qs_fus__nax_int8_moe_det5_build_table",
+        .dir_fn = "qs_direct__nax_int8_moe_det5_build_table",
+        .direct_tail =
+        \\struct QsDirectMoeDet5BuildTableBinding {
+        \\    typedef ::qs_hooks::Det5OvfLogLoader in_t;
+        \\    typedef ::qs_hooks::Det5TableStore store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_det5_build_table__metal::Params qs__direct_empty_params__nax_int8_moe_det5_build_table = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_det5_build_table(
+        \\    QS_BUF_IN(qs_u32, qs__op_ovf_idx, 0),
+        \\    QS_BUF_IN(qs_i32, qs__op_ovf_val, 1),
+        \\    QS_BUF_CONST(qs_u32, qs__op_ovf_cnt, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_ht_key, 3),
+        \\    QS_BUF_OUT(qs_i32, qs__op_ht_val, 4),
+        \\    QS_BUF_OUT(qs_u32, qs__op_ovf_bloom, 5),
+        \\    QS_BUF_OUT(qs_u32, qs__op_ht_stat, 6)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_det5_build_table__metal::Bindings qs__b = { qs__op_ovf_idx, qs__op_ovf_val, qs__op_ovf_cnt, qs__op_ht_key, qs__op_ht_val, qs__op_ovf_bloom, qs__op_ht_stat };
+        \\    ::qs_cores::MoeDet5BuildTableCore::template run<QsDirectMoeDet5BuildTableBinding>(qs__b, qs__direct_empty_params__nax_int8_moe_det5_build_table QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "uint slot = (key * HASH_MUL) & HT_MASK;",
+        .mut_replacement = "uint slot = ((key * HASH_MUL) + 1u) & HT_MASK;",
+        .file_gen = "air_moe_det5_build_table_gen.metal",
+        .file_dir = "air_moe_det5_build_table_dir.metal",
+        .file_mut = "air_moe_det5_build_table_mut.metal",
+    },
+    // Proof 29: HINT8 MoE DET5 Finalize Shared BF16 (`MoeDetI32FinDet5Core`, L158).
+    .{
+        .name = "nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16",
+        .filename = "nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeDet5FinSharedBf16Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::Det5AccLoader, ::qs_hooks::Det5SharedBf16PolicyHook> in_t;
+        \\    typedef ::qs_hooks::Det5OutBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16(
+        \\    QS_BUF_IN(qs_i32, qs__op_y_acc, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_ht_key, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_ht_val, 2),
+        \\    QS_BUF_IN(qs_u32, qs__op_ovf_bloom, 3),
+        \\    QS_BUF_CONST(qs_u32, qs__op_ht_stat, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_shared, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 7),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16__metal::Bindings qs__b = { qs__op_y_acc, qs__op_ht_key, qs__op_ht_val, qs__op_ovf_bloom, qs__op_ht_stat, qs__op_shared, qs__op_gate, qs__op_y };
+        \\    ::qs_cores::MoeDetI32FinDet5Core::template run<QsDirectMoeDet5FinSharedBf16Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "float4 f0 = float4(a0) * INV_Q22;",
+        .mut_replacement = "float4 f0 = float4(a0) * INV_Q22 + 1.0f;",
+        .file_gen = "air_moe_det5_fin_shared_gen.metal",
+        .file_dir = "air_moe_det5_fin_shared_dir.metal",
+        .file_mut = "air_moe_det5_fin_shared_mut.metal",
     },
     // Proof 28: H=256 FWHT Rotation BF16 (`Hint8RotCore` + `QuantBf16Vec8Loader` -> `QuantFwht256Hook` -> `RotOutBf16Store`).
     .{
