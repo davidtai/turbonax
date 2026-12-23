@@ -47,9 +47,19 @@ SUM_TOPK_SHARED_BASES = (
 )
 GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
 ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
+GDN_WY_PREP_V6_PIPE_RE = re.compile(
+    r"^qs_ck_tnx_gdn_wy_prep_prework_fused_v6_"
+    r"(bfloat16_t|float)_"
+    r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
+    r"([a-z0-9_]+)$"
+)
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
+C1_16_SHAPE_RE = re.compile(r"c1:16=\[(\d+),(\d+),(\d+),(\d+)\]")
+C1_12_SHAPE_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
+C6_16_SHAPE_RE = re.compile(r"c6:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
 C3_SHAPE_RE = re.compile(r"c3:8=\[(\d+),(\d+)\]")
+B_ANY_LEN_RE = re.compile(r"\b(b\d+)=(\d+)\b")
 B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
 B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
 B2_LEN_RE = re.compile(r"\bb2=(\d+)\b")
@@ -151,6 +161,77 @@ class RotRouterGateSpec:
 
 
 @dataclass(frozen=True)
+class GdnDecodeReplaySpec:
+    st_t: str
+    hk: int
+    hv: int
+    dk: int
+    dv: int
+    conv_c: int
+
+
+@dataclass(frozen=True)
+class GdnRotAndAbSpec:
+    k_dim: int
+    hv: int
+    rot_t: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class GdnNormGateQuantSpec:
+    yt: str
+    zt: str
+    nt: str
+    hv: int
+    z_off: int
+    z_stride: int
+    eps_bits: int
+    rows_per_sg: int
+    ngq_fast: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class GdnWyPrepSpec:
+    in_t: str
+    a_log_t: str
+    hk: int
+    hv: int
+    qkv_stride: int
+    qkv_off: int
+    a_stride: int
+    a_off: int
+    b_stride: int
+    b_off: int
+    eps_bits: int
+    qk_chunk: int
+    has_conv_init: bool
+    wy_step2_nax: int
+    v1_kernel_name: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class GdnWyStateOutSpec:
+    st_t: str
+    out_t: str
+    hk: int
+    hv: int
+    dv_split: int
+    serial_nsg: int
+    seg_g: int
+    s_out_t: bool
+    qk_chunk: int
+    has_ssm_init: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -165,6 +246,11 @@ class DispatchRow:
     sum_topk: SumTopkSpec | None
     group_small_m: GroupSmallMSpec | None
     rot_router_gate: RotRouterGateSpec | None
+    gdn_decode_replay: GdnDecodeReplaySpec | None
+    gdn_rot_and_ab: GdnRotAndAbSpec | None
+    gdn_norm_gate_quant: GdnNormGateQuantSpec | None
+    gdn_wy_prep: GdnWyPrepSpec | None
+    gdn_wy_state_out: GdnWyStateOutSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -453,6 +539,98 @@ def derive_rot_router_gate_spec(base: str, tmpl: dict[str, str]) -> RotRouterGat
     )
 
 
+def derive_gdn_decode_replay_spec(tmpl: dict[str, str]) -> GdnDecodeReplaySpec:
+    return GdnDecodeReplaySpec(
+        st_t=tmpl["StT"],
+        hk=int(tmpl["HK"]),
+        hv=int(tmpl["HV"]),
+        dk=int(tmpl["DK"]),
+        dv=int(tmpl["DV"]),
+        conv_c=int(tmpl["C"]),
+    )
+
+
+def derive_gdn_rot_and_ab_spec(tmpl: dict[str, str]) -> GdnRotAndAbSpec:
+    return GdnRotAndAbSpec(
+        k_dim=int(tmpl["K"]),
+        hv=int(tmpl["HV"]),
+        rot_t=tmpl["ROT_T"],
+        v1_source="src/qwen4/epilogue.metal",
+        v1_defines="#define EPI_MODE 5\n",
+    )
+
+
+def derive_gdn_ngq_spec(tmpl: dict[str, str]) -> GdnNormGateQuantSpec:
+    return GdnNormGateQuantSpec(
+        yt=tmpl["YT"],
+        zt=tmpl["ZT"],
+        nt=tmpl["NT"],
+        hv=int(tmpl["HV"]),
+        z_off=int(tmpl["Z_OFF"]),
+        z_stride=int(tmpl["Z_STRIDE"]),
+        eps_bits=int(tmpl["EPS_BITS"]),
+        rows_per_sg=int(tmpl["ROWS_PER_SG"]),
+        ngq_fast=int(tmpl["NGQ_FAST"]),
+        v1_source="src/qwen4/epilogue.metal",
+        v1_defines="#define EPI_MODE 3\n",
+    )
+
+
+def derive_gdn_wy_prep_spec(pipeline: str) -> GdnWyPrepSpec:
+    m = GDN_WY_PREP_V6_PIPE_RE.match(pipeline)
+    if not m:
+        raise ValueError(f"Malformed wy_prep_prework_fused_v6 pipeline name: {pipeline}")
+    in_tok = m.group(1)
+    in_t = "bfloat16" if in_tok == "bfloat16_t" else "float32"
+    hk, hv, qkv_s, qkv_o, a_s, a_o, b_s, b_o, eps_bits, qk_c, has_ci, step2 = (
+        int(m.group(i)) for i in range(2, 14)
+    )
+    suffix = m.group(14)
+    # Input types in order: qkv, conv_state (c if dummy), conv_w, a_in, b_in, A_log, dt_bias, ...
+    # Parse token #5 (0-based) for A_log dtype.
+    toks = re.findall(r"(?:bfloat16_t|float)(?:c|s)?", suffix)
+    if len(toks) < 6:
+        raise ValueError(f"Could not parse A_log dtype from wy_prep_v6 suffix '{suffix}'")
+    a_log_tok = toks[5]
+    a_log_t = "float32" if a_log_tok.startswith("float") else "bfloat16"
+    return GdnWyPrepSpec(
+        in_t=in_t,
+        a_log_t=a_log_t,
+        hk=hk,
+        hv=hv,
+        qkv_stride=qkv_s,
+        qkv_off=qkv_o,
+        a_stride=a_s,
+        a_off=a_o,
+        b_stride=b_s,
+        b_off=b_o,
+        eps_bits=eps_bits,
+        qk_chunk=qk_c,
+        has_conv_init=(has_ci != 0),
+        wy_step2_nax=step2,
+        v1_kernel_name="tnx_gdn_wy_prep_prework_fused_v6",
+        v1_source="src/qwen4/gdn_chunk.metal",
+        v1_defines="#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n",
+    )
+
+
+def derive_gdn_wy_state_out_spec(tmpl: dict[str, str]) -> GdnWyStateOutSpec:
+    return GdnWyStateOutSpec(
+        st_t=tmpl["StT"],
+        out_t=tmpl["OutT"],
+        hk=int(tmpl["HK"]),
+        hv=int(tmpl["HV"]),
+        dv_split=int(tmpl["DV_SPLIT"]),
+        serial_nsg=int(tmpl["SERIAL_NSG"]),
+        seg_g=int(tmpl["SEG_G"]),
+        s_out_t=(int(tmpl["S_OUT_T"]) != 0),
+        qk_chunk=int(tmpl["QK_CHUNK"]),
+        has_ssm_init=(int(tmpl["HAS_SSM_INIT"]) != 0),
+        v1_source="src/qwen4/gdn_chunk.metal",
+        v1_defines="#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n",
+    )
+
+
 @dataclass(frozen=True)
 class V2SupportedSizes:
     max_compiled_bm: int
@@ -461,26 +639,81 @@ class V2SupportedSizes:
     supported_experts: int
     route_small_m_max_pairs: int
     router_max_m: int
+    gdn_hk: int
+    gdn_hv: int
+    gdn_dk: int
+    gdn_dv: int
+    gdn_conv_c: int
+    gdn_conv_taps: int
+    gdn_conv_state_rows: int
+    gdn_chunk_bt: int
+    gdn_rot_k: int
+    gdn_rot_max_m: int
+    gdn_fwht_block: int
+    gdn_z_off: int
+    gdn_z_stride: int
+    gdn_eps_bits: int
+    gdn_qkv_stride: int
+    gdn_qkv_off: int
+    gdn_ab_stride: int
+    gdn_a_off: int
+    gdn_b_off: int
+    gdn_dv_split: int
+    gdn_serial_nsg: int
+    gdn_seg_g: int
 
 
-def read_v2_supported_sizes(graphs_zig_path: pathlib.Path) -> V2SupportedSizes:
-    """Single-owner reader: extracts all compiled v2 sizes directly from
-    `groups/nax_int8/src/graphs.zig` so zero size literals are duplicated."""
+def read_v2_supported_sizes(
+    graphs_zig_path: pathlib.Path,
+    gdn_graphs_zig_path: pathlib.Path,
+) -> V2SupportedSizes:
+    """Single-owner reader: extracts all supported sizes directly from
+    `groups/nax_int8/src/graphs.zig` and `groups/gdn/src/graphs.zig` so zero size literals are duplicated."""
     src = graphs_zig_path.read_text(encoding="utf-8")
+    gdn_src = gdn_graphs_zig_path.read_text(encoding="utf-8")
 
-    def extract(name: str) -> int:
-        m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", src)
+    def extract(text: str, path: pathlib.Path, name: str) -> int:
+        m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", text)
         if not m:
-            raise ValueError(f"Could not parse `pub const {name}: u32` in {graphs_zig_path}")
+            raise ValueError(f"Could not parse `pub const {name}: u32` in {path}")
         return int(m.group(1))
 
+    gdn_hk = extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_HK")
+    gdn_hv = extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_HV")
+    gdn_dk = extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_DK")
+    gdn_dv = extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_DV")
+    if "pub const SUPPORTED_CONV_DIM: u32 = (2 * SUPPORTED_HK + SUPPORTED_HV) * SUPPORTED_DK;" not in gdn_src:
+        raise ValueError(f"Could not verify SUPPORTED_CONV_DIM formula in {gdn_graphs_zig_path}")
+
     return V2SupportedSizes(
-        max_compiled_bm=extract("MAX_COMPILED_BM"),
-        supported_inter=extract("SUPPORTED_INTER"),
-        supported_k_out=extract("SUPPORTED_K_OUT"),
-        supported_experts=extract("SUPPORTED_EXPERTS"),
-        route_small_m_max_pairs=extract("ROUTE_SMALL_M_MAX_PAIRS"),
-        router_max_m=extract("ROUTER_MAX_M"),
+        max_compiled_bm=extract(src, graphs_zig_path, "MAX_COMPILED_BM"),
+        supported_inter=extract(src, graphs_zig_path, "SUPPORTED_INTER"),
+        supported_k_out=extract(src, graphs_zig_path, "SUPPORTED_K_OUT"),
+        supported_experts=extract(src, graphs_zig_path, "SUPPORTED_EXPERTS"),
+        route_small_m_max_pairs=extract(src, graphs_zig_path, "ROUTE_SMALL_M_MAX_PAIRS"),
+        router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
+        gdn_hk=gdn_hk,
+        gdn_hv=gdn_hv,
+        gdn_dk=gdn_dk,
+        gdn_dv=gdn_dv,
+        gdn_conv_c=(2 * gdn_hk + gdn_hv) * gdn_dk,
+        gdn_conv_taps=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CONV_TAPS"),
+        gdn_conv_state_rows=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CONV_STATE_ROWS"),
+        gdn_chunk_bt=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CHUNK_BT"),
+        gdn_rot_k=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_ROT_K"),
+        gdn_rot_max_m=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_ROT_MAX_M"),
+        gdn_fwht_block=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_FWHT_BLOCK"),
+        gdn_z_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_Z_OFF"),
+        gdn_z_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_Z_STRIDE"),
+        gdn_eps_bits=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_EPS_BITS"),
+        gdn_qkv_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_QKV_STRIDE"),
+        gdn_qkv_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_QKV_OFF"),
+        gdn_ab_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_AB_STRIDE"),
+        gdn_a_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_A_OFF"),
+        gdn_b_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_B_OFF"),
+        gdn_dv_split=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_DV_SPLIT"),
+        gdn_serial_nsg=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SERIAL_NSG"),
+        gdn_seg_g=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SEG_G"),
     )
 
 
@@ -491,14 +724,91 @@ def map_v2_graph(
     sum_topk: SumTopkSpec | None = None,
     group_small_m: GroupSmallMSpec | None = None,
     rot_router_gate: RotRouterGateSpec | None = None,
+    gdn_decode_replay: GdnDecodeReplaySpec | None = None,
+    gdn_rot_and_ab: GdnRotAndAbSpec | None = None,
+    gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
+    gdn_wy_prep: GdnWyPrepSpec | None = None,
+    gdn_wy_state_out: GdnWyStateOutSpec | None = None,
     sizes: V2SupportedSizes | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
-    supported sizes parsed from `groups/nax_int8/src/graphs.zig`.
+    supported sizes parsed from `groups/*/src/graphs.zig`.
     Every other row in the recording gets `None` and counts as uncovered.
     """
     if sizes is None:
-        raise ValueError("sizes (parsed from groups/nax_int8/src/graphs.zig) is required")
+        raise ValueError("sizes (parsed from graphs.zig) is required")
+    if gdn_decode_replay is not None:
+        if (
+            gdn_decode_replay.st_t == "bfloat16"
+            and gdn_decode_replay.hk == sizes.gdn_hk
+            and gdn_decode_replay.hv == sizes.gdn_hv
+            and gdn_decode_replay.dk == sizes.gdn_dk
+            and gdn_decode_replay.dv == sizes.gdn_dv
+            and gdn_decode_replay.conv_c == sizes.gdn_conv_c
+        ):
+            return "gdn_decode_replay_bf16"
+        return None
+    if gdn_rot_and_ab is not None:
+        if (
+            gdn_rot_and_ab.k_dim == sizes.gdn_rot_k
+            and gdn_rot_and_ab.hv == sizes.gdn_hv
+            and gdn_rot_and_ab.rot_t == "bfloat16"
+        ):
+            return f"gdn_rot_and_ab_{sizes.gdn_rot_k}_{sizes.gdn_hv}_bf16"
+        return None
+    if gdn_norm_gate_quant is not None:
+        if (
+            gdn_norm_gate_quant.yt == "bfloat16"
+            and gdn_norm_gate_quant.zt == "bfloat16"
+            and gdn_norm_gate_quant.nt == "bfloat16"
+            and gdn_norm_gate_quant.hv == sizes.gdn_hv
+            and gdn_norm_gate_quant.z_off == sizes.gdn_z_off
+            and gdn_norm_gate_quant.z_stride == sizes.gdn_z_stride
+            and gdn_norm_gate_quant.eps_bits == sizes.gdn_eps_bits
+            and gdn_norm_gate_quant.ngq_fast == 0
+            and gdn_norm_gate_quant.rows_per_sg in (1, 4)
+        ):
+            return f"gdn_norm_gate_quant_prefill_rps{gdn_norm_gate_quant.rows_per_sg}_bf16"
+        return None
+    if gdn_wy_prep is not None:
+        if (
+            gdn_wy_prep.in_t == "bfloat16"
+            and gdn_wy_prep.hk == sizes.gdn_hk
+            and gdn_wy_prep.hv == sizes.gdn_hv
+            and gdn_wy_prep.qkv_stride == sizes.gdn_qkv_stride
+            and gdn_wy_prep.qkv_off == sizes.gdn_qkv_off
+            and gdn_wy_prep.a_stride == sizes.gdn_ab_stride
+            and gdn_wy_prep.a_off == sizes.gdn_a_off
+            and gdn_wy_prep.b_stride == sizes.gdn_ab_stride
+            and gdn_wy_prep.b_off == sizes.gdn_b_off
+            and gdn_wy_prep.eps_bits == sizes.gdn_eps_bits
+            and gdn_wy_prep.qk_chunk == 0
+            and gdn_wy_prep.wy_step2_nax == 0
+        ):
+            if gdn_wy_prep.a_log_t == "bfloat16" and not gdn_wy_prep.has_conv_init:
+                return "gdn_wy_prep_v6_bf16"
+            if gdn_wy_prep.a_log_t == "float32" and not gdn_wy_prep.has_conv_init:
+                return "gdn_wy_prep_v6_f32_alog"
+            if gdn_wy_prep.a_log_t == "float32" and gdn_wy_prep.has_conv_init:
+                return "gdn_wy_prep_v6_f32_alog_init"
+        return None
+    if gdn_wy_state_out is not None:
+        if (
+            gdn_wy_state_out.out_t == "bfloat16"
+            and gdn_wy_state_out.hk == sizes.gdn_hk
+            and gdn_wy_state_out.hv == sizes.gdn_hv
+            and gdn_wy_state_out.dv_split == sizes.gdn_dv_split
+            and gdn_wy_state_out.serial_nsg == sizes.gdn_serial_nsg
+            and gdn_wy_state_out.seg_g == sizes.gdn_seg_g
+            and gdn_wy_state_out.qk_chunk == 0
+        ):
+            if gdn_wy_state_out.st_t == "bfloat16" and gdn_wy_state_out.s_out_t and not gdn_wy_state_out.has_ssm_init:
+                return "gdn_wy_state_out_v6_dv8_bf16_tail"
+            if gdn_wy_state_out.st_t == "float32":
+                tail_s = "tail" if gdn_wy_state_out.s_out_t else "aligned"
+                init_s = "_init" if gdn_wy_state_out.has_ssm_init else ""
+                return f"gdn_wy_state_out_v6_dv8_f32_{tail_s}{init_s}"
+        return None
     if swiglu_rot is not None:
         if (
             swiglu_rot.in_t == "bfloat16"
@@ -633,6 +943,29 @@ def parse_recording_texts(
     if set(det_by_pipe.keys()) != set(summary_meta.keys()):
         raise ValueError("Pipeline set mismatch between detail TSV and summary TSV")
 
+    # Pre-scan wy_prep_v6 detail lines to collect recorded (n_chunks, b9_y_bucket) -> seq_len
+    # strictly from the recording's c1:12=[1,S,12288] entries so wy_state_out S_OUT_T=1 rows
+    # never use a hand-written S table.
+    wy_prep_seq_by_nc_b9: dict[tuple[int, int], int] = {}
+    for p in summary_order:
+        if not GDN_WY_PREP_V6_PIPE_RE.match(p):
+            continue
+        spec_p = derive_gdn_wy_prep_spec(p)
+        for dline_no, _mm, _pc, _sc, _kind, _gx, gy, _gz, _tx, _ty, _tz, _bufs, cbytes in det_by_pipe[p]:
+            mc = C1_12_SHAPE_RE.search(cbytes)
+            if not mc:
+                continue
+            s_val = int(mc.group(2))
+            nc_val = (s_val + 63) // 64
+            if nc_val != gy:
+                continue
+            y_bkt = max(4096, mlx_alloc_bucket(s_val * spec_p.hv * 128 * 2))
+            key = (nc_val, y_bkt)
+            prev = wy_prep_seq_by_nc_b9.get(key)
+            if prev is not None and prev != s_val:
+                raise ValueError(f"Ambiguous wy_prep seq_len for (n_chunks={nc_val}, b9={y_bkt}): {prev} vs {s_val}")
+            wy_prep_seq_by_nc_b9[key] = s_val
+
     rows: list[DispatchRow] = []
     for p in summary_order:
         line_no, base, tmpl_s, sum_p01, sum_short, sum_mm = summary_meta[p]
@@ -642,32 +975,44 @@ def parse_recording_texts(
         is_sum_topk = base in SUM_TOPK_SHARED_BASES
         is_group_sm = base == GROUP_SMALL_M_BASE
         is_rot_rg = base == ROT_ROUTER_GATE_BASE
+        is_gdn_replay = base == "msv_gdn_decode_replay"
+        is_gdn_rot_ab = base == "tnx_gdn_rot_and_ab"
+        is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
+        is_gdn_wy_prep = GDN_WY_PREP_V6_PIPE_RE.match(p) is not None
+        is_gdn_wy_so = base == "tnx_gdn_wy_state_out_fused_v6_dv8_smem"
         family = (
             "hint8_gemv"
             if is_gemv
-            else (
-                "moe_swiglu_rot"
-                if is_swrot
-                else (
-                    "moe_sum_topk_shared"
-                    if is_sum_topk
-                    else (
-                        "moe_group_small_m_desc"
-                        if is_group_sm
-                        else (
-                            "moe_rot_router_gate"
-                            if is_rot_rg
-                            else ("builtin" if base == "<builtin>" else "other")
-                        )
-                    )
-                )
-            )
+            else "moe_swiglu_rot"
+            if is_swrot
+            else "moe_sum_topk_shared"
+            if is_sum_topk
+            else "moe_group_small_m_desc"
+            if is_group_sm
+            else "moe_rot_router_gate"
+            if is_rot_rg
+            else "gdn_decode_replay"
+            if is_gdn_replay
+            else "gdn_rot_and_ab"
+            if is_gdn_rot_ab
+            else "gdn_norm_gate_quant"
+            if is_gdn_ngq
+            else "gdn_wy_prep_v6"
+            if is_gdn_wy_prep
+            else "gdn_wy_state_out_v6_dv8"
+            if is_gdn_wy_so
+            else ("builtin" if base == "<builtin>" else "other")
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
         swrot = derive_swiglu_rot_spec(base, tmpl) if is_swrot else None
         sum_topk = derive_sum_topk_spec(base, tmpl) if is_sum_topk else None
         group_sm = derive_group_small_m_spec(base, tmpl) if is_group_sm else None
         rot_rg = derive_rot_router_gate_spec(base, tmpl) if is_rot_rg else None
+        gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
+        gdn_rot_ab = derive_gdn_rot_and_ab_spec(tmpl) if is_gdn_rot_ab else None
+        gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
+        gdn_wy_prep = derive_gdn_wy_prep_spec(p) if is_gdn_wy_prep else None
+        gdn_wy_so = derive_gdn_wy_state_out_spec(tmpl) if is_gdn_wy_so else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -851,6 +1196,147 @@ def parse_recording_texts(
                     )
                 n_dim = gy
                 k_dim = rot_rg.k_dim
+            elif gdn_replay is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                if kind != "th" or gx != 32 or gy != gdn_replay.dv or gz != gdn_replay.hv or tx != 32 or ty != 4 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_decode_replay grid/tg {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                    )
+                st_bytes = gdn_replay.hv * gdn_replay.dv * gdn_replay.dk * DTYPE_BYTES[gdn_replay.st_t]
+                conv_row_bytes = gdn_replay.conv_c * DTYPE_BYTES[gdn_replay.st_t]
+                conv_out_bytes = sizes.gdn_conv_state_rows * conv_row_bytes
+                pk_step = gdn_replay.hk * gdn_replay.dk * 4
+                if bm.get("b0") != st_bytes or bm.get("b8") != st_bytes or bm.get("b9") != conv_out_bytes:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): gdn_decode_replay state/conv buffer size mismatch in '{bufs}'"
+                    )
+                b1 = bm.get("b1", 0)
+                b2 = bm.get("b2", 0)
+                b6 = bm.get("b6", 0)
+                if b1 <= 0 or (b1 % pk_step) != 0 or b2 != 2 * b1 or b6 <= 0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): gdn_decode_replay pk/pv/conv_in buffer mismatch b1={b1} b2={b2} b6={b6}"
+                    )
+                # Intersect MLX pool buckets of pk (b1 = bucket(T * pk_step)) and conv_in
+                # (b6 = bucket((T + CONV_STATE_ROWS) * conv_row_bytes)) so T=5 vs T=6 and T=9 vs T=12
+                # never merge, and store exact [t_min, t_max] in (k_dim, n_dim).
+                max_t = b1 // pk_step
+                cand_ts = [
+                    t
+                    for t in range(1, max_t + 1)
+                    if max(4096, mlx_alloc_bucket(t * pk_step)) == b1
+                    and max(4096, mlx_alloc_bucket((t + sizes.gdn_conv_state_rows) * conv_row_bytes)) == b6
+                ]
+                if not cand_ts:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): gdn_decode_replay b1={b1} and b6={b6} disagree on T"
+                    )
+                n_dim = cand_ts[-1]
+                k_dim = cand_ts[0]
+            elif gdn_rot_ab is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                exp_gx = (1 + (2 * gdn_rot_ab.hv) // 16) * 256
+                if kind != "th" or gx != exp_gx or gy <= 0 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_rot_and_ab grid/tg {kind}({gx}x{gy}/{tx})"
+                    )
+                rt_b = DTYPE_BYTES[gdn_rot_ab.rot_t]
+                exp_b0 = max(4096, mlx_alloc_bucket(gy * gdn_rot_ab.k_dim * rt_b))
+                exp_b1 = max(4096, mlx_alloc_bucket(gdn_rot_ab.k_dim * 2 * gdn_rot_ab.hv * rt_b))
+                if bm.get("b0") != exp_b0 or bm.get("b1") != exp_b1 or bm.get("b2") != exp_b0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')} != expected gdn_rot_and_ab b0={exp_b0} (M={gy}, K={gdn_rot_ab.k_dim})"
+                    )
+                n_dim = gy
+                k_dim = gdn_rot_ab.k_dim
+            elif gdn_ngq is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_16_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:16 shape in '{cbytes}'")
+                rec_b, rec_m, rec_hv, rec_dv = (int(mc.group(i)) for i in range(1, 5))
+                if rec_b != 1 or rec_hv != gdn_ngq.hv or rec_dv != 128 or rec_m <= 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:16=[{rec_b},{rec_m},{rec_hv},{rec_dv}]")
+                exp_gx = (gdn_ngq.hv // 2) * 256
+                exp_gy = (rec_m + 8 * gdn_ngq.rows_per_sg - 1) // (8 * gdn_ngq.rows_per_sg)
+                if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_ngq grid/tg {kind}({gx}x{gy}/{tx}) for M={rec_m}, RPS={gdn_ngq.rows_per_sg}"
+                    )
+                exp_b0 = max(4096, mlx_alloc_bucket(rec_m * gdn_ngq.hv * 128 * DTYPE_BYTES[gdn_ngq.yt]))
+                exp_b4 = max(4096, mlx_alloc_bucket(rec_m * gdn_ngq.hv * 128))
+                exp_b5 = max(4096, mlx_alloc_bucket((gdn_ngq.hv // 2) * rec_m * 4))
+                if bm.get("b0") != exp_b0 or bm.get("b4") != exp_b4 or bm.get("b5") != exp_b5:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')} != expected gdn_ngq b0={exp_b0} (M={rec_m})"
+                    )
+                n_dim = rec_m
+                k_dim = gdn_ngq.hv * 128
+            elif gdn_wy_prep is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_12_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:12 shape in '{cbytes}'")
+                rec_b, rec_s, rec_str = int(mc.group(1)), int(mc.group(2)), int(mc.group(3))
+                if rec_b != 1 or rec_s <= 0 or rec_str != gdn_wy_prep.qkv_stride:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:12=[{rec_b},{rec_s},{rec_str}]")
+                nc = (rec_s + 63) // 64
+                exp_gx = gdn_wy_prep.hk * 256
+                if kind != "th" or gx != exp_gx or gy != nc or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_wy_prep grid/tg {kind}({gx}x{gy}/{tx}) for S={rec_s}"
+                    )
+                in_b = DTYPE_BYTES[gdn_wy_prep.in_t]
+                exp_b0 = max(4096, mlx_alloc_bucket(rec_s * gdn_wy_prep.qkv_stride * in_b))
+                exp_b10 = max(4096, mlx_alloc_bucket(gdn_wy_prep.hv * nc * 64 * 128 * in_b))
+                exp_b12 = max(4096, mlx_alloc_bucket(gdn_wy_prep.hv * nc * 64 * 64 * in_b))
+                exp_b13 = max(4096, mlx_alloc_bucket(gdn_wy_prep.hv * nc * 64 * 4))
+                if bm.get("b0") != exp_b0 or bm.get("b10") != exp_b10 or bm.get("b12") != exp_b12 or bm.get("b13") != exp_b13:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')} != expected gdn_wy_prep b0={exp_b0} (S={rec_s}, nc={nc})"
+                    )
+                n_dim = rec_s
+                k_dim = nc
+            elif gdn_wy_so is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C6_16_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c6:16 shape in '{cbytes}'")
+                rec_b, rec_hv, rec_nc, rec_bt = (int(mc.group(i)) for i in range(1, 5))
+                if rec_b != 1 or rec_hv != gdn_wy_so.hv or rec_bt != 64 or rec_nc <= 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c6:16=[{rec_b},{rec_hv},{rec_nc},{rec_bt}]")
+                exp_tx = gdn_wy_so.serial_nsg * 32
+                exp_gx = gdn_wy_so.hv * gdn_wy_so.dv_split * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_wy_state_out grid/tg {kind}({gx}x{gy}/{tx})"
+                    )
+                out_b = DTYPE_BYTES[gdn_wy_so.out_t]
+                st_b = DTYPE_BYTES[gdn_wy_so.st_t]
+                exp_b0 = max(4096, mlx_alloc_bucket(rec_nc * 64 * gdn_wy_so.hk * 128 * out_b))
+                exp_b2 = max(4096, mlx_alloc_bucket(gdn_wy_so.hv * rec_nc * 64 * 128 * out_b))
+                exp_b5 = max(4096, mlx_alloc_bucket(gdn_wy_so.hv * rec_nc * 64 * 4))
+                exp_b10 = gdn_wy_so.hv * 128 * 128 * st_b
+                if bm.get("b0") != exp_b0 or bm.get("b2") != exp_b2 or bm.get("b5") != exp_b5 or bm.get("b10") != exp_b10:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): gdn_wy_state_out buffer size mismatch in '{bufs}' (nc={rec_nc})"
+                    )
+                if gdn_wy_so.s_out_t:
+                    b9 = bm.get("b9", 0)
+                    rec_s = wy_prep_seq_by_nc_b9.get((rec_nc, b9))
+                    if rec_s is None:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): could not join S_out from wy_prep for (n_chunks={rec_nc}, b9={b9})"
+                        )
+                else:
+                    rec_s = rec_nc * 64
+                    exp_b9 = max(4096, mlx_alloc_bucket(rec_s * gdn_wy_so.hv * 128 * out_b))
+                    if bm.get("b9") != exp_b9:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): gdn_wy_state_out aligned b9={bm.get('b9')} != {exp_b9}"
+                        )
+                n_dim = rec_s
+                k_dim = rec_nc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
 
@@ -902,9 +1388,27 @@ def parse_recording_texts(
                 sum_topk=sum_topk,
                 group_small_m=group_sm,
                 rot_router_gate=rot_rg,
+                gdn_decode_replay=gdn_replay,
+                gdn_rot_and_ab=gdn_rot_ab,
+                gdn_norm_gate_quant=gdn_ngq,
+                gdn_wy_prep=gdn_wy_prep,
+                gdn_wy_state_out=gdn_wy_so,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
-                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk, group_sm, rot_rg, sizes),
+                v2_graph=map_v2_graph(
+                    base,
+                    gemv,
+                    swrot,
+                    sum_topk,
+                    group_sm,
+                    rot_rg,
+                    gdn_replay,
+                    gdn_rot_ab,
+                    gdn_ngq,
+                    gdn_wy_prep,
+                    gdn_wy_so,
+                    sizes,
+                ),
             )
         )
 
@@ -1082,10 +1586,94 @@ def verify_sum_topk_rules_against_v1_text(
             )
 
 
+def verify_gdn_rules_against_v1_texts(
+    epilogue_zig_src: str,
+    gdn_chunk_zig_src: str,
+    rows: list[DispatchRow],
+    epilogue_label: str = "src/qwen4/epilogue.zig",
+    gdn_chunk_label: str = "src/qwen4/gdn_chunk.zig",
+) -> None:
+    """Non-circular cross-check of GDN `v1_defines` directly against `src/qwen4/epilogue.zig`
+    (`getGdnRotAbKernel`, `getGdnEpiQuantKernel`) and `src/qwen4/gdn_chunk.zig`
+    (`getPrepPreworkKernelMode`, `getStateOutKernelModeOptSplit`).
+    """
+    epi_defs: dict[str, str] = {}
+    for fn_name, kname in (
+        ("getGdnRotAbKernel", "tnx_gdn_rot_and_ab"),
+        ("getGdnEpiQuantKernel", "tnx_gdn_norm_gate_quant_prefill"),
+    ):
+        m_fn = re.search(rf"fn {fn_name}\b.*?\n\}}", epilogue_zig_src, re.S)
+        if not m_fn:
+            raise ValueError(f"Could not locate `fn {fn_name}` in {epilogue_label}")
+        body = m_fn.group(0)
+        if f'"{kname}"' not in body:
+            raise ValueError(f"Kernel name `{kname}` missing in `fn {fn_name}` ({epilogue_label})")
+        m_def = re.search(r'SIGN_LUT_HEADER\s*\+\+\s*"(#define EPI_MODE \d+\\n)"', body)
+        if not m_def:
+            raise ValueError(f"Could not extract EPI_MODE define in `fn {fn_name}` ({epilogue_label})")
+        epi_defs[kname] = m_def.group(1).replace("\\n", "\n")
+
+    m_nax_fn = re.search(r"fn wyPrepNaxEnabled\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_nax_fn or 'dispatch_env.flag("TNX_GDN_WY_PREP_NAX", true)' not in m_nax_fn.group(0):
+        raise ValueError(f"Could not verify TNX_GDN_WY_PREP_NAX default=true in {gdn_chunk_label}")
+
+    m_prep_fn = re.search(r"fn getPrepPreworkKernelModeOpt\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_prep_fn:
+        raise ValueError(f"Could not locate `fn getPrepPreworkKernelModeOpt` in {gdn_chunk_label}")
+    m_prep = re.search(
+        r'else if \(nax and v6\)\s*\n\s*MPP_HEADER\s*\+\+\s*"(#define WY_KERNEL 1[^"]+)"',
+        m_prep_fn.group(0),
+    )
+    if not m_prep:
+        raise ValueError(f"Could not parse wy_prep_v6 defines in getPrepPreworkKernelModeOpt ({gdn_chunk_label})")
+    exp_wy_prep_defs = m_prep.group(1).replace("\\n", "\n")
+
+    m_so_fn = re.search(r"fn getStateOutKernelModeOptSplit\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_so_fn:
+        raise ValueError(f"Could not locate `fn getStateOutKernelModeOptSplit` in {gdn_chunk_label}")
+    m_so = re.search(
+        r'else if \(use_dv8_smem\)\s*\n\s*MPP_HEADER\s*\+\+\s*"(#define WY_KERNEL 2[^"]+)"',
+        m_so_fn.group(0),
+    )
+    if not m_so:
+        raise ValueError(f"Could not parse wy_state_out_v6_dv8_smem defines in getStateOutKernelModeOptSplit ({gdn_chunk_label})")
+    exp_wy_so_defs = m_so.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.gdn_rot_and_ab is not None:
+            exp = epi_defs["tnx_gdn_rot_and_ab"]
+            if r.gdn_rot_and_ab.v1_defines != exp:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): gdn_rot_and_ab defines mismatch vs {epilogue_label}: "
+                    f"got={r.gdn_rot_and_ab.v1_defines!r} expected={exp!r}"
+                )
+        if r.gdn_norm_gate_quant is not None:
+            exp = epi_defs["tnx_gdn_norm_gate_quant_prefill"]
+            if r.gdn_norm_gate_quant.v1_defines != exp:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): gdn_norm_gate_quant defines mismatch vs {epilogue_label}: "
+                    f"got={r.gdn_norm_gate_quant.v1_defines!r} expected={exp!r}"
+                )
+        if r.gdn_wy_prep is not None:
+            if r.gdn_wy_prep.v1_defines != exp_wy_prep_defs:
+                raise ValueError(
+                    f"Line {r.record_line} (wy_prep_v6): gdn_wy_prep defines mismatch vs {gdn_chunk_label}: "
+                    f"got={r.gdn_wy_prep.v1_defines!r} expected={exp_wy_prep_defs!r}"
+                )
+        if r.gdn_wy_state_out is not None:
+            if r.gdn_wy_state_out.v1_defines != exp_wy_so_defs:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): gdn_wy_state_out defines mismatch vs {gdn_chunk_label}: "
+                    f"got={r.gdn_wy_state_out.v1_defines!r} expected={exp_wy_so_defs!r}"
+                )
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
+    v1_epilogue_zig_path: pathlib.Path,
+    v1_gdn_chunk_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
     verify_define_rules_against_v1_texts(
@@ -1099,6 +1687,13 @@ def verify_define_rules_against_v1_zig(
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_gdn_rules_against_v1_texts(
+        v1_epilogue_zig_path.read_text(encoding="utf-8"),
+        v1_gdn_chunk_zig_path.read_text(encoding="utf-8"),
+        rows,
+        str(v1_epilogue_zig_path),
+        str(v1_gdn_chunk_zig_path),
+    )
 
 
 def verify_moe_route_gate_rules_against_v1_text(
@@ -1170,8 +1765,18 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const SUPPORTED_EXPERTS: u32 = {sizes.supported_experts};")
     out.append(f"pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = {sizes.route_small_m_max_pairs};")
     out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")
+    out.append(f"pub const GDN_SUPPORTED_HK: u32 = {sizes.gdn_hk};")
+    out.append(f"pub const GDN_SUPPORTED_HV: u32 = {sizes.gdn_hv};")
+    out.append(f"pub const GDN_SUPPORTED_DK: u32 = {sizes.gdn_dk};")
+    out.append(f"pub const GDN_SUPPORTED_DV: u32 = {sizes.gdn_dv};")
+    out.append(f"pub const GDN_SUPPORTED_ROT_K: u32 = {sizes.gdn_rot_k};")
     out.append("pub const GridKind = enum { th, tg };")
-    out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_rot_router_gate, builtin, other };")
+    out.append(
+        "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
+        "moe_group_small_m_desc, moe_rot_router_gate, "
+        "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
+        "builtin, other };"
+    )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
     out.append("")
     out.append("pub const RecordedShape = struct {")
@@ -1238,6 +1843,72 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const GdnDecodeReplaySpec = struct {")
+    out.append("    st_t: []const u8,")
+    out.append("    hk: u32,")
+    out.append("    hv: u32,")
+    out.append("    dk: u32,")
+    out.append("    dv: u32,")
+    out.append("    conv_c: u32,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GdnRotAndAbSpec = struct {")
+    out.append("    k_dim: u32,")
+    out.append("    hv: u32,")
+    out.append("    rot_t: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GdnNormGateQuantSpec = struct {")
+    out.append("    yt: []const u8,")
+    out.append("    zt: []const u8,")
+    out.append("    nt: []const u8,")
+    out.append("    hv: u32,")
+    out.append("    z_off: u32,")
+    out.append("    z_stride: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    rows_per_sg: u32,")
+    out.append("    ngq_fast: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GdnWyPrepSpec = struct {")
+    out.append("    in_t: []const u8,")
+    out.append("    a_log_t: []const u8,")
+    out.append("    hk: u32,")
+    out.append("    hv: u32,")
+    out.append("    qkv_stride: u32,")
+    out.append("    qkv_off: u32,")
+    out.append("    a_stride: u32,")
+    out.append("    a_off: u32,")
+    out.append("    b_stride: u32,")
+    out.append("    b_off: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    qk_chunk: u32,")
+    out.append("    has_conv_init: bool,")
+    out.append("    wy_step2_nax: u32,")
+    out.append("    v1_kernel_name: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GdnWyStateOutSpec = struct {")
+    out.append("    st_t: []const u8,")
+    out.append("    out_t: []const u8,")
+    out.append("    hk: u32,")
+    out.append("    hv: u32,")
+    out.append("    dv_split: u32,")
+    out.append("    serial_nsg: u32,")
+    out.append("    seg_g: u32,")
+    out.append("    s_out_t: bool,")
+    out.append("    qk_chunk: u32,")
+    out.append("    has_ssm_init: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -1252,6 +1923,11 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    sum_topk: ?SumTopkSpec,")
     out.append("    group_small_m: ?GroupSmallMSpec,")
     out.append("    rot_router_gate: ?RotRouterGateSpec,")
+    out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
+    out.append("    gdn_rot_and_ab: ?GdnRotAndAbSpec,")
+    out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
+    out.append("    gdn_wy_prep: ?GdnWyPrepSpec,")
+    out.append("    gdn_wy_state_out: ?GdnWyStateOutSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -1337,6 +2013,87 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(rr.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(rr.v1_defines)}",')
             out.append("        },")
+        if r.gdn_decode_replay is None:
+            out.append("        .gdn_decode_replay = null,")
+        else:
+            dr = r.gdn_decode_replay
+            out.append("        .gdn_decode_replay = .{")
+            out.append(f'            .st_t = "{zig_escape(dr.st_t)}",')
+            out.append(f"            .hk = {dr.hk},")
+            out.append(f"            .hv = {dr.hv},")
+            out.append(f"            .dk = {dr.dk},")
+            out.append(f"            .dv = {dr.dv},")
+            out.append(f"            .conv_c = {dr.conv_c},")
+            out.append("        },")
+        if r.gdn_rot_and_ab is None:
+            out.append("        .gdn_rot_and_ab = null,")
+        else:
+            ra = r.gdn_rot_and_ab
+            out.append("        .gdn_rot_and_ab = .{")
+            out.append(f"            .k_dim = {ra.k_dim},")
+            out.append(f"            .hv = {ra.hv},")
+            out.append(f'            .rot_t = "{zig_escape(ra.rot_t)}",')
+            out.append(f'            .v1_source = "{zig_escape(ra.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(ra.v1_defines)}",')
+            out.append("        },")
+        if r.gdn_norm_gate_quant is None:
+            out.append("        .gdn_norm_gate_quant = null,")
+        else:
+            ng = r.gdn_norm_gate_quant
+            out.append("        .gdn_norm_gate_quant = .{")
+            out.append(f'            .yt = "{zig_escape(ng.yt)}",')
+            out.append(f'            .zt = "{zig_escape(ng.zt)}",')
+            out.append(f'            .nt = "{zig_escape(ng.nt)}",')
+            out.append(f"            .hv = {ng.hv},")
+            out.append(f"            .z_off = {ng.z_off},")
+            out.append(f"            .z_stride = {ng.z_stride},")
+            out.append(f"            .eps_bits = {ng.eps_bits},")
+            out.append(f"            .rows_per_sg = {ng.rows_per_sg},")
+            out.append(f"            .ngq_fast = {ng.ngq_fast},")
+            out.append(f'            .v1_source = "{zig_escape(ng.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(ng.v1_defines)}",')
+            out.append("        },")
+        if r.gdn_wy_prep is None:
+            out.append("        .gdn_wy_prep = null,")
+        else:
+            wp = r.gdn_wy_prep
+            out.append("        .gdn_wy_prep = .{")
+            out.append(f'            .in_t = "{zig_escape(wp.in_t)}",')
+            out.append(f'            .a_log_t = "{zig_escape(wp.a_log_t)}",')
+            out.append(f"            .hk = {wp.hk},")
+            out.append(f"            .hv = {wp.hv},")
+            out.append(f"            .qkv_stride = {wp.qkv_stride},")
+            out.append(f"            .qkv_off = {wp.qkv_off},")
+            out.append(f"            .a_stride = {wp.a_stride},")
+            out.append(f"            .a_off = {wp.a_off},")
+            out.append(f"            .b_stride = {wp.b_stride},")
+            out.append(f"            .b_off = {wp.b_off},")
+            out.append(f"            .eps_bits = {wp.eps_bits},")
+            out.append(f"            .qk_chunk = {wp.qk_chunk},")
+            out.append(f"            .has_conv_init = {'true' if wp.has_conv_init else 'false'},")
+            out.append(f"            .wy_step2_nax = {wp.wy_step2_nax},")
+            out.append(f'            .v1_kernel_name = "{zig_escape(wp.v1_kernel_name)}",')
+            out.append(f'            .v1_source = "{zig_escape(wp.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(wp.v1_defines)}",')
+            out.append("        },")
+        if r.gdn_wy_state_out is None:
+            out.append("        .gdn_wy_state_out = null,")
+        else:
+            ws = r.gdn_wy_state_out
+            out.append("        .gdn_wy_state_out = .{")
+            out.append(f'            .st_t = "{zig_escape(ws.st_t)}",')
+            out.append(f'            .out_t = "{zig_escape(ws.out_t)}",')
+            out.append(f"            .hk = {ws.hk},")
+            out.append(f"            .hv = {ws.hv},")
+            out.append(f"            .dv_split = {ws.dv_split},")
+            out.append(f"            .serial_nsg = {ws.serial_nsg},")
+            out.append(f"            .seg_g = {ws.seg_g},")
+            out.append(f"            .s_out_t = {'true' if ws.s_out_t else 'false'},")
+            out.append(f"            .qk_chunk = {ws.qk_chunk},")
+            out.append(f"            .has_ssm_init = {'true' if ws.has_ssm_init else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(ws.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(ws.v1_defines)}",')
+            out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
             out.append(
@@ -1378,6 +2135,8 @@ def run_negative_self_tests(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
+    v1_epilogue_zig_path: pathlib.Path,
+    v1_gdn_chunk_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
@@ -1385,6 +2144,8 @@ def run_negative_self_tests(
     zig_src = v1_zig_path.read_text(encoding="utf-8")
     metal_src = v1_metal_path.read_text(encoding="utf-8")
     fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
+    epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
+    gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
@@ -1424,6 +2185,11 @@ def run_negative_self_tests(
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
                     rot_router_gate=r.rot_router_gate,
+                    gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_rot_and_ab=r.gdn_rot_and_ab,
+                    gdn_norm_gate_quant=r.gdn_norm_gate_quant,
+                    gdn_wy_prep=r.gdn_wy_prep,
+                    gdn_wy_state_out=r.gdn_wy_state_out,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1475,6 +2241,11 @@ def run_negative_self_tests(
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
                     rot_router_gate=r.rot_router_gate,
+                    gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_rot_and_ab=r.gdn_rot_and_ab,
+                    gdn_norm_gate_quant=r.gdn_norm_gate_quant,
+                    gdn_wy_prep=r.gdn_wy_prep,
+                    gdn_wy_state_out=r.gdn_wy_state_out,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1632,6 +2403,108 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse rot_router_gate M mutant was NOT caught!")
 
+    # Negative test 1h (non-circular): mutate GDN EPI_MODE 5/3 and WY_V6 / WY_DV8_SMEM in v1 zig sources!
+    mut_epi = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 5\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 6\\n"', 1)
+    assert mut_epi != epilogue_zig_src
+    try:
+        verify_gdn_rules_against_v1_texts(mut_epi, gdn_chunk_zig_src, rows, "<mutated-epilogue-zig>", "<gdn-chunk>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_rot_and_ab EPI_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_rot_and_ab EPI_MODE mutant was NOT caught!")
+
+    mut_epi3 = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 3\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 4\\n"', 1)
+    assert mut_epi3 != epilogue_zig_src
+    try:
+        verify_gdn_rules_against_v1_texts(mut_epi3, gdn_chunk_zig_src, rows, "<mutated-epilogue3-zig>", "<gdn-chunk>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_norm_gate_quant EPI_MODE 3 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_norm_gate_quant EPI_MODE 3 mutant was NOT caught!")
+
+    mut_chunk = gdn_chunk_zig_src.replace(
+        'else if (use_dv8_smem)\n            MPP_HEADER ++ "#define WY_KERNEL 2\\n#define WY_FAST 1\\n#define WY_V6 1\\n#define WY_DV8_SMEM 1\\n"',
+        'else if (use_dv8_smem)\n            MPP_HEADER ++ "#define WY_KERNEL 2\\n#define WY_FAST 1\\n#define WY_V6 1\\n#define WY_DV8_SMEM 0\\n"',
+        1,
+    )
+    assert mut_chunk != gdn_chunk_zig_src
+    try:
+        verify_gdn_rules_against_v1_texts(epilogue_zig_src, mut_chunk, rows, "<epilogue>", "<mutated-gdn-chunk-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_wy_state_out WY_DV8_SMEM mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_wy_state_out WY_DV8_SMEM mutant was NOT caught!")
+
+    mut_prep_chunk = gdn_chunk_zig_src.replace(
+        'else if (nax and v6)\n        MPP_HEADER ++ "#define WY_KERNEL 1\\n#define PREWORK 1\\n#define WY_PREP_NAX 1\\n#define WY_FAST 1\\n#define WY_V6 1\\n"',
+        'else if (nax and v6)\n        MPP_HEADER ++ "#define WY_KERNEL 1\\n#define PREWORK 1\\n#define WY_PREP_NAX 1\\n#define WY_FAST 1\\n#define WY_V6 0\\n"',
+        1,
+    )
+    assert mut_prep_chunk != gdn_chunk_zig_src
+    try:
+        verify_gdn_rules_against_v1_texts(epilogue_zig_src, mut_prep_chunk, rows, "<epilogue>", "<mutated-gdn-prep-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_wy_prep WY_V6 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_wy_prep WY_V6 mutant was NOT caught!")
+
+    # Negative test 2c-gdn (pre-parse): edit M on tnx_gdn_norm_gate_quant_prefill and S on wy_prep_v6!
+    ngq_mut_lines = list(det_lines)
+    ngq_idx = next(i for i, ln in enumerate(ngq_mut_lines) if i >= 2 and "tnx_gdn_norm_gate_quant_prefill" in ln and "c1:16=[1,1279,32,128]" in ln)
+    ngq_mut_lines[ngq_idx] = ngq_mut_lines[ngq_idx].replace("c1:16=[1,1279,32,128]", "c1:16=[1,64,32,128]", 1).replace("\t4096\t40\t1\t", "\t4096\t2\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(ngq_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-ngq-m-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_ngq M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_ngq M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_ngq M mutant was NOT caught!")
+
+    wyp_mut_lines = list(det_lines)
+    wyp_idx = next(i for i, ln in enumerate(wyp_mut_lines) if i >= 2 and "tnx_gdn_wy_prep_prework_fused_v6" in ln and "c1:12=[1,1279,12288]" in ln)
+    wyp_mut_lines[wyp_idx] = wyp_mut_lines[wyp_idx].replace("c1:12=[1,1279,12288]", "c1:12=[1,64,12288]", 1).replace("\t4096\t20\t1\t", "\t4096\t1\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(wyp_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-wy-prep-s-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_wy_prep S mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_wy_prep S mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_wy_prep S mutant was NOT caught!")
+
+    # Negative test 2c-gdn-replay: assert T=5 (2070 calls) and T=9 (330 calls) are distinct from T=6/T=12,
+    # and verify (b1, b6) bucket disagreement mutant fails closed.
+    replay_row = next(r for r in rows if r.family == "gdn_decode_replay")
+    replay_by_range = {(s.k_dim, s.n_dim): s.count for s in replay_row.shapes}
+    assert replay_by_range.get((5, 5)) == 2070, f"expected exact T=5 (2070 calls), got {replay_by_range}"
+    assert replay_by_range.get((6, 6)) == 1020, f"expected exact T=6 (1020 calls), got {replay_by_range}"
+    assert replay_by_range.get((9, 9)) == 330, f"expected exact T=9 (330 calls), got {replay_by_range}"
+    assert replay_by_range.get((10, 12)) == 2190, f"expected T in [10,12] (2190 calls), got {replay_by_range}"
+    rep_mut_lines = list(det_lines)
+    rep_idx = next(i for i, ln in enumerate(rep_mut_lines) if i >= 2 and "msv_gdn_decode_replay" in ln and "b1=49152" in ln and "b6=131072" in ln)
+    rep_mut_lines[rep_idx] = rep_mut_lines[rep_idx].replace("b6=131072", "b6=65536", 1)
+    try:
+        parse_recording_texts("\n".join(rep_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-replay-b6-mutant>")
+    except ValueError as exc:
+        if "disagree on T" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_decode_replay b6 mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_decode_replay (b1,b6) mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_decode_replay (b1,b6) mutant was NOT caught!")
+
+    rot_mut_lines = list(det_lines)
+    rot_idx = next(i for i, ln in enumerate(rot_mut_lines) if i >= 2 and "tnx_gdn_rot_and_ab" in ln and "\t1280\t8\t1\t" in ln)
+    rot_mut_lines[rot_idx] = rot_mut_lines[rot_idx].replace("\t1280\t8\t1\t", "\t1280\t4\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(rot_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-rot-m-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_rot_and_ab M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_rot_and_ab M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_rot_and_ab M mutant was NOT caught!")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
@@ -1682,10 +2555,28 @@ def main() -> int:
         help="Verbatim v1 MoE fused host dispatch source for swiglu_rot and sum_topk define cross-check",
     )
     ap.add_argument(
+        "--v1-epilogue-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/qwen4/epilogue.zig"),
+        help="Verbatim v1 GDN epilogue host dispatch source for rot_and_ab and ngq define cross-check",
+    )
+    ap.add_argument(
+        "--v1-gdn-chunk-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/qwen4/gdn_chunk.zig"),
+        help="Verbatim v1 GDN chunk host dispatch source for wy_prep and wy_state_out define cross-check",
+    )
+    ap.add_argument(
         "--graphs-zig",
         type=pathlib.Path,
         default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
         help="Single-owner v2 graphs.zig defining MAX_COMPILED_BM, SUPPORTED_INTER, and SUPPORTED_K_OUT",
+    )
+    ap.add_argument(
+        "--gdn-graphs-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("groups/gdn/src/graphs.zig"),
+        help="Single-owner v2 GDN graphs.zig defining SUPPORTED_* constants",
     )
     ap.add_argument(
         "--check",
@@ -1699,13 +2590,31 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    sizes = read_v2_supported_sizes(args.graphs_zig)
+    sizes = read_v2_supported_sizes(args.graphs_zig, args.gdn_graphs_zig)
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv, sizes)
-    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, args.v1_fused_zig, rows)
+    verify_define_rules_against_v1_zig(
+        args.v1_zig,
+        args.v1_metal,
+        args.v1_fused_zig,
+        args.v1_epilogue_zig,
+        args.v1_gdn_chunk_zig,
+        rows,
+    )
     rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
 
     if args.self_test:
-        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, sizes, rows, rendered)
+        run_negative_self_tests(
+            args.detail,
+            args.tsv,
+            args.v1_zig,
+            args.v1_metal,
+            args.v1_fused_zig,
+            args.v1_epilogue_zig,
+            args.v1_gdn_chunk_zig,
+            sizes,
+            rows,
+            rendered,
+        )
 
     if args.check:
         if not args.out.exists():
