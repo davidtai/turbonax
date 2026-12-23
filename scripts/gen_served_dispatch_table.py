@@ -2195,6 +2195,37 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse qsa decode_parts gy mutant was NOT caught!")
 
+    # Negative test 2c-qsa-kvstats-splits (pre-parse): mutate gx on L254 kvstats_part so n_splits != min(64, ceil(kv/256))!
+    qks_mut_lines = list(det_lines)
+    qks_idx = next(i for i, ln in enumerate(qks_mut_lines) if i >= 2 and "tnx_qsa_kvstats_part_" in ln and "\t2048\t32\t1\t" in ln)
+    qks_mut_lines[qks_idx] = qks_mut_lines[qks_idx].replace("\t2048\t32\t1\t", "\t1024\t32\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(qks_mut_lines) + "\n", sum_text, sizes, "<pre-parse-qsa-kvstats-splits-mutant>")
+    except ValueError as exc:
+        if "kvstats_part shape/splits mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: qsa kvstats_part splits mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse qsa kvstats_part splits mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse qsa kvstats_part splits mutant was NOT caught!")
+
+    # Negative test 2c-qsa-prefill-kvpair (pre-parse): mutate L257 kvprep_256 exact c1 kv_len 17724 -> 17720 (with matching gx)
+    # so the prefill kv_len cross-check catches the mismatch!
+    qpk_mut_lines = list(det_lines)
+    qpk_idx = next(i for i, ln in enumerate(qpk_mut_lines) if i >= 2 and "tnx_qsa_kvprep_256_bfloat16_t_1_0_" in ln and "c1:16=[1,2,17724,256]" in ln)
+    qpk_mut_lines[qpk_idx] = (
+        qpk_mut_lines[qpk_idx]
+        .replace("c1:16=[1,2,17724,256]", "c1:16=[1,2,17720,256]", 1)
+        .replace("\t1134336\t1\t1\t", "\t1134080\t1\t1\t", 1)
+    )
+    try:
+        parse_recording_texts("\n".join(qpk_mut_lines) + "\n", sum_text, sizes, "<pre-parse-qsa-prefill-kvpair-mutant>")
+    except ValueError as exc:
+        if "paired kvprep_256 exact c1 kv_len" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: qsa prefill kv_len pair mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse qsa prefill kv_len pair mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse qsa prefill kv_len pair mutant was NOT caught!")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered

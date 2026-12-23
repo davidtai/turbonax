@@ -32,6 +32,9 @@ pub const QsaDecodeSplitPlan = struct {
             return error.InvalidShape;
         }
         const complete_nb: u32 = kv_len / ratio;
+        // Preserve v1 invariant `kb = min(complete_nb, 512)`: refuse `kv_len < kb * ratio`
+        // (e.g. `kv_len 2017..2047` at `kb=512, ratio=4`, where the tail would land inside split 63).
+        if (complete_nb < kb) return error.InvalidShape;
         const max_sel: u32 = @min(complete_nb, kb);
         const max_l: u32 = max_sel * ratio + (kv_len - complete_nb * ratio);
         const ns: u32 = @max(@as(u32, 1), prep.ceilDiv(max_l, graphs.DECODE_CH));
@@ -67,13 +70,15 @@ pub const QsaDecodeSplitPlan = struct {
 // ── 1. `QsaDecodePartsCore` (L262) ───────────────────────────────────────────
 
 pub const DecodePartsSpec = struct {
-    /// `[1, hq, 1, 256]` BF16 (`hq == hkv * 8`).
+    /// `[1, hq, 1, 256]` BF16, row-contiguous, 16-byte aligned (`hq == hkv * 8`).
     q: qs.Tensor,
-    /// `[1, hkv, kv_cap, 256]` BF16 (`kv_cap >= plan.kv_len`, strided allowed).
+    /// `[1, hkv, kv_cap, 256]` BF16 (`kv_cap >= plan.kv_len`, contiguous head-dim & capacity-strided
+    /// `s3 == 1, s2 == 256, s1 >= kv_cap * 256`, 16-byte aligned).
     k: qs.Tensor,
-    /// `[1, hkv, kv_cap, 256]` BF16 (`kv_cap >= plan.kv_len`, strided allowed).
+    /// `[1, hkv, kv_cap, 256]` BF16 (`kv_cap >= plan.kv_len`, contiguous head-dim & capacity-strided
+    /// `s3 == 1, s2 == 256, s1 >= kv_cap * 256`, 16-byte aligned).
     v: qs.Tensor,
-    /// `[1, 1, plan.kb]` I32 (strided allowed).
+    /// `[1, 1, plan.kb]` I32, row-contiguous.
     blocks: qs.Tensor,
     /// `[hq, plan.n_splits, 256]` F32, row-contiguous, non-aliasing.
     pacc: qs.Tensor,
@@ -387,8 +392,13 @@ test "qsa/decode: single-owner QsaDecodeSplitPlan ties parts and merge NS=64/65 
     try std.testing.expectEqual(@as(u32, 65), plan65.n_splits);
     _ = try plan65.mergeBundle();
 
-    // Unsupported NS=16 (kv_len=512 -> 16 splits), non-served kb!=512, and non-served ratio=8 refused fail-closed by init.
+    // Unsupported NS=16 (kv_len=512 -> 16 splits), kv_len < kb*ratio (2017..2047 where tail would land inside split 63),
+    // non-served kb!=512, and non-served ratio=8 refused fail-closed by init.
     try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(512, 512, 4));
+    try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(2017, 512, 4));
+    try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(2047, 512, 4));
+    try std.testing.expectEqual(@as(u32, 64), (try QsaDecodeSplitPlan.init(2048, 512, 4)).n_splits);
+    try std.testing.expectEqual(@as(u32, 65), (try QsaDecodeSplitPlan.init(2049, 512, 4)).n_splits);
     try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(17724, 512, 8));
     try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(17724, 510, 4));
 

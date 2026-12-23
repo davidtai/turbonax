@@ -541,6 +541,9 @@ fn validateKvPrep256Dims(
     if (try op_contract.checkedPosDimU32(vmf.shape[1]) != hkv or
         try op_contract.checkedPosDimU32(vmf.shape[2]) != HEAD_DIM) return error.InvalidShape;
 
+    // Flat (`blk_kv=false`) requires `kv_len % 4 == 0` (`hkv * kv_len % 8 == 0`), matching the
+    // compared L761 served domain without exercising the uncompared partial-TG early return.
+    if (!blk_kv and (kv_len % 4) != 0) return error.InvalidShape;
     const kv_len_pad: u32 = if (blk_kv) ceilDiv(kv_len, 4) * 4 else kv_len;
     if (kqf.shape[0] != 1 or try op_contract.checkedPosDimU32(kqf.shape[1]) != hkv or
         try op_contract.checkedPosDimU32(kqf.shape[2]) != kv_len_pad or
@@ -750,6 +753,28 @@ test "qsa/prep: comptime ABI slots and fail-closed contracts" {
     });
     const v = try op_contract.validate(&KVPREP_256_CONTRACT, .metal, &f_ok, true);
     try std.testing.expectEqual(@as(u32, 68), v.dims.kv_len_pad);
+
+    // Flat (`blk_kv=false`) accepts kv_len multiple of 4 (64) and refuses non-multiples (65).
+    const f_flat_ok: op_contract.Facts(KvPrep256Arg) = .init(.{
+        .k = makeFakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 1),
+        .v = makeFakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 2),
+        .k_mu = makeFakeFacts(&.{ 1, 2, 256 }, .float32, 3),
+        .vm = makeFakeFacts(&.{ 1, 2, 256 }, .float32, 4),
+        .kq = makeFakeFacts(&.{ 1, 2, 64, 256 }, .int8, 5),
+        .ks = makeFakeFacts(&.{2 * 64}, .float32, 6),
+        .vq = makeFakeFacts(&.{ 1, 2, 64, 256 }, .int8, 7),
+    });
+    _ = try op_contract.validate(&KVPREP_256_CONTRACT, .metal, &f_flat_ok, false);
+    const f_flat_odd: op_contract.Facts(KvPrep256Arg) = .init(.{
+        .k = makeFakeFacts(&.{ 1, 2, 65, 256 }, .bfloat16, 1),
+        .v = makeFakeFacts(&.{ 1, 2, 65, 256 }, .bfloat16, 2),
+        .k_mu = makeFakeFacts(&.{ 1, 2, 256 }, .float32, 3),
+        .vm = makeFakeFacts(&.{ 1, 2, 256 }, .float32, 4),
+        .kq = makeFakeFacts(&.{ 1, 2, 65, 256 }, .int8, 5),
+        .ks = makeFakeFacts(&.{2 * 65}, .float32, 6),
+        .vq = makeFakeFacts(&.{ 1, 2, 65, 256 }, .int8, 7),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&KVPREP_256_CONTRACT, .metal, &f_flat_odd, false));
 
     var bad_align = f_ok;
     var kq_bad = makeFakeFacts(&.{ 1, 2, 68, 256 }, .int8, 5);

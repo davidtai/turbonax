@@ -555,12 +555,28 @@ pub fn runQsaRow(
         },
 
         .qsa_kvstats_merge => {
+            const part_row = try findRowByLine(254);
             for (row.shapes) |shape| {
                 const hkv = shape.n_dim;
                 const n_splits = shape.k_dim;
-                // `kv_len` is a free runtime divisor not in the dispatch signature: test all recorded
-                // production divisors (`17724` for `n_splits=64`; both `256` and `64` for `n_splits=1`).
-                const kv_lens: []const u32 = if (n_splits == 64) &.{17724} else &.{ 256, 64 };
+                // Derive `kv_len` divisors directly from the paired `kvstats_part` (`L254`) table rows
+                // matching `n_splits` so the list never drifts when the table is regenerated.
+                var kv_lens_buf: [16]u32 = undefined;
+                var kv_lens_len: usize = 0;
+                for (part_row.shapes) |ps| {
+                    if (ps.k_dim == n_splits) {
+                        var dup = false;
+                        for (kv_lens_buf[0..kv_lens_len]) |prev| {
+                            if (prev == ps.n_dim) dup = true;
+                        }
+                        if (!dup) {
+                            kv_lens_buf[kv_lens_len] = ps.n_dim;
+                            kv_lens_len += 1;
+                        }
+                    }
+                }
+                try std.testing.expect(kv_lens_len > 0);
+                const kv_lens = kv_lens_buf[0..kv_lens_len];
                 const w: f64 = @floatFromInt(shape.count);
                 for (kv_lens, 0..) |kv_len, ki| {
                     try arena.reset();
@@ -1848,10 +1864,12 @@ fn runQsaDomainCoverageVsV1(
     }
 
     // D5: select_packed — streaming fallback (`nb = 9000 > TGS*ITEMS_THR = 8192`) on BOTH d11 policies
-    //     plus `q_off = 0` fast-exit + SENTINEL on `t128_k512_d8` vs v1!
+    //     plus `q_off = 0` fast-exit + SENTINEL on `t128_k512_d8` AND both K=512 d11 policies vs v1!
     for ([_]struct { line: u32, policy: qsa.score_select.SelectPackedPolicy, dt: qs.DType, seq: u32, nb: u32, q_off: i32 }{
         .{ .line = 51, .policy = .f32_t512_k512_d11, .dt = .float32, .seq = 8, .nb = 9000, .q_off = 36000 },
         .{ .line = 350, .policy = .f16_t512_k512_d11, .dt = .float16, .seq = 8, .nb = 9000, .q_off = 35990 },
+        .{ .line = 51, .policy = .f32_t512_k512_d11, .dt = .float32, .seq = 16, .nb = 1024, .q_off = 0 },
+        .{ .line = 350, .policy = .f16_t512_k512_d11, .dt = .float16, .seq = 16, .nb = 1024, .q_off = 0 },
         .{ .line = 308, .policy = .f16_t128_k512_d8, .dt = .float16, .seq = 16, .nb = 1024, .q_off = 0 },
     }) |tc| {
         try arena.reset();
@@ -1979,12 +1997,14 @@ fn runQsaDomainCoverageVsV1(
     }
 
     // D7: decode_parts — capacity-strided KV cache (k_cap=3500 > kv_len, nonzero token offset),
-    //     ALL 4 tails `kv_len % 4 in {0, 1, 2, 3}` (`3072, 3073, 3074, 3075`), AND sparse non-mult-of-8 `nsel=19`!
-    for ([_]struct { kv_len: u32, partial_nsel: ?u32 }{
-        .{ .kv_len = 3072, .partial_nsel = 19 },
-        .{ .kv_len = 3073, .partial_nsel = null },
-        .{ .kv_len = 3074, .partial_nsel = null },
-        .{ .kv_len = 3075, .partial_nsel = null },
+    //     ALL 4 tails `kv_len % 4 in {0, 1, 2, 3}` (`3072, 3073, 3074, 3075`), sparse non-mult-of-8 `nsel=19`,
+    //     AND a full-512 non-identity strided block list (`b[i] = i + i/2` in `[0, 766]`) so slot != block id!
+    for ([_]struct { kv_len: u32, mode: enum { partial19, non_identity_512, dense } }{
+        .{ .kv_len = 3072, .mode = .partial19 },
+        .{ .kv_len = 3072, .mode = .non_identity_512 },
+        .{ .kv_len = 3073, .mode = .dense },
+        .{ .kv_len = 3074, .mode = .dense },
+        .{ .kv_len = 3075, .mode = .dense },
     }) |tc| {
         try arena.reset();
         const row = try findRowByLine(262);
@@ -2002,12 +2022,19 @@ fn runQsaDomainCoverageVsV1(
         fillBf16(q_t.hostSlice(u16).?, 21000 + tc.kv_len);
         fillBf16(k_raw.hostSlice(u16).?, 21100 + tc.kv_len);
         fillBf16(v_raw.hostSlice(u16).?, 21200 + tc.kv_len);
-        if (tc.partial_nsel) |pn| {
-            const b_s = blocks.hostSlice(i32).?;
-            @memset(b_s, QSA_SENTINEL);
-            for (0..pn) |i| b_s[i] = @intCast(i * 3 + 1);
-        } else {
-            fillSortedBlocksDense(blocks.hostSlice(i32).?, 1, kb, tc.kv_len / 4, @intCast(tc.kv_len - 1), 21300 + tc.kv_len);
+        switch (tc.mode) {
+            .partial19 => {
+                const b_s = blocks.hostSlice(i32).?;
+                @memset(b_s, QSA_SENTINEL);
+                for (0..19) |i| b_s[i] = @intCast(i * 3 + 1);
+            },
+            .non_identity_512 => {
+                const b_s = blocks.hostSlice(i32).?;
+                for (0..kb) |i| b_s[i] = @intCast(i + (i / 2));
+            },
+            .dense => {
+                fillSortedBlocksDense(blocks.hostSlice(i32).?, 1, kb, tc.kv_len / 4, @intCast(tc.kv_len - 1), 21300 + tc.kv_len);
+            },
         }
         const s1: i64 = @intCast(@as(usize, k_cap + start_tok) * 256);
         const off_b: usize = @as(usize, start_tok) * 256 * 2;

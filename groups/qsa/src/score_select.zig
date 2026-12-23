@@ -55,7 +55,7 @@ pub fn computeScoreI8Nsh(rows: u32, nb: u32) u32 {
     return nsh;
 }
 
-const ScoreI8Opts = struct { q_row_off: u32, nsh_override: u32, causal_ratio: i32 };
+const ScoreI8Opts = struct { q_row_off: u32, nsh_override: u32, causal_off: i32, causal_ratio: i32 };
 
 fn validateScoreI8Dims(
     facts: *const op_contract.Facts(ScoreI8Arg),
@@ -63,7 +63,7 @@ fn validateScoreI8Dims(
 ) op_contract.Error!op_contract.Need(ScoreI8Arg, ScoreI8Dims) {
     // Narrowed to the served Qwen4 L263 domain verified by `tests/qsa_served_gate.zig`,
     // preserving v1 `qsa.zig:2059,2120` refusal of `ratio <= 0` (`causal_ratio == 4`).
-    if (opts.q_row_off != 0 or opts.nsh_override != 0) return error.InvalidShape;
+    if (opts.q_row_off != 0 or opts.nsh_override != 0 or opts.causal_off < 0) return error.InvalidShape;
     if (opts.causal_ratio != @as(i32, @intCast(graphs.RATIO_SERVED))) return error.InvalidShape;
     const qqf = facts.get(.q_q) orelse return error.InvalidShape;
     const qsf = facts.get(.q_s) orelse return error.InvalidShape;
@@ -148,6 +148,7 @@ pub fn encodeScoreI8(
     const v = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &facts, .{
         .q_row_off = spec.q_row_off,
         .nsh_override = spec.nsh_override,
+        .causal_off = spec.causal_off,
         .causal_ratio = spec.causal_ratio,
     });
     const pso = try cache.getOrCompileBundle(dev, SCORE_I8_BUNDLE);
@@ -198,41 +199,39 @@ pub const SelectPackedPolicy = enum {
         };
     }
 
-    pub fn tgs(self: SelectPackedPolicy) u32 {
+    pub fn config(self: SelectPackedPolicy) graphs.SelectPolicyConfig {
         return switch (self) {
-            .f16_t128_k512_d8 => 128,
-            else => 512,
+            .f16_t512_k512_d8 => graphs.SELECT_F16_T512_K512_D8,
+            .f32_t512_k512_d11 => graphs.SELECT_F32_T512_K512_D11,
+            .f32_t512_k64_d11 => graphs.SELECT_F32_T512_K64_D11,
+            .f16_t128_k512_d8 => graphs.SELECT_F16_T128_K512_D8,
+            .f16_t512_k512_d11 => graphs.SELECT_F16_T512_K512_D11,
         };
+    }
+
+    pub fn tgs(self: SelectPackedPolicy) u32 {
+        return self.config().tgs;
     }
 
     pub fn topK(self: SelectPackedPolicy) u32 {
-        return switch (self) {
-            .f32_t512_k64_d11 => 64,
-            else => 512,
-        };
+        return self.config().topk;
     }
 
     pub fn itemsThr(self: SelectPackedPolicy) u32 {
-        return switch (self) {
-            .f16_t128_k512_d8 => 32,
-            else => 16,
-        };
+        return self.config().items_thr;
     }
 
     pub fn digits(self: SelectPackedPolicy) u32 {
-        return switch (self) {
-            .f16_t512_k512_d8, .f16_t128_k512_d8 => 8,
-            .f32_t512_k512_d11, .f32_t512_k64_d11, .f16_t512_k512_d11 => 11,
-        };
+        return self.config().digits;
     }
 
     pub fn smemBytes(self: SelectPackedPolicy) u32 {
         return switch (self) {
-            .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(512, 8),
-            .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(512, 11),
-            .f32_t512_k64_d11 => comptime graphs.selectSmemBytes(512, 11),
-            .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(128, 8),
-            .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(512, 11),
+            .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D8.tgs, graphs.SELECT_F16_T512_K512_D8.digits),
+            .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K512_D11.tgs, graphs.SELECT_F32_T512_K512_D11.digits),
+            .f32_t512_k64_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K64_D11.tgs, graphs.SELECT_F32_T512_K64_D11.digits),
+            .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T128_K512_D8.tgs, graphs.SELECT_F16_T128_K512_D8.digits),
+            .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D11.tgs, graphs.SELECT_F16_T512_K512_D11.digits),
         };
     }
 
@@ -284,6 +283,7 @@ pub const SelectPackedDims = struct {
 };
 const SelectPackedOpts = struct {
     policy: SelectPackedPolicy,
+    q_offset: i32,
     ratio: u32,
 };
 
@@ -291,7 +291,7 @@ fn validateSelectPackedDims(
     facts: *const op_contract.Facts(SelectPackedArg),
     opts: SelectPackedOpts,
 ) op_contract.Error!op_contract.Need(SelectPackedArg, SelectPackedDims) {
-    if (opts.ratio != graphs.RATIO_SERVED) return error.InvalidShape;
+    if (opts.ratio != graphs.RATIO_SERVED or opts.q_offset < 0) return error.InvalidShape;
     const sf = facts.get(.scores) orelse return error.InvalidShape;
     const idf = facts.get(.ids) orelse return error.InvalidShape;
 
@@ -376,6 +376,7 @@ pub fn encodeSelectPacked(
     });
     const v = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &facts, .{
         .policy = spec.policy,
+        .q_offset = spec.q_offset,
         .ratio = spec.ratio,
     });
     const bundle = spec.policy.bundle();
@@ -423,53 +424,55 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/wi
         .pool_s = prep.makeFakeFacts(&.{4431}, .float32, 4),
         .out = prep.makeFakeFacts(&.{ 1, 17724, 4431 }, .float16, 5),
     });
-    const v_sc = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = 4 });
+    const v_sc = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = 4 });
     try std.testing.expectEqual(@as(u32, 4431), v_sc.dims.nb);
     try std.testing.expectEqual(@as(u32, 8), v_sc.dims.nsh);
 
-    // Narrowed domain refusals: causal_ratio==0 or <0 (v1 ratio > 0), nonzero nsh_override, misaligned pool_q.
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = 0 }));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = -1 }));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 4, .causal_ratio = 4 }));
+    // Narrowed domain refusals: causal_ratio==0 or <0 (v1 ratio > 0), causal_off < 0, nonzero nsh_override, misaligned pool_q.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = 0 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = -1 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = -1, .causal_ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 4, .causal_off = 0, .causal_ratio = 4 }));
 
     var bad_sc = f_sc;
     var pq_unaligned = prep.makeFakeFacts(&.{ 1, 4431, 128 }, .int8, 3);
     pq_unaligned.byte_offset = 8;
     bad_sc.set(.pool_q, pq_unaligned);
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &bad_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &bad_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = 4 }));
 
-    // A4 + B1: odd nb=4431 accepted; policy dtype mismatch, non-served ratio, nb < topK, and d8 window overflow refused.
+    // A4 + B1: odd nb=4431 accepted; policy dtype mismatch, non-served ratio, q_offset < 0, nb < topK, and d8 window overflow refused.
     const f_sel: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 17724, 4431 }, .float16, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 17724, 512 }, .int32, 2),
     });
-    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .ratio = 4 });
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f32_t512_k512_d11, .ratio = 4 }));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .ratio = 8 }));
+    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 4 });
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f32_t512_k512_d11, .q_offset = 0, .ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 8 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .q_offset = -1, .ratio = 4 }));
     // t128_d8 refuses nb=4431 > 4096 (v1 qsa.zig:2682 window).
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t128_k512_d8, .ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t128_k512_d8, .q_offset = 0, .ratio = 4 }));
     // d11 streaming (nb=9000 > 8192) accepted on d11, refused on d8.
     const f_stream: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 64, 9000 }, .float16, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 2),
     });
-    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d11, .ratio = 4 });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d8, .ratio = 4 }));
+    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d11, .q_offset = 0, .ratio = 4 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 4 }));
     // K=64 requires nb == 64 (v1 qsa.zig:2644 K = min(nb, topk)).
     const f_k64_bad: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 4, 37 }, .float32, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_bad, .{ .policy = .f32_t512_k64_d11, .ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_bad, .{ .policy = .f32_t512_k64_d11, .q_offset = 0, .ratio = 4 }));
     const f_k64_over: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 4, 128 }, .float32, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_over, .{ .policy = .f32_t512_k64_d11, .ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_over, .{ .policy = .f32_t512_k64_d11, .q_offset = 0, .ratio = 4 }));
     // nb < topK refused for K=512.
     const f_small_nb: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 4, 256 }, .float16, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 4, 512 }, .int32, 2),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_small_nb, .{ .policy = .f16_t512_k512_d8, .ratio = 4 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_small_nb, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 4 }));
 }
