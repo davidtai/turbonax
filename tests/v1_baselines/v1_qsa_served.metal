@@ -1016,7 +1016,8 @@ struct V1QsaTreeDecSoloMultiQParams {
   uint hv_st3;
 };
 
-kernel void v1_qsa_tree_dec_solo_multiq_w4_ns40(
+template <int K37_MAX_W>
+kernel void v1_qsa_tree_dec_solo_multiq_ns40_t(
     const device bfloat* qb [[buffer(0)]],
     const device bfloat* nkb [[buffer(1)]],
     const device bfloat* nvb [[buffer(2)]],
@@ -1038,8 +1039,7 @@ kernel void v1_qsa_tree_dec_solo_multiq_w4_ns40(
   constexpr int NS = 40;
   constexpr int B_CAP_TREE = 1;
   constexpr int META_LANE_STRIDE = 12;
-  constexpr int K37_MAX_W = 4;
-  constexpr uint K37_WMASK_BITS = 5u;
+  constexpr uint K37_WMASK_BITS = (K37_MAX_W <= 5) ? 5u : 8u;
   constexpr uint K37_WMASK_MASK = (1u << K37_WMASK_BITS) - 1u;
   constexpr int K37_MAX_KB = 512;
   constexpr int K37_SLICE_CAP = 640;
@@ -1105,7 +1105,7 @@ kernel void v1_qsa_tree_dec_solo_multiq_w4_ns40(
     uchar part2_mask[16];
     uchar tok_wmask[8];
   };
-  static_assert(sizeof(K37Smem) <= 16384u, "K37Smem budget exceeded");
+  static_assert(sizeof(K37Smem) <= 32768u, "K37Smem budget exceeded");
   threadgroup uint4 k37_sm_raw[(sizeof(K37Smem) + 15u) / 16u];
   threadgroup auto& sm = *(threadgroup K37Smem*)k37_sm_raw;
 
@@ -1609,3 +1609,21 @@ kernel void v1_qsa_tree_dec_solo_multiq_w4_ns40(
     }
   }
 }
+
+#define V1_QSA_TREE_SOLO_INST(W, NAME) \
+  template [[host_name(NAME)]] \
+  kernel void v1_qsa_tree_dec_solo_multiq_ns40_t<W>( \
+      const device bfloat*, const device bfloat*, const device bfloat*, \
+      const device int*, const device uint*, const device int*, \
+      const device bfloat*, const device bfloat*, \
+      device float*, device float*, constant V1QsaTreeDecSoloMultiQParams&, \
+      uint3, uint, uint, uint)
+
+V1_QSA_TREE_SOLO_INST(2, "v1_qsa_tree_dec_solo_multiq_w2_ns40");
+V1_QSA_TREE_SOLO_INST(3, "v1_qsa_tree_dec_solo_multiq_w3_ns40");
+V1_QSA_TREE_SOLO_INST(4, "v1_qsa_tree_dec_solo_multiq_w4_ns40");
+V1_QSA_TREE_SOLO_INST(5, "v1_qsa_tree_dec_solo_multiq_w5_ns40");
+V1_QSA_TREE_SOLO_INST(6, "v1_qsa_tree_dec_solo_multiq_w6_ns40");
+V1_QSA_TREE_SOLO_INST(7, "v1_qsa_tree_dec_solo_multiq_w7_ns40");
+V1_QSA_TREE_SOLO_INST(8, "v1_qsa_tree_dec_solo_multiq_w8_ns40");
+#undef V1_QSA_TREE_SOLO_INST

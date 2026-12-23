@@ -737,3 +737,230 @@ test "gpu-parity-extra qwen4: remaining model kernels (bf16_gdn_norm_gate, int8_
         std.debug.print("[turbonax gpu-parity-extra qwen4] StridedAttnGateQuant (H=3, M=5) deq_err={e:.3} PASS\n", .{max_deq_err});
     }
 }
+
+const V1_QSA_SERVED_SRC = @embedFile("v1_baselines/v1_qsa_served.metal");
+
+test "turbonax gpu-parity-extra: A1+A3+A6 QsaTreeDecodeBatch qL=2..8 ratio=4 bit-exact vs v1 MAX_W=qL + contract refuses m_chunk>8" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const HKV: usize = 2;
+    const HQ: usize = HKV * attn.bf16.QSA_GQA_SERVED; // 16
+    const D_HEAD: usize = attn.bf16.QSA_MAX_HEAD_DIM; // 256
+    const NS: u32 = attn.bf16.QSA_TREE_DECODE_NS; // 40
+    const RATIO: i32 = 4; // A6: served ratio=4
+    const P0: usize = 259; // 64 complete blocks (256) + 3 hist tail tokens
+    const KB: usize = 32;
+    const SCALE: f32 = 1.0 / 16.0;
+    const SENTINEL_I32: i32 = 0x7fff_ffff;
+    const POISON_A: u32 = 0x3F80_0001; // distinct non-zero f32 sentinel for v1
+    const POISON_B: u32 = 0xC000_0001; // distinct non-zero f32 sentinel for v2
+
+    const widths = [_]struct { w: u32, v1_fn: [:0]const u8 }{
+        .{ .w = 2, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w2_ns40" },
+        .{ .w = 3, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w3_ns40" },
+        .{ .w = 4, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w4_ns40" },
+        .{ .w = 5, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w5_ns40" },
+        .{ .w = 6, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w6_ns40" },
+        .{ .w = 7, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w7_ns40" },
+        .{ .w = 8, .v1_fn = "v1_qsa_tree_dec_solo_multiq_w8_ns40" },
+    };
+
+    for (widths) |cfg_w| {
+        try arena.reset();
+        const W: usize = cfg_w.w;
+        const W_I32: i32 = @intCast(W);
+        const NK_LEN: usize = W;
+
+        const qb = try arena.allocTensor(&.{ 1, HQ, W_I32, D_HEAD }, .bfloat16);
+        const nkb = try arena.allocTensor(&.{ 1, HKV, W_I32, D_HEAD }, .bfloat16);
+        const nvb = try arena.allocTensor(&.{ 1, HKV, W_I32, D_HEAD }, .bfloat16);
+        const blkb = try arena.allocTensor(&.{ W_I32, KB }, .int32);
+        const ancb = try arena.allocTensor(&.{W_I32}, .uint32);
+        const metab = try arena.allocTensor(&.{20}, .int32);
+        const hk0 = try arena.allocTensor(&.{ 1, HKV, P0, D_HEAD }, .bfloat16);
+        const hv0 = try arena.allocTensor(&.{ 1, HKV, P0, D_HEAD }, .bfloat16);
+        const pacc_v1 = try arena.allocTensor(&.{ HQ, W_I32, @intCast(NS), D_HEAD }, .float32);
+        const pml_v1 = try arena.allocTensor(&.{ HQ, W_I32, @intCast(NS), 2 }, .float32);
+        const pacc_v2 = try arena.allocTensor(&.{ HQ, W_I32, @intCast(NS), D_HEAD }, .float32);
+        const pml_v2 = try arena.allocTensor(&.{ HQ, W_I32, @intCast(NS), 2 }, .float32);
+
+        fillRandomBf16(qb.hostSlice(u16).?, 0xA100_0001 + W * 17, 0.5);
+        fillRandomBf16(nkb.hostSlice(u16).?, 0xA100_0002 + W * 17, 0.5);
+        fillRandomBf16(nvb.hostSlice(u16).?, 0xA100_0003 + W * 17, 0.5);
+        fillRandomBf16(hk0.hostSlice(u16).?, 0xA100_0004 + W * 17, 0.5);
+        fillRandomBf16(hv0.hostSlice(u16).?, 0xA100_0005 + W * 17, 0.5);
+
+        const bh = blkb.hostSlice(i32).?;
+        @memset(bh, SENTINEL_I32);
+        for (0..W) |w| {
+            // Mix sorted historical blocks (<64) and a new-KV block (64)
+            const n_sel: usize = 10 + (w % 4);
+            for (0..n_sel) |k| bh[w * KB + k] = @intCast((k * 5 + w) % 64);
+            // Simple insertion sort + dedup
+            const len: usize = n_sel;
+            for (1..len) |i| {
+                const key = bh[w * KB + i];
+                var j: usize = i;
+                while (j > 0 and bh[w * KB + j - 1] > key) : (j -= 1) bh[w * KB + j] = bh[w * KB + j - 1];
+                bh[w * KB + j] = key;
+            }
+            var out_i: usize = 0;
+            for (0..len) |i| {
+                if (out_i == 0 or bh[w * KB + i] != bh[w * KB + out_i - 1]) {
+                    bh[w * KB + out_i] = bh[w * KB + i];
+                    out_i += 1;
+                }
+            }
+            for (out_i..KB) |i| bh[w * KB + i] = SENTINEL_I32;
+        }
+
+        // Tree ancestor bitmasks (branching speculative tree over 0..W-1)
+        const ah = ancb.hostSlice(u32).?;
+        for (0..W) |w| {
+            var mask: u32 = (@as(u32, 1) << @intCast(w)) | 1;
+            if (w >= 2) mask |= (@as(u32, 1) << @intCast(w / 2));
+            ah[w] = mask;
+        }
+
+        const mh = metab.hostSlice(i32).?;
+        @memset(mh, 0);
+        mh[0] = RATIO;
+        mh[1] = @bitCast(SCALE);
+        mh[2] = @intCast(W);
+        mh[3] = @intCast(KB);
+        mh[4] = 1; // n_act
+        mh[5] = 0; // chunk_row0
+        mh[6] = @intCast(W);
+        mh[8 + 0] = 0; // row_off
+        mh[8 + 1] = @intCast(W); // qL
+        mh[8 + 2] = @intCast(P0); // p0
+        mh[8 + 3] = @intCast((P0 + NK_LEN) / @as(usize, @intCast(RATIO))); // nb_blk_limit
+        mh[8 + 8] = @intCast(NK_LEN); // nk_len
+        mh[8 + 9] = 1; // tree_mode = 1
+        mh[8 + 10] = @intCast(KB); // KB
+
+        @memset(pacc_v1.hostSlice(u32).?, POISON_A);
+        @memset(pml_v1.hostSlice(u32).?, POISON_A);
+        @memset(pacc_v2.hostSlice(u32).?, POISON_B);
+        @memset(pml_v2.hostSlice(u32).?, POISON_B);
+
+        const pso_v1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = cfg_w.v1_fn,
+            .msl_source = V1_QSA_SERVED_SRC,
+            .math_mode = .mlx_safe,
+        });
+        const v1_params: attn.bf16.QsaTreeDecodeBatchParams = .{
+            .q_st1 = @intCast(qb.strides[1]),
+            .q_st2 = @intCast(qb.strides[2]),
+            .q_st3 = @intCast(qb.strides[3]),
+            .nk_st1 = @intCast(nkb.strides[1]),
+            .nk_st2 = @intCast(nkb.strides[2]),
+            .nk_st3 = @intCast(nkb.strides[3]),
+            .nv_st1 = @intCast(nvb.strides[1]),
+            .nv_st2 = @intCast(nvb.strides[2]),
+            .nv_st3 = @intCast(nvb.strides[3]),
+            .hk_st1 = @intCast(hk0.strides[1]),
+            .hk_st2 = @intCast(hk0.strides[2]),
+            .hk_st3 = @intCast(hk0.strides[3]),
+            .hv_st1 = @intCast(hv0.strides[1]),
+            .hv_st2 = @intCast(hv0.strides[2]),
+            .hv_st3 = @intCast(hv0.strides[3]),
+        };
+
+        // Run v1 MAX_W=W
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_v1);
+            try enc.setTensorReadOnly(qb, 0);
+            try enc.setTensorReadOnly(nkb, 1);
+            try enc.setTensorReadOnly(nvb, 2);
+            try enc.setTensorReadOnly(blkb, 3);
+            try enc.setTensorReadOnly(ancb, 4);
+            try enc.setTensorReadOnly(metab, 5);
+            try enc.setTensorReadOnly(hk0, 6);
+            try enc.setTensorReadOnly(hv0, 7);
+            try enc.setTensor(pacc_v1, 8);
+            try enc.setTensor(pml_v1, 9);
+            try enc.setValue(attn.bf16.QsaTreeDecodeBatchParams, &v1_params, 10);
+            try enc.dispatchThreadgroups(.{ NS, @intCast(HKV), 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Run v2 composable KGDAG
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try attn.bf16.encodeQsaTreeDecodeBatch(ctx.dev, &ctx.pipelines, &enc, .{
+                .qb = qb,
+                .nkb = nkb,
+                .nvb = nvb,
+                .blkb = blkb,
+                .ancb = ancb,
+                .metab = metab,
+                .hk0 = hk0,
+                .hv0 = hv0,
+                .pacc = pacc_v2,
+                .pml = pml_v2,
+            }, .{ .hkv = @intCast(HKV), .m_chunk = cfg_w.w });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // 0-ULP bit-exact check across EVERY float of pacc and pml (catches unwritten sentinels too!)
+        const pa1 = pacc_v1.hostSlice(u32).?;
+        const pa2 = pacc_v2.hostSlice(u32).?;
+        const pm1 = pml_v1.hostSlice(u32).?;
+        const pm2 = pml_v2.hostSlice(u32).?;
+        var pa_mm: usize = 0;
+        for (pa1, pa2) |a, b| {
+            if (a != b) pa_mm += 1;
+        }
+        var pm_mm: usize = 0;
+        for (pm1, pm2) |a, b| {
+            if (a != b) pm_mm += 1;
+        }
+        std.debug.print("[A1+A3+A6 tree_decode qL={d} ratio=4] pacc_mismatches={d} pml_mismatches={d}\n", .{ cfg_w.w, pa_mm, pm_mm });
+        try std.testing.expectEqual(@as(usize, 0), pa_mm);
+        try std.testing.expectEqual(@as(usize, 0), pm_mm);
+    }
+
+    // Fail-closed contract check: m_chunk > 8 MUST be refused with error.InvalidShape!
+    {
+        try arena.reset();
+        const W_BAD: usize = 9;
+        const qb = try arena.allocTensor(&.{ 1, HQ, W_BAD, D_HEAD }, .bfloat16);
+        const nkb = try arena.allocTensor(&.{ 1, HKV, W_BAD, D_HEAD }, .bfloat16);
+        const nvb = try arena.allocTensor(&.{ 1, HKV, W_BAD, D_HEAD }, .bfloat16);
+        const blkb = try arena.allocTensor(&.{ W_BAD, KB }, .int32);
+        const ancb = try arena.allocTensor(&.{W_BAD}, .uint32);
+        const metab = try arena.allocTensor(&.{20}, .int32);
+        const hk0 = try arena.allocTensor(&.{ 1, HKV, P0, D_HEAD }, .bfloat16);
+        const hv0 = try arena.allocTensor(&.{ 1, HKV, P0, D_HEAD }, .bfloat16);
+        const pacc = try arena.allocTensor(&.{ HQ, W_BAD, @intCast(NS), D_HEAD }, .float32);
+        const pml = try arena.allocTensor(&.{ HQ, W_BAD, @intCast(NS), 2 }, .float32);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const bad_res = attn.bf16.encodeQsaTreeDecodeBatch(ctx.dev, &ctx.pipelines, &enc, .{
+            .qb = qb,
+            .nkb = nkb,
+            .nvb = nvb,
+            .blkb = blkb,
+            .ancb = ancb,
+            .metab = metab,
+            .hk0 = hk0,
+            .hv0 = hv0,
+            .pacc = pacc,
+            .pml = pml,
+        }, .{ .hkv = @intCast(HKV), .m_chunk = 9 });
+        enc.end();
+        cb.release();
+        try std.testing.expectError(error.InvalidShape, bad_res);
+    }
+}

@@ -26,11 +26,13 @@ pub const QsaTreeDecodeBatchParams = graphs.QsaTreeDecodeBatchParams;
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const MAX_STATIC_TG_SRAM_STD_BYTES: u32 = 16384;
+pub const MAX_STATIC_TG_SRAM_TREE_BYTES: u32 = 32768;
 pub const QSA_IDX_DIM: u32 = 128;
 pub const QSA_MAX_HEAD_DIM: u32 = 256;
 pub const QSA_SELECT_K: u32 = 512;
 pub const QSA_DECODE_MERGE_NS: u32 = 65;
 pub const QSA_TREE_DECODE_NS: u32 = 40;
+pub const QSA_TREE_DECODE_MAX_W: u32 = 8;
 pub const QSA_GQA_SERVED: u32 = 8;
 
 pub const GraphId = enum(u8) {
@@ -39,7 +41,13 @@ pub const GraphId = enum(u8) {
     qsa_gather_prefill_bf16,
     qsa_gather_decode_partial_bf16,
     qsa_gather_decode_merge_bf16,
+    qsa_tree_decode_batch_bf16_w2,
+    qsa_tree_decode_batch_bf16_w3,
     qsa_tree_decode_batch_bf16,
+    qsa_tree_decode_batch_bf16_w5,
+    qsa_tree_decode_batch_bf16_w6,
+    qsa_tree_decode_batch_bf16_w7,
+    qsa_tree_decode_batch_bf16_w8,
 };
 
 pub const OccupancyContract = struct {
@@ -131,10 +139,40 @@ pub fn kernelBundle(graph_id: GraphId) qs.KernelBundle {
             .msl_source = fusion_gen.qsa_gather_decode_merge_bf16_metal_msl,
             .math_mode = fusion_gen.qsa_gather_decode_merge_bf16_metal_math_mode,
         },
+        .qsa_tree_decode_batch_bf16_w2 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w2_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w2_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w2_metal_math_mode,
+        },
+        .qsa_tree_decode_batch_bf16_w3 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w3_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w3_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w3_metal_math_mode,
+        },
         .qsa_tree_decode_batch_bf16 => .{
             .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_metal_fn,
             .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_metal_msl,
             .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_metal_math_mode,
+        },
+        .qsa_tree_decode_batch_bf16_w5 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w5_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w5_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w5_metal_math_mode,
+        },
+        .qsa_tree_decode_batch_bf16_w6 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w6_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w6_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w6_metal_math_mode,
+        },
+        .qsa_tree_decode_batch_bf16_w7 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w7_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w7_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w7_metal_math_mode,
+        },
+        .qsa_tree_decode_batch_bf16_w8 => .{
+            .fn_name_z = fusion_gen.qsa_tree_decode_batch_bf16_w8_metal_fn,
+            .msl_source = fusion_gen.qsa_tree_decode_batch_bf16_w8_metal_msl,
+            .math_mode = fusion_gen.qsa_tree_decode_batch_bf16_w8_metal_math_mode,
         },
     };
 }
@@ -892,14 +930,29 @@ pub const QsaTreeDecodeBatchArg = enum(u8) {
 
 pub const QsaTreeDecodeBatchDims = struct {
     hkv: u32,
+    graph_id: GraphId,
     params: QsaTreeDecodeBatchParams,
 };
+
+fn treeDecodeGraphForWidth(m_chunk: u32) op_contract.Error!GraphId {
+    return switch (m_chunk) {
+        1, 2 => .qsa_tree_decode_batch_bf16_w2,
+        3 => .qsa_tree_decode_batch_bf16_w3,
+        4 => .qsa_tree_decode_batch_bf16,
+        5 => .qsa_tree_decode_batch_bf16_w5,
+        6 => .qsa_tree_decode_batch_bf16_w6,
+        7 => .qsa_tree_decode_batch_bf16_w7,
+        8 => .qsa_tree_decode_batch_bf16_w8,
+        else => error.InvalidShape,
+    };
+}
 
 fn qsaTreeDecodeBatchDims(
     facts: *const op_contract.Facts(QsaTreeDecodeBatchArg),
     opts: QsaTreeDecodeBatchOptions,
 ) op_contract.Error!op_contract.Need(QsaTreeDecodeBatchArg, QsaTreeDecodeBatchDims) {
-    if (opts.hkv == 0 or opts.m_chunk == 0) return error.InvalidShape;
+    if (opts.hkv == 0 or opts.m_chunk == 0 or opts.m_chunk > QSA_TREE_DECODE_MAX_W) return error.InvalidShape;
+    const graph_id = try treeDecodeGraphForWidth(opts.m_chunk);
     const qf = facts.get(.qb) orelse return error.InvalidShape;
     const nkf = facts.get(.nkb) orelse return error.InvalidShape;
     const nvf = facts.get(.nvb) orelse return error.InvalidShape;
@@ -920,6 +973,7 @@ fn qsaTreeDecodeBatchDims(
     return .{
         .dims = .{
             .hkv = opts.hkv,
+            .graph_id = graph_id,
             .params = .{
                 .q_st1 = qs_st[0],
                 .q_st2 = qs_st[1],
@@ -982,7 +1036,15 @@ pub const QSA_TREE_DECODE_BATCH_CONTRACT: op_contract.OpContract(
         .pacc = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .pml = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_tree_decode_batch_bf16_metal_fn} }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.qsa_tree_decode_batch_bf16_w2_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_w3_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_w5_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_w6_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_w7_metal_fn,
+        fusion_gen.qsa_tree_decode_batch_bf16_w8_metal_fn,
+    } }),
     .dims = qsaTreeDecodeBatchDims,
 };
 
@@ -1006,10 +1068,10 @@ pub fn encodeQsaTreeDecodeBatch(
         .pml = bufs.pml.facts(),
     });
     const v = try op_contract.validate(&QSA_TREE_DECODE_BATCH_CONTRACT, .metal, &facts, opts);
-    const compiled = try compileAndValidatePipeline(dev, cache, .qsa_tree_decode_batch_bf16, false, .{
+    const compiled = try compileAndValidatePipeline(dev, cache, v.dims.graph_id, false, .{
         .required_tg_threads = 8 * SIMD_WIDTH,
         .required_simdgroups = 8,
-        .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_STD_BYTES,
+        .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_TREE_BYTES,
     });
     const grid = [3]u32{ QSA_TREE_DECODE_NS, v.dims.hkv, 1 };
     const tg = [3]u32{ 8 * SIMD_WIDTH, 1, 1 };
@@ -1028,7 +1090,7 @@ pub fn encodeQsaTreeDecodeBatch(
     try enc.setTensor(bufs.pml, comptime bufSlot(root, "pml"));
     try enc.setValue(QsaTreeDecodeBatchParams, &v.dims.params, comptime paramsSlot(root));
     try enc.launchThreadgroups(ticket, grid, tg);
-    return .{ .graph_id = .qsa_tree_decode_batch_bf16, .grid = grid, .tg = tg, .metrics = compiled.metrics };
+    return .{ .graph_id = v.dims.graph_id, .grid = grid, .tg = tg, .metrics = compiled.metrics };
 }
 
 comptime {

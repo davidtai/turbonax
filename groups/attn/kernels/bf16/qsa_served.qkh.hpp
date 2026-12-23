@@ -434,10 +434,48 @@ struct SparseDecodeMergeBf16Store {
 
 // ── 5. Hooks for `SparseTreeDecSoloMultiQCore` ──────────────────────────────────
 
-struct SparseTreeDecSoloMultiQLoader {
-    QS_STATIC_CONSTEXPR int kGqa = 8;
-    QS_STATIC_CONSTEXPR int kNs = 40;
-    QS_STATIC_CONSTEXPR int kMaxW = 4;
+#define QS_DEFINE_TREE_DEC_LOADER(NAME, MAX_W_VAL) \
+struct NAME { \
+    QS_STATIC_CONSTEXPR int kGqa = 8; \
+    QS_STATIC_CONSTEXPR int kNs = 40; \
+    QS_STATIC_CONSTEXPR int kMaxW = MAX_W_VAL; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { \
+        return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE int load_meta(QS_CONST_REF(Bindings) b, int idx) { \
+        return SparseTreeDecSoloMultiQLoaderBase::load_meta(b, idx); \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE int load_blk(QS_CONST_REF(Bindings) b, long idx) { \
+        return SparseTreeDecSoloMultiQLoaderBase::load_blk(b, idx); \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE uint load_anc(QS_CONST_REF(Bindings) b, int idx) { \
+        return SparseTreeDecSoloMultiQLoaderBase::load_anc(b, idx); \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE void load_q_vec8( \
+        QS_CONST_REF(Bindings) b, long q_base_w, long q_st3, bool q_vec, ushort lane, thread float (&qf)[8]) { \
+        SparseTreeDecSoloMultiQLoaderBase::load_q_vec8(b, q_base_w, q_st3, q_vec, lane, qf); \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE void load_kv_token( \
+        QS_CONST_REF(Bindings) b, int pos_load, int p0, \
+        long hk_base, long hk_st2, long hk_st3, bool hk_vec, \
+        long hv_base, long hv_st2, long hv_st3, bool hv_vec, \
+        long nk_base, long nk_st2, long nk_st3, bool nk_vec, \
+        long nv_base, long nv_st2, long nv_st3, bool nv_vec, \
+        ushort lane, threadgroup uint4& k_dst, threadgroup uint4& v_dst) { \
+        SparseTreeDecSoloMultiQLoaderBase::load_kv_token( \
+            b, pos_load, p0, hk_base, hk_st2, hk_st3, hk_vec, \
+            hv_base, hv_st2, hv_st3, hv_vec, nk_base, nk_st2, nk_st3, nk_vec, \
+            nv_base, nv_st2, nv_st3, nv_vec, lane, k_dst, v_dst); \
+    } \
+}
+
+struct SparseTreeDecSoloMultiQLoaderBase {
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -549,6 +587,25 @@ struct SparseTreeDecSoloMultiQLoader {
     }
 #endif
 };
+
+#if defined(__METAL_VERSION__)
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW2, 2);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW3, 3);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoader, 4);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW5, 5);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW6, 6);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW7, 7);
+QS_DEFINE_TREE_DEC_LOADER(SparseTreeDecSoloMultiQLoaderW8, 8);
+#else
+struct SparseTreeDecSoloMultiQLoaderW2 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 2; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoaderW3 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 3; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoader { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 4; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoaderW5 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 5; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoaderW6 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 6; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoaderW7 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 7; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+struct SparseTreeDecSoloMultiQLoaderW8 { QS_STATIC_CONSTEXPR int kGqa = 8; QS_STATIC_CONSTEXPR int kNs = 40; QS_STATIC_CONSTEXPR int kMaxW = 8; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return SparseTreeDecSoloMultiQLoaderBase::apply(ctx); } };
+#endif
+#undef QS_DEFINE_TREE_DEC_LOADER
 
 struct SparseTreeDecSoloMultiQStore {
     template <typename CtxT>

@@ -36,10 +36,10 @@ pub const oracles = struct {
     pub const lane_attn_f64 = @import("oracles/lane_attn_f64.zig");
 };
 
-test "turbonax v2: root exports all 57 generated Metal 4.0 DAG shaders across all 4 kernel groups" {
+test "turbonax v2: root exports all 63 generated Metal 4.0 DAG shaders across all 4 kernel groups" {
     try std.testing.expectEqual(@as(usize, 14), nax_bf16.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 21), nax_int8.graphs.GRAPHS.len);
-    try std.testing.expectEqual(@as(usize, 9), attn.graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 15), attn.graphs.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 13), qwen4.graphs.GRAPHS.len);
 
     // Spot-check generated MSL bundles from every group and verify zero MLX references.

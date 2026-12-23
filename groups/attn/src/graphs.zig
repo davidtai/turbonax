@@ -593,6 +593,8 @@ pub const graph_qsa_gather_decode_merge_bf16: tree.Graph = makeMapGraphConvert(
     &node_qsa_decode_merge_store,
 );
 
+pub const node_qsa_tree_dec_solo_loader_w2: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w2", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW2", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w2"));
+pub const node_qsa_tree_dec_solo_loader_w3: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w3", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW3", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w3"));
 pub const node_qsa_tree_dec_solo_loader: tree.KernelNode = makeLoaderNode(
     "qsa_tree_dec_solo_multiq_loader",
     VT_BF16,
@@ -602,6 +604,10 @@ pub const node_qsa_tree_dec_solo_loader: tree.KernelNode = makeLoaderNode(
     "attn/bf16/qsa_served.qkh.hpp",
     makeRefFn("qsa_tree_dec_solo_multiq_loader"),
 );
+pub const node_qsa_tree_dec_solo_loader_w5: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w5", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW5", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w5"));
+pub const node_qsa_tree_dec_solo_loader_w6: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w6", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW6", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w6"));
+pub const node_qsa_tree_dec_solo_loader_w7: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w7", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW7", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w7"));
+pub const node_qsa_tree_dec_solo_loader_w8: tree.KernelNode = makeLoaderNode("qsa_tree_dec_solo_multiq_loader_w8", VT_BF16, "qb", .tile, "SparseTreeDecSoloMultiQLoaderW8", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_loader_w8"));
 
 pub const node_qsa_tree_dec_solo_store: tree.KernelNode = makeStoreNode(
     "qsa_tree_dec_solo_multiq_store",
@@ -639,6 +645,8 @@ const QSA_TREE_DECODE_BATCH_OPERANDS = [_]c.OperandDecl{
     .{ .name = "hv_st3", .spec = .scalar_u32, .required = true },
 };
 
+pub const graph_qsa_tree_decode_batch_bf16_w2: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w2", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 11024, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w2"), &node_qsa_tree_dec_solo_loader_w2, &node_qsa_tree_dec_solo_store);
+pub const graph_qsa_tree_decode_batch_bf16_w3: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w3", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 11136, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w3"), &node_qsa_tree_dec_solo_loader_w3, &node_qsa_tree_dec_solo_store);
 pub const graph_qsa_tree_decode_batch_bf16: tree.Graph = makeMapGraph(
     "qsa_tree_decode_batch_bf16",
     VT_BF16,
@@ -652,6 +660,10 @@ pub const graph_qsa_tree_decode_batch_bf16: tree.Graph = makeMapGraph(
     &node_qsa_tree_dec_solo_loader,
     &node_qsa_tree_dec_solo_store,
 );
+pub const graph_qsa_tree_decode_batch_bf16_w5: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w5", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 13408, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w5"), &node_qsa_tree_dec_solo_loader_w5, &node_qsa_tree_dec_solo_store);
+pub const graph_qsa_tree_decode_batch_bf16_w6: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w6", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 15552, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w6"), &node_qsa_tree_dec_solo_loader_w6, &node_qsa_tree_dec_solo_store);
+pub const graph_qsa_tree_decode_batch_bf16_w7: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w7", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 17712, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w7"), &node_qsa_tree_dec_solo_loader_w7, &node_qsa_tree_dec_solo_store);
+pub const graph_qsa_tree_decode_batch_bf16_w8: tree.Graph = makeMapGraph("qsa_tree_decode_batch_bf16_w8", VT_BF16, VT_F32, &QSA_TREE_DECODE_BATCH_OPERANDS, ROOT_CONSTRAINTS_12, 19872, "SparseTreeDecSoloMultiQCore", "attn/bf16/qsa_served.qkh.hpp", makeRefFn("qsa_tree_dec_solo_multiq_core_w8"), &node_qsa_tree_dec_solo_loader_w8, &node_qsa_tree_dec_solo_store);
 
 // ── 3. Single-Launch Pooled GroupKvPool QSA Decode Scorer (`QSA_KERNEL == 43`) ──
 
@@ -764,7 +776,13 @@ pub const BF16_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_gather_prefill_bf16, .precision = .bf16 },
     .{ .graph = graph_qsa_gather_decode_partial_bf16, .precision = .bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_gather_decode_merge_bf16, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w2, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w3, .precision = .bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_tree_decode_batch_bf16, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w5, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w6, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w7, .precision = .bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_decode_batch_bf16_w8, .precision = .bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_score_decode_pooled_bf16, .precision = .bf16, .math_mode = "mlx_safe" },
 };
 
