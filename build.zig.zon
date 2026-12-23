@@ -28,8 +28,8 @@
         // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
         // (exact commit matching the served Qwen4 dispatch recording).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/2c01884518b89fcf604763cda6daa4dd03b4d7b4.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM-ZoxQGdt8KN2vM6P0Gt_EPh93ynBiy6t6pRDs__",
         },
     },
 }

@@ -28,6 +28,7 @@ const qsa = @import("turbonax_qsa");
 const qsa_gate = @import("qsa_served_gate.zig");
 const gdn_gate = @import("gpu_gdn_gate.zig");
 const router_sort_gate = @import("gpu_router_sort_gate.zig");
+const prefill_rs_gate = @import("gpu_prefill_router_sort_gate.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -954,9 +955,10 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 15), covered_qsa_rows);
     try gdn_gate.runGdnHostContractTests();
     try router_sort_gate.runRouterSortHostContractTests();
+    try prefill_rs_gate.runPrefillRouterSortHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 12,
     );
 }
 
@@ -2536,12 +2538,14 @@ test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + gu
     try runPerRowVerification(false);
     try gdn_gate.runGdnPerRowVerification(false);
     try router_sort_gate.runRouterSortPerRowVerification(false);
+    try prefill_rs_gate.runPrefillRouterSortPerRowVerification(false);
 }
 
 test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" {
     try runPerRowVerification(true);
     try gdn_gate.runGdnPerRowVerification(true);
     try router_sort_gate.runRouterSortPerRowVerification(true);
+    try prefill_rs_gate.runPrefillRouterSortPerRowVerification(true);
 }
 
 test "gpu-gdn-parity: served-dispatch PR6 GDN 12-row bit-exact (distinct sentinels + guard) + f64 oracle + GPU mutants" {
@@ -2558,4 +2562,12 @@ test "gpu-router-sort-parity: served-dispatch PR7 decode router/sort 3-row bit-e
 
 test "gpu-router-sort-abba: served-dispatch PR7 decode router/sort 3-row bit-exact + paired A/B/B/A" {
     try router_sort_gate.runRouterSortPerRowVerification(true);
+}
+
+test "gpu-prefill-router-sort-parity: served-dispatch PR8 prefill router/sort 12-row bit-exact + CPU oracles + GPU mutants" {
+    try prefill_rs_gate.runPrefillRouterSortPerRowVerification(false);
+}
+
+test "gpu-prefill-router-sort-abba: served-dispatch PR8 prefill router/sort 12-row bit-exact + paired A/B/B/A" {
+    try prefill_rs_gate.runPrefillRouterSortPerRowVerification(true);
 }
