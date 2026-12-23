@@ -7,19 +7,21 @@
 //     verbatim v1 so the AGX backend unrolls and promotes `acc[BM]` without mid-end LICM hoisting
 //     `BM - 1` 64-bit row pointers across the K loop.
 // Exact 0-ULP equivalence with verbatim `src/w8a8/hint8_gemv.metal`:
-//   - `Tile::PAIR == true`  (`BM=1`): matches `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`,
-//     2-block lookahead `w4_c0/w4_c1` prefetching `w4_n0/w4_n1`).
-//   - `Tile::PAIR == false` (`BM in {2..12}`): matches `tnx_hint8_gemv_blk_nsg4`
-//     (`GEMV_NSG=4`, default `GEMV_RPT=1, GEMV_PAIR=0, GEMV_SMEM_X=0`).
+//   - `Tile::RPT == 2, Tile::PAIR == false` (`BM in {1..6}`): matches `tnx_hint8_gemv_blk_fast1`
+//     (`GEMV_NSG=4, GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=16`, scalar SSA accumulators = 0 allocas).
+//   - `Tile::RPT == 1, Tile::PAIR == true`  (`BM=1`): matches `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`,
+//     2-block lookahead `w4_c0/w4_c1` prefetching `w4_n0/w4_n1`, `BN=8`).
+//   - `Tile::RPT == 1, Tile::PAIR == false` (`BM in {2..12}`): matches `tnx_hint8_gemv_blk_nsg4`
+//     (`GEMV_NSG=4, GEMV_RPT=1, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=8`).
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::act_t`    (`Bf16DenseActLoader`): loads 16 bf16 activations -> 4x float4
 //   - `Binding::weight_t` (`Int8TileWeightLoader`): loads 16 int8 weights (uint4) + per-block scale
 //   - `Binding::k_fold_t` (`W8a16B256fScaleFold`): folds block dot product with block scale (`fma`)
-//   - `Binding::store_t`  (`NaxStoreBf16`): stores `bfloat(acc[m])` to `y_out[m, n]`
+//   - `Binding::store_t`  (`NaxStoreBf16` or `NaxStoreF32`): stores `bfloat(acc[m])` or `acc[m]` to `y_out[m, n]`
 //
-// Grid: `(ceil(N / BN), 1, 1)`, Threadgroup: `(32, NSG, 1)` where `BN = NSG * (32 / (FG / 16))`
-// (`NSG = 4, FG = 256 -> LPR = 16, ROWS_SG = 2, BN = 8, 128 threads/TG`).
+// Grid: `(ceil(N / BN), 1, 1)`, Threadgroup: `(32, NSG, 1)` where `BN = NSG * (32 / (FG / 16)) * RPT`
+// (`NSG = 4, FG = 256 -> LPR = 16, BASE_ROWS_SG = 2, RPT = 1 -> BN = 8; RPT = 2 -> BN = 16`).
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
 #ifndef QS_NAX_INT8_GEMV_CORE_QKH_HPP
@@ -162,6 +164,28 @@ struct NaxStoreBf16 {
 #endif
 };
 
+struct NaxStoreF32 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y_out[ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_gemv_elem(
+        QS_CONST_REF(Bindings) b,
+        int m,
+        int n_row,
+        int N,
+        float val
+    ) {
+        reinterpret_cast<device float*>(b.qs__op_y_out)[(size_t)m * (size_t)N + (size_t)n_row] =
+            val;
+    }
+#endif
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -198,19 +222,23 @@ struct NaxInt8GemvCore {
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 FG = T::FG;
         constexpr qs_u32 NSG = T::NSG;
+        constexpr qs_u32 RPT = T::RPT;
         constexpr bool PAIR = T::PAIR;
         constexpr qs_u32 LPR = FG / 16u;
-        constexpr qs_u32 ROWS_SG = 32u / LPR;
+        constexpr qs_u32 BASE_ROWS_SG = 32u / LPR;
+        constexpr qs_u32 ROWS_SG = BASE_ROWS_SG * RPT;
         constexpr qs_u32 BN = NSG * ROWS_SG;
 
         QS_STATIC_ASSERT(NSG == 4u, "NaxInt8GemvCore requires NSG == 4");
+        QS_STATIC_ASSERT(RPT == 1u || RPT == 2u, "NaxInt8GemvCore requires RPT in {1, 2}");
         QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
-        QS_STATIC_ASSERT(!PAIR || BM == 1u, "NaxInt8GemvCore PAIR path requires BM == 1");
+        QS_STATIC_ASSERT(!PAIR || (BM == 1u && RPT == 1u), "NaxInt8GemvCore PAIR path requires BM == 1 and RPT == 1");
+        QS_STATIC_ASSERT(RPT == 1u || BM <= 6u, "NaxInt8GemvCore RPT == 2 path requires BM in 1..6");
         QS_STATIC_ASSERT(FG == 256u, "NaxInt8GemvCore requires FG == 256");
         QS_STATIC_ASSERT(WeightLoader::k_quantum == FG,
                          "NaxInt8GemvCore requires WeightLoader::k_quantum == FG");
         QS_STATIC_ASSERT(T::BN == BN,
-                         "NaxInt8GemvCore requires Tile::BN == NSG * (32 / (FG / 16))");
+                         "NaxInt8GemvCore requires Tile::BN == NSG * (32 / (FG / 16)) * RPT");
 
         const int N = (int)p.qs__op_n_dim;
         const int K = (int)p.qs__op_k_dim;
@@ -219,10 +247,147 @@ struct NaxInt8GemvCore {
         const int row_in_sg = (int)(lane / LPR);
         const int lk = (int)(lane & (LPR - 1u));
         const int n_tg = (int)QS_BLOCK_IDX_X() * (int)BN;
+        const int nb = K / (int)FG;
+
+        if constexpr (RPT == 2u) {
+            // Exact `tnx_hint8_gemv_blk_fast1` (`GEMV_NSG=4, GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`).
+            // Scalar SSA accumulators for BM in 1..6 (strictly 0 private stack allocas in Metal 4.0 AIR).
+            const int n_row0 = n_tg + (int)sgi * (int)ROWS_SG + row_in_sg;
+            const int n_row1 = n_row0 + (int)BASE_ROWS_SG;
+            const bool live_n0 = (n_row0 < N);
+            const bool live_n1 = (n_row1 < N);
+            const int n_safe0 = metal::min(n_row0, N - 1);
+            const int n_safe1 = metal::min(n_row1, N - 1);
+
+            float r0_0 = 0.0f, r0_1 = 0.0f, r0_2 = 0.0f, r0_3 = 0.0f, r0_4 = 0.0f, r0_5 = 0.0f;
+            float r1_0 = 0.0f, r1_1 = 0.0f, r1_2 = 0.0f, r1_3 = 0.0f, r1_4 = 0.0f, r1_5 = 0.0f;
+
+            auto accum_row_m = [&](const device bfloat* x_base, int m_idx, float4 w0, float4 w1, float4 w2, float4 w3, float ws, thread float& acc_m) __attribute__((always_inline)) {
+                float4 x0_f, x1_f, x2_f, x3_f;
+                ActLoader::load_x_block16_from_base(x_base, m_idx, K, x0_f, x1_f, x2_f, x3_f);
+                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                acc_m = KFold::fold_gemv(acc_m, d, ws);
+            };
+
+            auto accum_row_all = [&](const device bfloat* x_base, uint4 w4, float ws,
+                                     thread float& a0, thread float& a1, thread float& a2,
+                                     thread float& a3, thread float& a4, thread float& a5) __attribute__((always_inline)) {
+                const float4 w0 = float4(as_type<char4>(w4.x));
+                const float4 w1 = float4(as_type<char4>(w4.y));
+                const float4 w2 = float4(as_type<char4>(w4.z));
+                const float4 w3 = float4(as_type<char4>(w4.w));
+                accum_row_m(x_base, 0, w0, w1, w2, w3, ws, a0);
+                if constexpr (BM >= 2u) accum_row_m(x_base, 1, w0, w1, w2, w3, ws, a1);
+                if constexpr (BM >= 3u) accum_row_m(x_base, 2, w0, w1, w2, w3, ws, a2);
+                if constexpr (BM >= 4u) accum_row_m(x_base, 3, w0, w1, w2, w3, ws, a3);
+                if constexpr (BM >= 5u) accum_row_m(x_base, 4, w0, w1, w2, w3, ws, a4);
+                if constexpr (BM >= 6u) accum_row_m(x_base, 5, w0, w1, w2, w3, ws, a5);
+            };
+
+            if (nb > 0) {
+                const int k_init = lk * 16;
+                uint4 w4_cur0 = WeightLoader::load_gemv_16(b, n_safe0, k_init, K);
+                uint4 w4_cur1 = WeightLoader::load_gemv_16(b, n_safe1, k_init, K);
+                float ws_cur0 = WeightLoader::load_gemv_scale(b, n_safe0, 0, N);
+                float ws_cur1 = WeightLoader::load_gemv_scale(b, n_safe1, 0, N);
+
+                for (int blk = 0; blk < nb; ++blk) {
+                    uint4 w4_nxt0 = uint4(0u);
+                    uint4 w4_nxt1 = uint4(0u);
+                    float ws_nxt0 = 0.0f;
+                    float ws_nxt1 = 0.0f;
+                    if (blk + 1 < nb) {
+                        const int k_nxt = (blk + 1) * (int)FG + lk * 16;
+                        w4_nxt0 = WeightLoader::load_gemv_16(b, n_safe0, k_nxt, K);
+                        w4_nxt1 = WeightLoader::load_gemv_16(b, n_safe1, k_nxt, K);
+                        ws_nxt0 = WeightLoader::load_gemv_scale(b, n_safe0, blk + 1, N);
+                        ws_nxt1 = WeightLoader::load_gemv_scale(b, n_safe1, blk + 1, N);
+                    }
+                    const int k = blk * (int)FG + lk * 16;
+                    if constexpr (BM == 1u) {
+                        float4 x0_f, x1_f, x2_f, x3_f;
+                        ActLoader::load_x_block16(b, 0, k, K, x0_f, x1_f, x2_f, x3_f);
+                        {
+                            const float4 w0 = float4(as_type<char4>(w4_cur0.x));
+                            const float4 w1 = float4(as_type<char4>(w4_cur0.y));
+                            const float4 w2 = float4(as_type<char4>(w4_cur0.z));
+                            const float4 w3 = float4(as_type<char4>(w4_cur0.w));
+                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                            r0_0 = KFold::fold_gemv(r0_0, d, ws_cur0);
+                        }
+                        {
+                            const float4 w0 = float4(as_type<char4>(w4_cur1.x));
+                            const float4 w1 = float4(as_type<char4>(w4_cur1.y));
+                            const float4 w2 = float4(as_type<char4>(w4_cur1.z));
+                            const float4 w3 = float4(as_type<char4>(w4_cur1.w));
+                            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                            r1_0 = KFold::fold_gemv(r1_0, d, ws_cur1);
+                        }
+                    } else {
+                        const device bfloat* x_base = ActLoader::x_base_at_k(b, k);
+                        accum_row_all(x_base, w4_cur0, ws_cur0, r0_0, r0_1, r0_2, r0_3, r0_4, r0_5);
+                        accum_row_all(x_base, w4_cur1, ws_cur1, r1_0, r1_1, r1_2, r1_3, r1_4, r1_5);
+                    }
+                    w4_cur0 = w4_nxt0;
+                    w4_cur1 = w4_nxt1;
+                    ws_cur0 = ws_nxt0;
+                    ws_cur1 = ws_nxt1;
+                }
+            }
+
+#pragma clang loop unroll(full)
+            for (ushort off = 1u; off < (ushort)LPR; off <<= 1u) {
+                r0_0 += metal::simd_shuffle_xor(r0_0, off);
+                r1_0 += metal::simd_shuffle_xor(r1_0, off);
+                if constexpr (BM >= 2u) {
+                    r0_1 += metal::simd_shuffle_xor(r0_1, off);
+                    r1_1 += metal::simd_shuffle_xor(r1_1, off);
+                }
+                if constexpr (BM >= 3u) {
+                    r0_2 += metal::simd_shuffle_xor(r0_2, off);
+                    r1_2 += metal::simd_shuffle_xor(r1_2, off);
+                }
+                if constexpr (BM >= 4u) {
+                    r0_3 += metal::simd_shuffle_xor(r0_3, off);
+                    r1_3 += metal::simd_shuffle_xor(r1_3, off);
+                }
+                if constexpr (BM >= 5u) {
+                    r0_4 += metal::simd_shuffle_xor(r0_4, off);
+                    r1_4 += metal::simd_shuffle_xor(r1_4, off);
+                }
+                if constexpr (BM >= 6u) {
+                    r0_5 += metal::simd_shuffle_xor(r0_5, off);
+                    r1_5 += metal::simd_shuffle_xor(r1_5, off);
+                }
+            }
+
+            if (lk == 0) {
+                if (live_n0) {
+                    Store::store_gemv_elem(b, 0, n_row0, N, r0_0);
+                    if constexpr (BM >= 2u) Store::store_gemv_elem(b, 1, n_row0, N, r0_1);
+                    if constexpr (BM >= 3u) Store::store_gemv_elem(b, 2, n_row0, N, r0_2);
+                    if constexpr (BM >= 4u) Store::store_gemv_elem(b, 3, n_row0, N, r0_3);
+                    if constexpr (BM >= 5u) Store::store_gemv_elem(b, 4, n_row0, N, r0_4);
+                    if constexpr (BM >= 6u) Store::store_gemv_elem(b, 5, n_row0, N, r0_5);
+                }
+                if (live_n1) {
+                    Store::store_gemv_elem(b, 0, n_row1, N, r1_0);
+                    if constexpr (BM >= 2u) Store::store_gemv_elem(b, 1, n_row1, N, r1_1);
+                    if constexpr (BM >= 3u) Store::store_gemv_elem(b, 2, n_row1, N, r1_2);
+                    if constexpr (BM >= 4u) Store::store_gemv_elem(b, 3, n_row1, N, r1_3);
+                    if constexpr (BM >= 5u) Store::store_gemv_elem(b, 4, n_row1, N, r1_4);
+                    if constexpr (BM >= 6u) Store::store_gemv_elem(b, 5, n_row1, N, r1_5);
+                }
+            }
+            return;
+        }
+
         const int n_row = n_tg + (int)sgi * (int)ROWS_SG + row_in_sg;
         const bool live_n = (n_row < N);
         const int n_safe = metal::min(n_row, N - 1);
-        const int nb = K / (int)FG;
 
         // Scalar SSA accumulators (strictly zero private stack allocas in Metal 4.0 AIR).
         float a0 = 0.0f;

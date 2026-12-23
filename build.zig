@@ -13,6 +13,7 @@ const std = @import("std");
 
 const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_gemm_core.qkh.hpp",
     "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_sum_topk_shared_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp",
@@ -92,6 +93,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const nax_bf16_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/nax_bf16/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
     const qsa_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qsa/src/graphs.zig"),
         .target = host_target,
@@ -132,6 +139,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
                 .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },
+                .{ .name = "nax_bf16_graphs", .module = nax_bf16_host_graphs },
                 .{ .name = "qsa_graphs", .module = qsa_host_graphs },
                 .{ .name = "gdn_graphs", .module = gdn_host_graphs },
                 .{ .name = "hc_graphs", .module = hc_host_graphs },
@@ -157,6 +165,16 @@ pub fn build(b: *std.Build) void {
 
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
+        .root_source_file = b.path("groups/nax_bf16/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -216,6 +234,15 @@ pub fn build(b: *std.Build) void {
     const run_nax_int8_unit = b.addRunArtifact(nax_int8_unit_test);
     v2_step.dependOn(&run_nax_int8_unit.step);
     step.dependOn(&run_nax_int8_unit.step);
+
+    const nax_bf16_unit_test = b.addTest(.{
+        .name = "turbonax-nax-bf16-test",
+        .root_module = nax_bf16_mod,
+        .filters = v2_filters,
+    });
+    const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
+    v2_step.dependOn(&run_nax_bf16_unit.step);
+    step.dependOn(&run_nax_bf16_unit.step);
 
     const qsa_unit_test = b.addTest(.{
         .name = "turbonax-qsa-test",
@@ -543,6 +570,51 @@ pub fn build(b: *std.Build) void {
     const run_dense_int8_gpu = b.addRunArtifact(dense_int8_gpu_abba_test);
     run_dense_int8_gpu.has_side_effects = true;
     gpu_dense_int8_gate_step.dependOn(&run_dense_int8_gpu.step);
+
+    const bf16_lmhead_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_lmhead_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    bf16_lmhead_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_gemv.metal"),
+    });
+    bf16_lmhead_gate_mod.addAnonymousImport("v1_gemm_metal", .{
+        .root_source_file = b.path("src/kernels/gemm.metal"),
+    });
+    bf16_lmhead_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("src/mpp.metal"),
+    });
+
+    const bf16_lmhead_parity_test = b.addTest(.{
+        .name = "turbonax-bf16-lmhead-parity",
+        .root_module = bf16_lmhead_gate_mod,
+        .filters = &.{"gpu-bf16-lmhead-parity:"},
+    });
+    const bf16_lmhead_abba_test = b.addTest(.{
+        .name = "turbonax-bf16-lmhead-gate",
+        .root_module = bf16_lmhead_gate_mod,
+        .filters = &.{"gpu-bf16-lmhead-abba:"},
+    });
+    const gpu_bf16_lmhead_compile_step = b.step("gpu-bf16-lmhead-compile", "Compile BF16 dense NT + LM-head GEMV GPU parity and A/B/B/A gate");
+    gpu_bf16_lmhead_compile_step.dependOn(&bf16_lmhead_parity_test.step);
+    gpu_bf16_lmhead_compile_step.dependOn(&bf16_lmhead_abba_test.step);
+
+    const gpu_bf16_lmhead_parity_step = b.step("gpu-bf16-lmhead-parity", "Run BF16 dense NT + 13-row LM-head GEMV GPU 0-ULP parity + f64 oracles + GPU mutants");
+    const run_bf16_lmhead_parity = b.addRunArtifact(bf16_lmhead_parity_test);
+    run_bf16_lmhead_parity.has_side_effects = true;
+    gpu_bf16_lmhead_parity_step.dependOn(&run_bf16_lmhead_parity.step);
+
+    const gpu_bf16_lmhead_gate_step = b.step("gpu-bf16-lmhead-gate", "Run BF16 dense NT + 13-row LM-head GEMV GPU gate (0-ULP + >=60ms warmup A/B/B/A + f64 oracles + GPU mutants)");
+    const run_bf16_lmhead_gpu = b.addRunArtifact(bf16_lmhead_abba_test);
+    run_bf16_lmhead_gpu.has_side_effects = true;
+    gpu_bf16_lmhead_gate_step.dependOn(&run_bf16_lmhead_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

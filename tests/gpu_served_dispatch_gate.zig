@@ -861,7 +861,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
                 covered_gemv_rows += 1;
                 try std.testing.expect(g.bm >= 1 and g.bm <= table.MAX_COMPILED_BM);
                 try std.testing.expectEqualStrings("bfloat16", g.xt);
-                try std.testing.expectEqualStrings("bfloat16", g.ty);
+                try std.testing.expect(std.mem.eql(u8, g.ty, "bfloat16") or std.mem.eql(u8, g.ty, "float32"));
             }
         } else if (row.family == .moe_swiglu_rot) {
             swrot_rows += 1;
@@ -944,7 +944,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 791), total_rows);
     try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
     try std.testing.expectEqual(@as(usize, 25), gemv_rows);
-    try std.testing.expectEqual(@as(usize, 12), covered_gemv_rows);
+    try std.testing.expectEqual(@as(usize, 25), covered_gemv_rows);
     try std.testing.expectEqual(@as(usize, 2), swrot_rows);
     try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
     try std.testing.expectEqual(@as(usize, 4), sum_topk_rows);
@@ -1131,12 +1131,8 @@ test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and r
                     try std.testing.expectEqual(sh.k_dim, v.dims.k);
                     covered_shapes += 1;
                 } else {
-                    const expected_err = if (xt_dt != .bfloat16 or ty_dt != .bfloat16)
-                        error.InvalidDType
-                    else
-                        error.InvalidShape;
                     try std.testing.expectError(
-                        expected_err,
+                        error.InvalidShape,
                         qs.op_contract.validate(&dispatch.GEMV_CONTRACT, .metal, &facts, {}),
                     );
                     refused_shapes += 1;
@@ -1160,7 +1156,8 @@ test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and r
     }
 
     try std.testing.expect(covered_shapes > 0);
-    try std.testing.expect(refused_shapes > 0);
+    // All 25 served hint8_gemv rows (including all 13 N=248320 LM-head rows) are now covered.
+    try std.testing.expectEqual(@as(usize, 0), refused_shapes);
 }
 
 fn findCoveredRowForBm(bm: u32) !table.DispatchRow {
@@ -2138,21 +2135,34 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
             const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
             const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
-            const y1 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V1);
-            const y2 = try allocGuardedBf16Output(&arena, m_i, n_i, SENTINEL_V2);
+            const ty_dt = try parseDType(g.ty);
+            const out_elems = @as(usize, m_dim) * @as(usize, n_dim);
+            const y1_raw = try arena.allocTensor(&.{@intCast(out_elems + GUARD_ELEMS)}, ty_dt);
+            const y2_raw = try arena.allocTensor(&.{@intCast(out_elems + GUARD_ELEMS)}, ty_dt);
+            if (ty_dt == .bfloat16) {
+                @memset(y1_raw.hostSlice(u16).?, SENTINEL_V1);
+                @memset(y2_raw.hostSlice(u16).?, SENTINEL_V2);
+            } else {
+                @memset(y1_raw.hostSlice(u32).?, SENTINEL_U32_V1);
+                @memset(y2_raw.hostSlice(u32).?, SENTINEL_U32_V2);
+            }
+            var y1_view = try qs.Tensor.initContiguous(y1_raw.mtlBuf(), y1_raw.byteOffset(), y1_raw.hostPtr(), &.{ m_i, n_i }, ty_dt);
+            y1_view.owner = y1_raw.owner;
+            var y2_view = try qs.Tensor.initContiguous(y2_raw.mtlBuf(), y2_raw.byteOffset(), y2_raw.hostPtr(), &.{ m_i, n_i }, ty_dt);
+            y2_view.owner = y2_raw.owner;
 
             fillDeterministicBf16(x_rot.hostSlice(u16).?, @as(u64, row.record_line) * 1009 + n_dim + k_dim);
             fillDeterministicI8(wq.hostSlice(i8).?, @as(u64, row.record_line) * 2017 + n_dim * 3 + k_dim);
             fillDeterministicScales(ws.hostSlice(f32).?, @as(u64, row.record_line) * 4099 + n_dim + k_dim * 5);
 
-            var v1 = try compileVerbatimV1ViaCustomKernel(allocator, &ctx, row, x_rot, wq, ws, y1.view);
+            var v1 = try compileVerbatimV1ViaCustomKernel(allocator, &ctx, row, x_rot, wq, ws, y1_view);
             defer v1.deinit(allocator);
 
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_rot, wq, ws };
-                const outputs = [_]qs.Tensor{y1.view};
+                const outputs = [_]qs.Tensor{y1_view};
                 try qs.custom_kernel.dispatchPsoRw(
                     ctx.dev,
                     &ctx.pipelines,
@@ -2169,7 +2179,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     .x_in = x_rot,
                     .w_q = wq,
                     .w_s = ws,
-                    .y_out = y2.view,
+                    .y_out = y2_view,
                 });
                 // Assert dispatched v2 graph name and geometry match the table!
                 try std.testing.expectEqualStrings(v2_id, res.graph_name);
@@ -2180,31 +2190,36 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             }
 
             // Exact 0-ULP bit-for-bit verification + guard tail checks.
-            const out_elems = @as(usize, m_dim) * @as(usize, n_dim);
-            const out_v1 = y1.view.hostSlice(u16).?;
-            const out_v2 = y2.view.hostSlice(u16).?;
             var mismatches: usize = 0;
-            for (out_v1, out_v2) |a, b| {
-                if (a != b) mismatches += 1;
+            if (ty_dt == .bfloat16) {
+                for (y1_view.hostSlice(u16).?, y2_view.hostSlice(u16).?) |a, b| {
+                    if (a != b) mismatches += 1;
+                }
+                try assertGuardUntouched(y1_raw, out_elems, SENTINEL_V1);
+                try assertGuardUntouched(y2_raw, out_elems, SENTINEL_V2);
+            } else {
+                for (y1_view.hostSlice(u32).?, y2_view.hostSlice(u32).?) |a, b| {
+                    if (a != b) mismatches += 1;
+                }
+                try assertGuardU32Untouched(y1_raw, out_elems, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(y2_raw, out_elems, SENTINEL_U32_V2);
             }
             try std.testing.expectEqual(@as(usize, 0), mismatches);
-            try assertGuardUntouched(y1.raw, out_elems, SENTINEL_V1);
-            try assertGuardUntouched(y2.raw, out_elems, SENTINEL_V2);
 
             if (run_timing) {
                 for (0..ABBA_WARMUP) |_| {
-                    _ = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
-                    _ = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
+                    _ = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
+                    _ = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
                 }
                 var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
                 var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
                 var si: usize = 0;
                 for (0..ABBA_ROUNDS) |_| {
                     for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        s_v1[si] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
-                        s_v2[si] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
-                        s_v2[si + 1] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, shape.grid, shape.tg);
-                        s_v1[si + 1] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, shape.grid, shape.tg);
+                        s_v1[si] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
+                        s_v2[si] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
+                        s_v2[si + 1] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
+                        s_v1[si + 1] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
                         si += 2;
                     }
                 }
@@ -2224,7 +2239,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             } else {
                 std.debug.print(
                     "  [0-ULP] L{d:<4} {s:<26} BM={d} N={d:<6} K={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
-                    .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape.count, out_v1.len },
+                    .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape.count, out_elems },
                 );
             }
         }

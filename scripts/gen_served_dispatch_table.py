@@ -1914,12 +1914,22 @@ def map_v2_graph(
         return None
     if gemv is None:
         return None
-    if gemv.b_blk != 256 or gemv.xt != "bfloat16" or gemv.ty != "bfloat16":
+    if gemv.b_blk != 256 or gemv.xt != "bfloat16":
         return None
-    if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
-        return "nax_int8_gemv_i8_b256f_m1_bf16"
-    if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= sizes.max_compiled_bm:
-        return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
+    if gemv.ty == "bfloat16":
+        if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
+            return "nax_int8_gemv_i8_b256f_m1_bf16"
+        if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= sizes.max_compiled_bm:
+            return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
+        if base == "tnx_hint8_gemv_blk_fast1" and 1 <= gemv.bm <= 6:
+            return f"nax_int8_gemv_i8_b256f_fast1_m{gemv.bm}_bf16"
+        return None
+    if gemv.ty == "float32":
+        if base == "tnx_hint8_gemv_blk_fast1" and 1 <= gemv.bm <= 6:
+            return f"nax_int8_gemv_i8_b256f_fast1_m{gemv.bm}_f32"
+        if base == "tnx_hint8_gemv_blk_nsg4" and 7 <= gemv.bm <= sizes.max_compiled_bm:
+            return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_f32"
+        return None
     return None
 
 

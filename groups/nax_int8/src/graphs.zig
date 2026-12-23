@@ -11,7 +11,26 @@ const c = fusion.contract;
 const tree = fusion.tree;
 const params = fusion.params;
 
+pub const GemvServedShape = struct {
+    name: []const u8,
+    n: u32,
+    k: u32,
+};
+
+/// Single-owner served LM-head shape table (`N >= LARGE_N_FAST1_THRESHOLD` or `TY == float32`).
+pub const LM_HEAD_SHAPES = [_]GemvServedShape{
+    .{ .name = "lm_head", .n = 248320, .k = 2048 },
+};
+
+pub const MIN_GEMV_M: u32 = 1;
 pub const MAX_COMPILED_BM: u32 = 12;
+pub const FAST1_MAX_BM: u32 = 6;
+pub const LARGE_N_FAST1_THRESHOLD: u32 = 65536;
+pub const MAX_SERVED_NSG4_N: u32 = LARGE_N_FAST1_THRESHOLD - 1;
+pub const MIN_GEMV_N: u32 = 1;
+pub const ALIGN_GEMV_K: u32 = 256;
+pub const MIN_GEMV_K: u32 = ALIGN_GEMV_K;
+pub const MAX_GEMV_K: u32 = 4096;
 /// Single-owner served width for `Fwht256RowCore` (`hint8_moe_swiglu_rot{,_dep}`).
 pub const SUPPORTED_INTER: u32 = 512;
 /// Single-owner served width for `MoeSumTopkCore` and `MoeRotRouterGateCore`.
@@ -79,7 +98,9 @@ pub const GemvTileSpec = struct {
     bn: u32,
     fg: u32,
     nsg: u32,
+    rpt: u32 = 1,
     pair: bool,
+    out_f32: bool = false,
 };
 
 pub const GraphEntry = struct {
@@ -136,10 +157,13 @@ const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .rdna4_hsa = null,
 };
 
-const TILES_GEMV: [MAX_COMPILED_BM]c.TileShape = blk: {
-    var tiles: [MAX_COMPILED_BM]c.TileShape = undefined;
+const TILES_GEMV: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = blk: {
+    var tiles: [MAX_COMPILED_BM + FAST1_MAX_BM]c.TileShape = undefined;
     for (0..MAX_COMPILED_BM) |i| {
         tiles[i] = .{ .m = @intCast(i + 1), .n = 8, .k = 256 };
+    }
+    for (0..FAST1_MAX_BM) |i| {
+        tiles[MAX_COMPILED_BM + i] = .{ .m = @intCast(i + 1), .n = 16, .k = 256 };
     }
     break :blk tiles;
 };
@@ -194,6 +218,9 @@ fn refKFold(ctx: *tree.CpuRefContext) anyerror!void {
 }
 fn refStore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_store_bf16");
+}
+fn refStoreF32(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_store_f32");
 }
 fn refFwht256Core(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("fwht256_row_core");
@@ -1420,6 +1447,37 @@ pub const node_nax_store_bf16: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_nax_store_f32: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_store_f32",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILES_GEMV,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "y_out",
+                .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } },
+                .required = true,
+            },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "NaxStoreF32",
+        .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+    },
+    refStoreF32,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     .act_prepass = .{
         .accepted_granularity = .tile_2d,
@@ -1464,7 +1522,10 @@ const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     .store = .{
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILES_GEMV,
-        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = FULL_CONTEXT,
@@ -1473,7 +1534,12 @@ const GEMV_SLOTS_BF16: tree.GemvSlotContracts = .{
     },
 };
 
-fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
+fn makeGemvGraph(
+    comptime id: []const u8,
+    comptime bm: u32,
+    comptime bn: u32,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
     return .{
         .single = .{
             .gemv = tree.GemvCore.init(
@@ -1483,7 +1549,7 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
                     .in_arity = 2,
                     .out_arity = 1,
                     .granularity = .tile_2d,
-                    .supported_tiles = &.{.{ .m = bm, .n = 8, .k = 256 }},
+                    .supported_tiles = &.{.{ .m = bm, .n = bn, .k = 256 }},
                     .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
@@ -1507,7 +1573,7 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
                     .act = &node_bf16_act_loader,
                     .weight = &node_int8_weight_loader,
                     .k_fold = &node_w8a16_b256f_fold,
-                    .store = &node_nax_store_bf16,
+                    .store = store_node,
                 },
                 GEMV_SLOTS_BF16,
             ),
@@ -2541,37 +2607,82 @@ pub const graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17 =
 pub const graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17 =
     makeRouteParGraph("nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17", &node_route_par_pass2_loader, 1152);
 
-pub const GRAPHS: [MAX_COMPILED_BM + 20]GraphEntry = blk: {
-    var entries: [MAX_COMPILED_BM + 20]GraphEntry = undefined;
+const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
+const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_MAX_BM + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 6 + 6 + 6 = 30
+
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = undefined;
+    var idx: usize = 0;
+    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
-        entries[i] = .{
-            .graph = makeGemvGraph(name, bm),
-            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .pair = (bm == 1) },
+        entries[idx] = .{
+            .graph = makeGemvGraph(name, bm, 8, &node_nax_store_bf16),
+            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
             .math_mode = "mlx_safe",
         };
+        idx += 1;
     }
-    entries[MAX_COMPILED_BM] = .{ .graph = graph_nax_int8_moe_swiglu_rot_512_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 1] = .{ .graph = graph_nax_int8_moe_sum_topk_shared_v4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 2] = .{ .graph = graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 3] = .{ .graph = graph_nax_int8_moe_group_small_m_desc_e256, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 4] = .{ .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 5] = .{ .graph = graph_nax_int8_moe_router_softmax_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 6] = .{ .graph = graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 7] = .{ .graph = graph_nax_int8_moe_group_small_m_hybrid_e256_th4, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 8] = .{ .graph = graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 9] = .{ .graph = graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 10] = .{ .graph = graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 11] = .{ .graph = graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 12] = .{ .graph = graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 13] = .{ .graph = graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 14] = .{ .graph = graph_nax_int8_moe_route_hist_b256_e256_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 15] = .{ .graph = graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 16] = .{ .graph = graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 17] = .{ .graph = graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 18] = .{ .graph = graph_nax_int8_moe_route_par_pass1_e256, .gemv_tile = null, .math_mode = "mlx_safe" };
-    entries[MAX_COMPILED_BM + 19] = .{ .graph = graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17, .gemv_tile = null, .math_mode = "mlx_safe" };
+    // 1..6: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`)
+    for (0..FAST1_MAX_BM) |i| {
+        const bm: u32 = @intCast(i + 1);
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_fast1_m{d}_bf16", .{bm});
+        entries[idx] = .{
+            .graph = makeGemvGraph(name, bm, 16, &node_nax_store_bf16),
+            .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+            .math_mode = "mlx_safe",
+        };
+        idx += 1;
+    }
+    // 1..6: large-N `fast1` F32 (`RPT=2, BN=16, PAIR=false`, `NaxStoreF32`)
+    for (0..FAST1_MAX_BM) |i| {
+        const bm: u32 = @intCast(i + 1);
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_fast1_m{d}_f32", .{bm});
+        entries[idx] = .{
+            .graph = makeGemvGraph(name, bm, 16, &node_nax_store_f32),
+            .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = true },
+            .math_mode = "mlx_safe",
+        };
+        idx += 1;
+    }
+    // 7..12: large-N `nsg4` F32 (`RPT=1, BN=8, PAIR=false`, `NaxStoreF32`)
+    for (FAST1_MAX_BM..MAX_COMPILED_BM) |i| {
+        const bm: u32 = @intCast(i + 1);
+        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_f32", .{bm});
+        entries[idx] = .{
+            .graph = makeGemvGraph(name, bm, 8, &node_nax_store_f32),
+            .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = false, .out_f32 = true },
+            .math_mode = "mlx_safe",
+        };
+        idx += 1;
+    }
+    const extra_graphs = [_]tree.Graph{
+        graph_nax_int8_moe_swiglu_rot_512_bf16,
+        graph_nax_int8_moe_sum_topk_shared_v4_bf16,
+        graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16,
+        graph_nax_int8_moe_group_small_m_desc_e256,
+        graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16,
+        graph_nax_int8_moe_router_softmax_e256_k8_bf16,
+        graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16,
+        graph_nax_int8_moe_group_small_m_hybrid_e256_th4,
+        graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16,
+        graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4,
+        graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1,
+        graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16,
+        graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16,
+        graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64,
+        graph_nax_int8_moe_route_hist_b256_e256_ntg16,
+        graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16,
+        graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16,
+        graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17,
+        graph_nax_int8_moe_route_par_pass1_e256,
+        graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17,
+    };
+    for (extra_graphs) |eg| {
+        entries[idx] = .{ .graph = eg, .gemv_tile = null, .math_mode = "mlx_safe" };
+        idx += 1;
+    }
     break :blk entries;
 };
 

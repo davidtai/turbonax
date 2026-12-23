@@ -8781,7 +8781,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 50, .short_cnt = 50, .count = 100, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m4_f32",
     },
     .{
         .record_line = 177,
@@ -10113,7 +10113,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 25, .short_cnt = 25, .count = 50, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m12_f32",
     },
     .{
         .record_line = 208,
@@ -10642,7 +10642,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 18, .short_cnt = 18, .count = 36, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m1_bf16",
     },
     .{
         .record_line = 220,
@@ -11787,7 +11787,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m2_f32",
     },
     .{
         .record_line = 247,
@@ -11838,7 +11838,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m3_f32",
     },
     .{
         .record_line = 248,
@@ -13434,7 +13434,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m5_f32",
     },
     .{
         .record_line = 285,
@@ -13485,7 +13485,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m6_f32",
     },
     .{
         .record_line = 286,
@@ -13536,7 +13536,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m10_f32",
     },
     .{
         .record_line = 287,
@@ -13587,7 +13587,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m11_f32",
     },
     .{
         .record_line = 288,
@@ -13638,7 +13638,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m7_f32",
     },
     .{
         .record_line = 289,
@@ -13689,7 +13689,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m8_f32",
     },
     .{
         .record_line = 290,
@@ -13740,7 +13740,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_m9_f32",
     },
     .{
         .record_line = 291,
@@ -14124,7 +14124,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_gemv_i8_b256f_fast1_m1_f32",
     },
     .{
         .record_line = 300,

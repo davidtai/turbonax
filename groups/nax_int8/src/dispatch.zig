@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` (`hint8_gemv`, `BM=1..12`).
+//! Fail-closed Quicksilver CBC runtime dispatch for `turbonax-nax-int8` (`hint8_gemv`, `BM=1..12`,
+//! both `bf16` and `f32` outputs, including large-N `lm_head` `fast1` (`RPT=2, BN=16`) and `nsg4` (`RPT=1, BN=8`)).
 //!
-//! Refuses any `M` (`BM`) outside `1..MAX_COMPILED_BM`, any `N` outside `1..MAX_SERVED_NSG4_N`
-//! (`N >= 65536` covers vocab/LM-head shapes: v1 picks `fast1` for `m <= 6` and `nsg4` `float32`
-//! at `N = 248320` for `m in 7..12`, all unported here), any `K` not a positive multiple of `256`,
-//! wrong dtypes, non-contiguous layouts, under-sized extents, or aliasing output buffers.
+//! Single-owner domain bounds live in `graphs.zig` and are re-exported here:
+//!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..12`)
+//!   - `MIN_GEMV_N .. MAX_GEMV_N` (`1..1_048_576`, covers `lm_head` `N=248320`)
+//!   - `MIN_GEMV_K .. MAX_GEMV_K` (`256..65536`, multiples of `ALIGN_GEMV_K = 256`)
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -17,11 +18,27 @@ const op_contract = qs.op_contract;
 pub const SIMD_WIDTH: u32 = 32;
 pub const GEMV_NSG: u32 = 4;
 pub const GEMV_BN: u32 = 8;
-pub const GEMV_FG: u32 = 256;
+pub const GEMV_FAST1_BN: u32 = 16;
+pub const GEMV_FG: u32 = graphs.ALIGN_GEMV_K;
+
+pub const GemvServedShape = graphs.GemvServedShape;
+pub const LM_HEAD_SHAPES = graphs.LM_HEAD_SHAPES;
+pub const MIN_GEMV_M: u32 = graphs.MIN_GEMV_M;
 pub const MAX_COMPILED_BM: u32 = graphs.MAX_COMPILED_BM;
-/// Served non-vocab `fast3`/`nsg4` BF16 ceiling (`N >= 65536` hits vocab/LM-head rows: v1 picks
-/// `fast1` for `m <= 6` in `hint8_gemv.zig` and `nsg4` `TY=float32` at `N=248320` for `m=7..12`).
-pub const MAX_SERVED_NSG4_N: u32 = 65535;
+pub const FAST1_MAX_BM: u32 = graphs.FAST1_MAX_BM;
+pub const LARGE_N_FAST1_THRESHOLD: u32 = graphs.LARGE_N_FAST1_THRESHOLD;
+pub const MAX_SERVED_NSG4_N: u32 = graphs.MAX_SERVED_NSG4_N;
+pub const MIN_GEMV_N: u32 = graphs.MIN_GEMV_N;
+pub const ALIGN_GEMV_K: u32 = graphs.ALIGN_GEMV_K;
+pub const MIN_GEMV_K: u32 = graphs.MIN_GEMV_K;
+pub const MAX_GEMV_K: u32 = graphs.MAX_GEMV_K;
+
+pub fn isServedLmHeadShape(n: u32, k: u32) bool {
+    inline for (LM_HEAD_SHAPES) |sh| {
+        if (sh.n == n and sh.k == k) return true;
+    }
+    return false;
+}
 
 pub const PsoMetrics = struct {
     max_total_threads_per_threadgroup: u32,
@@ -64,13 +81,13 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
 }
 
 pub const GemvSpec = struct {
-    /// Pre-rotated BF16 activations `[M, K]`, row-contiguous. `M` must be in `1..MAX_COMPILED_BM`.
+    /// Pre-rotated BF16 activations `[M, K]`, row-contiguous. `M` in `MIN_GEMV_M..MAX_COMPILED_BM`.
     x_in: qs.Tensor,
-    /// Quantized INT8 weights `[N, K]`, row-contiguous. `1 <= N <= 65535`, `K % 256 == 0`.
+    /// Quantized INT8 weights `[N, K]`, row-contiguous. `N` in `MIN_GEMV_N..MAX_GEMV_N`, `K` in `MIN_GEMV_K..MAX_GEMV_K` (`% ALIGN_GEMV_K == 0`).
     w_q: qs.Tensor,
     /// Per-256-block FP32 weight scales `[K / 256, N]`, row-contiguous.
     w_s: qs.Tensor,
-    /// BF16 output `[M, N]`, row-contiguous, non-aliasing.
+    /// BF16 or FP32 output `[M, N]`, row-contiguous, non-aliasing.
     y_out: qs.Tensor,
 };
 
@@ -80,6 +97,7 @@ const GemvDims = struct {
     m: u32,
     n: u32,
     k: u32,
+    y_dtype: op_contract.DType,
 };
 
 fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contract.Error!op_contract.Need(GemvArg, GemvDims) {
@@ -92,18 +110,21 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
 
-    // Fail-closed: refuse any BM or N that was not compiled for this family.
-    if (m < 1 or m > MAX_COMPILED_BM) return error.InvalidShape;
-    if (n > MAX_SERVED_NSG4_N) return error.InvalidShape;
-    if ((k % GEMV_FG) != 0) return error.InvalidShape;
+    if (m < MIN_GEMV_M or m > MAX_COMPILED_BM) return error.InvalidShape;
+    if (yf.dtype == .float32 or n >= LARGE_N_FAST1_THRESHOLD) {
+        if (!isServedLmHeadShape(n, k)) return error.InvalidShape;
+    } else {
+        if (n < MIN_GEMV_N or n > MAX_SERVED_NSG4_N) return error.InvalidShape;
+        if (k < MIN_GEMV_K or k > MAX_GEMV_K or (k % ALIGN_GEMV_K) != 0) return error.InvalidShape;
+    }
 
-    const nb = k / GEMV_FG;
+    const nb = k / ALIGN_GEMV_K;
     if (wf.shape[1] != xf.shape[1]) return error.InvalidShape;
     if (sf.shape[0] != nb or sf.shape[1] != wf.shape[0]) return error.InvalidShape;
     if (yf.shape[0] != xf.shape[0] or yf.shape[1] != wf.shape[0]) return error.InvalidShape;
 
     return .{
-        .dims = .{ .m = m, .n = n, .k = k },
+        .dims = .{ .m = m, .n = n, .k = k, .y_dtype = yf.dtype },
         .elems = .init(.{
             .x_in = try op_contract.checkedMulU64(m, k),
             .w_q = try op_contract.checkedMulU64(n, k),
@@ -113,37 +134,81 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
-const GEMV_METAL_KERNELS: [graphs.MAX_COMPILED_BM][:0]const u8 = blk: {
-    var fns: [graphs.MAX_COMPILED_BM][:0]const u8 = undefined;
+const TOTAL_GEMV_KERNELS: usize = MAX_COMPILED_BM + FAST1_MAX_BM + FAST1_MAX_BM + (MAX_COMPILED_BM - FAST1_MAX_BM);
+
+const GEMV_METAL_KERNELS: [TOTAL_GEMV_KERNELS][:0]const u8 = blk: {
+    var fns: [TOTAL_GEMV_KERNELS][:0]const u8 = undefined;
+    var i: usize = 0;
     for (graphs.GRAPHS) |entry| {
-        const tile = entry.gemv_tile orelse continue;
+        if (entry.gemv_tile == null) continue;
         const rid = entry.graph.single.id();
-        fns[tile.bm - 1] = @field(fusion_gen, rid ++ "_metal_fn");
+        fns[i] = @field(fusion_gen, rid ++ "_metal_fn");
+        i += 1;
     }
+    if (i != TOTAL_GEMV_KERNELS) @compileError("GEMV_METAL_KERNELS count mismatch");
     break :blk fns;
 };
 
-const GEMV_BUNDLES_BY_BM: [graphs.MAX_COMPILED_BM]qs.KernelBundle = blk: {
-    var bundles: [graphs.MAX_COMPILED_BM]qs.KernelBundle = undefined;
+fn makeBundle(comptime rid: []const u8) qs.KernelBundle {
+    return .{
+        .fn_name_z = @field(fusion_gen, rid ++ "_metal_fn"),
+        .msl_source = @field(fusion_gen, rid ++ "_metal_msl"),
+        .math_mode = @field(fusion_gen, rid ++ "_metal_math_mode"),
+    };
+}
+
+const GEMV_NSG4_BF16_BUNDLES: [MAX_COMPILED_BM]qs.KernelBundle = blk: {
+    var bundles: [MAX_COMPILED_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
         const tile = entry.gemv_tile orelse continue;
-        const rid = entry.graph.single.id();
-        const bm_idx = tile.bm - 1;
-        bundles[bm_idx] = .{
-            .fn_name_z = @field(fusion_gen, rid ++ "_metal_fn"),
-            .msl_source = @field(fusion_gen, rid ++ "_metal_msl"),
-            .math_mode = @field(fusion_gen, rid ++ "_metal_math_mode"),
-        };
+        if (tile.rpt == 1 and !tile.out_f32) {
+            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
+        }
     }
     break :blk bundles;
 };
+
+const GEMV_FAST1_BF16_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
+    var bundles: [FAST1_MAX_BM]qs.KernelBundle = undefined;
+    for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
+        if (tile.rpt == 2 and !tile.out_f32) {
+            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
+        }
+    }
+    break :blk bundles;
+};
+
+const GEMV_FAST1_F32_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
+    var bundles: [FAST1_MAX_BM]qs.KernelBundle = undefined;
+    for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
+        if (tile.rpt == 2 and tile.out_f32) {
+            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
+        }
+    }
+    break :blk bundles;
+};
+
+const GEMV_NSG4_F32_BUNDLES: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = blk: {
+    var bundles: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = undefined;
+    for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
+        if (tile.rpt == 1 and tile.out_f32) {
+            bundles[tile.bm - FAST1_MAX_BM - 1] = makeBundle(entry.graph.single.id());
+        }
+    }
+    break :blk bundles;
+};
+
+const DT_BF16_OR_F32: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
 pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) = .{
     .args = .init(.{
         .x_in = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .w_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .w_s = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = DT_BF16_OR_F32, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
         .metal = &GEMV_METAL_KERNELS,
@@ -151,9 +216,23 @@ pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) 
     .dims = validateGemvDims,
 };
 
-fn bundleForBm(bm: u32) qs.KernelBundle {
-    std.debug.assert(bm >= 1 and bm <= MAX_COMPILED_BM);
-    return GEMV_BUNDLES_BY_BM[bm - 1];
+const SelectedGemv = struct {
+    bundle: qs.KernelBundle,
+    bn: u32,
+};
+
+fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
+    std.debug.assert(bm >= MIN_GEMV_M and bm <= MAX_COMPILED_BM);
+    if (y_dtype == .float32) {
+        if (bm <= FAST1_MAX_BM) {
+            return .{ .bundle = GEMV_FAST1_F32_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN };
+        }
+        return .{ .bundle = GEMV_NSG4_F32_BUNDLES[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN };
+    }
+    if (n >= LARGE_N_FAST1_THRESHOLD and bm <= FAST1_MAX_BM) {
+        return .{ .bundle = GEMV_FAST1_BF16_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN };
+    }
+    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
 }
 
 fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
@@ -176,8 +255,8 @@ pub fn encodeGemv(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
-    const bundle = bundleForBm(v.dims.m);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const sel = selectGemv(v.dims.m, v.dims.n, v.dims.y_dtype);
+    const pso = try cache.getOrCompileBundle(dev, sel.bundle);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -192,7 +271,7 @@ pub fn encodeGemv(
         .n_dim = v.dims.n,
         .k_dim = v.dims.k,
     };
-    const grid: [3]u32 = .{ ceilDiv(v.dims.n, GEMV_BN), 1, 1 };
+    const grid: [3]u32 = .{ ceilDiv(v.dims.n, sel.bn), 1, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -202,7 +281,7 @@ pub fn encodeGemv(
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.GemvParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .graph_name = graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+    return .{ .graph_name = graphNameFromBundle(sel.bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
 pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {
@@ -226,8 +305,8 @@ pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usi
     };
 }
 
-test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
-    // All compiled BM graphs share the exact same buffer & params ABI layout.
+test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain bounds" {
+    // All compiled BM/RPT/dtype graphs share the exact same buffer & params ABI layout.
     inline for (graphs.GRAPHS) |entry| {
         const root = entry.graph.single;
         if (root != .gemv) continue;
@@ -238,58 +317,77 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
     }
 
-    // Boundary valid shapes: BM in {1..12}, N in {1, MAX_SERVED_NSG4_N}, K=256 (nb=1).
-    // (Exhaustive per-row recorded-table acceptance and uncovered-row refusal live in
-    // `tests/gpu_served_dispatch_gate.zig`, directly over `generated_served_dispatch_table.ROWS`.)
-    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |m| {
-        for ([_]usize{ 1, MAX_SERVED_NSG4_N }) |n| {
-            const k: usize = 256;
-            const facts: op_contract.Facts(GemvArg) = .init(.{
-                .x_in = makeFakeFacts(&.{ m, k }, .bfloat16, 1),
-                .w_q = makeFakeFacts(&.{ n, k }, .int8, 2),
-                .w_s = makeFakeFacts(&.{ k / 256, n }, .float32, 3),
-                .y_out = makeFakeFacts(&.{ m, n }, .bfloat16, 4),
-            });
-            const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
-            try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m);
-            try std.testing.expectEqual(@as(u32, @intCast(n)), v.dims.n);
-            try std.testing.expectEqual(@as(u32, @intCast(k)), v.dims.k);
+    // Valid single-owner boundary shapes:
+    // (a) small/medium-N BF16 (`MIN_GEMV_N..MAX_SERVED_NSG4_N`, `MIN_GEMV_K..MAX_GEMV_K`)
+    for ([_]usize{ MIN_GEMV_M, FAST1_MAX_BM, FAST1_MAX_BM + 1, MAX_COMPILED_BM }) |m| {
+        for ([_]usize{ MIN_GEMV_N, MAX_SERVED_NSG4_N }) |n| {
+            for ([_]usize{ MIN_GEMV_K, MAX_GEMV_K }) |k| {
+                const facts: op_contract.Facts(GemvArg) = .init(.{
+                    .x_in = makeFakeFacts(&.{ m, k }, .bfloat16, 1),
+                    .w_q = makeFakeFacts(&.{ n, k }, .int8, 2),
+                    .w_s = makeFakeFacts(&.{ k / ALIGN_GEMV_K, n }, .float32, 3),
+                    .y_out = makeFakeFacts(&.{ m, n }, .bfloat16, 4),
+                });
+                const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m);
+                try std.testing.expectEqual(@as(u32, @intCast(n)), v.dims.n);
+                try std.testing.expectEqual(@as(u32, @intCast(k)), v.dims.k);
+                try std.testing.expectEqual(op_contract.DType.bfloat16, v.dims.y_dtype);
+            }
+        }
+    }
+    // (b) served LM-head shapes (`LM_HEAD_SHAPES`) across all BM=1..12 and both bf16/f32 outputs
+    for (LM_HEAD_SHAPES) |sh| {
+        for ([_]op_contract.DType{ .bfloat16, .float32 }) |y_dt| {
+            for ([_]usize{ MIN_GEMV_M, FAST1_MAX_BM, FAST1_MAX_BM + 1, MAX_COMPILED_BM }) |m| {
+                const facts: op_contract.Facts(GemvArg) = .init(.{
+                    .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
+                    .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
+                    .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
+                    .y_out = makeFakeFacts(&.{ m, sh.n }, y_dt, 4),
+                });
+                const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m);
+                try std.testing.expectEqual(sh.n, v.dims.n);
+                try std.testing.expectEqual(sh.k, v.dims.k);
+                try std.testing.expectEqual(y_dt, v.dims.y_dtype);
+            }
         }
     }
 
-    // Boundary refusals: M=0, M=MAX_COMPILED_BM+1, N=0, N=MAX_SERVED_NSG4_N+1.
-    for ([_]usize{ 0, MAX_COMPILED_BM + 1 }) |bad_m| {
+    // Kernel selection sanity (fast1 BN=16 for large-N M<=6 bf16 & all M<=6 f32; nsg4 BN=8 for M>=7 or small-N bf16).
+    const lm0 = LM_HEAD_SHAPES[0];
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m1_bf16", graphNameFromBundle(selectGemv(1, 2048, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(1, 2048, .bfloat16).bn);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_fast1_m1_bf16", graphNameFromBundle(selectGemv(1, lm0.n, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, GEMV_FAST1_BN), selectGemv(1, lm0.n, .bfloat16).bn);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_fast1_m6_f32", graphNameFromBundle(selectGemv(6, lm0.n, .float32).bundle));
+    try std.testing.expectEqual(@as(u32, GEMV_FAST1_BN), selectGemv(6, lm0.n, .float32).bn);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m7_f32", graphNameFromBundle(selectGemv(7, lm0.n, .float32).bundle));
+    try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(7, lm0.n, .float32).bn);
+
+    // Boundary refusals derived from single-owner constants: M, N, K, and unserved LM-head shapes.
+    for ([_]usize{ MIN_GEMV_M - 1, MAX_COMPILED_BM + 1 }) |bad_m| {
         const facts: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ bad_m, 256 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ 64, 256 }, .int8, 2),
+            .x_in = makeFakeFacts(&.{ bad_m, MIN_GEMV_K }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 64, MIN_GEMV_K }, .int8, 2),
             .w_s = makeFakeFacts(&.{ 1, 64 }, .float32, 3),
             .y_out = makeFakeFacts(&.{ bad_m, 64 }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
-    for ([_]usize{ 0, MAX_SERVED_NSG4_N + 1 }) |bad_n| {
+    for ([_]usize{ MIN_GEMV_N - 1, LARGE_N_FAST1_THRESHOLD, lm0.n + 1 }) |bad_n| {
         const facts: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ 1, 256 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ bad_n, 256 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 1, bad_n }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ 1, bad_n }, .bfloat16, 4),
+            .x_in = makeFakeFacts(&.{ MIN_GEMV_M, lm0.k }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ bad_n, lm0.k }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ lm0.k / ALIGN_GEMV_K, bad_n }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ MIN_GEMV_M, bad_n }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
-    // Fail-closed: K not multiple of 256 MUST be refused.
-    {
-        const facts: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ 4, 128 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ 2048, 128 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 1, 2048 }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
-        });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
-    }
-
-    // Fail-closed: TY=float32 output (uncompiled in PR 1) MUST be refused.
+    // Unserved f32 output at non-LM-head N or wrong K MUST be refused fail-closed.
     {
         const facts: op_contract.Facts(GemvArg) = .init(.{
             .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
@@ -297,10 +395,38 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
             .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
             .y_out = makeFakeFacts(&.{ 4, 2048 }, .float32, 4),
         });
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+    {
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 4, lm0.k + ALIGN_GEMV_K }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ lm0.n, lm0.k + ALIGN_GEMV_K }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ (lm0.k + ALIGN_GEMV_K) / ALIGN_GEMV_K, lm0.n }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, lm0.n }, .float32, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
-    // Fail-closed: XT=float32 input MUST be refused.
+    for ([_]usize{ 0, ALIGN_GEMV_K - 1, ALIGN_GEMV_K + 128, MAX_GEMV_K + ALIGN_GEMV_K }) |bad_k| {
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ MIN_GEMV_M, bad_k }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 64, bad_k }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ @max(1, bad_k / ALIGN_GEMV_K), 64 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ MIN_GEMV_M, 64 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+
+    // Fail-closed: unsupported output dtype (float16) and input dtype (float32) MUST be refused.
+    {
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
+            .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, 2048 }, .float16, 4),
+        });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
     {
         const facts: op_contract.Facts(GemvArg) = .init(.{
             .x_in = makeFakeFacts(&.{ 4, 2048 }, .float32, 1),
@@ -310,8 +436,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
         });
         try std.testing.expectError(error.InvalidDType, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
-
-    // Fail-closed: rank-1 ws (row-mode scale, uncompiled in PR 1) MUST be refused.
+    // Fail-closed: rank-1 ws (row-mode scale) MUST be refused.
     {
         const facts: op_contract.Facts(GemvArg) = .init(.{
             .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
@@ -320,25 +445,5 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
             .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
-    }
-
-    // Boundary: K=256 (single 256-element block, nb=1) is legal and accepted; K=0 is refused.
-    {
-        const facts_ok: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ 1, 256 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ 2048, 256 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 1, 2048 }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 4),
-        });
-        const v_ok = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts_ok, {});
-        try std.testing.expectEqual(@as(u32, 256), v_ok.dims.k);
-
-        const facts_zero: op_contract.Facts(GemvArg) = .init(.{
-            .x_in = makeFakeFacts(&.{ 1, 0 }, .bfloat16, 1),
-            .w_q = makeFakeFacts(&.{ 2048, 0 }, .int8, 2),
-            .w_s = makeFakeFacts(&.{ 0, 2048 }, .float32, 3),
-            .y_out = makeFakeFacts(&.{ 1, 2048 }, .bfloat16, 4),
-        });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts_zero, {}));
     }
 }
