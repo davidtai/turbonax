@@ -25,6 +25,8 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_det5_finalize_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_decode_s1_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_decode_s2_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
@@ -383,6 +385,12 @@ pub fn build(b: *std.Build) void {
     });
     pr1_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{
         .root_source_file = b.path("src/hint4l/moe.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{
+        .root_source_file = b.path("src/hint4l/lut.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{
+        .root_source_file = b.path("src/hint4l/moe.zig"),
     });
     pr1_gate_mod.addAnonymousImport("v1_qsa_metal", .{
         .root_source_file = b.path("src/attention/qsa.metal"),
