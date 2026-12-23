@@ -48,6 +48,22 @@ SUM_TOPK_SHARED_BASES = (
 GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
 GROUP_SMALL_M_HYBRID_BASE = "hint4l_moe_group_small_m_hybrid"
 ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
+PREFILL_ROUTER_I8_BASES = (
+    "tnx_moe_router_topk_gate_prefill_i8",
+    "tnx_moe_router_splitn_gemm_i8",
+    "tnx_moe_router_splitn_softmax_i8",
+)
+ROUTE_B256_BASES = (
+    "hint8_moe_route_tiles_b256",
+    "hint8_moe_route_hist_b256",
+    "hint8_moe_route_scan_b256",
+    "hint8_moe_route_scatter_b256",
+)
+ROUTE_PAR_BASES = (
+    "hint4l_moe_route_par_fast_inv",
+    "hint4l_moe_route_par_pass1",
+    "hint4l_moe_route_par_pass2_inv",
+)
 QSA_BASES = {
     "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
     "tnx_qsa_kvstats_part": "qsa_kvstats_part",
@@ -204,6 +220,44 @@ class RotRouterGateSpec:
     k_dim: int
     e_cnt: int
     xt: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class PrefillRouterI8Spec:
+    kind: str  # "fused" | "splitn_gemm" | "splitn_softmax"
+    tout: str
+    k_dim: int
+    e_cnt: int
+    nk: int
+    bm_t: int
+    bn_t: int
+    nsg_t: int
+    split_k: int
+    needs_mpp: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class RouteB256Spec:
+    stage: str  # "tiles" | "hist" | "scan" | "scatter"
+    e_cnt: int
+    topk: int
+    bm: int
+    ntg: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class RouteParSpec:
+    stage: str  # "fast_inv" | "pass1" | "pass2_inv"
+    e_cnt: int
+    tile_bm: int
+    topk: int
+    hot_min_m: int
     v1_source: str
     v1_defines: str
 
@@ -427,6 +481,9 @@ class DispatchRow:
     group_small_m: GroupSmallMSpec | None
     group_small_m_hybrid: GroupSmallMHybridSpec | None
     rot_router_gate: RotRouterGateSpec | None
+    prefill_router_i8: PrefillRouterI8Spec | None
+    route_b256: RouteB256Spec | None
+    route_par: RouteParSpec | None
     qsa: QsaSpec | None
     router_softmax: RouterSoftmaxSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
@@ -738,6 +795,133 @@ def derive_rot_router_gate_spec(base: str, tmpl: dict[str, str]) -> RotRouterGat
         v1_source="src/w8a8/hint8_moe_fused.metal",
         v1_defines="#define FUSED_MOE_MODE 17\n",
     )
+
+
+def derive_prefill_router_i8_spec(base: str, tmpl: dict[str, str]) -> PrefillRouterI8Spec:
+    if base == "tnx_moe_router_topk_gate_prefill_i8":
+        return PrefillRouterI8Spec(
+            kind="fused",
+            tout=tmpl["TOUT"],
+            k_dim=int(tmpl["K"]),
+            e_cnt=int(tmpl["E"]),
+            nk=int(tmpl["NK"]),
+            bm_t=int(tmpl["BM_T"]),
+            bn_t=0,
+            nsg_t=int(tmpl["NSG_T"]),
+            split_k=0,
+            needs_mpp=True,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 35\n",
+        )
+    if base == "tnx_moe_router_splitn_gemm_i8":
+        return PrefillRouterI8Spec(
+            kind="splitn_gemm",
+            tout="float32",
+            k_dim=int(tmpl["K"]),
+            e_cnt=int(tmpl["E"]),
+            nk=0,
+            bm_t=int(tmpl["BM_T"]),
+            bn_t=int(tmpl["BN_T"]),
+            nsg_t=int(tmpl["NSG_T"]),
+            split_k=int(tmpl["SPLIT_K"]),
+            needs_mpp=True,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 51\n",
+        )
+    if base == "tnx_moe_router_splitn_softmax_i8":
+        return PrefillRouterI8Spec(
+            kind="splitn_softmax",
+            tout=tmpl["TOUT"],
+            k_dim=int(tmpl["K"]),
+            e_cnt=int(tmpl["E"]),
+            nk=int(tmpl["NK"]),
+            bm_t=0,
+            bn_t=0,
+            nsg_t=0,
+            split_k=int(tmpl["SPLIT_K"]),
+            needs_mpp=False,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 52\n",
+        )
+    raise ValueError(f"Unknown prefill_router_i8 base_name: {base}")
+
+
+def derive_route_b256_spec(base: str, tmpl: dict[str, str]) -> RouteB256Spec:
+    if base == "hint8_moe_route_tiles_b256":
+        return RouteB256Spec(
+            stage="tiles",
+            e_cnt=int(tmpl["E"]),
+            topk=int(tmpl["TOPK"]),
+            bm=int(tmpl["BM"]),
+            ntg=1,
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 7\n#include <metal_atomic>\n",
+        )
+    if base == "hint8_moe_route_hist_b256":
+        return RouteB256Spec(
+            stage="hist",
+            e_cnt=int(tmpl["E"]),
+            topk=0,
+            bm=0,
+            ntg=int(tmpl["NTG"]),
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 8\n#include <metal_atomic>\n",
+        )
+    if base == "hint8_moe_route_scan_b256":
+        return RouteB256Spec(
+            stage="scan",
+            e_cnt=int(tmpl["E"]),
+            topk=0,
+            bm=int(tmpl["BM"]),
+            ntg=int(tmpl["NTG"]),
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 9\n",
+        )
+    if base == "hint8_moe_route_scatter_b256":
+        return RouteB256Spec(
+            stage="scatter",
+            e_cnt=int(tmpl["E"]),
+            topk=int(tmpl["TOPK"]),
+            bm=0,
+            ntg=int(tmpl["NTG"]),
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 10\n#include <metal_atomic>\n",
+        )
+    raise ValueError(f"Unknown route_b256 base_name: {base}")
+
+
+def derive_route_par_spec(base: str, tmpl: dict[str, str]) -> RouteParSpec:
+    if base == "hint4l_moe_route_par_fast_inv":
+        return RouteParSpec(
+            stage="fast_inv",
+            e_cnt=int(tmpl["E"]),
+            tile_bm=int(tmpl["TILE_BM"]),
+            topk=int(tmpl["TOPK"]),
+            hot_min_m=int(tmpl["HOT_MIN_M"]),
+            v1_source="src/hint4l/moe.metal",
+            v1_defines="#define HINT4_MOE_MODE 39\n#define EMIT_INV_PAIR 1\n#define PAR_SINGLE_PASS 1\n#include <metal_atomic>\n",
+        )
+    if base == "hint4l_moe_route_par_pass1":
+        return RouteParSpec(
+            stage="pass1",
+            e_cnt=int(tmpl["E"]),
+            tile_bm=0,
+            topk=0,
+            hot_min_m=0,
+            v1_source="src/hint4l/moe.metal",
+            v1_defines="#define HINT4_MOE_MODE 38\n#include <metal_atomic>\n",
+        )
+    if base == "hint4l_moe_route_par_pass2_inv":
+        return RouteParSpec(
+            stage="pass2_inv",
+            e_cnt=int(tmpl["E"]),
+            tile_bm=int(tmpl["TILE_BM"]),
+            topk=int(tmpl["TOPK"]),
+            hot_min_m=int(tmpl["HOT_MIN_M"]),
+            v1_source="src/hint4l/moe.metal",
+            v1_defines="#define HINT4_MOE_MODE 39\n#define EMIT_INV_PAIR 1\n#define PAR_SINGLE_PASS 0\n#include <metal_atomic>\n",
+        )
+    raise ValueError(f"Unknown route_par base_name: {base}")
 
 
 def derive_qsa_spec(base: str, tmpl: dict[str, str]) -> QsaSpec:
@@ -1094,6 +1278,19 @@ class V2SupportedSizes:
     route_hybrid_max_pairs: int
     route_hybrid_t_hot: int
     router_max_m: int
+    prefill_router_topk: int
+    prefill_router_bm: int
+    prefill_router_nsg: int
+    prefill_router_splitn_bn: int
+    prefill_router_splitn_nsg: int
+    prefill_router_splitn_max_m: int
+    route_b256_bm: int
+    route_b256_ntg: int
+    route_b256_single_tg_max_pairs: int
+    route_par_tile_bm: int
+    route_par_hot_min_m: int
+    route_par_fast_max_pairs: int
+    route_par_max_pairs: int
     qsa_idx_heads: int
     qsa_idx_dim: int
     qsa_head_dim: int
@@ -1175,6 +1372,19 @@ def read_v2_supported_sizes(
         route_hybrid_max_pairs=extract(src, graphs_zig_path, "ROUTE_HYBRID_MAX_PAIRS"),
         route_hybrid_t_hot=extract(src, graphs_zig_path, "ROUTE_HYBRID_T_HOT"),
         router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
+        prefill_router_topk=extract(src, graphs_zig_path, "PREFILL_ROUTER_TOPK"),
+        prefill_router_bm=extract(src, graphs_zig_path, "PREFILL_ROUTER_BM"),
+        prefill_router_nsg=extract(src, graphs_zig_path, "PREFILL_ROUTER_NSG"),
+        prefill_router_splitn_bn=extract(src, graphs_zig_path, "PREFILL_ROUTER_SPLITN_BN"),
+        prefill_router_splitn_nsg=extract(src, graphs_zig_path, "PREFILL_ROUTER_SPLITN_NSG"),
+        prefill_router_splitn_max_m=extract(src, graphs_zig_path, "PREFILL_ROUTER_SPLITN_MAX_M"),
+        route_b256_bm=extract(src, graphs_zig_path, "ROUTE_B256_BM"),
+        route_b256_ntg=extract(src, graphs_zig_path, "ROUTE_B256_NTG"),
+        route_b256_single_tg_max_pairs=extract(src, graphs_zig_path, "ROUTE_B256_SINGLE_TG_MAX_PAIRS"),
+        route_par_tile_bm=extract(src, graphs_zig_path, "ROUTE_PAR_TILE_BM"),
+        route_par_hot_min_m=extract(src, graphs_zig_path, "ROUTE_PAR_HOT_MIN_M"),
+        route_par_fast_max_pairs=extract(src, graphs_zig_path, "ROUTE_PAR_FAST_MAX_PAIRS"),
+        route_par_max_pairs=extract(src, graphs_zig_path, "ROUTE_PAR_MAX_PAIRS"),
         qsa_idx_heads=extract(qsa_src, qsa_graphs_zig_path, "IDX_HEADS"),
         qsa_idx_dim=extract(qsa_src, qsa_graphs_zig_path, "IDX_DIM"),
         qsa_head_dim=extract(qsa_src, qsa_graphs_zig_path, "HEAD_DIM"),
@@ -1229,6 +1439,9 @@ def map_v2_graph(
     group_small_m: GroupSmallMSpec | None = None,
     group_small_m_hybrid: GroupSmallMHybridSpec | None = None,
     rot_router_gate: RotRouterGateSpec | None = None,
+    prefill_router_i8: PrefillRouterI8Spec | None = None,
+    route_b256: RouteB256Spec | None = None,
+    route_par: RouteParSpec | None = None,
     qsa: QsaSpec | None = None,
     router_softmax: RouterSoftmaxSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
@@ -1529,6 +1742,102 @@ def map_v2_graph(
             if not router_softmax.has_gate:
                 return f"nax_int8_moe_router_softmax_e{sizes.supported_experts}_k{sizes.supported_topk}_bf16"
         return None
+    if prefill_router_i8 is not None:
+        if (
+            prefill_router_i8.k_dim == sizes.supported_k_out
+            and prefill_router_i8.e_cnt == sizes.supported_experts
+        ):
+            if (
+                prefill_router_i8.kind == "fused"
+                and prefill_router_i8.tout == "bfloat16"
+                and prefill_router_i8.nk == sizes.prefill_router_topk
+                and prefill_router_i8.bm_t == sizes.prefill_router_bm
+                and prefill_router_i8.nsg_t == sizes.prefill_router_nsg
+            ):
+                return (
+                    f"nax_int8_moe_router_topk_gate_prefill_i8_"
+                    f"k{sizes.supported_k_out}_e{sizes.supported_experts}_k{sizes.prefill_router_topk}_bf16"
+                )
+            if (
+                prefill_router_i8.kind == "splitn_gemm"
+                and prefill_router_i8.bm_t == sizes.prefill_router_bm
+                and prefill_router_i8.bn_t == sizes.prefill_router_splitn_bn
+                and prefill_router_i8.nsg_t == sizes.prefill_router_splitn_nsg
+                and prefill_router_i8.split_k in (1, 4)
+            ):
+                return (
+                    f"nax_int8_moe_router_splitn_gemm_i8_"
+                    f"k{sizes.supported_k_out}_e{sizes.supported_experts}_sk{prefill_router_i8.split_k}"
+                )
+            if (
+                prefill_router_i8.kind == "splitn_softmax"
+                and prefill_router_i8.tout == "bfloat16"
+                and prefill_router_i8.nk == sizes.prefill_router_topk
+                and prefill_router_i8.split_k in (1, 4)
+            ):
+                return (
+                    f"nax_int8_moe_router_splitn_softmax_i8_"
+                    f"k{sizes.supported_k_out}_e{sizes.supported_experts}_k{sizes.prefill_router_topk}_"
+                    f"sk{prefill_router_i8.split_k}_bf16"
+                )
+        return None
+    if route_b256 is not None:
+        if route_b256.e_cnt == sizes.supported_experts:
+            if (
+                route_b256.stage == "tiles"
+                and route_b256.topk == sizes.prefill_router_topk
+                and route_b256.bm == sizes.route_b256_bm
+            ):
+                return (
+                    f"nax_int8_moe_route_tiles_b256_"
+                    f"e{sizes.supported_experts}_k{sizes.prefill_router_topk}_bm{sizes.route_b256_bm}"
+                )
+            if route_b256.stage == "hist" and route_b256.ntg == sizes.route_b256_ntg:
+                return f"nax_int8_moe_route_hist_b256_e{sizes.supported_experts}_ntg{sizes.route_b256_ntg}"
+            if (
+                route_b256.stage == "scan"
+                and route_b256.bm == sizes.route_b256_bm
+                and route_b256.ntg == sizes.route_b256_ntg
+            ):
+                return (
+                    f"nax_int8_moe_route_scan_b256_"
+                    f"e{sizes.supported_experts}_bm{sizes.route_b256_bm}_ntg{sizes.route_b256_ntg}"
+                )
+            if (
+                route_b256.stage == "scatter"
+                and route_b256.topk == sizes.prefill_router_topk
+                and route_b256.ntg == sizes.route_b256_ntg
+            ):
+                return (
+                    f"nax_int8_moe_route_scatter_b256_"
+                    f"e{sizes.supported_experts}_k{sizes.prefill_router_topk}_ntg{sizes.route_b256_ntg}"
+                )
+        return None
+    if route_par is not None:
+        if route_par.e_cnt == sizes.supported_experts:
+            if (
+                route_par.stage == "fast_inv"
+                and route_par.tile_bm == sizes.route_par_tile_bm
+                and route_par.topk == sizes.prefill_router_topk
+                and route_par.hot_min_m == sizes.route_par_hot_min_m
+            ):
+                return (
+                    f"nax_int8_moe_route_par_fast_inv_"
+                    f"e{sizes.supported_experts}_bm{sizes.route_par_tile_bm}_k{sizes.prefill_router_topk}_h{sizes.route_par_hot_min_m}"
+                )
+            if route_par.stage == "pass1":
+                return f"nax_int8_moe_route_par_pass1_e{sizes.supported_experts}"
+            if (
+                route_par.stage == "pass2_inv"
+                and route_par.tile_bm == sizes.route_par_tile_bm
+                and route_par.topk == sizes.prefill_router_topk
+                and route_par.hot_min_m == sizes.route_par_hot_min_m
+            ):
+                return (
+                    f"nax_int8_moe_route_par_pass2_inv_"
+                    f"e{sizes.supported_experts}_bm{sizes.route_par_tile_bm}_k{sizes.prefill_router_topk}_h{sizes.route_par_hot_min_m}"
+                )
+        return None
     if gemv is None:
         return None
     if gemv.b_blk != 256 or gemv.xt != "bfloat16" or gemv.ty != "bfloat16":
@@ -1653,6 +1962,25 @@ def parse_recording_texts(
                 raise ValueError(f"Ambiguous wy_prep seq_len for (n_chunks={nc_val}, b9={y_bkt}): {prev} vs {s_val}")
             wy_prep_seq_by_nc_b9[key] = s_val
 
+    # Pre-scan `hint8_moe_route_hist_b256` recorded pairs so `hint8_moe_route_scan_b256`
+    # (zero scalar params) derives its exact paired `max_tiles` bounds and verifies every
+    # `(b1, p01_cnt, short_cnt)` bucket non-circularly from the recording.
+    hist_b256_by_b1: dict[int, list[tuple[int, int, int]]] = collections.defaultdict(list)
+    for p in summary_order:
+        _lno, bname, tmpl_s_pre, _sp, _ss, _sm = summary_meta[p]
+        if bname != "hint8_moe_route_hist_b256":
+            continue
+        t_pre = parse_templates(tmpl_s_pre)
+        e_pre = int(t_pre["E"])
+        for _dl, _mm, pc_pre, sc_pre, _kd, _gx, _gy, _gz, _tx, _ty, _tz, _bf, cb_pre in det_by_pipe[p]:
+            mc_pre = C1_PAIRS_RE.search(cb_pre)
+            if not mc_pre:
+                continue
+            p_val = int(mc_pre.group(1))
+            mt_val = (p_val + sizes.route_b256_bm - 1) // sizes.route_b256_bm + min(e_pre, p_val)
+            b1_bkt = max(4096, mlx_alloc_bucket(mt_val * 16))
+            hist_b256_by_b1[b1_bkt].append((mt_val, pc_pre, sc_pre))
+
     rows: list[DispatchRow] = []
     for p in summary_order:
         line_no, base, tmpl_s, sum_p01, sum_short, sum_mm = summary_meta[p]
@@ -1663,6 +1991,9 @@ def parse_recording_texts(
         is_group_sm = base == GROUP_SMALL_M_BASE
         is_group_hyb = base == GROUP_SMALL_M_HYBRID_BASE
         is_rot_rg = base == ROT_ROUTER_GATE_BASE
+        is_prefill_ri8 = base in PREFILL_ROUTER_I8_BASES
+        is_route_b256 = base in ROUTE_B256_BASES
+        is_route_par = base in ROUTE_PAR_BASES
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
@@ -1694,6 +2025,12 @@ def parse_recording_texts(
             if is_rot_rg
             else "moe_router_softmax"
             if is_router_sm
+            else "moe_prefill_router_i8"
+            if is_prefill_ri8
+            else "moe_route_b256"
+            if is_route_b256
+            else "moe_route_par"
+            if is_route_par
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_rot_and_ab"
@@ -1726,6 +2063,9 @@ def parse_recording_texts(
         group_sm = derive_group_small_m_spec(base, tmpl) if is_group_sm else None
         group_hyb = derive_group_small_m_hybrid_spec(base, tmpl) if is_group_hyb else None
         rot_rg = derive_rot_router_gate_spec(base, tmpl) if is_rot_rg else None
+        prefill_ri8 = derive_prefill_router_i8_spec(base, tmpl) if is_prefill_ri8 else None
+        route_b256 = derive_route_b256_spec(base, tmpl) if is_route_b256 else None
+        route_par = derive_route_par_spec(base, tmpl) if is_route_par else None
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
@@ -1948,6 +2288,208 @@ def parse_recording_texts(
                     )
                 n_dim = gy
                 k_dim = rot_rg.k_dim
+            elif prefill_ri8 is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                kg = prefill_ri8.k_dim // 256
+                if prefill_ri8.kind == "fused":
+                    mc = C1_SHAPE2_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K] in '{cbytes}'")
+                    rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                    exp_tx = prefill_ri8.nsg_t * 32
+                    exp_gx = ((rec_m + prefill_ri8.bm_t - 1) // prefill_ri8.bm_t) * exp_tx
+                    if kind != "th" or rec_k != prefill_ri8.k_dim or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): unexpected prefill_router_i8 fused grid/shape "
+                            f"[{rec_m},{rec_k}] {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                        )
+                    tout_b = DTYPE_BYTES[prefill_ri8.tout]
+                    exp_b0 = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_b2 = max(4096, mlx_alloc_bucket(kg * rec_m * 4))
+                    exp_b3 = max(4096, mlx_alloc_bucket(prefill_ri8.e_cnt * rec_k))
+                    exp_b4 = max(4096, mlx_alloc_bucket(kg * prefill_ri8.e_cnt * 4))
+                    exp_b5 = max(4096, mlx_alloc_bucket(rec_k * 4))
+                    exp_b6 = max(4096, mlx_alloc_bucket(rec_m * prefill_ri8.nk * 4))
+                    exp_b7 = max(4096, mlx_alloc_bucket(rec_m * prefill_ri8.nk * tout_b))
+                    exp_b8 = max(4096, mlx_alloc_bucket(rec_m * tout_b))
+                    if (
+                        bm.get("b0") != exp_b0 or bm.get("b2") != exp_b2 or bm.get("b3") != exp_b3
+                        or bm.get("b4") != exp_b4 or bm.get("b5") != exp_b5 or bm.get("b6") != exp_b6
+                        or bm.get("b7") != exp_b7 or bm.get("b8") != exp_b8
+                    ):
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')} != expected prefill_router_i8 b0={exp_b0} (M={rec_m}, K={rec_k})"
+                        )
+                    n_dim = rec_m
+                    k_dim = rec_k
+                elif prefill_ri8.kind == "splitn_gemm":
+                    mc = C1_SHAPE2_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K] in '{cbytes}'")
+                    rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                    exp_tx = prefill_ri8.nsg_t * 32
+                    exp_gx = ((prefill_ri8.e_cnt + prefill_ri8.bn_t - 1) // prefill_ri8.bn_t) * exp_tx
+                    exp_gy = (rec_m + prefill_ri8.bm_t - 1) // prefill_ri8.bm_t
+                    if kind != "th" or rec_k != prefill_ri8.k_dim or gx != exp_gx or gy != exp_gy or gz != prefill_ri8.split_k or tx != exp_tx or ty != 1 or tz != 1:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): unexpected splitn_gemm_i8 grid/shape "
+                            f"[{rec_m},{rec_k}] {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                        )
+                    exp_b0 = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_b2 = max(4096, mlx_alloc_bucket(kg * rec_m * 4))
+                    exp_b3 = max(4096, mlx_alloc_bucket(prefill_ri8.e_cnt * rec_k))
+                    exp_b4 = max(4096, mlx_alloc_bucket(kg * prefill_ri8.e_cnt * 4))
+                    exp_b5 = max(4096, mlx_alloc_bucket(prefill_ri8.split_k * rec_m * prefill_ri8.e_cnt * 4))
+                    if (
+                        bm.get("b0") != exp_b0 or bm.get("b2") != exp_b2 or bm.get("b3") != exp_b3
+                        or bm.get("b4") != exp_b4 or bm.get("b5") != exp_b5
+                    ):
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')}/b5={bm.get('b5')} != expected splitn_gemm_i8 ({exp_b0}/{exp_b5}) for M={rec_m}"
+                        )
+                    n_dim = rec_m
+                    k_dim = rec_k
+                else:
+                    mc = C2_SHAPE_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c2:8=[M,K] in '{cbytes}'")
+                    rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                    if kind != "th" or rec_k != prefill_ri8.k_dim or gx != rec_m * 32 or gy != 1 or gz != 1 or tx != 32 or ty != 1 or tz != 1:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): unexpected splitn_softmax_i8 grid/shape "
+                            f"[{rec_m},{rec_k}] {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                        )
+                    tout_b = DTYPE_BYTES[prefill_ri8.tout]
+                    exp_b0 = max(4096, mlx_alloc_bucket(prefill_ri8.split_k * rec_m * prefill_ri8.e_cnt * 4))
+                    exp_b1 = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_b3 = max(4096, mlx_alloc_bucket(kg * rec_m * 4))
+                    exp_b4 = max(4096, mlx_alloc_bucket(rec_k * 4))
+                    exp_b5 = max(4096, mlx_alloc_bucket(rec_m * prefill_ri8.nk * 4))
+                    exp_b6 = max(4096, mlx_alloc_bucket(rec_m * prefill_ri8.nk * tout_b))
+                    exp_b7 = max(4096, mlx_alloc_bucket(rec_m * tout_b))
+                    if (
+                        bm.get("b0") != exp_b0 or bm.get("b1") != exp_b1 or bm.get("b3") != exp_b3
+                        or bm.get("b4") != exp_b4 or bm.get("b5") != exp_b5 or bm.get("b6") != exp_b6
+                        or bm.get("b7") != exp_b7
+                    ):
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): recorded b0={bm.get('b0')}/b1={bm.get('b1')} != expected splitn_softmax_i8 ({exp_b0}/{exp_b1}) for M={rec_m}"
+                        )
+                    n_dim = rec_m
+                    k_dim = rec_k
+            elif route_b256 is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                if route_b256.stage == "tiles":
+                    mc = C1_PAIRS_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c1:4=[P] in '{cbytes}'")
+                    pairs = int(mc.group(1))
+                    if kind != "th" or gx != 512 or gy != 1 or gz != 1 or tx != 512 or ty != 1 or tz != 1 or pairs <= 0 or pairs > sizes.route_b256_single_tg_max_pairs:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_tiles_b256 grid/P={pairs}")
+                    max_t = (pairs + route_b256.bm - 1) // route_b256.bm + min(route_b256.e_cnt, pairs)
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_t = max(4096, mlx_alloc_bucket(max_t * 16))
+                    if bm.get("b0") != exp_p or bm.get("b2") != exp_t or bm.get("b3") != 4096 or bm.get("b4") != exp_p or bm.get("b5") != exp_p:
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_tiles_b256 buffer mismatch in '{bufs}' (P={pairs}, max_t={max_t})")
+                    n_dim = pairs
+                    k_dim = max_t
+                elif route_b256.stage == "hist":
+                    mc = C1_PAIRS_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c1:4=[P] in '{cbytes}'")
+                    pairs = int(mc.group(1))
+                    exp_gx = route_b256.ntg * 512
+                    if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != 512 or ty != 1 or tz != 1 or pairs <= 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_hist_b256 grid/P={pairs}")
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_tgc = max(4096, mlx_alloc_bucket(route_b256.ntg * route_b256.e_cnt * 4))
+                    exp_sgo = max(4096, mlx_alloc_bucket(route_b256.ntg * 16 * route_b256.e_cnt * 4))
+                    if bm.get("b0") != exp_p or bm.get("b2") != exp_tgc or bm.get("b3") != exp_sgo:
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_hist_b256 buffer mismatch in '{bufs}' (P={pairs})")
+                    n_dim = pairs
+                    k_dim = route_b256.ntg
+                elif route_b256.stage == "scan":
+                    if kind != "th" or gx != 512 or gy != 1 or gz != 1 or tx != 512 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_scan_b256 grid")
+                    exp_tgc = max(4096, mlx_alloc_bucket(route_b256.ntg * route_b256.e_cnt * 4))
+                    b1_val = bm.get("b1", 0)
+                    if bm.get("b0") != exp_tgc or bm.get("b2") != 4096 or bm.get("b3") != exp_tgc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_scan_b256 tg_cnt/tcount/tg_base mismatch in '{bufs}'")
+                    paired = hist_b256_by_b1.get(b1_val)
+                    if not paired:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): route_scan_b256 b1={b1_val} has no paired hint8_moe_route_hist_b256 bucket"
+                        )
+                    sum_pc = sum(x[1] for x in paired)
+                    sum_sc = sum(x[2] for x in paired)
+                    if sum_pc != pc or sum_sc != sc:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): route_scan_b256 b1={b1_val} counts ({pc},{sc}) != paired hist_b256 counts ({sum_pc},{sum_sc})"
+                        )
+                    n_dim = max(x[0] for x in paired)
+                    k_dim = min(x[0] for x in paired)
+                else:
+                    mc = C1_PAIRS_RE.search(cbytes)
+                    if not mc:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing c1:4=[P] in '{cbytes}'")
+                    pairs = int(mc.group(1))
+                    exp_gx = route_b256.ntg * 512
+                    if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != 512 or ty != 1 or tz != 1 or pairs <= 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_scatter_b256 grid/P={pairs}")
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_tgc = max(4096, mlx_alloc_bucket(route_b256.ntg * route_b256.e_cnt * 4))
+                    exp_sgo = max(4096, mlx_alloc_bucket(route_b256.ntg * 16 * route_b256.e_cnt * 4))
+                    if bm.get("b0") != exp_p or bm.get("b2") != exp_tgc or bm.get("b3") != exp_sgo or bm.get("b4") != exp_p or bm.get("b5") != exp_p:
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_scatter_b256 buffer mismatch in '{bufs}' (P={pairs})")
+                    n_dim = pairs
+                    k_dim = route_b256.ntg
+            elif route_par is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_PAIRS_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:4=[P] in '{cbytes}'")
+                pairs = int(mc.group(1))
+                if route_par.stage == "fast_inv":
+                    if kind != "th" or gx != 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1 or pairs <= 0 or pairs > sizes.route_par_fast_max_pairs:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_par_fast_inv grid/P={pairs}")
+                    max_t = max(1, min(route_par.e_cnt, pairs) + pairs // route_par.tile_bm)
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_t = max(4096, mlx_alloc_bucket(max_t * 16))
+                    if (
+                        bm.get("b0") != exp_p or bm.get("b2") != exp_p or bm.get("b3") != exp_p
+                        or bm.get("b4") != exp_t or bm.get("b5") != 4096 or bm.get("b6") != exp_p
+                    ):
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_par_fast_inv buffer mismatch in '{bufs}' (P={pairs}, max_t={max_t})")
+                    n_dim = pairs
+                    k_dim = max_t
+                elif route_par.stage == "pass1":
+                    nb = (pairs + 255) // 256
+                    if kind != "th" or gx != nb * 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1 or pairs <= sizes.route_par_fast_max_pairs or pairs > sizes.route_par_max_pairs:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_par_pass1 grid/P={pairs}")
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_lr = max(4096, mlx_alloc_bucket(pairs))
+                    exp_bh = max(4096, mlx_alloc_bucket(nb * route_par.e_cnt * 4))
+                    if bm.get("b0") != exp_p or bm.get("b2") != exp_lr or bm.get("b3") != exp_bh:
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_par_pass1 buffer mismatch in '{bufs}' (P={pairs}, nb={nb})")
+                    n_dim = pairs
+                    k_dim = nb
+                else:
+                    nb = (pairs + 255) // 256
+                    if kind != "th" or gx != nb * 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1 or pairs <= sizes.route_par_fast_max_pairs or pairs > sizes.route_par_max_pairs:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected route_par_pass2_inv grid/P={pairs}")
+                    max_t = max(1, min(route_par.e_cnt, pairs) + pairs // route_par.tile_bm)
+                    exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                    exp_lr = max(4096, mlx_alloc_bucket(pairs))
+                    exp_bh = max(4096, mlx_alloc_bucket(nb * route_par.e_cnt * 4))
+                    exp_t = max(4096, mlx_alloc_bucket(max_t * 16))
+                    if (
+                        bm.get("b0") != exp_p or bm.get("b2") != exp_lr or bm.get("b3") != exp_bh
+                        or bm.get("b4") != exp_p or bm.get("b5") != exp_p or bm.get("b6") != exp_t
+                        or bm.get("b7") != 4096 or bm.get("b8") != exp_p
+                    ):
+                        raise ValueError(f"Detail line {dline_no} ({p}): route_par_pass2_inv buffer mismatch in '{bufs}' (P={pairs}, nb={nb}, max_t={max_t})")
+                    n_dim = pairs
+                    k_dim = max_t
             elif qsa is not None:
                 if base == "tnx_qsa_prep_idx_q":
                     if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 128) != 0:
@@ -2539,6 +3081,9 @@ def parse_recording_texts(
                 group_small_m=group_sm,
                 group_small_m_hybrid=group_hyb,
                 rot_router_gate=rot_rg,
+                prefill_router_i8=prefill_ri8,
+                route_b256=route_b256,
+                route_par=route_par,
                 qsa=qsa,
                 router_softmax=router_sm,
                 gdn_decode_replay=gdn_replay,
@@ -2563,6 +3108,9 @@ def parse_recording_texts(
                     group_sm,
                     group_hyb,
                     rot_rg,
+                    prefill_ri8,
+                    route_b256,
+                    route_par,
                     qsa,
                     router_sm,
                     gdn_replay,
@@ -3014,9 +3562,17 @@ def verify_define_rules_against_v1_zig(
         str(v1_metal_path),
     )
     fused_src = v1_fused_zig_path.read_text(encoding="utf-8")
+    hint4l_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_prefill_router_sort_rules_against_v1_texts(
+        fused_src,
+        hint4l_src,
+        rows,
+        str(v1_fused_zig_path),
+        str(v1_hint4l_moe_zig_path),
+    )
     verify_qsa_rules_against_v1_text(v1_qsa_zig_path.read_text(encoding="utf-8"), rows, str(v1_qsa_zig_path))
     verify_group_small_m_hybrid_rules_against_v1_text(
         v1_hint4l_moe_zig_path.read_text(encoding="utf-8"),
@@ -3058,6 +3614,112 @@ def verify_group_small_m_hybrid_rules_against_v1_text(
                 f"Line {r.record_line} ({r.base_name}): group_small_m_hybrid v1_defines mismatch vs {v1_hint4l_label}.\n"
                 f"  got:      {r.group_small_m_hybrid.v1_defines!r}\n  expected: {exp_hyb!r}"
             )
+
+
+def verify_prefill_router_sort_rules_against_v1_texts(
+    fused_zig_src: str,
+    hint4l_zig_src: str,
+    rows: list[DispatchRow],
+    v1_fused_label: str = "src/w8a8/hint8_moe_fused.zig",
+    v1_hint4l_label: str = "src/hint4l/moe.zig",
+) -> None:
+    """Non-circular cross-check of PrefillRouterI8Spec, RouteB256Spec, and RouteParSpec
+    `v1_defines` directly against `src/w8a8/hint8_moe_fused.zig` and `src/hint4l/moe.zig`.
+    """
+    fused_router_fns = {
+        "tnx_moe_router_topk_gate_prefill_i8": ("getRouterTopKGatePrefillI8Kernel", True),
+        "tnx_moe_router_splitn_gemm_i8": ("getRouterTopKGateSplitNGemmKernel", True),
+        "tnx_moe_router_splitn_softmax_i8": ("getRouterTopKGateSplitNSoftmaxKernel", False),
+    }
+    parsed_router: dict[str, tuple[str, bool]] = {}
+    for base, (fn_name, expect_mpp) in fused_router_fns.items():
+        m_fn = re.search(rf"fn {fn_name}\b.*?\n\}}", fused_zig_src, re.S)
+        if not m_fn:
+            raise ValueError(f"Could not locate `fn {fn_name}` in {v1_fused_label}")
+        body = m_fn.group(0)
+        if f'"{base}"' not in body:
+            raise ValueError(f"Kernel name `{base}` missing in `fn {fn_name}` ({v1_fused_label})")
+        if expect_mpp:
+            m_hdr = re.search(r'const hdr:\s*\[\*:0\]const u8\s*=\s*"(#define FUSED_MOE_MODE \d+\\n)"\s*\+\+\s*MPP_HEADER;', body)
+        else:
+            m_hdr = re.search(r'const hdr:\s*\[\*:0\]const u8\s*=\s*"(#define FUSED_MOE_MODE \d+\\n)";', body)
+        if not m_hdr:
+            raise ValueError(f"Could not parse hdr in `fn {fn_name}` ({v1_fused_label})")
+        parsed_router[base] = (m_hdr.group(1).replace("\\n", "\n"), expect_mpp)
+
+    parsed_b256: dict[str, str] = {}
+    m_rt = re.search(r"fn getRouteTilesKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_rt:
+        raise ValueError(f"Could not locate `fn getRouteTilesKernel` in {v1_fused_label}")
+    m_rt_h = re.search(r'else\s*\n\s*"(#define FUSED_MOE_MODE \d+\\n#include <metal_atomic>\\n)";', m_rt.group(0))
+    if not m_rt_h or '"hint8_moe_route_tiles_b256"' not in m_rt.group(0):
+        raise ValueError(f"Could not parse tiles_b256 header in `getRouteTilesKernel` ({v1_fused_label})")
+    parsed_b256["hint8_moe_route_tiles_b256"] = m_rt_h.group(1).replace("\\n", "\n")
+
+    m_rh = re.search(r"fn getRouteHistKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_rh:
+        raise ValueError(f"Could not locate `fn getRouteHistKernel` in {v1_fused_label}")
+    m_rh_h = re.search(r'"(#define FUSED_MOE_MODE \d+\\n#include <metal_atomic>\\n)"', m_rh.group(0))
+    if not m_rh_h or '"hint8_moe_route_hist_b256"' not in m_rh.group(0):
+        raise ValueError(f"Could not parse hist_b256 header in `getRouteHistKernel` ({v1_fused_label})")
+    parsed_b256["hint8_moe_route_hist_b256"] = m_rh_h.group(1).replace("\\n", "\n")
+
+    m_rs = re.search(r"fn getRouteScanKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_rs:
+        raise ValueError(f"Could not locate `fn getRouteScanKernel` in {v1_fused_label}")
+    m_rs_h = re.search(r'else\s*\n\s*"(#define FUSED_MOE_MODE \d+\\n)";', m_rs.group(0))
+    if not m_rs_h or '"hint8_moe_route_scan_b256"' not in m_rs.group(0):
+        raise ValueError(f"Could not parse scan_b256 header in `getRouteScanKernel` ({v1_fused_label})")
+    parsed_b256["hint8_moe_route_scan_b256"] = m_rs_h.group(1).replace("\\n", "\n")
+
+    m_rsc = re.search(r"fn getRouteScatterKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_rsc:
+        raise ValueError(f"Could not locate `fn getRouteScatterKernel` in {v1_fused_label}")
+    m_rsc_h = re.search(r'"(#define FUSED_MOE_MODE \d+\\n#include <metal_atomic>\\n)"', m_rsc.group(0))
+    if not m_rsc_h or '"hint8_moe_route_scatter_b256"' not in m_rsc.group(0):
+        raise ValueError(f"Could not parse scatter_b256 header in `getRouteScatterKernel` ({v1_fused_label})")
+    parsed_b256["hint8_moe_route_scatter_b256"] = m_rsc_h.group(1).replace("\\n", "\n")
+
+    par_fns = {
+        "hint4l_moe_route_par_pass1": "getRouteParPass1KernelLocked",
+        "hint4l_moe_route_par_fast_inv": "getRouteParFastInvKernelLocked",
+        "hint4l_moe_route_par_pass2_inv": "getRouteParPass2InvKernelLocked",
+    }
+    parsed_par: dict[str, str] = {}
+    for base, fn_name in par_fns.items():
+        m_fn = re.search(rf"fn {fn_name}\b.*?\n\}}", hint4l_zig_src, re.S)
+        if not m_fn:
+            raise ValueError(f"Could not locate `fn {fn_name}` in {v1_hint4l_label}")
+        body = m_fn.group(0)
+        if f'"{base}"' not in body:
+            raise ValueError(f"Kernel name `{base}` missing in `fn {fn_name}` ({v1_hint4l_label})")
+        m_hdr = re.search(r'"(#define HINT4_MOE_MODE [^"]+)"', body)
+        if not m_hdr:
+            raise ValueError(f"Could not parse HINT4_MOE_MODE header in `fn {fn_name}` ({v1_hint4l_label})")
+        parsed_par[base] = m_hdr.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.prefill_router_i8 is not None:
+            exp = parsed_router.get(r.base_name)
+            if exp is None or (r.prefill_router_i8.v1_defines, r.prefill_router_i8.needs_mpp) != exp:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): prefill_router_i8 v1_defines/mpp mismatch vs {v1_fused_label}: "
+                    f"got=({r.prefill_router_i8.v1_defines!r}, {r.prefill_router_i8.needs_mpp}) expected={exp!r}"
+                )
+        if r.route_b256 is not None:
+            exp = parsed_b256.get(r.base_name)
+            if exp is None or r.route_b256.v1_defines != exp:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): route_b256 v1_defines mismatch vs {v1_fused_label}: "
+                    f"got={r.route_b256.v1_defines!r} expected={exp!r}"
+                )
+        if r.route_par is not None:
+            exp = parsed_par.get(r.base_name)
+            if exp is None or r.route_par.v1_defines != exp:
+                raise ValueError(
+                    f"Line {r.record_line} ({r.base_name}): route_par v1_defines mismatch vs {v1_hint4l_label}: "
+                    f"got={r.route_par.v1_defines!r} expected={exp!r}"
+                )
 
 
 def verify_moe_route_gate_rules_against_v1_text(
@@ -3132,6 +3794,19 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const ROUTE_HYBRID_MAX_PAIRS: u32 = {sizes.route_hybrid_max_pairs};")
     out.append(f"pub const ROUTE_HYBRID_T_HOT: u32 = {sizes.route_hybrid_t_hot};")
     out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")
+    out.append(f"pub const PREFILL_ROUTER_TOPK: u32 = {sizes.prefill_router_topk};")
+    out.append(f"pub const PREFILL_ROUTER_BM: u32 = {sizes.prefill_router_bm};")
+    out.append(f"pub const PREFILL_ROUTER_NSG: u32 = {sizes.prefill_router_nsg};")
+    out.append(f"pub const PREFILL_ROUTER_SPLITN_BN: u32 = {sizes.prefill_router_splitn_bn};")
+    out.append(f"pub const PREFILL_ROUTER_SPLITN_NSG: u32 = {sizes.prefill_router_splitn_nsg};")
+    out.append(f"pub const PREFILL_ROUTER_SPLITN_MAX_M: u32 = {sizes.prefill_router_splitn_max_m};")
+    out.append(f"pub const ROUTE_B256_BM: u32 = {sizes.route_b256_bm};")
+    out.append(f"pub const ROUTE_B256_NTG: u32 = {sizes.route_b256_ntg};")
+    out.append(f"pub const ROUTE_B256_SINGLE_TG_MAX_PAIRS: u32 = {sizes.route_b256_single_tg_max_pairs};")
+    out.append(f"pub const ROUTE_PAR_TILE_BM: u32 = {sizes.route_par_tile_bm};")
+    out.append(f"pub const ROUTE_PAR_HOT_MIN_M: u32 = {sizes.route_par_hot_min_m};")
+    out.append(f"pub const ROUTE_PAR_FAST_MAX_PAIRS: u32 = {sizes.route_par_fast_max_pairs};")
+    out.append(f"pub const ROUTE_PAR_MAX_PAIRS: u32 = {sizes.route_par_max_pairs};")
     out.append(f"pub const QSA_IDX_HEADS: u32 = {sizes.qsa_idx_heads};")
     out.append(f"pub const QSA_IDX_DIM: u32 = {sizes.qsa_idx_dim};")
     out.append(f"pub const QSA_HEAD_DIM: u32 = {sizes.qsa_head_dim};")
@@ -3155,6 +3830,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(
         "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
         "moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, "
+        "moe_prefill_router_i8, moe_route_b256, moe_route_par, "
         "qsa_prep_idx_q, qsa_kvstats_part, "
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
@@ -3233,6 +3909,41 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    k_dim: u32,")
     out.append("    e_cnt: u32,")
     out.append("    xt: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const PrefillRouterI8Spec = struct {")
+    out.append("    kind: []const u8,")
+    out.append("    tout: []const u8,")
+    out.append("    k_dim: u32,")
+    out.append("    e_cnt: u32,")
+    out.append("    nk: u32,")
+    out.append("    bm_t: u32,")
+    out.append("    bn_t: u32,")
+    out.append("    nsg_t: u32,")
+    out.append("    split_k: u32,")
+    out.append("    needs_mpp: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const RouteB256Spec = struct {")
+    out.append("    stage: []const u8,")
+    out.append("    e_cnt: u32,")
+    out.append("    topk: u32,")
+    out.append("    bm: u32,")
+    out.append("    ntg: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const RouteParSpec = struct {")
+    out.append("    stage: []const u8,")
+    out.append("    e_cnt: u32,")
+    out.append("    tile_bm: u32,")
+    out.append("    topk: u32,")
+    out.append("    hot_min_m: u32,")
     out.append("    v1_source: []const u8,")
     out.append("    v1_defines: []const u8,")
     out.append("};")
@@ -3441,6 +4152,9 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    group_small_m: ?GroupSmallMSpec,")
     out.append("    group_small_m_hybrid: ?GroupSmallMHybridSpec,")
     out.append("    rot_router_gate: ?RotRouterGateSpec,")
+    out.append("    prefill_router_i8: ?PrefillRouterI8Spec,")
+    out.append("    route_b256: ?RouteB256Spec,")
+    out.append("    route_par: ?RouteParSpec,")
     out.append("    qsa: ?QsaSpec,")
     out.append("    router_softmax: ?RouterSoftmaxSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
@@ -3549,6 +4263,50 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .xt = "{zig_escape(rr.xt)}",')
             out.append(f'            .v1_source = "{zig_escape(rr.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(rr.v1_defines)}",')
+            out.append("        },")
+        if r.prefill_router_i8 is None:
+            out.append("        .prefill_router_i8 = null,")
+        else:
+            pr = r.prefill_router_i8
+            out.append("        .prefill_router_i8 = .{")
+            out.append(f'            .kind = "{zig_escape(pr.kind)}",')
+            out.append(f'            .tout = "{zig_escape(pr.tout)}",')
+            out.append(f"            .k_dim = {pr.k_dim},")
+            out.append(f"            .e_cnt = {pr.e_cnt},")
+            out.append(f"            .nk = {pr.nk},")
+            out.append(f"            .bm_t = {pr.bm_t},")
+            out.append(f"            .bn_t = {pr.bn_t},")
+            out.append(f"            .nsg_t = {pr.nsg_t},")
+            out.append(f"            .split_k = {pr.split_k},")
+            out.append(f"            .needs_mpp = {'true' if pr.needs_mpp else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(pr.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(pr.v1_defines)}",')
+            out.append("        },")
+        if r.route_b256 is None:
+            out.append("        .route_b256 = null,")
+        else:
+            rb = r.route_b256
+            out.append("        .route_b256 = .{")
+            out.append(f'            .stage = "{zig_escape(rb.stage)}",')
+            out.append(f"            .e_cnt = {rb.e_cnt},")
+            out.append(f"            .topk = {rb.topk},")
+            out.append(f"            .bm = {rb.bm},")
+            out.append(f"            .ntg = {rb.ntg},")
+            out.append(f'            .v1_source = "{zig_escape(rb.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(rb.v1_defines)}",')
+            out.append("        },")
+        if r.route_par is None:
+            out.append("        .route_par = null,")
+        else:
+            rp = r.route_par
+            out.append("        .route_par = .{")
+            out.append(f'            .stage = "{zig_escape(rp.stage)}",')
+            out.append(f"            .e_cnt = {rp.e_cnt},")
+            out.append(f"            .tile_bm = {rp.tile_bm},")
+            out.append(f"            .topk = {rp.topk},")
+            out.append(f"            .hot_min_m = {rp.hot_min_m},")
+            out.append(f'            .v1_source = "{zig_escape(rp.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(rp.v1_defines)}",')
             out.append("        },")
         if r.qsa is None:
             out.append("        .qsa = null,")
@@ -3831,6 +4589,7 @@ def run_negative_self_tests(
     zig_src = v1_zig_path.read_text(encoding="utf-8")
     metal_src = v1_metal_path.read_text(encoding="utf-8")
     fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
+    hint4l_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
     qsa_zig_src = v1_qsa_zig_path.read_text(encoding="utf-8")
     hint4l_moe_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
     epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
@@ -3876,6 +4635,9 @@ def run_negative_self_tests(
                     group_small_m=r.group_small_m,
                     group_small_m_hybrid=r.group_small_m_hybrid,
                     rot_router_gate=r.rot_router_gate,
+                    prefill_router_i8=r.prefill_router_i8,
+                    route_b256=r.route_b256,
+                    route_par=r.route_par,
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
@@ -3942,6 +4704,9 @@ def run_negative_self_tests(
                     group_small_m=r.group_small_m,
                     group_small_m_hybrid=r.group_small_m_hybrid,
                     rot_router_gate=r.rot_router_gate,
+                    prefill_router_i8=r.prefill_router_i8,
+                    route_b256=r.route_b256,
+                    route_par=r.route_par,
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
@@ -4352,7 +5117,35 @@ def run_negative_self_tests(
         raise RuntimeError("FAIL: map_v2_graph accepted unsupported hybrid T_HOT=8")
     print("[self-test] PASS map_v2_graph negative specs rejected (NORM=0, TG=128, NK=6, GK=1024, TOUT=float16, T_HOT=8)")
 
-    # Negative test 1k (non-circular): mutate HC_MODE 18 -> 19 and FROM_H 1 -> 0 in src/qwen4/hc.zig!
+    # Negative test 1k (non-circular): mutate FUSED_MOE_MODE 35 -> 36, MODE 9 -> 10, and PAR_SINGLE_PASS 1 -> 0!
+    mut_ri8 = fused_zig_src.replace('"#define FUSED_MOE_MODE 35\\n" ++ MPP_HEADER', '"#define FUSED_MOE_MODE 36\\n" ++ MPP_HEADER', 1)
+    assert mut_ri8 != fused_zig_src
+    try:
+        verify_prefill_router_sort_rules_against_v1_texts(mut_ri8, hint4l_zig_src, rows, "<mutated-ri8-zig>", "<hint4l>")
+    except ValueError as exc:
+        print(f"[self-test] PASS prefill_router_i8 MODE 35 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: prefill_router_i8 MODE 35 mutant was NOT caught!")
+
+    mut_b256 = fused_zig_src.replace('else\n        "#define FUSED_MOE_MODE 9\\n";', 'else\n        "#define FUSED_MOE_MODE 10\\n";', 1)
+    assert mut_b256 != fused_zig_src
+    try:
+        verify_prefill_router_sort_rules_against_v1_texts(mut_b256, hint4l_zig_src, rows, "<mutated-b256-zig>", "<hint4l>")
+    except ValueError as exc:
+        print(f"[self-test] PASS route_b256 MODE 9 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: route_b256 MODE 9 mutant was NOT caught!")
+
+    mut_par = hint4l_zig_src.replace("#define PAR_SINGLE_PASS 1\\n", "#define PAR_SINGLE_PASS 0\\n", 1)
+    assert mut_par != hint4l_zig_src
+    try:
+        verify_prefill_router_sort_rules_against_v1_texts(fused_zig_src, mut_par, rows, "<fused>", "<mutated-par-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS route_par PAR_SINGLE_PASS mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: route_par PAR_SINGLE_PASS mutant was NOT caught!")
+
+    # Negative test 1l (non-circular): mutate HC_MODE 18 -> 19 and FROM_H 1 -> 0 in src/qwen4/hc.zig!
     mut_hc_l1 = hc_zig_src.replace('"#define HC_MODE 18\\n#define HC_WITH_WRITE 1\\n"', '"#define HC_MODE 19\\n#define HC_WITH_WRITE 1\\n"', 1)
     assert mut_hc_l1 != hc_zig_src
     try:
@@ -4370,6 +5163,43 @@ def run_negative_self_tests(
         print(f"[self-test] PASS hc_up_mix FROM_H mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
         raise RuntimeError("FAIL: hc_up_mix FROM_H mutant was NOT caught!")
+
+    # Negative test 2c-prefill-router-sort (pre-parse): mutate M on L132, b1 on L160 scan, and P on L314!
+    pr_mut_lines = list(det_lines)
+    pr_idx = next(i for i, ln in enumerate(pr_mut_lines) if i >= 2 and "tnx_moe_router_topk_gate_prefill_i8" in ln and "c1:8=[1279,2048]" in ln)
+    pr_mut_lines[pr_idx] = pr_mut_lines[pr_idx].replace("c1:8=[1279,2048]", "c1:8=[64,2048]", 1).replace("\t10240\t1\t1\t", "\t512\t1\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(pr_mut_lines) + "\n", sum_text, sizes, "<pre-parse-prefill-ri8-m-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: prefill_router_i8 M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse prefill_router_i8 M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse prefill_router_i8 M mutant was NOT caught!")
+
+    sc_mut_lines = list(det_lines)
+    sc_idx = next(i for i, ln in enumerate(sc_mut_lines) if i >= 2 and "hint8_moe_route_scan_b256" in ln and "b1=8192" in ln)
+    sc_mut_lines[sc_idx] = sc_mut_lines[sc_idx].replace("b1=8192", "b1=4096", 1)
+    try:
+        parse_recording_texts("\n".join(sc_mut_lines) + "\n", sum_text, sizes, "<pre-parse-route-scan-b1-mutant>")
+    except ValueError as exc:
+        if "paired hint8_moe_route_hist_b256" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: route_scan_b256 b1 mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse route_scan_b256 b1 mutant caught by hist pair check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse route_scan_b256 b1 mutant was NOT caught!")
+
+    rp_mut_lines = list(det_lines)
+    rp_idx = next(i for i, ln in enumerate(rp_mut_lines) if i >= 2 and "hint4l_moe_route_par_pass2_inv" in ln and "c1:4=[2048]" in ln)
+    rp_mut_lines[rp_idx] = rp_mut_lines[rp_idx].replace("c1:4=[2048]", "c1:4=[4096]", 1).replace("\t2048\t1\t1\t", "\t4096\t1\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(rp_mut_lines) + "\n", sum_text, sizes, "<pre-parse-route-par-p-mutant>")
+    except ValueError as exc:
+        if "route_par_pass2_inv buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: route_par_pass2_inv P mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse route_par_pass2_inv P mutant caught by buffer check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse route_par_pass2_inv P mutant was NOT caught!")
 
     # Negative test 2c-hc (pre-parse): mutate M in raw detail TSV on hc_l1_fast and hc_prefill_down!
     hcl1_mut = list(det_lines)
@@ -4455,7 +5285,7 @@ def main() -> int:
         "--v1-hint4l-moe-zig",
         type=pathlib.Path,
         default=pathlib.Path("src/hint4l/moe.zig"),
-        help="Verbatim v1 HINT4L MoE host dispatch source for group_small_m_hybrid define cross-check",
+        help="Verbatim v1 HINT4L MoE host dispatch source for hybrid and route_par define cross-check",
     )
     ap.add_argument(
         "--v1-epilogue-zig",

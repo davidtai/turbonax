@@ -125,9 +125,13 @@ fn emitOneGraph(
 
     const kbody_raw = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(kbody_raw);
-    const kbody_min = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_ATTRS", "QS_METAL_MIN_ATTRS");
-    defer allocator.free(kbody_min);
-    const kbody = try std.mem.replaceOwned(u8, allocator, kbody_min, "QS_METAL_PASS_ATTRS", "QS_METAL_MIN_PASS_ATTRS");
+    const kbody = if (root == .map)
+        try allocator.dupe(u8, kbody_raw)
+    else blk_kbody: {
+        const kbody_min = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_ATTRS", "QS_METAL_MIN_ATTRS");
+        defer allocator.free(kbody_min);
+        break :blk_kbody try std.mem.replaceOwned(u8, allocator, kbody_min, "QS_METAL_PASS_ATTRS", "QS_METAL_MIN_PASS_ATTRS");
+    };
     defer allocator.free(kbody);
 
     const unique_headers = comptime blk: {
@@ -202,6 +206,12 @@ fn emitOneGraph(
             "#define TNX_ROUTE_HYBRID_MAX_PAIRS {d}\n" ++
             "#define TNX_ROUTE_HYBRID_T_HOT {d}\n" ++
             "#define TNX_ROUTE_HYBRID_SMEM_BYTES {d}u\n" ++
+            "#define TNX_PREFILL_ROUTER_TOPK {d}\n" ++
+            "#define TNX_PREFILL_ROUTER_FG {d}\n" ++
+            "#define TNX_ROUTE_B256_BM {d}\n" ++
+            "#define TNX_ROUTE_B256_NTG {d}\n" ++
+            "#define TNX_ROUTE_PAR_TILE_BM {d}\n" ++
+            "#define TNX_ROUTE_PAR_HOT_MIN_M {d}\n" ++
             "#define TNX_QSA_IDX_HEADS {d}\n" ++
             "#define TNX_QSA_IDX_DIM {d}\n" ++
             "#define TNX_QSA_HEAD_DIM {d}\n" ++
@@ -221,6 +231,12 @@ fn emitOneGraph(
             nax_int8_graphs.ROUTE_HYBRID_MAX_PAIRS,
             nax_int8_graphs.ROUTE_HYBRID_T_HOT,
             nax_int8_graphs.ROUTE_HYBRID_SMEM_BYTES,
+            nax_int8_graphs.PREFILL_ROUTER_TOPK,
+            nax_int8_graphs.PREFILL_ROUTER_FG,
+            nax_int8_graphs.ROUTE_B256_BM,
+            nax_int8_graphs.ROUTE_B256_NTG,
+            nax_int8_graphs.ROUTE_PAR_TILE_BM,
+            nax_int8_graphs.ROUTE_PAR_HOT_MIN_M,
             qsa_graphs.IDX_HEADS,
             qsa_graphs.IDX_DIM,
             qsa_graphs.HEAD_DIM,
