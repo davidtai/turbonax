@@ -224,8 +224,9 @@ struct AttnRmsNormRope64Hook {
 
         const float amax = metal::simd_max(max_abs_f4(rlo, rhi));
         const float qsc = metal::max(amax, 1e-20f) / 127.0f;
-        const char4 q0 = char4(metal::clamp(int4(metal::rint(rlo / qsc)), int4(-127), int4(127)));
-        const char4 q1 = char4(metal::clamp(int4(metal::rint(rhi / qsc)), int4(-127), int4(127)));
+        const float inv_qsc = metal::precise::divide(1.0f, qsc);
+        const char4 q0 = char4(metal::clamp(int4(metal::rint(rlo * inv_qsc)), int4(-127), int4(127)));
+        const char4 q1 = char4(metal::clamp(int4(metal::rint(rhi * inv_qsc)), int4(-127), int4(127)));
         out_q8 = uint2(as_type<uint>(q0), as_type<uint>(q1));
         out_qsc = qsc;
     }

@@ -1198,11 +1198,11 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_silu_quant_rf_part_f16 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn128_swz1 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn32_swz0 },
-    .{ .graph = graph_ple_gate_norm_joined_bf16 },
-    .{ .graph = graph_ple_dilated_conv_add_bf16 },
-    .{ .graph = graph_ple_dilated_conv_add_noprev_bf16 },
-    .{ .graph = graph_ple_gate_norm_conv_add_v2_bf16 },
-    .{ .graph = graph_ple_gate_norm_conv_add_v2_write_bf16 },
+    .{ .graph = graph_ple_gate_norm_joined_bf16, .math_mode = "fast" },
+    .{ .graph = graph_ple_dilated_conv_add_bf16, .math_mode = "fast" },
+    .{ .graph = graph_ple_dilated_conv_add_noprev_bf16, .math_mode = "fast" },
+    .{ .graph = graph_ple_gate_norm_conv_add_v2_bf16, .math_mode = "fast" },
+    .{ .graph = graph_ple_gate_norm_conv_add_v2_write_bf16, .math_mode = "fast" },
 };
 
 comptime {

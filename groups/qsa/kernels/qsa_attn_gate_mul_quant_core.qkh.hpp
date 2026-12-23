@@ -65,14 +65,14 @@ struct AttnGateMulLoader {
         const bfloat4 g0 = *(const device bfloat4*)(q_proj + q_off);
         const bfloat4 g1 = *(const device bfloat4*)(q_proj + q_off + 4u);
 
-        v0 = float(a0[0]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[0])));
-        v1 = float(a0[1]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[1])));
-        v2 = float(a0[2]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[2])));
-        v3 = float(a0[3]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[3])));
-        v4 = float(a1[0]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[0])));
-        v5 = float(a1[1]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[1])));
-        v6 = float(a1[2]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[2])));
-        v7 = float(a1[3]) * metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g1[3])));
+        v0 = float(a0[0]) * (1.0f / (1.0f + metal::exp(-float(g0[0]))));
+        v1 = float(a0[1]) * (1.0f / (1.0f + metal::exp(-float(g0[1]))));
+        v2 = float(a0[2]) * (1.0f / (1.0f + metal::exp(-float(g0[2]))));
+        v3 = float(a0[3]) * (1.0f / (1.0f + metal::exp(-float(g0[3]))));
+        v4 = float(a1[0]) * (1.0f / (1.0f + metal::exp(-float(g1[0]))));
+        v5 = float(a1[1]) * (1.0f / (1.0f + metal::exp(-float(g1[1]))));
+        v6 = float(a1[2]) * (1.0f / (1.0f + metal::exp(-float(g1[2]))));
+        v7 = float(a1[3]) * (1.0f / (1.0f + metal::exp(-float(g1[3]))));
     }
 #endif
 };

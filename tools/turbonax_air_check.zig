@@ -1553,8 +1553,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[0])))",
-        .mut_replacement = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(float(g0[0])))",
+        .mut_needle = "1.0f / (1.0f + metal::exp(-float(g0[0])))",
+        .mut_replacement = "1.0f / (1.0f + metal::exp(float(g0[0])))",
         .file_gen = "air_attn_epi4_gen.metal",
         .file_dir = "air_attn_epi4_dir.metal",
         .file_mut = "air_attn_epi4_mut.metal",
