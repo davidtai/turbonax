@@ -1717,6 +1717,19 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     try std.testing.expectEqual(@as(usize, 1), diag.metrics.user_alloca_count);
     try std.testing.expectEqual(@as(usize, 0), diag.metrics.user_alloca_budget);
 
+    // Pass case for allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1): exactly 1 alloca passes.
+    const clean_allowlisted_ir =
+        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [8 x float], align 4
+        \\  %2 = fadd contract float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    const allow_m = try lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, clean_allowlisted_ir, null);
+    try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_count);
+    try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_budget);
+
     // Mutant 2: allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1) exceeding its exact budget by +1 fails.
     const mutant_over_budget_ir =
         \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {

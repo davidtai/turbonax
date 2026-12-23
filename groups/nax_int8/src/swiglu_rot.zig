@@ -3,9 +3,18 @@
 //!
 //! Computes fused SwiGLU + SplitMix64 sign flip + 256-point FWHT rotation on `[M, 2*INTER] bf16`
 //! gate/up pairs into `[M, INTER] bf16` pre-rotated activations.
-//! Refuses any `M == 0`, any `INTER` not a positive multiple of `256` (or `> 16384`),
-//! mismatched `y1.shape[1] != 2 * act_rot.shape[1]`, wrong dtypes, non-contiguous layouts,
-//! or aliasing output buffers.
+//!
+//! ## Ordering contract (`hint8_moe_swiglu_rot_dep` replacement)
+//! Both `hint8_moe_swiglu_rot` and `hint8_moe_swiglu_rot_dep` map to the single non-dep graph
+//! `nax_int8_moe_swiglu_rot_512_bf16` (`encodeSwigluRot` takes no dummy `DEP` buffer). In v1,
+//! `DEP` existed solely to enforce read-after-write ordering in MLX's graph scheduler after an
+//! in-place Stage-1 write. Under Quicksilver's explicit single-CommandBuffer encoder, the caller
+//! MUST issue `enc.memoryBarrierBuffers()` between the preceding producer of `y1` and
+//! `encodeSwigluRot` whenever `y1` was written earlier in the same compute encoder.
+//!
+//! Refuses any `M == 0`, any `INTER != SUPPORTED_INTER` (`512`, matching the single compiled
+//! served graph `nax_int8_moe_swiglu_rot_512_bf16`), mismatched `y1.shape[1] != 2 * act_rot.shape[1]`,
+//! wrong dtypes, non-contiguous layouts, or aliasing output buffers.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -18,7 +27,8 @@ const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const FWHT_BLOCK: u32 = 256;
-pub const MAX_SIGN_LUT_INTER: u32 = 16384;
+/// Single-owner supported `INTER` matching the compiled served graph `nax_int8_moe_swiglu_rot_512_bf16`.
+pub const SUPPORTED_INTER: u32 = 512;
 
 pub const SwigluRotSpec = struct {
     /// Gate+Up input `[M, 2 * INTER]`, BF16, row-contiguous.
@@ -58,7 +68,7 @@ fn validateSwigluRotDims(
     const m_rows = try op_contract.checkedPosDimU32(af.shape[0]);
     const inter = try op_contract.checkedPosDimU32(af.shape[1]);
 
-    if ((inter % FWHT_BLOCK) != 0 or inter > MAX_SIGN_LUT_INTER) return error.InvalidShape;
+    if (inter != SUPPORTED_INTER) return error.InvalidShape;
     const two_inter = std.math.mul(u32, inter, 2) catch return error.InvalidShape;
     if (yf.shape[0] != af.shape[0] or yf.shape[1] != @as(i32, @intCast(two_inter))) {
         return error.InvalidShape;
@@ -73,6 +83,10 @@ fn validateSwigluRotDims(
     };
 }
 
+/// Contract for `nax_int8_moe_swiglu_rot_512_bf16` (covers both `hint8_moe_swiglu_rot` and
+/// `hint8_moe_swiglu_rot_dep`). Callers migrating from `hint8_moe_swiglu_rot_dep` MUST place
+/// `enc.memoryBarrierBuffers()` before calling `encodeSwigluRot` to order reads of `y1` after
+/// any preceding write in the same compute encoder.
 pub const SWIGLU_ROT_CONTRACT: op_contract.OpContract(SwigluRotArg, dispatch.Route, void, SwigluRotDims) = .{
     .args = .init(.{
         .y1 = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -140,18 +154,18 @@ test "nax_int8/swiglu_rot: comptime ABI slots and fail-closed shape/dtype contra
     try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "act_rot"));
     try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(root));
 
-    // Boundary valid shapes: INTER in {256, 512, 16384}.
-    for ([_]usize{ 256, 512, MAX_SIGN_LUT_INTER }) |inter| {
+    // Valid shape: exact single-owner served width `SUPPORTED_INTER` (512).
+    {
         const facts: op_contract.Facts(SwigluRotArg) = .init(.{
-            .y1 = dispatch.makeFakeFacts(&.{ 4, inter * 2 }, .bfloat16, 1),
-            .act_rot = dispatch.makeFakeFacts(&.{ 4, inter }, .bfloat16, 2),
+            .y1 = dispatch.makeFakeFacts(&.{ 4, SUPPORTED_INTER * 2 }, .bfloat16, 1),
+            .act_rot = dispatch.makeFakeFacts(&.{ 4, SUPPORTED_INTER }, .bfloat16, 2),
         });
         const v = try op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &facts, {});
         try std.testing.expectEqual(@as(u32, 4), v.dims.m_rows);
-        try std.testing.expectEqual(@as(u32, @intCast(inter)), v.dims.inter);
+        try std.testing.expectEqual(SUPPORTED_INTER, v.dims.inter);
     }
 
-    // Fail-closed: M=0, non-256-multiple INTER, INTER > MAX_SIGN_LUT_INTER, mismatched width, wrong dtypes, aliasing.
+    // Fail-closed: M=0, any INTER != 512 (including other 256-multiples), mismatched width, wrong dtypes, aliasing.
     {
         const f_m0: op_contract.Facts(SwigluRotArg) = .init(.{
             .y1 = dispatch.makeFakeFacts(&.{ 0, 1024 }, .bfloat16, 1),
@@ -159,17 +173,13 @@ test "nax_int8/swiglu_rot: comptime ABI slots and fail-closed shape/dtype contra
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_m0, {}));
 
-        const f_bad_inter: op_contract.Facts(SwigluRotArg) = .init(.{
-            .y1 = dispatch.makeFakeFacts(&.{ 4, 768 }, .bfloat16, 1),
-            .act_rot = dispatch.makeFakeFacts(&.{ 4, 384 }, .bfloat16, 2),
-        });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_bad_inter, {}));
-
-        const f_big_inter: op_contract.Facts(SwigluRotArg) = .init(.{
-            .y1 = dispatch.makeFakeFacts(&.{ 4, (MAX_SIGN_LUT_INTER + 256) * 2 }, .bfloat16, 1),
-            .act_rot = dispatch.makeFakeFacts(&.{ 4, MAX_SIGN_LUT_INTER + 256 }, .bfloat16, 2),
-        });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_big_inter, {}));
+        for ([_]usize{ 256, 384, 768, 1024, 16384 }) |bad_inter| {
+            const f_bad_inter: op_contract.Facts(SwigluRotArg) = .init(.{
+                .y1 = dispatch.makeFakeFacts(&.{ 4, bad_inter * 2 }, .bfloat16, 1),
+                .act_rot = dispatch.makeFakeFacts(&.{ 4, bad_inter }, .bfloat16, 2),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_bad_inter, {}));
+        }
 
         const f_mismatch: op_contract.Facts(SwigluRotArg) = .init(.{
             .y1 = dispatch.makeFakeFacts(&.{ 4, 512 }, .bfloat16, 1),
