@@ -111,38 +111,116 @@ struct QsaScoreDecodeCore {
                 pk6 = float(p_ptr[6]); pk7 = float(p_ptr[7]);
             }
 
+            auto reduce_dot_u4 = [&](uint4 qr) __attribute__((always_inline)) -> float {
+                float d0 = bf_lo(qr.x) * pk0;
+                float d1 = bf_hi(qr.x) * pk1;
+                d0 = fma(bf_lo(qr.y), pk2, d0); d1 = fma(bf_hi(qr.y), pk3, d1);
+                d0 = fma(bf_lo(qr.z), pk4, d0); d1 = fma(bf_hi(qr.z), pk5, d1);
+                d0 = fma(bf_lo(qr.w), pk6, d0); d1 = fma(bf_hi(qr.w), pk7, d1);
+                float d = d0 + d1;
+                d += simd_shuffle_xor(d, ushort(1));
+                d += simd_shuffle_xor(d, ushort(2));
+                d += simd_shuffle_xor(d, ushort(4));
+                d += simd_shuffle_xor(d, ushort(8));
+                return max(d, 0.0f);
+            };
+
             const bool q_vec = (reinterpret_cast<ulong>(q_buf) & 15ul) == 0ul;
-            for (uint r = 0u; r < n_q; ++r) {
-                float sum_r = 0.0f;
+            const ulong h_stride = ulong(n_q) * 128ul;
+            const ulong h_stride2 = h_stride * 2ul;
+            const ulong h_stride3 = h_stride * 3ul;
+            const device bfloat* q_r = q_buf + ulong(lk) * 8ul;
+            device float* out_p = out_buf + ulong(blk);
+
+            if (q_vec) {
+                if (n_q == 3u) {
+                    // Specialized unrolled n_q=3 (L113/L101) fast path: compile-time head strides,
+                    // 4 pipelined uint4 loads per row, zero loop overhead.
+                    const uint4 r0h0 = *reinterpret_cast<const device uint4*>(q_r);
+                    const uint4 r0h1 = *reinterpret_cast<const device uint4*>(q_r + 384ul);
+                    const uint4 r0h2 = *reinterpret_cast<const device uint4*>(q_r + 768ul);
+                    const uint4 r0h3 = *reinterpret_cast<const device uint4*>(q_r + 1152ul);
+                    float s0 = 0.0f;
+                    s0 += reduce_dot_u4(r0h0);
+                    s0 += reduce_dot_u4(r0h1);
+                    s0 += reduce_dot_u4(r0h2);
+                    s0 += reduce_dot_u4(r0h3);
+                    if (lk == 0u) out_p[0] = s0;
+
+                    const uint4 r1h0 = *reinterpret_cast<const device uint4*>(q_r + 128ul);
+                    const uint4 r1h1 = *reinterpret_cast<const device uint4*>(q_r + 512ul);
+                    const uint4 r1h2 = *reinterpret_cast<const device uint4*>(q_r + 896ul);
+                    const uint4 r1h3 = *reinterpret_cast<const device uint4*>(q_r + 1280ul);
+                    float s1 = 0.0f;
+                    s1 += reduce_dot_u4(r1h0);
+                    s1 += reduce_dot_u4(r1h1);
+                    s1 += reduce_dot_u4(r1h2);
+                    s1 += reduce_dot_u4(r1h3);
+                    if (lk == 0u) out_p[nb_tot] = s1;
+
+                    const uint4 r2h0 = *reinterpret_cast<const device uint4*>(q_r + 256ul);
+                    const uint4 r2h1 = *reinterpret_cast<const device uint4*>(q_r + 640ul);
+                    const uint4 r2h2 = *reinterpret_cast<const device uint4*>(q_r + 1024ul);
+                    const uint4 r2h3 = *reinterpret_cast<const device uint4*>(q_r + 1408ul);
+                    float s2 = 0.0f;
+                    s2 += reduce_dot_u4(r2h0);
+                    s2 += reduce_dot_u4(r2h1);
+                    s2 += reduce_dot_u4(r2h2);
+                    s2 += reduce_dot_u4(r2h3);
+                    if (lk == 0u) out_p[ulong(nb_tot) * 2ul] = s2;
+                } else if (n_q == 4u) {
+                    // Specialized unrolled n_q=4 (L89) fast path: compile-time head strides (512/1024/1536).
 #pragma clang loop unroll(full)
-                for (uint h = 0u; h < 4u; ++h) {
-                    const device bfloat* q_ptr = q_buf + (ulong(h) * ulong(n_q) + ulong(r)) * 128ul + ulong(lk) * 8ul;
-                    float qf0, qf1, qf2, qf3, qf4, qf5, qf6, qf7;
-                    if (q_vec) {
-                        const uint4 qr = *reinterpret_cast<const device uint4*>(q_ptr);
-                        qf0 = bf_lo(qr.x); qf1 = bf_hi(qr.x);
-                        qf2 = bf_lo(qr.y); qf3 = bf_hi(qr.y);
-                        qf4 = bf_lo(qr.z); qf5 = bf_hi(qr.z);
-                        qf6 = bf_lo(qr.w); qf7 = bf_hi(qr.w);
-                    } else {
-                        qf0 = float(q_ptr[0]); qf1 = float(q_ptr[1]);
-                        qf2 = float(q_ptr[2]); qf3 = float(q_ptr[3]);
-                        qf4 = float(q_ptr[4]); qf5 = float(q_ptr[5]);
-                        qf6 = float(q_ptr[6]); qf7 = float(q_ptr[7]);
+                    for (ulong r = 0ul; r < 4ul; ++r) {
+                        const device bfloat* qr_b = q_r + r * 128ul;
+                        const uint4 q0 = *reinterpret_cast<const device uint4*>(qr_b);
+                        const uint4 q1 = *reinterpret_cast<const device uint4*>(qr_b + 512ul);
+                        const uint4 q2 = *reinterpret_cast<const device uint4*>(qr_b + 1024ul);
+                        const uint4 q3 = *reinterpret_cast<const device uint4*>(qr_b + 1536ul);
+                        float sr = 0.0f;
+                        sr += reduce_dot_u4(q0);
+                        sr += reduce_dot_u4(q1);
+                        sr += reduce_dot_u4(q2);
+                        sr += reduce_dot_u4(q3);
+                        if (lk == 0u) out_p[r * ulong(nb_tot)] = sr;
                     }
-                    float d0 = qf0 * pk0;
-                    float d1 = qf1 * pk1;
-                    d0 = fma(qf2, pk2, d0); d1 = fma(qf3, pk3, d1);
-                    d0 = fma(qf4, pk4, d0); d1 = fma(qf5, pk5, d1);
-                    d0 = fma(qf6, pk6, d0); d1 = fma(qf7, pk7, d1);
-                    float d = d0 + d1;
-                    d += simd_shuffle_xor(d, ushort(1));
-                    d += simd_shuffle_xor(d, ushort(2));
-                    d += simd_shuffle_xor(d, ushort(4));
-                    d += simd_shuffle_xor(d, ushort(8));
-                    sum_r += max(d, 0.0f);
+                } else {
+                    for (uint r = 0u; r < n_q; ++r) {
+                        const uint4 qr0 = *reinterpret_cast<const device uint4*>(q_r);
+                        const uint4 qr1 = *reinterpret_cast<const device uint4*>(q_r + h_stride);
+                        const uint4 qr2 = *reinterpret_cast<const device uint4*>(q_r + h_stride2);
+                        const uint4 qr3 = *reinterpret_cast<const device uint4*>(q_r + h_stride3);
+                        float sum_r = 0.0f;
+                        sum_r += reduce_dot_u4(qr0);
+                        sum_r += reduce_dot_u4(qr1);
+                        sum_r += reduce_dot_u4(qr2);
+                        sum_r += reduce_dot_u4(qr3);
+                        if (lk == 0u) *out_p = sum_r;
+                        q_r += 128ul;
+                        out_p += nb_tot;
+                    }
                 }
-                if (lk == 0u) out_buf[ulong(r) * ulong(nb_tot) + ulong(blk)] = sum_r;
+            } else {
+                for (uint r = 0u; r < n_q; ++r) {
+                    float sum_r = 0.0f;
+                    for (uint h = 0u; h < 4u; ++h) {
+                        const device bfloat* q_ptr = q_r + ulong(h) * h_stride;
+                        float d0 = float(q_ptr[0]) * pk0;
+                        float d1 = float(q_ptr[1]) * pk1;
+                        d0 = fma(float(q_ptr[2]), pk2, d0); d1 = fma(float(q_ptr[3]), pk3, d1);
+                        d0 = fma(float(q_ptr[4]), pk4, d0); d1 = fma(float(q_ptr[5]), pk5, d1);
+                        d0 = fma(float(q_ptr[6]), pk6, d0); d1 = fma(float(q_ptr[7]), pk7, d1);
+                        float d = d0 + d1;
+                        d += simd_shuffle_xor(d, ushort(1));
+                        d += simd_shuffle_xor(d, ushort(2));
+                        d += simd_shuffle_xor(d, ushort(4));
+                        d += simd_shuffle_xor(d, ushort(8));
+                        sum_r += max(d, 0.0f);
+                    }
+                    if (lk == 0u) *out_p = sum_r;
+                    q_r += 128ul;
+                    out_p += nb_tot;
+                }
             }
             return;
         }
@@ -157,12 +235,22 @@ struct QsaScoreDecodeCore {
             const device int* gids_buf = b.qs__op_gids;
             const device int* vflags_buf = b.qs__op_vflags;
 
-            const int ratio = int(p.qs__op_ratio);
+            constexpr int RATIO = TNX_QSA_RATIO_SERVED;
+            static_assert(RATIO == 4, "QsaScoreDecodeCore extra path requires RATIO == 4");
+            (void)p.qs__op_ratio;
             const int n_htail = int(p.qs__op_n_htail);
             const uint rope_dims = p.qs__op_rope_dims;
             const int abs_blk0 = int(p.qs__op_abs_blk0);
             const float rope_theta = as_type<float>(p.qs__op_rope_theta_bits);
             const float eps = as_type<float>(p.qs__op_eps_bits);
+            const size_t h_stride = size_t(n_q) * 128u;
+            const float kn0 = float(knorm_buf[lane]);
+            const float kn1 = float(knorm_buf[lane + 32u]);
+            const float kn2 = float(knorm_buf[lane + 64u]);
+            const float kn3 = float(knorm_buf[lane + 96u]);
+            bool rope_ready = false;
+            float cs_cached = 1.0f;
+            float sn_cached = 0.0f;
 
             for (uint r = sgid; r < n_q; r += 8u) {
                 const uint vis_idx = b_idx * n_q + r;
@@ -171,58 +259,61 @@ struct QsaScoreDecodeCore {
                     continue;
                 }
 
-                float acc0 = 0.0f;
-                float acc1 = 0.0f;
-                float acc2 = 0.0f;
-                float acc3 = 0.0f;
-                const int g_base = int(vis_idx) * ratio;
-                for (int j = 0; j < ratio; ++j) {
-                    const int rid = gids_buf[g_base + j];
-                    const device bfloat* src = (rid < n_htail)
-                        ? (tail_buf + size_t(rid) * 128u)
-                        : (kraw_buf + size_t(rid - n_htail) * 128u);
-                    acc0 += float(src[lane]);
-                    acc1 += float(src[lane + 32u]);
-                    acc2 += float(src[lane + 64u]);
-                    acc3 += float(src[lane + 96u]);
-                }
+                const int g_base = int(vis_idx) * RATIO;
+                const int r0 = gids_buf[g_base + 0];
+                const int r1 = gids_buf[g_base + 1];
+                const int r2 = gids_buf[g_base + 2];
+                const int r3 = gids_buf[g_base + 3];
+                const device bfloat* s0 = (r0 < n_htail) ? (tail_buf + size_t(r0) * 128u) : (kraw_buf + size_t(r0 - n_htail) * 128u);
+                const device bfloat* s1 = (r1 < n_htail) ? (tail_buf + size_t(r1) * 128u) : (kraw_buf + size_t(r1 - n_htail) * 128u);
+                const device bfloat* s2 = (r2 < n_htail) ? (tail_buf + size_t(r2) * 128u) : (kraw_buf + size_t(r2 - n_htail) * 128u);
+                const device bfloat* s3 = (r3 < n_htail) ? (tail_buf + size_t(r3) * 128u) : (kraw_buf + size_t(r3 - n_htail) * 128u);
+                const float acc0 = (((float(s0[lane]) + float(s1[lane])) + float(s2[lane])) + float(s3[lane]));
+                const float acc1 = (((float(s0[lane + 32u]) + float(s1[lane + 32u])) + float(s2[lane + 32u])) + float(s3[lane + 32u]));
+                const float acc2 = (((float(s0[lane + 64u]) + float(s1[lane + 64u])) + float(s2[lane + 64u])) + float(s3[lane + 64u]));
+                const float acc3 = (((float(s0[lane + 96u]) + float(s1[lane + 96u])) + float(s2[lane + 96u])) + float(s3[lane + 96u]));
 
-                const float inv_r = 1.0f / float(ratio);
-                float v0 = float(bfloat(acc0 * inv_r));
-                float v1 = float(bfloat(acc1 * inv_r));
-                float v2 = float(bfloat(acc2 * inv_r));
-                float v3 = float(bfloat(acc3 * inv_r));
+                float v0 = float(bfloat(acc0 * 0.25f));
+                float v1 = float(bfloat(acc1 * 0.25f));
+                float v2 = float(bfloat(acc2 * 0.25f));
+                float v3 = float(bfloat(acc3 * 0.25f));
 
                 const float ss = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
                 const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + eps);
-                v0 = float(bfloat((v0 * inv_rms) * float(knorm_buf[lane])));
-                v1 = float(bfloat((v1 * inv_rms) * float(knorm_buf[lane + 32u])));
-                v2 = float(bfloat((v2 * inv_rms) * float(knorm_buf[lane + 64u])));
-                v3 = float(bfloat((v3 * inv_rms) * float(knorm_buf[lane + 96u])));
+                v0 = float(bfloat((v0 * inv_rms) * kn0));
+                v1 = float(bfloat((v1 * inv_rms) * kn1));
+                v2 = float(bfloat((v2 * inv_rms) * kn2));
+                v3 = float(bfloat((v3 * inv_rms) * kn3));
 
                 if (rope_dims == 64u) {
-                    const float pos = float(abs_blk0 + int(b_idx) * ratio);
-                    const float inv_freq = pow(rope_theta, -float(2u * lane) / 64.0f);
-                    const float ang = pos * inv_freq;
-                    const float cs = cos(ang);
-                    const float sn = sin(ang);
-                    const float r0 = v0 * cs - v1 * sn;
-                    const float r1 = v0 * sn + v1 * cs;
+                    if (!rope_ready) {
+                        const float pos = float(abs_blk0 + int(b_idx) * RATIO);
+                        const float inv_freq = pow(rope_theta, -float(2u * lane) / 64.0f);
+                        const float ang = pos * inv_freq;
+                        cs_cached = cos(ang);
+                        sn_cached = sin(ang);
+                        rope_ready = true;
+                    }
+                    const float r0 = v0 * cs_cached - v1 * sn_cached;
+                    const float r1 = v0 * sn_cached + v1 * cs_cached;
                     v0 = r0;
                     v1 = r1;
                 }
 
                 float total = 0.0f;
-#pragma clang loop unroll(full)
-                for (uint h = 0u; h < 4u; ++h) {
-                    const size_t q_off = size_t(h * n_q + r) * 128u;
-                    const float q0 = float(q_buf[q_off + lane]);
-                    const float q1 = float(q_buf[q_off + lane + 32u]);
-                    const float q2 = float(q_buf[q_off + lane + 64u]);
-                    const float q3 = float(q_buf[q_off + lane + 96u]);
+                const device bfloat* q_h0 = q_buf + size_t(r) * 128u + lane;
+                auto accum_head = [&](const device bfloat* qp) __attribute__((always_inline)) {
+                    const float q0 = float(qp[0]);
+                    const float q1 = float(qp[32u]);
+                    const float q2 = float(qp[64u]);
+                    const float q3 = float(qp[96u]);
                     const float dh = simd_sum(fma(q0, v0, fma(q1, v1, fma(q2, v2, q3 * v3))));
                     total += max(0.0f, dh);
-                }
+                };
+                accum_head(q_h0);
+                accum_head(q_h0 + h_stride);
+                accum_head(q_h0 + h_stride * 2u);
+                accum_head(q_h0 + h_stride * 3u);
 
                 if (lane == 0u) {
                     out_buf[ulong(r) * ulong(nb_tot) + ulong(nb_hist + b_idx)] = total;

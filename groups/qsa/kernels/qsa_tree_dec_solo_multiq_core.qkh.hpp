@@ -3,14 +3,14 @@
 // (`QsaTreeDecSoloMultiqCore`).
 //
 // Exact 0-ULP port of `tnx_qsa_tree_dec_solo_multiq` (`QSA_KERNEL == 37`, `QSA_TREE_BATCH_SOLO == 1`,
-// `QSA_TREE_BATCH_NO_STRIDES == 0`, `K37_ALLOW_W8 == 1`, `GQA == 8`, `NS == 40`, `MAX_W in {2,3,4,5,6,8}`):
+// `QSA_TREE_BATCH_NO_STRIDES == 0`, `K37_ALLOW_W8 == 1`, `GQA == 8`, runtime `NS`, `MAX_W in {2,3,4,5,6,8}`):
 //   Covers `L83` (`MAX_W=3`), `L86`/`L264` (`MAX_W=4`), `L99` (`MAX_W=5`), `L118` (`MAX_W=6`),
 //   `L774`/`L775` (`MAX_W=2`), `L776` (`MAX_W=3`), and `MAX_W=8` (`W=7,8`) — 3,574 served calls.
 //
 // 1 TG per `(split, hk_id)`: deduplicates/unions history blocks across all `qL` queries and streams
 // each KV token ONCE from DRAM into shared `k_tg/v_tg` for all 8 Q-heads x `qL` queries.
 // Writes `(pacc, pml)` directly in `QsaSmallSMergeCore` (`L49`) layout.
-// Zero user stack allocas. Grid: `(NS, Hk, 1)` = `(40, 2, 1)`, Threadgroup: `(256, 1, 1)`.
+// Zero user stack allocas. Grid: `(n_splits, Hk, 1)`, Threadgroup: `(256, 1, 1)`.
 
 #ifndef TURBONAX_QSA_TREE_DEC_SOLO_MULTIQ_CORE_QKH_HPP
 #define TURBONAX_QSA_TREE_DEC_SOLO_MULTIQ_CORE_QKH_HPP
@@ -27,7 +27,6 @@ struct QsaTreeDecSoloMultiqLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kMaxW = kMaxWVal;
-    QS_STATIC_CONSTEXPR int kNs = 40;
     QS_STATIC_CONSTEXPR int kGqa = 8;
 
     template <typename CtxT>
@@ -85,7 +84,7 @@ struct QsaTreeDecSoloMultiqCore {
 
         constexpr int K37_MAX_W = InLoader::kMaxW;
         constexpr int GQA = InLoader::kGqa; // 8
-        constexpr int NS = InLoader::kNs;   // 40
+        const int NS = int(p.qs__op_n_splits);
         constexpr uint K37_WMASK_BITS = (K37_MAX_W <= 5) ? 5u : 8u;
         constexpr uint K37_WMASK_MASK = (1u << K37_WMASK_BITS) - 1u;
         constexpr int K37_MAX_KB = 512;
@@ -115,6 +114,7 @@ struct QsaTreeDecSoloMultiqCore {
         threadgroup K37Smem& sm = *reinterpret_cast<threadgroup K37Smem*>(smem_raw);
 
         const int split = int(QS_BLOCK_IDX_X());
+        if (NS < 1 || split >= NS) return;
         const int hk_id = int(QS_BLOCK_IDX_Y());
         const ushort lane = ushort(QS_HW_LANE_ID());
         const int sgid = int(QS_HW_WARP_ID());
@@ -355,8 +355,8 @@ struct QsaTreeDecSoloMultiqCore {
         int n_u = 0;
         if (KB == 0) {
             const int U = hist_complete;
-            const int u_lo = (U * split) / NS;
-            const int u_hi = (U * (split + 1)) / NS;
+            const int u_lo = (NS == 40) ? ((U * split) / 40) : ((U * split) / NS);
+            const int u_hi = (NS == 40) ? ((U * (split + 1)) / 40) : ((U * (split + 1)) / NS);
             n_u = min(u_hi - u_lo, K37_SLICE_CAP);
             const uint full_mask = (1u << qL) - 1u;
             for (int u = tix; u < n_u; u += 256) {
@@ -365,8 +365,8 @@ struct QsaTreeDecSoloMultiqCore {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else if (tot_diff == 0u) {
             const int U = min(n0, K37_MAX_KB);
-            const int u_lo = (U * split) / NS;
-            const int u_hi = (U * (split + 1)) / NS;
+            const int u_lo = (NS == 40) ? ((U * split) / 40) : ((U * split) / NS);
+            const int u_hi = (NS == 40) ? ((U * (split + 1)) / 40) : ((U * (split + 1)) / NS);
             n_u = min(u_hi - u_lo, K37_SLICE_CAP);
             const uint full_mask = (1u << qL) - 1u;
             for (int u = tix; u < n_u; u += 256) {
@@ -475,8 +475,8 @@ struct QsaTreeDecSoloMultiqCore {
             if constexpr (K37_MAX_W > 7) prefix_w(7, sb7);
 
             const int U = run_u;
-            const int u_lo = (U * split) / NS;
-            const int u_hi = (U * (split + 1)) / NS;
+            const int u_lo = (NS == 40) ? ((U * split) / 40) : ((U * split) / NS);
+            const int u_hi = (NS == 40) ? ((U * (split + 1)) / 40) : ((U * (split + 1)) / NS);
             n_u = min(u_hi - u_lo, K37_SLICE_CAP);
 
             auto scatter_w = [&](int sb, int so, uint2 mp) __attribute__((always_inline)) {

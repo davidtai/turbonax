@@ -66,6 +66,7 @@ pub const encodeScoreDecodeExtra = verify_score_decode.encodeScoreDecodeExtra;
 pub const encodeScoreDecodeExtraWithPso = verify_score_decode.encodeScoreDecodeExtraWithPso;
 pub const ScoreDecodeExtraSpec = verify_score_decode.ScoreDecodeExtraSpec;
 
+pub const planTreeDecSoloSplits = verify_tree_sdpa.planTreeDecSoloSplits;
 pub const encodeTreeDecSoloMultiq = verify_tree_sdpa.encodeTreeDecSoloMultiq;
 pub const encodeTreeDecSoloMultiqWithPso = verify_tree_sdpa.encodeTreeDecSoloMultiqWithPso;
 pub const TreeDecSoloSpec = verify_tree_sdpa.TreeDecSoloSpec;

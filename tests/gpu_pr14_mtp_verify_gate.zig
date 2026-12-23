@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Served-Dispatch Verification & 1-Process M5 Ultra Speed Gate for PR #14 (MTP Verify Kernels):
-//!   1. `tnx_gdn_verify_1disp_fused_ab_final` (`gdn_verify_1disp_fused_ab_final_tl{2,3}_bf16`):
+//!   1. `tnx_gdn_verify_1disp_fused_ab_final` (`gdn_verify_1disp_fused_ab_final_tl{2,3,4}_bf16`):
 //!      L107 (TL=2) & L59 (TL=3) — read-only live state + replay consistency + mutant.
 //!   2. `tnx_attn_gate_mul_rot` (`qsa_attn_gate_mul_rot_bf16`): L33 — M=1..8, Q_STRIDE={8192,9856}.
 //!   3. `tnx_attn_prep_from_joined_kraw` & `_idxq` (`qsa_attn_prep_joined_kraw{_idxq}_bf16`):
@@ -261,6 +261,7 @@ fn verifyGdnVerify1Disp(
         calls: f64,
     };
     const cases = [_]Case{
+        .{ .tl = 4, .qs_stride = 12288, .z_off = 8192, .z_stride = 12288, .joined = true, .row_line = 37, .calls = 5012.0 },
         .{ .tl = 3, .qs_stride = 12288, .z_off = 8192, .z_stride = 12288, .joined = true, .row_line = 59, .calls = 2882.0 },
         .{ .tl = 2, .qs_stride = 12288, .z_off = 8192, .z_stride = 12288, .joined = true, .row_line = 107, .calls = 602.0 },
         .{ .tl = 3, .qs_stride = 8192, .z_off = 0, .z_stride = 4096, .joined = false, .row_line = null, .calls = 0.0 },
@@ -414,7 +415,7 @@ fn verifyGdnVerify1Disp(
             try checkExactU16("gdn_v1d.replay_conv_out", v2_cout.view.hostSlice(u16).?, rep_cout.hostSlice(u16).?);
         }
 
-        // Core-math GPU mutant on L59 (TL=3 joined).
+        // Core-math GPU mutant on L37 (TL=4 joined).
         if (ci == 0) {
             const MutCtx = struct { spec: v1d.Verify1DispSpec };
             const mctx = MutCtx{ .spec = v2_spec };
@@ -492,7 +493,12 @@ fn verifyGdnVerify1Disp(
                 _ = speed_gate.recordRow(
                     rline,
                     "tnx_gdn_verify_1disp_fused_ab_final",
-                    if (tc.tl == 2) "gdn_verify_1disp_fused_ab_final_tl2_bf16" else "gdn_verify_1disp_fused_ab_final_tl3_bf16",
+                    switch (tc.tl) {
+                        2 => "gdn_verify_1disp_fused_ab_final_tl2_bf16",
+                        3 => "gdn_verify_1disp_fused_ab_final_tl3_bf16",
+                        4 => "gdn_verify_1disp_fused_ab_final_tl4_bf16",
+                        else => unreachable,
+                    },
                     t.v1_us,
                     t.v2_us,
                     tc.calls,
@@ -500,7 +506,7 @@ fn verifyGdnVerify1Disp(
             }
         }
     }
-    std.debug.print("[PR14] PASS GDN verify_1disp (TL=2,3 joined+standalone, 0-ULP + readonly + replay + mutant)\n", .{});
+    std.debug.print("[PR14] PASS GDN verify_1disp (TL=2,3,4 joined+standalone, 0-ULP + readonly + replay + mutant)\n", .{});
 }
 
 // =============================================================================
@@ -1133,8 +1139,8 @@ fn verifyScoreDecode(
                 .patch = .{
                     .name = "score_decode_relu_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "sum_r += max(d, 0.0f);",
-                    .replacement = "sum_r -= max(d, 0.0f);",
+                    .needle = "return max(d, 0.0f);",
+                    .replacement = "return -max(d, 0.0f);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
             }};
@@ -1173,28 +1179,27 @@ fn verifyScoreDecode(
                         }
                     }.f,
                 );
-                _ = speed_gate.recordRow(113, "tnx_qsa_score_decode", "qsa_score_decode_bf16", t.v1_us, t.v2_us, 552.0);
+                _ = speed_gate.recordRow(113, "tnx_qsa_score_decode", "qsa_score_decode_bf16", t.v1_us, t.v2_us, 396.0);
             }
         }
     }
 
-    const ExtraCase = struct { n_q: u32, nb: u32, n_extra: u32, n_htail: u32, rope_dims: u32, time_row: bool };
+    const ExtraCase = struct { n_q: u32, nb: u32, n_extra: u32, n_htail: u32, rope_dims: u32, row_line: ?u32, calls: f64 };
     const extra_cases = [_]ExtraCase{
-        .{ .n_q = 3, .nb = 1024, .n_extra = 2, .n_htail = 3, .rope_dims = 64, .time_row = true },
-        .{ .n_q = 1, .nb = 64, .n_extra = 1, .n_htail = 0, .rope_dims = 64, .time_row = false },
-        .{ .n_q = 8, .nb = 65, .n_extra = 3, .n_htail = 1, .rope_dims = 0, .time_row = false },
-        .{ .n_q = 12, .nb = 33, .n_extra = sd.MAX_N_EXTRA, .n_htail = 2, .rope_dims = 64, .time_row = false },
-        .{ .n_q = 2, .nb = 0, .n_extra = 1, .n_htail = 0, .rope_dims = 64, .time_row = false },
+        .{ .n_q = 4, .nb = 1024, .n_extra = 2, .n_htail = 3, .rope_dims = 64, .row_line = 89, .calls = 922.0 },
+        .{ .n_q = 3, .nb = 1024, .n_extra = 2, .n_htail = 3, .rope_dims = 64, .row_line = 101, .calls = 704.0 },
+        .{ .n_q = 1, .nb = 64, .n_extra = 1, .n_htail = 0, .rope_dims = 64, .row_line = null, .calls = 0.0 },
+        .{ .n_q = 8, .nb = 65, .n_extra = 3, .n_htail = 1, .rope_dims = 0, .row_line = null, .calls = 0.0 },
+        .{ .n_q = 12, .nb = 33, .n_extra = sd.MAX_N_EXTRA, .n_htail = 2, .rope_dims = 64, .row_line = null, .calls = 0.0 },
     };
     for (extra_cases, 0..) |tc, ci| {
         try arena.reset();
         const nb_tot = tc.nb + tc.n_extra;
-        const pool_rows = @max(@as(u32, 1), tc.nb);
         const tail_rows = @max(@as(u32, 1), tc.n_htail);
         const kraw_rows = @max(@as(u32, 8), tc.n_q + 4);
 
         const q_t = try arena.allocTensor(&.{ 1, 4, @intCast(tc.n_q), 128 }, .bfloat16);
-        const pool_t = try arena.allocTensor(&.{ 1, @intCast(pool_rows), 128 }, .bfloat16);
+        const pool_t = try arena.allocTensor(&.{ 1, @intCast(tc.nb), 128 }, .bfloat16);
         const tail_t = try arena.allocTensor(&.{ 1, @intCast(tail_rows), 128 }, .bfloat16);
         const kraw_t = try arena.allocTensor(&.{ 1, @intCast(kraw_rows), 128 }, .bfloat16);
         const knorm_t = try arena.allocTensor(&.{128}, .bfloat16);
@@ -1376,8 +1381,10 @@ fn verifyScoreDecode(
                 mctx,
                 dispFn,
             );
+        }
 
-            if (run_timing and tc.time_row) {
+        if (run_timing) {
+            if (tc.row_line) |rline| {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, tot_tgs: u32 };
                 const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: sd.ScoreDecodeExtraSpec };
                 const t = try runAbbaPair(
@@ -1398,7 +1405,7 @@ fn verifyScoreDecode(
                         }
                     }.f,
                 );
-                _ = speed_gate.recordRow(89, "tnx_qsa_score_decode_extra", "qsa_score_decode_extra_bf16", t.v1_us, t.v2_us, 3030.0);
+                _ = speed_gate.recordRow(rline, "tnx_qsa_score_decode_extra", "qsa_score_decode_extra_bf16", t.v1_us, t.v2_us, tc.calls);
             }
         }
     }
@@ -1431,16 +1438,25 @@ fn verifyTreeSdpaAndMerge(
         tree_mode: bool,
         nb_blk_limit: u32,
         row_line: ?u32,
+        v2_name: []const u8,
         calls: f64,
+        run_oracle: bool = false,
     };
     const cases = [_]Case{
-        .{ .q_len = 3, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = 83, .calls = 3574.0 },
-        .{ .q_len = 2, .p0 = 515, .kb = 64, .distinct_blks = false, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .calls = 0.0 },
-        .{ .q_len = 4, .p0 = 513, .kb = 64, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 130, .row_line = null, .calls = 0.0 },
-        .{ .q_len = 5, .p0 = 514, .kb = 64, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 131, .row_line = null, .calls = 0.0 },
-        .{ .q_len = 6, .p0 = 512, .kb = 64, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .calls = 0.0 },
-        .{ .q_len = 7, .p0 = 259, .kb = 32, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 67, .row_line = null, .calls = 0.0 },
-        .{ .q_len = 8, .p0 = 257, .kb = 0, .distinct_blks = false, .tree_mode = true, .nb_blk_limit = 0, .row_line = null, .calls = 0.0 },
+        // Served large-p0 (kb=512, NS=40) across EVERY width 2..8, chain + tree as served:
+        .{ .q_len = 3, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = 83, .v2_name = "qsa_tree_dec_solo_multiq_w3_bf16", .calls = 1092.0 },
+        .{ .q_len = 4, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = 86, .v2_name = "qsa_tree_dec_solo_multiq_w4_bf16", .calls = 1002.0 },
+        .{ .q_len = 5, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w5_bf16", .calls = 0.0 },
+        .{ .q_len = 6, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w6_bf16", .calls = 0.0 },
+        .{ .q_len = 8, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w8_bf16", .calls = 0.0 },
+        .{ .q_len = 2, .p0 = 4099, .kb = 512, .distinct_blks = false, .tree_mode = true, .nb_blk_limit = 0, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w2_bf16", .calls = 0.0 },
+        .{ .q_len = 3, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 1026, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w3_bf16", .calls = 0.0 },
+        .{ .q_len = 6, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 1026, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w6_bf16", .calls = 0.0 },
+        .{ .q_len = 7, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 1026, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w8_bf16", .calls = 0.0 },
+        .{ .q_len = 8, .p0 = 4099, .kb = 512, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 1026, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w8_bf16", .calls = 0.0 },
+        // Small-p0 request-start cases (v1 NS < 40 via planTreeDecSoloSplits):
+        .{ .q_len = 3, .p0 = 123, .kb = 32, .distinct_blks = true, .tree_mode = false, .nb_blk_limit = 0, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w3_bf16", .calls = 0.0 },
+        .{ .q_len = 4, .p0 = 514, .kb = 128, .distinct_blks = true, .tree_mode = true, .nb_blk_limit = 130, .row_line = null, .v2_name = "qsa_tree_dec_solo_multiq_w4_bf16", .calls = 0.0, .run_oracle = true },
     };
 
     const scale: f32 = 0.0625;
@@ -1450,8 +1466,9 @@ fn verifyTreeSdpaAndMerge(
         try arena.reset();
         const ql: usize = tc.q_len;
         const p0: usize = tc.p0;
-        const kb_alloc: usize = @max(@as(usize, 1), tc.kb);
+        const kb_alloc: usize = tc.kb;
         const max_w = try ts.maxWForQLen(tc.q_len);
+        const ns = try ts.planTreeDecSoloSplits(tc.p0, tc.q_len, tc.q_len, tc.kb, 4, tc.nb_blk_limit);
 
         const q_t = try arena.allocTensor(&.{ 1, 16, @intCast(ql), 256 }, .bfloat16);
         const nk_t = try arena.allocTensor(&.{ 1, 2, @intCast(ql), 256 }, .bfloat16);
@@ -1469,35 +1486,31 @@ fn verifyTreeSdpaAndMerge(
         fillBf16(hv_t.hostSlice(u16).?, 0xE105 + ci, 0.8);
 
         const hist_complete: i32 = @intCast(p0 / 4);
-        if (tc.kb > 0) {
-            for (0..ql) |w| {
-                const row = blk_t.hostSlice(i32).?[w * tc.kb .. (w + 1) * tc.kb];
-                const stride_b: usize = @max(@as(usize, 1), @as(usize, @intCast(hist_complete)) / tc.kb);
-                const shift: usize = if (tc.distinct_blks) (w % 3) else 0;
-                const fill_n: usize = if (tc.distinct_blks and w == ql - 1) tc.kb - 2 else tc.kb - 1;
-                var prev: i32 = -1;
-                for (0..tc.kb) |j| {
-                    if (j < fill_n) {
-                        var bid: i32 = @intCast(j * stride_b + shift);
-                        if (bid <= prev) bid = prev + 1;
-                        if (bid < hist_complete) {
-                            row[j] = bid;
-                            prev = bid;
-                        } else if (tc.nb_blk_limit > 0 and bid == hist_complete) {
-                            row[j] = hist_complete;
-                            prev = bid;
-                        } else {
-                            row[j] = 0x7fffffff;
-                        }
-                    } else if (j == fill_n and tc.nb_blk_limit > 0) {
+        for (0..ql) |w| {
+            const row = blk_t.hostSlice(i32).?[w * tc.kb .. (w + 1) * tc.kb];
+            const stride_b: usize = @max(@as(usize, 1), @as(usize, @intCast(hist_complete)) / tc.kb);
+            const shift: usize = if (tc.distinct_blks) (w % 3) else 0;
+            const fill_n: usize = if (tc.distinct_blks and w == ql - 1) tc.kb - 2 else tc.kb - 1;
+            var prev: i32 = -1;
+            for (0..tc.kb) |j| {
+                if (j < fill_n) {
+                    var bid: i32 = @intCast(j * stride_b + shift);
+                    if (bid <= prev) bid = prev + 1;
+                    if (bid < hist_complete) {
+                        row[j] = bid;
+                        prev = bid;
+                    } else if (tc.nb_blk_limit > 0 and bid == hist_complete) {
                         row[j] = hist_complete;
+                        prev = bid;
                     } else {
                         row[j] = 0x7fffffff;
                     }
+                } else if (j == fill_n and tc.nb_blk_limit > 0) {
+                    row[j] = hist_complete;
+                } else {
+                    row[j] = 0x7fffffff;
                 }
             }
-        } else {
-            @memset(blk_t.hostSlice(i32).?, 0);
         }
 
         for (0..ql) |w| {
@@ -1517,7 +1530,7 @@ fn verifyTreeSdpaAndMerge(
         mv[0] = 4;
         mv[1] = scale_bits_i32;
         mv[2] = @intCast(tc.q_len);
-        mv[3] = @intCast(if (tc.kb > 0) tc.kb else kb_alloc);
+        mv[3] = @intCast(tc.kb);
         mv[4] = 1;
         mv[5] = 0;
         mv[6] = @intCast(tc.q_len);
@@ -1530,12 +1543,13 @@ fn verifyTreeSdpaAndMerge(
         mv[8 + 9] = if (tc.tree_mode) 1 else 0;
         mv[8 + 10] = @intCast(tc.kb);
 
-        const v1_pacc = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), 40, 256 }, .float32, false);
-        const v1_pml = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), 40, 2 }, .float32, false);
+        const ns_i: i32 = @intCast(ns);
+        const v1_pacc = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), ns_i, 256 }, .float32, false);
+        const v1_pml = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), ns_i, 2 }, .float32, false);
         const v1_out = try allocGuardedTensor(arena, &.{ 1, 16, @intCast(ql), 256 }, .bfloat16, false);
 
-        const v2_pacc = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), 40, 256 }, .float32, true);
-        const v2_pml = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), 40, 2 }, .float32, true);
+        const v2_pacc = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), ns_i, 256 }, .float32, true);
+        const v2_pml = try allocGuardedTensor(arena, &.{ 16, @intCast(ql), ns_i, 2 }, .float32, true);
         const v2_out = try allocGuardedTensor(arena, &.{ 1, 16, @intCast(ql), 256 }, .bfloat16, true);
 
         const v1_p_ins = [_]qs.Tensor{ q_t, nk_t, nv_t, blk_t, anc_t, meta_t, hk_t, hv_t };
@@ -1543,7 +1557,7 @@ fn verifyTreeSdpaAndMerge(
         const p_tmpls = [_]qs.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
-            .{ .name = "NS", .value = .{ .int = 40 } },
+            .{ .name = "NS", .value = .{ .int = @intCast(ns) } },
             .{ .name = "MAX_W", .value = .{ .int = @intCast(max_w) } },
         };
         var gen_p = try qs.custom_kernel.generateSource(
@@ -1563,7 +1577,7 @@ fn verifyTreeSdpaAndMerge(
         defer gen_p.deinit(allocator);
         const v1_p_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_p.source, gen_p.fn_name_z, .mlx_safe);
         const v1_p_comp: CompiledV1 = .{ .gen = gen_p, .pso = v1_p_pso };
-        _ = try dispatchV1Custom(ctx, &v1_p_comp, &v1_p_ins, &v1_p_outs, .{ 40 * 256, 2, 1 }, .{ 256, 1, 1 }, false);
+        _ = try dispatchV1Custom(ctx, &v1_p_comp, &v1_p_ins, &v1_p_outs, .{ ns * 256, 2, 1 }, .{ 256, 1, 1 }, false);
 
         const v1_m_ins = [_]qs.Tensor{ v1_pacc.view, v1_pml.view };
         const v1_m_outs = [_]qs.Tensor{v1_out.view};
@@ -1632,21 +1646,32 @@ fn verifyTreeSdpaAndMerge(
         _ = try harness.assertGuardedEqualAndUntouched(v1_pml, v2_pml, "tree_dec_solo.pml");
         _ = try harness.assertGuardedEqualAndUntouched(v1_out, v2_out, "small_s_merge.out");
 
-        // Independent f64 SDPA oracle on dense KB==0 branching-tree case!
-        if (tc.kb == 0) {
+        // Independent f64 sparse-block + tail + branching-tree SDPA oracle on small-p0 tree case!
+        if (tc.run_oracle) {
             const h: usize = 0;
             const hk: usize = 0;
+            const tail_start: usize = (p0 / 4) * 4;
             for (0..ql) |w| {
                 const mask = anc_t.hostSlice(u32).?[w];
+                const blks_w = blk_t.hostSlice(i32).?[w * tc.kb .. (w + 1) * tc.kb];
                 var scores = try allocator.alloc(f64, p0 + ql);
                 defer allocator.free(scores);
                 var valid = try allocator.alloc(bool, p0 + ql);
                 defer allocator.free(valid);
+                @memset(valid, false);
+                for (blks_w) |b_id| {
+                    if (b_id >= 0 and b_id < hist_complete) {
+                        const base: usize = @as(usize, @intCast(b_id)) * 4;
+                        for (0..4) |j| valid[base + j] = true;
+                    }
+                }
+                for (tail_start..p0) |pos| valid[pos] = true;
+                for (0..ql) |j| {
+                    if (((mask >> @intCast(j)) & 1) != 0) valid[p0 + j] = true;
+                }
                 var max_s: f64 = -std.math.inf(f64);
                 for (0..p0 + ql) |pos| {
-                    const is_v = (pos < p0) or (((mask >> @intCast(pos - p0)) & 1) != 0);
-                    valid[pos] = is_v;
-                    if (!is_v) {
+                    if (!valid[pos]) {
                         scores[pos] = -std.math.inf(f64);
                         continue;
                     }
@@ -1763,31 +1788,33 @@ fn verifyTreeSdpaAndMerge(
                     dispFn,
                 );
             }
+        }
 
-            if (run_timing) {
-                if (tc.row_line) |rline| {
-                    const V1P = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                    const V2P = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: ts.TreeDecSoloSpec };
-                    const tp = try runAbbaPair(
-                        V1P{ .ctx = ctx, .v1 = &v1_p_comp, .ins = &v1_p_ins, .outs = &v1_p_outs },
-                        struct {
-                            fn f(c: V1P, timed: bool) anyerror!f64 {
-                                return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 40 * 256, 2, 1 }, .{ 256, 1, 1 }, timed);
-                            }
-                        }.f,
-                        V2P{ .ctx = ctx, .pso = v2_p_pso, .spec = v2_p_spec },
-                        struct {
-                            fn f(c: V2P, timed: bool) anyerror!f64 {
-                                var cb = try c.ctx.beginCommandBuffer(timed);
-                                var enc = try cb.beginCompute();
-                                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, c.pso, c.spec);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                        }.f,
-                    );
-                    _ = speed_gate.recordRow(rline, "tnx_qsa_tree_dec_solo_multiq", "qsa_tree_dec_solo_multiq_w3_bf16", tp.v1_us, tp.v2_us, tc.calls);
+        if (run_timing) {
+            if (tc.row_line) |rline| {
+                const V1P = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ns: u32 };
+                const V2P = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: ts.TreeDecSoloSpec };
+                const tp = try runAbbaPair(
+                    V1P{ .ctx = ctx, .v1 = &v1_p_comp, .ins = &v1_p_ins, .outs = &v1_p_outs, .ns = ns },
+                    struct {
+                        fn f(c: V1P, timed: bool) anyerror!f64 {
+                            return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.ns * 256, 2, 1 }, .{ 256, 1, 1 }, timed);
+                        }
+                    }.f,
+                    V2P{ .ctx = ctx, .pso = v2_p_pso, .spec = v2_p_spec },
+                    struct {
+                        fn f(c: V2P, timed: bool) anyerror!f64 {
+                            var cb = try c.ctx.beginCommandBuffer(timed);
+                            var enc = try cb.beginCompute();
+                            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, c.pso, c.spec);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        }
+                    }.f,
+                );
+                _ = speed_gate.recordRow(rline, "tnx_qsa_tree_dec_solo_multiq", tc.v2_name, tp.v1_us, tp.v2_us, tc.calls);
 
+                if (ci == 0) {
                     const V1M = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ql: u32 };
                     const V2M = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: ts.SmallSMergeSpec };
                     const tm = try runAbbaPair(
@@ -1814,8 +1841,10 @@ fn verifyTreeSdpaAndMerge(
         }
     }
 
-    // Standalone L49 fallback-path (> 128 splits) & max-boundary (q_len=32, NS=256) parity checks.
+    // Standalone L49 served shapes (NS=65 q=1 exercising NS%4==1 tail; NS=16 q=3) + fallback (>128) & max (q=32, NS=256).
     for ([_]struct { ql: u32, ns: u32 }{
+        .{ .ql = 1, .ns = 65 },
+        .{ .ql = 3, .ns = 16 },
         .{ .ql = 3, .ns = 130 },
         .{ .ql = ts.MAX_MERGE_Q_LEN, .ns = ts.MAX_MERGE_NS },
     }) |mc| {
@@ -1869,7 +1898,7 @@ fn verifyTreeSdpaAndMerge(
         }
         _ = try harness.assertGuardedEqualAndUntouched(v1_o, v2_o, "small_s_merge.fallback.out");
     }
-    std.debug.print("[PR14] PASS L83+/L49 tree_dec_solo_multiq (W=2..8, linear+tree, KB=0/KB>0) + small_s_merge (NS=40,130,256, 0-ULP + f64 oracle + 2 mutants)\n", .{});
+    std.debug.print("[PR14] PASS L83+/L49 tree_dec_solo_multiq (W=2..8, linear+tree, NS=3/9/40) + small_s_merge (NS=16,40,65,130,256, 0-ULP + f64 oracle + 2 mutants)\n", .{});
 }
 
 fn runPr14Gate(run_timing: bool) !void {
@@ -1887,7 +1916,7 @@ fn runPr14Gate(run_timing: bool) !void {
     try verifyTreeSdpaAndMerge(allocator, &ctx, &arena, run_timing, &speed_gate);
 
     if (run_timing) {
-        try speed_gate.finish(9, "PR14-MTP-VERIFY");
+        try speed_gate.finish(12, "PR14-MTP-VERIFY");
     }
 }
 

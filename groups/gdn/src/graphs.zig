@@ -47,8 +47,8 @@ pub const SUPPORTED_WY_MAX_BATCH: u32 = 1;
 /// Served `tnx_gdn_decode_1disp_strided` sequence lengths (`L93` TL=1, `L203` TL=8).
 pub const SUPPORTED_DECODE_1DISP_TLS = [_]u32{ 1, 8 };
 pub const SUPPORTED_DECODE_1DISP_MAX_BATCH: u32 = 1;
-/// Served `tnx_gdn_verify_1disp_fused_ab_final` sequence lengths (`L107` TL=2, `L59` TL=3).
-pub const SUPPORTED_VERIFY_1DISP_TLS = [_]u32{ 2, 3 };
+/// Served `tnx_gdn_verify_1disp_fused_ab_final` sequence lengths (`L107` TL=2, `L59` TL=3, `L37` TL=4).
+pub const SUPPORTED_VERIFY_1DISP_TLS = [_]u32{ 2, 3, 4 };
 pub const SUPPORTED_VERIFY_1DISP_MAX_BATCH: u32 = 1;
 
 // Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
@@ -61,6 +61,7 @@ pub const DECODE_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES; //
 pub const VERIFY_1DISP_AB_SMEM_BYTES: u32 = 32 * 4 * 4; // 512
 pub const VERIFY_1DISP_TL2_SMEM_BYTES: u32 = 2 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 2592
 pub const VERIFY_1DISP_TL3_SMEM_BYTES: u32 = 3 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 3632
+pub const VERIFY_1DISP_TL4_SMEM_BYTES: u32 = 4 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 4672
 
 comptime {
     // Mirror v1 Metal static_asserts and host preconditions directly on the single-owner constants.
@@ -1103,12 +1104,13 @@ pub const graph_gdn_decode_1disp_strided_tl8_bf16 =
     makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, 8, DECODE_1DISP_TL8_SMEM_BYTES);
 
 // ============================================================================
-// 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab_final`, TL in {2, 3})
+// 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab_final`, TL in {2, 3, 4})
 // ============================================================================
 
 const TILES_V1D = [_]c.TileShape{
     .{ .m = 2, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
     .{ .m = 3, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
+    .{ .m = 4, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
 };
 
 fn makeV1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32) tree.KernelNode {
@@ -1153,6 +1155,7 @@ fn makeV1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl:
 
 pub const node_gdn_v1d_bf16_tl2_loader = makeV1dLoader("gdn_v1d_bf16_tl2_loader", "GdnVerify1DispBf16Tl2Loader", 2);
 pub const node_gdn_v1d_bf16_tl3_loader = makeV1dLoader("gdn_v1d_bf16_tl3_loader", "GdnVerify1DispBf16Tl3Loader", 3);
+pub const node_gdn_v1d_bf16_tl4_loader = makeV1dLoader("gdn_v1d_bf16_tl4_loader", "GdnVerify1DispBf16Tl4Loader", 4);
 
 pub const node_gdn_v1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
     "gdn_v1d_bf16_store",
@@ -1233,6 +1236,8 @@ pub const graph_gdn_verify_1disp_fused_ab_final_tl2_bf16 =
     makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl2_bf16", &node_gdn_v1d_bf16_tl2_loader, 2, VERIFY_1DISP_TL2_SMEM_BYTES);
 pub const graph_gdn_verify_1disp_fused_ab_final_tl3_bf16 =
     makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl3_bf16", &node_gdn_v1d_bf16_tl3_loader, 3, VERIFY_1DISP_TL3_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_final_tl4_bf16 =
+    makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl4_bf16", &node_gdn_v1d_bf16_tl4_loader, 4, VERIFY_1DISP_TL4_SMEM_BYTES);
 
 // ============================================================================
 // Registered GDN graph table + ABI params structs
@@ -1244,6 +1249,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_1disp_strided_tl8_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl2_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl3_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl4_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_rot_and_ab_2048_32_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps1_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps4_bf16, .math_mode = "mlx_safe" },

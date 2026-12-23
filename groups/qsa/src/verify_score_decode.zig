@@ -204,7 +204,7 @@ pub fn encodeScoreDecode(
 pub const ScoreDecodeExtraSpec = struct {
     /// `[1, 4, n_q, 128]` or `[4, n_q, 128]` bf16 indexer Q.
     q: qs.Tensor,
-    /// `[1, nb_hist, 128]` or `[nb_hist, 128]` bf16 pooled history keys (`nb_hist >= 0`; at least 1 row if `nb_hist == 0`).
+    /// `[1, nb_hist, 128]` or `[nb_hist, 128]` bf16 pooled history keys (`nb_hist >= 1`).
     pool: qs.Tensor,
     /// `[1, tail_rows, 128]` or `[tail_rows, 128]` bf16 history tail raw keys (`tail_rows >= max(1, n_htail)`).
     tail: qs.Tensor,
@@ -218,7 +218,7 @@ pub const ScoreDecodeExtraSpec = struct {
     vflags: qs.Tensor,
     /// `[1, n_q, nb_hist + n_extra]` or `[n_q, nb_hist + n_extra]` f32 output scores.
     out: qs.Tensor,
-    /// Number of complete history blocks in `pool` (`0..MAX_NB_HIST`).
+    /// Number of complete history blocks in `pool` (`1..MAX_NB_HIST`).
     nb_hist: u32,
     /// Number of dynamic extra blocks (`1..MAX_N_EXTRA`).
     n_extra: u32,
@@ -261,7 +261,7 @@ fn validateScoreDecodeExtraDims(
     facts: *const op_contract.Facts(ScoreDecodeExtraArg),
     cfg: ScoreDecodeExtraConfig,
 ) op_contract.Error!op_contract.Need(ScoreDecodeExtraArg, ScoreDecodeExtraDims) {
-    if (cfg.nb_hist > MAX_NB_HIST) return error.InvalidShape;
+    if (cfg.nb_hist < 1 or cfg.nb_hist > MAX_NB_HIST) return error.InvalidShape;
     if (cfg.n_extra < MIN_N_EXTRA or cfg.n_extra > MAX_N_EXTRA) return error.InvalidShape;
     if (cfg.ratio != SUPPORTED_RATIO) return error.InvalidShape;
     if (cfg.n_htail >= cfg.ratio) return error.InvalidShape;
@@ -287,7 +287,7 @@ fn validateScoreDecodeExtraDims(
 
     const pd = try extract2dOr3d(pf);
     const pool_rows = try op_contract.checkedPosDimU32(pd.d0);
-    if (pool_rows < @max(@as(u32, 1), cfg.nb_hist) or try op_contract.checkedPosDimU32(pd.d1) != IDX_DIM) {
+    if (pool_rows < cfg.nb_hist or try op_contract.checkedPosDimU32(pd.d1) != IDX_DIM) {
         return error.InvalidShape;
     }
 
@@ -509,7 +509,7 @@ test "qsa/verify_score_decode: base and extra domains, boundaries, and PSO guard
         .rope_dims = 32,
     }));
 
-    // nb_hist=0 accepted for extra (with dummy 1-row pool), refused for base.
+    // nb_hist=0 refused fail-closed on both base and extra (matching v1 qsa.zig:763,1001).
     const ex_zero_hist: op_contract.Facts(ScoreDecodeExtraArg) = .init(.{
         .q = prep.makeFakeFacts(&.{ 1, IDX_HEADS, 3, IDX_DIM }, .bfloat16, 1),
         .pool = prep.makeFakeFacts(&.{ 1, 1, IDX_DIM }, .bfloat16, 2),
@@ -520,10 +520,10 @@ test "qsa/verify_score_decode: base and extra domains, boundaries, and PSO guard
         .vflags = prep.makeFakeFacts(&.{ 1 * 3 }, .int32, 7),
         .out = prep.makeFakeFacts(&.{ 1, 3, 1 }, .float32, 8),
     });
-    _ = try op_contract.validate(&SCORE_DECODE_EXTRA_CONTRACT, .metal, &ex_zero_hist, .{
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_DECODE_EXTRA_CONTRACT, .metal, &ex_zero_hist, .{
         .nb_hist = 0,
         .n_extra = 1,
-    });
+    }));
 
     // Wrong PSO kernel_id rejected fail-closed before binding.
     var dummy_enc: qs.Encoder = undefined;

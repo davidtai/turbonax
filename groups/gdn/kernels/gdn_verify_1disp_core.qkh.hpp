@@ -2,7 +2,7 @@
 // Composable Apple Metal 4.0 Single-Dispatch Read-Only Linear GDN Verify Core (`GdnVerify1DispCore`).
 //
 // Exact 0-ULP port of `tnx_gdn_verify_1disp_fused_ab_final` (`EPI_MODE == 11`, `FUSE_AB == 1`,
-// `STATE_OUT == 2`, `OUT_I8 == 0`, `LINEAR == 1`, `LAZY_COMMIT == 0`) for `L107` (`TL=2`) & `L59` (`TL=3`):
+// `STATE_OUT == 2`, `OUT_I8 == 0`, `LINEAR == 1`, `LAZY_COMMIT == 0`) for `L107` (`TL=2`), `L59` (`TL=3`), & `L37` (`TL=4`):
 //   fused a/b dot-product from (x_in, w_ab) + conv1d(k=4) + SiLU + Q/K L2-RMSNorm
 //   + a/b softplus/exp/sigmoid + linear state recurrence
 //   + per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 + H=256 FWHT -> x_rot [TL, 4096],
@@ -55,6 +55,12 @@ struct GdnVerify1DispBf16Tl2Loader {
 
 struct GdnVerify1DispBf16Tl3Loader {
     typedef GdnVerify1DispLoader<3> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnVerify1DispBf16Tl4Loader {
+    typedef GdnVerify1DispLoader<4> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };

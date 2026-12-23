@@ -2,7 +2,8 @@
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_verify_1disp_fused_ab_final`
 //! (`GdnVerify1DispCore`, compile-time `TL`-specialized graphs:
 //!   - `L107` (`TL=2`) -> `gdn_verify_1disp_fused_ab_final_tl2_bf16` (`2,592 B` SMEM)
-//!   - `L59`  (`TL=3`) -> `gdn_verify_1disp_fused_ab_final_tl3_bf16` (`3,632 B` SMEM))
+//!   - `L59`  (`TL=3`) -> `gdn_verify_1disp_fused_ab_final_tl3_bf16` (`3,632 B` SMEM)
+//!   - `L37`  (`TL=4`) -> `gdn_verify_1disp_fused_ab_final_tl4_bf16` (`4,672 B` SMEM))
 //!
 //! Read-only speculative verify pass: live `conv_state` and `state_in` are strictly read-only
 //! (aliasing any output with `conv_state` or `state_in` fails closed in `op_contract`). Emits
@@ -26,7 +27,7 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 1024; // (32, 32, 1)
 
 // ── Single-owner served domain tables (read by both validator and GPU/unit gates) ──
-pub const SERVED_TLS = graphs.SUPPORTED_VERIFY_1DISP_TLS; // { 2, 3 }
+pub const SERVED_TLS = graphs.SUPPORTED_VERIFY_1DISP_TLS; // { 2, 3, 4 }
 pub const MAX_BATCH: u32 = graphs.SUPPORTED_VERIFY_1DISP_MAX_BATCH; // 1
 pub const SUPPORTED_HK: u32 = graphs.SUPPORTED_HK; // 16
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
@@ -81,6 +82,11 @@ pub fn bundleForTl(tl: u32) op_contract.Error!qs.KernelBundle {
             .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl3_bf16_metal_msl,
             .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl3_bf16_metal_math_mode,
         },
+        4 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_math_mode,
+        },
         else => error.InvalidShape,
     };
 }
@@ -89,6 +95,7 @@ pub fn smemBytesForTl(tl: u32) op_contract.Error!u32 {
     return switch (tl) {
         2 => graphs.VERIFY_1DISP_TL2_SMEM_BYTES,
         3 => graphs.VERIFY_1DISP_TL3_SMEM_BYTES,
+        4 => graphs.VERIFY_1DISP_TL4_SMEM_BYTES,
         else => error.InvalidShape,
     };
 }
@@ -374,6 +381,7 @@ pub const VERIFY_1DISP_CONTRACT: op_contract.OpContract(Verify1DispArg, common.R
         .metal = &.{
             fusion_gen.gdn_verify_1disp_fused_ab_final_tl2_bf16_metal_fn,
             fusion_gen.gdn_verify_1disp_fused_ab_final_tl3_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_fn,
         },
     }),
     .dims = validateVerify1DispDims,
@@ -387,16 +395,17 @@ pub fn encodeVerify1DispWithPso(
     comptime {
         const r2 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single;
         const r3 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl3_bf16.single;
+        const r4 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl4_bf16.single;
         for ([_][]const u8{
             "qkv", "x_in", "w_ab", "conv_state", "state_in", "conv_w",
             "a_log", "dt_bias", "q_scale", "k_scale", "z_buf", "norm_w",
             "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out",
         }) |nm| {
-            if (common.bufSlot(r2, nm) != common.bufSlot(r3, nm))
-                @compileError("verify_1disp tl2/tl3 buffer slot mismatch: " ++ nm);
+            if (common.bufSlot(r2, nm) != common.bufSlot(r3, nm) or common.bufSlot(r2, nm) != common.bufSlot(r4, nm))
+                @compileError("verify_1disp tl2/tl3/tl4 buffer slot mismatch: " ++ nm);
         }
-        if (common.paramsSlot(r2) != common.paramsSlot(r3))
-            @compileError("verify_1disp tl2/tl3 params slot mismatch");
+        if (common.paramsSlot(r2) != common.paramsSlot(r3) or common.paramsSlot(r2) != common.paramsSlot(r4))
+            @compileError("verify_1disp tl2/tl3/tl4 params slot mismatch");
     }
     const facts: op_contract.Facts(Verify1DispArg) = .init(.{
         .qkv = spec.qkv.facts(),
@@ -493,7 +502,7 @@ fn makeDummyTensor(shape: []const i32, dtype: qs.DType, buf_id: usize) qs.Tensor
     ) catch unreachable;
 }
 
-test "gdn/verify_1disp: comptime ABI slots, TL={2,3} domain, read-only aliasing, and PSO guard" {
+test "gdn/verify_1disp: comptime ABI slots, TL={2,3,4} domain, read-only aliasing, and PSO guard" {
     const root = graphs.graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
     try std.testing.expectEqual(@as(u32, 11), comptime common.bufSlot(root, "norm_w"));
@@ -535,8 +544,8 @@ test "gdn/verify_1disp: comptime ABI slots, TL={2,3} domain, read-only aliasing,
         _ = try smemBytesForTl(tl);
     }
 
-    // Unserved TL boundaries (0, 1, 4, 8) fail closed.
-    for ([_]usize{ 0, 1, 4, 8 }) |bad_t| {
+    // Unserved TL boundaries (0, 1, 5, 8) fail closed.
+    for ([_]usize{ 0, 1, 5, 8 }) |bad_t| {
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &mk(bad_t), cfg_joined));
         try std.testing.expectError(error.InvalidShape, bundleForTl(@intCast(bad_t)));
     }
@@ -549,6 +558,33 @@ test "gdn/verify_1disp: comptime ABI slots, TL={2,3} domain, read-only aliasing,
     var bad_conv_alias = mk(3);
     bad_conv_alias.set(.conv_out, common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 4));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_conv_alias, cfg_joined));
+
+    var bad_convin_alias = mk(3);
+    bad_convin_alias.set(.conv_in, common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS + 3, SUPPORTED_CONV_DIM }, .bfloat16, 4));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_convin_alias, cfg_joined));
+
+    var bad_pk_alias = mk(3);
+    bad_pk_alias.set(.pk, common.makeFakeFacts(&.{ 1, 3, SUPPORTED_HK, SUPPORTED_DK }, .float32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_pk_alias, cfg_joined));
+
+    var bad_pv_alias = mk(3);
+    bad_pv_alias.set(.pv, common.makeFakeFacts(&.{ 1, 3, SUPPORTED_HV, SUPPORTED_DV }, .float32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_pv_alias, cfg_joined));
+
+    var bad_pg_alias = mk(3);
+    bad_pg_alias.set(.pg, common.makeFakeFacts(&.{ 1, 3, SUPPORTED_HV, 2 }, .float32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_pg_alias, cfg_joined));
+
+    var bad_xrot_alias = mk(3);
+    bad_xrot_alias.set(.x_rot, common.makeFakeFacts(&.{ 3, SUPPORTED_ROW_DIM }, .bfloat16, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_xrot_alias, cfg_joined));
+
+    // Partial-overlap inside state_in's backing buffer (non-zero byte_offset) MUST also fail closed.
+    var bad_partial_alias = mk(3);
+    var partial_so = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 5);
+    partial_so.byte_offset = 4096;
+    bad_partial_alias.set(.state_out, partial_so);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &bad_partial_alias, cfg_joined));
 
     // Alignment refusals for 16B x_in/pk/pv.
     var bad_align = mk(3);

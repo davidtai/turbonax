@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for multi-Q verify QSA SDPA:
-//!   - `L83`+: `tnx_qsa_tree_dec_solo_multiq` (`QsaTreeDecSoloMultiqCore`, `NS=40, GQA=8, MAX_W in {2,3,4,5,6,8}`)
+//!   - `L83`+: `tnx_qsa_tree_dec_solo_multiq` (`QsaTreeDecSoloMultiqCore`, `GQA=8, MAX_W in {2,3,4,5,6,8}`, dynamic `NS` via `planTreeDecSoloSplits`)
 //!   - `L49`:  `tnx_qsa_small_s_merge` (`QsaSmallSMergeCore`, `HQ=16, S=1..32, NS=1..256`)
 //!
 //! ## Ordering contract
@@ -80,6 +80,43 @@ pub fn treeSoloBundleForQLen(q_len: u32) op_contract.Error!qs.KernelBundle {
     };
 }
 
+/// Exact port of v1 `qsaGatherSdpaTreeSoloMultiQ` (`src/attention/qsa.zig:5619-5637`,
+/// `solo_mq_mode == 2`, `hkv == 2`) split-count planner.
+/// Callers MUST size `pacc`, `pml`, and `encodeSmallSMerge` with the returned `n_splits`.
+pub fn planTreeDecSoloSplits(
+    p0: u32,
+    nk_len: u32,
+    q_len: u32,
+    kb: u32,
+    ratio: u32,
+    nb_blk_limit: u32,
+) op_contract.Error!u32 {
+    if (ratio != RATIO_SERVED) return error.InvalidShape;
+    _ = try maxWForQLen(q_len);
+    if (kb == 0 or kb > MAX_TREE_KB) return error.InvalidShape;
+    if (nk_len < q_len or nk_len > MAX_TREE_NK_LEN) return error.InvalidShape;
+    if ((p0 % ratio) + nk_len > MAX_TREE_NK_LEN) return error.InvalidShape;
+
+    const complete_nb: u32 = p0 / ratio;
+    const extra_blks: u32 = if (nb_blk_limit > 0)
+        @max(@as(u32, 1), nb_blk_limit -| complete_nb)
+    else
+        (nk_len + ratio - 1) / ratio;
+    const max_sel: u32 = @min(complete_nb + extra_blks, kb);
+    const max_l: u32 = max_sel * ratio + ratio + 16;
+    const ch: u32 = 64;
+    var ns: u32 = @max(@as(u32, 1), (max_l + ch - 1) / ch);
+    if (max_l >= 1024) {
+        const target_ns: u32 = (80 + HK_COUNT - 1) / HK_COUNT; // 40 for HK_COUNT == 2
+        if (ns < target_ns) ns = target_ns;
+    }
+    const max_u_blk: u32 = @min(complete_nb, q_len * kb);
+    const min_ns_slice: u32 = @max(@as(u32, 1), (max_u_blk + 639) / 640);
+    if (ns < min_ns_slice) ns = min_ns_slice;
+    if (ns > MAX_MERGE_NS) return error.InvalidShape;
+    return ns;
+}
+
 pub fn treeSoloSmemBytesForQLen(q_len: u32) op_contract.Error!u32 {
     return switch (try maxWForQLen(q_len)) {
         2 => graphs.treeSoloSmemBytes(2),
@@ -103,7 +140,7 @@ pub const TreeDecSoloSpec = struct {
     nkb: qs.Tensor,
     /// `[1, 2, nk_len, 256]` bf16 new-token values (strided allowed with `s3 == 1`).
     nvb: qs.Tensor,
-    /// `[1, q_tot, bl_s2]` or `[q_tot, bl_s2]` i32 sorted block list (or `[1]` dummy when `kb == 0`).
+    /// `[1, q_tot, bl_s2]` or `[q_tot, bl_s2]` i32 sorted block list (`kb > 0`, `bl_s2 >= kb`).
     blkb: qs.Tensor,
     /// `[anc_len]` u32 tree ancestor bitmasks (`>= row_off + q_len` when `tree_mode`, else `>= 1`).
     ancb: qs.Tensor,
@@ -111,9 +148,9 @@ pub const TreeDecSoloSpec = struct {
     hk0: qs.Tensor,
     /// `[1, 2, hv_cap, 256]` bf16 history values (`hv_cap >= max(1, p0)`, strided allowed with `s3 == 1`).
     hv0: qs.Tensor,
-    /// `[16, m_chunk, 40, 256]` f32 partial accumulators, 16B aligned, non-aliasing.
+    /// `[16, m_chunk, n_splits, 256]` f32 partial accumulators (`n_splits == planTreeDecSoloSplits(...)`), 16B aligned.
     pacc: qs.Tensor,
-    /// `[16, m_chunk, 40, 2]` f32 partial `(m, l)` pairs, 4B aligned, non-aliasing.
+    /// `[16, m_chunk, n_splits, 2]` f32 partial `(m, l)` pairs (`n_splits == planTreeDecSoloSplits(...)`), 4B aligned.
     pml: qs.Tensor,
     ratio: u32 = RATIO_SERVED,
     scale: f32,
@@ -146,6 +183,7 @@ pub const TreeDecSoloConfig = struct {
 
 pub const TreeDecSoloDims = struct {
     q_len: u32,
+    n_splits: u32,
     bl_s2: u32,
     q_st1: u32,
     q_st2: u32,
@@ -195,7 +233,10 @@ fn validateTreeDecSoloDims(
     const s_glob_end = std.math.add(u32, cfg.row_off - cfg.chunk_row0, cfg.q_len) catch return error.InvalidShape;
     if (s_glob_end > cfg.m_chunk) return error.InvalidShape;
     if (cfg.nk_len < cfg.q_len or cfg.nk_len > MAX_TREE_NK_LEN) return error.InvalidShape;
-    if (cfg.kb > MAX_TREE_KB) return error.InvalidShape;
+    // Match v1 host refusals (src/attention/qsa.zig:5834-5835): kb > 0 and (p0 % ratio) + nk_len <= 16.
+    if (cfg.kb == 0 or cfg.kb > MAX_TREE_KB) return error.InvalidShape;
+    if ((cfg.p0 % cfg.ratio) + cfg.nk_len > MAX_TREE_NK_LEN) return error.InvalidShape;
+    const n_splits = try planTreeDecSoloSplits(cfg.p0, cfg.nk_len, cfg.q_len, cfg.kb, cfg.ratio, cfg.nb_blk_limit);
 
     const qf = facts.get(.qb) orelse return error.InvalidShape;
     const nkf = facts.get(.nkb) orelse return error.InvalidShape;
@@ -217,39 +258,20 @@ fn validateTreeDecSoloDims(
 
     var bl_s2: u32 = 0;
     var bl_elems: u64 = 1;
-    if (cfg.kb == 0) {
-        if (blf.ndim == 1) {
-            bl_elems = try op_contract.checkedPosDimU32(blf.shape[0]);
-            bl_s2 = 0;
-        } else if (blf.ndim == 2) {
-            const r = try op_contract.checkedPosDimU32(blf.shape[0]);
-            const cols = try op_contract.checkedPosDimU32(blf.shape[1]);
-            bl_s2 = cols;
-            bl_elems = try op_contract.checkedMulU64(r, cols);
-        } else if (blf.ndim == 3 and blf.shape[0] == 1) {
-            const r = try op_contract.checkedPosDimU32(blf.shape[1]);
-            const cols = try op_contract.checkedPosDimU32(blf.shape[2]);
-            bl_s2 = cols;
-            bl_elems = try op_contract.checkedMulU64(r, cols);
-        } else {
-            return error.InvalidShape;
-        }
+    if (blf.ndim == 2) {
+        const r = try op_contract.checkedPosDimU32(blf.shape[0]);
+        const cols = try op_contract.checkedPosDimU32(blf.shape[1]);
+        if (r < min_q_tot or cols < cfg.kb) return error.InvalidShape;
+        bl_s2 = cols;
+        bl_elems = try op_contract.checkedMulU64(r, cols);
+    } else if (blf.ndim == 3 and blf.shape[0] == 1) {
+        const r = try op_contract.checkedPosDimU32(blf.shape[1]);
+        const cols = try op_contract.checkedPosDimU32(blf.shape[2]);
+        if (r < min_q_tot or cols < cfg.kb) return error.InvalidShape;
+        bl_s2 = cols;
+        bl_elems = try op_contract.checkedMulU64(r, cols);
     } else {
-        if (blf.ndim == 2) {
-            const r = try op_contract.checkedPosDimU32(blf.shape[0]);
-            const cols = try op_contract.checkedPosDimU32(blf.shape[1]);
-            if (r < min_q_tot or cols < cfg.kb) return error.InvalidShape;
-            bl_s2 = cols;
-            bl_elems = try op_contract.checkedMulU64(r, cols);
-        } else if (blf.ndim == 3 and blf.shape[0] == 1) {
-            const r = try op_contract.checkedPosDimU32(blf.shape[1]);
-            const cols = try op_contract.checkedPosDimU32(blf.shape[2]);
-            if (r < min_q_tot or cols < cfg.kb) return error.InvalidShape;
-            bl_s2 = cols;
-            bl_elems = try op_contract.checkedMulU64(r, cols);
-        } else {
-            return error.InvalidShape;
-        }
+        return error.InvalidShape;
     }
 
     const anc_len = try op_contract.checkedPosDimU32(ancf.shape[0]);
@@ -258,14 +280,14 @@ fn validateTreeDecSoloDims(
 
     if (try op_contract.checkedPosDimU32(paf.shape[0]) != H_COUNT or
         try op_contract.checkedPosDimU32(paf.shape[1]) != cfg.m_chunk or
-        try op_contract.checkedPosDimU32(paf.shape[2]) != TREE_SOLO_NS or
+        try op_contract.checkedPosDimU32(paf.shape[2]) != n_splits or
         try op_contract.checkedPosDimU32(paf.shape[3]) != HEAD_DIM)
     {
         return error.InvalidShape;
     }
     if (try op_contract.checkedPosDimU32(pmf.shape[0]) != H_COUNT or
         try op_contract.checkedPosDimU32(pmf.shape[1]) != cfg.m_chunk or
-        try op_contract.checkedPosDimU32(pmf.shape[2]) != TREE_SOLO_NS or
+        try op_contract.checkedPosDimU32(pmf.shape[2]) != n_splits or
         try op_contract.checkedPosDimU32(pmf.shape[3]) != 2)
     {
         return error.InvalidShape;
@@ -279,10 +301,11 @@ fn validateTreeDecSoloDims(
         return error.InvalidShape;
     }
 
-    const pm_base = try op_contract.checkedMulU64(try op_contract.checkedMulU64(H_COUNT, cfg.m_chunk), TREE_SOLO_NS);
+    const pm_base = try op_contract.checkedMulU64(try op_contract.checkedMulU64(H_COUNT, cfg.m_chunk), n_splits);
     return .{
         .dims = .{
             .q_len = cfg.q_len,
+            .n_splits = n_splits,
             .bl_s2 = bl_s2,
             .q_st1 = q_info.s1,
             .q_st2 = q_info.s2,
@@ -411,8 +434,9 @@ pub fn encodeTreeDecSoloMultiqWithPso(
         .hk_st2 = v.dims.hk_st2,
         .hv_st1 = v.dims.hv_st1,
         .hv_st2 = v.dims.hv_st2,
+        .n_splits = v.dims.n_splits,
     };
-    const grid: [3]u32 = .{ TREE_SOLO_NS, HK_COUNT, 1 };
+    const grid: [3]u32 = .{ v.dims.n_splits, HK_COUNT, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -591,32 +615,69 @@ test "qsa/verify_tree_sdpa: W=2..8 routing, L49 merge domain, and PSO guards" {
         _ = try treeSoloBundleForQLen(ql);
         _ = try treeSoloSmemBytesForQLen(ql);
 
+        // Large p0 + kb=512 -> NS=40; small p0 -> NS < 40 per v1 qsa.zig:5619-5637.
+        const ns_large = try planTreeDecSoloSplits(4096, ql, ql, 512, RATIO_SERVED, 0);
+        try std.testing.expectEqual(@as(u32, TREE_SOLO_NS), ns_large);
+        const ns_small = try planTreeDecSoloSplits(120, ql, ql, 64, RATIO_SERVED, 0);
+        try std.testing.expect(ns_small >= 1 and ns_small < TREE_SOLO_NS);
+
         const ok_tree: op_contract.Facts(TreeDecSoloArg) = .init(.{
             .qb = prep.makeFakeFacts(&.{ 1, H_COUNT, ql, HEAD_DIM }, .bfloat16, 1),
             .nkb = prep.makeFakeFacts(&.{ 1, HK_COUNT, ql, HEAD_DIM }, .bfloat16, 2),
             .nvb = prep.makeFakeFacts(&.{ 1, HK_COUNT, ql, HEAD_DIM }, .bfloat16, 3),
-            .blkb = prep.makeFakeFacts(&.{ 1, ql, 64 }, .int32, 4),
+            .blkb = prep.makeFakeFacts(&.{ 1, ql, 512 }, .int32, 4),
             .ancb = prep.makeFakeFacts(&.{ql}, .uint32, 5),
-            .hk0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 6),
-            .hv0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 7),
-            .pacc = prep.makeFakeFacts(&.{ H_COUNT, ql, TREE_SOLO_NS, HEAD_DIM }, .float32, 8),
-            .pml = prep.makeFakeFacts(&.{ H_COUNT, ql, TREE_SOLO_NS, 2 }, .float32, 9),
+            .hk0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 6),
+            .hv0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 7),
+            .pacc = prep.makeFakeFacts(&.{ H_COUNT, ql, ns_large, HEAD_DIM }, .float32, 8),
+            .pml = prep.makeFakeFacts(&.{ H_COUNT, ql, ns_large, 2 }, .float32, 9),
         });
         const v = try op_contract.validate(&TREE_DEC_SOLO_CONTRACT, .metal, &ok_tree, .{
             .scale = 0.0625,
             .m_chunk = ql,
             .q_len = ql,
-            .p0 = 512,
+            .p0 = 4096,
             .nk_len = ql,
             .tree_mode = true,
-            .kb = 64,
+            .kb = 512,
         });
         try std.testing.expectEqual(ql, v.dims.q_len);
+        try std.testing.expectEqual(ns_large, v.dims.n_splits);
     }
 
     // Refuse q_len=1 and q_len=9.
     try std.testing.expectError(error.InvalidShape, maxWForQLen(1));
     try std.testing.expectError(error.InvalidShape, maxWForQLen(9));
+
+    // v1 host refusals (qsa.zig:5834-5835): kb == 0 and (p0 % ratio) + nk_len > 16.
+    try std.testing.expectError(error.InvalidShape, planTreeDecSoloSplits(4096, 3, 3, 0, RATIO_SERVED, 0));
+    try std.testing.expectError(error.InvalidShape, planTreeDecSoloSplits(4099, 16, 8, 512, RATIO_SERVED, 0));
+    try std.testing.expectError(error.InvalidShape, planTreeDecSoloSplits(4097, 16, 8, 512, RATIO_SERVED, 0));
+    // Boundary accepted: (4096 % 4) + 16 == 16 and (4099 % 4) + 13 == 16.
+    try std.testing.expectEqual(@as(u32, TREE_SOLO_NS), try planTreeDecSoloSplits(4096, 16, 8, 512, RATIO_SERVED, 0));
+    try std.testing.expectEqual(@as(u32, TREE_SOLO_NS), try planTreeDecSoloSplits(4099, 13, 8, 512, RATIO_SERVED, 0));
+
+    // Wrong NS in pacc/pml refused fail-closed at small p0.
+    const bad_ns_small: op_contract.Facts(TreeDecSoloArg) = .init(.{
+        .qb = prep.makeFakeFacts(&.{ 1, H_COUNT, 3, HEAD_DIM }, .bfloat16, 1),
+        .nkb = prep.makeFakeFacts(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 2),
+        .nvb = prep.makeFakeFacts(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 3),
+        .blkb = prep.makeFakeFacts(&.{ 1, 3, 32 }, .int32, 4),
+        .ancb = prep.makeFakeFacts(&.{3}, .uint32, 5),
+        .hk0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 123, HEAD_DIM }, .bfloat16, 6),
+        .hv0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 123, HEAD_DIM }, .bfloat16, 7),
+        .pacc = prep.makeFakeFacts(&.{ H_COUNT, 3, TREE_SOLO_NS, HEAD_DIM }, .float32, 8), // wrong: small p0 wants NS=3
+        .pml = prep.makeFakeFacts(&.{ H_COUNT, 3, TREE_SOLO_NS, 2 }, .float32, 9),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&TREE_DEC_SOLO_CONTRACT, .metal, &bad_ns_small, .{
+        .scale = 0.0625,
+        .m_chunk = 3,
+        .q_len = 3,
+        .p0 = 123,
+        .nk_len = 3,
+        .tree_mode = false,
+        .kb = 32,
+    }));
 
     // L49 merge domain.
     for ([_]usize{ MIN_MERGE_Q_LEN, 3, 8, MAX_MERGE_Q_LEN }) |ql| {
@@ -645,10 +706,10 @@ test "qsa/verify_tree_sdpa: W=2..8 routing, L49 merge domain, and PSO guards" {
         .qb = prep.makeFakeFacts(&.{ 1, H_COUNT, 3, HEAD_DIM }, .bfloat16, 1),
         .nkb = prep.makeFakeFacts(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 2),
         .nvb = prep.makeFakeFacts(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 3),
-        .blkb = prep.makeFakeFacts(&.{ 1, 3, 64 }, .int32, 4),
+        .blkb = prep.makeFakeFacts(&.{ 1, 3, 512 }, .int32, 4),
         .ancb = prep.makeFakeFacts(&.{3}, .uint32, 5),
-        .hk0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 6),
-        .hv0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 7),
+        .hk0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 6),
+        .hv0 = prep.makeFakeFacts(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 7),
         .pacc = prep.makeFakeFacts(&.{ H_COUNT, 3, TREE_SOLO_NS, HEAD_DIM }, .float32, 8),
         .pml = prep.makeFakeFacts(&.{ H_COUNT, 3, TREE_SOLO_NS, 2 }, .float32, 9),
     });
@@ -659,10 +720,10 @@ test "qsa/verify_tree_sdpa: W=2..8 routing, L49 merge domain, and PSO guards" {
         .scale = 0.0625,
         .m_chunk = 3,
         .q_len = 3,
-        .p0 = 512,
+        .p0 = 4096,
         .nk_len = 3,
         .tree_mode = false,
-        .kb = 64,
+        .kb = 512,
     }));
 
     // Wrong W PSO (W=2 PSO passed for q_len=3) fails closed with UnvalidatedDispatch.
@@ -682,19 +743,19 @@ test "qsa/verify_tree_sdpa: W=2..8 routing, L49 merge domain, and PSO guards" {
             .qb = t(&.{ 1, H_COUNT, 3, HEAD_DIM }, .bfloat16, 1),
             .nkb = t(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 2),
             .nvb = t(&.{ 1, HK_COUNT, 3, HEAD_DIM }, .bfloat16, 3),
-            .blkb = t(&.{ 1, 3, 64 }, .int32, 4),
+            .blkb = t(&.{ 1, 3, 512 }, .int32, 4),
             .ancb = t(&.{3}, .uint32, 5),
-            .hk0 = t(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 6),
-            .hv0 = t(&.{ 1, HK_COUNT, 512, HEAD_DIM }, .bfloat16, 7),
+            .hk0 = t(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 6),
+            .hv0 = t(&.{ 1, HK_COUNT, 4096, HEAD_DIM }, .bfloat16, 7),
             .pacc = t(&.{ H_COUNT, 3, TREE_SOLO_NS, HEAD_DIM }, .float32, 8),
             .pml = t(&.{ H_COUNT, 3, TREE_SOLO_NS, 2 }, .float32, 9),
             .scale = 0.0625,
             .m_chunk = 3,
             .q_len = 3,
-            .p0 = 512,
+            .p0 = 4096,
             .nk_len = 3,
             .tree_mode = false,
-            .kb = 64,
+            .kb = 512,
         }),
     );
 }

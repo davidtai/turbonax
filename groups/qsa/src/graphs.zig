@@ -2154,6 +2154,7 @@ fn makeTreeSoloGraph(comptime id: []const u8, comptime loader: *const tree.Kerne
                         .{ .name = "hk_st2", .spec = .scalar_u32, .required = true },
                         .{ .name = "hv_st1", .spec = .scalar_u32, .required = true },
                         .{ .name = "hv_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "n_splits", .spec = .scalar_u32, .required = true },
                     },
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
@@ -2396,6 +2397,7 @@ pub const TreeDecSoloMultiqParams = extern struct {
     hk_st2: u32,
     hv_st1: u32,
     hv_st2: u32,
+    n_splits: u32,
 };
 
 comptime {
