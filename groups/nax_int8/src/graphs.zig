@@ -33,6 +33,23 @@ pub const ROUTER_SOFTMAX_SMEM_BYTES: u32 = SUPPORTED_EXPERTS * 4; // 1024 B
 pub const ROUTER_SOFTMAX_GATE_SMEM_BYTES: u32 = SUPPORTED_EXPERTS * 4 + 8 * 4; // 1056 B
 /// Single-owner served small-M batch cap for decode MoE router kernels (`L28`, `L29`, `L12`).
 pub const ROUTER_MAX_M: u32 = 16;
+/// Single-owner prefill router top-K & B256F quantization group width.
+pub const PREFILL_ROUTER_TOPK: u32 = 8;
+pub const PREFILL_ROUTER_FG: u32 = 256;
+pub const PREFILL_ROUTER_BM: u32 = 32;
+pub const PREFILL_ROUTER_NSG: u32 = 8;
+pub const PREFILL_ROUTER_SPLITN_BN: u32 = 32;
+pub const PREFILL_ROUTER_SPLITN_NSG: u32 = 4;
+pub const PREFILL_ROUTER_SPLITN_MAX_M: u32 = 1024;
+/// Single-owner HINT8 B256 prefill routing parameters (`L369`, `L159`, `L160`, `L161`).
+pub const ROUTE_B256_BM: u32 = 64;
+pub const ROUTE_B256_NTG: u32 = 16;
+pub const ROUTE_B256_SINGLE_TG_MAX_PAIRS: u32 = 8192;
+/// Single-owner HINT4L parallel prefill routing parameters (`L303`, `L313`, `L314`).
+pub const ROUTE_PAR_TILE_BM: u32 = 32;
+pub const ROUTE_PAR_HOT_MIN_M: u32 = 17;
+pub const ROUTE_PAR_FAST_MAX_PAIRS: u32 = 512;
+pub const ROUTE_PAR_MAX_PAIRS: u32 = 8192;
 /// Single-owner constants for HINT8 MoE Stage-2 DET5 overflow table & finalize (`L154`, `L158`, `L316`).
 pub const DET5_HT_SIZE: u32 = 524288;
 pub const DET5_MAX_OVF: u32 = 262144;
@@ -80,7 +97,7 @@ pub const GraphEntry = struct {
     math_mode: []const u8 = "mlx_safe",
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint32, .int32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint8, .uint32, .int32 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
 
 const ALL_VT: c.ValueTypeSet = .{
@@ -118,6 +135,7 @@ const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
@@ -1921,8 +1939,1034 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
     };
 }
 
-pub const GRAPHS: [MAX_COMPILED_BM + 11]GraphEntry = blk: {
-    var entries: [MAX_COMPILED_BM + 11]GraphEntry = undefined;
+// ── PR #8: Prefill INT8 MoE Router (`L132`, `L300`/`L751`, `L301`/`L752`),
+//           HINT8 B256 Route (`L369`, `L159`, `L160`, `L161`), and
+//           HINT4L Parallel Route (`L303`, `L313`, `L314`) ───────────────────
+
+const TILES_PREFILL_ROUTER = [_]c.TileShape{.{ .m = PREFILL_ROUTER_BM, .n = SUPPORTED_EXPERTS, .k = SUPPORTED_K_OUT }};
+const TILES_ROUTE_B256 = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_EXPERTS, .k = ROUTE_B256_SINGLE_TG_MAX_PAIRS }};
+const TILES_ROUTE_PAR = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_EXPERTS, .k = ROUTE_PAR_MAX_PAIRS }};
+
+fn refPrefillRouterSort(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_int8_prefill_router_sort");
+}
+
+pub const node_splitk1_policy_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_splitk1_policy_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_PREFILL_ROUTER,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = PREFILL_ROUTER_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "SplitK1PolicyHook",
+        .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_splitk4_policy_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_splitk4_policy_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_PREFILL_ROUTER,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = PREFILL_ROUTER_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "SplitK4PolicyHook",
+        .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_router_prefill_i8_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_router_prefill_i8_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_PREFILL_ROUTER,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "wr_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "wr_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "wsg_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = PREFILL_ROUTER_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RouterPrefillI8Loader",
+        .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeSplitNGemmLoader(comptime id: []const u8, comptime hook: *const tree.KernelNode) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PREFILL_ROUTER,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "wr_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "wr_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = PREFILL_ROUTER_BM,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = "RouterSplitNGemmI8Loader",
+            .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+        },
+        refPrefillRouterSort,
+        METAL_ONLY_BACKEND,
+        null,
+        hook,
+    );
+}
+
+pub const node_router_splitn_gemm_sk1_loader = makeSplitNGemmLoader("nax_int8_router_splitn_gemm_sk1_loader", &node_splitk1_policy_hook);
+pub const node_router_splitn_gemm_sk4_loader = makeSplitNGemmLoader("nax_int8_router_splitn_gemm_sk4_loader", &node_splitk4_policy_hook);
+
+fn makeSplitNSoftmaxLoader(comptime id: []const u8, comptime hook: *const tree.KernelNode) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PREFILL_ROUTER,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "wsg_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = PREFILL_ROUTER_BM,
+            .block_k = SUPPORTED_K_OUT,
+            .cpp_symbol = "RouterSplitNSoftmaxI8Loader",
+            .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+        },
+        refPrefillRouterSort,
+        METAL_ONLY_BACKEND,
+        null,
+        hook,
+    );
+}
+
+pub const node_router_splitn_softmax_sk1_loader = makeSplitNSoftmaxLoader("nax_int8_router_splitn_softmax_sk1_loader", &node_splitk1_policy_hook);
+pub const node_router_splitn_softmax_sk4_loader = makeSplitNSoftmaxLoader("nax_int8_router_splitn_softmax_sk4_loader", &node_splitk4_policy_hook);
+
+pub const node_router_logits_f32_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_router_logits_f32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_PREFILL_ROUTER,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "logits", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = PREFILL_ROUTER_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RouterLogitsF32Store",
+        .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_router_prefill_topk_gate_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_router_prefill_topk_gate_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_PREFILL_ROUTER,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "sg_logit", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = PREFILL_ROUTER_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RouterPrefillTopkGateStore",
+        .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_PREFILL_ROUTER: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_PREFILL_ROUTER,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_I8, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_PREFILL_ROUTER,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_BF16 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_PREFILL_ROUTER,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = PREFILL_ROUTER_BM,
+                .block_k = SUPPORTED_K_OUT,
+                .cpp_symbol = "MoeRouterTopkGatePrefillI8Core",
+                .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            16384,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_router_prefill_i8_loader,
+                .store = &node_router_prefill_topk_gate_store,
+            },
+            MAP_SLOTS_PREFILL_ROUTER,
+        ),
+    },
+};
+
+fn makeRouterSplitNGemmGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime smem: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PREFILL_ROUTER,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = PREFILL_ROUTER_BM,
+                    .block_k = SUPPORTED_K_OUT,
+                    .cpp_symbol = "MoeRouterSplitNGemmI8Core",
+                    .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem,
+                refPrefillRouterSort,
+                METAL_ONLY_BACKEND,
+                .{
+                    .in = loader,
+                    .store = &node_router_logits_f32_store,
+                },
+                MAP_SLOTS_PREFILL_ROUTER,
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4 =
+    makeRouterSplitNGemmGraph("nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", &node_router_splitn_gemm_sk4_loader, 512);
+pub const graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1 =
+    makeRouterSplitNGemmGraph("nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", &node_router_splitn_gemm_sk1_loader, 2048);
+
+fn makeRouterSplitNSoftmaxGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PREFILL_ROUTER,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = PREFILL_ROUTER_BM,
+                    .block_k = SUPPORTED_K_OUT,
+                    .cpp_symbol = "MoeRouterSplitNSoftmaxI8Core",
+                    .cpp_header = "nax_int8/moe_router_prefill_i8_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refPrefillRouterSort,
+                METAL_ONLY_BACKEND,
+                .{
+                    .in = loader,
+                    .store = &node_router_prefill_topk_gate_store,
+                },
+                MAP_SLOTS_PREFILL_ROUTER,
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16 =
+    makeRouterSplitNSoftmaxGraph("nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16", &node_router_splitn_softmax_sk4_loader);
+pub const graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16 =
+    makeRouterSplitNSoftmaxGraph("nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16", &node_router_splitn_softmax_sk1_loader);
+
+// ── HINT8 B256 Prefill Route (`L369`, `L159`, `L160`, `L161`) ────────────────
+
+pub const node_route_b256_inds_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_b256_inds_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteB256IndsLoader",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_b256_tg_cnt_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_b256_tg_cnt_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "tg_cnt", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteB256TgCntLoader",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_b256_scatter_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_b256_scatter_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tg_base", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "sg_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteB256ScatterLoader",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_tiles_b256_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_tiles_b256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "tiles", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tcount", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "rmap", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "order", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteTilesB256Store",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_hist_b256_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_hist_b256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "tg_cnt", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "sg_off", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteHistB256Store",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_scan_b256_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_scan_b256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "tiles", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tcount", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tg_base", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteScanB256Store",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_scatter_b256_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_scatter_b256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_B256,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "rmap", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "order", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+        .cpp_symbol = "RouteScatterB256Store",
+        .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_ROUTE_B256: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROUTE_B256,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROUTE_B256,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+const SMEM_ROUTE_TILES_B256 = [_]c.SmemArrayDecl{
+    .{ .name = "sg_cnt", .elem_type = .atomic_u32, .count = 16 * 256 },
+    .{ .name = "sort_cnt", .elem_type = .u32, .count = 256 },
+    .{ .name = "sort_ex", .elem_type = .u32, .count = 256 },
+    .{ .name = "warp_e", .elem_type = .u32, .count = 8 },
+    .{ .name = "warp_t", .elem_type = .u32, .count = 8 },
+};
+
+const SMEM_ROUTE_HIST_SCATTER_B256 = [_]c.SmemArrayDecl{
+    .{ .name = "sg_cnt", .elem_type = .atomic_u32, .count = 16 * 256 },
+};
+
+const SMEM_ROUTE_SCAN_B256 = [_]c.SmemArrayDecl{
+    .{ .name = "sort_cnt", .elem_type = .u32, .count = 256 },
+    .{ .name = "sort_ex", .elem_type = .u32, .count = 256 },
+    .{ .name = "warp_e", .elem_type = .u32, .count = 8 },
+    .{ .name = "warp_t", .elem_type = .u32, .count = 8 },
+};
+
+pub const graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "nax_int8_moe_route_tiles_b256_e256_k8_bm64",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_B256,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteTilesB256Core",
+                .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMEM_ROUTE_TILES_B256,
+            .minimal_tidx,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_b256_inds_loader, .store = &node_route_tiles_b256_store },
+            MAP_SLOTS_ROUTE_B256,
+        ),
+    },
+};
+
+pub const graph_nax_int8_moe_route_hist_b256_e256_ntg16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "nax_int8_moe_route_hist_b256_e256_ntg16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_B256,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteHistB256Core",
+                .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMEM_ROUTE_HIST_SCATTER_B256,
+            .minimal_tidx,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_b256_inds_loader, .store = &node_route_hist_b256_store },
+            MAP_SLOTS_ROUTE_B256,
+        ),
+    },
+};
+
+pub const graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "nax_int8_moe_route_scan_b256_e256_bm64_ntg16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_B256,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteScanB256Core",
+                .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMEM_ROUTE_SCAN_B256,
+            .minimal_tidx,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_b256_tg_cnt_loader, .store = &node_route_scan_b256_store },
+            MAP_SLOTS_ROUTE_B256,
+        ),
+    },
+};
+
+pub const graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "nax_int8_moe_route_scatter_b256_e256_k8_ntg16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_B256,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_B256_SINGLE_TG_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteScatterB256Core",
+                .cpp_header = "nax_int8/moe_route_b256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMEM_ROUTE_HIST_SCATTER_B256,
+            .minimal_tidx,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_b256_scatter_loader, .store = &node_route_scatter_b256_store },
+            MAP_SLOTS_ROUTE_B256,
+        ),
+    },
+};
+
+// ── HINT4L Parallel Prefill Route (`L303`, `L313`, `L314`) ──────────────────
+
+pub const node_route_par_single_pass_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_single_pass_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParSinglePassHook",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_par_two_pass_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_two_pass_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParTwoPassHook",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_par_inds_pass1_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_inds_pass1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParIndsLoader",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_par_inds_fast_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_inds_fast_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParIndsLoader",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_route_par_single_pass_hook,
+);
+
+pub const node_route_par_pass2_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_pass2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "local_rank", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "block_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParPass2Loader",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_route_par_two_pass_hook,
+);
+
+pub const node_route_par_pass1_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_pass1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "local_rank", .spec = .{ .buffer_wo = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "block_hist", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParPass1Store",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_par_inv_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_par_inv_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROUTE_PAR,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "sorted_pair", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "rmap", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tiles", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tile_meta", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "inv_pair", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_PAR_MAX_PAIRS,
+        .cpp_symbol = "RouteParInvStore",
+        .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+    },
+    refPrefillRouterSort,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_ROUTE_PAR: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROUTE_PAR,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROUTE_PAR,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_route_par_pass1_e256: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_route_par_pass1_e256",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_PAR,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_PAR_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteParPass1Core",
+                .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            8192,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_par_inds_pass1_loader, .store = &node_route_par_pass1_store },
+            MAP_SLOTS_ROUTE_PAR,
+        ),
+    },
+};
+
+fn makeRouteParGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime smem: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_ROUTE_PAR,
+                    .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = ROUTE_PAR_MAX_PAIRS,
+                    .cpp_symbol = "MoeRouteParCore",
+                    .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem,
+                refPrefillRouterSort,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_route_par_inv_store },
+                MAP_SLOTS_ROUTE_PAR,
+            ),
+        },
+    };
+}
+
+pub const graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17 =
+    makeRouteParGraph("nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17", &node_route_par_inds_fast_loader, 17536);
+pub const graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17 =
+    makeRouteParGraph("nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17", &node_route_par_pass2_loader, 1152);
+
+pub const GRAPHS: [MAX_COMPILED_BM + 23]GraphEntry = blk: {
+    var entries: [MAX_COMPILED_BM + 23]GraphEntry = undefined;
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
@@ -1932,61 +2976,29 @@ pub const GRAPHS: [MAX_COMPILED_BM + 11]GraphEntry = blk: {
             .math_mode = "mlx_safe",
         };
     }
-    entries[MAX_COMPILED_BM] = .{
-        .graph = graph_nax_int8_moe_swiglu_rot_512_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 1] = .{
-        .graph = graph_nax_int8_moe_sum_topk_shared_v4_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 2] = .{
-        .graph = graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 3] = .{
-        .graph = graph_nax_int8_moe_group_small_m_desc_e256,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 4] = .{
-        .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 5] = .{
-        .graph = graph_nax_int8_moe_router_softmax_e256_k8_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 6] = .{
-        .graph = graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 7] = .{
-        .graph = graph_nax_int8_moe_group_small_m_hybrid_e256_th4,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 8] = .{
-        .graph = graph_nax_int8_moe_det5_build_table,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 9] = .{
-        .graph = graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
-    entries[MAX_COMPILED_BM + 10] = .{
-        .graph = graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32,
-        .gemv_tile = null,
-        .math_mode = "mlx_safe",
-    };
+    entries[MAX_COMPILED_BM] = .{ .graph = graph_nax_int8_moe_swiglu_rot_512_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 1] = .{ .graph = graph_nax_int8_moe_sum_topk_shared_v4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 2] = .{ .graph = graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 3] = .{ .graph = graph_nax_int8_moe_group_small_m_desc_e256, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 4] = .{ .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 5] = .{ .graph = graph_nax_int8_moe_router_softmax_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 6] = .{ .graph = graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 7] = .{ .graph = graph_nax_int8_moe_group_small_m_hybrid_e256_th4, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 8] = .{ .graph = graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 9] = .{ .graph = graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 10] = .{ .graph = graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 11] = .{ .graph = graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 12] = .{ .graph = graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 13] = .{ .graph = graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 14] = .{ .graph = graph_nax_int8_moe_route_hist_b256_e256_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 15] = .{ .graph = graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 16] = .{ .graph = graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 17] = .{ .graph = graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 18] = .{ .graph = graph_nax_int8_moe_route_par_pass1_e256, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 19] = .{ .graph = graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 20] = .{ .graph = graph_nax_int8_moe_det5_build_table, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 21] = .{ .graph = graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16, .gemv_tile = null, .math_mode = "mlx_safe" };
+    entries[MAX_COMPILED_BM + 22] = .{ .graph = graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32, .gemv_tile = null, .math_mode = "mlx_safe" };
     break :blk entries;
 };
 
@@ -2015,12 +3027,14 @@ pub const MoeRotRouterGateParams = extern struct {
 };
 
 comptime {
+    @setEvalBranchQuota(200_000);
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
         const rid = root.id();
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
-            std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table"))
+            std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
+            std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16"))
         {
             if (abi.hasParamsBinding()) {
                 @compileError("zero-param graphs must elide QS_PARAM binding");
@@ -2034,6 +3048,9 @@ comptime {
         };
         if (abi.params_size != expected_size) {
             @compileError("Params ABI size mismatch");
+        }
+        if (!abi.hasParamsBinding()) {
+            @compileError("expected params binding presence");
         }
     }
 }

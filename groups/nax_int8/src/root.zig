@@ -6,6 +6,8 @@ pub const dispatch = @import("dispatch.zig");
 pub const swiglu_rot = @import("swiglu_rot.zig");
 pub const sum_topk_shared = @import("sum_topk_shared.zig");
 pub const moe_route_gate = @import("moe_route_gate.zig");
+pub const prefill_router_i8 = @import("prefill_router_i8.zig");
+pub const prefill_route_sort = @import("prefill_route_sort.zig");
 pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
@@ -32,6 +34,26 @@ pub const GroupSmallMHybridSpec = moe_route_gate.GroupSmallMHybridSpec;
 pub const RotRouterGateSpec = moe_route_gate.RotRouterGateSpec;
 pub const RouterSoftmaxSpec = moe_route_gate.RouterSoftmaxSpec;
 pub const RouterSoftmaxGateSpec = moe_route_gate.RouterSoftmaxGateSpec;
+pub const encodeMoeRouterTopkGatePrefillI8 = prefill_router_i8.encodeMoeRouterTopkGatePrefillI8;
+pub const encodeMoeRouterSplitNGemmI8 = prefill_router_i8.encodeMoeRouterSplitNGemmI8;
+pub const encodeMoeRouterSplitNSoftmaxI8 = prefill_router_i8.encodeMoeRouterSplitNSoftmaxI8;
+pub const PrefillRouterI8Spec = prefill_router_i8.PrefillRouterI8Spec;
+pub const RouterSplitNGemmSpec = prefill_router_i8.RouterSplitNGemmSpec;
+pub const RouterSplitNSoftmaxSpec = prefill_router_i8.RouterSplitNSoftmaxSpec;
+pub const encodeMoeRouteTilesB256 = prefill_route_sort.encodeMoeRouteTilesB256;
+pub const encodeMoeRouteHistB256 = prefill_route_sort.encodeMoeRouteHistB256;
+pub const encodeMoeRouteScanB256 = prefill_route_sort.encodeMoeRouteScanB256;
+pub const encodeMoeRouteScatterB256 = prefill_route_sort.encodeMoeRouteScatterB256;
+pub const encodeMoeRouteParFastInv = prefill_route_sort.encodeMoeRouteParFastInv;
+pub const encodeMoeRouteParPass1 = prefill_route_sort.encodeMoeRouteParPass1;
+pub const encodeMoeRouteParPass2Inv = prefill_route_sort.encodeMoeRouteParPass2Inv;
+pub const RouteTilesB256Spec = prefill_route_sort.RouteTilesB256Spec;
+pub const RouteHistB256Spec = prefill_route_sort.RouteHistB256Spec;
+pub const RouteScanB256Spec = prefill_route_sort.RouteScanB256Spec;
+pub const RouteScatterB256Spec = prefill_route_sort.RouteScatterB256Spec;
+pub const RouteParFastInvSpec = prefill_route_sort.RouteParFastInvSpec;
+pub const RouteParPass1Spec = prefill_route_sort.RouteParPass1Spec;
+pub const RouteParPass2InvSpec = prefill_route_sort.RouteParPass2InvSpec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -41,5 +63,7 @@ test {
     _ = swiglu_rot;
     _ = sum_topk_shared;
     _ = moe_route_gate;
+    _ = prefill_router_i8;
+    _ = prefill_route_sort;
     _ = moe_det5_finalize;
 }

@@ -122,6 +122,7 @@ const AirLintError = error{
     MissingFunctionInIr,
     UnintendedOutlinedFunction,
     StackAllocaBudgetExceeded,
+    StackAllocaTypeMismatch,
     FastMathLeakInPreciseShader,
     FastMathMissingInFastShader,
 };
@@ -150,6 +151,13 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
     .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
     .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
+    // Prefill NAX i8 router verbatim-v1-matched single mid-end `float acc[CAP]` allocas
+    // (indexed inside `TNX_FOR_ALL_IN`/`TNX_FOR_HELD_IN`, promoted by AGX backend;
+    // `ot_mask[2]` eliminated into 2 scalar SSA registers; all 9 other prefill router/sort
+    // shaders enforce 0 stack allocas).
+    .{ "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", 1 },
+    .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", 1 },
+    .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", 1 },
     // DET5 overflow hash-table builder (`L154`): MSL `metal::atomic_compare_exchange_weak_explicit`
     // takes `thread uint* expected` by pointer, emitting 1 scalar 4-byte `alloca i32` (exact match
     // with v1 `FUSED_MOE_MODE == 46`; promoted to a register by AGX). Both DET5 finalize shaders
@@ -157,8 +165,21 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_det5_build_table", 1 },
 });
 
+/// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
+/// silent size growth (e.g. `[32 x float]` -> `[64 x float]`) fails closed even at count == 1.
+const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", " = alloca [8 x float]," },
+    .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
+});
+
 fn stackAllocaBudget(id: []const u8) usize {
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
+}
+
+fn stackAllocaPinnedType(id: []const u8) ?[]const u8 {
+    return STACK_ALLOCA_PINNED_TYPES.get(id);
 }
 
 const AirProof = struct {
@@ -950,7 +971,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
     },
-    // Proof 14: HC Decode Launch 2 U2V (`HcL2U2vCore`, `tnx_hc_silu_rot_up_mix2_u2v` counterpart).
+    // Proof 24: HC Decode Launch 2 U2V (`HcL2U2vCore`, `tnx_hc_silu_rot_up_mix2_u2v` counterpart).
     .{
         .name = "hc_l2_u2v_bm1",
         .filename = "hc_l2_u2v_bm1_metal.metal",
@@ -983,7 +1004,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_l2_u2v_dir.metal",
         .file_mut = "air_hc_l2_u2v_mut.metal",
     },
-    // Proof 15: HC Prefill Mega-Down Split-K FP16 (`HcPrefillDownCore`, `HC_MODE 15` counterpart).
+    // Proof 25: HC Prefill Mega-Down Split-K FP16 (`HcPrefillDownCore`, `HC_MODE 15` counterpart).
     .{
         .name = "hc_prefill_down_split_noinj_f16",
         .filename = "hc_prefill_down_split_noinj_f16_metal.metal",
@@ -1017,7 +1038,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_prefill_down_dir.metal",
         .file_mut = "air_hc_prefill_down_mut.metal",
     },
-    // Proof 16: HC Prefill SiLU+FWHT256+INT8-RF Reduce (`HcSiluQuantRfPartCore`, `HC_MODE 5` counterpart).
+    // Proof 26: HC Prefill SiLU+FWHT256+INT8-RF Reduce (`HcSiluQuantRfPartCore`, `HC_MODE 5` counterpart).
     .{
         .name = "hc_silu_quant_rf_part_f16",
         .filename = "hc_silu_quant_rf_part_f16_metal.metal",
@@ -1047,7 +1068,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_silu_quant_dir.metal",
         .file_mut = "air_hc_silu_quant_mut.metal",
     },
-    // Proof 17: HC Prefill Up-Mix From-H (`HcUpMixPrefillFromHCore`, `HC_MODE 6` counterpart).
+    // Proof 27: HC Prefill Up-Mix From-H (`HcUpMixPrefillFromHCore`, `HC_MODE 6` counterpart).
     .{
         .name = "hc_up_mix_prefill_from_h_bn128_swz1",
         .filename = "hc_up_mix_prefill_from_h_bn128_swz1_metal.metal",
@@ -1151,6 +1172,307 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_det5_fin_shared_gen.metal",
         .file_dir = "air_moe_det5_fin_shared_dir.metal",
         .file_mut = "air_moe_det5_fin_shared_mut.metal",
+    },
+    // Proof 28: H=256 FWHT Rotation BF16 (`Hint8RotCore` + `QuantBf16Vec8Loader` -> `QuantFwht256Hook` -> `RotOutBf16Store`).
+    .{
+        .name = "quant_hint8_rot_bf16",
+        .filename = "quant_hint8_rot_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__quant_hint8_rot_bf16(",
+        .gen_fn = "qs_fus__quant_hint8_rot_bf16",
+        .dir_fn = "qs_direct__quant_hint8_rot_bf16",
+        .direct_tail =
+        \\struct QsDirectQuantHint8RotBf16Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
+        \\    typedef ::qs_hooks::RotOutBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__quant_hint8_rot_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 1),
+        \\    QS_PARAM(::qs_gen__quant_hint8_rot_bf16__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__quant_hint8_rot_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_x_rot };
+        \\    ::qs_cores::Hint8RotCore::template run<QsDirectQuantHint8RotBf16Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
+        .mut_replacement = "metal::vec<bfloat, 2>(bfloat(v0 + 1.0f), bfloat(v1));",
+        .file_gen = "air_quant_hint8_rot_gen.metal",
+        .file_dir = "air_quant_hint8_rot_dir.metal",
+        .file_mut = "air_quant_hint8_rot_mut.metal",
+    },
+    // Proof 29: H=256 Block-256 Pipelined Int8 Quantizer (`QuantB256FastCore` + `QuantBf16Vec8Loader` -> `QuantFwht256Hook` -> `QuantBlockMajorStore`).
+    .{
+        .name = "quant_b256_fast_bf16",
+        .filename = "quant_b256_fast_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__quant_b256_fast_bf16(",
+        .gen_fn = "qs_fus__quant_b256_fast_bf16",
+        .dir_fn = "qs_direct__quant_b256_fast_bf16",
+        .direct_tail =
+        \\struct QsDirectQuantB256FastBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
+        \\    typedef ::qs_hooks::QuantBlockMajorStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__quant_b256_fast_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_OUT(qs_i8, qs__op_q, 1),
+        \\    QS_BUF_OUT(float, qs__op_s, 2),
+        \\    QS_PARAM(::qs_gen__quant_b256_fast_bf16__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__quant_b256_fast_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_q, qs__op_s };
+        \\    ::qs_cores::QuantB256FastCore::template run<QsDirectQuantB256FastBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)",
+        .mut_replacement = "metal::clamp(metal::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+        .file_gen = "air_quant_b256_fast_gen.metal",
+        .file_dir = "air_quant_b256_fast_dir.metal",
+        .file_mut = "air_quant_b256_fast_mut.metal",
+    },
+    // Proof 30: Prefill INT8 NAX Router + Gate (`MoeRouterTopkGatePrefillI8Core`, L132).
+    .{
+        .name = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
+        .filename = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
+        .direct_tail =
+        \\struct QsDirectPrefillRouterI8Binding {
+        \\    typedef ::qs_hooks::RouterPrefillI8Loader in_t;
+        \\    typedef ::qs_hooks::RouterPrefillTopkGateStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16(
+        \\    QS_BUF_IN(qs_i8, qs__op_xq, 0),
+        \\    QS_BUF_IN(float, qs__op_xs, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_wr_q, 2),
+        \\    QS_BUF_IN(float, qs__op_wr_s, 3),
+        \\    QS_BUF_IN(float, qs__op_wsg_rot, 4),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inds, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_scores, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_sg_logit, 7),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16__metal::Bindings qs__b = { qs__op_xq, qs__op_xs, qs__op_wr_q, qs__op_wr_s, qs__op_wsg_rot, qs__op_inds, qs__op_scores, qs__op_sg_logit };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouterTopkGatePrefillI8Core::template smem_bytes<QsDirectPrefillRouterI8Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouterTopkGatePrefillI8Core::template run<QsDirectPrefillRouterI8Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "w = w / tot;",
+        .mut_replacement = "w = (w + 1.0f) / tot;",
+        .file_gen = "air_prefill_router_i8_gen.metal",
+        .file_dir = "air_prefill_router_i8_dir.metal",
+        .file_mut = "air_prefill_router_i8_mut.metal",
+    },
+    // Proof 29: Prefill INT8 Split-N/Split-K Router GEMM SK=4 (`MoeRouterSplitNGemmI8Core`, L300).
+    .{
+        .name = "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4",
+        .filename = "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4(",
+        .gen_fn = "qs_fus__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4",
+        .dir_fn = "qs_direct__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4",
+        .direct_tail =
+        \\struct QsDirectSplitNGemmSk4Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RouterSplitNGemmI8Loader, ::qs_hooks::SplitK4PolicyHook> in_t;
+        \\    typedef ::qs_hooks::RouterLogitsF32Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4(
+        \\    QS_BUF_IN(qs_i8, qs__op_xq, 0),
+        \\    QS_BUF_IN(float, qs__op_xs, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_wr_q, 2),
+        \\    QS_BUF_IN(float, qs__op_wr_s, 3),
+        \\    QS_BUF_OUT(float, qs__op_logits, 4),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4__metal::Bindings qs__b = { qs__op_xq, qs__op_xs, qs__op_wr_q, qs__op_wr_s, qs__op_logits };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouterSplitNGemmI8Core::template smem_bytes<QsDirectSplitNGemmSk4Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouterSplitNGemmI8Core::template run<QsDirectSplitNGemmSk4Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "b.qs__op_logits[off] = v;",
+        .mut_replacement = "b.qs__op_logits[off] = v + 1.0f;",
+        .file_gen = "air_splitn_gemm_sk4_gen.metal",
+        .file_dir = "air_splitn_gemm_sk4_dir.metal",
+        .file_mut = "air_splitn_gemm_sk4_mut.metal",
+    },
+    // Proof 30: Prefill INT8 Split-N/Split-K Router Softmax SK=4 (`MoeRouterSplitNSoftmaxI8Core`, L301).
+    .{
+        .name = "nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16",
+        .filename = "nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16",
+        .direct_tail =
+        \\struct QsDirectSplitNSoftmaxSk4Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RouterSplitNSoftmaxI8Loader, ::qs_hooks::SplitK4PolicyHook> in_t;
+        \\    typedef ::qs_hooks::RouterPrefillTopkGateStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16(
+        \\    QS_BUF_IN(float, qs__op_logits, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_xq, 1),
+        \\    QS_BUF_IN(float, qs__op_xs, 2),
+        \\    QS_BUF_IN(float, qs__op_wsg_rot, 3),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inds, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_scores, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_sg_logit, 6),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16__metal::Bindings qs__b = { qs__op_logits, qs__op_xq, qs__op_xs, qs__op_wsg_rot, qs__op_inds, qs__op_scores, qs__op_sg_logit };
+        \\    ::qs_cores::MoeRouterSplitNSoftmaxI8Core::template run<QsDirectSplitNSoftmaxSk4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "w = w / tot;",
+        .mut_replacement = "w = (w + 1.0f) / tot;",
+        .file_gen = "air_splitn_softmax_sk4_gen.metal",
+        .file_dir = "air_splitn_softmax_sk4_dir.metal",
+        .file_mut = "air_splitn_softmax_sk4_mut.metal",
+    },
+    // Proof 31: HINT8 Route Tiles B256 (`MoeRouteTilesB256Core`, L369).
+    .{
+        .name = "nax_int8_moe_route_tiles_b256_e256_k8_bm64",
+        .filename = "nax_int8_moe_route_tiles_b256_e256_k8_bm64_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_route_tiles_b256_e256_k8_bm64(",
+        .gen_fn = "qs_fus__nax_int8_moe_route_tiles_b256_e256_k8_bm64",
+        .dir_fn = "qs_direct__nax_int8_moe_route_tiles_b256_e256_k8_bm64",
+        .direct_tail =
+        \\struct QsDirectRouteTilesB256Binding {
+        \\    typedef ::qs_hooks::RouteB256IndsLoader in_t;
+        \\    typedef ::qs_hooks::RouteTilesB256Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_route_tiles_b256_e256_k8_bm64(
+        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tcount, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_rmap, 3),
+        \\    QS_BUF_OUT(qs_u32, qs__op_order, 4),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_route_tiles_b256_e256_k8_bm64__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_route_tiles_b256_e256_k8_bm64__metal::Bindings qs__b = { qs__op_inds, qs__op_tiles, qs__op_tcount, qs__op_rmap, qs__op_order };
+        \\    QS_SHARED(qs_atomic_u32, qs__tg_sg_cnt, 4096u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_sort_cnt, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_sort_ex, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_warp_e, 8u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_warp_t, 8u) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouteTilesB256Core::template run<QsDirectRouteTilesB256Binding>(qs__b, qs__params, qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_sort_ex, qs__tg_warp_e, qs__tg_warp_t QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "b.qs__op_order[pos] = uint(i);",
+        .mut_replacement = "b.qs__op_order[pos] = uint(i) ^ 1u;",
+        .file_gen = "air_route_tiles_b256_gen.metal",
+        .file_dir = "air_route_tiles_b256_dir.metal",
+        .file_mut = "air_route_tiles_b256_mut.metal",
+    },
+    // Proof 32: HINT8 Route Scan B256 (`MoeRouteScanB256Core`, L160, zero params).
+    .{
+        .name = "nax_int8_moe_route_scan_b256_e256_bm64_ntg16",
+        .filename = "nax_int8_moe_route_scan_b256_e256_bm64_ntg16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_route_scan_b256_e256_bm64_ntg16(",
+        .gen_fn = "qs_fus__nax_int8_moe_route_scan_b256_e256_bm64_ntg16",
+        .dir_fn = "qs_direct__nax_int8_moe_route_scan_b256_e256_bm64_ntg16",
+        .direct_tail =
+        \\struct QsDirectRouteScanB256Binding {
+        \\    typedef ::qs_hooks::RouteB256TgCntLoader in_t;
+        \\    typedef ::qs_hooks::RouteScanB256Store store_t;
+        \\};
+        \\constant constexpr ::qs_gen__nax_int8_moe_route_scan_b256_e256_bm64_ntg16__metal::Params qs__direct_empty_params__nax_int8_moe_route_scan_b256_e256_bm64_ntg16 = { 0u };
+        \\QS_KERNEL qs_direct__nax_int8_moe_route_scan_b256_e256_bm64_ntg16(
+        \\    QS_BUF_IN(qs_u32, qs__op_tg_cnt, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tcount, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tg_base, 3)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_route_scan_b256_e256_bm64_ntg16__metal::Bindings qs__b = { qs__op_tg_cnt, qs__op_tiles, qs__op_tcount, qs__op_tg_base };
+        \\    QS_SHARED(qs_u32, qs__tg_sort_cnt, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_sort_ex, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_warp_e, 8u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_warp_t, 8u) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouteScanB256Core::template run<QsDirectRouteScanB256Binding>(qs__b, qs__direct_empty_params__nax_int8_moe_route_scan_b256_e256_bm64_ntg16, qs__tg_sort_cnt, qs__tg_sort_ex, qs__tg_warp_e, qs__tg_warp_t QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "if (int(tid) == E - 1) b.qs__op_tcount[0] = base_t + my_nt;",
+        .mut_replacement = "if (int(tid) == E - 1) b.qs__op_tcount[0] = (base_t + my_nt) ^ 1u;",
+        .file_gen = "air_route_scan_b256_gen.metal",
+        .file_dir = "air_route_scan_b256_dir.metal",
+        .file_mut = "air_route_scan_b256_mut.metal",
+    },
+    // Proof 33: HINT4L Parallel Route Pass 1 (`MoeRouteParPass1Core`, L313).
+    .{
+        .name = "nax_int8_moe_route_par_pass1_e256",
+        .filename = "nax_int8_moe_route_par_pass1_e256_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_route_par_pass1_e256(",
+        .gen_fn = "qs_fus__nax_int8_moe_route_par_pass1_e256",
+        .dir_fn = "qs_direct__nax_int8_moe_route_par_pass1_e256",
+        .direct_tail =
+        \\struct QsDirectRouteParPass1Binding {
+        \\    typedef ::qs_hooks::RouteParIndsLoader in_t;
+        \\    typedef ::qs_hooks::RouteParPass1Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_route_par_pass1_e256(
+        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
+        \\    QS_BUF_OUT(qs_u8, qs__op_local_rank, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_block_hist, 2),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_route_par_pass1_e256__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_route_par_pass1_e256__metal::Bindings qs__b = { qs__op_inds, qs__op_local_rank, qs__op_block_hist };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouteParPass1Core::template smem_bytes<QsDirectRouteParPass1Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouteParPass1Core::template run<QsDirectRouteParPass1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "b.qs__op_local_rank[pair] = uchar(rank);",
+        .mut_replacement = "b.qs__op_local_rank[pair] = uchar(rank ^ 1u);",
+        .file_gen = "air_route_par_pass1_gen.metal",
+        .file_dir = "air_route_par_pass1_dir.metal",
+        .file_mut = "air_route_par_pass1_mut.metal",
+    },
+    // Proof 34: HINT4L Parallel Route Pass 2 Inv (`MoeRouteParCore` + `RouteParTwoPassHook`, L314).
+    .{
+        .name = "nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17",
+        .filename = "nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17(",
+        .gen_fn = "qs_fus__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17",
+        .dir_fn = "qs_direct__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17",
+        .direct_tail =
+        \\struct QsDirectRouteParPass2Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RouteParPass2Loader, ::qs_hooks::RouteParTwoPassHook> in_t;
+        \\    typedef ::qs_hooks::RouteParInvStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17(
+        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
+        \\    QS_BUF_IN(qs_u8, qs__op_local_rank, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_block_hist, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_sorted_pair, 3),
+        \\    QS_BUF_OUT(qs_u32, qs__op_rmap, 4),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 5),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tile_meta, 6),
+        \\    QS_BUF_OUT(qs_u32, qs__op_inv_pair, 7),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17__metal::Bindings qs__b = { qs__op_inds, qs__op_local_rank, qs__op_block_hist, qs__op_sorted_pair, qs__op_rmap, qs__op_tiles, qs__op_tile_meta, qs__op_inv_pair };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::MoeRouteParCore::template smem_bytes<QsDirectRouteParPass2Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeRouteParCore::template run<QsDirectRouteParPass2Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "b.qs__op_inv_pair[pair] = wp;",
+        .mut_replacement = "b.qs__op_inv_pair[pair] = wp ^ 1u;",
+        .file_gen = "air_route_par_pass2_gen.metal",
+        .file_dir = "air_route_par_pass2_dir.metal",
+        .file_mut = "air_route_par_pass2_mut.metal",
     },
 };
 
@@ -1570,7 +1892,9 @@ fn lintShaderAir(
     var has_entry = false;
     var in_entry = false;
     var first_user_alloca: []const u8 = "";
+    var first_alloca_type_mismatch: []const u8 = "";
     var first_fast_leak: []const u8 = "";
+    const pinned_alloca_type = stackAllocaPinnedType(id);
 
     var lines = std.mem.splitScalar(u8, ir_text, '\n');
     while (lines.next()) |raw_line| {
@@ -1604,8 +1928,14 @@ fn lintShaderAir(
 
         if (std.mem.indexOf(u8, line, " = alloca ") != null) {
             if (!isIgnoredMppAlloca(line)) {
+                const trimmed = std.mem.trim(u8, line, " \t");
                 if (first_user_alloca.len == 0) {
-                    first_user_alloca = std.mem.trim(u8, line, " \t");
+                    first_user_alloca = trimmed;
+                }
+                if (pinned_alloca_type) |want_pat| {
+                    if (std.mem.indexOf(u8, line, want_pat) == null and first_alloca_type_mismatch.len == 0) {
+                        first_alloca_type_mismatch = trimmed;
+                    }
                 }
                 metrics.user_alloca_count += 1;
             }
@@ -1638,6 +1968,14 @@ fn lintShaderAir(
             d.setDetail(first_user_alloca);
         }
         return error.StackAllocaBudgetExceeded;
+    }
+
+    if (first_alloca_type_mismatch.len > 0) {
+        if (diag_out) |d| {
+            d.metrics = metrics;
+            d.setDetail(first_alloca_type_mismatch);
+        }
+        return error.StackAllocaTypeMismatch;
     }
 
     switch (math_mode) {
@@ -2250,6 +2588,10 @@ fn runAllShaderAirLint(
                         outcome.diag.detail(),
                     },
                 ),
+                error.StackAllocaTypeMismatch => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): allowlisted stack alloca type drifted (got: {s})\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
@@ -2604,6 +2946,29 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     try std.testing.expectError(
         error.StackAllocaBudgetExceeded,
         lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, mutant_over_budget_ir, null),
+    );
+
+    // Type-pinned allowlist: prefill router L132 allows `[32 x float]` and refuses `[64 x float]`.
+    const clean_pinned_ir =
+        \\define void @qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [32 x float], align 4
+        \\  %2 = fadd contract float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    _ = try lintShaderAir("nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", "qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", .mlx_safe, clean_pinned_ir, null);
+    const bad_pinned_ir =
+        \\define void @qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [64 x float], align 4
+        \\  %2 = fadd contract float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.StackAllocaTypeMismatch,
+        lintShaderAir("nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", "qs_fus__nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", .mlx_safe, bad_pinned_ir, &diag),
     );
 }
 

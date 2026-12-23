@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Public root module for `turbonax_quant` (composable H=256 FWHT rotation + block-256 symmetric int8 quantizers).
+
+pub const graphs = @import("graphs.zig");
+pub const common = @import("common.zig");
+pub const hint8_rot = @import("hint8_rot.zig");
+pub const quant_b256 = @import("quant_b256.zig");
+
+pub const encodeHint8Rot = hint8_rot.encodeHint8Rot;
+pub const Hint8RotSpec = hint8_rot.Hint8RotSpec;
+pub const encodeQuantB256 = quant_b256.encodeQuantB256;
+pub const QuantB256Spec = quant_b256.QuantB256Spec;
+pub const QuantB256Variant = quant_b256.QuantB256Variant;
+pub const encodeQuantSmallMB256 = quant_b256.encodeQuantSmallMB256;
+pub const QuantSmallMB256Spec = quant_b256.QuantSmallMB256Spec;
+pub const DispatchResult = common.DispatchResult;
+pub const DispatchError = common.DispatchError;
+
+test {
+    _ = graphs;
+    _ = common;
+    _ = hint8_rot;
+    _ = quant_b256;
+}
