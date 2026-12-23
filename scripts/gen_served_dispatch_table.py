@@ -644,16 +644,23 @@ class V2SupportedSizes:
     gdn_dk: int
     gdn_dv: int
     gdn_conv_c: int
+    gdn_conv_taps: int
+    gdn_conv_state_rows: int
+    gdn_chunk_bt: int
     gdn_rot_k: int
+    gdn_rot_max_m: int
+    gdn_fwht_block: int
     gdn_z_off: int
     gdn_z_stride: int
     gdn_eps_bits: int
     gdn_qkv_stride: int
+    gdn_qkv_off: int
     gdn_ab_stride: int
     gdn_a_off: int
     gdn_b_off: int
     gdn_dv_split: int
     gdn_serial_nsg: int
+    gdn_seg_g: int
 
 
 def read_v2_supported_sizes(
@@ -690,16 +697,23 @@ def read_v2_supported_sizes(
         gdn_dk=gdn_dk,
         gdn_dv=gdn_dv,
         gdn_conv_c=(2 * gdn_hk + gdn_hv) * gdn_dk,
+        gdn_conv_taps=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CONV_TAPS"),
+        gdn_conv_state_rows=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CONV_STATE_ROWS"),
+        gdn_chunk_bt=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_CHUNK_BT"),
         gdn_rot_k=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_ROT_K"),
+        gdn_rot_max_m=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_ROT_MAX_M"),
+        gdn_fwht_block=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_FWHT_BLOCK"),
         gdn_z_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_Z_OFF"),
         gdn_z_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_Z_STRIDE"),
         gdn_eps_bits=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_EPS_BITS"),
         gdn_qkv_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_QKV_STRIDE"),
+        gdn_qkv_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_QKV_OFF"),
         gdn_ab_stride=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_AB_STRIDE"),
         gdn_a_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_A_OFF"),
         gdn_b_off=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_B_OFF"),
         gdn_dv_split=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_DV_SPLIT"),
         gdn_serial_nsg=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SERIAL_NSG"),
+        gdn_seg_g=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SEG_G"),
     )
 
 
@@ -762,7 +776,7 @@ def map_v2_graph(
             and gdn_wy_prep.hk == sizes.gdn_hk
             and gdn_wy_prep.hv == sizes.gdn_hv
             and gdn_wy_prep.qkv_stride == sizes.gdn_qkv_stride
-            and gdn_wy_prep.qkv_off == 0
+            and gdn_wy_prep.qkv_off == sizes.gdn_qkv_off
             and gdn_wy_prep.a_stride == sizes.gdn_ab_stride
             and gdn_wy_prep.a_off == sizes.gdn_a_off
             and gdn_wy_prep.b_stride == sizes.gdn_ab_stride
@@ -785,6 +799,7 @@ def map_v2_graph(
             and gdn_wy_state_out.hv == sizes.gdn_hv
             and gdn_wy_state_out.dv_split == sizes.gdn_dv_split
             and gdn_wy_state_out.serial_nsg == sizes.gdn_serial_nsg
+            and gdn_wy_state_out.seg_g == sizes.gdn_seg_g
             and gdn_wy_state_out.qk_chunk == 0
         ):
             if gdn_wy_state_out.st_t == "bfloat16" and gdn_wy_state_out.s_out_t and not gdn_wy_state_out.has_ssm_init:
@@ -1188,7 +1203,8 @@ def parse_recording_texts(
                         f"Detail line {dline_no} ({p}): unexpected gdn_decode_replay grid/tg {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
                     )
                 st_bytes = gdn_replay.hv * gdn_replay.dv * gdn_replay.dk * DTYPE_BYTES[gdn_replay.st_t]
-                conv_out_bytes = 3 * gdn_replay.conv_c * DTYPE_BYTES[gdn_replay.st_t]
+                conv_row_bytes = gdn_replay.conv_c * DTYPE_BYTES[gdn_replay.st_t]
+                conv_out_bytes = sizes.gdn_conv_state_rows * conv_row_bytes
                 pk_step = gdn_replay.hk * gdn_replay.dk * 4
                 if bm.get("b0") != st_bytes or bm.get("b8") != st_bytes or bm.get("b9") != conv_out_bytes:
                     raise ValueError(
@@ -1196,12 +1212,27 @@ def parse_recording_texts(
                     )
                 b1 = bm.get("b1", 0)
                 b2 = bm.get("b2", 0)
-                if b1 <= 0 or (b1 % pk_step) != 0 or b2 != 2 * b1:
+                b6 = bm.get("b6", 0)
+                if b1 <= 0 or (b1 % pk_step) != 0 or b2 != 2 * b1 or b6 <= 0:
                     raise ValueError(
-                        f"Detail line {dline_no} ({p}): gdn_decode_replay pk/pv buffer mismatch b1={b1} b2={b2}"
+                        f"Detail line {dline_no} ({p}): gdn_decode_replay pk/pv/conv_in buffer mismatch b1={b1} b2={b2} b6={b6}"
                     )
-                n_dim = b1 // pk_step
-                k_dim = gdn_replay.dk
+                # Intersect MLX pool buckets of pk (b1 = bucket(T * pk_step)) and conv_in
+                # (b6 = bucket((T + CONV_STATE_ROWS) * conv_row_bytes)) so T=5 vs T=6 and T=9 vs T=12
+                # never merge, and store exact [t_min, t_max] in (k_dim, n_dim).
+                max_t = b1 // pk_step
+                cand_ts = [
+                    t
+                    for t in range(1, max_t + 1)
+                    if max(4096, mlx_alloc_bucket(t * pk_step)) == b1
+                    and max(4096, mlx_alloc_bucket((t + sizes.gdn_conv_state_rows) * conv_row_bytes)) == b6
+                ]
+                if not cand_ts:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): gdn_decode_replay b1={b1} and b6={b6} disagree on T"
+                    )
+                n_dim = cand_ts[-1]
+                k_dim = cand_ts[0]
             elif gdn_rot_ab is not None:
                 bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
                 exp_gx = (1 + (2 * gdn_rot_ab.hv) // 16) * 256
@@ -1582,20 +1613,30 @@ def verify_gdn_rules_against_v1_texts(
             raise ValueError(f"Could not extract EPI_MODE define in `fn {fn_name}` ({epilogue_label})")
         epi_defs[kname] = m_def.group(1).replace("\\n", "\n")
 
+    m_nax_fn = re.search(r"fn wyPrepNaxEnabled\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_nax_fn or 'dispatch_env.flag("TNX_GDN_WY_PREP_NAX", true)' not in m_nax_fn.group(0):
+        raise ValueError(f"Could not verify TNX_GDN_WY_PREP_NAX default=true in {gdn_chunk_label}")
+
+    m_prep_fn = re.search(r"fn getPrepPreworkKernelModeOpt\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_prep_fn:
+        raise ValueError(f"Could not locate `fn getPrepPreworkKernelModeOpt` in {gdn_chunk_label}")
     m_prep = re.search(
         r'else if \(nax and v6\)\s*\n\s*MPP_HEADER\s*\+\+\s*"(#define WY_KERNEL 1[^"]+)"',
-        gdn_chunk_zig_src,
+        m_prep_fn.group(0),
     )
     if not m_prep:
-        raise ValueError(f"Could not parse wy_prep_v6 defines in {gdn_chunk_label}")
+        raise ValueError(f"Could not parse wy_prep_v6 defines in getPrepPreworkKernelModeOpt ({gdn_chunk_label})")
     exp_wy_prep_defs = m_prep.group(1).replace("\\n", "\n")
 
+    m_so_fn = re.search(r"fn getStateOutKernelModeOptSplit\b.*?\n\}", gdn_chunk_zig_src, re.S)
+    if not m_so_fn:
+        raise ValueError(f"Could not locate `fn getStateOutKernelModeOptSplit` in {gdn_chunk_label}")
     m_so = re.search(
         r'else if \(use_dv8_smem\)\s*\n\s*MPP_HEADER\s*\+\+\s*"(#define WY_KERNEL 2[^"]+)"',
-        gdn_chunk_zig_src,
+        m_so_fn.group(0),
     )
     if not m_so:
-        raise ValueError(f"Could not parse wy_state_out_v6_dv8_smem defines in {gdn_chunk_label}")
+        raise ValueError(f"Could not parse wy_state_out_v6_dv8_smem defines in getStateOutKernelModeOptSplit ({gdn_chunk_label})")
     exp_wy_so_defs = m_so.group(1).replace("\\n", "\n")
 
     for r in rows:
@@ -2362,7 +2403,7 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse rot_router_gate M mutant was NOT caught!")
 
-    # Negative test 1h (non-circular): mutate GDN EPI_MODE / WY_V6 / WY_DV8_SMEM in v1 zig sources!
+    # Negative test 1h (non-circular): mutate GDN EPI_MODE 5/3 and WY_V6 / WY_DV8_SMEM in v1 zig sources!
     mut_epi = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 5\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 6\\n"', 1)
     assert mut_epi != epilogue_zig_src
     try:
@@ -2371,6 +2412,15 @@ def run_negative_self_tests(
         print(f"[self-test] PASS gdn_rot_and_ab EPI_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
         raise RuntimeError("FAIL: gdn_rot_and_ab EPI_MODE mutant was NOT caught!")
+
+    mut_epi3 = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 3\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 4\\n"', 1)
+    assert mut_epi3 != epilogue_zig_src
+    try:
+        verify_gdn_rules_against_v1_texts(mut_epi3, gdn_chunk_zig_src, rows, "<mutated-epilogue3-zig>", "<gdn-chunk>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_norm_gate_quant EPI_MODE 3 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_norm_gate_quant EPI_MODE 3 mutant was NOT caught!")
 
     mut_chunk = gdn_chunk_zig_src.replace(
         'else if (use_dv8_smem)\n            MPP_HEADER ++ "#define WY_KERNEL 2\\n#define WY_FAST 1\\n#define WY_V6 1\\n#define WY_DV8_SMEM 1\\n"',
@@ -2422,6 +2472,38 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse gdn_wy_prep S mutant caught by b0 check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse gdn_wy_prep S mutant was NOT caught!")
+
+    # Negative test 2c-gdn-replay: assert T=5 (2070 calls) and T=9 (330 calls) are distinct from T=6/T=12,
+    # and verify (b1, b6) bucket disagreement mutant fails closed.
+    replay_row = next(r for r in rows if r.family == "gdn_decode_replay")
+    replay_by_range = {(s.k_dim, s.n_dim): s.count for s in replay_row.shapes}
+    assert replay_by_range.get((5, 5)) == 2070, f"expected exact T=5 (2070 calls), got {replay_by_range}"
+    assert replay_by_range.get((6, 6)) == 1020, f"expected exact T=6 (1020 calls), got {replay_by_range}"
+    assert replay_by_range.get((9, 9)) == 330, f"expected exact T=9 (330 calls), got {replay_by_range}"
+    assert replay_by_range.get((10, 12)) == 2190, f"expected T in [10,12] (2190 calls), got {replay_by_range}"
+    rep_mut_lines = list(det_lines)
+    rep_idx = next(i for i, ln in enumerate(rep_mut_lines) if i >= 2 and "msv_gdn_decode_replay" in ln and "b1=49152" in ln and "b6=131072" in ln)
+    rep_mut_lines[rep_idx] = rep_mut_lines[rep_idx].replace("b6=131072", "b6=65536", 1)
+    try:
+        parse_recording_texts("\n".join(rep_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-replay-b6-mutant>")
+    except ValueError as exc:
+        if "disagree on T" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_decode_replay b6 mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_decode_replay (b1,b6) mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_decode_replay (b1,b6) mutant was NOT caught!")
+
+    rot_mut_lines = list(det_lines)
+    rot_idx = next(i for i, ln in enumerate(rot_mut_lines) if i >= 2 and "tnx_gdn_rot_and_ab" in ln and "\t1280\t8\t1\t" in ln)
+    rot_mut_lines[rot_idx] = rot_mut_lines[rot_idx].replace("\t1280\t8\t1\t", "\t1280\t4\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(rot_mut_lines) + "\n", sum_text, sizes, "<pre-parse-gdn-rot-m-mutant>")
+    except ValueError as exc:
+        if "recorded b0=" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: gdn_rot_and_ab M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse gdn_rot_and_ab M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse gdn_rot_and_ab M mutant was NOT caught!")
 
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)

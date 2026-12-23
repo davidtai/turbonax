@@ -24,9 +24,12 @@ pub const SUPPORTED_CONV_DIM: u32 = (2 * SUPPORTED_HK + SUPPORTED_HV) * SUPPORTE
 pub const SUPPORTED_CONV_TAPS: u32 = 4;
 pub const SUPPORTED_CONV_STATE_ROWS: u32 = 3;
 pub const SUPPORTED_CHUNK_BT: u32 = 64;
+pub const SUPPORTED_WY_MIN_SEQ_LEN: u32 = SUPPORTED_CHUNK_BT; // v1 validatePreworkArgsMode requires S >= 64
 pub const SUPPORTED_DV_SPLIT: u32 = 8;
 pub const SUPPORTED_SERIAL_NSG: u32 = 4;
+pub const SUPPORTED_SEG_G: u32 = 8;
 pub const SUPPORTED_QKV_STRIDE: u32 = 12288;
+pub const SUPPORTED_QKV_OFF: u32 = 0;
 pub const SUPPORTED_Z_OFF: u32 = 8192;
 pub const SUPPORTED_Z_STRIDE: u32 = 12288;
 pub const SUPPORTED_AB_STRIDE: u32 = 64;
@@ -34,7 +37,52 @@ pub const SUPPORTED_A_OFF: u32 = 0;
 pub const SUPPORTED_B_OFF: u32 = 32;
 pub const SUPPORTED_EPS_BITS: u32 = 897988541; // 1e-6f
 pub const SUPPORTED_ROT_K: u32 = 2048;
+pub const SUPPORTED_ROT_MAX_M: u32 = 512;
 pub const SUPPORTED_FWHT_BLOCK: u32 = 256;
+
+// Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
+pub const ROT_AND_AB_SMEM_BYTES: u32 = SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4; // 5120
+pub const WY_PREP_SMEM_BYTES: u32 = 16384;
+pub const WY_STATE_OUT_SMEM_BYTES: u32 = 8192;
+
+comptime {
+    // Mirror v1 Metal static_asserts and host preconditions directly on the single-owner constants.
+    if (SUPPORTED_DK != 128) @compileError("GDN cores require SUPPORTED_DK == 128");
+    if (SUPPORTED_DV != 128 or (SUPPORTED_DV % 4) != 0) @compileError("GDN cores require SUPPORTED_DV == 128 and DV % 4 == 0");
+    if (SUPPORTED_HK < 1 or SUPPORTED_HV < SUPPORTED_HK or (SUPPORTED_HV % SUPPORTED_HK) != 0) {
+        @compileError("GDN cores require HV >= HK >= 1 and HV % HK == 0");
+    }
+    if (SUPPORTED_CONV_TAPS != 4 or SUPPORTED_CONV_STATE_ROWS != 3) {
+        @compileError("GDN conv1d cores require CONV_TAPS == 4 and CONV_STATE_ROWS == 3");
+    }
+    if (SUPPORTED_CONV_STATE_ROWS * SUPPORTED_CONV_DIM > 32 * SUPPORTED_DV * SUPPORTED_HV) {
+        @compileError("decode_replay conv copy requires 3 * CONV_DIM <= 32 * DV * HV");
+    }
+    if (SUPPORTED_CHUNK_BT != 64 or SUPPORTED_WY_MIN_SEQ_LEN != SUPPORTED_CHUNK_BT) {
+        @compileError("GDN WY cores require CHUNK_BT == 64 and WY_MIN_SEQ_LEN == 64");
+    }
+    if (SUPPORTED_DV_SPLIT != 8 or SUPPORTED_SERIAL_NSG != 4) {
+        @compileError("wy_state_out_v6_dv8_smem requires DV_SPLIT == 8 and SERIAL_NSG == 4");
+    }
+    if (SUPPORTED_ROT_K < 256 or (SUPPORTED_ROT_K % 256) != 0 or SUPPORTED_ROT_K > 4096) {
+        @compileError("rot_and_ab requires K in [256, 4096] and K % 256 == 0");
+    }
+    if (SUPPORTED_HV < 8 or (SUPPORTED_HV % 8) != 0 or (SUPPORTED_HV % 2) != 0) {
+        @compileError("rot_and_ab and norm_gate_quant require HV >= 8 and HV % 8 == 0");
+    }
+    if (((SUPPORTED_ROT_K / 16) % 4) != 0 or SUPPORTED_FWHT_BLOCK != 256) {
+        @compileError("rot_and_ab requires K_CHUNK % 4 == 0 and FWHT_BLOCK == 256");
+    }
+    if ((SUPPORTED_QKV_OFF % 4) != 0 or (SUPPORTED_QKV_STRIDE % 4) != 0 or SUPPORTED_QKV_OFF + SUPPORTED_CONV_DIM > SUPPORTED_QKV_STRIDE) {
+        @compileError("wy_prep vec4 loads require QKV_OFF % 4 == 0, QKV_STRIDE % 4 == 0, and QKV_OFF + CONV_DIM <= QKV_STRIDE");
+    }
+    if ((SUPPORTED_Z_OFF % 8) != 0 or (SUPPORTED_Z_STRIDE % 8) != 0 or SUPPORTED_Z_OFF + SUPPORTED_HV * SUPPORTED_DV > SUPPORTED_Z_STRIDE) {
+        @compileError("norm_gate_quant uint4 z_buf loads require Z_OFF % 8 == 0, Z_STRIDE % 8 == 0, and Z_OFF + HV*DV <= Z_STRIDE");
+    }
+    if (SUPPORTED_A_OFF + SUPPORTED_HV > SUPPORTED_AB_STRIDE or SUPPORTED_B_OFF + SUPPORTED_HV > SUPPORTED_AB_STRIDE) {
+        @compileError("wy_prep requires A_OFF + HV <= AB_STRIDE and B_OFF + HV <= AB_STRIDE");
+    }
+}
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -356,7 +404,7 @@ pub const graph_gdn_rot_and_ab_2048_32_bf16: tree.Graph = .{
                 .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
             },
             ROOT_OPERAND_CONSTRAINTS,
-            SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4,
+            ROT_AND_AB_SMEM_BYTES,
             refStub("gdn_rot_and_ab_core"),
             METAL_ONLY_BACKEND,
             .{
@@ -598,7 +646,7 @@ fn makeWyPrepGraph(comptime id: []const u8, comptime loader: *const tree.KernelN
                     .cpp_header = "gdn/gdn_wy_prep_v6_core.qkh.hpp",
                 },
                 ROOT_OPERAND_CONSTRAINTS,
-                16384,
+                WY_PREP_SMEM_BYTES,
                 refStub("gdn_wy_prep_v6_core"),
                 METAL_ONLY_BACKEND,
                 .{
@@ -742,7 +790,7 @@ fn makeWyStateOutGraph(
                     .cpp_header = "gdn/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
                 },
                 ROOT_OPERAND_CONSTRAINTS,
-                8192,
+                WY_STATE_OUT_SMEM_BYTES,
                 refStub("gdn_wy_state_out_v6_dv8_core"),
                 METAL_ONLY_BACKEND,
                 .{

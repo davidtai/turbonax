@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `msv_gdn_decode_replay`
 //! (`GdnDecodeReplayCore`, graph `gdn_decode_replay_bf16`).
+//!
+//! ## Ordering contract
+//! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input tensor
+//! (`state_in`, `pk`, `pv`, `pg`, `path`, `n_path`, `conv_in`, `conv_rows`) was written earlier
+//! in the same compute encoder, the caller MUST issue `enc.memoryBarrierBuffers()` before calling
+//! `encodeDecodeReplay`, and again before any downstream kernel reads `state_out` or `conv_out`.
+//!
+//! ## Device-data preconditions (caller responsibility)
+//! Because `path`, `n_path`, and `conv_rows` reside in device memory, the host contract cannot
+//! inspect their element values. Callers MUST guarantee:
+//!   - `0 <= n_path[0] <= path.shape[0]`
+//!   - `0 <= path[i] < pk.shape[0]` for every `0 <= i < n_path[0]`
+//!   - `0 <= conv_rows[r] < conv_in.shape[1]` for every `r in 0..3`
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -29,12 +42,15 @@ pub const DecodeReplaySpec = struct {
     /// Prework (g, beta) pairs `[T, HV, 2]`, F32, row-contiguous.
     pg: qs.Tensor,
     /// Replay path step indices `[N_PATH]`, I32, row-contiguous.
+    /// Caller MUST guarantee `0 <= path[i] < T` for all `0 <= i < n_path[0]`.
     path: qs.Tensor,
     /// Replay path length `[1]`, I32, row-contiguous.
+    /// Caller MUST guarantee `0 <= n_path[0] <= N_PATH`.
     n_path: qs.Tensor,
-    /// Conv input window `[1, 3 + T, C]`, BF16, row-contiguous.
+    /// Conv input window `[1, conv_rows_in, C]` (`conv_rows_in >= 3`, typically `3 + T`), BF16, row-contiguous.
     conv_in: qs.Tensor,
     /// Conv rows to copy `[3]`, I32, row-contiguous.
+    /// Caller MUST guarantee `0 <= conv_rows[r] < conv_rows_in` for all `r in 0..3`.
     conv_rows: qs.Tensor,
     /// Output SSM state `[1, HV, DV, DK]`, BF16, row-contiguous, non-aliasing.
     state_out: qs.Tensor,
@@ -135,6 +151,9 @@ fn woArg(comptime rank: op_contract.Rank, comptime dt: qs.DType) op_contract.Arg
     };
 }
 
+/// Fail-closed contract for `gdn_decode_replay_bf16`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeDecodeReplay` whenever
+/// any input tensor was written earlier in the same compute encoder, and again before downstream reads.
 pub const DECODE_REPLAY_CONTRACT: op_contract.OpContract(DecodeReplayArg, common.Route, void, DecodeReplayDims) = .{
     .args = .init(.{
         .state_in = roArg(op_contract.Rank.exact(4), .bfloat16),
@@ -154,6 +173,11 @@ pub const DECODE_REPLAY_CONTRACT: op_contract.OpContract(DecodeReplayArg, common
     .dims = validateDecodeReplayDims,
 };
 
+/// Encodes `gdn_decode_replay_bf16` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever any input tensor was
+/// produced earlier in the same compute encoder, and again before any downstream kernel reads
+/// `state_out` or `conv_out`. Caller MUST also ensure device indices satisfy `0 <= n_path[0] <= path.len`,
+/// `0 <= path[i] < T`, and `0 <= conv_rows[r] < conv_in.shape[1]`.
 pub fn encodeDecodeReplay(
     dev: qs.Device,
     cache: *qs.PipelineCache,

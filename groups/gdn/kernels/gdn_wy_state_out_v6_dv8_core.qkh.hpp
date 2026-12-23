@@ -30,9 +30,13 @@
 #include <metal_stdlib>
 #endif
 
-#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DV_SPLIT) || !defined(TNX_GDN_SERIAL_NSG)
-#error "TNX_GDN_{HK,HV,DV_SPLIT,SERIAL_NSG} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
+#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CHUNK_BT) || !defined(TNX_GDN_DV_SPLIT) || !defined(TNX_GDN_SERIAL_NSG) || !defined(TNX_GDN_WY_SO_SMEM_BYTES)
+#error "TNX_GDN_{HK,HV,DK,DV,CHUNK_BT,DV_SPLIT,SERIAL_NSG,WY_SO_SMEM_BYTES} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
+
+static_assert(TNX_GDN_DV_SPLIT == 8 && TNX_GDN_SERIAL_NSG == 4, "GdnWyStateOutV6Dv8Core requires DV_SPLIT == 8 and SERIAL_NSG == 4 (u_pref staging assumes 128 threads x 16 cols)");
+static_assert(TNX_GDN_DK == 128 && TNX_GDN_DV == 128 && TNX_GDN_CHUNK_BT == 64, "GdnWyStateOutV6Dv8Core requires DK == 128, DV == 128, CHUNK_BT == 64");
+static_assert(TNX_GDN_HK >= 1 && TNX_GDN_HV >= TNX_GDN_HK && (TNX_GDN_HV % TNX_GDN_HK) == 0, "GdnWyStateOutV6Dv8Core requires HV >= HK >= 1 and HV % HK == 0");
 
 namespace qs_hooks {
 
@@ -172,6 +176,8 @@ struct qs_gdn_wy_state_out_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 };
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Always-inline held-mask helper (mirrors src/mpp.metal::tnx_held_mask without modifying src/;
+// Metal 4.0 AIR lint rejects unintended outlines when mpp.metal's non-always_inline wrapper outlines).
 template <int CAP, typename C>
 static QS_DEVICE QS_FORCEINLINE ulong qs_gdn_wy_so_held_mask(thread C& c, thread bool& over) {
     static_assert(CAP <= 64, "one bit an element");
@@ -186,7 +192,7 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_gdn_wy_so_held_mask(thread C& c, thread
 struct GdnWyStateOutV6Dv8Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return 8192u;
+        return TNX_GDN_WY_SO_SMEM_BYTES;
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -202,11 +208,14 @@ struct GdnWyStateOutV6Dv8Core {
 
         constexpr int HK = InLoader::kHk;
         constexpr int HV = InLoader::kHv;
+        constexpr int DK = TNX_GDN_DK;
+        constexpr int DV = TNX_GDN_DV;
+        constexpr int BT = TNX_GDN_CHUNK_BT;
         constexpr int DV_SPLIT = InLoader::kDvSplit;
-        constexpr int DV_ROWS = 128 / DV_SPLIT; // 16
+        constexpr int DV_ROWS = DV / DV_SPLIT; // 16
         constexpr int NSG = InLoader::kSerialNsg; // 4
         constexpr int TG_THREADS = NSG * 32; // 128
-        constexpr int QK_ROW_STRIDE = HK * 128;
+        constexpr int QK_ROW_STRIDE = HK * DK;
 
         const int gx = (int)QS_BLOCK_IDX_X();
         const int b = (int)QS_BLOCK_IDX_Y();
@@ -215,7 +224,7 @@ struct GdnWyStateOutV6Dv8Core {
         const int tid = int(sg * 32u + lane);
 
         const int n_chunks = (int)p.qs__op_n_chunks;
-        const int S_qk = n_chunks * 64;
+        const int S_qk = n_chunks * BT;
         const int S_out = Store::kSOutTail ? (int)p.qs__op_seq_len : S_qk;
 
         const int hv = gx / DV_SPLIT;
@@ -223,20 +232,20 @@ struct GdnWyStateOutV6Dv8Core {
         const int dv0 = dv_blk * DV_ROWS;
         const int hk = hv / (HV / HK);
 
-        const size_t st_base = ((size_t(b) * size_t(HV) + size_t(hv)) * 128u + size_t(dv0)) * 128u;
-        const size_t wuk_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * 64u * 128u;
-        const size_t a_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * 64u * 64u;
-        const size_t gc_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * 64u;
+        const size_t st_base = ((size_t(b) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(dv0)) * size_t(DK);
+        const size_t wuk_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT) * size_t(DK);
+        const size_t a_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT) * size_t(BT);
+        const size_t gc_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT);
 
         struct StateOutSmem {
-            bfloat tg_h[DV_ROWS * 128];
-            bfloat tg_vn[64 * DV_ROWS];
+            bfloat tg_h[DV_ROWS * DK];
+            bfloat tg_vn[BT * DV_ROWS];
             union {
-                bfloat tg_vn_dec[64 * DV_ROWS];
-                bfloat tg_u[64 * DV_ROWS];
+                bfloat tg_vn_dec[BT * DV_ROWS];
+                bfloat tg_u[BT * DV_ROWS];
             } u_dec;
         };
-        static_assert(sizeof(StateOutSmem) <= 8192, "StateOutSmem must fit 8KB for 4 TGs/core 1-wave occupancy");
+        static_assert(sizeof(StateOutSmem) <= TNX_GDN_WY_SO_SMEM_BYTES, "StateOutSmem must fit TNX_GDN_WY_SO_SMEM_BYTES");
         threadgroup StateOutSmem& smem = *reinterpret_cast<threadgroup StateOutSmem*>(qs__tg_smem);
 
         constexpr auto upd_desc = matmul2d_descriptor(DV_ROWS, 128, 64, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);

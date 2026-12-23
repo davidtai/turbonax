@@ -20,9 +20,15 @@
 #include <metal_stdlib>
 #endif
 
-#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CONV_DIM)
-#error "TNX_GDN_{HK,HV,DK,DV,CONV_DIM} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
+#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CONV_DIM) || !defined(TNX_GDN_CONV_STATE_ROWS)
+#error "TNX_GDN_{HK,HV,DK,DV,CONV_DIM,CONV_STATE_ROWS} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
+
+static_assert(TNX_GDN_DK == 128, "GdnDecodeReplayCore requires DK == 128 (32 lanes x 4)");
+static_assert(TNX_GDN_DV >= 4 && (TNX_GDN_DV % 4) == 0, "GdnDecodeReplayCore requires DV >= 4 and DV % 4 == 0");
+static_assert(TNX_GDN_HK >= 1 && TNX_GDN_HV >= TNX_GDN_HK && (TNX_GDN_HV % TNX_GDN_HK) == 0, "GdnDecodeReplayCore requires HV >= HK >= 1 and HV % HK == 0");
+static_assert(TNX_GDN_CONV_STATE_ROWS == 3, "GdnDecodeReplayCore requires CONV_STATE_ROWS == 3");
+static_assert(TNX_GDN_CONV_STATE_ROWS * TNX_GDN_CONV_DIM <= 32 * TNX_GDN_DV * TNX_GDN_HV, "GdnDecodeReplayCore requires 3*C <= 32*DV*HV");
 
 namespace qs_hooks {
 

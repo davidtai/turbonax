@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_wy_prep_prework_fused_v6`
 //! (`GdnWyPrepV6Core`, graphs `gdn_wy_prep_v6_{bf16,f32_alog,f32_alog_init}`).
+//!
+//! ## Ordering contract
+//! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input tensor (`qkv`,
+//! `conv_state`, `a_in`, `b_in`, etc.) was written earlier in the same compute encoder, the caller
+//! MUST issue `enc.memoryBarrierBuffers()` before calling `encodeWyPrepV6`, and again before
+//! `encodeWyStateOutV6Dv8` or any downstream kernel reads `w`, `u`, `a`, `g_cum`, `q_out`, `k_out`,
+//! or `conv_out`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -16,6 +23,7 @@ pub const SUPPORTED_HK: u32 = graphs.SUPPORTED_HK; // 16
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
 pub const SUPPORTED_DK: u32 = graphs.SUPPORTED_DK; // 128
 pub const SUPPORTED_CHUNK_BT: u32 = graphs.SUPPORTED_CHUNK_BT; // 64
+pub const MIN_SEQ_LEN: u32 = graphs.SUPPORTED_WY_MIN_SEQ_LEN; // 64 (matches v1 validatePreworkArgsMode)
 pub const SUPPORTED_QKV_STRIDE: u32 = graphs.SUPPORTED_QKV_STRIDE; // 12288
 pub const SUPPORTED_AB_STRIDE: u32 = graphs.SUPPORTED_AB_STRIDE; // 64
 pub const SUPPORTED_CONV_DIM: u32 = graphs.SUPPORTED_CONV_DIM; // 8192
@@ -106,10 +114,13 @@ fn validateWyPrepDims(
     const co = facts.get(.conv_out) orelse return error.InvalidShape;
 
     const batch = try op_contract.checkedPosDimU32(qkv.shape[0]);
+    if (batch != 1) return error.InvalidShape;
     const seq_len = try op_contract.checkedPosDimU32(qkv.shape[1]);
+    if (seq_len < MIN_SEQ_LEN) return error.InvalidShape;
     if (qkv.shape[2] != SUPPORTED_QKV_STRIDE) return error.InvalidShape;
     const n_chunks = common.ceilDiv(seq_len, SUPPORTED_CHUNK_BT);
-    const s_qk = std.math.mul(u32, n_chunks, SUPPORTED_CHUNK_BT) catch return error.InvalidShape;
+    if (n_chunks > std.math.maxInt(i32) / SUPPORTED_CHUNK_BT) return error.InvalidShape;
+    const s_qk = n_chunks * SUPPORTED_CHUNK_BT;
 
     const has_conv_init = cs != null;
     const a_log_f32 = al.dtype == .float32;
@@ -199,6 +210,10 @@ fn woArg(comptime rank: op_contract.Rank, comptime dt: qs.DType) op_contract.Arg
 
 const DT_BF16_OR_F32: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
+/// Fail-closed contract for `gdn_wy_prep_v6_{bf16,f32_alog,f32_alog_init}`.
+/// Enforces `batch == 1` and `seq_len >= MIN_SEQ_LEN` (64, matching v1 `validatePreworkArgsMode`).
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeWyPrepV6` whenever any
+/// input tensor was written earlier in the same compute encoder, and again before downstream reads.
 pub const WY_PREP_CONTRACT: op_contract.OpContract(WyPrepArg, common.Route, void, WyPrepDims) = .{
     .args = .init(.{
         .qkv = roArg(op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16), true),
@@ -228,6 +243,10 @@ pub const WY_PREP_CONTRACT: op_contract.OpContract(WyPrepArg, common.Route, void
     .dims = validateWyPrepDims,
 };
 
+/// Encodes `gdn_wy_prep_v6_{bf16,f32_alog,f32_alog_init}` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever any input tensor was
+/// produced earlier in the same compute encoder, and again before `encodeWyStateOutV6Dv8` or any
+/// downstream kernel reads `w`, `u`, `a`, `g_cum`, `q_out`, `k_out`, or `conv_out`.
 pub fn encodeWyPrepV6(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -271,7 +290,7 @@ pub fn encodeWyPrepV6(
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 16384,
+        .static_tg_memory_bytes = graphs.WY_PREP_SMEM_BYTES,
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
@@ -329,6 +348,19 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
     const r2 = graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
     inline for (.{ r0, r1 }) |root| {
         try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
+        try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(root, "conv_w"));
+        try std.testing.expectEqual(@as(u32, 2), comptime common.bufSlot(root, "a_in"));
+        try std.testing.expectEqual(@as(u32, 3), comptime common.bufSlot(root, "b_in"));
+        try std.testing.expectEqual(@as(u32, 4), comptime common.bufSlot(root, "a_log"));
+        try std.testing.expectEqual(@as(u32, 5), comptime common.bufSlot(root, "dt_bias"));
+        try std.testing.expectEqual(@as(u32, 6), comptime common.bufSlot(root, "q_scale"));
+        try std.testing.expectEqual(@as(u32, 7), comptime common.bufSlot(root, "k_scale"));
+        try std.testing.expectEqual(@as(u32, 8), comptime common.bufSlot(root, "w"));
+        try std.testing.expectEqual(@as(u32, 9), comptime common.bufSlot(root, "u"));
+        try std.testing.expectEqual(@as(u32, 10), comptime common.bufSlot(root, "a"));
+        try std.testing.expectEqual(@as(u32, 11), comptime common.bufSlot(root, "g_cum"));
+        try std.testing.expectEqual(@as(u32, 12), comptime common.bufSlot(root, "q_out"));
+        try std.testing.expectEqual(@as(u32, 13), comptime common.bufSlot(root, "k_out"));
         try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(root, "conv_out"));
         try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(root));
     }
@@ -363,4 +395,55 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
     var bad_combo = ok;
     bad_combo.set(.conv_state, common.makeFakeFacts(&.{ 1, 3, 8192 }, .bfloat16, 99));
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_PREP_CONTRACT, .metal, &bad_combo, {}));
+
+    // Refuses seq_len < 64 (v1 validatePreworkArgsMode floor; S < 3 leaves conv_out rows unwritten).
+    inline for (.{ 1, 2, 63 }) |bad_s| {
+        var short_seq = ok;
+        short_seq.set(.qkv, common.makeFakeFacts(&.{ 1, bad_s, 12288 }, .bfloat16, 1));
+        short_seq.set(.a_in, common.makeFakeFacts(&.{ 1, bad_s, 64 }, .bfloat16, 3));
+        short_seq.set(.b_in, common.makeFakeFacts(&.{ 1, bad_s, 64 }, .bfloat16, 3));
+        short_seq.set(.w, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 8));
+        short_seq.set(.u, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 9));
+        short_seq.set(.a, common.makeFakeFacts(&.{ 1, 32, 1, 64, 64 }, .bfloat16, 10));
+        short_seq.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1, 64 }, .float32, 11));
+        short_seq.set(.q_out, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 12));
+        short_seq.set(.k_out, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 13));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_PREP_CONTRACT, .metal, &short_seq, {}));
+    }
+
+    // Accepts seq_len == 64 (exact floor).
+    var s64 = ok;
+    s64.set(.qkv, common.makeFakeFacts(&.{ 1, 64, 12288 }, .bfloat16, 1));
+    s64.set(.a_in, common.makeFakeFacts(&.{ 1, 64, 64 }, .bfloat16, 3));
+    s64.set(.b_in, common.makeFakeFacts(&.{ 1, 64, 64 }, .bfloat16, 3));
+    s64.set(.w, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 8));
+    s64.set(.u, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 9));
+    s64.set(.a, common.makeFakeFacts(&.{ 1, 32, 1, 64, 64 }, .bfloat16, 10));
+    s64.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1, 64 }, .float32, 11));
+    s64.set(.q_out, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 12));
+    s64.set(.k_out, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 13));
+    _ = try op_contract.validate(&WY_PREP_CONTRACT, .metal, &s64, {});
+
+    // Refuses batch > 1 (gate-verified domain is B == 1).
+    var b2 = s64;
+    b2.set(.qkv, common.makeFakeFacts(&.{ 2, 64, 12288 }, .bfloat16, 1));
+    b2.set(.a_in, common.makeFakeFacts(&.{ 2, 64, 64 }, .bfloat16, 3));
+    b2.set(.b_in, common.makeFakeFacts(&.{ 2, 64, 64 }, .bfloat16, 3));
+    b2.set(.w, common.makeFakeFacts(&.{ 2, 32, 1, 64, 128 }, .bfloat16, 8));
+    b2.set(.u, common.makeFakeFacts(&.{ 2, 32, 1, 64, 128 }, .bfloat16, 9));
+    b2.set(.a, common.makeFakeFacts(&.{ 2, 32, 1, 64, 64 }, .bfloat16, 10));
+    b2.set(.g_cum, common.makeFakeFacts(&.{ 2, 32, 1, 64 }, .float32, 11));
+    b2.set(.q_out, common.makeFakeFacts(&.{ 2, 64, 16, 128 }, .bfloat16, 12));
+    b2.set(.k_out, common.makeFakeFacts(&.{ 2, 64, 16, 128 }, .bfloat16, 13));
+    b2.set(.conv_out, common.makeFakeFacts(&.{ 2, 3, 8192 }, .bfloat16, 14));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_PREP_CONTRACT, .metal, &b2, {}));
+
+    // Refuses unsupported a_log dtype (float16) and wrong qkv stride.
+    var bad_alog = ok;
+    bad_alog.set(.a_log, common.makeFakeFacts(&.{32}, .float16, 4));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_PREP_CONTRACT, .metal, &bad_alog, {}));
+
+    var bad_stride = ok;
+    bad_stride.set(.qkv, common.makeFakeFacts(&.{ 1, 1279, 8192 }, .bfloat16, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_PREP_CONTRACT, .metal, &bad_stride, {}));
 }

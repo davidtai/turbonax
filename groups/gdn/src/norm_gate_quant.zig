@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_norm_gate_quant_prefill`
 //! (`GdnNormGateQuantCore`, graphs `gdn_norm_gate_quant_prefill_rps{1,4}_bf16`).
+//!
+//! ## Ordering contract
+//! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever `y`, `z_buf`, or `norm_w`
+//! was written earlier in the same compute encoder (for example `y` produced by `encodeWyStateOutV6Dv8`),
+//! the caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeNormGateQuantPrefill`,
+//! and again before any downstream kernel reads `xq` or `xs`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -74,6 +80,10 @@ fn validateNormGateQuantDims(
     };
 }
 
+/// Fail-closed contract for `gdn_norm_gate_quant_prefill_rps{1,4}_bf16`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeNormGateQuantPrefill`
+/// whenever `y`, `z_buf`, or `norm_w` was written earlier in the same compute encoder, and again
+/// before any downstream kernel reads `xq` or `xs`.
 pub const NORM_GATE_QUANT_CONTRACT: op_contract.OpContract(NormGateQuantArg, common.Route, void, NormGateQuantDims) = .{
     .args = .init(.{
         .y = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -91,6 +101,10 @@ pub const NORM_GATE_QUANT_CONTRACT: op_contract.OpContract(NormGateQuantArg, com
     .dims = validateNormGateQuantDims,
 };
 
+/// Encodes `gdn_norm_gate_quant_prefill_rps{1,4}_bf16` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `y`, `z_buf`, or
+/// `norm_w` was produced earlier in the same compute encoder, and again before any downstream
+/// kernel reads `xq` or `xs`.
 pub fn encodeNormGateQuantPrefill(
     dev: qs.Device,
     cache: *qs.PipelineCache,

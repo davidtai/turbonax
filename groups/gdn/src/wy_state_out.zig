@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_wy_state_out_fused_v6_dv8_smem`
 //! (`GdnWyStateOutV6Dv8Core`, 5 graphs covering all served `(StT, S_OUT_T, HAS_SSM_INIT)` rows).
+//!
+//! ## Ordering contract
+//! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever `q`, `k`, `w`, `u`, `a`,
+//! `g_cum`, or `state_in` was written earlier in the same compute encoder (typically by
+//! `encodeWyPrepV6`), the caller MUST issue `enc.memoryBarrierBuffers()` before calling
+//! `encodeWyStateOutV6Dv8`, and again before `encodeNormGateQuantPrefill` or any downstream
+//! kernel reads `y` or `state_out`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -11,12 +18,13 @@ const common = @import("common.zig");
 const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
-pub const TG_THREADS: u32 = 128; // SERIAL_NSG = 4
+pub const TG_THREADS: u32 = graphs.SUPPORTED_SERIAL_NSG * SIMD_WIDTH; // 128 (SERIAL_NSG = 4)
 pub const SUPPORTED_HK: u32 = graphs.SUPPORTED_HK; // 16
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
 pub const SUPPORTED_DK: u32 = graphs.SUPPORTED_DK; // 128
 pub const SUPPORTED_DV: u32 = graphs.SUPPORTED_DV; // 128
 pub const SUPPORTED_CHUNK_BT: u32 = graphs.SUPPORTED_CHUNK_BT; // 64
+pub const MIN_SEQ_LEN: u32 = graphs.SUPPORTED_WY_MIN_SEQ_LEN; // 64
 pub const SUPPORTED_DV_SPLIT: u32 = graphs.SUPPORTED_DV_SPLIT; // 8
 
 pub const WyStateOutSpec = struct {
@@ -66,11 +74,13 @@ fn validateWyStateOutDims(
     const so = facts.get(.state_out) orelse return error.InvalidShape;
 
     const batch = try op_contract.checkedPosDimU32(gc.shape[0]);
+    if (batch != 1) return error.InvalidShape;
     if (gc.shape[1] != SUPPORTED_HV or gc.shape[3] != SUPPORTED_CHUNK_BT) return error.InvalidShape;
     const n_chunks = try op_contract.checkedPosDimU32(gc.shape[2]);
-    const s_qk = std.math.mul(u32, n_chunks, SUPPORTED_CHUNK_BT) catch return error.InvalidShape;
+    if (n_chunks > std.math.maxInt(i32) / SUPPORTED_CHUNK_BT) return error.InvalidShape;
+    const s_qk = n_chunks * SUPPORTED_CHUNK_BT;
     const seq_len = try op_contract.checkedPosDimU32(y.shape[1]);
-    if (seq_len > s_qk or seq_len + SUPPORTED_CHUNK_BT <= s_qk) return error.InvalidShape;
+    if (seq_len < MIN_SEQ_LEN or seq_len > s_qk or seq_len + SUPPORTED_CHUNK_BT <= s_qk) return error.InvalidShape;
 
     const state_f32 = so.dtype == .float32;
     const s_out_tail = (seq_len % SUPPORTED_CHUNK_BT) != 0;
@@ -151,6 +161,10 @@ fn woArg(comptime rank: op_contract.Rank, comptime dts: op_contract.DTypeSet) op
 
 const DT_BF16_OR_F32: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
+/// Fail-closed contract for `gdn_wy_state_out_v6_dv8_*`.
+/// Enforces `batch == 1`, `seq_len >= MIN_SEQ_LEN` (64), and i32-safe `s_qk = n_chunks * 64`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeWyStateOutV6Dv8` whenever
+/// any input tensor was written earlier in the same compute encoder, and again before downstream reads.
 pub const WY_STATE_OUT_CONTRACT: op_contract.OpContract(WyStateOutArg, common.Route, void, WyStateOutDims) = .{
     .args = .init(.{
         .q = roArg(op_contract.Rank.exact(4), op_contract.DTypeSet.only(.bfloat16), true),
@@ -175,6 +189,10 @@ pub const WY_STATE_OUT_CONTRACT: op_contract.OpContract(WyStateOutArg, common.Ro
     .dims = validateWyStateOutDims,
 };
 
+/// Encodes `gdn_wy_state_out_v6_dv8_*` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever any input tensor was
+/// produced earlier in the same compute encoder (for example by `encodeWyPrepV6`), and again
+/// before `encodeNormGateQuantPrefill` or any downstream kernel reads `y` or `state_out`.
 pub fn encodeWyStateOutV6Dv8(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -219,7 +237,7 @@ pub fn encodeWyStateOutV6Dv8(
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 8192,
+        .static_tg_memory_bytes = graphs.WY_STATE_OUT_SMEM_BYTES,
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
@@ -299,4 +317,32 @@ test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
     var bad_bf_aligned = ok;
     bad_bf_aligned.set(.y, common.makeFakeFacts(&.{ 1, 1280, 32, 128 }, .bfloat16, 7));
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bad_bf_aligned, {}));
+
+    // Refuses batch > 1 (gate-verified domain is B == 1).
+    var b2 = ok;
+    b2.set(.q, common.makeFakeFacts(&.{ 2, 1280, 16, 128 }, .bfloat16, 1));
+    b2.set(.k, common.makeFakeFacts(&.{ 2, 1280, 16, 128 }, .bfloat16, 2));
+    b2.set(.w, common.makeFakeFacts(&.{ 2, 32, 20, 64, 128 }, .bfloat16, 3));
+    b2.set(.u, common.makeFakeFacts(&.{ 2, 32, 20, 64, 128 }, .bfloat16, 4));
+    b2.set(.a, common.makeFakeFacts(&.{ 2, 32, 20, 64, 64 }, .bfloat16, 5));
+    b2.set(.g_cum, common.makeFakeFacts(&.{ 2, 32, 20, 64 }, .float32, 6));
+    b2.set(.y, common.makeFakeFacts(&.{ 2, 1279, 32, 128 }, .bfloat16, 7));
+    b2.set(.state_out, common.makeFakeFacts(&.{ 2, 32, 128, 128 }, .bfloat16, 8));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &b2, {}));
+
+    // Refuses seq_len < 64.
+    var s63 = ok;
+    s63.set(.q, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 1));
+    s63.set(.k, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 2));
+    s63.set(.w, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 3));
+    s63.set(.u, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 4));
+    s63.set(.a, common.makeFakeFacts(&.{ 1, 32, 1, 64, 64 }, .bfloat16, 5));
+    s63.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1, 64 }, .float32, 6));
+    s63.set(.y, common.makeFakeFacts(&.{ 1, 63, 32, 128 }, .bfloat16, 7));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &s63, {}));
+
+    // Refuses huge n_chunks whose s_qk = n_chunks * 64 would overflow i32 (no @intCast trap/UB).
+    var huge_nc = ok;
+    huge_nc.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1 << 25, 64 }, .float32, 6));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &huge_nc, {}));
 }

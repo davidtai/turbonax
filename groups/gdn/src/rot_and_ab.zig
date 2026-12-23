@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_rot_and_ab`
 //! (`GdnRotAndAbCore`, graph `gdn_rot_and_ab_2048_32_bf16`).
+//!
+//! ## Ordering contract
+//! Runs on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever `x` or `w_ab` was written
+//! earlier in the same compute encoder, the caller MUST issue `enc.memoryBarrierBuffers()` before
+//! calling `encodeRotAndAb`, and again before any downstream kernel reads `x_rot`, `a_out`, or `b_out`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -14,7 +19,7 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 256;
 pub const SUPPORTED_K: u32 = graphs.SUPPORTED_ROT_K; // 2048
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
-pub const MAX_M_ROWS: u32 = 512;
+pub const MAX_M_ROWS: u32 = graphs.SUPPORTED_ROT_MAX_M; // 512
 
 pub const RotAndAbSpec = struct {
     /// Input activations `[M, K]`, BF16, row-contiguous.
@@ -65,6 +70,9 @@ fn validateRotAndAbDims(
     };
 }
 
+/// Fail-closed contract for `gdn_rot_and_ab_2048_32_bf16`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeRotAndAb` whenever
+/// `x` or `w_ab` was written earlier in the same compute encoder, and again before downstream reads.
 pub const ROT_AND_AB_CONTRACT: op_contract.OpContract(RotAndAbArg, common.Route, void, RotAndAbDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -79,6 +87,10 @@ pub const ROT_AND_AB_CONTRACT: op_contract.OpContract(RotAndAbArg, common.Route,
     .dims = validateRotAndAbDims,
 };
 
+/// Encodes `gdn_rot_and_ab_2048_32_bf16` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `x` or `w_ab` was
+/// produced earlier in the same compute encoder, and again before any downstream kernel reads
+/// `x_rot`, `a_out`, or `b_out`.
 pub fn encodeRotAndAb(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -103,7 +115,7 @@ pub fn encodeRotAndAb(
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = SUPPORTED_K * 2 + 8 * 2 * 16 * 4,
+        .static_tg_memory_bytes = graphs.ROT_AND_AB_SMEM_BYTES,
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;

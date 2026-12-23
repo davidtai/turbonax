@@ -208,6 +208,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
+    const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
+
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
         .target = target,
@@ -216,6 +219,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
@@ -231,17 +235,31 @@ pub fn build(b: *std.Build) void {
     pr1_gate_mod.addAnonymousImport("v1_epilogue_metal", .{
         .root_source_file = b.path("src/qwen4/epilogue.metal"),
     });
-    const v1_decode_k1r_opt = b.option([]const u8, "v1-decode-k1r", "Optional path to verbatim mlx_serve_kit decode_k1r.metal for L16 v1-vs-v2 0-ULP + A/B/B/A gating");
-    const v1_decode_k1r_wf = b.addWriteFiles();
-    const v1_decode_k1r_path: std.Build.LazyPath = if (v1_decode_k1r_opt) |p|
-        .{ .cwd_relative = p }
-    else
-        v1_decode_k1r_wf.add("empty_decode_k1r.metal", "");
+    const v1_kit_wf = b.addWriteFiles();
+    var v1_decode_k1r_path: std.Build.LazyPath = v1_kit_wf.add("empty_decode_k1r.metal", "");
+    var v1_log1p_path: std.Build.LazyPath = v1_kit_wf.add("empty_log1p.metal", "");
+    var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
+    if (v1_kit_dir) |dir| {
+        v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
+        v1_log1p_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/log1p.metal" }) };
+        v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
+    } else if (fetch) {
+        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
+        v1_decode_k1r_path = kit.path("src/kernels/gdn/decode_k1r.metal");
+        v1_log1p_path = kit.path("src/kernels/gdn/log1p.metal");
+        v1_kit_digests_path = kit.path("src/kernels/digests.txt");
+    }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
         .root_source_file = b.path("src/mpp.metal"),
     });
     pr1_gate_mod.addAnonymousImport("v1_decode_k1r_metal", .{
         .root_source_file = v1_decode_k1r_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_log1p_metal", .{
+        .root_source_file = v1_log1p_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{
+        .root_source_file = v1_kit_digests_path,
     });
 
     // Host-only invariant test inside gpu_served_dispatch_gate.zig
@@ -281,7 +299,6 @@ pub fn build(b: *std.Build) void {
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
-    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite steps") orelse false;
     const opts: SuiteOptions = .{
         .target = target,
         .optimize = optimize,

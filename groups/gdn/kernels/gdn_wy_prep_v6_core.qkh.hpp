@@ -31,9 +31,16 @@
 #include <metal_stdlib>
 #endif
 
-#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_QKV_STRIDE) || !defined(TNX_GDN_AB_STRIDE) || !defined(TNX_GDN_A_OFF) || !defined(TNX_GDN_B_OFF) || !defined(TNX_GDN_EPS_BITS)
-#error "TNX_GDN_{HK,HV,QKV_STRIDE,AB_STRIDE,A_OFF,B_OFF,EPS_BITS} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
+#if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CHUNK_BT) || !defined(TNX_GDN_CONV_DIM) || !defined(TNX_GDN_CONV_TAPS) || !defined(TNX_GDN_CONV_STATE_ROWS) || !defined(TNX_GDN_QKV_STRIDE) || !defined(TNX_GDN_QKV_OFF) || !defined(TNX_GDN_AB_STRIDE) || !defined(TNX_GDN_A_OFF) || !defined(TNX_GDN_B_OFF) || !defined(TNX_GDN_EPS_BITS) || !defined(TNX_GDN_WY_PREP_SMEM_BYTES)
+#error "TNX_GDN_* constants must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
+
+static_assert(TNX_GDN_DK == 128 && TNX_GDN_DV == 128 && TNX_GDN_CHUNK_BT == 64, "GdnWyPrepV6Core requires DK == 128, DV == 128, CHUNK_BT == 64");
+static_assert(TNX_GDN_CONV_TAPS == 4 && TNX_GDN_CONV_STATE_ROWS == 3, "GdnWyPrepV6Core requires CONV_TAPS == 4 and CONV_STATE_ROWS == 3");
+static_assert(TNX_GDN_HK >= 1 && TNX_GDN_HV >= TNX_GDN_HK && (TNX_GDN_HV % TNX_GDN_HK) == 0, "GdnWyPrepV6Core requires HV >= HK >= 1 and HV % HK == 0");
+static_assert((TNX_GDN_QKV_OFF % 4) == 0 && (TNX_GDN_QKV_STRIDE % 4) == 0, "GdnWyPrepV6Core vec4 loads require QKV_OFF % 4 == 0 and QKV_STRIDE % 4 == 0");
+static_assert(TNX_GDN_QKV_OFF + TNX_GDN_CONV_DIM <= TNX_GDN_QKV_STRIDE, "GdnWyPrepV6Core requires QKV_OFF + CONV_DIM <= QKV_STRIDE");
+static_assert(TNX_GDN_A_OFF + TNX_GDN_HV <= TNX_GDN_AB_STRIDE && TNX_GDN_B_OFF + TNX_GDN_HV <= TNX_GDN_AB_STRIDE, "GdnWyPrepV6Core requires A/B_OFF + HV <= AB_STRIDE");
 
 namespace qs_hooks {
 
@@ -44,7 +51,7 @@ struct GdnWyPrepLoader {
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
     QS_STATIC_CONSTEXPR int kQkvStride = TNX_GDN_QKV_STRIDE;
-    QS_STATIC_CONSTEXPR int kQkvOff = 0;
+    QS_STATIC_CONSTEXPR int kQkvOff = TNX_GDN_QKV_OFF;
     QS_STATIC_CONSTEXPR int kAStride = TNX_GDN_AB_STRIDE;
     QS_STATIC_CONSTEXPR int kAOff = TNX_GDN_A_OFF;
     QS_STATIC_CONSTEXPR int kBStride = TNX_GDN_AB_STRIDE;
@@ -260,6 +267,8 @@ struct qs_gdn_wy_prep_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 };
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Always-inline held-mask helper (mirrors src/mpp.metal::tnx_held_mask without modifying src/;
+// Metal 4.0 AIR lint rejects unintended outlines when mpp.metal's non-always_inline wrapper outlines).
 template <int CAP, typename C>
 static QS_DEVICE QS_FORCEINLINE ulong qs_gdn_wy_prep_held_mask(thread C& c, thread bool& over) {
     static_assert(CAP <= 64, "one bit an element");
@@ -274,7 +283,7 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_gdn_wy_prep_held_mask(thread C& c, thre
 struct GdnWyPrepV6Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return 16384u;
+        return TNX_GDN_WY_PREP_SMEM_BYTES;
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -290,10 +299,13 @@ struct GdnWyPrepV6Core {
 
         constexpr int HK = InLoader::kHk;
         constexpr int HV = InLoader::kHv;
+        constexpr int DK = TNX_GDN_DK;
+        constexpr int DV = TNX_GDN_DV;
+        constexpr int BT = TNX_GDN_CHUNK_BT;
         constexpr int GQA = HV / HK;
-        constexpr int C_DIM = 2 * HK * 128 + HV * 128;
+        constexpr int C_DIM = 2 * HK * DK + HV * DV;
         constexpr int F_STR = 32;
-        constexpr int QK_ROW_STRIDE = HK * 128;
+        constexpr int QK_ROW_STRIDE = HK * DK;
 
         const int hk = (int)QS_BLOCK_IDX_X();
         const int c = (int)QS_BLOCK_IDX_Y();
@@ -303,8 +315,8 @@ struct GdnWyPrepV6Core {
         const int tid = int(sg * 32u + lane);
 
         const int S = (int)p.qs__op_seq_len;
-        const int n_chunks = (S + 63) / 64;
-        const int S_qk = n_chunks * 64;
+        const int n_chunks = (S + (BT - 1)) / BT;
+        const int S_qk = n_chunks * BT;
         const float qk_eps = as_type<float>(InLoader::kEpsBits);
         const bfloat q_sc = InLoader::loadQScale(b_args);
         const bfloat k_sc = InLoader::loadKScale(b_args);
@@ -337,7 +349,7 @@ struct GdnWyPrepV6Core {
                 } meta[2];
             } wy;
         };
-        static_assert(sizeof(PrepSmem) <= 16384, "PrepSmem must stay <= 16 KB");
+        static_assert(sizeof(PrepSmem) <= TNX_GDN_WY_PREP_SMEM_BYTES, "PrepSmem must stay <= TNX_GDN_WY_PREP_SMEM_BYTES");
         threadgroup PrepSmem& smem = *reinterpret_cast<threadgroup PrepSmem*>(qs__tg_smem);
 
         const size_t qk_base = ((size_t(b) * size_t(S_qk) + size_t(c) * 64u) * size_t(HK) * 128u + size_t(hk) * 128u);

@@ -26,9 +26,14 @@
 #include <metal_stdlib>
 #endif
 
-#if !defined(TNX_GDN_HV) || !defined(TNX_GDN_Z_OFF) || !defined(TNX_GDN_Z_STRIDE) || !defined(TNX_GDN_EPS_BITS)
-#error "TNX_GDN_{HV,Z_OFF,Z_STRIDE,EPS_BITS} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
+#if !defined(TNX_GDN_HV) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_Z_OFF) || !defined(TNX_GDN_Z_STRIDE) || !defined(TNX_GDN_EPS_BITS) || !defined(TNX_GDN_FWHT_BLOCK)
+#error "TNX_GDN_{HV,DV,Z_OFF,Z_STRIDE,EPS_BITS,FWHT_BLOCK} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
+
+static_assert(TNX_GDN_HV >= 2 && (TNX_GDN_HV % 2) == 0, "GdnNormGateQuantCore requires even HV >= 2");
+static_assert(TNX_GDN_DV == 128 && TNX_GDN_FWHT_BLOCK == 256, "GdnNormGateQuantCore requires DV == 128 and FWHT_BLOCK == 256");
+static_assert((TNX_GDN_Z_OFF % 8) == 0 && (TNX_GDN_Z_STRIDE % 8) == 0, "GdnNormGateQuantCore uint4 z_buf loads require Z_OFF % 8 == 0 and Z_STRIDE % 8 == 0");
+static_assert(TNX_GDN_Z_OFF + TNX_GDN_HV * TNX_GDN_DV <= TNX_GDN_Z_STRIDE, "GdnNormGateQuantCore requires Z_OFF + HV*DV <= Z_STRIDE");
 
 namespace qs_hooks {
 
@@ -74,8 +79,8 @@ struct GdnNormGateQuantLoader {
     ) {
         const device bfloat* y = reinterpret_cast<const device bfloat*>(b.qs__op_y);
         const device bfloat* z_buf = reinterpret_cast<const device bfloat*>(b.qs__op_z_buf);
-        const size_t y_off = (size_t(row) * size_t(kHv) + size_t(h)) * 128u + size_t(d_base);
-        const size_t z_off = size_t(row) * size_t(kZStride) + size_t(kZOff) + size_t(h) * 128u + size_t(d_base);
+        const size_t y_off = (size_t(row) * size_t(kHv) + size_t(h)) * size_t(TNX_GDN_DV) + size_t(d_base);
+        const size_t z_off = size_t(row) * size_t(kZStride) + size_t(kZOff) + size_t(h) * size_t(TNX_GDN_DV) + size_t(d_base);
         const uint4 yu = *reinterpret_cast<const device uint4*>(y + y_off);
         y0 = as_type<metal::vec<bfloat, 4>>(yu.xy);
         y1 = as_type<metal::vec<bfloat, 4>>(yu.zw);
@@ -124,7 +129,7 @@ struct GdnB256fI8Store {
     ) {
         device char* xq = reinterpret_cast<device char*>(b.qs__op_xq);
         device float* xs = reinterpret_cast<device float*>(b.qs__op_xs);
-        const size_t out_off = size_t(m) * size_t(hv * 128) + k_blk;
+        const size_t out_off = size_t(m) * size_t(hv * TNX_GDN_DV) + k_blk;
         *reinterpret_cast<device uint2*>(xq + out_off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
         if (lane == 0u) {
             xs[size_t(blk) * size_t(m_rows) + size_t(m)] = sv;
@@ -165,6 +170,7 @@ struct GdnNormGateQuantCore {
 
         constexpr int HV = InLoader::kHv;
         constexpr int ROWS_PER_SG = InLoader::kRowsPerSg;
+        static_assert(ROWS_PER_SG >= 1 && ROWS_PER_SG <= 8, "GdnNormGateQuantCore requires ROWS_PER_SG in [1, 8]");
         const int M_ROWS = (int)p.qs__op_m_rows;
         const uint sgid = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();

@@ -448,7 +448,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__gdn_rot_and_ab_2048_32_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_w_ab, qs__op_x_rot, qs__op_a_out, qs__op_b_out };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, 5120u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::GdnRotAndAbCore::template smem_bytes<QsDirectGdnRotAndAbBinding>()) __attribute__((aligned(16)));
         \\    ::qs_cores::GdnRotAndAbCore::template run<QsDirectGdnRotAndAbBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
@@ -523,7 +523,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__gdn_wy_prep_v6_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_conv_w, qs__op_a_in, qs__op_b_in, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_w, qs__op_u, qs__op_a, qs__op_g_cum, qs__op_q_out, qs__op_k_out, qs__op_conv_out };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, 16384u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::GdnWyPrepV6Core::template smem_bytes<QsDirectGdnWyPrepBf16Binding>()) __attribute__((aligned(16)));
         \\    ::qs_cores::GdnWyPrepV6Core::template run<QsDirectGdnWyPrepBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
@@ -559,7 +559,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__gdn_wy_state_out_v6_dv8_bf16_tail__metal::Bindings qs__b = { qs__op_q, qs__op_k, qs__op_w, qs__op_u, qs__op_a, qs__op_g_cum, qs__op_y, qs__op_state_out };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, 8192u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::GdnWyStateOutV6Dv8Core::template smem_bytes<QsDirectGdnWyStateOutBf16Binding>()) __attribute__((aligned(16)));
         \\    ::qs_cores::GdnWyStateOutV6Dv8Core::template run<QsDirectGdnWyStateOutBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\

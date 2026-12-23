@@ -23,9 +23,14 @@
 #include <metal_stdlib>
 #endif
 
-#if !defined(TNX_GDN_ROT_K) || !defined(TNX_GDN_HV)
-#error "TNX_GDN_{ROT_K,HV} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
+#if !defined(TNX_GDN_ROT_K) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_FWHT_BLOCK) || !defined(TNX_GDN_ROT_SMEM_BYTES)
+#error "TNX_GDN_{ROT_K,HV,FWHT_BLOCK,ROT_SMEM_BYTES} must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
 #endif
+
+static_assert(TNX_GDN_ROT_K >= 256 && (TNX_GDN_ROT_K % 256) == 0 && TNX_GDN_ROT_K <= 4096, "GdnRotAndAbCore requires K in [256, 4096] and K % 256 == 0");
+static_assert(TNX_GDN_HV >= 8 && (TNX_GDN_HV % 8) == 0, "GdnRotAndAbCore requires HV >= 8 and HV % 8 == 0");
+static_assert(((TNX_GDN_ROT_K / 16) % 4) == 0, "GdnRotAndAbCore requires K_CHUNK % 4 == 0");
+static_assert(TNX_GDN_FWHT_BLOCK == 256, "GdnRotAndAbCore requires FWHT_BLOCK == 256");
 
 namespace qs_hooks {
 
@@ -129,7 +134,7 @@ struct qs_gdn_rotab_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 struct GdnRotAndAbCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return (qs_u32)(Binding::in_t::kK * sizeof(qs_bf16) + 8u * 2u * 16u * sizeof(float));
+        return TNX_GDN_ROT_SMEM_BYTES;
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -147,8 +152,9 @@ struct GdnRotAndAbCore {
         constexpr int K = InLoader::kK;
         constexpr int HV = InLoader::kHv;
         constexpr int NSG = 8;
-        constexpr int NB = K / 256;
+        constexpr int NB = K / TNX_GDN_FWHT_BLOCK;
         constexpr int MAX_C = (NB + NSG - 1) / NSG;
+        static_assert(size_t(K) * sizeof(bfloat) + 8u * 2u * 16u * sizeof(float) <= TNX_GDN_ROT_SMEM_BYTES, "GdnRotAndAbCore smem overflow");
 
         const uint sgid = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
