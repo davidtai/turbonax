@@ -408,27 +408,56 @@ def derive_sum_topk_spec(base: str, tmpl: dict[str, str]) -> SumTopkSpec:
     )
 
 
+@dataclass(frozen=True)
+class V2SupportedSizes:
+    max_compiled_bm: int
+    supported_inter: int
+    supported_k_out: int
+
+
+def read_v2_supported_sizes(graphs_zig_path: pathlib.Path) -> V2SupportedSizes:
+    """Single-owner reader: extracts MAX_COMPILED_BM, SUPPORTED_INTER, and SUPPORTED_K_OUT
+    directly from `groups/nax_int8/src/graphs.zig` so zero size literals are duplicated."""
+    src = graphs_zig_path.read_text(encoding="utf-8")
+
+    def extract(name: str) -> int:
+        m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", src)
+        if not m:
+            raise ValueError(f"Could not parse `pub const {name}: u32` in {graphs_zig_path}")
+        return int(m.group(1))
+
+    return V2SupportedSizes(
+        max_compiled_bm=extract("MAX_COMPILED_BM"),
+        supported_inter=extract("SUPPORTED_INTER"),
+        supported_k_out=extract("SUPPORTED_K_OUT"),
+    )
+
+
 def map_v2_graph(
     base: str,
     gemv: GemvSpec | None,
     swiglu_rot: SwigluRotSpec | None = None,
     sum_topk: SumTopkSpec | None = None,
+    sizes: V2SupportedSizes | None = None,
 ) -> str | None:
-    """Maps covered served rows to their single-owner v2 KGDAG graph ids:
-      - tnx_hint8_gemv_blk_fast3 (BM=1, B_BLK=256, XT=bfloat16, TY=bfloat16)
-      - tnx_hint8_gemv_blk_nsg4  (BM in {2..12}, B_BLK=256, XT=bfloat16, TY=bfloat16)
-      - hint8_moe_swiglu_rot / hint8_moe_swiglu_rot_dep (INTER=512 BF16)
-      - hint8_moe_sum_topk_shared{,_inv,_inv_dep}_v4 (K_OUT=2048, TOPK=8 BF16)
+    """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
+    supported sizes parsed from `groups/nax_int8/src/graphs.zig`.
     Every other row in the recording gets `None` and counts as uncovered.
     """
+    if sizes is None:
+        raise ValueError("sizes (parsed from groups/nax_int8/src/graphs.zig) is required")
     if swiglu_rot is not None:
-        if swiglu_rot.in_t == "bfloat16" and swiglu_rot.ot == "bfloat16" and swiglu_rot.inter == 512:
-            return "nax_int8_moe_swiglu_rot_512_bf16"
+        if (
+            swiglu_rot.in_t == "bfloat16"
+            and swiglu_rot.ot == "bfloat16"
+            and swiglu_rot.inter == sizes.supported_inter
+        ):
+            return f"nax_int8_moe_swiglu_rot_{sizes.supported_inter}_bf16"
         return None
     if sum_topk is not None:
         if (
             sum_topk.topk == 8
-            and sum_topk.k_out == 2048
+            and sum_topk.k_out == sizes.supported_k_out
             and sum_topk.in_t == "bfloat16"
             and sum_topk.sh_t == "bfloat16"
             and sum_topk.gt_t == "bfloat16"
@@ -444,7 +473,7 @@ def map_v2_graph(
         return None
     if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
         return "nax_int8_gemv_i8_b256f_m1_bf16"
-    if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= 12:
+    if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= sizes.max_compiled_bm:
         return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
     return None
 
@@ -452,6 +481,7 @@ def map_v2_graph(
 def parse_recording_texts(
     detail_text: str,
     summary_text: str,
+    sizes: V2SupportedSizes,
     source_label: str = "<memory>",
 ) -> tuple[str, int, list[DispatchRow]]:
     """Parse all dispatch shapes, math modes, and (N, K) dims strictly from the v4
@@ -747,17 +777,22 @@ def parse_recording_texts(
                 sum_topk=sum_topk,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
-                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk),
+                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk, sizes),
             )
         )
 
     return runs_hdr, expected_unique, rows
 
 
-def parse_recording(detail_path: pathlib.Path, summary_path: pathlib.Path) -> tuple[str, int, list[DispatchRow]]:
+def parse_recording(
+    detail_path: pathlib.Path,
+    summary_path: pathlib.Path,
+    sizes: V2SupportedSizes,
+) -> tuple[str, int, list[DispatchRow]]:
     return parse_recording_texts(
         detail_path.read_text(encoding="utf-8"),
         summary_path.read_text(encoding="utf-8"),
+        sizes,
         f"{detail_path}+{summary_path}",
     )
 
@@ -920,20 +955,6 @@ def verify_sum_topk_rules_against_v1_text(
             )
 
 
-def verify_v2_supported_constants(repo_root: pathlib.Path) -> None:
-    """Single-owner cross-check: assert v2 contract constants match generator mapping."""
-    checks = (
-        (repo_root / "groups/nax_int8/src/swiglu_rot.zig", r"pub const SUPPORTED_INTER:\s*u32\s*=\s*(\d+);", 512),
-        (repo_root / "groups/nax_int8/src/sum_topk_shared.zig", r"pub const SUPPORTED_K_OUT:\s*u32\s*=\s*(\d+);", 2048),
-    )
-    for path, pat, expected in checks:
-        if not path.exists():
-            raise ValueError(f"Missing v2 contract file: {path}")
-        m = re.search(pat, path.read_text(encoding="utf-8"))
-        if not m or int(m.group(1)) != expected:
-            raise ValueError(f"Constant drift in {path}: expected {expected}, match={m.group(1) if m else None}")
-
-
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
@@ -950,7 +971,6 @@ def verify_define_rules_against_v1_zig(
     fused_src = v1_fused_zig_path.read_text(encoding="utf-8")
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
-    verify_v2_supported_constants(v1_zig_path.resolve().parents[2])
 
 
 def zig_escape(s: str) -> str:
@@ -962,7 +982,7 @@ def zig_escape(s: str) -> str:
     )
 
 
-def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> str:
+def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, rows: list[DispatchRow]) -> str:
     out: list[str] = []
     out.append("// SPDX-License-Identifier: Apache-2.0")
     out.append("// AUTO-GENERATED by `scripts/gen_served_dispatch_table.py` from")
@@ -972,6 +992,9 @@ def render_zig(runs_hdr: str, expected_unique: int, rows: list[DispatchRow]) -> 
     out.append(f"// {runs_hdr}")
     out.append("")
     out.append(f"pub const RECORDED_ROW_COUNT: usize = {expected_unique};")
+    out.append(f"pub const MAX_COMPILED_BM: u32 = {sizes.max_compiled_bm};")
+    out.append(f"pub const SUPPORTED_INTER: u32 = {sizes.supported_inter};")
+    out.append(f"pub const SUPPORTED_K_OUT: u32 = {sizes.supported_k_out};")
     out.append("pub const GridKind = enum { th, tg };")
     out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, builtin, other };")
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -1142,6 +1165,7 @@ def run_negative_self_tests(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
+    sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
 ) -> None:
@@ -1267,7 +1291,7 @@ def run_negative_self_tests(
     drop_idx = next(i for i, ln in enumerate(det_lines) if i >= 2 and "hint8_gemv_blk_nsg4_4" in ln)
     dropped_det = "\n".join(det_lines[:drop_idx] + det_lines[drop_idx + 1 :]) + "\n"
     try:
-        parse_recording_texts(dropped_det, sum_text, "<dropped-detail-mutant>")
+        parse_recording_texts(dropped_det, sum_text, sizes, "<dropped-detail-mutant>")
     except ValueError as exc:
         print(f"[self-test] PASS pre-parse dropped-detail mutant caught: {exc.args[0]}")
     else:
@@ -1278,7 +1302,7 @@ def run_negative_self_tests(
     s_drop_idx = next(i for i, ln in enumerate(sum_lines) if i >= 3 and "tnx_hint8_gemv_blk_nsg4" in ln)
     dropped_sum = "\n".join(sum_lines[:s_drop_idx] + sum_lines[s_drop_idx + 1 :]) + "\n"
     try:
-        parse_recording_texts(det_text, dropped_sum, "<dropped-summary-mutant>")
+        parse_recording_texts(det_text, dropped_sum, sizes, "<dropped-summary-mutant>")
     except ValueError as exc:
         print(f"[self-test] PASS pre-parse dropped-summary mutant caught: {exc.args[0]}")
     else:
@@ -1294,7 +1318,7 @@ def run_negative_self_tests(
         k_idx = next(i for i, ln in enumerate(k_mut_lines) if i >= 2 and pipe_sub in ln and old_c2 in ln)
         k_mut_lines[k_idx] = k_mut_lines[k_idx].replace(old_c2, new_c2, 1)
         try:
-            parse_recording_texts("\n".join(k_mut_lines) + "\n", sum_text, f"<pre-parse-K-mutant-{label}>")
+            parse_recording_texts("\n".join(k_mut_lines) + "\n", sum_text, sizes, f"<pre-parse-K-mutant-{label}>")
         except ValueError as exc:
             if "recorded b0=" not in exc.args[0]:
                 raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) failed for wrong reason: {exc.args[0]}")
@@ -1331,7 +1355,7 @@ def run_negative_self_tests(
     sw_idx = next(i for i, ln in enumerate(sw_mut_lines) if i >= 2 and "qs_ck_hint8_moe_swiglu_rot_bfloat16_t_" in ln and "\t64\t32\t1\t" in ln)
     sw_mut_lines[sw_idx] = sw_mut_lines[sw_idx].replace("\t64\t32\t1\t", "\t64\t16\t1\t", 1)
     try:
-        parse_recording_texts("\n".join(sw_mut_lines) + "\n", sum_text, "<pre-parse-swrot-gy-mutant>")
+        parse_recording_texts("\n".join(sw_mut_lines) + "\n", sum_text, sizes, "<pre-parse-swrot-gy-mutant>")
     except ValueError as exc:
         if "recorded b0=" not in exc.args[0]:
             raise RuntimeError(f"FAIL: swiglu_rot gy mutant failed for wrong reason: {exc.args[0]}")
@@ -1344,7 +1368,7 @@ def run_negative_self_tests(
     st_idx = next(i for i, ln in enumerate(st_mut_lines) if i >= 2 and "qs_ck_hint8_moe_sum_topk_shared_v4_" in ln and "\t256\t4\t1\t" in ln)
     st_mut_lines[st_idx] = st_mut_lines[st_idx].replace("\t256\t4\t1\t", "\t256\t8\t1\t", 1).replace("c2:8=[4,2048]", "c2:8=[8,2048]", 1)
     try:
-        parse_recording_texts("\n".join(st_mut_lines) + "\n", sum_text, "<pre-parse-sumtopk-m-mutant>")
+        parse_recording_texts("\n".join(st_mut_lines) + "\n", sum_text, sizes, "<pre-parse-sumtopk-m-mutant>")
     except ValueError as exc:
         if "recorded b0=" not in exc.args[0]:
             raise RuntimeError(f"FAIL: sum_topk M mutant failed for wrong reason: {exc.args[0]}")
@@ -1402,6 +1426,12 @@ def main() -> int:
         help="Verbatim v1 MoE fused host dispatch source for swiglu_rot and sum_topk define cross-check",
     )
     ap.add_argument(
+        "--graphs-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
+        help="Single-owner v2 graphs.zig defining MAX_COMPILED_BM, SUPPORTED_INTER, and SUPPORTED_K_OUT",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="Check that --out matches freshly generated output without writing",
@@ -1413,12 +1443,13 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv)
+    sizes = read_v2_supported_sizes(args.graphs_zig)
+    runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv, sizes)
     verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, args.v1_fused_zig, rows)
-    rendered = render_zig(runs_hdr, expected_unique, rows)
+    rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
 
     if args.self_test:
-        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, rows, rendered)
+        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, sizes, rows, rendered)
 
     if args.check:
         if not args.out.exists():

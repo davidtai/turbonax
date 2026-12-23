@@ -12,6 +12,10 @@ const tree = fusion.tree;
 const params = fusion.params;
 
 pub const MAX_COMPILED_BM: u32 = 12;
+/// Single-owner served width for `Fwht256RowCore` (`hint8_moe_swiglu_rot{,_dep}`).
+pub const SUPPORTED_INTER: u32 = 512;
+/// Single-owner served width for `MoeSumTopkCore` (`hint8_moe_sum_topk_shared*v4`).
+pub const SUPPORTED_K_OUT: u32 = 2048;
 
 pub const GemvTileSpec = struct {
     bm: u32,
@@ -94,6 +98,18 @@ const FULL_CONTEXT: c.ContextMask = .{
     .head_idx = true,
 };
 
+const ROW_COL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
 const COL_CONTEXT: c.ContextMask = .{
     .row_idx = false,
     .col_idx = true,
@@ -151,7 +167,7 @@ const TILES_FWHT256 = [_]c.TileShape{
 };
 
 const TILES_SUM_TOPK = [_]c.TileShape{
-    .{ .m = 1, .n = 2048, .k = 8 },
+    .{ .m = 1, .n = SUPPORTED_K_OUT, .k = 8 },
 };
 
 pub const node_swiglu_bf16_pair_loader: tree.KernelNode = tree.KernelNode.init(
@@ -172,7 +188,7 @@ pub const node_swiglu_bf16_pair_loader: tree.KernelNode = tree.KernelNode.init(
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 256,
@@ -203,7 +219,7 @@ pub const node_bf16_vec4_pair_store: tree.KernelNode = tree.KernelNode.init(
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 256,
@@ -254,7 +270,6 @@ pub const graph_nax_int8_moe_swiglu_rot_512_bf16: tree.Graph = .{
                 .output_transform = .none,
                 .operands = &.{
                     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "inter", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
@@ -294,7 +309,7 @@ pub const node_contig_topk8_bf16_loader: tree.KernelNode = tree.KernelNode.init(
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 8,
@@ -330,7 +345,7 @@ pub const node_inv_pair_topk8_bf16_loader: tree.KernelNode = tree.KernelNode.ini
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 8,
@@ -366,7 +381,7 @@ pub const node_shared_sigmoid_gate_add_hook: tree.KernelNode = tree.KernelNode.i
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 8,
@@ -397,7 +412,7 @@ pub const node_bf16_vec8_store_with_shared_gate: tree.KernelNode = tree.KernelNo
                 .required = true,
             },
         },
-        .needs_context = COL_CONTEXT,
+        .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 8,
@@ -452,7 +467,6 @@ fn makeSumTopkGraph(comptime id: []const u8, comptime loader: *const tree.Kernel
                     .output_transform = .none,
                     .operands = &.{
                         .{ .name = "m_tokens", .spec = .scalar_u32, .required = true },
-                        .{ .name = "k_out", .spec = .scalar_u32, .required = true },
                     },
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
@@ -738,12 +752,10 @@ pub const GemvParams = extern struct {
 
 pub const SwigluRotParams = extern struct {
     m_rows: u32,
-    inter: u32,
 };
 
 pub const SumTopkParams = extern struct {
     m_tokens: u32,
-    k_out: u32,
 };
 
 comptime {
@@ -752,7 +764,7 @@ comptime {
         const abi = params.deriveRootAbiLayout(root, .metal);
         const expected_size: usize = switch (root) {
             .gemv => @sizeOf(GemvParams),
-            .map => @sizeOf(SwigluRotParams),
+            .map => @sizeOf(SumTopkParams),
             else => @compileError("unexpected root kind"),
         };
         if (abi.params_size != expected_size) {

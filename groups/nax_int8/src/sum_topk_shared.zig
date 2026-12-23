@@ -29,8 +29,8 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 256;
 pub const TOPK: u32 = 8;
 pub const VEC_ELEMS: u32 = 8;
-/// Single-owner supported `K_OUT` matching compile-time `kOut = 2048` on the loaders.
-pub const SUPPORTED_K_OUT: u32 = 2048;
+/// Single-owner supported `K_OUT` re-exported from `graphs.SUPPORTED_K_OUT`.
+pub const SUPPORTED_K_OUT: u32 = graphs.SUPPORTED_K_OUT;
 
 fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
@@ -145,6 +145,10 @@ fn validateSumTopkInvDims(
     };
 }
 
+/// Contract for `nax_int8_moe_sum_topk_shared_v4_bf16` (contiguous `hint8_moe_sum_topk_shared_v4`).
+/// Ordering contract: under Quicksilver's explicit single-CommandBuffer encoder, the caller MUST
+/// issue `enc.memoryBarrierBuffers()` before calling `encodeSumTopkShared` whenever `y_pairs`,
+/// `shared`, or `gate` was written earlier in the same compute encoder.
 pub const SUM_TOPK_CONTRACT: op_contract.OpContract(SumTopkArg, dispatch.Route, void, SumTopkDims) = .{
     .args = .init(.{
         .y_pairs = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -158,6 +162,12 @@ pub const SUM_TOPK_CONTRACT: op_contract.OpContract(SumTopkArg, dispatch.Route, 
     .dims = validateSumTopkDims,
 };
 
+/// Contract for `nax_int8_moe_sum_topk_shared_inv_v4_bf16` (covers both
+/// `hint8_moe_sum_topk_shared_inv_v4` and `hint8_moe_sum_topk_shared_inv_dep_v4`).
+/// Ordering contract: `encodeSumTopkSharedInv` takes no dummy `DEP` buffer; callers migrating from
+/// `hint8_moe_sum_topk_shared_inv_dep_v4` (or any same-encoder producer) MUST issue
+/// `enc.memoryBarrierBuffers()` before calling `encodeSumTopkSharedInv` whenever `y_pairs`,
+/// `inv_pair`, `shared`, or `gate` was written earlier in the same compute encoder.
 pub const SUM_TOPK_INV_CONTRACT: op_contract.OpContract(SumTopkInvArg, dispatch.Route, void, SumTopkDims) = .{
     .args = .init(.{
         .y_pairs = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -172,6 +182,9 @@ pub const SUM_TOPK_INV_CONTRACT: op_contract.OpContract(SumTopkInvArg, dispatch.
     .dims = validateSumTopkInvDims,
 };
 
+/// Encode contiguous `hint8_moe_sum_topk_shared_v4`.
+/// Ordering contract: callers MUST issue `enc.memoryBarrierBuffers()` before this call whenever
+/// `y_pairs`, `shared`, or `gate` was written earlier in the same compute encoder.
 pub fn encodeSumTopkShared(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -201,7 +214,7 @@ pub fn encodeSumTopkShared(
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_nax_int8_moe_sum_topk_shared_v4_bf16.single;
-    const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens, .k_out = v.dims.k_out };
+    const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens };
     const grid: [3]u32 = .{ ceilDiv(v.dims.k_out / VEC_ELEMS, TG_THREADS), v.dims.m_tokens, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, TG_THREADS / SIMD_WIDTH, 1 };
 
@@ -215,6 +228,10 @@ pub fn encodeSumTopkShared(
     return .{ .graph_name = graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
+/// Encode `inv_pair`-gathered `hint8_moe_sum_topk_shared_inv_v4` (also replaces `_inv_dep_v4`).
+/// Ordering contract: takes no dummy `DEP` buffer; callers MUST issue `enc.memoryBarrierBuffers()`
+/// before this call whenever `y_pairs`, `inv_pair`, `shared`, or `gate` was written earlier in
+/// the same compute encoder.
 pub fn encodeSumTopkSharedInv(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -245,7 +262,7 @@ pub fn encodeSumTopkSharedInv(
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16.single;
-    const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens, .k_out = v.dims.k_out };
+    const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens };
     const grid: [3]u32 = .{ ceilDiv(v.dims.k_out / VEC_ELEMS, TG_THREADS), v.dims.m_tokens, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, TG_THREADS / SIMD_WIDTH, 1 };
 

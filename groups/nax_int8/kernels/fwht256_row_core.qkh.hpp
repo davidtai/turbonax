@@ -20,16 +20,23 @@
 #include <metal_stdlib>
 #endif
 
+#ifndef TNX_SUPPORTED_INTER
+#error "TNX_SUPPORTED_INTER must be defined by turbonax-fusion-gen from graphs.SUPPORTED_INTER"
+#endif
+
 namespace qs_hooks {
 
 struct SwigluBf16PairLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR int kInter = 512;
+    QS_STATIC_CONSTEXPR int kInter = TNX_SUPPORTED_INTER;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return float(ctx.qs__op_y1[ctx.col_idx]);
+        const size_t base = (size_t)ctx.row_idx * (size_t)(2 * kInter);
+        const float gv = qs_bf16_to_f32(ctx.qs__op_y1[base + (size_t)ctx.col_idx]);
+        const float uv = qs_bf16_to_f32(ctx.qs__op_y1[base + (size_t)kInter + (size_t)ctx.col_idx]);
+        return qs_silu_f32(gv) * uv;
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -75,7 +82,7 @@ struct Bf16Vec4PairStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 out = qs_f32_to_bf16_rne(v);
-        ctx.qs__op_act_rot[ctx.col_idx] = out;
+        ctx.qs__op_act_rot[(size_t)ctx.row_idx * (size_t)TNX_SUPPORTED_INTER + (size_t)ctx.col_idx] = out;
         return out;
     }
 

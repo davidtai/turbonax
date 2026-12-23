@@ -205,9 +205,6 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
     const gt_dt = try parseDType(st.gt_t);
     const out_dt = try parseDType(st.out_t);
 
-    const src_full = try std.fmt.allocPrint(allocator, "{s}{s}", .{ st.v1_defines, v1_hint8_moe_fused_src });
-    defer allocator.free(src_full);
-
     const in_names_contig = [_][]const u8{ "Y_PAIRS", "SHARED", "GATE" };
     const in_names_inv = [_][]const u8{ "Y_PAIRS", "INV_PAIR", "SHARED", "GATE" };
     const in_names_inv_dep = [_][]const u8{ "Y_PAIRS", "INV_PAIR", "SHARED", "GATE", "DEP" };
@@ -224,8 +221,8 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
         .name = row.base_name,
         .input_names = in_names,
         .output_names = &out_names,
-        .source = src_full,
-        .header = "",
+        .source = v1_hint8_moe_fused_src,
+        .header = st.v1_defines,
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
@@ -618,7 +615,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             }
             if (row.v2_graph != null) {
                 covered_gemv_rows += 1;
-                try std.testing.expect(g.bm >= 1 and g.bm <= 12);
+                try std.testing.expect(g.bm >= 1 and g.bm <= table.MAX_COMPILED_BM);
                 try std.testing.expectEqualStrings("bfloat16", g.xt);
                 try std.testing.expectEqualStrings("bfloat16", g.ty);
             }
@@ -630,7 +627,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             try std.testing.expect(row.shapes.len > 0);
             if (row.v2_graph != null) {
                 covered_swrot_rows += 1;
-                try std.testing.expectEqual(@as(u32, 512), sr.inter);
+                try std.testing.expectEqual(table.SUPPORTED_INTER, sr.inter);
                 try std.testing.expectEqualStrings("bfloat16", sr.in_t);
                 try std.testing.expectEqualStrings("bfloat16", sr.ot);
             }
@@ -642,11 +639,16 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             try std.testing.expect(row.shapes.len > 0);
             if (row.v2_graph != null) {
                 covered_sum_topk_rows += 1;
-                try std.testing.expectEqual(@as(u32, 2048), st.k_out);
+                try std.testing.expectEqual(table.SUPPORTED_K_OUT, st.k_out);
                 try std.testing.expectEqual(@as(u32, 8), st.topk);
             }
         }
     }
+
+    // Single-owner constant agreement between generated table and Zig contracts.
+    try std.testing.expectEqual(table.MAX_COMPILED_BM, nax_int8.graphs.MAX_COMPILED_BM);
+    try std.testing.expectEqual(table.SUPPORTED_INTER, nax_int8.swiglu_rot.SUPPORTED_INTER);
+    try std.testing.expectEqual(table.SUPPORTED_K_OUT, nax_int8.sum_topk_shared.SUPPORTED_K_OUT);
 
     // Assert exact recorded row count as a literal once AND equal to generated header constant.
     try std.testing.expectEqual(@as(usize, 791), total_rows);
@@ -660,10 +662,11 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(covered_rows, covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows);
 }
 
-test "host: SUM_TOPK_CONTRACT accepts every recorded moe_sum_topk_shared row in table.ROWS" {
+test "host: SUM_TOPK_CONTRACT accepts every covered moe_sum_topk_shared row and refuses uncovered widths/dtypes" {
     const dispatch = nax_int8.dispatch;
     const sum_topk = nax_int8.sum_topk_shared;
-    var checked: usize = 0;
+    var covered_shapes: usize = 0;
+    var refused_shapes: usize = 0;
 
     for (table.ROWS) |row| {
         if (row.family != .moe_sum_topk_shared) continue;
@@ -684,9 +687,15 @@ test "host: SUM_TOPK_CONTRACT accepts every recorded moe_sum_topk_shared row in 
                     .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 4),
                     .out = dispatch.makeFakeFacts(&.{ m, k_out }, out_dt, 5),
                 });
-                const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_INV_CONTRACT, .metal, &facts, {});
-                try std.testing.expectEqual(m, v.dims.m_tokens);
-                try std.testing.expectEqual(k_out, v.dims.k_out);
+                if (row.v2_graph != null) {
+                    const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_INV_CONTRACT, .metal, &facts, {});
+                    try std.testing.expectEqual(m, v.dims.m_tokens);
+                    try std.testing.expectEqual(k_out, v.dims.k_out);
+                    covered_shapes += 1;
+                } else {
+                    try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_INV_CONTRACT, .metal, &facts, {}));
+                    refused_shapes += 1;
+                }
             } else {
                 const facts: qs.op_contract.Facts(sum_topk.SumTopkArg) = .init(.{
                     .y_pairs = dispatch.makeFakeFacts(&.{ pairs, k_out }, in_dt, 1),
@@ -694,14 +703,30 @@ test "host: SUM_TOPK_CONTRACT accepts every recorded moe_sum_topk_shared row in 
                     .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 3),
                     .out = dispatch.makeFakeFacts(&.{ m, k_out }, out_dt, 4),
                 });
-                const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &facts, {});
-                try std.testing.expectEqual(m, v.dims.m_tokens);
-                try std.testing.expectEqual(k_out, v.dims.k_out);
+                if (row.v2_graph != null) {
+                    const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &facts, {});
+                    try std.testing.expectEqual(m, v.dims.m_tokens);
+                    try std.testing.expectEqual(k_out, v.dims.k_out);
+                    covered_shapes += 1;
+                } else {
+                    try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &facts, {}));
+                    refused_shapes += 1;
+                }
             }
-            checked += 1;
+            // Negative check on every recorded shape: refuse any non-SUPPORTED_K_OUT width.
+            const bad_k: usize = table.SUPPORTED_K_OUT + 8;
+            const f_bad: qs.op_contract.Facts(sum_topk.SumTopkArg) = .init(.{
+                .y_pairs = dispatch.makeFakeFacts(&.{ pairs, bad_k }, in_dt, 1),
+                .shared = dispatch.makeFakeFacts(&.{ m, bad_k }, sh_dt, 2),
+                .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 3),
+                .out = dispatch.makeFakeFacts(&.{ m, bad_k }, out_dt, 4),
+            });
+            try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &f_bad, {}));
+            refused_shapes += 1;
         }
     }
-    try std.testing.expect(checked >= 15);
+    try std.testing.expect(covered_shapes > 0);
+    try std.testing.expect(refused_shapes > 0);
 }
 
 test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and refuse every uncovered row in table.ROWS" {

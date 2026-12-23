@@ -6,6 +6,9 @@
 // SERVED_RUNS: p01={'mode': 'p01', 'prompt_tokens': 17725, 'completion_tokens': 1024, 'finish_reason': 'length'} | short={'mode': 'short', 'prompt_tokens': 50, 'completion_tokens': 64, 'finish_reason': 'length'} | plg=14487ec6 | qs=124d398f | tnx=b163633d
 
 pub const RECORDED_ROW_COUNT: usize = 791;
+pub const MAX_COMPILED_BM: u32 = 12;
+pub const SUPPORTED_INTER: u32 = 512;
+pub const SUPPORTED_K_OUT: u32 = 2048;
 pub const GridKind = enum { th, tg };
 pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, builtin, other };
 pub const MathMode = enum { mlx_safe, fast, precise };

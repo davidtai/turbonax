@@ -171,6 +171,13 @@ fn emitOneGraph(
     defer msl.deinit(allocator);
     try msl.appendSlice(allocator, "// SPDX-License-Identifier: Apache-2.0\n");
     try msl.appendSlice(allocator, "// AUTO-GENERATED TurboNAX v2 Metal 4.0 fused kernel unit.\n");
+    const dim_defs = try std.fmt.allocPrint(
+        allocator,
+        "#define TNX_SUPPORTED_INTER {d}\n#define TNX_SUPPORTED_K_OUT {d}\n",
+        .{ nax_int8_graphs.SUPPORTED_INTER, nax_int8_graphs.SUPPORTED_K_OUT },
+    );
+    defer allocator.free(dim_defs);
+    try msl.appendSlice(allocator, dim_defs);
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }

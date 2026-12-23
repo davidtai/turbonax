@@ -13,17 +13,22 @@
 //      - Pure top-k=8 FP32 row reduction in exact `k = 0..7` order (`#pragma clang fp reassociate(off)`).
 //      - Zero shared-expert coupling; works standalone with a bare store or with a chained epilogue hook.
 //   3. `SharedSigmoidGateAddHook` (`.store.prologue` -> `QsChain<Pro, Mid, Epi>`):
-//      - Owns `shared` and `gate`; exposes `preload(...)` so `GATE` + `SHARED` loads overlap in flight
-//        with the 8 `Y_PAIRS` loads (matching v1's exact memory schedule), and `apply(...)` computing
-//        `fma(shared, sigmoid(gate), acc)`.
+//      - Owns `shared` and `gate`; exposes `preload_gate` + `preload_shared` so `GATE` + `SHARED` loads
+//        overlap in flight with the 8 `Y_PAIRS` loads (matching v1's exact memory schedule), and `apply8`
+//        computing `fma(shared, sigmoid(gate), acc)`.
 //   4. `Bf16Vec8Store` (`.store` leaf):
 //      - Reusable aligned/unaligned 8-wide BF16 vector store owning only `out`.
 //
-// Grid: `(K_OUT / (8 * 256), M, 1)` (i.e. `(1, M, 1)` for `K_OUT = 2048`), Threadgroup: `(256, 1, 1)`.
-// Requires `qs_kernel.h` to be prepended at build time.
+// Grid: `(K_OUT / (8 * 256), M, 1)` (i.e. `(1, M, 1)` for `K_OUT = TNX_SUPPORTED_K_OUT`),
+// Threadgroup: `(256, 1, 1)`. Requires `qs_kernel.h` and `TNX_SUPPORTED_K_OUT` (emitted by
+// `turbonax-fusion-gen` from `graphs.SUPPORTED_K_OUT`) to be prepended at build time.
 
 #ifndef QS_MOE_SUM_TOPK_SHARED_CORE_QKH_HPP
 #define QS_MOE_SUM_TOPK_SHARED_CORE_QKH_HPP
+
+#ifndef TNX_SUPPORTED_K_OUT
+#error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen from graphs.SUPPORTED_K_OUT"
+#endif
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -34,21 +39,38 @@ namespace qs_hooks {
 struct ContigTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR size_t kOut = 2048u;
+    QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return float(ctx.qs__op_y_pairs[ctx.col_idx]);
+        const size_t base = (size_t)ctx.row_idx * 8u * kOut + (size_t)ctx.col_idx;
+        float acc = 0.0f;
+        for (size_t k = 0u; k < 8u; ++k) {
+            acc += qs_bf16_to_f32(ctx.qs__op_y_pairs[base + k * kOut]);
+        }
+        return acc;
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct RowState {};
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE RowState preload_indices(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        qs_u32 lane
+    ) {
+        (void)b; (void)tok; (void)lane;
+        return RowState{};
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void load_topk8(
         QS_CONST_REF(Bindings) b,
         qs_u32 tok,
         size_t col8,
         size_t k_out,
-        qs_u32 lane,
+        RowState /*rs*/,
         thread uint4& raw0,
         thread uint4& raw1,
         thread uint4& raw2,
@@ -58,7 +80,6 @@ struct ContigTopk8Bf16Loader {
         thread uint4& raw6,
         thread uint4& raw7
     ) {
-        (void)lane;
         const device bfloat* y_pairs = reinterpret_cast<const device bfloat*>(b.qs__op_y_pairs);
         const bool yp_aligned = (reinterpret_cast<ulong>(y_pairs) & 15ul) == 0ul;
         const size_t tok_pair_base = (size_t)tok * 8u * k_out + col8;
@@ -88,21 +109,54 @@ struct ContigTopk8Bf16Loader {
 struct InvPairTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR size_t kOut = 2048u;
+    QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return float(ctx.qs__op_y_pairs[ctx.col_idx]);
+        const size_t pair_base = (size_t)ctx.row_idx * 8u;
+        float acc = 0.0f;
+        for (size_t k = 0u; k < 8u; ++k) {
+            const size_t r = (size_t)ctx.qs__op_inv_pair[pair_base + k];
+            acc += qs_bf16_to_f32(ctx.qs__op_y_pairs[r * kOut + (size_t)ctx.col_idx]);
+        }
+        return acc;
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct RowState {
+        uint r0, r1, r2, r3, r4, r5, r6, r7;
+    };
+
+    /// Preload all TOPK=8 row indices per SIMD group BEFORE the column guard so all 32 lanes
+    /// stay active across `simd_broadcast` (exact match with v1 `FUSED_MOE_MODE == 43`).
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE RowState preload_indices(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        qs_u32 lane
+    ) {
+        const device uint* inv_pair = reinterpret_cast<const device uint*>(b.qs__op_inv_pair);
+        const uint pair_base = tok * 8u;
+        const uint r_lane = (lane < 8u) ? inv_pair[pair_base + lane] : 0u;
+        return RowState{
+            metal::simd_broadcast(r_lane, (ushort)0u),
+            metal::simd_broadcast(r_lane, (ushort)1u),
+            metal::simd_broadcast(r_lane, (ushort)2u),
+            metal::simd_broadcast(r_lane, (ushort)3u),
+            metal::simd_broadcast(r_lane, (ushort)4u),
+            metal::simd_broadcast(r_lane, (ushort)5u),
+            metal::simd_broadcast(r_lane, (ushort)6u),
+            metal::simd_broadcast(r_lane, (ushort)7u),
+        };
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void load_topk8(
         QS_CONST_REF(Bindings) b,
-        qs_u32 tok,
+        qs_u32 /*tok*/,
         size_t col8,
         size_t k_out,
-        qs_u32 lane,
+        RowState rs,
         thread uint4& raw0,
         thread uint4& raw1,
         thread uint4& raw2,
@@ -112,18 +166,6 @@ struct InvPairTopk8Bf16Loader {
         thread uint4& raw6,
         thread uint4& raw7
     ) {
-        const device uint* inv_pair = reinterpret_cast<const device uint*>(b.qs__op_inv_pair);
-        const uint pair_base = tok * 8u;
-        const uint r_lane = (lane < 8u) ? inv_pair[pair_base + lane] : 0u;
-        const uint r0 = metal::simd_broadcast(r_lane, (ushort)0u);
-        const uint r1 = metal::simd_broadcast(r_lane, (ushort)1u);
-        const uint r2 = metal::simd_broadcast(r_lane, (ushort)2u);
-        const uint r3 = metal::simd_broadcast(r_lane, (ushort)3u);
-        const uint r4 = metal::simd_broadcast(r_lane, (ushort)4u);
-        const uint r5 = metal::simd_broadcast(r_lane, (ushort)5u);
-        const uint r6 = metal::simd_broadcast(r_lane, (ushort)6u);
-        const uint r7 = metal::simd_broadcast(r_lane, (ushort)7u);
-
         const device bfloat* y_pairs = reinterpret_cast<const device bfloat*>(b.qs__op_y_pairs);
         const bool yp_aligned = (reinterpret_cast<ulong>(y_pairs) & 15ul) == 0ul;
 
@@ -137,14 +179,14 @@ struct InvPairTopk8Bf16Loader {
             return uint4(as_type<uint2>(y0), as_type<uint2>(y1));
         };
 
-        raw0 = load_row(r0);
-        raw1 = load_row(r1);
-        raw2 = load_row(r2);
-        raw3 = load_row(r3);
-        raw4 = load_row(r4);
-        raw5 = load_row(r5);
-        raw6 = load_row(r6);
-        raw7 = load_row(r7);
+        raw0 = load_row(rs.r0);
+        raw1 = load_row(rs.r1);
+        raw2 = load_row(rs.r2);
+        raw3 = load_row(rs.r3);
+        raw4 = load_row(rs.r4);
+        raw5 = load_row(rs.r5);
+        raw6 = load_row(rs.r6);
+        raw7 = load_row(rs.r7);
     }
 #endif
 };
@@ -154,7 +196,10 @@ struct InvPairTopk8Bf16Loader {
 struct SharedSigmoidGateAddHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        return v + float(ctx.qs__op_shared[ctx.col_idx]);
+        const float g = qs_bf16_to_f32(ctx.qs__op_gate[ctx.row_idx]);
+        const float sg = qs_sigmoid_f32(g);
+        const float sh = qs_bf16_to_f32(ctx.qs__op_shared[(size_t)ctx.row_idx * (size_t)TNX_SUPPORTED_K_OUT + (size_t)ctx.col_idx]);
+        return sh * sg + v;
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -215,7 +260,7 @@ struct Bf16Vec8Store {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 out = qs_f32_to_bf16_rne(v);
-        ctx.qs__op_out[ctx.col_idx] = out;
+        ctx.qs__op_out[(size_t)ctx.row_idx * (size_t)TNX_SUPPORTED_K_OUT + (size_t)ctx.col_idx] = out;
         return out;
     }
 
@@ -354,15 +399,16 @@ struct MoeSumTopkCore {
         if (tok >= m_tokens) return;
         const qs_u32 lane = QS_HW_LANE_ID();
 
-        // Issue gate preload before col8 guard so all 32 SIMD lanes stay active in simd_broadcast
-        // (matching v1 FUSED_MOE_MODE == 43 exact lane-uniform schedule).
+        // Issue gate and inv_pair preloads BEFORE col8 guard so all 32 SIMD lanes stay active in
+        // simd_broadcast (matching v1 FUSED_MOE_MODE == 43 exact lane-uniform schedule).
         const float sg = PreTraits::preload_gate(b, tok, lane);
+        const typename InLoader::RowState row_st = InLoader::preload_indices(b, tok, lane);
 
         const size_t col8 = (size_t)tid_x * 8u;
         if (col8 >= k_out) return;
 
         uint4 raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7;
-        InLoader::load_topk8(b, tok, col8, k_out, lane, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
+        InLoader::load_topk8(b, tok, col8, k_out, row_st, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
 
         // Overlap shared-expert 16B load with the 8 Y_PAIRS loads (exact v1 schedule).
         const typename PreTraits::State pre_st = PreTraits::preload_shared(b, tok, col8, k_out, sg);
