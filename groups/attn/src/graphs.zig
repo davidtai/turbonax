@@ -757,6 +757,21 @@ pub const graph_int8_row_quant: tree.Graph = makeMapGraphConvert(
     &node_int8_row_quant_store,
 );
 
+pub const graph_int8_row_quant_d256: tree.Graph = makeMapGraphConvert(
+    "int8_row_quant_d256",
+    VT_BF16,
+    VT_F32,
+    VT_I8,
+    &INT8_ROW_QUANT_OPERANDS,
+    ROOT_CONSTRAINTS_12,
+    0,
+    "Int8RowQuant256Core",
+    "attn/int8/int8_attn.qkh.hpp",
+    makeRefFn("int8_row_quant_d256_core"),
+    &node_int8_row_quant_loader,
+    &node_int8_row_quant_store,
+);
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const QsaScoreParams = params.HostParamsType(graph_qsa_score_bf16.single);
@@ -788,7 +803,8 @@ pub const BF16_GRAPHS = [_]GraphEntry{
 
 pub const INT8_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_score_int8, .precision = .int8, .math_mode = "mlx_safe" },
-    .{ .graph = graph_int8_row_quant, .precision = .int8 },
+    .{ .graph = graph_int8_row_quant, .precision = .int8, .math_mode = "mlx_safe" },
+    .{ .graph = graph_int8_row_quant_d256, .precision = .int8, .math_mode = "mlx_safe" },
 };
 
 pub const GRAPHS = BF16_GRAPHS ++ INT8_GRAPHS;

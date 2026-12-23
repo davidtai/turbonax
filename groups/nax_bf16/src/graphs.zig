@@ -387,6 +387,7 @@ pub const graph_nax_bf16_gemm_nt_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             null,
             refNaxBf16MatmulCore,
@@ -482,6 +483,7 @@ fn makeNaxBf16QuantGraph(
                     .swz = 0,
                     .comptime_n = 0,
                     .comptime_k = 0,
+                    .bf16_layout = null,
                 },
                 null,
                 refNaxBf16MatmulCore,
@@ -553,6 +555,7 @@ const NAX_BF16_NARROW_TILE_CONFIG: c.MatmulTileConfig = .{
     .swz = 0,
     .comptime_n = 0,
     .comptime_k = 0,
+    .bf16_layout = null,
 };
 
 fn makeNaxBf16NarrowGraph(
@@ -690,6 +693,7 @@ const NAX_BF16_MOE_TILE_CONFIG: c.MatmulTileConfig = .{
     .swz = 0,
     .comptime_n = 0,
     .comptime_k = 0,
+    .bf16_layout = null,
 };
 
 fn makeNaxBf16MoeGraph(

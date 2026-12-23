@@ -708,6 +708,7 @@ fn makeMoeGraph(
                     .swz = 0,
                     .comptime_n = 0,
                     .comptime_k = 0,
+                    .bf16_layout = null,
                 },
                 null,
                 refCore,
@@ -725,9 +726,9 @@ fn makeMoeGraph(
     };
 }
 
-const TILE_DIRECT_64x64: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 8, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
-const TILE_TGP_64x64_FG256: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 };
-const TILE_NARROW_16x64: c.MatmulTileConfig = .{ .bm = 16, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 };
+const TILE_DIRECT_64x64: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 8, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null };
+const TILE_TGP_64x64_FG256: c.MatmulTileConfig = .{ .bm = 64, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null };
+const TILE_NARROW_16x64: c.MatmulTileConfig = .{ .bm = 16, .bn = 64, .fg = 256, .nsg = 4, .sg_b = 4, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null };
 
 // ── Dense + Narrow Graphs (3) ────────────────────────────────────────────────
 

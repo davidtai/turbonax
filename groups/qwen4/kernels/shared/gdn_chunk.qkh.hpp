@@ -87,7 +87,7 @@ struct GdnChunkInplaceCore {
         float s_reg[8];
         for (uint r = 0u; r < d_per_lane; ++r) {
             const uint i = lane * d_per_lane + r;
-            s_reg[r] = Store::load_state(b, state_head_base + size_t(i) * size_t(dv) + size_t(j));
+            s_reg[r] = Store::load_state(b, state_head_base + size_t(j) * size_t(dk) + size_t(i));
         }
 
         const size_t qk_batch_base = size_t(batch) * size_t(seq_len) * size_t(hk) * size_t(dk);
@@ -135,7 +135,7 @@ struct GdnChunkInplaceCore {
 
         for (uint r = 0u; r < d_per_lane; ++r) {
             const uint i = lane * d_per_lane + r;
-            Store::store_state(b, state_head_base + size_t(i) * size_t(dv) + size_t(j), s_reg[r]);
+            Store::store_state(b, state_head_base + size_t(j) * size_t(dk) + size_t(i), s_reg[r]);
         }
 #else
         (void)b;

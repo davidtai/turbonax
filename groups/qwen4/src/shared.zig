@@ -116,7 +116,7 @@ fn validateGdnDims(facts: *const op_contract.Facts(GdnArg), _: void) op_contract
     if (vf.shape[0] != qf.shape[0] or vf.shape[1] != qf.shape[1]) return error.InvalidShape;
     if (gf.shape[0] != qf.shape[0] or gf.shape[1] != qf.shape[1] or gf.shape[2] != vf.shape[2]) return error.InvalidShape;
     if (bf.shape[0] != qf.shape[0] or bf.shape[1] != qf.shape[1] or bf.shape[2] != vf.shape[2]) return error.InvalidShape;
-    if (sf.shape[0] != qf.shape[0] or sf.shape[1] != vf.shape[2] or sf.shape[2] != qf.shape[3] or sf.shape[3] != vf.shape[3]) return error.InvalidShape;
+    if (sf.shape[0] != qf.shape[0] or sf.shape[1] != vf.shape[2] or sf.shape[2] != vf.shape[3] or sf.shape[3] != qf.shape[3]) return error.InvalidShape;
     if (yf.shape[0] != vf.shape[0] or yf.shape[1] != vf.shape[1] or yf.shape[2] != vf.shape[2] or yf.shape[3] != vf.shape[3]) return error.InvalidShape;
 
     const bs = try op_contract.checkedMulU64(b, s);

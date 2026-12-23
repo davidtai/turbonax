@@ -20,10 +20,12 @@ pub const Int8RowQuantParams = graphs.Int8RowQuantParams;
 pub const SIMD_WIDTH: u32 = 32;
 pub const MAX_STATIC_TG_SRAM_BYTES: u32 = 16384;
 pub const QSA_IDX_DIM: u32 = 128;
+pub const QSA_HEAD_DIM: u32 = 256;
 
 pub const GraphId = enum(u8) {
     qsa_score_int8,
     int8_row_quant,
+    int8_row_quant_d256,
 };
 
 pub const OccupancyContract = struct {
@@ -94,6 +96,11 @@ pub fn kernelBundle(graph_id: GraphId) qs.KernelBundle {
             .fn_name_z = fusion_gen.int8_row_quant_metal_fn,
             .msl_source = fusion_gen.int8_row_quant_metal_msl,
             .math_mode = fusion_gen.int8_row_quant_metal_math_mode,
+        },
+        .int8_row_quant_d256 => .{
+            .fn_name_z = fusion_gen.int8_row_quant_d256_metal_fn,
+            .msl_source = fusion_gen.int8_row_quant_d256_metal_msl,
+            .math_mode = fusion_gen.int8_row_quant_d256_metal_math_mode,
         },
     };
 }
@@ -403,10 +410,87 @@ pub fn encodeInt8RowQuant(
     return .{ .graph_id = .int8_row_quant, .grid = grid, .tg = tg, .metrics = compiled.metrics };
 }
 
+fn int8RowQuantD256Dims(
+    facts: *const op_contract.Facts(Int8RowQuantArg),
+    _: void,
+) op_contract.Error!op_contract.Need(Int8RowQuantArg, Int8RowQuantDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    const qf = facts.get(.q_out) orelse return error.InvalidShape;
+    if (sf.ndim != qf.ndim or sf.ndim < 2) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(sf.shape[sf.ndim - 1]) != QSA_HEAD_DIM) return error.InvalidShape;
+    var rows64: u64 = 1;
+    for (0..sf.ndim - 1) |i| {
+        const d = try op_contract.checkedPosDimU32(sf.shape[i]);
+        if (try op_contract.checkedPosDimU32(qf.shape[i]) != d) return error.InvalidShape;
+        rows64 = try op_contract.checkedMulU64(rows64, d);
+    }
+    if (try op_contract.checkedPosDimU32(qf.shape[qf.ndim - 1]) != QSA_HEAD_DIM) return error.InvalidShape;
+    if (rows64 > std.math.maxInt(u32)) return error.InvalidShape;
+    const n_rows: u32 = @intCast(rows64);
+    const elems = try op_contract.checkedMulU64(rows64, QSA_HEAD_DIM);
+    return .{
+        .dims = .{ .n_rows = n_rows },
+        .elems = .init(.{
+            .src = elems,
+            .q_out = elems,
+            .s_out = rows64,
+        }),
+    };
+}
+
+pub const INT8_ROW_QUANT_D256_CONTRACT: op_contract.OpContract(
+    Int8RowQuantArg,
+    Route,
+    void,
+    Int8RowQuantDims,
+) = .{
+    .args = .init(.{
+        .src = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(2, 4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .q_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(2, 4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .s_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.int8_row_quant_d256_metal_fn} }),
+    .dims = int8RowQuantD256Dims,
+};
+
+pub fn encodeInt8RowQuantD256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    bufs: Int8RowQuantBuffers,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(Int8RowQuantArg) = .init(.{
+        .src = bufs.src.facts(),
+        .q_out = bufs.q_out.facts(),
+        .s_out = bufs.s_out.facts(),
+    });
+    const v = try op_contract.validate(&INT8_ROW_QUANT_D256_CONTRACT, .metal, &facts, {});
+    const compiled = try compileAndValidatePipeline(dev, cache, .int8_row_quant_d256, false, .{
+        .required_tg_threads = 8 * SIMD_WIDTH,
+        .required_simdgroups = 8,
+        .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_BYTES,
+    });
+    const params_val: Int8RowQuantParams = .{
+        .n_rows = v.dims.n_rows,
+    };
+    const grid = [3]u32{ ceilDivPos(v.dims.n_rows, 8), 1, 1 };
+    const tg = [3]u32{ 8 * SIMD_WIDTH, 1, 1 };
+    const root = graphs.graph_int8_row_quant_d256.single;
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, compiled.pso);
+    try enc.setTensorReadOnly(bufs.src, comptime bufSlot(root, "src"));
+    try enc.setTensor(bufs.q_out, comptime bufSlot(root, "q_out"));
+    try enc.setTensor(bufs.s_out, comptime bufSlot(root, "s_out"));
+    try enc.setValue(Int8RowQuantParams, &params_val, comptime paramsSlot(root));
+    try enc.launchThreadgroups(ticket, grid, tg);
+    return .{ .graph_id = .int8_row_quant_d256, .grid = grid, .tg = tg, .metrics = compiled.metrics };
+}
+
 comptime {
     @setEvalBranchQuota(20_000);
     op_contract.assertValidDecl(&QSA_SCORE_INT8_CONTRACT);
     op_contract.assertValidDecl(&INT8_ROW_QUANT_CONTRACT);
+    op_contract.assertValidDecl(&INT8_ROW_QUANT_D256_CONTRACT);
 }
 
 test "attn int8: occupancy gate and nsh planning" {
