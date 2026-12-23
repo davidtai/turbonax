@@ -26,6 +26,7 @@ const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
 const qsa = @import("turbonax_qsa");
 const qsa_gate = @import("qsa_served_gate.zig");
+const gdn_gate = @import("gpu_gdn_gate.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -947,9 +948,10 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 1), covered_rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
     try std.testing.expectEqual(@as(usize, 15), covered_qsa_rows);
+    try gdn_gate.runGdnHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12,
     );
 }
 
@@ -1196,6 +1198,15 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         covered_rows += 1;
         if (row.family == .hint8_gemv) covered_gemv_rows += 1;
         if (row.family == .moe_sum_topk_shared) covered_sum_topk_rows += 1;
+        switch (row.family) {
+            .gdn_decode_replay,
+            .gdn_rot_and_ab,
+            .gdn_norm_gate_quant,
+            .gdn_wy_prep_v6,
+            .gdn_wy_state_out_v6_dv8,
+            => continue,
+            else => {},
+        }
 
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
@@ -2518,8 +2529,18 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
 
 test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle" {
     try runPerRowVerification(false);
+    try gdn_gate.runGdnPerRowVerification(false);
 }
 
 test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" {
     try runPerRowVerification(true);
+    try gdn_gate.runGdnPerRowVerification(true);
+}
+
+test "gpu-gdn-parity: served-dispatch PR6 GDN 12-row bit-exact (distinct sentinels + guard) + f64 oracle + GPU mutants" {
+    try gdn_gate.runGdnPerRowVerification(false);
+}
+
+test "gpu-gdn-abba: served-dispatch PR6 GDN 12-row bit-exact + paired A/B/B/A" {
+    try gdn_gate.runGdnPerRowVerification(true);
 }

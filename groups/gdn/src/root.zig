@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Public root module for `turbonax_gdn` (PR #6: composable GDN prefill + decode kernels).
+
+pub const graphs = @import("graphs.zig");
+pub const common = @import("common.zig");
+pub const decode_replay = @import("decode_replay.zig");
+pub const rot_and_ab = @import("rot_and_ab.zig");
+pub const norm_gate_quant = @import("norm_gate_quant.zig");
+pub const wy_prep = @import("wy_prep.zig");
+pub const wy_state_out = @import("wy_state_out.zig");
+
+pub const encodeDecodeReplay = decode_replay.encodeDecodeReplay;
+pub const DecodeReplaySpec = decode_replay.DecodeReplaySpec;
+pub const encodeRotAndAb = rot_and_ab.encodeRotAndAb;
+pub const RotAndAbSpec = rot_and_ab.RotAndAbSpec;
+pub const encodeNormGateQuantPrefill = norm_gate_quant.encodeNormGateQuantPrefill;
+pub const NormGateQuantSpec = norm_gate_quant.NormGateQuantSpec;
+pub const encodeWyPrepV6 = wy_prep.encodeWyPrepV6;
+pub const WyPrepSpec = wy_prep.WyPrepSpec;
+pub const encodeWyStateOutV6Dv8 = wy_state_out.encodeWyStateOutV6Dv8;
+pub const WyStateOutSpec = wy_state_out.WyStateOutSpec;
+pub const DispatchResult = common.DispatchResult;
+pub const DispatchError = common.DispatchError;
+
+test {
+    _ = graphs;
+    _ = common;
+    _ = decode_replay;
+    _ = rot_and_ab;
+    _ = norm_gate_quant;
+    _ = wy_prep;
+    _ = wy_state_out;
+}

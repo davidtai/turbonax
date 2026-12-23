@@ -3,9 +3,11 @@
 //! Coexists v1 (`src/`) and incremental v2 composable Metal 4.0 kernel-group DAGs (`groups/`):
 //! - `zig build test`: MLX-free v1 host tests + v2 PR 1 host tests + generated served-dispatch table
 //!   freshness/self-test + Metal 4.0 AIR zero-overhead proof & all-shader lint.
-//! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it.
-//! - `zig build gpu-pr1-gate`: run PR 1 per-row 0-ULP (distinct sentinels) + count-weighted A/B/B/A
-//!   against verbatim `src/w8a8/hint8_gemv.metal` + `f64` oracle parity.
+//! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it (offline).
+//! - `zig build gpu-pr1-parity -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + f64 oracle + GPU
+//!   kernel mutants across all covered v2 rows (GDN L16 `decode_replay` requires the pinned kit).
+//! - `zig build gpu-pr1-gate -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + count-weighted A/B/B/A
+//!   against verbatim v1 Metal sources + `f64` oracle parity (GDN L16 requires the pinned kit).
 //! - `zig build suite-check -Dsuite` / `zig build suite -Dsuite -Dmlx-lib=<dir>`: existing v1 MLX suite.
 const std = @import("std");
 
@@ -21,6 +23,11 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
     "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -76,6 +83,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const gdn_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/gdn/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -93,6 +106,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
                 .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },
                 .{ .name = "qsa_graphs", .module = qsa_host_graphs },
+                .{ .name = "gdn_graphs", .module = gdn_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
             },
         }),
@@ -132,6 +146,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const gdn_mod = b.addModule("turbonax_gdn", .{
+        .root_source_file = b.path("groups/gdn/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
@@ -153,6 +177,15 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_qsa_unit.step);
     step.dependOn(&run_qsa_unit.step);
 
+    const gdn_unit_test = b.addTest(.{
+        .name = "turbonax-gdn-test",
+        .root_module = gdn_mod,
+        .filters = v2_filters,
+    });
+    const run_gdn_unit = b.addRunArtifact(gdn_unit_test);
+    v2_step.dependOn(&run_gdn_unit.step);
+    step.dependOn(&run_gdn_unit.step);
+
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
         "python3",
@@ -169,7 +202,11 @@ pub fn build(b: *std.Build) void {
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_moe_fused.zig"));
     table_check_cmd.addFileInput(b.path("src/attention/qsa.zig"));
+    table_check_cmd.addFileInput(b.path("src/qwen4/gdn_chunk.zig"));
+    table_check_cmd.addFileInput(b.path("src/qwen4/epilogue.zig"));
+    table_check_cmd.addFileInput(b.path("groups/nax_int8/src/graphs.zig"));
     table_check_cmd.addFileInput(b.path("groups/qsa/src/graphs.zig"));
+    table_check_cmd.addFileInput(b.path("groups/gdn/src/graphs.zig"));
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
@@ -207,6 +244,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
+    const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
+
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
         .target = target,
@@ -215,6 +255,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
@@ -226,6 +268,38 @@ pub fn build(b: *std.Build) void {
     });
     pr1_gate_mod.addAnonymousImport("v1_qsa_metal", .{
         .root_source_file = b.path("src/attention/qsa.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_gdn_chunk_metal", .{
+        .root_source_file = b.path("src/qwen4/gdn_chunk.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_epilogue_metal", .{
+        .root_source_file = b.path("src/qwen4/epilogue.metal"),
+    });
+    const v1_kit_wf = b.addWriteFiles();
+    var v1_decode_k1r_path: std.Build.LazyPath = v1_kit_wf.add("empty_decode_k1r.metal", "");
+    var v1_log1p_path: std.Build.LazyPath = v1_kit_wf.add("empty_log1p.metal", "");
+    var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
+    if (v1_kit_dir) |dir| {
+        v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
+        v1_log1p_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/log1p.metal" }) };
+        v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
+    } else if (fetch) {
+        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
+        v1_decode_k1r_path = kit.path("src/kernels/gdn/decode_k1r.metal");
+        v1_log1p_path = kit.path("src/kernels/gdn/log1p.metal");
+        v1_kit_digests_path = kit.path("src/kernels/digests.txt");
+    }
+    pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("src/mpp.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_decode_k1r_metal", .{
+        .root_source_file = v1_decode_k1r_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_log1p_metal", .{
+        .root_source_file = v1_log1p_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{
+        .root_source_file = v1_kit_digests_path,
     });
 
     // Host-only invariant test inside gpu_served_dispatch_gate.zig
@@ -265,7 +339,6 @@ pub fn build(b: *std.Build) void {
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
-    const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite steps") orelse false;
     const opts: SuiteOptions = .{
         .target = target,
         .optimize = optimize,

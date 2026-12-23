@@ -12,6 +12,7 @@ const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
 const qsa_graphs = @import("qsa_graphs");
+const gdn_graphs = @import("gdn_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -189,7 +190,7 @@ fn emitOneGraph(
     defer msl.deinit(allocator);
     try msl.appendSlice(allocator, "// SPDX-License-Identifier: Apache-2.0\n");
     try msl.appendSlice(allocator, "// AUTO-GENERATED TurboNAX v2 Metal 4.0 fused kernel unit.\n");
-    const dim_defs = try std.fmt.allocPrint(
+    const nax_qsa_defs = try std.fmt.allocPrint(
         allocator,
         "#define TNX_SUPPORTED_INTER {d}\n" ++
             "#define TNX_SUPPORTED_K_OUT {d}\n" ++
@@ -222,8 +223,61 @@ fn emitOneGraph(
             qsa_graphs.PREFILL_CAP_R,
         },
     );
-    defer allocator.free(dim_defs);
-    try msl.appendSlice(allocator, dim_defs);
+    defer allocator.free(nax_qsa_defs);
+    try msl.appendSlice(allocator, nax_qsa_defs);
+    const gdn_defs = try std.fmt.allocPrint(
+        allocator,
+        "#define TNX_GDN_HK {d}\n" ++
+            "#define TNX_GDN_HV {d}\n" ++
+            "#define TNX_GDN_DK {d}\n" ++
+            "#define TNX_GDN_DV {d}\n" ++
+            "#define TNX_GDN_CONV_DIM {d}\n" ++
+            "#define TNX_GDN_CONV_TAPS {d}\n" ++
+            "#define TNX_GDN_CONV_STATE_ROWS {d}\n" ++
+            "#define TNX_GDN_CHUNK_BT {d}\n" ++
+            "#define TNX_GDN_DV_SPLIT {d}\n" ++
+            "#define TNX_GDN_SERIAL_NSG {d}\n" ++
+            "#define TNX_GDN_QKV_STRIDE {d}\n" ++
+            "#define TNX_GDN_QKV_OFF {d}\n" ++
+            "#define TNX_GDN_Z_OFF {d}\n" ++
+            "#define TNX_GDN_Z_STRIDE {d}\n" ++
+            "#define TNX_GDN_AB_STRIDE {d}\n" ++
+            "#define TNX_GDN_A_OFF {d}\n" ++
+            "#define TNX_GDN_B_OFF {d}\n" ++
+            "#define TNX_GDN_EPS_BITS {d}u\n" ++
+            "#define TNX_GDN_ROT_K {d}\n" ++
+            "#define TNX_GDN_FWHT_BLOCK {d}\n" ++
+            "#define TNX_GDN_ROT_SMEM_BYTES {d}u\n" ++
+            "#define TNX_GDN_WY_PREP_SMEM_BYTES {d}u\n" ++
+            "#define TNX_GDN_WY_SO_SMEM_BYTES {d}u\n",
+        .{
+            gdn_graphs.SUPPORTED_HK,
+            gdn_graphs.SUPPORTED_HV,
+            gdn_graphs.SUPPORTED_DK,
+            gdn_graphs.SUPPORTED_DV,
+            gdn_graphs.SUPPORTED_CONV_DIM,
+            gdn_graphs.SUPPORTED_CONV_TAPS,
+            gdn_graphs.SUPPORTED_CONV_STATE_ROWS,
+            gdn_graphs.SUPPORTED_CHUNK_BT,
+            gdn_graphs.SUPPORTED_DV_SPLIT,
+            gdn_graphs.SUPPORTED_SERIAL_NSG,
+            gdn_graphs.SUPPORTED_QKV_STRIDE,
+            gdn_graphs.SUPPORTED_QKV_OFF,
+            gdn_graphs.SUPPORTED_Z_OFF,
+            gdn_graphs.SUPPORTED_Z_STRIDE,
+            gdn_graphs.SUPPORTED_AB_STRIDE,
+            gdn_graphs.SUPPORTED_A_OFF,
+            gdn_graphs.SUPPORTED_B_OFF,
+            gdn_graphs.SUPPORTED_EPS_BITS,
+            gdn_graphs.SUPPORTED_ROT_K,
+            gdn_graphs.SUPPORTED_FWHT_BLOCK,
+            gdn_graphs.ROT_AND_AB_SMEM_BYTES,
+            gdn_graphs.WY_PREP_SMEM_BYTES,
+            gdn_graphs.WY_STATE_OUT_SMEM_BYTES,
+        },
+    );
+    defer allocator.free(gdn_defs);
+    try msl.appendSlice(allocator, gdn_defs);
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }
@@ -319,6 +373,9 @@ pub fn main(init: std.process.Init) !void {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (qsa_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (gdn_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 
