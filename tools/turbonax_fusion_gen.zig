@@ -7,6 +7,7 @@
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
+const gdn_graphs = @import("gdn_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -96,8 +97,9 @@ fn emitOneGraph(
     out_dir: []const u8,
     zig_w: *std.Io.Writer,
     qs_kernel_h: []const u8,
+    mpp_metal: []const u8,
     units: []const LoadedUnit,
-    comptime entry: nax_int8_graphs.GraphEntry,
+    comptime entry: anytype,
 ) !void {
     const root = entry.graph.single;
     const abi = comptime blk: {
@@ -106,8 +108,11 @@ fn emitOneGraph(
     };
     const hdr_raw = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(hdr_raw);
-    const hdr = if (entry.gemv_tile) |gt|
-        try injectGemvTile(allocator, hdr_raw, gt)
+    const hdr = if (@hasField(@TypeOf(entry), "gemv_tile"))
+        (if (entry.gemv_tile) |gt|
+            try injectGemvTile(allocator, hdr_raw, gt)
+        else
+            try allocator.dupe(u8, hdr_raw))
     else
         try allocator.dupe(u8, hdr_raw);
     defer allocator.free(hdr);
@@ -157,12 +162,20 @@ fn emitOneGraph(
     };
 
     var needs_sign_lut = false;
+    var needs_mpp = false;
     inline for (unique_headers) |hname| {
         if (findUnit(units, hname)) |unit_src| {
             if (std.mem.indexOf(u8, unit_src, "tnx_splitmix_sign") != null or
+                std.mem.indexOf(u8, unit_src, "tnx_sign_mask8") != null or
                 std.mem.indexOf(u8, unit_src, "TNX_SIGN_BITS") != null)
             {
                 needs_sign_lut = true;
+            }
+            if (std.mem.indexOf(u8, unit_src, "mpp::tensor_ops") != null or
+                std.mem.indexOf(u8, unit_src, "TNX_FOR_HELD") != null or
+                std.mem.indexOf(u8, unit_src, "matmul2d") != null)
+            {
+                needs_mpp = true;
             }
         }
     }
@@ -173,8 +186,42 @@ fn emitOneGraph(
     try msl.appendSlice(allocator, "// AUTO-GENERATED TurboNAX v2 Metal 4.0 fused kernel unit.\n");
     const dim_defs = try std.fmt.allocPrint(
         allocator,
-        "#define TNX_SUPPORTED_INTER {d}\n#define TNX_SUPPORTED_K_OUT {d}\n",
-        .{ nax_int8_graphs.SUPPORTED_INTER, nax_int8_graphs.SUPPORTED_K_OUT },
+        "#define TNX_SUPPORTED_INTER {d}\n" ++
+            "#define TNX_SUPPORTED_K_OUT {d}\n" ++
+            "#define TNX_GDN_HK {d}\n" ++
+            "#define TNX_GDN_HV {d}\n" ++
+            "#define TNX_GDN_DK {d}\n" ++
+            "#define TNX_GDN_DV {d}\n" ++
+            "#define TNX_GDN_CONV_DIM {d}\n" ++
+            "#define TNX_GDN_DV_SPLIT {d}\n" ++
+            "#define TNX_GDN_SERIAL_NSG {d}\n" ++
+            "#define TNX_GDN_QKV_STRIDE {d}\n" ++
+            "#define TNX_GDN_Z_OFF {d}\n" ++
+            "#define TNX_GDN_Z_STRIDE {d}\n" ++
+            "#define TNX_GDN_AB_STRIDE {d}\n" ++
+            "#define TNX_GDN_A_OFF {d}\n" ++
+            "#define TNX_GDN_B_OFF {d}\n" ++
+            "#define TNX_GDN_EPS_BITS {d}u\n" ++
+            "#define TNX_GDN_ROT_K {d}\n",
+        .{
+            nax_int8_graphs.SUPPORTED_INTER,
+            nax_int8_graphs.SUPPORTED_K_OUT,
+            gdn_graphs.SUPPORTED_HK,
+            gdn_graphs.SUPPORTED_HV,
+            gdn_graphs.SUPPORTED_DK,
+            gdn_graphs.SUPPORTED_DV,
+            gdn_graphs.SUPPORTED_CONV_DIM,
+            gdn_graphs.SUPPORTED_DV_SPLIT,
+            gdn_graphs.SUPPORTED_SERIAL_NSG,
+            gdn_graphs.SUPPORTED_QKV_STRIDE,
+            gdn_graphs.SUPPORTED_Z_OFF,
+            gdn_graphs.SUPPORTED_Z_STRIDE,
+            gdn_graphs.SUPPORTED_AB_STRIDE,
+            gdn_graphs.SUPPORTED_A_OFF,
+            gdn_graphs.SUPPORTED_B_OFF,
+            gdn_graphs.SUPPORTED_EPS_BITS,
+            gdn_graphs.SUPPORTED_ROT_K,
+        },
     );
     defer allocator.free(dim_defs);
     try msl.appendSlice(allocator, dim_defs);
@@ -183,6 +230,10 @@ fn emitOneGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (needs_mpp) {
+        try msl.appendSlice(allocator, mpp_metal);
+        try msl.append(allocator, '\n');
+    }
     if (needs_sign_lut) {
         try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
         try msl.append(allocator, '\n');
@@ -223,19 +274,22 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len < 4) {
-        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <unit.qkh.hpp...>\n", .{});
+    if (args.len < 5) {
+        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> <unit.qkh.hpp...>\n", .{});
         return error.InvalidArguments;
     }
 
     const out_dir = args[1];
     const qs_kernel_h_path = args[2];
-    const unit_paths = args[3..];
+    const mpp_metal_path = args[3];
+    const unit_paths = args[4..];
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir);
 
     const qs_kernel_h = try cwd.readFileAlloc(io, qs_kernel_h_path, allocator, .limited(MAX_UNIT_BYTES));
     defer allocator.free(qs_kernel_h);
+    const mpp_metal = try cwd.readFileAlloc(io, mpp_metal_path, allocator, .limited(MAX_UNIT_BYTES));
+    defer allocator.free(mpp_metal);
 
     var units: std.ArrayList(LoadedUnit) = .empty;
     defer {
@@ -262,7 +316,10 @@ pub fn main(init: std.process.Init) !void {
     );
 
     inline for (nax_int8_graphs.GRAPHS) |entry| {
-        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, units.items, entry);
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (gdn_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir, "turbonax_fusion_generated.zig" });

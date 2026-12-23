@@ -322,6 +322,187 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_sum_topk_dir.metal",
         .file_mut = "air_moe_sum_topk_mut.metal",
     },
+    // Proof 6: GDN Decode Replay (`GdnDecodeReplayCore`, `msv_gdn_decode_replay` counterpart).
+    .{
+        .name = "gdn_decode_replay_bf16",
+        .filename = "gdn_decode_replay_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_decode_replay_bf16(",
+        .gen_fn = "qs_fus__gdn_decode_replay_bf16",
+        .dir_fn = "qs_direct__gdn_decode_replay_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnDecodeReplayBinding {
+        \\    typedef ::qs_hooks::GdnReplayBf16Loader in_t;
+        \\    typedef ::qs_hooks::GdnReplayBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_decode_replay_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 0),
+        \\    QS_BUF_IN(float, qs__op_pk, 1),
+        \\    QS_BUF_IN(float, qs__op_pv, 2),
+        \\    QS_BUF_IN(float, qs__op_pg, 3),
+        \\    QS_BUF_IN(qs_i32, qs__op_path, 4),
+        \\    QS_BUF_IN(qs_i32, qs__op_n_path, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_in, 6),
+        \\    QS_BUF_IN(qs_i32, qs__op_conv_rows, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 8),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 9),
+        \\    QS_PARAM(::qs_gen__gdn_decode_replay_bf16__metal::Params, qs__params, 10)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_decode_replay_bf16__metal::Bindings qs__b = { qs__op_state_in, qs__op_pk, qs__op_pv, qs__op_pg, qs__op_path, qs__op_n_path, qs__op_conv_in, qs__op_conv_rows, qs__op_state_out, qs__op_conv_out };
+        \\    ::qs_cores::GdnDecodeReplayCore::template run<QsDirectGdnDecodeReplayBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "state_out[base + 0u] = static_cast<bfloat>(st0);",
+        .mut_replacement = "state_out[base + 0u] = static_cast<bfloat>(st0 + 1.0f);",
+        .file_gen = "air_gdn_decode_replay_gen.metal",
+        .file_dir = "air_gdn_decode_replay_dir.metal",
+        .file_mut = "air_gdn_decode_replay_mut.metal",
+    },
+    // Proof 7: GDN Prologue Rot + AB (`GdnRotAndAbCore`, `tnx_gdn_rot_and_ab` counterpart).
+    .{
+        .name = "gdn_rot_and_ab_2048_32_bf16",
+        .filename = "gdn_rot_and_ab_2048_32_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_rot_and_ab_2048_32_bf16(",
+        .gen_fn = "qs_fus__gdn_rot_and_ab_2048_32_bf16",
+        .dir_fn = "qs_direct__gdn_rot_and_ab_2048_32_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnRotAndAbBinding {
+        \\    typedef ::qs_hooks::GdnRotAbBf16Loader in_t;
+        \\    typedef ::qs_hooks::GdnRotAbBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_rot_and_ab_2048_32_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_ab, 1),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_a_out, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_b_out, 4),
+        \\    QS_PARAM(::qs_gen__gdn_rot_and_ab_2048_32_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_rot_and_ab_2048_32_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_w_ab, qs__op_x_rot, qs__op_a_out, qs__op_b_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 5120u) __attribute__((aligned(16)));
+        \\    ::qs_cores::GdnRotAndAbCore::template run<QsDirectGdnRotAndAbBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3)",
+        .mut_replacement = "bfloat(v0 + 1.0f), bfloat(v1), bfloat(v2), bfloat(v3)",
+        .file_gen = "air_gdn_rot_and_ab_gen.metal",
+        .file_dir = "air_gdn_rot_and_ab_dir.metal",
+        .file_mut = "air_gdn_rot_and_ab_mut.metal",
+    },
+    // Proof 8: GDN Prefill Norm-Gate-Quant RPS=4 (`GdnNormGateQuantCore`, `tnx_gdn_norm_gate_quant_prefill` counterpart).
+    .{
+        .name = "gdn_norm_gate_quant_prefill_rps4_bf16",
+        .filename = "gdn_norm_gate_quant_prefill_rps4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_norm_gate_quant_prefill_rps4_bf16(",
+        .gen_fn = "qs_fus__gdn_norm_gate_quant_prefill_rps4_bf16",
+        .dir_fn = "qs_direct__gdn_norm_gate_quant_prefill_rps4_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnNgqRps4Binding {
+        \\    typedef ::qs_hooks::GdnNormGateQuantRps4Loader in_t;
+        \\    typedef ::qs_hooks::GdnB256fI8Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_norm_gate_quant_prefill_rps4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_y, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_z_buf, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 2),
+        \\    QS_BUF_OUT(qs_i8, qs__op_xq, 3),
+        \\    QS_BUF_OUT(float, qs__op_xs, 4),
+        \\    QS_PARAM(::qs_gen__gdn_norm_gate_quant_prefill_rps4_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_norm_gate_quant_prefill_rps4_bf16__metal::Bindings qs__b = { qs__op_y, qs__op_z_buf, qs__op_norm_w, qs__op_xq, qs__op_xs };
+        \\    ::qs_cores::GdnNormGateQuantCore::template run<QsDirectGdnNgqRps4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)",
+        .mut_replacement = "metal::fast::clamp(metal::fast::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+        .file_gen = "air_gdn_ngq_rps4_gen.metal",
+        .file_dir = "air_gdn_ngq_rps4_dir.metal",
+        .file_mut = "air_gdn_ngq_rps4_mut.metal",
+    },
+    // Proof 9: GDN Prefill Stage 1 WY-Prep v6 (`GdnWyPrepV6Core`, `tnx_gdn_wy_prep_prework_fused_v6` counterpart).
+    .{
+        .name = "gdn_wy_prep_v6_bf16",
+        .filename = "gdn_wy_prep_v6_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_wy_prep_v6_bf16(",
+        .gen_fn = "qs_fus__gdn_wy_prep_v6_bf16",
+        .dir_fn = "qs_direct__gdn_wy_prep_v6_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnWyPrepBf16Binding {
+        \\    typedef ::qs_hooks::GdnWyPrepBf16NoInitLoader in_t;
+        \\    typedef ::qs_hooks::GdnWyPrepStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_wy_prep_v6_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_in, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_b_in, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_scale, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_scale, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_w, 8),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_u, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_a, 10),
+        \\    QS_BUF_OUT(float, qs__op_g_cum, 11),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_q_out, 12),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_out, 13),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 14),
+        \\    QS_PARAM(::qs_gen__gdn_wy_prep_v6_bf16__metal::Params, qs__params, 15)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_wy_prep_v6_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_conv_w, qs__op_a_in, qs__op_b_in, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_w, qs__op_u, qs__op_a, qs__op_g_cum, qs__op_q_out, qs__op_k_out, qs__op_conv_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 16384u) __attribute__((aligned(16)));
+        \\    ::qs_cores::GdnWyPrepV6Core::template run<QsDirectGdnWyPrepBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "d_u[i] = bfloat(c_u[i]);",
+        .mut_replacement = "d_u[i] = bfloat(c_u[i] + 1.0f);",
+        .file_gen = "air_gdn_wy_prep_gen.metal",
+        .file_dir = "air_gdn_wy_prep_dir.metal",
+        .file_mut = "air_gdn_wy_prep_mut.metal",
+    },
+    // Proof 10: GDN Prefill Stage 2 WY State-Out v6 dv8 smem (`GdnWyStateOutV6Dv8Core`).
+    .{
+        .name = "gdn_wy_state_out_v6_dv8_bf16_tail",
+        .filename = "gdn_wy_state_out_v6_dv8_bf16_tail_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_wy_state_out_v6_dv8_bf16_tail(",
+        .gen_fn = "qs_fus__gdn_wy_state_out_v6_dv8_bf16_tail",
+        .dir_fn = "qs_direct__gdn_wy_state_out_v6_dv8_bf16_tail",
+        .direct_tail =
+        \\struct QsDirectGdnWyStateOutBf16Binding {
+        \\    typedef ::qs_hooks::GdnWyStateOutBf16NoInitLoader in_t;
+        \\    typedef ::qs_hooks::GdnWyStateOutBf16TailStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_wy_state_out_v6_dv8_bf16_tail(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_u, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a, 4),
+        \\    QS_BUF_IN(float, qs__op_g_cum, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 7),
+        \\    QS_PARAM(::qs_gen__gdn_wy_state_out_v6_dv8_bf16_tail__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_wy_state_out_v6_dv8_bf16_tail__metal::Bindings qs__b = { qs__op_q, qs__op_k, qs__op_w, qs__op_u, qs__op_a, qs__op_g_cum, qs__op_y, qs__op_state_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 8192u) __attribute__((aligned(16)));
+        \\    ::qs_cores::GdnWyStateOutV6Dv8Core::template run<QsDirectGdnWyStateOutBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "d_y[i] = bfloat(c_av_ref[i]);",
+        .mut_replacement = "d_y[i] = bfloat(c_av_ref[i] + 1.0f);",
+        .file_gen = "air_gdn_wy_state_out_gen.metal",
+        .file_dir = "air_gdn_wy_state_out_dir.metal",
+        .file_mut = "air_gdn_wy_state_out_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
