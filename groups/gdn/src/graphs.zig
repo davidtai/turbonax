@@ -170,6 +170,14 @@ fn roBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
     };
 }
 
+fn constBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .constant, .index_domain = .row } },
+        .required = true,
+    };
+}
+
 fn woBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
     return .{
         .name = name,
@@ -237,10 +245,10 @@ pub const node_gdn_replay_bf16_loader: tree.KernelNode = tree.KernelNode.init(
             roBuf("pk", VT_F32),
             roBuf("pv", VT_F32),
             roBuf("pg", VT_F32),
-            roBuf("path", VT_I32),
-            roBuf("n_path", VT_I32),
+            constBuf("path", VT_I32),
+            constBuf("n_path", VT_I32),
             roBuf("conv_in", VT_BF16),
-            roBuf("conv_rows", VT_I32),
+            constBuf("conv_rows", VT_I32),
         },
         .needs_context = ROW_COL_CONTEXT,
         .load_schedule = .default,
@@ -296,9 +304,7 @@ pub const graph_gdn_decode_replay_bf16: tree.Graph = .{
                 .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "unused_pad", .spec = .scalar_u32, .required = true },
-                },
+                .operands = &.{},
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
                 .block_m = 1,
@@ -850,10 +856,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail_init, .math_mode = "mlx_safe" },
 };
 
-pub const ReplayParams = extern struct {
-    unused_pad: u32 = 0,
-};
-
 pub const RotAndAbParams = extern struct {
     m_rows: u32,
 };
@@ -876,6 +878,12 @@ comptime {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
         const rid = root.id();
+        if (std.mem.eql(u8, rid, "gdn_decode_replay_bf16")) {
+            if (abi.hasParamsBinding()) {
+                @compileError("gdn_decode_replay_bf16 must elide QS_PARAM binding (zero scalar params)");
+            }
+            continue;
+        }
         const expected_size: usize = if (std.mem.startsWith(u8, rid, "gdn_wy_state_out_"))
             @sizeOf(WyStateOutParams)
         else

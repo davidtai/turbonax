@@ -65,14 +65,12 @@ struct GdnReplayBf16Loader {
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE int loadNumPath(QS_CONST_REF(Bindings) b) {
-        const device int* n_path = reinterpret_cast<const device int*>(b.qs__op_n_path);
-        return n_path[0];
+        return b.qs__op_n_path[0];
     }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE int loadPathStep(QS_CONST_REF(Bindings) b, int p) {
-        const device int* path = reinterpret_cast<const device int*>(b.qs__op_path);
-        return path[p];
+        return b.qs__op_path[p];
     }
 
     template <typename Bindings>
@@ -125,8 +123,7 @@ struct GdnReplayBf16Loader {
         uint tid
     ) {
         const device bfloat* conv_in = reinterpret_cast<const device bfloat*>(b.qs__op_conv_in);
-        const device int* conv_rows = reinterpret_cast<const device int*>(b.qs__op_conv_rows);
-        const int row = conv_rows[tid / uint(kConvDim)];
+        const int row = b.qs__op_conv_rows[tid / uint(kConvDim)];
         return conv_in[uint(row) * uint(kConvDim) + (tid % uint(kConvDim))];
     }
 #endif

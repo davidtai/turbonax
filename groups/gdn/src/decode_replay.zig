@@ -216,7 +216,6 @@ pub fn encodeDecodeReplay(
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_gdn_decode_replay_bf16.single;
-    const p: graphs.ReplayParams = .{ .unused_pad = 0 };
     const grid: [3]u32 = .{ 1, SUPPORTED_DV / 4, SUPPORTED_HV };
     const tg: [3]u32 = .{ SIMD_WIDTH, 4, 1 };
 
@@ -231,17 +230,21 @@ pub fn encodeDecodeReplay(
     try enc.setTensorReadOnly(spec.conv_rows, comptime common.bufSlot(root, "conv_rows"));
     try enc.setTensor(spec.state_out, comptime common.bufSlot(root, "state_out"));
     try enc.setTensor(spec.conv_out, comptime common.bufSlot(root, "conv_out"));
-    try enc.setValue(graphs.ReplayParams, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
 test "gdn/decode_replay: comptime ABI slots and fail-closed contract" {
     const root = graphs.graph_gdn_decode_replay_bf16.single;
+    const abi = comptime @import("quickgroup_fusion").params.deriveRootAbiLayout(root, .metal);
     try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "state_in"));
     try std.testing.expectEqual(@as(u32, 8), comptime common.bufSlot(root, "state_out"));
     try std.testing.expectEqual(@as(u32, 9), comptime common.bufSlot(root, "conv_out"));
-    try std.testing.expectEqual(@as(u32, 10), comptime common.paramsSlot(root));
+    try std.testing.expect(!abi.hasParamsBinding());
+    try std.testing.expectEqual(@as(usize, 10), abi.buffers.len);
+    try std.testing.expectEqual(@import("quickgroup_fusion").contract.AddrSpace.constant, abi.buffers[4].addr_space);
+    try std.testing.expectEqual(@import("quickgroup_fusion").contract.AddrSpace.constant, abi.buffers[5].addr_space);
+    try std.testing.expectEqual(@import("quickgroup_fusion").contract.AddrSpace.constant, abi.buffers[7].addr_space);
 
     const ok: op_contract.Facts(DecodeReplayArg) = .init(.{
         .state_in = common.makeFakeFacts(&.{ 1, 32, 128, 128 }, .bfloat16, 1),

@@ -401,22 +401,22 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    typedef ::qs_hooks::GdnReplayBf16Loader in_t;
         \\    typedef ::qs_hooks::GdnReplayBf16Store store_t;
         \\};
+        \\constant constexpr ::qs_gen__gdn_decode_replay_bf16__metal::Params qs__direct_empty_params__gdn_decode_replay_bf16 = { 0u };
         \\QS_KERNEL qs_direct__gdn_decode_replay_bf16(
         \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 0),
         \\    QS_BUF_IN(float, qs__op_pk, 1),
         \\    QS_BUF_IN(float, qs__op_pv, 2),
         \\    QS_BUF_IN(float, qs__op_pg, 3),
-        \\    QS_BUF_IN(qs_i32, qs__op_path, 4),
-        \\    QS_BUF_IN(qs_i32, qs__op_n_path, 5),
+        \\    QS_BUF_CONST(qs_i32, qs__op_path, 4),
+        \\    QS_BUF_CONST(qs_i32, qs__op_n_path, 5),
         \\    QS_BUF_IN(qs_bf16, qs__op_conv_in, 6),
-        \\    QS_BUF_IN(qs_i32, qs__op_conv_rows, 7),
+        \\    QS_BUF_CONST(qs_i32, qs__op_conv_rows, 7),
         \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 8),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 9),
-        \\    QS_PARAM(::qs_gen__gdn_decode_replay_bf16__metal::Params, qs__params, 10)
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 9)
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__gdn_decode_replay_bf16__metal::Bindings qs__b = { qs__op_state_in, qs__op_pk, qs__op_pv, qs__op_pg, qs__op_path, qs__op_n_path, qs__op_conv_in, qs__op_conv_rows, qs__op_state_out, qs__op_conv_out };
-        \\    ::qs_cores::GdnDecodeReplayCore::template run<QsDirectGdnDecodeReplayBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    ::qs_cores::GdnDecodeReplayCore::template run<QsDirectGdnDecodeReplayBinding>(qs__b, qs__direct_empty_params__gdn_decode_replay_bf16 QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
