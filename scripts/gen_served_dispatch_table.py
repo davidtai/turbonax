@@ -1832,6 +1832,17 @@ def map_v2_graph(
             return "gdn_decode_replay_bf16"
         return None
     if gdn_decode_1disp_strided is not None:
+        if (
+            gdn_decode_1disp_strided.st_t == "bfloat16"
+            and gdn_decode_1disp_strided.hk == sizes.gdn_hk
+            and gdn_decode_1disp_strided.hv == sizes.gdn_hv
+            and gdn_decode_1disp_strided.dk == sizes.gdn_dk
+            and gdn_decode_1disp_strided.dv == sizes.gdn_dv
+            and gdn_decode_1disp_strided.conv_c == sizes.gdn_conv_c
+            and gdn_decode_1disp_strided.tl in (1, 8)
+            and gdn_decode_1disp_strided.linear == 1
+        ):
+            return f"gdn_decode_1disp_strided_tl{gdn_decode_1disp_strided.tl}_bf16"
         return None
     if gdn_rot_and_ab is not None:
         if (
@@ -2168,7 +2179,7 @@ def map_v2_graph(
     if hint4l_decode is not None:
         if hint4l_decode.kind == "s1_shared_fast":
             if (
-                1 <= hint4l_decode.m_tok <= 2
+                1 <= hint4l_decode.m_tok <= 3
                 and hint4l_decode.k_dim == 2048
                 and hint4l_decode.n_dim == 1024
                 and hint4l_decode.topk == 8
@@ -3996,6 +4007,17 @@ def verify_gdn_rules_against_v1_texts(
             raise ValueError(f"Could not extract EPI_MODE define in `fn {fn_name}` ({epilogue_label})")
         epi_defs[kname] = m_def.group(1).replace("\\n", "\n")
 
+    m_d1d_fn = re.search(r"fn getGdnVerifySingleDispKernel\b.*?\n\}", epilogue_zig_src, re.S)
+    if not m_d1d_fn:
+        raise ValueError(f"Could not locate `fn getGdnVerifySingleDispKernel` in {epilogue_label}")
+    d1d_body = m_d1d_fn.group(0)
+    if '"tnx_gdn_decode_1disp_strided"' not in d1d_body:
+        raise ValueError(f"Kernel name `tnx_gdn_decode_1disp_strided` missing in `fn getGdnVerifySingleDispKernel` ({epilogue_label})")
+    if 'SIGN_LUT_HEADER ++ "#define EPI_MODE 11\\n#define FUSE_AB 0\\n#define STATE_OUT 1\\n"' not in d1d_body:
+        raise ValueError(
+            f"Could not verify EPI_MODE 11 / FUSE_AB 0 / STATE_OUT 1 header in `getGdnVerifySingleDispKernel` ({epilogue_label})"
+        )
+
     m_nax_fn = re.search(r"fn wyPrepNaxEnabled\b.*?\n\}", gdn_chunk_zig_src, re.S)
     if not m_nax_fn or 'dispatch_env.flag("TNX_GDN_WY_PREP_NAX", true)' not in m_nax_fn.group(0):
         raise ValueError(f"Could not verify TNX_GDN_WY_PREP_NAX default=true in {gdn_chunk_label}")
@@ -4240,7 +4262,12 @@ def verify_define_rules_against_v1_zig(
     )
     verify_qsa_rules_against_v1_text(v1_qsa_zig_path.read_text(encoding="utf-8"), rows, str(v1_qsa_zig_path))
     verify_group_small_m_hybrid_rules_against_v1_text(
-        v1_hint4l_moe_zig_path.read_text(encoding="utf-8"),
+        hint4l_src,
+        rows,
+        str(v1_hint4l_moe_zig_path),
+    )
+    verify_hint4l_decode_rules_against_v1_text(
+        hint4l_src,
         rows,
         str(v1_hint4l_moe_zig_path),
     )
@@ -4287,6 +4314,45 @@ def verify_group_small_m_hybrid_rules_against_v1_text(
             raise ValueError(
                 f"Line {r.record_line} ({r.base_name}): group_small_m_hybrid v1_defines mismatch vs {v1_hint4l_label}.\n"
                 f"  got:      {r.group_small_m_hybrid.v1_defines!r}\n  expected: {exp_hyb!r}"
+            )
+
+
+def verify_hint4l_decode_rules_against_v1_text(
+    hint4l_moe_zig_src: str,
+    rows: list[DispatchRow],
+    v1_hint4l_label: str = "src/hint4l/moe.zig",
+) -> None:
+    """Non-circular cross-check of `Hint4lDecodeSpec.v1_defines` directly against
+    `getGemvS1SharedFastKernel` and `getStage2InlineSharedKernel` in `src/hint4l/moe.zig`.
+    """
+    m_s1 = re.search(r"fn getGemvS1SharedFastKernel\b.*?\n\}", hint4l_moe_zig_src, re.S)
+    if not m_s1 or '"hint4l_moe_gemv_s1_shared_fast_sgs2_r2"' not in m_s1.group(0):
+        raise ValueError(f"Could not locate `fn getGemvS1SharedFastKernel` in {v1_hint4l_label}")
+    m_s1_hdr = re.search(r'"(#define HINT4_MOE_MODE [^"]+)"\s*\+\+\s*H4L_FAST_HEADER', m_s1.group(0))
+    if not m_s1_hdr:
+        raise ValueError(f"Could not parse S1 header in `getGemvS1SharedFastKernel` ({v1_hint4l_label})")
+    exp_s1 = m_s1_hdr.group(1).replace("\\n", "\n")
+
+    m_s2 = re.search(r"fn getStage2InlineSharedKernel\b.*?\n\}", hint4l_moe_zig_src, re.S)
+    if not m_s2 or '"hint4l_moe_gemv_stage2_wsum_inline_shared"' not in m_s2.group(0):
+        raise ValueError(f"Could not locate `fn getStage2InlineSharedKernel` in {v1_hint4l_label}")
+    m_s2_hdr = re.search(
+        r'0\s*=>\s*if \(slot != 0\).*?else\s*"(#define HINT4_MOE_MODE [^"]+)"\s*\+\+\s*LUT_HEADER',
+        m_s2.group(0),
+        re.S,
+    )
+    if not m_s2_hdr:
+        raise ValueError(f"Could not parse S2 slot-0 header in `getStage2InlineSharedKernel` ({v1_hint4l_label})")
+    exp_s2 = m_s2_hdr.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.hint4l_decode is None:
+            continue
+        exp = exp_s1 if r.hint4l_decode.kind == "s1_shared_fast" else exp_s2
+        if r.hint4l_decode.v1_defines != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hint4l_decode v1_defines mismatch vs {v1_hint4l_label}.\n"
+                f"  got:      {r.hint4l_decode.v1_defines!r}\n  expected: {exp!r}"
             )
 
 
@@ -6195,6 +6261,48 @@ def run_negative_self_tests(
         print(f"[self-test] PASS det5_fin DET_I32_MODE 5 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
     else:
         raise RuntimeError("FAIL: det5_fin DET_I32_MODE 5 mutant was NOT caught!")
+
+    # Negative test 1n (non-circular): mutate HINT4L decode S1 & S2 defines in src/hint4l/moe.zig and decode_1disp in epilogue.zig!
+    mut_h4_s1 = hint4l_zig_src.replace(
+        '"#define HINT4_MOE_MODE 15\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED_S1 1\\n#define FAST_ROWS_SG 2\\n"',
+        '"#define HINT4_MOE_MODE 16\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED_S1 1\\n#define FAST_ROWS_SG 2\\n"',
+        1,
+    )
+    assert mut_h4_s1 != hint4l_zig_src
+    try:
+        verify_hint4l_decode_rules_against_v1_text(mut_h4_s1, rows, "<mutated-h4-s1-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS hint4l_decode S1 MODE 15 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: hint4l_decode S1 MODE 15 mutant was NOT caught!")
+
+    mut_h4_s2 = hint4l_zig_src.replace(
+        '"#define HINT4_MOE_MODE 3\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED 2\\n" ++ LUT_HEADER',
+        '"#define HINT4_MOE_MODE 3\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED 1\\n" ++ LUT_HEADER',
+        1,
+    )
+    assert mut_h4_s2 != hint4l_zig_src
+    try:
+        verify_hint4l_decode_rules_against_v1_text(mut_h4_s2, rows, "<mutated-h4-s2-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS hint4l_decode S2 WITH_SHARED 2 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: hint4l_decode S2 WITH_SHARED 2 mutant was NOT caught!")
+
+    epi_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
+    gdn_chk_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
+    mut_d1d = epi_src.replace(
+        'SIGN_LUT_HEADER ++ "#define EPI_MODE 11\\n#define FUSE_AB 0\\n#define STATE_OUT 1\\n"',
+        'SIGN_LUT_HEADER ++ "#define EPI_MODE 11\\n#define FUSE_AB 0\\n#define STATE_OUT 2\\n"',
+        1,
+    )
+    assert mut_d1d != epi_src
+    try:
+        verify_gdn_rules_against_v1_texts(mut_d1d, gdn_chk_src, rows, "<mutated-epi-d1d>", "<gdn-chunk>")
+    except ValueError as exc:
+        print(f"[self-test] PASS gdn_decode_1disp STATE_OUT 1 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: gdn_decode_1disp STATE_OUT 1 mutant was NOT caught!")
 
     # Negative test 2c-det5 (pre-parse): mutate b3 on L154 build_table and M on L158 fin_det5_shared!
     bt_mut = list(det_lines)

@@ -2408,7 +2408,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 32, 512, 27 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 3, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16",
     },
     .{
         .record_line = 36,
@@ -5741,7 +5741,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 420, .short_cnt = 420, .count = 840, .n_dim = 1, .k_dim = 12288 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "gdn_decode_1disp_strided_tl1_bf16",
     },
     .{
         .record_line = 94,
@@ -10951,7 +10951,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 8, .k_dim = 12288 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "gdn_decode_1disp_strided_tl8_bf16",
     },
     .{
         .record_line = 204,
