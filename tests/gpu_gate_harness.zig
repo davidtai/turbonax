@@ -1,0 +1,1659 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shared Served-Dispatch GPU Gate Harness (Mutant Runner, Guarded Buffers, Speed Gate, & Branch-Tracked Inputs).
+//!
+//! Single-owner test infrastructure shared across TurboNAX v2 per-row GPU verification gates:
+//!   1. `GuardedTensor`: allocates `+ GUARD_ELEMS` tail elements filled with distinct V1/V2
+//!      (and secondary alt-V2) non-zero sentinels across all gate dtypes (`uint32`, `int32`,
+//!      `bfloat16`, `float32`, `int8`, `uint8`), verifies bit-exact prefixes, verifies every
+//!      unwritten logical slot stays at its active sentinel, and verifies every guard tail stays
+//!      untouched.
+//!   2. Core-math GPU mutant runner (`runGpuMutantSuite` — sole public runner entry):
+//!        - Rejects empty/no-op patches and requires exactly 1 match counting overlapping hits
+//!          (`indexOfPos(pos + 1)`).
+//!        - Rejects duplicate `MutantSiteClass` entries in a suite, duplicate output indices,
+//!          overlapping `killed_outputs` vs `unchanged_outputs`, and `OutputPair`s setting both
+//!          `written_mask` and `written_elems`.
+//!        - Runs TWO mandatory unmutated positive controls (primary V2 sentinel fill + alt V2
+//!          sentinel fill, closing single-sentinel blind spots and verifying determinism) checking
+//!          ALL outputs (written prefix/mask, unwritten logical slots, and guard tails) before
+//!          any mutant.
+//!        - Counts kills strictly on cells written by BOTH v1 (`!= V1_SENTINEL`) and the mutant
+//!          (`!= V2_SENTINEL`) where values differ; requires every listed `OutputKillReq` to meet
+//!          its own `min_kills` independently. A no-write / failed launch yields 0 kills and fails
+//!          with `error.MutantSurvived`.
+//!   3. `BranchTracker(Enum)` + shared router-logit (`bf16`/`f32`) and route-index (`u32`)
+//!      input generators & strict buffer auditors:
+//!        - Generators plant every required edge branch without background dilution.
+//!        - Auditors inspect the actual generated buffer (rank < nk for router boundary experts,
+//!          non-uniform row for top-K ties, hotness `c >= hot_thresh` for all hot-tile branches,
+//!          active `c > 0` for `cold_exact_thresh_m1`, planted pair `20`/`25` for count ties)
+//!          and `assertAllReached` fails closed at `0`.
+//!   4. `SpeedGateTracker` & `classifySpeedRatio`: refuses `NaN`, `+inf`, `-inf`, `<= 0` timings,
+//!      incomplete row counts, and any row `< 0.95x`; tracks `[0.95x, 0.98x)` warnings cleanly.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+
+pub const GUARD_ELEMS: usize = 256;
+
+pub const SENTINEL_U32_V1: u32 = 0x5A5A5A5A;
+pub const SENTINEL_U32_V2: u32 = 0xA5A5A5A5;
+pub const SENTINEL_U32_V2_ALT: u32 = 0x3C3C3C3C;
+
+pub const SENTINEL_I32_V1: i32 = @bitCast(SENTINEL_U32_V1);
+pub const SENTINEL_I32_V2: i32 = @bitCast(SENTINEL_U32_V2);
+pub const SENTINEL_I32_V2_ALT: i32 = @bitCast(SENTINEL_U32_V2_ALT);
+
+pub const SENTINEL_BF16_V1: u16 = 0x5A5A;
+pub const SENTINEL_BF16_V2: u16 = 0xA5A5;
+pub const SENTINEL_BF16_V2_ALT: u16 = 0x3C3C;
+
+// Distinct quiet-NaN bit patterns so any uninitialized float32 cell is unambiguous.
+pub const SENTINEL_F32_BITS_V1: u32 = 0x7FC15A5A;
+pub const SENTINEL_F32_BITS_V2: u32 = 0x7FC2A5A5;
+pub const SENTINEL_F32_BITS_V2_ALT: u32 = 0x7FC33C3C;
+
+pub const SENTINEL_U8_V1: u8 = 0x5A;
+pub const SENTINEL_U8_V2: u8 = 0xA5;
+pub const SENTINEL_U8_V2_ALT: u8 = 0x3C;
+
+pub const SENTINEL_I8_V1: i8 = @bitCast(SENTINEL_U8_V1);
+pub const SENTINEL_I8_V2: i8 = @bitCast(SENTINEL_U8_V2);
+pub const SENTINEL_I8_V2_ALT: i8 = @bitCast(SENTINEL_U8_V2_ALT);
+
+pub const ABBA_WARMUP: usize = 2;
+pub const ABBA_ROUNDS: usize = 3;
+pub const ABBA_ITERS_PER_ROUND: usize = 7;
+pub const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 calls/arm
+
+/// Canonical planted expert IDs used by `fillRouteInds` and verified by `auditRouteInds`.
+pub const PLANTED_EXP_HOT_EXACT: u32 = 11;
+pub const PLANTED_EXP_COLD_M1: u32 = 13;
+pub const PLANTED_EXP_TIE_A: u32 = 20;
+pub const PLANTED_EXP_TIE_B: u32 = 25;
+pub const PLANTED_EXP_FULL_TILE: u32 = 7;
+pub const PLANTED_EXP_PARTIAL_MULTI: u32 = 0;
+
+pub const SpeedClass = enum {
+    pass,
+    warn_under_098,
+    fail_under_095,
+};
+
+/// Computes `v1_us / v2_us`, returning `NaN` (which `classifySpeedRatio` fails closed on) if
+/// either timing is non-finite or `<= 0.0`.
+pub fn computeSpeedRatio(v1_us: f64, v2_us: f64) f64 {
+    if (!std.math.isFinite(v1_us) or !std.math.isFinite(v2_us) or v1_us <= 0.0 or v2_us <= 0.0) {
+        return std.math.nan(f64);
+    }
+    return v1_us / v2_us;
+}
+
+/// Fail-closed speed classification: `NaN`, `±inf`, and `< 0.95` all return `.fail_under_095`.
+pub fn classifySpeedRatio(ratio: f64) SpeedClass {
+    if (!std.math.isFinite(ratio)) return .fail_under_095;
+    if (!(ratio >= 0.95)) return .fail_under_095;
+    if (!(ratio >= 0.98)) return .warn_under_098;
+    return .pass;
+}
+
+pub fn speedClassTag(cls: SpeedClass) []const u8 {
+    return switch (cls) {
+        .pass => "PASS",
+        .warn_under_098 => "WARN(<0.98x)",
+        .fail_under_095 => "FAIL(<0.95x)",
+    };
+}
+
+/// Single-owner per-row speed gate aggregator: makes silent false PASS impossible when any row
+/// drops below `0.95x`, produces non-finite/`<= 0` timing, or is missing from the expected count.
+pub const SpeedGateTracker = struct {
+    rows_recorded: usize = 0,
+    failed_rows: usize = 0,
+    warn_rows: usize = 0,
+    total_w_v1: f64 = 0.0,
+    total_w_v2: f64 = 0.0,
+    total_w_sum: f64 = 0.0,
+
+    pub fn recordRow(
+        self: *SpeedGateTracker,
+        row_line: u32,
+        name: []const u8,
+        v2_id: []const u8,
+        v1_us: f64,
+        v2_us: f64,
+        weight: f64,
+    ) SpeedClass {
+        const ratio = computeSpeedRatio(v1_us, v2_us);
+        const cls = classifySpeedRatio(ratio);
+        self.rows_recorded += 1;
+        switch (cls) {
+            .fail_under_095 => self.failed_rows += 1,
+            .warn_under_098 => self.warn_rows += 1,
+            .pass => {},
+        }
+        if (std.math.isFinite(v1_us) and std.math.isFinite(v2_us) and std.math.isFinite(weight) and weight > 0.0) {
+            self.total_w_v1 += v1_us * weight;
+            self.total_w_v2 += v2_us * weight;
+            self.total_w_sum += weight;
+        }
+        std.debug.print(
+            "  [GATE-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+            .{ row_line, name, v2_id, weight, v1_us, v2_us, ratio, speedClassTag(cls) },
+        );
+        return cls;
+    }
+
+    /// Fails closed if `rows_recorded != expected_rows` or `failed_rows > 0`.
+    pub fn finish(self: *const SpeedGateTracker, expected_rows: usize, label: []const u8) !void {
+        const weighted_ratio = if (self.total_w_sum > 0.0)
+            computeSpeedRatio(self.total_w_v1 / self.total_w_sum, self.total_w_v2 / self.total_w_sum)
+        else
+            std.math.nan(f64);
+        const ok = (self.rows_recorded == expected_rows) and (self.failed_rows == 0);
+        std.debug.print(
+            "[GATE-SPEED-SUMMARY] {s} rows={d}/{d} failed_rows={d} warn_rows_under_098={d} weighted_ratio={d:.3}x {s}\n",
+            .{ label, self.rows_recorded, expected_rows, self.failed_rows, self.warn_rows, weighted_ratio, if (ok) "PASS" else "FAIL" },
+        );
+        if (self.rows_recorded != expected_rows) return error.IncompleteGateRowCount;
+        if (self.failed_rows > 0) return error.SpeedGateRegression;
+    }
+};
+
+pub fn medianUs(samples: []f64) f64 {
+    std.debug.assert(samples.len > 0);
+    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
+    const mid = samples.len / 2;
+    if (samples.len % 2 == 1) return samples[mid];
+    return 0.5 * (samples[mid - 1] + samples[mid]);
+}
+
+pub fn splitmix64(x: u64) u64 {
+    var z = x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+pub fn f32ToBf16Bits(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7FFFFFFF) > 0x7F800000) return 0x7FC0;
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded: u32 = bits +% 0x7FFF +% lsb;
+    return @intCast(rounded >> 16);
+}
+
+pub fn bf16BitsToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+pub fn fillDeterministicBf16(dst: []u16, seed: u64, scale: f32) void {
+    for (dst, 0..) |*slot, i| {
+        const r = splitmix64(seed +% @as(u64, @intCast(i)));
+        const u: f32 = @as(f32, @floatFromInt(r & 0xFFFF)) / 32768.0 - 1.0;
+        slot.* = f32ToBf16Bits(u * scale);
+    }
+}
+
+pub fn fillDeterministicF32(dst: []f32, seed: u64, scale: f32) void {
+    for (dst, 0..) |*slot, i| {
+        const r = splitmix64(seed +% @as(u64, @intCast(i)));
+        const u: f32 = @as(f32, @floatFromInt(r & 0xFFFF)) / 32768.0 - 1.0;
+        slot.* = u * scale;
+    }
+}
+
+// ============================================================================
+// 1. Guarded Buffers, Bitwise Comparisons, & Unwritten-Slot Verification
+// ============================================================================
+
+pub const SentinelKind = enum {
+    primary,
+    alt,
+};
+
+pub const GuardedTensor = struct {
+    raw: qs.Tensor,
+    view: qs.Tensor,
+    elems: usize,
+    dtype: qs.DType,
+    is_v2: bool,
+
+    pub fn resetSentinel(self: GuardedTensor) !void {
+        try self.resetSentinelWith(.primary);
+    }
+
+    pub fn resetSentinelWith(self: GuardedTensor, kind: SentinelKind) !void {
+        switch (self.dtype) {
+            .bfloat16 => @memset(self.raw.hostSlice(u16).?, if (!self.is_v2) SENTINEL_BF16_V1 else if (kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
+            .uint32 => @memset(self.raw.hostSlice(u32).?, if (!self.is_v2) SENTINEL_U32_V1 else if (kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2),
+            .int32 => @memset(self.raw.hostSlice(i32).?, if (!self.is_v2) SENTINEL_I32_V1 else if (kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2),
+            .float32 => @memset(self.raw.hostSlice(u32).?, if (!self.is_v2) SENTINEL_F32_BITS_V1 else if (kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2),
+            .int8 => @memset(self.raw.hostSlice(i8).?, if (!self.is_v2) SENTINEL_I8_V1 else if (kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2),
+            .uint8 => @memset(self.raw.hostSlice(u8).?, if (!self.is_v2) SENTINEL_U8_V1 else if (kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2),
+            else => return error.UnsupportedDType,
+        }
+    }
+};
+
+pub fn allocGuardedTensor(
+    arena: *qs.Arena,
+    logical_shape: []const i32,
+    dtype: qs.DType,
+    is_v2: bool,
+) !GuardedTensor {
+    var elems: usize = 1;
+    for (logical_shape) |d| {
+        if (d < 0) return error.InvalidShape;
+        elems *= @intCast(d);
+    }
+    const total = elems + GUARD_ELEMS;
+    const raw = try arena.allocTensor(&.{@intCast(total)}, dtype);
+    var view = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), logical_shape, dtype);
+    view.owner = raw.owner;
+    const gt: GuardedTensor = .{
+        .raw = raw,
+        .view = view,
+        .elems = elems,
+        .dtype = dtype,
+        .is_v2 = is_v2,
+    };
+    try gt.resetSentinel();
+    return gt;
+}
+
+fn checkGuardTailSlice(comptime T: type, full_raw: []const T, logical_elems: usize, sentinel: T) !void {
+    if (full_raw.len < logical_elems) return error.GuardTailCorrupted;
+    for (full_raw[logical_elems..]) |v| {
+        if (v != sentinel) return error.GuardTailCorrupted;
+    }
+}
+
+fn assertGuardTailUntouchedWith(gt: GuardedTensor, v2_kind: SentinelKind) !void {
+    switch (gt.dtype) {
+        .bfloat16 => try checkGuardTailSlice(u16, gt.raw.hostSlice(u16).?, gt.elems, if (!gt.is_v2) SENTINEL_BF16_V1 else if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
+        .uint32 => try checkGuardTailSlice(u32, gt.raw.hostSlice(u32).?, gt.elems, if (!gt.is_v2) SENTINEL_U32_V1 else if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2),
+        .int32 => try checkGuardTailSlice(i32, gt.raw.hostSlice(i32).?, gt.elems, if (!gt.is_v2) SENTINEL_I32_V1 else if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2),
+        .float32 => try checkGuardTailSlice(u32, gt.raw.hostSlice(u32).?, gt.elems, if (!gt.is_v2) SENTINEL_F32_BITS_V1 else if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2),
+        .int8 => try checkGuardTailSlice(i8, gt.raw.hostSlice(i8).?, gt.elems, if (!gt.is_v2) SENTINEL_I8_V1 else if (v2_kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2),
+        .uint8 => try checkGuardTailSlice(u8, gt.raw.hostSlice(u8).?, gt.elems, if (!gt.is_v2) SENTINEL_U8_V1 else if (v2_kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2),
+        else => return error.UnsupportedDType,
+    }
+}
+
+fn compareSlicesPrefixAndUnwritten(
+    comptime T: type,
+    v1_raw: []const T,
+    v2_raw: []const T,
+    logical_elems: usize,
+    written_elems: usize,
+    v1_sentinel: T,
+    v2_sentinel: T,
+    label: []const u8,
+) !usize {
+    if (written_elems > logical_elems) return error.InvalidWrittenLength;
+    if (v1_raw.len < logical_elems or v2_raw.len < logical_elems) return error.GuardTailCorrupted;
+    var mis: usize = 0;
+    for (0..written_elems) |idx| {
+        if (v1_raw[idx] != v2_raw[idx]) {
+            if (mis < 3) {
+                std.debug.print("  [MISMATCH {s}] idx={d} v1={any} v2={any}\n", .{ label, idx, v1_raw[idx], v2_raw[idx] });
+            }
+            mis += 1;
+        }
+    }
+    for (written_elems..logical_elems) |idx| {
+        if (v1_raw[idx] != v1_sentinel or v2_raw[idx] != v2_sentinel) {
+            std.debug.print(
+                "  [UNWRITTEN-SLOT {s}] idx={d} v1={any} (want {any}) v2={any} (want {any})\n",
+                .{ label, idx, v1_raw[idx], v1_sentinel, v2_raw[idx], v2_sentinel },
+            );
+            return error.UnwrittenLogicalSlotModified;
+        }
+    }
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, v2_raw, logical_elems, v2_sentinel);
+    return mis;
+}
+
+fn compareSlicesMaskedAndUnwritten(
+    comptime T: type,
+    v1_raw: []const T,
+    v2_raw: []const T,
+    logical_elems: usize,
+    written_mask: []const bool,
+    v1_sentinel: T,
+    v2_sentinel: T,
+    label: []const u8,
+) !usize {
+    if (written_mask.len != logical_elems) return error.InvalidWrittenMask;
+    if (v1_raw.len < logical_elems or v2_raw.len < logical_elems) return error.GuardTailCorrupted;
+    var mis: usize = 0;
+    for (0..logical_elems) |idx| {
+        if (written_mask[idx]) {
+            if (v1_raw[idx] != v2_raw[idx]) {
+                if (mis < 3) {
+                    std.debug.print("  [MISMATCH {s}] idx={d} v1={any} v2={any}\n", .{ label, idx, v1_raw[idx], v2_raw[idx] });
+                }
+                mis += 1;
+            }
+        } else {
+            if (v1_raw[idx] != v1_sentinel or v2_raw[idx] != v2_sentinel) {
+                std.debug.print(
+                    "  [UNWRITTEN-SLOT {s}] idx={d} v1={any} (want {any}) v2={any} (want {any})\n",
+                    .{ label, idx, v1_raw[idx], v1_sentinel, v2_raw[idx], v2_sentinel },
+                );
+                return error.UnwrittenLogicalSlotModified;
+            }
+        }
+    }
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, v2_raw, logical_elems, v2_sentinel);
+    return mis;
+}
+
+pub fn assertGuardedEqualAndUntouched(
+    a: GuardedTensor,
+    b: GuardedTensor,
+    label: []const u8,
+) !usize {
+    return assertPrefixAndUnwrittenSentinelsWith(a, b, a.elems, .primary, label);
+}
+
+fn assertPrefixAndUnwrittenSentinelsWith(
+    v1: GuardedTensor,
+    v2: GuardedTensor,
+    written_elems: usize,
+    v2_kind: SentinelKind,
+    label: []const u8,
+) !usize {
+    if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
+    if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
+    return switch (v1.dtype) {
+        .bfloat16 => compareSlicesPrefixAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_elems, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .uint32 => compareSlicesPrefixAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
+        .int32 => compareSlicesPrefixAndUnwritten(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_elems, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
+        .float32 => compareSlicesPrefixAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
+        .int8 => compareSlicesPrefixAndUnwritten(i8, v1.raw.hostSlice(i8).?, v2.raw.hostSlice(i8).?, v1.elems, written_elems, SENTINEL_I8_V1, if (v2_kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2, label),
+        .uint8 => compareSlicesPrefixAndUnwritten(u8, v1.raw.hostSlice(u8).?, v2.raw.hostSlice(u8).?, v1.elems, written_elems, SENTINEL_U8_V1, if (v2_kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2, label),
+        else => error.UnsupportedDType,
+    };
+}
+
+fn assertMaskedAndUnwrittenSentinelsWith(
+    v1: GuardedTensor,
+    v2: GuardedTensor,
+    written_mask: []const bool,
+    v2_kind: SentinelKind,
+    label: []const u8,
+) !usize {
+    if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
+    if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
+    return switch (v1.dtype) {
+        .bfloat16 => compareSlicesMaskedAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_mask, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .uint32 => compareSlicesMaskedAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
+        .int32 => compareSlicesMaskedAndUnwritten(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_mask, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
+        .float32 => compareSlicesMaskedAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
+        .int8 => compareSlicesMaskedAndUnwritten(i8, v1.raw.hostSlice(i8).?, v2.raw.hostSlice(i8).?, v1.elems, written_mask, SENTINEL_I8_V1, if (v2_kind == .alt) SENTINEL_I8_V2_ALT else SENTINEL_I8_V2, label),
+        .uint8 => compareSlicesMaskedAndUnwritten(u8, v1.raw.hostSlice(u8).?, v2.raw.hostSlice(u8).?, v1.elems, written_mask, SENTINEL_U8_V1, if (v2_kind == .alt) SENTINEL_U8_V2_ALT else SENTINEL_U8_V2, label),
+        else => error.UnsupportedDType,
+    };
+}
+
+// ============================================================================
+// 2. Core-Math GPU Mutant Runner (Strict count == 1, Dual-Fill Control, Non-Sentinel Kills)
+// ============================================================================
+
+/// Allowed core-math / control-flow mutation site classes (final-store-only needles are excluded).
+pub const MutantSiteClass = enum {
+    tie_break,
+    reduction,
+    rounding,
+    threshold,
+    bounds,
+    stride,
+    indexing,
+    quantization,
+    sign_or_scale,
+};
+
+pub const MutantPatch = struct {
+    name: []const u8,
+    site_class: MutantSiteClass,
+    needle: []const u8,
+    replacement: []const u8,
+};
+
+const StrictKillReport = struct {
+    strict_kills: usize = 0,
+    mut_written_cells: usize = 0,
+    v1_written_mut_dropped: usize = 0,
+};
+
+/// Counts ALL occurrences of `needle` in `haystack`, including overlapping matches
+/// (e.g. `"1u + 1u"` in `"x + 1u + 1u + 1u"` counts as 2, not 1).
+fn countOverlapping(haystack: []const u8, needle: []const u8) usize {
+    if (needle.len == 0 or needle.len > haystack.len) return 0;
+    var hits: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found| {
+        hits += 1;
+        pos = found + 1;
+    }
+    return hits;
+}
+
+/// Applies a single core-math mutation to `msl_source`, failing if `needle` is empty,
+/// identical to `replacement`, missing (`0` hits), or ambiguous (`> 1` overlapping hits).
+fn applyUniqueMutation(
+    allocator: std.mem.Allocator,
+    msl_source: []const u8,
+    patch: MutantPatch,
+) ![]u8 {
+    if (patch.needle.len == 0) return error.EmptyMutantNeedle;
+    if (std.mem.eql(u8, patch.needle, patch.replacement)) return error.MutantNoOpReplacement;
+    const hits = countOverlapping(msl_source, patch.needle);
+    if (hits == 0) {
+        std.debug.print("[MUTANT {s}] FAIL: needle not found in shader source\n", .{patch.name});
+        return error.MutantNeedleNotFound;
+    }
+    if (hits != 1) {
+        std.debug.print("[MUTANT {s}] FAIL: needle matched {d} times (overlapping; must be exactly 1)\n", .{ patch.name, hits });
+        return error.MutantNeedleAmbiguous;
+    }
+    const pos = std.mem.indexOf(u8, msl_source, patch.needle).?;
+    const out = try allocator.alloc(u8, msl_source.len - patch.needle.len + patch.replacement.len);
+    @memcpy(out[0..pos], msl_source[0..pos]);
+    @memcpy(out[pos .. pos + patch.replacement.len], patch.replacement);
+    @memcpy(out[pos + patch.replacement.len ..], msl_source[pos + patch.needle.len ..]);
+    return out;
+}
+
+fn compileMutatedV2Pso(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    fn_name_z: [:0]const u8,
+    msl_source: []const u8,
+    math_mode: qs.MathMode,
+    patch: MutantPatch,
+) !qs.Pipeline {
+    const mutated = try applyUniqueMutation(allocator, msl_source, patch);
+    defer allocator.free(mutated);
+    return ctx.pipelines.getOrCompile(ctx.dev, mutated, fn_name_z, math_mode);
+}
+
+/// Counts kills strictly on cells written by BOTH v1 (`va != v1_sentinel`) and the mutant
+/// (`vb != v2_sentinel`) where `va != vb`, while asserting guard tails are untouched.
+/// A silent no-write / failed launch leaves `vb == v2_sentinel` everywhere and yields `strict_kills == 0`.
+fn countStrictKillsSlice(
+    comptime T: type,
+    v1_raw: []const T,
+    mut_raw: []const T,
+    logical_elems: usize,
+    v1_sentinel: T,
+    v2_sentinel: T,
+) !StrictKillReport {
+    try checkGuardTailSlice(T, v1_raw, logical_elems, v1_sentinel);
+    try checkGuardTailSlice(T, mut_raw, logical_elems, v2_sentinel);
+    var rep: StrictKillReport = .{};
+    for (0..logical_elems) |i| {
+        const va = v1_raw[i];
+        const vb = mut_raw[i];
+        const v1_w = (va != v1_sentinel);
+        const mut_w = (vb != v2_sentinel);
+        if (mut_w) rep.mut_written_cells += 1;
+        if (v1_w and mut_w and va != vb) {
+            rep.strict_kills += 1;
+        } else if (v1_w and !mut_w) {
+            rep.v1_written_mut_dropped += 1;
+        }
+    }
+    return rep;
+}
+
+fn countStrictNonSentinelKills(v1_out: GuardedTensor, mut_out: GuardedTensor) !StrictKillReport {
+    if (v1_out.elems != mut_out.elems or v1_out.dtype != mut_out.dtype) return error.GuardedShapeMismatch;
+    if (v1_out.is_v2 or !mut_out.is_v2) return error.GuardedArmMismatch;
+    return switch (v1_out.dtype) {
+        .bfloat16 => countStrictKillsSlice(u16, v1_out.raw.hostSlice(u16).?, mut_out.raw.hostSlice(u16).?, v1_out.elems, SENTINEL_BF16_V1, SENTINEL_BF16_V2),
+        .uint32 => countStrictKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_U32_V1, SENTINEL_U32_V2),
+        .int32 => countStrictKillsSlice(i32, v1_out.raw.hostSlice(i32).?, mut_out.raw.hostSlice(i32).?, v1_out.elems, SENTINEL_I32_V1, SENTINEL_I32_V2),
+        .float32 => countStrictKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_F32_BITS_V1, SENTINEL_F32_BITS_V2),
+        .int8 => countStrictKillsSlice(i8, v1_out.raw.hostSlice(i8).?, mut_out.raw.hostSlice(i8).?, v1_out.elems, SENTINEL_I8_V1, SENTINEL_I8_V2),
+        .uint8 => countStrictKillsSlice(u8, v1_out.raw.hostSlice(u8).?, mut_out.raw.hostSlice(u8).?, v1_out.elems, SENTINEL_U8_V1, SENTINEL_U8_V2),
+        else => error.UnsupportedDType,
+    };
+}
+
+pub const OutputPair = struct {
+    name: []const u8,
+    v1: GuardedTensor,
+    v2: GuardedTensor,
+    /// When set, checks `0..written_elems` bit-exact and `written_elems..elems` still at sentinels.
+    /// Mutually exclusive with `written_mask`.
+    written_elems: ?usize = null,
+    /// When set, checks `written_mask[i] == true` bit-exact and `false` still at sentinels.
+    /// Mutually exclusive with `written_elems`.
+    written_mask: ?[]const bool = null,
+};
+
+fn validateOutputPair(out: OutputPair) !void {
+    if (out.written_mask != null and out.written_elems != null) {
+        return error.AmbiguousOutputWrittenSpec;
+    }
+}
+
+fn resetAllV2OutputsWith(outputs: []const OutputPair, kind: SentinelKind) !void {
+    for (outputs) |out| try out.v2.resetSentinelWith(kind);
+}
+
+fn verifyAllOutputsControlWith(outputs: []const OutputPair, v2_kind: SentinelKind, label: []const u8) !void {
+    if (outputs.len == 0) return error.EmptyOutputList;
+    for (outputs) |out| {
+        try validateOutputPair(out);
+        const mis = if (out.written_mask) |mask|
+            try assertMaskedAndUnwrittenSentinelsWith(out.v1, out.v2, mask, v2_kind, out.name)
+        else if (out.written_elems) |we|
+            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, we, v2_kind, out.name)
+        else
+            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, out.v1.elems, v2_kind, out.name);
+        if (mis != 0) {
+            std.debug.print("[POSITIVE-CTRL {s}] FAIL: output '{s}' had {d} mismatches\n", .{ label, out.name, mis });
+            return error.PositiveControlMismatch;
+        }
+    }
+}
+
+/// Public v1-vs-v2 exactness check across all outputs (written cells, unwritten logical slots,
+/// and guard tails). Fails closed on ambiguous `OutputPair` specs, mismatches, unwritten-slot
+/// writes, or guard-tail corruption.
+pub fn verifyAllOutputsExact(outputs: []const OutputPair, label: []const u8) !void {
+    try verifyAllOutputsControlWith(outputs, .primary, label);
+}
+
+pub const OutputKillReq = struct {
+    output_idx: usize,
+    /// Minimum strict non-sentinel kills required on this output (must be >= 1 unless
+    /// `allow_zero_when_group_killed` is true for multi-output aggregate checks).
+    min_kills: usize = 1,
+};
+
+pub const MutantExpectation = struct {
+    patch: MutantPatch,
+    /// Outputs that must be killed. Each entry's `min_kills` is enforced independently, AND
+    /// the aggregate sum across all entries must be `>= min_total_kills` (must be >= 1).
+    /// Duplicate `output_idx` entries or overlap with `unchanged_outputs` fail closed.
+    killed_outputs: []const OutputKillReq,
+    min_total_kills: usize = 1,
+    /// Output indices that must remain 0-mismatch bit-exact (and guard-untouched) under this mutant.
+    unchanged_outputs: []const usize = &.{},
+    /// Optional post-run exact check hook (e.g. verifying exact dropped tile slot & count delta).
+    extra_check: ?*const fn (outputs: []const OutputPair) anyerror!void = null,
+};
+
+fn validateMutantExpectation(outputs_len: usize, exp: MutantExpectation) !void {
+    if (exp.killed_outputs.len == 0 or exp.min_total_kills == 0) return error.InvalidMutantExpectation;
+    for (exp.killed_outputs, 0..) |req, i| {
+        if (req.output_idx >= outputs_len) return error.InvalidMutantExpectation;
+        for (exp.killed_outputs[0..i]) |prev| {
+            if (prev.output_idx == req.output_idx) return error.DuplicateOutputIndex;
+        }
+        for (exp.unchanged_outputs) |u_idx| {
+            if (u_idx == req.output_idx) return error.OverlappingOutputExpectations;
+        }
+    }
+    for (exp.unchanged_outputs, 0..) |u_idx, i| {
+        if (u_idx >= outputs_len) return error.InvalidMutantExpectation;
+        for (exp.unchanged_outputs[0..i]) |prev| {
+            if (prev == u_idx) return error.DuplicateOutputIndex;
+        }
+    }
+}
+
+fn validateMutantSuiteSpecs(outputs: []const OutputPair, cases: []const MutantExpectation) !void {
+    if (outputs.len == 0) return error.EmptyOutputList;
+    if (cases.len == 0) return error.EmptyMutantSuite;
+    for (outputs) |out| try validateOutputPair(out);
+
+    const num_classes = @typeInfo(MutantSiteClass).@"enum".field_names.len;
+    var class_seen: [num_classes]bool = @splat(false);
+    for (cases) |c| {
+        const ci = @intFromEnum(c.patch.site_class);
+        if (class_seen[ci]) return error.DuplicateMutantSiteClass;
+        class_seen[ci] = true;
+        try validateMutantExpectation(outputs.len, c);
+    }
+}
+
+/// Evaluates strict non-sentinel kills on every `killed_outputs` entry independently, 0-mismatch
+/// preservation on `unchanged_outputs`, untouched guard tails on EVERY output, and `extra_check`.
+fn evaluateMutantOutputs(
+    outputs: []const OutputPair,
+    exp: MutantExpectation,
+) !StrictKillReport {
+    for (outputs) |out| try validateOutputPair(out);
+    try validateMutantExpectation(outputs.len, exp);
+
+    var agg: StrictKillReport = .{};
+    for (exp.killed_outputs) |req| {
+        const rep = try countStrictNonSentinelKills(outputs[req.output_idx].v1, outputs[req.output_idx].v2);
+        agg.strict_kills += rep.strict_kills;
+        agg.mut_written_cells += rep.mut_written_cells;
+        agg.v1_written_mut_dropped += rep.v1_written_mut_dropped;
+        if (req.min_kills > 0 and (rep.mut_written_cells == 0 or rep.strict_kills < req.min_kills)) {
+            std.debug.print(
+                "[MUTANT {s} ({s})] FAIL on output '{s}': strict_kills={d} (need >= {d}), mut_written={d}, dropped={d}\n",
+                .{ exp.patch.name, @tagName(exp.patch.site_class), outputs[req.output_idx].name, rep.strict_kills, req.min_kills, rep.mut_written_cells, rep.v1_written_mut_dropped },
+            );
+            return error.MutantSurvived;
+        }
+    }
+    for (exp.unchanged_outputs) |idx| {
+        const out = outputs[idx];
+        const mis = if (out.written_mask) |mask|
+            try assertMaskedAndUnwrittenSentinelsWith(out.v1, out.v2, mask, .primary, out.name)
+        else if (out.written_elems) |we|
+            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, we, .primary, out.name)
+        else
+            try assertPrefixAndUnwrittenSentinelsWith(out.v1, out.v2, out.v1.elems, .primary, out.name);
+        if (mis != 0) {
+            std.debug.print("[MUTANT {s}] FAIL: expected unchanged output '{s}' had {d} mismatches\n", .{ exp.patch.name, out.name, mis });
+            return error.UnexpectedMutantSideEffect;
+        }
+    }
+    for (outputs) |out| {
+        try assertGuardTailUntouchedWith(out.v1, .primary);
+        try assertGuardTailUntouchedWith(out.v2, .primary);
+    }
+    if (agg.mut_written_cells == 0 or agg.strict_kills < exp.min_total_kills) {
+        std.debug.print(
+            "[MUTANT {s} ({s})] FAIL: total strict_kills={d} (need >= {d}), mut_written={d}, dropped={d}\n",
+            .{ exp.patch.name, @tagName(exp.patch.site_class), agg.strict_kills, exp.min_total_kills, agg.mut_written_cells, agg.v1_written_mut_dropped },
+        );
+        return error.MutantSurvived;
+    }
+    if (exp.extra_check) |check_fn| {
+        try check_fn(outputs);
+    }
+    return agg;
+}
+
+/// Sole public GPU mutant runner entry.
+/// Runs:
+///   1. Dual-sentinel unmutated positive controls (primary V2 sentinel fill + alt V2 sentinel fill)
+///      checking ALL outputs (written cells, unwritten logical slots, guard tails, and determinism).
+///   2. Every core-math mutant case (enforcing unique overlapping-aware needle, unique site classes,
+///      no duplicate/overlapping output indices, and strict non-sentinel kills).
+pub fn runGpuMutantSuite(
+    comptime UserCtx: type,
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    label: []const u8,
+    fn_name_z: [:0]const u8,
+    msl_source: []const u8,
+    math_mode: qs.MathMode,
+    outputs: []const OutputPair,
+    cases: []const MutantExpectation,
+    user_ctx: UserCtx,
+    dispatch_fn: *const fn (*qs.Context, qs.Pipeline, UserCtx) anyerror!void,
+) !void {
+    try validateMutantSuiteSpecs(outputs, cases);
+
+    // 1. Mandatory dual-fill all-output positive controls with the unmutated v2 PSO
+    //    (proves both sentinel independence and deterministic repeated execution).
+    const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, msl_source, fn_name_z, math_mode);
+    for ([_]SentinelKind{ .primary, .alt }) |skind| {
+        try resetAllV2OutputsWith(outputs, skind);
+        try dispatch_fn(ctx, ctrl_pso, user_ctx);
+        try verifyAllOutputsControlWith(outputs, skind, label);
+    }
+
+    // 2. Compiled core-math GPU mutants (unique needle, strict non-sentinel kills).
+    for (cases) |c| {
+        const mut_pso = try compileMutatedV2Pso(allocator, ctx, fn_name_z, msl_source, math_mode, c.patch);
+        try resetAllV2OutputsWith(outputs, .primary);
+        try dispatch_fn(ctx, mut_pso, user_ctx);
+        _ = try evaluateMutantOutputs(outputs, c);
+    }
+}
+
+// ============================================================================
+// 3. Branch-Coverage Tracker & Shared Input Generators / Buffer Auditors
+// ============================================================================
+
+pub fn BranchTracker(comptime E: type) type {
+    const field_names = @typeInfo(E).@"enum".field_names;
+    return struct {
+        const Self = @This();
+        pub const NUM_BRANCHES: usize = field_names.len;
+        counts: [NUM_BRANCHES]usize = @splat(0),
+
+        pub fn record(self: *Self, b: E) void {
+            self.counts[@intFromEnum(b)] += 1;
+        }
+
+        pub fn recordN(self: *Self, b: E, n: usize) void {
+            self.counts[@intFromEnum(b)] += n;
+        }
+
+        pub fn get(self: *const Self, b: E) usize {
+            return self.counts[@intFromEnum(b)];
+        }
+
+        pub fn merge(self: *Self, other: Self) void {
+            for (&self.counts, other.counts) |*dst, src| dst.* += src;
+        }
+
+        pub fn assertAllReached(self: *const Self, label: []const u8) !void {
+            var missing: usize = 0;
+            inline for (field_names, 0..) |fname, i| {
+                if (self.counts[i] == 0) {
+                    std.debug.print("[GATE-BRANCH] FAIL ({s}): branch '{s}' reached 0 times\n", .{ label, fname });
+                    missing += 1;
+                }
+            }
+            if (missing > 0) return error.UncoveredGateBranch;
+        }
+
+        pub fn assertRequiredReached(self: *const Self, label: []const u8, required: []const E) !void {
+            var missing: usize = 0;
+            for (required) |b| {
+                if (self.get(b) == 0) {
+                    std.debug.print("[GATE-BRANCH] FAIL ({s}): required branch '{s}' reached 0 times\n", .{ label, @tagName(b) });
+                    missing += 1;
+                }
+            }
+            if (missing > 0) return error.UncoveredGateBranch;
+        }
+    };
+}
+
+pub const RouterLogitBranch = enum {
+    normal_spread,
+    exact_tie_top_k,
+    extreme_negative_tie,
+    neg_inf_clamp_tail,
+    all_nan_clamp,
+    boundary_expert_zero,
+    boundary_expert_last,
+};
+
+pub const RouterFillMode = enum {
+    recorded_with_ties,
+    adversarial_all_edges,
+};
+
+/// Audits one decoded f32 router logit row using exact lowest-index-wins top-K selection so
+/// `boundary_expert_zero`/`boundary_expert_last` fire ONLY when expert 0 or NE-1 actually wins
+/// a finite rank `< nk`, and `exact_tie_top_k` fires ONLY on a non-uniform row with >= 4 tied maxes.
+fn auditRouterRowF32(
+    row: []const f32,
+    nk: usize,
+    tracker: *BranchTracker(RouterLogitBranch),
+) void {
+    const ne = row.len;
+    std.debug.assert(ne <= 256 and ne >= nk and nk >= 1);
+    var nan_cnt: usize = 0;
+    var neg_inf_cnt: usize = 0;
+    var fin_cnt: usize = 0;
+    var max_v: f32 = -std.math.inf(f32);
+    var min_v: f32 = std.math.inf(f32);
+    for (row) |v| {
+        if (std.math.isNan(v)) {
+            nan_cnt += 1;
+        } else if (std.math.isNegativeInf(v)) {
+            neg_inf_cnt += 1;
+        } else {
+            fin_cnt += 1;
+            if (v > max_v) max_v = v;
+            if (v < min_v) min_v = v;
+        }
+    }
+    if (nan_cnt == ne) {
+        tracker.record(.all_nan_clamp);
+        return;
+    }
+    if (neg_inf_cnt > 0 and fin_cnt < nk) {
+        tracker.record(.neg_inf_clamp_tail);
+    }
+    const is_extreme_neg_tie = (fin_cnt == ne and max_v == min_v and max_v <= -40.0);
+    if (is_extreme_neg_tie) {
+        tracker.record(.extreme_negative_tie);
+    }
+    const is_spread = (fin_cnt == ne and max_v > min_v + 1.0);
+    if (is_spread) {
+        tracker.record(.normal_spread);
+    }
+
+    if (fin_cnt > 0) {
+        // Non-uniform row with >= 4 experts tied at max_v -> genuine top-K tie-break exercise.
+        if (!is_extreme_neg_tie and max_v > min_v + 1.0) {
+            var tie_at_max: usize = 0;
+            for (row) |v| {
+                if (!std.math.isNan(v) and v == max_v) tie_at_max += 1;
+            }
+            if (tie_at_max >= 4) tracker.record(.exact_tie_top_k);
+        }
+
+        // Exact lowest-index-wins top-K selection (rank < nk) for finite candidates.
+        var used: [256]bool = @splat(false);
+        for (0..nk) |_| {
+            var best_v: f32 = -std.math.inf(f32);
+            var best_i: ?usize = null;
+            for (row, 0..) |v, e| {
+                if (used[e] or std.math.isNan(v) or std.math.isNegativeInf(v)) continue;
+                if (best_i == null or v > best_v) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+            if (best_i) |winner| {
+                used[winner] = true;
+                if (winner == 0) tracker.record(.boundary_expert_zero);
+                if (winner == ne - 1) tracker.record(.boundary_expert_last);
+            }
+        }
+    }
+}
+
+/// Audits a `bf16` router logits buffer (`[m_rows, ne]`) and records ONLY branches genuinely
+/// present in the buffer into `tracker`.
+pub fn auditRouterLogitsBf16(
+    logits: []const u16,
+    m_rows: usize,
+    ne: usize,
+    nk: usize,
+    tracker: *BranchTracker(RouterLogitBranch),
+) void {
+    std.debug.assert(logits.len >= m_rows * ne and ne <= 256 and ne >= nk and nk >= 1);
+    var row_f32: [256]f32 = undefined;
+    for (0..m_rows) |r| {
+        const row = logits[r * ne .. (r + 1) * ne];
+        for (row, 0..) |bits, e| row_f32[e] = bf16BitsToF32(bits);
+        auditRouterRowF32(row_f32[0..ne], nk, tracker);
+    }
+}
+
+/// Audits an `f32` router logits buffer (`[m_rows, ne]`) and records ONLY branches genuinely
+/// present in the buffer into `tracker`.
+pub fn auditRouterLogitsF32(
+    logits: []const f32,
+    m_rows: usize,
+    ne: usize,
+    nk: usize,
+    tracker: *BranchTracker(RouterLogitBranch),
+) void {
+    std.debug.assert(logits.len >= m_rows * ne and ne <= 256 and ne >= nk and nk >= 1);
+    for (0..m_rows) |r| {
+        auditRouterRowF32(logits[r * ne .. (r + 1) * ne], nk, tracker);
+    }
+}
+
+/// Fills `[m_rows, ne]` bf16 router logits and updates `tracker` by auditing the resulting buffer.
+pub fn fillRouterLogitsBf16(
+    dst: []u16,
+    m_rows: usize,
+    ne: usize,
+    nk: usize,
+    seed: u64,
+    mode: RouterFillMode,
+    tracker: *BranchTracker(RouterLogitBranch),
+) void {
+    std.debug.assert(dst.len >= m_rows * ne and ne >= 64 and ne <= 256 and nk >= 1);
+    fillDeterministicBf16(dst[0 .. m_rows * ne], seed, 4.0);
+    const tie_val = f32ToBf16Bits(9.5);
+    const sub_val = f32ToBf16Bits(4.25);
+    switch (mode) {
+        .recorded_with_ties => {
+            // Row 0: 4-way exact tie at 9.5 (> background max 4.0) across distinct lanes including
+            // expert 0 and expert NE-1 (both rank < 4 < NK), plus 4 sub-dominant experts at 4.25
+            // so per-step bf16 rounding diverges from f32 sum even at M = 1.
+            dst[0] = tie_val;
+            dst[17] = tie_val;
+            dst[49] = tie_val;
+            dst[ne - 1] = tie_val;
+            dst[3] = sub_val;
+            dst[21] = sub_val;
+            dst[88 % ne] = sub_val;
+            dst[140 % ne] = sub_val;
+        },
+        .adversarial_all_edges => {
+            // Row 0: all-equal -50.0 (extreme negative, 256-way tie -> lowest IDs 0..NK-1).
+            @memset(dst[0..ne], f32ToBf16Bits(-50.0));
+            // Row 1: (NE - 6) experts at -inf + 6 finite experts -> tail slots clamp to NE-1.
+            if (m_rows >= 2) {
+                const neg_inf_bf16: u16 = 0xFF80;
+                @memset(dst[ne .. 2 * ne], neg_inf_bf16);
+                dst[ne + 5] = f32ToBf16Bits(1.0);
+                dst[ne + 40] = f32ToBf16Bits(2.0);
+                dst[ne + 100 % ne] = f32ToBf16Bits(3.0);
+                dst[ne + 150 % ne] = f32ToBf16Bits(4.0);
+                dst[ne + 200 % ne] = f32ToBf16Bits(5.0);
+                dst[ne + (ne - 2)] = f32ToBf16Bits(6.0);
+            }
+            // Row 2: all NaN (0x7FC0) -> every slot clamps to NE-1.
+            if (m_rows >= 3) {
+                const qnan_bf16: u16 = 0x7FC0;
+                @memset(dst[2 * ne .. 3 * ne], qnan_bf16);
+            }
+            // Row 3: 4-way exact tie at 9.5 strictly above background max 4.0 (experts 0, 17, 49, NE-1
+            // all land in rank 0..3 < NK) plus sub-dominant 4.25.
+            if (m_rows >= 4) {
+                dst[3 * ne + 0] = tie_val;
+                dst[3 * ne + 17] = tie_val;
+                dst[3 * ne + 49] = tie_val;
+                dst[3 * ne + (ne - 1)] = tie_val;
+                dst[3 * ne + 3] = sub_val;
+                dst[3 * ne + 21] = sub_val;
+                dst[3 * ne + 88 % ne] = sub_val;
+                dst[3 * ne + 140 % ne] = sub_val;
+            }
+        },
+    }
+    auditRouterLogitsBf16(dst, m_rows, ne, nk, tracker);
+}
+
+/// Fills `[m_rows, ne]` f32 router logits and updates `tracker` by auditing the resulting buffer.
+pub fn fillRouterLogitsF32(
+    dst: []f32,
+    m_rows: usize,
+    ne: usize,
+    nk: usize,
+    seed: u64,
+    mode: RouterFillMode,
+    tracker: *BranchTracker(RouterLogitBranch),
+) void {
+    std.debug.assert(dst.len >= m_rows * ne and ne >= 64 and ne <= 256 and nk >= 1);
+    fillDeterministicF32(dst[0 .. m_rows * ne], seed, 4.0);
+    switch (mode) {
+        .recorded_with_ties => {
+            dst[0] = 9.5;
+            dst[17] = 9.5;
+            dst[49] = 9.5;
+            dst[ne - 1] = 9.5;
+            dst[3] = 4.25;
+            dst[21] = 4.25;
+            dst[88 % ne] = 4.25;
+            dst[140 % ne] = 4.25;
+        },
+        .adversarial_all_edges => {
+            @memset(dst[0..ne], -50.0);
+            if (m_rows >= 2) {
+                @memset(dst[ne .. 2 * ne], -std.math.inf(f32));
+                dst[ne + 5] = 1.0;
+                dst[ne + 40] = 2.0;
+                dst[ne + 100 % ne] = 3.0;
+                dst[ne + 150 % ne] = 4.0;
+                dst[ne + 200 % ne] = 5.0;
+                dst[ne + (ne - 2)] = 6.0;
+            }
+            if (m_rows >= 3) {
+                @memset(dst[2 * ne .. 3 * ne], std.math.nan(f32));
+            }
+            if (m_rows >= 4) {
+                dst[3 * ne + 0] = 9.5;
+                dst[3 * ne + 17] = 9.5;
+                dst[3 * ne + 49] = 9.5;
+                dst[3 * ne + (ne - 1)] = 9.5;
+                dst[3 * ne + 3] = 4.25;
+                dst[3 * ne + 21] = 4.25;
+                dst[3 * ne + 88 % ne] = 4.25;
+                dst[3 * ne + 140 % ne] = 4.25;
+            }
+        },
+    }
+    auditRouterLogitsF32(dst, m_rows, ne, nk, tracker);
+}
+
+pub const RouteIndsBranch = enum {
+    expert_zero_active,
+    expert_last_active,
+    expert_last_hot,
+    all_experts_active,
+    hot_exact_thresh,
+    cold_exact_thresh_m1,
+    count_tie_planted_pair,
+    hot_exact_tile_multiple,
+    hot_partial_multi_tile,
+    hot_three_plus_tiles,
+    oob_small_p,
+    oob_large_p,
+};
+
+pub const RouteIndsConfig = struct {
+    e_cnt: u32 = 256,
+    hot_thresh: u32 = 4,
+    tile_bm: u32 = 64,
+    seed: u64 = 0,
+};
+
+fn isReservedExpert(cand: u32, reserved: []const u32) bool {
+    for (reserved) |r| {
+        if (cand == r) return true;
+    }
+    return false;
+}
+
+fn nextUnreservedExpert(raw: u32, e_cnt: u32, reserved: []const u32) u32 {
+    var cand = raw % e_cnt;
+    var steps: u32 = 0;
+    while (isReservedExpert(cand, reserved) and steps < e_cnt) : (steps += 1) {
+        cand = (cand + 1) % e_cnt;
+    }
+    return cand;
+}
+
+/// Audits a `u32` routing expert-index buffer against `cfg` and records ONLY branches genuinely
+/// present in the buffer into `tracker`:
+/// - All hot-tile branches strictly require `c >= cfg.hot_thresh` (cold experts never count).
+/// - `cold_exact_thresh_m1` strictly requires active `c > 0 and c == cfg.hot_thresh - 1`.
+/// - `count_tie_planted_pair` checks the planted pair (`PLANTED_EXP_TIE_A`, `PLANTED_EXP_TIE_B`)
+///   specifically (never satisfied by accidental random collisions).
+pub fn auditRouteInds(
+    inds: []const u32,
+    cfg: RouteIndsConfig,
+    tracker: *BranchTracker(RouteIndsBranch),
+) void {
+    std.debug.assert(cfg.e_cnt >= 32 and cfg.e_cnt <= 256 and cfg.tile_bm >= 1 and cfg.hot_thresh >= 1);
+    var hist: [256]u32 = @splat(0);
+    var oob_cnt: usize = 0;
+    for (inds) |ex| {
+        if (ex < cfg.e_cnt) {
+            hist[ex] += 1;
+        } else {
+            oob_cnt += 1;
+        }
+    }
+    if (hist[0] > 0) tracker.record(.expert_zero_active);
+    if (hist[cfg.e_cnt - 1] > 0) tracker.record(.expert_last_active);
+    if (hist[cfg.e_cnt - 1] >= cfg.hot_thresh) tracker.record(.expert_last_hot);
+
+    var active: u32 = 0;
+    var has_hot_exact = false;
+    var has_cold_m1 = false;
+    var has_hot_exact_mult = false;
+    var has_hot_partial_multi = false;
+    var has_hot_three_plus = false;
+    for (0..cfg.e_cnt) |e| {
+        const c = hist[e];
+        if (c > 0) active += 1;
+        if (c == cfg.hot_thresh) has_hot_exact = true;
+        if (cfg.hot_thresh >= 2 and c > 0 and c == cfg.hot_thresh - 1) has_cold_m1 = true;
+        if (c >= cfg.hot_thresh) {
+            const n_tiles = (c + cfg.tile_bm - 1) / cfg.tile_bm;
+            if ((c % cfg.tile_bm) == 0) has_hot_exact_mult = true;
+            if (n_tiles >= 2 and (c % cfg.tile_bm) != 0) has_hot_partial_multi = true;
+            if (n_tiles >= 3) has_hot_three_plus = true;
+        }
+    }
+    if (active == cfg.e_cnt) tracker.record(.all_experts_active);
+    if (has_hot_exact) tracker.record(.hot_exact_thresh);
+    if (has_cold_m1) tracker.record(.cold_exact_thresh_m1);
+    if (has_hot_exact_mult) tracker.record(.hot_exact_tile_multiple);
+    if (has_hot_partial_multi) tracker.record(.hot_partial_multi_tile);
+    if (has_hot_three_plus) tracker.record(.hot_three_plus_tiles);
+
+    if (hist[PLANTED_EXP_TIE_A] >= 2 and hist[PLANTED_EXP_TIE_A] == hist[PLANTED_EXP_TIE_B]) {
+        tracker.record(.count_tie_planted_pair);
+    }
+
+    if (oob_cnt > 0) {
+        if (inds.len < cfg.e_cnt) {
+            tracker.record(.oob_small_p);
+        } else {
+            tracker.record(.oob_large_p);
+        }
+    }
+}
+
+/// Fills a `u32` routing expert-index buffer across the full `0..e_cnt-1` range (never truncating
+/// with `r % 251`), keeping planted boundary experts (`hot_thresh`, `hot_thresh - 1`, planted tie
+/// pair `20`/`25`, hot exact-multiple / partial-multi / 3+-tile experts, expert `0` and `e_cnt - 1`,
+/// and OOB IDs) strictly undiluted by the background fill, then audits the resulting buffer into
+/// `tracker`.
+pub fn fillRouteInds(
+    dst: []u32,
+    cfg: RouteIndsConfig,
+    tracker: *BranchTracker(RouteIndsBranch),
+) void {
+    const p = dst.len;
+    const e_cnt = cfg.e_cnt;
+    const last_e = e_cnt - 1;
+    std.debug.assert(e_cnt >= 32 and e_cnt <= 256 and cfg.tile_bm >= 1 and cfg.hot_thresh >= 1 and p >= 1);
+
+    if (p == 1) {
+        dst[0] = last_e;
+        auditRouteInds(dst, cfg, tracker);
+        return;
+    }
+    if (p == 2) {
+        dst[0] = last_e;
+        dst[1] = e_cnt;
+        auditRouteInds(dst, cfg, tracker);
+        return;
+    }
+
+    // Target counts for hot-tile experts, guaranteed >= cfg.hot_thresh for ANY (hot_thresh, tile_bm).
+    const full_tile_c: u32 = ((@max(cfg.hot_thresh, cfg.tile_bm) + cfg.tile_bm - 1) / cfg.tile_bm) * cfg.tile_bm;
+    const partial_multi_c: u32 = @max(full_tile_c, cfg.tile_bm) + 1; // >= hot_thresh, >= 2 tiles, partial tail
+    const three_tile_c: u32 = @max(2 * cfg.tile_bm + 7, full_tile_c + cfg.tile_bm + 7); // >= hot_thresh, >= 3 tiles
+
+    const reserved = [_]u32{
+        PLANTED_EXP_PARTIAL_MULTI,
+        PLANTED_EXP_FULL_TILE,
+        PLANTED_EXP_HOT_EXACT,
+        PLANTED_EXP_COLD_M1,
+        PLANTED_EXP_TIE_A,
+        PLANTED_EXP_TIE_B,
+        last_e,
+    };
+
+    const min_for_full_large: usize = @as(usize, e_cnt) +
+        @as(usize, cfg.hot_thresh) + @as(usize, cfg.hot_thresh - 1) +
+        @as(usize, full_tile_c) + @as(usize, partial_multi_c) + @as(usize, three_tile_c) + 16;
+
+    if (p >= min_for_full_large) {
+        // Large P: EVERY expert 0..E-1 active, PLUS exact undiluted hot_thresh, hot_thresh-1,
+        // hot exact-tile-multiple, hot partial-multi-tile, hot 3+-tile (on expert E-1), planted
+        // count tie (20 & 25), and 2 OOB IDs.
+        for (0..e_cnt) |e| dst[e] = @intCast(e);
+        var pos: usize = e_cnt;
+
+        for (0..three_tile_c - 1) |_| {
+            dst[pos] = last_e;
+            pos += 1;
+        }
+        for (0..full_tile_c - 1) |_| {
+            dst[pos] = PLANTED_EXP_FULL_TILE;
+            pos += 1;
+        }
+        for (0..partial_multi_c - 1) |_| {
+            dst[pos] = PLANTED_EXP_PARTIAL_MULTI;
+            pos += 1;
+        }
+        for (0..cfg.hot_thresh - 1) |_| {
+            dst[pos] = PLANTED_EXP_HOT_EXACT;
+            pos += 1;
+        }
+        if (cfg.hot_thresh >= 2) {
+            for (0..cfg.hot_thresh - 2) |_| {
+                dst[pos] = PLANTED_EXP_COLD_M1;
+                pos += 1;
+            }
+        }
+        // Planted count tie: experts 20 and 25 both get count = 6 (add 5 each).
+        for (0..5) |_| {
+            dst[pos] = PLANTED_EXP_TIE_B;
+            pos += 1;
+        }
+        for (0..5) |_| {
+            dst[pos] = PLANTED_EXP_TIE_A;
+            pos += 1;
+        }
+        while (pos + 2 < p) : (pos += 1) {
+            const raw: u32 = @truncate(splitmix64(cfg.seed ^ (@as(u64, p) * 131 +% @as(u64, pos))));
+            dst[pos] = nextUnreservedExpert(raw, e_cnt, &reserved);
+        }
+        dst[p - 2] = 9999;
+        dst[p - 1] = e_cnt;
+    } else if (p >= 512) {
+        // Medium-large P (512..min_for_full_large-1): all E experts active + hot boundary + OOB IDs.
+        for (0..e_cnt) |e| dst[e] = @intCast(e);
+        var pos: usize = e_cnt;
+        const add_e_last: usize = @min(@as(usize, full_tile_c - 1), (p - 2 - pos) / 3);
+        for (0..add_e_last) |_| {
+            dst[pos] = last_e;
+            pos += 1;
+        }
+        if (pos + full_tile_c - 1 + 2 <= p) {
+            for (0..full_tile_c - 1) |_| {
+                dst[pos] = PLANTED_EXP_FULL_TILE;
+                pos += 1;
+            }
+        }
+        if (pos + partial_multi_c - 1 + 2 <= p) {
+            for (0..partial_multi_c - 1) |_| {
+                dst[pos] = PLANTED_EXP_PARTIAL_MULTI;
+                pos += 1;
+            }
+        }
+        if (pos + cfg.hot_thresh - 1 + 2 <= p) {
+            for (0..cfg.hot_thresh - 1) |_| {
+                dst[pos] = PLANTED_EXP_HOT_EXACT;
+                pos += 1;
+            }
+        }
+        if (cfg.hot_thresh >= 2 and pos + cfg.hot_thresh - 2 + 2 <= p) {
+            for (0..cfg.hot_thresh - 2) |_| {
+                dst[pos] = PLANTED_EXP_COLD_M1;
+                pos += 1;
+            }
+        }
+        if (pos + 10 + 2 <= p) {
+            for (0..5) |_| {
+                dst[pos] = PLANTED_EXP_TIE_B;
+                pos += 1;
+            }
+            for (0..5) |_| {
+                dst[pos] = PLANTED_EXP_TIE_A;
+                pos += 1;
+            }
+        }
+        while (pos + 2 < p) : (pos += 1) {
+            const raw: u32 = @truncate(splitmix64(cfg.seed ^ (@as(u64, p) * 131 +% @as(u64, pos))));
+            dst[pos] = nextUnreservedExpert(raw, e_cnt, &reserved);
+        }
+        dst[p - 2] = 9999;
+        dst[p - 1] = e_cnt;
+    } else if (p >= 256) {
+        // Recorded P=256..511: exact planted boundary experts so every mutant is deterministically killed!
+        // Background fills unreserved experts capped strictly below `hot_thresh` so `PLANTED_EXP_HOT_EXACT`
+        // (expert 11, c == hot_thresh) is deterministically the sole smallest hot expert.
+        var pos: usize = 0;
+        const e_last_c: usize = @min(@as(usize, partial_multi_c), p / 3);
+        for (0..e_last_c) |_| {
+            dst[pos] = last_e;
+            pos += 1;
+        }
+        if (pos + cfg.hot_thresh + 2 <= p) {
+            for (0..cfg.hot_thresh) |_| {
+                dst[pos] = PLANTED_EXP_HOT_EXACT;
+                pos += 1;
+            }
+        }
+        if (cfg.hot_thresh >= 2 and pos + cfg.hot_thresh - 1 + 2 <= p) {
+            for (0..cfg.hot_thresh - 1) |_| {
+                dst[pos] = PLANTED_EXP_COLD_M1;
+                pos += 1;
+            }
+        }
+        if (pos + 12 + 2 <= p) {
+            for (0..6) |_| {
+                dst[pos] = PLANTED_EXP_TIE_B;
+                pos += 1;
+            }
+            for (0..6) |_| {
+                dst[pos] = PLANTED_EXP_TIE_A;
+                pos += 1;
+            }
+        }
+        if (pos + 1 + 2 <= p) {
+            dst[pos] = PLANTED_EXP_PARTIAL_MULTI;
+            pos += 1;
+        }
+        var bg_hist: [256]u32 = @splat(0);
+        const bg_cap: u32 = if (cfg.hot_thresh >= 2) cfg.hot_thresh - 1 else 1;
+        while (pos + 2 < p) : (pos += 1) {
+            const raw: u32 = @truncate(splitmix64(cfg.seed ^ (@as(u64, p) * 97 +% @as(u64, pos))));
+            var cand = nextUnreservedExpert(raw, e_cnt, &reserved);
+            var tries: u32 = 0;
+            while ((isReservedExpert(cand, &reserved) or bg_hist[cand] >= bg_cap) and tries < e_cnt) : (tries += 1) {
+                cand = (cand + 1) % e_cnt;
+            }
+            bg_hist[cand] += 1;
+            dst[pos] = cand;
+        }
+        dst[p - 2] = 9999;
+        dst[p - 1] = e_cnt;
+    } else {
+        // Small P (< 256): full 0..E-1 range, expert 0 and E-1 active, hot/cold threshold when
+        // P fits, planted count tie (20 & 25), and 2 OOB IDs.
+        for (dst, 0..) |*slot, i| {
+            const raw: u32 = @truncate(splitmix64(cfg.seed ^ (@as(u64, p) * 101 +% @as(u64, i))));
+            slot.* = nextUnreservedExpert(raw, e_cnt, &reserved);
+        }
+        if (p >= 20) {
+            var pos: usize = 0;
+            const hot_c: usize = @min(@as(usize, cfg.hot_thresh + 1), p / 4);
+            for (0..hot_c) |_| {
+                dst[pos] = last_e;
+                pos += 1;
+            }
+            if (pos + cfg.hot_thresh + 2 <= p) {
+                for (0..cfg.hot_thresh) |_| {
+                    dst[pos] = PLANTED_EXP_HOT_EXACT;
+                    pos += 1;
+                }
+            }
+            if (cfg.hot_thresh >= 2 and pos + cfg.hot_thresh - 1 + 2 <= p) {
+                for (0..cfg.hot_thresh - 1) |_| {
+                    dst[pos] = PLANTED_EXP_COLD_M1;
+                    pos += 1;
+                }
+            }
+            if (pos + 5 + 2 <= p) {
+                dst[pos] = PLANTED_EXP_TIE_B;
+                dst[pos + 1] = PLANTED_EXP_TIE_B;
+                dst[pos + 2] = PLANTED_EXP_TIE_A;
+                dst[pos + 3] = PLANTED_EXP_TIE_A;
+                dst[pos + 4] = PLANTED_EXP_PARTIAL_MULTI;
+            }
+            dst[p - 2] = 9999;
+            dst[p - 1] = e_cnt;
+        } else {
+            // 3 <= p < 20: still plant expert 0, expert E-1, and an OOB ID.
+            dst[0] = 0;
+            dst[1] = last_e;
+            dst[p - 1] = e_cnt;
+        }
+    }
+
+    auditRouteInds(dst, cfg, tracker);
+}
+
+// ============================================================================
+// 4. Host Unit Tests (Negative & Positive Proofs for Every Failure Mode)
+// ============================================================================
+
+fn makeHostGuardedU32(buf: []u32, logical_elems: usize, is_v2: bool) GuardedTensor {
+    const raw = qs.Tensor.initContiguous(null, 0, @ptrCast(buf.ptr), &.{@intCast(buf.len)}, .uint32) catch unreachable;
+    const view = qs.Tensor.initContiguous(null, 0, @ptrCast(buf.ptr), &.{@intCast(logical_elems)}, .uint32) catch unreachable;
+    return .{
+        .raw = raw,
+        .view = view,
+        .elems = logical_elems,
+        .dtype = .uint32,
+        .is_v2 = is_v2,
+    };
+}
+
+test "host: applyUniqueMutation enforces overlapping count == 1 and rejects empty or no-op patches" {
+    const allocator = std.testing.allocator;
+    const src = "const uint a = x + 1u + 1u + 1u;\nconst uint c = z * 2u;\n";
+
+    // Unique match succeeds cleanly.
+    const ok = try applyUniqueMutation(allocator, src, .{
+        .name = "unique_mul",
+        .site_class = .stride,
+        .needle = "z * 2u",
+        .replacement = "z * 4u",
+    });
+    defer allocator.free(ok);
+    try std.testing.expect(std.mem.indexOf(u8, ok, "z * 4u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok, "z * 2u") == null);
+
+    // 0 hits fails with MutantNeedleNotFound.
+    try std.testing.expectError(error.MutantNeedleNotFound, applyUniqueMutation(allocator, src, .{
+        .name = "missing",
+        .site_class = .bounds,
+        .needle = "does_not_exist",
+        .replacement = "x",
+    }));
+
+    // 2 disjoint hits fails with MutantNeedleAmbiguous.
+    try std.testing.expectError(error.MutantNeedleAmbiguous, applyUniqueMutation(allocator, src, .{
+        .name = "two_hits",
+        .site_class = .indexing,
+        .needle = "const uint ",
+        .replacement = "uint ",
+    }));
+
+    // Overlapping needle hits (`"1u + 1u"` occurs twice overlapping in `"1u + 1u + 1u"`) MUST fail!
+    try std.testing.expectEqual(@as(usize, 2), countOverlapping("x + 1u + 1u + 1u", "1u + 1u"));
+    try std.testing.expectError(error.MutantNeedleAmbiguous, applyUniqueMutation(allocator, src, .{
+        .name = "overlapping",
+        .site_class = .reduction,
+        .needle = "1u + 1u",
+        .replacement = "2u + 2u",
+    }));
+
+    // Empty needle fails.
+    try std.testing.expectError(error.EmptyMutantNeedle, applyUniqueMutation(allocator, src, .{
+        .name = "empty",
+        .site_class = .rounding,
+        .needle = "",
+        .replacement = "x",
+    }));
+
+    // Identical replacement fails.
+    try std.testing.expectError(error.MutantNoOpReplacement, applyUniqueMutation(allocator, src, .{
+        .name = "noop",
+        .site_class = .tie_break,
+        .needle = "z * 2u",
+        .replacement = "z * 2u",
+    }));
+}
+
+test "host: evaluateMutantOutputs and control checks refuse MutantSurvived, mismatches, guards, duplicates, and ambiguous specs" {
+    var v1_a = [_]u32{ 10, 20, 30, 40, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var v2_a = [_]u32{ 10, 20, 30, 40, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+    var v1_b = [_]u32{ 1, 2, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var v2_b = [_]u32{ 1, 2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+
+    const g1a = makeHostGuardedU32(&v1_a, 4, false);
+    const g2a = makeHostGuardedU32(&v2_a, 4, true);
+    const g1b = makeHostGuardedU32(&v1_b, 4, false);
+    const g2b = makeHostGuardedU32(&v2_b, 4, true);
+
+    const outs = [_]OutputPair{
+        .{ .name = "a", .v1 = g1a, .v2 = g2a },
+        .{ .name = "b", .v1 = g1b, .v2 = g2b, .written_elems = 2 },
+    };
+
+    // 1. Positive control passes when exact, fails on mismatch, fails on guard write, fails on alt sentinel mismatch.
+    try verifyAllOutputsExact(&outs, "ctrl_ok");
+    v2_a[1] = 999;
+    try std.testing.expectError(error.PositiveControlMismatch, verifyAllOutputsExact(&outs, "ctrl_bad"));
+    v2_a[1] = 20;
+    v2_a[5] = 777; // guard tail write
+    try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsExact(&outs, "ctrl_guard"));
+    v2_a[5] = SENTINEL_U32_V2;
+    // Alt sentinel control catches guard tail left at primary sentinel (outs[0]) AND unwritten
+    // logical slot left at primary sentinel (outs[1]).
+    try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsControlWith(outs[0..1], .alt, "ctrl_alt_guard"));
+    try std.testing.expectError(error.UnwrittenLogicalSlotModified, verifyAllOutputsControlWith(outs[1..2], .alt, "ctrl_alt_unwritten"));
+
+    // 2. Ambiguous OutputPair setting BOTH written_mask and written_elems fails closed.
+    const mask = [_]bool{ true, true, false, false };
+    const ambig_outs = [_]OutputPair{
+        .{ .name = "ambig", .v1 = g1b, .v2 = g2b, .written_elems = 2, .written_mask = &mask },
+    };
+    try std.testing.expectError(error.AmbiguousOutputWrittenSpec, verifyAllOutputsExact(&ambig_outs, "ambig"));
+
+    // 3. MutantSurvived: no-write launch (all V2 sentinel) MUST fail.
+    @memset(v2_a[0..4], SENTINEL_U32_V2);
+    const dummy_patch: MutantPatch = .{ .name = "m", .site_class = .bounds, .needle = "a", .replacement = "b" };
+    try std.testing.expectError(error.MutantSurvived, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    }));
+
+    // 4. MutantSurvived: mutant that writes V2 sentinel on slot 0 and matches v1 elsewhere -> 0 kills!
+    v2_a[0] = SENTINEL_U32_V2;
+    v2_a[1] = 20;
+    v2_a[2] = 30;
+    v2_a[3] = 40;
+    try std.testing.expectError(error.MutantSurvived, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    }));
+
+    // 5. Independent per-output kill enforcement: killing output 0 alone MUST fail when both 0 and 1 require >= 1!
+    v2_a[0] = 99;
+    try std.testing.expectError(error.MutantSurvived, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{
+            .{ .output_idx = 0, .min_kills = 1 },
+            .{ .output_idx = 1, .min_kills = 1 },
+        },
+    }));
+
+    // 6. Duplicate killed_outputs indices, overlap with unchanged_outputs, and duplicate site classes fail closed.
+    try std.testing.expectError(error.DuplicateOutputIndex, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{
+            .{ .output_idx = 0, .min_kills = 1 },
+            .{ .output_idx = 0, .min_kills = 1 },
+        },
+        .min_total_kills = 2,
+    }));
+    try std.testing.expectError(error.OverlappingOutputExpectations, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+        .unchanged_outputs = &.{0},
+    }));
+    const dup_class_cases = [_]MutantExpectation{
+        .{ .patch = dummy_patch, .killed_outputs = &.{.{ .output_idx = 0 }} },
+        .{ .patch = .{ .name = "m2", .site_class = .bounds, .needle = "c", .replacement = "d" }, .killed_outputs = &.{.{ .output_idx = 0 }} },
+    };
+    try std.testing.expectError(error.DuplicateMutantSiteClass, validateMutantSuiteSpecs(&outs, &dup_class_cases));
+
+    // 7. Guard-tail corruption during mutant evaluation fails closed even when kills > 0.
+    v2_b[5] = 1234;
+    try std.testing.expectError(error.GuardTailCorrupted, evaluateMutantOutputs(&outs, .{
+        .patch = dummy_patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+    }));
+    v2_b[5] = SENTINEL_U32_V2;
+}
+
+test "host: prefix and masked unwritten-slot checks catch unwritten writes and guard corruption" {
+    var v1: [4 + 4]u32 = .{ 1, 2, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var v2: [4 + 4]u32 = .{ 1, 2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+
+    try std.testing.expectEqual(@as(usize, 0), try compareSlicesPrefixAndUnwritten(u32, &v1, &v2, 4, 2, SENTINEL_U32_V1, SENTINEL_U32_V2, "clean"));
+
+    v2[2] = 0;
+    try std.testing.expectError(
+        error.UnwrittenLogicalSlotModified,
+        compareSlicesPrefixAndUnwritten(u32, &v1, &v2, 4, 2, SENTINEL_U32_V1, SENTINEL_U32_V2, "dirty_unwritten"),
+    );
+    v2[2] = SENTINEL_U32_V2;
+
+    const mask = [_]bool{ true, false, true, false };
+    var mv1: [4 + 2]u32 = .{ 5, SENTINEL_U32_V1, 9, SENTINEL_U32_V1, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var mv2: [4 + 2]u32 = .{ 5, SENTINEL_U32_V2, 9, SENTINEL_U32_V2, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+    try std.testing.expectEqual(@as(usize, 0), try compareSlicesMaskedAndUnwritten(u32, &mv1, &mv2, 4, &mask, SENTINEL_U32_V1, SENTINEL_U32_V2, "masked_clean"));
+
+    mv2[3] = 42;
+    try std.testing.expectError(
+        error.UnwrittenLogicalSlotModified,
+        compareSlicesMaskedAndUnwritten(u32, &mv1, &mv2, 4, &mask, SENTINEL_U32_V1, SENTINEL_U32_V2, "masked_dirty"),
+    );
+    mv2[3] = SENTINEL_U32_V2;
+    mv1[5] = 0;
+    try std.testing.expectError(
+        error.GuardTailCorrupted,
+        compareSlicesMaskedAndUnwritten(u32, &mv1, &mv2, 4, &mask, SENTINEL_U32_V1, SENTINEL_U32_V2, "masked_guard"),
+    );
+}
+
+test "host: strict buffer auditors refuse missing branches and generators reach all branches cleanly in Debug" {
+    // 1. Router auditor negative tests: all-equal -50 row must NOT fire boundary_expert_last
+    //    (rank 255 >= 8) or exact_tie_top_k (uniform row), so assertAllReached fails!
+    var neg_r: BranchTracker(RouterLogitBranch) = .{};
+    var uniform_row: [256]f32 = @splat(-50.0);
+    auditRouterLogitsF32(&uniform_row, 1, 256, 8, &neg_r);
+    try std.testing.expectEqual(@as(usize, 1), neg_r.get(.extreme_negative_tie));
+    try std.testing.expectEqual(@as(usize, 1), neg_r.get(.boundary_expert_zero));
+    try std.testing.expectEqual(@as(usize, 0), neg_r.get(.boundary_expert_last));
+    try std.testing.expectEqual(@as(usize, 0), neg_r.get(.exact_tie_top_k));
+    try std.testing.expectError(error.UncoveredGateBranch, neg_r.assertAllReached("neg_router_uniform"));
+
+    // 2. Route auditor negative tests:
+    //    (a) Cold-only experts at c=32/33 with hot_thresh=64 must NOT fire hot-tile branches!
+    //    (b) Random count collision on experts 1 & 2 (not planted 20 & 25) must NOT fire count_tie_planted_pair!
+    //    (c) Inactive expert (c=0) with hot_thresh=1 must NOT fire cold_exact_thresh_m1!
+    var neg_i: BranchTracker(RouteIndsBranch) = .{};
+    var cold_only: [32 + 33 + 6]u32 = undefined;
+    for (0..32) |k| cold_only[k] = 7;
+    for (32..65) |k| cold_only[k] = 0;
+    for (65..68) |k| cold_only[k] = 1;
+    for (68..71) |k| cold_only[k] = 2;
+    auditRouteInds(&cold_only, .{ .e_cnt = 256, .hot_thresh = 64, .tile_bm = 32 }, &neg_i);
+    try std.testing.expectEqual(@as(usize, 0), neg_i.get(.hot_exact_tile_multiple));
+    try std.testing.expectEqual(@as(usize, 0), neg_i.get(.hot_partial_multi_tile));
+    try std.testing.expectEqual(@as(usize, 0), neg_i.get(.hot_three_plus_tiles));
+    try std.testing.expectEqual(@as(usize, 0), neg_i.get(.count_tie_planted_pair));
+    try std.testing.expectError(error.UncoveredGateBranch, neg_i.assertAllReached("neg_route_cold"));
+
+    var neg_th1: BranchTracker(RouteIndsBranch) = .{};
+    const one_exp = [_]u32{5};
+    auditRouteInds(&one_exp, .{ .e_cnt = 256, .hot_thresh = 1, .tile_bm = 32 }, &neg_th1);
+    try std.testing.expectEqual(@as(usize, 0), neg_th1.get(.cold_exact_thresh_m1));
+
+    // 3. Shared bf16 & f32 router logit generators reach ALL 7 branches (verified by strict auditor).
+    var bf_tracker: BranchTracker(RouterLogitBranch) = .{};
+    var bf_buf: [5 * 256]u16 = undefined;
+    fillRouterLogitsBf16(&bf_buf, 5, 256, 8, 1234, .adversarial_all_edges, &bf_tracker);
+    try bf_tracker.assertAllReached("router_bf16_all");
+
+    var f32_tracker: BranchTracker(RouterLogitBranch) = .{};
+    var f32_buf: [5 * 256]f32 = undefined;
+    fillRouterLogitsF32(&f32_buf, 5, 256, 8, 5678, .adversarial_all_edges, &f32_tracker);
+    try f32_tracker.assertAllReached("router_f32_all");
+
+    // Prove recorded_with_ties row 0 diverges between sequential bf16 sum and f32 sum even at M=1.
+    var rec_bf_tracker: BranchTracker(RouterLogitBranch) = .{};
+    var rec_bf_buf: [256]u16 = undefined;
+    fillRouterLogitsBf16(&rec_bf_buf, 1, 256, 8, 999, .recorded_with_ties, &rec_bf_tracker);
+    var rec_sum_exp: f32 = 0.0;
+    for (rec_bf_buf) |b| rec_sum_exp += @exp(bf16BitsToF32(b) - 9.5);
+    const inv_se: f32 = 1.0 / rec_sum_exp;
+    const top8_idx = [8]usize{ 0, 17, 49, 255, 3, 21, 88, 140 };
+    var tot_bf: f32 = 0.0;
+    var tot_f32: f32 = 0.0;
+    for (top8_idx) |idx| {
+        const w = bf16BitsToF32(f32ToBf16Bits(@exp(bf16BitsToF32(rec_bf_buf[idx]) - 9.5) * inv_se));
+        tot_bf = bf16BitsToF32(f32ToBf16Bits(tot_bf + w));
+        tot_f32 += w;
+    }
+    try std.testing.expect(f32ToBf16Bits(tot_bf) != f32ToBf16Bits(tot_f32));
+
+    // 4. Shared route-index generator reaches ALL 12 branches for BOTH hybrid (th=4, bm=64)
+    //    and prefill par (th=64, bm=32) with zero UB in Debug mode!
+    const configs = [_]RouteIndsConfig{
+        .{ .e_cnt = 256, .hot_thresh = 4, .tile_bm = 64, .seed = 101 },
+        .{ .e_cnt = 256, .hot_thresh = 64, .tile_bm = 32, .seed = 202 },
+    };
+    const ps = [_]usize{ 1, 2, 7, 31, 99, 255, 256, 512, 1024, 2048, 4096 };
+    const allocator = std.testing.allocator;
+    for (configs) |cfg| {
+        var ind_tracker: BranchTracker(RouteIndsBranch) = .{};
+        for (ps) |p| {
+            const buf = try allocator.alloc(u32, p);
+            defer allocator.free(buf);
+            fillRouteInds(buf, cfg, &ind_tracker);
+        }
+        try ind_tracker.assertAllReached("route_inds_all");
+    }
+}
+
+test "host: classifySpeedRatio and SpeedGateTracker fail closed on NaN, inf, <=0, <0.95x, and missing rows" {
+    // Finite threshold boundaries.
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(0.949));
+    try std.testing.expectEqual(SpeedClass.warn_under_098, classifySpeedRatio(0.950));
+    try std.testing.expectEqual(SpeedClass.warn_under_098, classifySpeedRatio(0.979));
+    try std.testing.expectEqual(SpeedClass.pass, classifySpeedRatio(0.980));
+    try std.testing.expectEqual(SpeedClass.pass, classifySpeedRatio(1.154));
+
+    // Non-finite and degenerate ratios MUST fail closed!
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(std.math.nan(f64)));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(std.math.inf(f64)));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(-std.math.inf(f64)));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(-1.0));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(0.0, 0.0)));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(10.0, 0.0)));
+    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(-5.0, 5.0)));
+
+    // SpeedGateTracker: one slow row (< 0.95x) MUST fail finish() even when weighted total > 1.0x!
+    var slow_t: SpeedGateTracker = .{};
+    _ = slow_t.recordRow(1, "fast_row", "v2_fast", 10.0, 8.0, 1000.0); // 1.25x
+    _ = slow_t.recordRow(2, "slow_row", "v2_slow", 9.4, 10.0, 1.0); // 0.94x -> FAIL
+    try std.testing.expectEqual(@as(usize, 1), slow_t.failed_rows);
+    try std.testing.expectError(error.SpeedGateRegression, slow_t.finish(2, "slow_test"));
+
+    // SpeedGateTracker: NaN timer row MUST fail finish()!
+    var nan_t: SpeedGateTracker = .{};
+    _ = nan_t.recordRow(1, "zero_timer", "v2_zero", 0.0, 0.0, 10.0);
+    try std.testing.expectEqual(@as(usize, 1), nan_t.failed_rows);
+    try std.testing.expectError(error.SpeedGateRegression, nan_t.finish(1, "nan_test"));
+
+    // SpeedGateTracker: [0.95x, 0.98x) warns without failing, missing row fails with IncompleteGateRowCount.
+    var warn_t: SpeedGateTracker = .{};
+    _ = warn_t.recordRow(1, "warn_row", "v2_warn", 9.6, 10.0, 10.0); // 0.96x -> WARN
+    try std.testing.expectEqual(@as(usize, 0), warn_t.failed_rows);
+    try std.testing.expectEqual(@as(usize, 1), warn_t.warn_rows);
+    try warn_t.finish(1, "warn_ok");
+    try std.testing.expectError(error.IncompleteGateRowCount, warn_t.finish(2, "incomplete_fail"));
+}
