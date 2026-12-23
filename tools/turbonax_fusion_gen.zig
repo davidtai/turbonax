@@ -195,7 +195,11 @@ fn emitOneGraph(
         "#define TNX_SUPPORTED_INTER {d}\n" ++
             "#define TNX_SUPPORTED_K_OUT {d}\n" ++
             "#define TNX_SUPPORTED_EXPERTS {d}\n" ++
+            "#define TNX_SUPPORTED_TOPK {d}\n" ++
             "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n" ++
+            "#define TNX_ROUTE_HYBRID_MAX_PAIRS {d}\n" ++
+            "#define TNX_ROUTE_HYBRID_T_HOT {d}\n" ++
+            "#define TNX_ROUTE_HYBRID_SMEM_BYTES {d}u\n" ++
             "#define TNX_QSA_IDX_HEADS {d}\n" ++
             "#define TNX_QSA_IDX_DIM {d}\n" ++
             "#define TNX_QSA_HEAD_DIM {d}\n" ++
@@ -210,7 +214,11 @@ fn emitOneGraph(
             nax_int8_graphs.SUPPORTED_INTER,
             nax_int8_graphs.SUPPORTED_K_OUT,
             nax_int8_graphs.SUPPORTED_EXPERTS,
+            nax_int8_graphs.SUPPORTED_TOPK,
             nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
+            nax_int8_graphs.ROUTE_HYBRID_MAX_PAIRS,
+            nax_int8_graphs.ROUTE_HYBRID_T_HOT,
+            nax_int8_graphs.ROUTE_HYBRID_SMEM_BYTES,
             qsa_graphs.IDX_HEADS,
             qsa_graphs.IDX_DIM,
             qsa_graphs.HEAD_DIM,

@@ -46,6 +46,7 @@ SUM_TOPK_SHARED_BASES = (
     "hint8_moe_sum_topk_shared_inv_dep_v4",
 )
 GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
+GROUP_SMALL_M_HYBRID_BASE = "hint4l_moe_group_small_m_hybrid"
 ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
 QSA_BASES = {
     "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
@@ -58,6 +59,8 @@ QSA_BASES = {
     "tnx_qsa_decode_parts": "qsa_decode_parts",
     "tnx_qsa_decode_merge": "qsa_decode_merge",
 }
+ROUTER_SOFTMAX_BASE = "mlxserve_moe_router_softmax"
+ROUTER_SOFTMAX_GATE_BASE = "mlxserve_moe_router_softmax_gate"
 GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"^qs_ck_tnx_gdn_wy_prep_prework_fused_v6_"
     r"(bfloat16_t|float)_"
@@ -171,6 +174,14 @@ class GroupSmallMSpec:
 
 
 @dataclass(frozen=True)
+class GroupSmallMHybridSpec:
+    e_cnt: int
+    t_hot: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class RotRouterGateSpec:
     k_dim: int
     e_cnt: int
@@ -194,6 +205,17 @@ class QsaSpec:
     v1_source: str
     v1_header_define: str
     v1_defines: str
+
+
+@dataclass(frozen=True)
+class RouterSoftmaxSpec:
+    gate_k: int  # 0 for plain softmax (L29), GK (2048) for softmax_gate (L12)
+    tout: str
+    ne: int
+    nk: int
+    tg: int
+    norm: bool
+    has_gate: bool
 
 
 @dataclass(frozen=True)
@@ -281,8 +303,10 @@ class DispatchRow:
     swiglu_rot: SwigluRotSpec | None
     sum_topk: SumTopkSpec | None
     group_small_m: GroupSmallMSpec | None
+    group_small_m_hybrid: GroupSmallMHybridSpec | None
     rot_router_gate: RotRouterGateSpec | None
     qsa: QsaSpec | None
+    router_softmax: RouterSoftmaxSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
     gdn_rot_and_ab: GdnRotAndAbSpec | None
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None
@@ -564,6 +588,17 @@ def derive_group_small_m_spec(base: str, tmpl: dict[str, str]) -> GroupSmallMSpe
     )
 
 
+def derive_group_small_m_hybrid_spec(base: str, tmpl: dict[str, str]) -> GroupSmallMHybridSpec:
+    if base != GROUP_SMALL_M_HYBRID_BASE:
+        raise ValueError(f"Unknown group_small_m_hybrid base_name: {base}")
+    return GroupSmallMHybridSpec(
+        e_cnt=int(tmpl["E"]),
+        t_hot=int(tmpl["T_HOT"]),
+        v1_source="src/hint4l/moe.metal",
+        v1_defines="#define HINT4_MOE_MODE 23\n#define EMIT_INV 1\n#define EMIT_HOT 1\n#include <metal_atomic>\n",
+    )
+
+
 def derive_rot_router_gate_spec(base: str, tmpl: dict[str, str]) -> RotRouterGateSpec:
     if base != ROT_ROUTER_GATE_BASE:
         raise ValueError(f"Unknown rot_router_gate base_name: {base}")
@@ -653,6 +688,21 @@ def derive_qsa_spec(base: str, tmpl: dict[str, str]) -> QsaSpec:
             v1_defines="#define QSA_KERNEL 8\n",
         )
     raise ValueError(f"Unknown QSA base_name: {base}")
+
+
+def derive_router_softmax_spec(base: str, tmpl: dict[str, str]) -> RouterSoftmaxSpec:
+    has_gate = base == ROUTER_SOFTMAX_GATE_BASE
+    if base not in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE):
+        raise ValueError(f"Unknown router_softmax base_name: {base}")
+    return RouterSoftmaxSpec(
+        gate_k=int(tmpl["GK"]) if has_gate else 0,
+        tout=tmpl["TOUT"],
+        ne=int(tmpl["NE"]),
+        nk=int(tmpl["NK"]),
+        tg=int(tmpl["TG"]),
+        norm=(int(tmpl["NORM"]) != 0),
+        has_gate=has_gate,
+    )
 
 
 def derive_gdn_decode_replay_spec(tmpl: dict[str, str]) -> GdnDecodeReplaySpec:
@@ -753,7 +803,10 @@ class V2SupportedSizes:
     supported_inter: int
     supported_k_out: int
     supported_experts: int
+    supported_topk: int
     route_small_m_max_pairs: int
+    route_hybrid_max_pairs: int
+    route_hybrid_t_hot: int
     router_max_m: int
     qsa_idx_heads: int
     qsa_idx_dim: int
@@ -819,7 +872,10 @@ def read_v2_supported_sizes(
         supported_inter=extract(src, graphs_zig_path, "SUPPORTED_INTER"),
         supported_k_out=extract(src, graphs_zig_path, "SUPPORTED_K_OUT"),
         supported_experts=extract(src, graphs_zig_path, "SUPPORTED_EXPERTS"),
+        supported_topk=extract(src, graphs_zig_path, "SUPPORTED_TOPK"),
         route_small_m_max_pairs=extract(src, graphs_zig_path, "ROUTE_SMALL_M_MAX_PAIRS"),
+        route_hybrid_max_pairs=extract(src, graphs_zig_path, "ROUTE_HYBRID_MAX_PAIRS"),
+        route_hybrid_t_hot=extract(src, graphs_zig_path, "ROUTE_HYBRID_T_HOT"),
         router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
         qsa_idx_heads=extract(qsa_src, qsa_graphs_zig_path, "IDX_HEADS"),
         qsa_idx_dim=extract(qsa_src, qsa_graphs_zig_path, "IDX_DIM"),
@@ -862,8 +918,10 @@ def map_v2_graph(
     swiglu_rot: SwigluRotSpec | None = None,
     sum_topk: SumTopkSpec | None = None,
     group_small_m: GroupSmallMSpec | None = None,
+    group_small_m_hybrid: GroupSmallMHybridSpec | None = None,
     rot_router_gate: RotRouterGateSpec | None = None,
     qsa: QsaSpec | None = None,
+    router_softmax: RouterSoftmaxSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
     gdn_rot_and_ab: GdnRotAndAbSpec | None = None,
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
@@ -1021,6 +1079,13 @@ def map_v2_graph(
         if group_small_m.e_cnt == sizes.supported_experts and group_small_m.sort_desc:
             return f"nax_int8_moe_group_small_m_desc_e{sizes.supported_experts}"
         return None
+    if group_small_m_hybrid is not None:
+        if (
+            group_small_m_hybrid.e_cnt == sizes.supported_experts
+            and group_small_m_hybrid.t_hot == sizes.route_hybrid_t_hot
+        ):
+            return f"nax_int8_moe_group_small_m_hybrid_e{sizes.supported_experts}_th{sizes.route_hybrid_t_hot}"
+        return None
     if rot_router_gate is not None:
         if (
             rot_router_gate.k_dim == sizes.supported_k_out
@@ -1028,6 +1093,19 @@ def map_v2_graph(
             and rot_router_gate.xt == "bfloat16"
         ):
             return f"nax_int8_moe_rot_router_gate_k{sizes.supported_k_out}_e{sizes.supported_experts}_bf16"
+        return None
+    if router_softmax is not None:
+        if (
+            router_softmax.tout == "bfloat16"
+            and router_softmax.ne == sizes.supported_experts
+            and router_softmax.nk == sizes.supported_topk
+            and router_softmax.tg == sizes.supported_experts
+            and router_softmax.norm
+        ):
+            if router_softmax.has_gate and router_softmax.gate_k == sizes.supported_k_out:
+                return f"nax_int8_moe_router_softmax_gate_k{sizes.supported_k_out}_e{sizes.supported_experts}_k{sizes.supported_topk}_bf16"
+            if not router_softmax.has_gate:
+                return f"nax_int8_moe_router_softmax_e{sizes.supported_experts}_k{sizes.supported_topk}_bf16"
         return None
     if gemv is None:
         return None
@@ -1161,8 +1239,10 @@ def parse_recording_texts(
         is_swrot = base in SWIGLU_ROT_BASES
         is_sum_topk = base in SUM_TOPK_SHARED_BASES
         is_group_sm = base == GROUP_SMALL_M_BASE
+        is_group_hyb = base == GROUP_SMALL_M_HYBRID_BASE
         is_rot_rg = base == ROT_ROUTER_GATE_BASE
         qsa_family = QSA_BASES.get(base)
+        is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
         is_gdn_rot_ab = base == "tnx_gdn_rot_and_ab"
         is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
@@ -1179,8 +1259,12 @@ def parse_recording_texts(
             if is_sum_topk
             else "moe_group_small_m_desc"
             if is_group_sm
+            else "moe_group_small_m_hybrid"
+            if is_group_hyb
             else "moe_rot_router_gate"
             if is_rot_rg
+            else "moe_router_softmax"
+            if is_router_sm
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_rot_and_ab"
@@ -1197,8 +1281,10 @@ def parse_recording_texts(
         swrot = derive_swiglu_rot_spec(base, tmpl) if is_swrot else None
         sum_topk = derive_sum_topk_spec(base, tmpl) if is_sum_topk else None
         group_sm = derive_group_small_m_spec(base, tmpl) if is_group_sm else None
+        group_hyb = derive_group_small_m_hybrid_spec(base, tmpl) if is_group_hyb else None
         rot_rg = derive_rot_router_gate_spec(base, tmpl) if is_rot_rg else None
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
+        router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
         gdn_rot_ab = derive_gdn_rot_and_ab_spec(tmpl) if is_gdn_rot_ab else None
         gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
@@ -1365,6 +1451,30 @@ def parse_recording_texts(
                     )
                 n_dim = pairs
                 k_dim = group_sm.e_cnt
+            elif group_hyb is not None:
+                if kind != "th" or gx != 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected group_small_m_hybrid grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                mc = C1_PAIRS_RE.search(cbytes)
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                if not mc or "b0" not in bm or "b5" not in bm or "b6" not in bm or "b7" not in bm:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): missing c1:4=[pairs] or b0/b5/b6/b7 in '{bufs}' | '{cbytes}'"
+                    )
+                pairs = int(mc.group(1))
+                if pairs <= 0 or pairs > sizes.route_hybrid_max_pairs:
+                    raise ValueError(f"Detail line {dline_no} ({p}): out-of-range hybrid pairs={pairs}")
+                exp_p = max(4096, mlx_alloc_bucket(pairs * 4))
+                max_ht = max(1, min(group_hyb.e_cnt, pairs // group_hyb.t_hot) + (pairs >> 6))
+                exp_ht = max(4096, mlx_alloc_bucket(max_ht * 16))
+                if bm["b0"] != exp_p or bm["b5"] != exp_p or bm["b6"] != exp_p or bm["b7"] != exp_ht:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): group_small_m_hybrid buffer mismatch in '{bufs}' "
+                        f"(expected b0/b5/b6={exp_p}, b7={exp_ht} for pairs={pairs})"
+                    )
+                n_dim = pairs
+                k_dim = group_hyb.e_cnt
             elif rot_rg is not None:
                 exp_gx = (1 + rot_rg.e_cnt // 8) * 256
                 if kind != "th" or gx != exp_gx or gz != 1 or tx != 256 or ty != 1 or tz != 1 or gy <= 0 or gy > sizes.router_max_m:
@@ -1576,6 +1686,35 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): decode_merge buffer mismatch")
                     n_dim = hq
                     k_dim = qsa.ns
+            elif router_sm is not None:
+                if (
+                    kind != "th"
+                    or gx != router_sm.tg
+                    or gz != 1
+                    or tx != router_sm.tg
+                    or ty != 1
+                    or tz != 1
+                    or gy <= 0
+                    or gy > sizes.router_max_m
+                ):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected router_softmax grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                out_b = DTYPE_BYTES[router_sm.tout]
+                exp_b0 = max(4096, mlx_alloc_bucket(gy * router_sm.ne * out_b))
+                if bm.get("b0") != exp_b0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): router_softmax b0={bm.get('b0')} != expected {exp_b0} (M={gy}, NE={router_sm.ne})"
+                    )
+                if router_sm.has_gate:
+                    exp_b1 = max(4096, mlx_alloc_bucket(gy * router_sm.gate_k * out_b))
+                    if bm.get("b1") != exp_b1:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): router_softmax_gate b1={bm.get('b1')} != expected {exp_b1} (M={gy}, GK={router_sm.gate_k})"
+                        )
+                n_dim = gy
+                k_dim = router_sm.gate_k if router_sm.has_gate else router_sm.ne
             elif gdn_replay is not None:
                 bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
                 if kind != "th" or gx != 32 or gy != gdn_replay.dv or gz != gdn_replay.hv or tx != 32 or ty != 4 or tz != 1:
@@ -1767,8 +1906,10 @@ def parse_recording_texts(
                 swiglu_rot=swrot,
                 sum_topk=sum_topk,
                 group_small_m=group_sm,
+                group_small_m_hybrid=group_hyb,
                 rot_router_gate=rot_rg,
                 qsa=qsa,
+                router_softmax=router_sm,
                 gdn_decode_replay=gdn_replay,
                 gdn_rot_and_ab=gdn_rot_ab,
                 gdn_norm_gate_quant=gdn_ngq,
@@ -1782,8 +1923,10 @@ def parse_recording_texts(
                     swrot,
                     sum_topk,
                     group_sm,
+                    group_hyb,
                     rot_rg,
                     qsa,
+                    router_sm,
                     gdn_replay,
                     gdn_rot_ab,
                     gdn_ngq,
@@ -2122,6 +2265,7 @@ def verify_define_rules_against_v1_zig(
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
     v1_qsa_zig_path: pathlib.Path,
+    v1_hint4l_moe_zig_path: pathlib.Path,
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     rows: list[DispatchRow],
@@ -2138,6 +2282,11 @@ def verify_define_rules_against_v1_zig(
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_qsa_rules_against_v1_text(v1_qsa_zig_path.read_text(encoding="utf-8"), rows, str(v1_qsa_zig_path))
+    verify_group_small_m_hybrid_rules_against_v1_text(
+        v1_hint4l_moe_zig_path.read_text(encoding="utf-8"),
+        rows,
+        str(v1_hint4l_moe_zig_path),
+    )
     verify_gdn_rules_against_v1_texts(
         v1_epilogue_zig_path.read_text(encoding="utf-8"),
         v1_gdn_chunk_zig_path.read_text(encoding="utf-8"),
@@ -2145,6 +2294,33 @@ def verify_define_rules_against_v1_zig(
         str(v1_epilogue_zig_path),
         str(v1_gdn_chunk_zig_path),
     )
+
+
+def verify_group_small_m_hybrid_rules_against_v1_text(
+    hint4l_moe_zig_src: str,
+    rows: list[DispatchRow],
+    v1_hint4l_label: str = "src/hint4l/moe.zig",
+) -> None:
+    """Non-circular cross-check of `GroupSmallMHybridSpec.v1_defines` directly against
+    `getGroupSmallMHybridKernel` in `src/hint4l/moe.zig`.
+    """
+    m_fn = re.search(r"fn getGroupSmallMHybridKernel\b.*?\n\}", hint4l_moe_zig_src, re.S)
+    if not m_fn:
+        raise ValueError(f"Could not locate `fn getGroupSmallMHybridKernel` in {v1_hint4l_label}")
+    m_hdr = re.search(
+        r'buildKernel\(\s*"hint4l_moe_group_small_m_hybrid",.*?"(#define HINT4_MOE_MODE [^"]+)"',
+        m_fn.group(0),
+        re.S,
+    )
+    if not m_hdr:
+        raise ValueError(f"Could not parse HINT4_MOE_MODE 23 header in `getGroupSmallMHybridKernel` ({v1_hint4l_label})")
+    exp_hyb = m_hdr.group(1).replace("\\n", "\n")
+    for r in rows:
+        if r.group_small_m_hybrid is not None and r.group_small_m_hybrid.v1_defines != exp_hyb:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): group_small_m_hybrid v1_defines mismatch vs {v1_hint4l_label}.\n"
+                f"  got:      {r.group_small_m_hybrid.v1_defines!r}\n  expected: {exp_hyb!r}"
+            )
 
 
 def verify_moe_route_gate_rules_against_v1_text(
@@ -2214,7 +2390,10 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const SUPPORTED_INTER: u32 = {sizes.supported_inter};")
     out.append(f"pub const SUPPORTED_K_OUT: u32 = {sizes.supported_k_out};")
     out.append(f"pub const SUPPORTED_EXPERTS: u32 = {sizes.supported_experts};")
+    out.append(f"pub const SUPPORTED_TOPK: u32 = {sizes.supported_topk};")
     out.append(f"pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = {sizes.route_small_m_max_pairs};")
+    out.append(f"pub const ROUTE_HYBRID_MAX_PAIRS: u32 = {sizes.route_hybrid_max_pairs};")
+    out.append(f"pub const ROUTE_HYBRID_T_HOT: u32 = {sizes.route_hybrid_t_hot};")
     out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")
     out.append(f"pub const QSA_IDX_HEADS: u32 = {sizes.qsa_idx_heads};")
     out.append(f"pub const QSA_IDX_DIM: u32 = {sizes.qsa_idx_dim};")
@@ -2234,7 +2413,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("pub const GridKind = enum { th, tg };")
     out.append(
         "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
-        "moe_group_small_m_desc, moe_rot_router_gate, qsa_prep_idx_q, qsa_kvstats_part, "
+        "moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, "
+        "qsa_prep_idx_q, qsa_kvstats_part, "
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
@@ -2298,6 +2478,13 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const GroupSmallMHybridSpec = struct {")
+    out.append("    e_cnt: u32,")
+    out.append("    t_hot: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const RotRouterGateSpec = struct {")
     out.append("    k_dim: u32,")
     out.append("    e_cnt: u32,")
@@ -2320,6 +2507,16 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_source: []const u8,")
     out.append("    v1_header_define: []const u8,")
     out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const RouterSoftmaxSpec = struct {")
+    out.append("    gate_k: u32,")
+    out.append("    tout: []const u8,")
+    out.append("    ne: u32,")
+    out.append("    nk: u32,")
+    out.append("    tg: u32,")
+    out.append("    norm: bool,")
+    out.append("    has_gate: bool,")
     out.append("};")
     out.append("")
     out.append("pub const GdnDecodeReplaySpec = struct {")
@@ -2401,8 +2598,10 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    swiglu_rot: ?SwigluRotSpec,")
     out.append("    sum_topk: ?SumTopkSpec,")
     out.append("    group_small_m: ?GroupSmallMSpec,")
+    out.append("    group_small_m_hybrid: ?GroupSmallMHybridSpec,")
     out.append("    rot_router_gate: ?RotRouterGateSpec,")
     out.append("    qsa: ?QsaSpec,")
+    out.append("    router_softmax: ?RouterSoftmaxSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
     out.append("    gdn_rot_and_ab: ?GdnRotAndAbSpec,")
     out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
@@ -2482,6 +2681,16 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(gs.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(gs.v1_defines)}",')
             out.append("        },")
+        if r.group_small_m_hybrid is None:
+            out.append("        .group_small_m_hybrid = null,")
+        else:
+            gh = r.group_small_m_hybrid
+            out.append("        .group_small_m_hybrid = .{")
+            out.append(f"            .e_cnt = {gh.e_cnt},")
+            out.append(f"            .t_hot = {gh.t_hot},")
+            out.append(f'            .v1_source = "{zig_escape(gh.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(gh.v1_defines)}",')
+            out.append("        },")
         if r.rot_router_gate is None:
             out.append("        .rot_router_gate = null,")
         else:
@@ -2511,6 +2720,19 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(q.v1_source)}",')
             out.append(f'            .v1_header_define = "{zig_escape(q.v1_header_define)}",')
             out.append(f'            .v1_defines = "{zig_escape(q.v1_defines)}",')
+            out.append("        },")
+        if r.router_softmax is None:
+            out.append("        .router_softmax = null,")
+        else:
+            rs = r.router_softmax
+            out.append("        .router_softmax = .{")
+            out.append(f"            .gate_k = {rs.gate_k},")
+            out.append(f'            .tout = "{zig_escape(rs.tout)}",')
+            out.append(f"            .ne = {rs.ne},")
+            out.append(f"            .nk = {rs.nk},")
+            out.append(f"            .tg = {rs.tg},")
+            out.append(f"            .norm = {'true' if rs.norm else 'false'},")
+            out.append(f"            .has_gate = {'true' if rs.has_gate else 'false'},")
             out.append("        },")
         if r.gdn_decode_replay is None:
             out.append("        .gdn_decode_replay = null,")
@@ -2635,6 +2857,7 @@ def run_negative_self_tests(
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
     v1_qsa_zig_path: pathlib.Path,
+    v1_hint4l_moe_zig_path: pathlib.Path,
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
@@ -2645,6 +2868,7 @@ def run_negative_self_tests(
     metal_src = v1_metal_path.read_text(encoding="utf-8")
     fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
     qsa_zig_src = v1_qsa_zig_path.read_text(encoding="utf-8")
+    hint4l_moe_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
     epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
     gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
 
@@ -2685,8 +2909,10 @@ def run_negative_self_tests(
                     swiglu_rot=r.swiglu_rot,
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
+                    group_small_m_hybrid=r.group_small_m_hybrid,
                     rot_router_gate=r.rot_router_gate,
                     qsa=r.qsa,
+                    router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
@@ -2742,8 +2968,10 @@ def run_negative_self_tests(
                     swiglu_rot=r.swiglu_rot,
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
+                    group_small_m_hybrid=r.group_small_m_hybrid,
                     rot_router_gate=r.rot_router_gate,
                     qsa=r.qsa,
+                    router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
@@ -3093,6 +3321,58 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse gdn_rot_and_ab M mutant was NOT caught!")
 
+    # Negative test 2c-router-sort: verify hint4l hybrid v1 define mutant + router_softmax_gate b1 mutant + hybrid pairs mutant!
+    mut_hyb_zig = hint4l_moe_zig_src.replace("#define EMIT_HOT 1\\n", "#define EMIT_HOT 0\\n", 1)
+    assert mut_hyb_zig != hint4l_moe_zig_src
+    try:
+        verify_group_small_m_hybrid_rules_against_v1_text(mut_hyb_zig, rows, "<mutated-hint4l-moe-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS group_small_m_hybrid EMIT_HOT mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: group_small_m_hybrid EMIT_HOT mutant was NOT caught!")
+
+    rsg_mut_lines = list(det_lines)
+    rsg_idx = next(i for i, ln in enumerate(rsg_mut_lines) if i >= 2 and "mlxserve_moe_router_softmax_gate" in ln and "\t256\t12\t1\t" in ln)
+    rsg_mut_lines[rsg_idx] = rsg_mut_lines[rsg_idx].replace("\t256\t12\t1\t", "\t256\t4\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(rsg_mut_lines) + "\n", sum_text, sizes, "<pre-parse-router-gate-m-mutant>")
+    except ValueError as exc:
+        if "router_softmax" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: router_softmax_gate M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse router_softmax_gate M mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse router_softmax_gate M mutant was NOT caught!")
+
+    hyb_mut_lines = list(det_lines)
+    hyb_idx = next(i for i, ln in enumerate(hyb_mut_lines) if i >= 2 and "hint4l_moe_group_small_m_hybrid" in ln and "c1:4=[256]" in ln)
+    hyb_mut_lines[hyb_idx] = hyb_mut_lines[hyb_idx].replace("c1:4=[256]", "c1:4=[2048]", 1)
+    try:
+        parse_recording_texts("\n".join(hyb_mut_lines) + "\n", sum_text, sizes, "<pre-parse-hybrid-pairs-mutant>")
+    except ValueError as exc:
+        if "group_small_m_hybrid buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: group_small_m_hybrid pairs mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse group_small_m_hybrid pairs mutant caught: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse group_small_m_hybrid pairs mutant was NOT caught!")
+
+    # Negative test 2c-map: verify map_v2_graph rejects unsupported router_softmax & hybrid specs.
+    neg_rs_cases = [
+        ("NORM=0", RouterSoftmaxSpec(gate_k=0, tout="bfloat16", ne=256, nk=8, tg=256, norm=False, has_gate=False)),
+        ("TG=128", RouterSoftmaxSpec(gate_k=0, tout="bfloat16", ne=256, nk=8, tg=128, norm=True, has_gate=False)),
+        ("NK=6", RouterSoftmaxSpec(gate_k=0, tout="bfloat16", ne=256, nk=6, tg=256, norm=True, has_gate=False)),
+        ("GK=1024", RouterSoftmaxSpec(gate_k=1024, tout="bfloat16", ne=256, nk=8, tg=256, norm=True, has_gate=True)),
+        ("TOUT=float16", RouterSoftmaxSpec(gate_k=0, tout="float16", ne=256, nk=8, tg=256, norm=True, has_gate=False)),
+    ]
+    for label, bad_rs in neg_rs_cases:
+        base_nm = ROUTER_SOFTMAX_GATE_BASE if bad_rs.has_gate else ROUTER_SOFTMAX_BASE
+        got = map_v2_graph(base_nm, None, router_softmax=bad_rs, sizes=sizes)
+        if got is not None:
+            raise RuntimeError(f"FAIL: map_v2_graph accepted unsupported router_softmax ({label}): {got}")
+    bad_hyb = GroupSmallMHybridSpec(e_cnt=256, t_hot=8, v1_source="src/hint4l/moe.metal", v1_defines="")
+    if map_v2_graph(GROUP_SMALL_M_HYBRID_BASE, None, group_small_m_hybrid=bad_hyb, sizes=sizes) is not None:
+        raise RuntimeError("FAIL: map_v2_graph accepted unsupported hybrid T_HOT=8")
+    print("[self-test] PASS map_v2_graph negative specs rejected (NORM=0, TG=128, NK=6, GK=1024, TOUT=float16, T_HOT=8)")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
@@ -3149,6 +3429,12 @@ def main() -> int:
         help="Verbatim v1 QSA host dispatch source for QSA_KERNEL and QSA_HEADER_* cross-check",
     )
     ap.add_argument(
+        "--v1-hint4l-moe-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/hint4l/moe.zig"),
+        help="Verbatim v1 HINT4L MoE host dispatch source for group_small_m_hybrid define cross-check",
+    )
+    ap.add_argument(
         "--v1-epilogue-zig",
         type=pathlib.Path,
         default=pathlib.Path("src/qwen4/epilogue.zig"),
@@ -3197,6 +3483,7 @@ def main() -> int:
         args.v1_metal,
         args.v1_fused_zig,
         args.v1_qsa_zig,
+        args.v1_hint4l_moe_zig,
         args.v1_epilogue_zig,
         args.v1_gdn_chunk_zig,
         rows,
@@ -3211,6 +3498,7 @@ def main() -> int:
             args.v1_metal,
             args.v1_fused_zig,
             args.v1_qsa_zig,
+            args.v1_hint4l_moe_zig,
             args.v1_epilogue_zig,
             args.v1_gdn_chunk_zig,
             sizes,

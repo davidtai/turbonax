@@ -16,7 +16,9 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_sum_topk_shared_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp",
+    "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp",
+    "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
@@ -201,6 +203,7 @@ pub fn build(b: *std.Build) void {
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_moe_fused.zig"));
+    table_check_cmd.addFileInput(b.path("src/hint4l/moe.zig"));
     table_check_cmd.addFileInput(b.path("src/attention/qsa.zig"));
     table_check_cmd.addFileInput(b.path("src/qwen4/gdn_chunk.zig"));
     table_check_cmd.addFileInput(b.path("src/qwen4/epilogue.zig"));
@@ -266,6 +269,9 @@ pub fn build(b: *std.Build) void {
     pr1_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{
         .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal"),
     });
+    pr1_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{
+        .root_source_file = b.path("src/hint4l/moe.metal"),
+    });
     pr1_gate_mod.addAnonymousImport("v1_qsa_metal", .{
         .root_source_file = b.path("src/attention/qsa.metal"),
     });
@@ -278,15 +284,27 @@ pub fn build(b: *std.Build) void {
     const v1_kit_wf = b.addWriteFiles();
     var v1_decode_k1r_path: std.Build.LazyPath = v1_kit_wf.add("empty_decode_k1r.metal", "");
     var v1_log1p_path: std.Build.LazyPath = v1_kit_wf.add("empty_log1p.metal", "");
+    var v1_router_fmt_path: std.Build.LazyPath = v1_kit_wf.add("empty_router.fmt.metal", "");
+    var v1_router_gate_dot_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_dot.metal", "");
+    var v1_router_softmax_sum_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_softmax_sum.metal", "");
+    var v1_router_gate_store_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_store.metal", "");
     var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
     if (v1_kit_dir) |dir| {
         v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
         v1_log1p_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/log1p.metal" }) };
+        v1_router_fmt_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router.fmt.metal" }) };
+        v1_router_gate_dot_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_dot.metal" }) };
+        v1_router_softmax_sum_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_softmax_sum.metal" }) };
+        v1_router_gate_store_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_store.metal" }) };
         v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
     } else if (fetch) {
         const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
         v1_decode_k1r_path = kit.path("src/kernels/gdn/decode_k1r.metal");
         v1_log1p_path = kit.path("src/kernels/gdn/log1p.metal");
+        v1_router_fmt_path = kit.path("src/kernels/moe/router.fmt.metal");
+        v1_router_gate_dot_path = kit.path("src/kernels/moe/router_gate_dot.metal");
+        v1_router_softmax_sum_path = kit.path("src/kernels/moe/router_softmax_sum.metal");
+        v1_router_gate_store_path = kit.path("src/kernels/moe/router_gate_store.metal");
         v1_kit_digests_path = kit.path("src/kernels/digests.txt");
     }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
@@ -297,6 +315,18 @@ pub fn build(b: *std.Build) void {
     });
     pr1_gate_mod.addAnonymousImport("v1_log1p_metal", .{
         .root_source_file = v1_log1p_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_router_fmt_metal", .{
+        .root_source_file = v1_router_fmt_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_router_gate_dot_metal", .{
+        .root_source_file = v1_router_gate_dot_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_router_softmax_sum_metal", .{
+        .root_source_file = v1_router_softmax_sum_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_router_gate_store_metal", .{
+        .root_source_file = v1_router_gate_store_path,
     });
     pr1_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{
         .root_source_file = v1_kit_digests_path,
