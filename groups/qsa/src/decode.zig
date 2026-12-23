@@ -27,8 +27,8 @@ pub const QsaDecodeSplitPlan = struct {
     n_splits: u32,
 
     pub fn init(kv_len: u32, kb: u32, ratio: u32) op_contract.Error!QsaDecodeSplitPlan {
-        // Narrowed to the served Qwen4 L262/L271/L759 domain (`ratio == 4`, `NS in {64, 65}`).
-        if (kv_len == 0 or kb == 0 or ratio != graphs.RATIO_SERVED) {
+        // Narrowed to the served Qwen4 L262/L271/L759 domain (`kb == 512`, `ratio == 4`, `NS in {64, 65}`).
+        if (kv_len == 0 or kb != graphs.PREFILL_TOPK_CAP or ratio != graphs.RATIO_SERVED) {
             return error.InvalidShape;
         }
         const complete_nb: u32 = kv_len / ratio;
@@ -136,8 +136,28 @@ fn validateDecodePartsDims(
         try op_contract.checkedPosDimU32(pmf.shape[1]) != plan.n_splits or
         try op_contract.checkedPosDimU32(pmf.shape[2]) != 2) return error.InvalidShape;
 
-    // 16-byte `float4` partial stores on `pacc` require 16-byte aligned base offset.
-    if (!op_contract.isByteOffsetAligned(paf, 16)) return error.InvalidShape;
+    // Narrowed to contiguous head-dim & capacity-strided KV cache views (`s3 == 1, s2 == 256, s1 >= cap*256`)
+    // and 16-byte aligned `q`, `k`, `v`, and `pacc`.
+    const k_s1 = try prep.checkedStrideU32(kf.strides[1]);
+    const k_s2 = try prep.checkedStrideU32(kf.strides[2]);
+    const k_s3 = try prep.checkedStrideU32(kf.strides[3]);
+    const v_s1 = try prep.checkedStrideU32(vf.strides[1]);
+    const v_s2 = try prep.checkedStrideU32(vf.strides[2]);
+    const v_s3 = try prep.checkedStrideU32(vf.strides[3]);
+    const min_k_s1 = std.math.mul(u32, k_cap, graphs.HEAD_DIM) catch return error.InvalidShape;
+    const min_v_s1 = std.math.mul(u32, v_cap, graphs.HEAD_DIM) catch return error.InvalidShape;
+    if (k_s3 != 1 or k_s2 != graphs.HEAD_DIM or k_s1 < min_k_s1 or
+        v_s3 != 1 or v_s2 != graphs.HEAD_DIM or v_s1 < min_v_s1)
+    {
+        return error.InvalidShape;
+    }
+    if (!op_contract.isByteOffsetAligned(qf, 16) or
+        !op_contract.isByteOffsetAligned(kf, 16) or
+        !op_contract.isByteOffsetAligned(vf, 16) or
+        !op_contract.isByteOffsetAligned(paf, 16))
+    {
+        return error.InvalidShape;
+    }
 
     return .{
         .dims = .{
@@ -146,12 +166,12 @@ fn validateDecodePartsDims(
             .bl_s2 = try prep.checkedStrideU32(blf.strides[2]),
             .q_s1 = try prep.checkedStrideU32(qf.strides[1]),
             .q_s3 = try prep.checkedStrideU32(qf.strides[3]),
-            .k_s1 = try prep.checkedStrideU32(kf.strides[1]),
-            .k_s2 = try prep.checkedStrideU32(kf.strides[2]),
-            .k_s3 = try prep.checkedStrideU32(kf.strides[3]),
-            .v_s1 = try prep.checkedStrideU32(vf.strides[1]),
-            .v_s2 = try prep.checkedStrideU32(vf.strides[2]),
-            .v_s3 = try prep.checkedStrideU32(vf.strides[3]),
+            .k_s1 = k_s1,
+            .k_s2 = k_s2,
+            .k_s3 = k_s3,
+            .v_s1 = v_s1,
+            .v_s2 = v_s2,
+            .v_s3 = v_s3,
         },
         .elems = .init(.{
             .q = try op_contract.checkedMulU64(hq, graphs.HEAD_DIM),
@@ -169,10 +189,10 @@ fn validateDecodePartsDims(
 /// inputs were written earlier in the same compute encoder, and again before `encodeDecodeMerge`.
 pub const DECODE_PARTS_CONTRACT: op_contract.OpContract(DecodePartsArg, prep.Route, QsaDecodeSplitPlan, DecodePartsDims) = .{
     .args = .init(.{
-        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .blocks = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .blocks = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .pacc = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .pml = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
@@ -186,6 +206,10 @@ pub const DECODE_PARTS_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_decode_parts_gqa8_ch32_bf16_metal_math_mode,
 };
 
+/// Encodes `qsa_decode_parts_gqa8_ch32_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()`
+/// before this call whenever `q`/`k`/`v`/`blocks` were written earlier in the same compute encoder
+/// (or when overwriting shared `pacc`/`pml` after a previous `encodeDecodeMerge` to avoid WAR races),
+/// and again before `encodeDecodeMerge`.
 pub fn encodeDecodeParts(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -306,12 +330,22 @@ pub const DECODE_MERGE_CONTRACT: op_contract.OpContract(DecodeMergeArg, prep.Rou
     .dims = validateDecodeMergeDims,
 };
 
+/// Encodes `qsa_decode_merge_ns{64,65}_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()` after
+/// `encodeDecodeParts` before this call, and before reusing `pacc`/`pml` in a subsequent step (WAR hazard).
 pub fn encodeDecodeMerge(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: DecodeMergeSpec,
 ) prep.DispatchError!prep.DispatchResult {
+    comptime {
+        const r65 = graphs.graph_qsa_decode_merge_ns65_bf16.single;
+        const r64 = graphs.graph_qsa_decode_merge_ns64_bf16.single;
+        for ([_][]const u8{ "pacc", "pml", "out" }) |nm| {
+            if (prep.bufSlot(r65, nm) != prep.bufSlot(r64, nm)) @compileError("decode_merge ABI mismatch on " ++ nm);
+        }
+        if (prep.paramsSlot(r65) != prep.paramsSlot(r64)) @compileError("decode_merge params slot mismatch");
+    }
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const facts: op_contract.Facts(DecodeMergeArg) = .init(.{
         .pacc = spec.pacc.facts(),
@@ -353,9 +387,10 @@ test "qsa/decode: single-owner QsaDecodeSplitPlan ties parts and merge NS=64/65 
     try std.testing.expectEqual(@as(u32, 65), plan65.n_splits);
     _ = try plan65.mergeBundle();
 
-    // Unsupported NS=16 (kv_len=512 -> 16 splits) and non-served ratio=8 refused fail-closed by init.
+    // Unsupported NS=16 (kv_len=512 -> 16 splits), non-served kb!=512, and non-served ratio=8 refused fail-closed by init.
     try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(512, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(17724, 512, 8));
+    try std.testing.expectError(error.InvalidShape, QsaDecodeSplitPlan.init(17724, 510, 4));
 
     // Manually forged QsaDecodeSplitPlan with mismatched n_splits refused fail-closed.
     const forged_plan: QsaDecodeSplitPlan = .{ .kv_len = 17724, .kb = 512, .ratio = 4, .max_l = 2048, .n_splits = 65 };

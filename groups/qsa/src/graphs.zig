@@ -755,7 +755,7 @@ pub const node_qsa_select_f32_t512_k64_d11_loader = makeSelectLoader("qsa_select
 pub const node_qsa_select_f16_t128_k512_d8_loader = makeSelectLoader("qsa_select_f16_t128_k512_d8_loader", "QsaSelectHalf128K512D8Loader", VT_F16);
 pub const node_qsa_select_f16_t512_k512_d11_loader = makeSelectLoader("qsa_select_f16_t512_k512_d11_loader", "QsaSelectHalf512K512D11Loader", VT_F16);
 
-fn selectSmemBytes(comptime tgs: u32, comptime digits: u32) u32 {
+pub fn selectSmemBytes(comptime tgs: u32, comptime digits: u32) u32 {
     const bins: u32 = if (digits == 8) 256 else 2048;
     const nbanks: u32 = if (digits == 8) 2 else 1;
     const hist_db: u32 = if (digits == 8 and tgs >= 64) 2 else 1;

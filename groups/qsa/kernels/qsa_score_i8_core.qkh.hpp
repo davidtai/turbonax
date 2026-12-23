@@ -89,6 +89,21 @@ struct QsaScoreHalfStore {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_elem(
+        QS_CONST_REF(Bindings) b,
+        uint row,
+        uint col,
+        uint rows,
+        uint nb,
+        float val
+    ) {
+        if (row < rows && col < nb) {
+            device half* out = reinterpret_cast<device half*>(b.qs__op_out);
+            out[(ulong)row * (ulong)nb + (ulong)col] = half(val);
+        }
+    }
+
+    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
         QS_CONST_REF(Bindings) b,
         uint qr0,
@@ -104,40 +119,55 @@ struct QsaScoreHalfStore {
         float4 acc3
     ) {
         device half* out = reinterpret_cast<device half*>(b.qs__op_out);
-        const bool out_vec = (n0 + 32u <= nb) && ((nb & 3u) == 0u) &&
+        const bool full_slab = (n0 + 32u <= nb);
+        const bool out_vec = full_slab && ((nb & 3u) == 0u) &&
             ((reinterpret_cast<ulong>(out) & (sizeof(metal::vec<half, 4>) - 1ul)) == 0ul);
         if (qr0 < rows) {
+            device half* row0 = out + (ulong)qr0 * (ulong)nb;
             if (out_vec) {
-                *reinterpret_cast<device metal::vec<half, 4>*>(out + (ulong)qr0 * (ulong)nb + c0) =
+                *reinterpret_cast<device metal::vec<half, 4>*>(row0 + c0) =
                     metal::vec<half, 4>(half(acc0.x), half(acc0.y), half(acc0.z), half(acc0.w));
-                *reinterpret_cast<device metal::vec<half, 4>*>(out + (ulong)qr0 * (ulong)nb + c1) =
+                *reinterpret_cast<device metal::vec<half, 4>*>(row0 + c1) =
                     metal::vec<half, 4>(half(acc2.x), half(acc2.y), half(acc2.z), half(acc2.w));
+            } else if (full_slab) {
+                // Unaligned row stride (e.g. odd nb = 4431) inside full interior slab:
+                // all 8 columns are guaranteed < nb, zero per-element bounds branches needed.
+                row0[c0 + 0u] = half(acc0.x);
+                row0[c0 + 1u] = half(acc0.y);
+                row0[c0 + 2u] = half(acc0.z);
+                row0[c0 + 3u] = half(acc0.w);
+                row0[c1 + 0u] = half(acc2.x);
+                row0[c1 + 1u] = half(acc2.y);
+                row0[c1 + 2u] = half(acc2.z);
+                row0[c1 + 3u] = half(acc2.w);
             } else {
-                if (c0 + 0u < nb) out[(ulong)qr0 * (ulong)nb + c0 + 0u] = half(acc0.x);
-                if (c1 + 0u < nb) out[(ulong)qr0 * (ulong)nb + c1 + 0u] = half(acc2.x);
-                if (c0 + 1u < nb) out[(ulong)qr0 * (ulong)nb + c0 + 1u] = half(acc0.y);
-                if (c1 + 1u < nb) out[(ulong)qr0 * (ulong)nb + c1 + 1u] = half(acc2.y);
-                if (c0 + 2u < nb) out[(ulong)qr0 * (ulong)nb + c0 + 2u] = half(acc0.z);
-                if (c1 + 2u < nb) out[(ulong)qr0 * (ulong)nb + c1 + 2u] = half(acc2.z);
-                if (c0 + 3u < nb) out[(ulong)qr0 * (ulong)nb + c0 + 3u] = half(acc0.w);
-                if (c1 + 3u < nb) out[(ulong)qr0 * (ulong)nb + c1 + 3u] = half(acc2.w);
+                for (short j = 0; j < 4; ++j) {
+                    if (c0 + (uint)j < nb) row0[c0 + (uint)j] = half(acc0[j]);
+                    if (c1 + (uint)j < nb) row0[c1 + (uint)j] = half(acc2[j]);
+                }
             }
         }
         if (qr1 < rows) {
+            device half* row1 = out + (ulong)qr1 * (ulong)nb;
             if (out_vec) {
-                *reinterpret_cast<device metal::vec<half, 4>*>(out + (ulong)qr1 * (ulong)nb + c0) =
+                *reinterpret_cast<device metal::vec<half, 4>*>(row1 + c0) =
                     metal::vec<half, 4>(half(acc1.x), half(acc1.y), half(acc1.z), half(acc1.w));
-                *reinterpret_cast<device metal::vec<half, 4>*>(out + (ulong)qr1 * (ulong)nb + c1) =
+                *reinterpret_cast<device metal::vec<half, 4>*>(row1 + c1) =
                     metal::vec<half, 4>(half(acc3.x), half(acc3.y), half(acc3.z), half(acc3.w));
+            } else if (full_slab) {
+                row1[c0 + 0u] = half(acc1.x);
+                row1[c0 + 1u] = half(acc1.y);
+                row1[c0 + 2u] = half(acc1.z);
+                row1[c0 + 3u] = half(acc1.w);
+                row1[c1 + 0u] = half(acc3.x);
+                row1[c1 + 1u] = half(acc3.y);
+                row1[c1 + 2u] = half(acc3.z);
+                row1[c1 + 3u] = half(acc3.w);
             } else {
-                if (c0 + 0u < nb) out[(ulong)qr1 * (ulong)nb + c0 + 0u] = half(acc1.x);
-                if (c1 + 0u < nb) out[(ulong)qr1 * (ulong)nb + c1 + 0u] = half(acc3.x);
-                if (c0 + 1u < nb) out[(ulong)qr1 * (ulong)nb + c0 + 1u] = half(acc1.y);
-                if (c1 + 1u < nb) out[(ulong)qr1 * (ulong)nb + c1 + 1u] = half(acc3.y);
-                if (c0 + 2u < nb) out[(ulong)qr1 * (ulong)nb + c0 + 2u] = half(acc1.z);
-                if (c1 + 2u < nb) out[(ulong)qr1 * (ulong)nb + c1 + 2u] = half(acc3.z);
-                if (c0 + 3u < nb) out[(ulong)qr1 * (ulong)nb + c0 + 3u] = half(acc1.w);
-                if (c1 + 3u < nb) out[(ulong)qr1 * (ulong)nb + c1 + 3u] = half(acc3.w);
+                for (short j = 0; j < 4; ++j) {
+                    if (c0 + (uint)j < nb) row1[c0 + (uint)j] = half(acc1[j]);
+                    if (c1 + (uint)j < nb) row1[c1 + (uint)j] = half(acc3[j]);
+                }
             }
         }
     }
@@ -198,23 +228,6 @@ struct QsaScoreI8NaxCore {
         const long tg_causal_lim = causal_off + (long)(tg_qrow0 + NSG * 16u);
         const long sg_causal_lim = causal_off + (long)(qrow0 + 16u);
 
-        const short qid = short(lane >> 2u);
-        const short fm = (qid & 4) | (short(lane >> 1u) & 3);
-        const short fn = ((qid & 2) | short(lane & 1u)) * 4;
-        const uint qr0 = qrow0 + uint(fm);
-        const uint qr1 = qrow0 + uint(fm + 8);
-
-        const float qs0_0 = (qr0 < rows) ? Loader::load_q_scale(b, 0ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
-        const float qs0_1 = (qr1 < rows) ? Loader::load_q_scale(b, 0ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
-        const float qs1_0 = (qr0 < rows) ? Loader::load_q_scale(b, 1ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
-        const float qs1_1 = (qr1 < rows) ? Loader::load_q_scale(b, 1ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
-        const float qs2_0 = (qr0 < rows) ? Loader::load_q_scale(b, 2ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
-        const float qs2_1 = (qr1 < rows) ? Loader::load_q_scale(b, 2ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
-        const float qs3_0 = (qr0 < rows) ? Loader::load_q_scale(b, 3ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
-        const float qs3_1 = (qr1 < rows) ? Loader::load_q_scale(b, 3ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
-        const float4 qs_r0 = float4(qs0_0, qs1_0, qs2_0, qs3_0);
-        const float4 qs_r1 = float4(qs0_1, qs1_1, qs2_1, qs3_1);
-
         metal::tensor<threadgroup int8_t, metal::extents<int, 128, 32>, metal::tensor_inline> Pt0(
             tile, metal::extents<int, 128, 32>(), metal::array<int, 2>({1, 128}));
         auto p_sl0 = Pt0.template slice<128, 32>(0, 0);
@@ -223,6 +236,40 @@ struct QsaScoreI8NaxCore {
         auto ct_c = op.template get_destination_cooperative_tensor<
             metal::remove_addrspace_t<decltype(qA)>, decltype(p_sl0), int32_t>();
         const int rem_r = (qrow0 < rows) ? int(rows - qrow0) : 0;
+
+        // src/mpp.metal rules 1-3: derive cooperative destination coordinates exclusively via
+        // `TNX_FOR_HELD` (never a hand-coded lane map); poison with `TNX_NAN` on capacity overflow
+        // or unexpected OS layout.
+        bool fast_layout = (short(ct_c.get_capacity()) <= 16);
+        uint held_cnt = 0u;
+        int base_r = 0;
+        int base_c = 0;
+        TNX_FOR_HELD(ct_c, i, r_loc, c_loc) {
+            if (i == 0u) {
+                base_r = r_loc;
+                base_c = c_loc;
+            }
+            const int exp_r = base_r + ((i & 4u) ? 8 : 0);
+            const int exp_c = base_c + ((i & 8u) ? 16 : 0) + int(i & 3u);
+            if (r_loc != exp_r || c_loc != exp_c) fast_layout = false;
+            held_cnt += 1u;
+        }
+        if (held_cnt != 16u || (base_c & 3) != 0 || base_r < 0 || base_r + 8 >= 16 || base_c < 0 || base_c + 20 > 32) {
+            fast_layout = false;
+        }
+        const uint qr0 = qrow0 + uint(base_r);
+        const uint qr1 = qrow0 + uint(base_r + 8);
+
+        const float qs0_0 = (fast_layout && qr0 < rows) ? Loader::load_q_scale(b, 0ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
+        const float qs0_1 = (fast_layout && qr1 < rows) ? Loader::load_q_scale(b, 0ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
+        const float qs1_0 = (fast_layout && qr0 < rows) ? Loader::load_q_scale(b, 1ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
+        const float qs1_1 = (fast_layout && qr1 < rows) ? Loader::load_q_scale(b, 1ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
+        const float qs2_0 = (fast_layout && qr0 < rows) ? Loader::load_q_scale(b, 2ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
+        const float qs2_1 = (fast_layout && qr1 < rows) ? Loader::load_q_scale(b, 2ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
+        const float qs3_0 = (fast_layout && qr0 < rows) ? Loader::load_q_scale(b, 3ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr0)) : 0.0f;
+        const float qs3_1 = (fast_layout && qr1 < rows) ? Loader::load_q_scale(b, 3ul * (size_t)q_tot_rows + (size_t)(q_row_off + qr1)) : 0.0f;
+        const float4 qs_r0 = float4(qs0_0, qs1_0, qs2_0, qs3_0);
+        const float4 qs_r1 = float4(qs0_1, qs1_1, qs2_1, qs3_1);
 
         static_assert(PREF_N == 2u, "QsaScoreI8NaxCore expects NSG=4 (PREF_N=2)");
         uint4 pool_pref0 = uint4(0u);
@@ -278,39 +325,44 @@ struct QsaScoreI8NaxCore {
             if (qrow0 >= rows) continue;
             if (causal_ratio > 0L && (long)n0 * causal_ratio >= sg_causal_lim) continue;
 
-            float4 acc0 = float4(0.0f);
-            float4 acc1 = float4(0.0f);
-            float4 acc2 = float4(0.0f);
-            float4 acc3 = float4(0.0f);
+            if (fast_layout) {
+                float4 acc0 = float4(0.0f);
+                float4 acc1 = float4(0.0f);
+                float4 acc2 = float4(0.0f);
+                float4 acc3 = float4(0.0f);
 
-            const uint c0_loc = (uint)fn;
-            const uint c1_loc = c0_loc + 16u;
-            const uint c0 = n0 + c0_loc;
-            const uint c1 = n0 + c1_loc;
-            const float4 ps0 = float4(ps_tile[c0_loc + 0u], ps_tile[c0_loc + 1u], ps_tile[c0_loc + 2u], ps_tile[c0_loc + 3u]);
-            const float4 ps1 = float4(ps_tile[c1_loc + 0u], ps_tile[c1_loc + 1u], ps_tile[c1_loc + 2u], ps_tile[c1_loc + 3u]);
+                const uint c0_loc = uint(base_c);
+                const uint c1_loc = c0_loc + 16u;
+                const uint c0 = n0 + c0_loc;
+                const uint c1 = n0 + c1_loc;
+                // `base_c` is verified 4-aligned (`0, 4, 8, 12`) and `ps_tile` is 16-byte aligned.
+                const float4 ps0 = *reinterpret_cast<const threadgroup float4*>(ps_tile + c0_loc);
+                const float4 ps1 = *reinterpret_cast<const threadgroup float4*>(ps_tile + c1_loc);
 
-#pragma clang loop unroll(full)
-            for (short h = 0; h < 4; ++h) {
-                metal::tensor<device int8_t, metal::dextents<int, 2>, metal::tensor_inline> Qt(
-                    Loader::q_head_ptr(b, h, q_tot_rows, q_row_off, qrow0),
-                    metal::dextents<int, 2>(128, rem_r));
-                auto q_sl = Qt.template slice<128, 16>(0, 0);
-                qA.load(q_sl);
-                op.run(qA, p_sl0, ct_c);
-                const float qsh0 = qs_r0[h];
-                const float qsh1 = qs_r1[h];
-                const float4 c0_v = float4(float(metal::max(ct_c[0], 0)), float(metal::max(ct_c[1], 0)), float(metal::max(ct_c[2], 0)), float(metal::max(ct_c[3], 0)));
-                const float4 c1_v = float4(float(metal::max(ct_c[4], 0)), float(metal::max(ct_c[5], 0)), float(metal::max(ct_c[6], 0)), float(metal::max(ct_c[7], 0)));
-                const float4 c2_v = float4(float(metal::max(ct_c[8], 0)), float(metal::max(ct_c[9], 0)), float(metal::max(ct_c[10], 0)), float(metal::max(ct_c[11], 0)));
-                const float4 c3_v = float4(float(metal::max(ct_c[12], 0)), float(metal::max(ct_c[13], 0)), float(metal::max(ct_c[14], 0)), float(metal::max(ct_c[15], 0)));
-                acc0 = metal::fma(c0_v, qsh0 * ps0, acc0);
-                acc1 = metal::fma(c1_v, qsh1 * ps0, acc1);
-                acc2 = metal::fma(c2_v, qsh0 * ps1, acc2);
-                acc3 = metal::fma(c3_v, qsh1 * ps1, acc3);
+                for (short h = 0; h < 4; ++h) {
+                    metal::tensor<device int8_t, metal::dextents<int, 2>, metal::tensor_inline> Qt(
+                        Loader::q_head_ptr(b, h, q_tot_rows, q_row_off, qrow0),
+                        metal::dextents<int, 2>(128, rem_r));
+                    auto q_sl = Qt.template slice<128, 16>(0, 0);
+                    qA.load(q_sl);
+                    op.run(qA, p_sl0, ct_c);
+                    const float qsh0 = qs_r0[h];
+                    const float qsh1 = qs_r1[h];
+                    for (short j = 0; j < 4; ++j) {
+                        acc0[j] = metal::fma(float(metal::max(ct_c[j], 0)), qsh0 * ps0[j], acc0[j]);
+                        acc1[j] = metal::fma(float(metal::max(ct_c[4 + j], 0)), qsh1 * ps0[j], acc1[j]);
+                        acc2[j] = metal::fma(float(metal::max(ct_c[8 + j], 0)), qsh0 * ps1[j], acc2[j]);
+                        acc3[j] = metal::fma(float(metal::max(ct_c[12 + j], 0)), qsh1 * ps1[j], acc3[j]);
+                    }
+                }
+
+                Store::store_tile(b, qr0, qr1, rows, nb, n0, c0, c1, acc0, acc1, acc2, acc3);
+            } else {
+                // src/mpp.metal rule 2: capacity overflow or unexpected destination layout poisons output with NaN.
+                TNX_FOR_HELD(ct_c, i, r_loc, c_loc) {
+                    Store::store_elem(b, qrow0 + uint(r_loc), n0 + uint(c_loc), rows, nb, TNX_NAN);
+                }
             }
-
-            Store::store_tile(b, qr0, qr1, rows, nb, n0, c0, c1, acc0, acc1, acc2, acc3);
         }
 #else
         (void)b;

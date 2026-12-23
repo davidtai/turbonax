@@ -119,6 +119,22 @@ struct QsaDecodeKvBf16Loader {
     }
 
     template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_k_vec_fast(
+        QS_CONST_REF(Bindings) b, long k_base, int pos, long k_s2, ushort lane
+    ) {
+        const device bfloat* k = reinterpret_cast<const device bfloat*>(b.qs__op_k);
+        return *(reinterpret_cast<const device uint4*>(k + k_base + (long)pos * k_s2) + lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_v_vec_fast(
+        QS_CONST_REF(Bindings) b, long v_base, int pos, long v_s2, ushort lane
+    ) {
+        const device bfloat* v = reinterpret_cast<const device bfloat*>(b.qs__op_v);
+        return *(reinterpret_cast<const device uint4*>(v + v_base + (long)pos * v_s2) + lane);
+    }
+
+    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint4 load_k_pack8(
         QS_CONST_REF(Bindings) b,
         long k_base,
@@ -323,82 +339,148 @@ struct QsaDecodePartsCore {
         float4 acc_hi = float4(0.0f);
 
         if (j_lo < j_hi) {
-            int bp[CH];
-            if (RATIO_DIV_CH != 0 && (j_lo % ratio_v) == 0) {
-                const int nbp = CH / ratio_v;
-                for (int i = 0; i < nbp; ++i) {
-                    const int blk_idx = j_lo / ratio_v + i;
-                    bp[i] = (blk_idx * ratio_v < sel_len) ? (Loader::load_block(b, (long)blk_idx * bl_s2) * ratio_v) : 0;
-                }
-            }
+            // Fast path for served `RATIO == 4` and 16B-aligned contiguous KV (`k_vec && v_vec`):
+            // eliminates 128 dead strided scalar loads and 64 runtime integer divisions per split
+            // while keeping 0-ULP bit-exact arithmetic with verbatim v1.
+            if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec) {
+                const int blk_base = j_lo >> 2;
+                int bp0 = ((blk_base + 0) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 0) * bl_s2) * 4) : 0;
+                int bp1 = ((blk_base + 1) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 1) * bl_s2) * 4) : 0;
+                int bp2 = ((blk_base + 2) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 2) * bl_s2) * 4) : 0;
+                int bp3 = ((blk_base + 3) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 3) * bl_s2) * 4) : 0;
+                int bp4 = ((blk_base + 4) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 4) * bl_s2) * 4) : 0;
+                int bp5 = ((blk_base + 5) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 5) * bl_s2) * 4) : 0;
+                int bp6 = ((blk_base + 6) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 6) * bl_s2) * 4) : 0;
+                int bp7 = ((blk_base + 7) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 7) * bl_s2) * 4) : 0;
 
-            for (int bi = 0; bi < CH / 8; ++bi) {
-                const int jb = j_lo + bi * 8;
-                if (jb >= j_hi) break;
-                uint4 kr0 = uint4(0u), kr1 = uint4(0u), kr2 = uint4(0u), kr3 = uint4(0u);
-                uint4 kr4 = uint4(0u), kr5 = uint4(0u), kr6 = uint4(0u), kr7 = uint4(0u);
-                uint4 vr0 = uint4(0u), vr1 = uint4(0u), vr2 = uint4(0u), vr3 = uint4(0u);
-                uint4 vr4 = uint4(0u), vr5 = uint4(0u), vr6 = uint4(0u), vr7 = uint4(0u);
-                uint tok_mask = 0u;
-                auto load_slot = [&](int i, thread uint4& k_out, thread uint4& v_out) __attribute__((always_inline)) {
-                    const int jj = bi * 8 + i;
-                    const int j = j_lo + jj;
-                    if (j < j_hi) {
+                for (int bi = 0; bi < CH / 8; ++bi) {
+                    const int jb = j_lo + bi * 8;
+                    if (jb >= j_hi) break;
+                    const int b_lo = (bi == 0) ? bp0 : (bi == 1) ? bp2 : (bi == 2) ? bp4 : bp6;
+                    const int b_hi = (bi == 0) ? bp1 : (bi == 1) ? bp3 : (bi == 2) ? bp5 : bp7;
+                    uint4 kr0 = uint4(0u), kr1 = uint4(0u), kr2 = uint4(0u), kr3 = uint4(0u);
+                    uint4 kr4 = uint4(0u), kr5 = uint4(0u), kr6 = uint4(0u), kr7 = uint4(0u);
+                    uint4 vr0 = uint4(0u), vr1 = uint4(0u), vr2 = uint4(0u), vr3 = uint4(0u);
+                    uint4 vr4 = uint4(0u), vr5 = uint4(0u), vr6 = uint4(0u), vr7 = uint4(0u);
+                    uint tok_mask = 0u;
+                    auto load_fast = [&](int i, int blk_off, thread uint4& k_out, thread uint4& v_out) __attribute__((always_inline)) {
+                        const int j = jb + i;
+                        if (j < j_hi) {
+                            const int pos_raw = (j < sel_len) ? (blk_off + (i & 3)) : (tail_start + (j - sel_len));
+                            if (pos_raw >= 0 && pos_raw < kL) tok_mask |= (1u << (uint)i);
+                            const int pos = (kL > 0) ? metal::clamp(pos_raw, 0, kL - 1) : 0;
+                            k_out = Loader::load_k_vec_fast(b, k_base, pos, k_s2, lane);
+                            v_out = Loader::load_v_vec_fast(b, v_base, pos, v_s2, lane);
+                        }
+                    };
+                    load_fast(0, b_lo, kr0, vr0); load_fast(1, b_lo, kr1, vr1);
+                    load_fast(2, b_lo, kr2, vr2); load_fast(3, b_lo, kr3, vr3);
+                    load_fast(4, b_hi, kr4, vr4); load_fast(5, b_hi, kr5, vr5);
+                    load_fast(6, b_hi, kr6, vr6); load_fast(7, b_hi, kr7, vr7);
+
+                    auto dot_k = [&](uint4 kr_v) __attribute__((always_inline)) -> float {
+                        const ::qs_qsa_decode_detail::F32x8 kf = ::qs_qsa_decode_detail::unpack8_f32(kr_v);
+                        float a0 = qf_lo.x * kf.lo.x, a1 = qf_lo.y * kf.lo.y;
+                        a0 = metal::fma(qf_lo.z, kf.lo.z, a0); a1 = metal::fma(qf_lo.w, kf.lo.w, a1);
+                        a0 = metal::fma(qf_hi.x, kf.hi.x, a0); a1 = metal::fma(qf_hi.y, kf.hi.y, a1);
+                        a0 = metal::fma(qf_hi.z, kf.hi.z, a0); a1 = metal::fma(qf_hi.w, kf.hi.w, a1);
+                        return a0 + a1;
+                    };
+                    const float4 part_lo = float4(dot_k(kr0), dot_k(kr1), dot_k(kr2), dot_k(kr3));
+                    const float4 part_hi = float4(dot_k(kr4), dot_k(kr5), dot_k(kr6), dot_k(kr7));
+                    const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    const uint slot_idx = (uint)(lane >> 2u);
+                    const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
+                    const float y = lane_valid ? total : -INFINITY;
+                    float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
+                    const float m_new = metal::max(m_acc, bm);
+                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
+                    lb += metal::simd_shuffle_xor(lb, ushort(8));
+                    lb += metal::simd_shuffle_xor(lb, ushort(16));
+                    l_acc = l_acc * factor + lb;
+                    m_acc = m_new;
+                    acc_lo *= factor;
+                    acc_hi *= factor;
+                    auto accum_v = [&](int i, uint4 vr_v) __attribute__((always_inline)) {
+                        const ::qs_qsa_decode_detail::F32x8 vf = ::qs_qsa_decode_detail::unpack8_f32(vr_v);
+                        const float pi = metal::simd_shuffle(p_wt, ushort(4 * i));
+                        acc_lo = metal::fma(float4(pi), vf.lo, acc_lo);
+                        acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
+                    };
+                    accum_v(0, vr0); accum_v(1, vr1); accum_v(2, vr2); accum_v(3, vr3);
+                    accum_v(4, vr4); accum_v(5, vr5); accum_v(6, vr6); accum_v(7, vr7);
+                }
+            } else {
+                // General strided / non-4-ratio fallback (0 stack allocas, compact loop).
+                for (int bi = 0; bi < CH / 8; ++bi) {
+                    const int jb = j_lo + bi * 8;
+                    if (jb >= j_hi) break;
+                    uint tok_mask = 0u;
+                    float4 part_lo = float4(0.0f);
+                    float4 part_hi = float4(0.0f);
+                    auto resolve_pos = [&](int i, thread bool& ok_out) __attribute__((always_inline)) -> int {
+                        const int j = jb + i;
+                        if (j >= j_hi) {
+                            ok_out = false;
+                            return -1;
+                        }
                         int pos_raw = 0;
                         if (j < sel_len) {
-                            if (RATIO_DIV_CH != 0 && (j_lo % ratio_v) == 0) {
-                                pos_raw = bp[jj / ratio_v] + (jj % ratio_v);
-                            } else {
-                                const int blk_idx = j / ratio_v;
-                                pos_raw = Loader::load_block(b, (long)blk_idx * bl_s2) * ratio_v + (j - blk_idx * ratio_v);
-                            }
+                            const int blk_idx = j / ratio_v;
+                            pos_raw = Loader::load_block(b, (long)blk_idx * bl_s2) * ratio_v + (j - blk_idx * ratio_v);
                         } else {
                             pos_raw = tail_start + (j - sel_len);
                         }
-                        if (pos_raw >= 0 && pos_raw < kL) tok_mask |= (1u << (uint)i);
-                        const int pos = (kL > 0) ? metal::clamp(pos_raw, 0, kL - 1) : 0;
-                        k_out = Loader::load_k_pack8(b, k_base, pos, k_s2, k_s3, k_vec, lane);
-                        v_out = Loader::load_v_pack8(b, v_base, pos, v_s2, v_s3, v_vec, lane);
+                        ok_out = (pos_raw >= 0 && pos_raw < kL);
+                        return (kL > 0) ? metal::clamp(pos_raw, 0, kL - 1) : 0;
+                    };
+                    for (int i = 0; i < 8; ++i) {
+                        bool ok_i = false;
+                        const int pos = resolve_pos(i, ok_i);
+                        uint4 kr_v = uint4(0u);
+                        if (jb + i < j_hi) {
+                            if (ok_i) tok_mask |= (1u << (uint)i);
+                            kr_v = Loader::load_k_pack8(b, k_base, pos, k_s2, k_s3, k_vec, lane);
+                        }
+                        const ::qs_qsa_decode_detail::F32x8 kf = ::qs_qsa_decode_detail::unpack8_f32(kr_v);
+                        float a0 = qf_lo.x * kf.lo.x, a1 = qf_lo.y * kf.lo.y;
+                        a0 = metal::fma(qf_lo.z, kf.lo.z, a0); a1 = metal::fma(qf_lo.w, kf.lo.w, a1);
+                        a0 = metal::fma(qf_hi.x, kf.hi.x, a0); a1 = metal::fma(qf_hi.y, kf.hi.y, a1);
+                        a0 = metal::fma(qf_hi.z, kf.hi.z, a0); a1 = metal::fma(qf_hi.w, kf.hi.w, a1);
+                        const float d_val = a0 + a1;
+                        if (i < 4) part_lo[i] = d_val; else part_hi[i - 4] = d_val;
                     }
-                };
-                load_slot(0, kr0, vr0); load_slot(1, kr1, vr1); load_slot(2, kr2, vr2); load_slot(3, kr3, vr3);
-                load_slot(4, kr4, vr4); load_slot(5, kr5, vr5); load_slot(6, kr6, vr6); load_slot(7, kr7, vr7);
-
-                auto dot_k = [&](uint4 kr_v) __attribute__((always_inline)) -> float {
-                    const ::qs_qsa_decode_detail::F32x8 kf = ::qs_qsa_decode_detail::unpack8_f32(kr_v);
-                    float a0 = qf_lo.x * kf.lo.x, a1 = qf_lo.y * kf.lo.y;
-                    a0 = metal::fma(qf_lo.z, kf.lo.z, a0); a1 = metal::fma(qf_lo.w, kf.lo.w, a1);
-                    a0 = metal::fma(qf_hi.x, kf.hi.x, a0); a1 = metal::fma(qf_hi.y, kf.hi.y, a1);
-                    a0 = metal::fma(qf_hi.z, kf.hi.z, a0); a1 = metal::fma(qf_hi.w, kf.hi.w, a1);
-                    return a0 + a1;
-                };
-                const float4 part_lo = float4(dot_k(kr0), dot_k(kr1), dot_k(kr2), dot_k(kr3));
-                const float4 part_hi = float4(dot_k(kr4), dot_k(kr5), dot_k(kr6), dot_k(kr7));
-                const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
-                const uint slot_idx = (uint)(lane >> 2u);
-                const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
-                const float y = lane_valid ? total : -INFINITY;
-                float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
-                bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
-                bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
-                const float m_new = metal::max(m_acc, bm);
-                const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
-                float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
-                lb += metal::simd_shuffle_xor(lb, ushort(8));
-                lb += metal::simd_shuffle_xor(lb, ushort(16));
-                l_acc = l_acc * factor + lb;
-                m_acc = m_new;
-                acc_lo *= factor;
-                acc_hi *= factor;
-                auto accum_v = [&](int i, uint4 vr_v) __attribute__((always_inline)) {
-                    const ::qs_qsa_decode_detail::F32x8 vf = ::qs_qsa_decode_detail::unpack8_f32(vr_v);
-                    const float pi = metal::simd_shuffle(p_wt, ushort(4 * i));
-                    acc_lo = metal::fma(float4(pi), vf.lo, acc_lo);
-                    acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
-                };
-                accum_v(0, vr0); accum_v(1, vr1); accum_v(2, vr2); accum_v(3, vr3);
-                accum_v(4, vr4); accum_v(5, vr5); accum_v(6, vr6); accum_v(7, vr7);
+                    const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    const uint slot_idx = (uint)(lane >> 2u);
+                    const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
+                    const float y = lane_valid ? total : -INFINITY;
+                    float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
+                    const float m_new = metal::max(m_acc, bm);
+                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
+                    lb += metal::simd_shuffle_xor(lb, ushort(8));
+                    lb += metal::simd_shuffle_xor(lb, ushort(16));
+                    l_acc = l_acc * factor + lb;
+                    m_acc = m_new;
+                    acc_lo *= factor;
+                    acc_hi *= factor;
+                    for (int i = 0; i < 8; ++i) {
+                        bool ok_i = false;
+                        const int pos = resolve_pos(i, ok_i);
+                        const uint4 vr_v = (jb + i < j_hi) ? Loader::load_v_pack8(b, v_base, pos, v_s2, v_s3, v_vec, lane) : uint4(0u);
+                        const ::qs_qsa_decode_detail::F32x8 vf = ::qs_qsa_decode_detail::unpack8_f32(vr_v);
+                        const float pi = metal::simd_shuffle(p_wt, ushort(4 * i));
+                        acc_lo = metal::fma(float4(pi), vf.lo, acc_lo);
+                        acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
+                    }
+                }
             }
         }
 

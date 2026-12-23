@@ -141,6 +141,8 @@ fn validatePrepIdxQDims(
 
     const qk_s1 = try checkedStrideU32(qkf.strides[1]);
     const qk_s2 = try checkedStrideU32(qkf.strides[2]);
+    // Narrowed to unit-stride feature axis (`qk_s2 == 1`) and non-overlapping row stride (`qk_s1 >= c_dim`).
+    if (qk_s2 != 1 or qk_s1 < c_dim) return error.InvalidShape;
     const pos_s0 = try checkedStrideU32(pf.strides[0]);
 
     return .{
@@ -155,7 +157,7 @@ fn validatePrepIdxQDims(
 }
 
 /// Fail-closed contract for `qsa_prep_idx_q_bf16`.
-/// Caller MUST issue `enc.memoryBarrierBuffers()` before `encodePrepIdxQ` if `qk` was written
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before `encodePrepIdxQ` if `qk` or `pos` was written
 /// earlier in the same compute encoder.
 pub const PREP_IDX_Q_CONTRACT: op_contract.OpContract(PrepIdxQArg, Route, PrepIdxQOpts, PrepIdxQDims) = .{
     .args = .init(.{
@@ -277,6 +279,23 @@ fn validateKvStatsPartDims(
     }
     const n_splits = try op_contract.checkedPosDimU32(pf.shape[2]);
     if (n_splits != try planKvStatsSplits(k_len)) return error.InvalidShape;
+    const k_s1 = try checkedStrideU32(kf.strides[1]);
+    const k_s2 = try checkedStrideU32(kf.strides[2]);
+    const k_s3 = try checkedStrideU32(kf.strides[3]);
+    const v_s1 = try checkedStrideU32(vf.strides[1]);
+    const v_s2 = try checkedStrideU32(vf.strides[2]);
+    const v_s3 = try checkedStrideU32(vf.strides[3]);
+    const min_head_stride = std.math.mul(u32, k_len, HEAD_DIM) catch return error.InvalidShape;
+    // Narrowed to contiguous head-dim & capacity-strided KV cache views (`s3 == 1, s2 == 256, s1 >= k_len*256`, 16B aligned).
+    if (k_s3 != 1 or k_s2 != HEAD_DIM or k_s1 < min_head_stride or
+        v_s3 != 1 or v_s2 != HEAD_DIM or v_s1 < min_head_stride)
+    {
+        return error.InvalidShape;
+    }
+    if (!op_contract.isByteOffsetAligned(kf, 16) or !op_contract.isByteOffsetAligned(vf, 16)) {
+        return error.InvalidShape;
+    }
+
     const kv_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(hkv, k_len), HEAD_DIM);
     const part_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(2 * hkv, n_splits), HEAD_DIM);
 
@@ -285,12 +304,12 @@ fn validateKvStatsPartDims(
             .hkv = hkv,
             .k_len = k_len,
             .n_splits = n_splits,
-            .k_s1 = try checkedStrideU32(kf.strides[1]),
-            .k_s2 = try checkedStrideU32(kf.strides[2]),
-            .k_s3 = try checkedStrideU32(kf.strides[3]),
-            .v_s1 = try checkedStrideU32(vf.strides[1]),
-            .v_s2 = try checkedStrideU32(vf.strides[2]),
-            .v_s3 = try checkedStrideU32(vf.strides[3]),
+            .k_s1 = k_s1,
+            .k_s2 = k_s2,
+            .k_s3 = k_s3,
+            .v_s1 = v_s1,
+            .v_s2 = v_s2,
+            .v_s3 = v_s3,
         },
         .elems = .init(.{ .k = kv_elems, .v = kv_elems, .part = part_elems }),
     };
@@ -315,6 +334,9 @@ pub const KVSTATS_PART_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_kvstats_part_bf16_metal_math_mode,
 };
 
+/// Encodes `qsa_kvstats_part_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()` before this
+/// call whenever `k`/`v` were written earlier in the same compute encoder, and again before
+/// `encodeKvStatsMerge` (and before reusing `part` for a subsequent layer to avoid WAR races).
 pub fn encodeKvStatsPart(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -422,6 +444,9 @@ pub const KVSTATS_MERGE_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_kvstats_merge_f32_metal_math_mode,
 };
 
+/// Encodes `qsa_kvstats_merge_f32`. Caller MUST issue `enc.memoryBarrierBuffers()` after
+/// `encodeKvStatsPart` before this call, and again before `encodeKvPrep256` (and before reusing
+/// `k_mu`/`vm` to avoid WAR races).
 pub fn encodeKvStatsMerge(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -526,6 +551,23 @@ fn validateKvPrep256Dims(
     const ks_rows = std.math.mul(u32, hkv, kv_len_pad) catch return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(ksf.shape[0]) != ks_rows) return error.InvalidShape;
 
+    const k_s1 = try checkedStrideU32(kf.strides[1]);
+    const k_s2 = try checkedStrideU32(kf.strides[2]);
+    const k_s3 = try checkedStrideU32(kf.strides[3]);
+    const v_s1 = try checkedStrideU32(vf.strides[1]);
+    const v_s2 = try checkedStrideU32(vf.strides[2]);
+    const v_s3 = try checkedStrideU32(vf.strides[3]);
+    const min_head_stride = std.math.mul(u32, kv_len, HEAD_DIM) catch return error.InvalidShape;
+    // Narrowed to contiguous head-dim & capacity-strided KV cache views (`s3 == 1, s2 == 256, s1 >= kv_len*256`, 16B aligned).
+    if (k_s3 != 1 or k_s2 != HEAD_DIM or k_s1 < min_head_stride or
+        v_s3 != 1 or v_s2 != HEAD_DIM or v_s1 < min_head_stride)
+    {
+        return error.InvalidShape;
+    }
+    if (!op_contract.isByteOffsetAligned(kf, 16) or !op_contract.isByteOffsetAligned(vf, 16)) {
+        return error.InvalidShape;
+    }
+
     // 8-byte `uint2` stores on `kq` and `vq` require 8-byte base alignment.
     if (!op_contract.isByteOffsetAligned(kqf, 8) or !op_contract.isByteOffsetAligned(vqf, 8)) {
         return error.InvalidShape;
@@ -539,12 +581,12 @@ fn validateKvPrep256Dims(
             .hkv = hkv,
             .kv_len = kv_len,
             .kv_len_pad = kv_len_pad,
-            .k_s1 = try checkedStrideU32(kf.strides[1]),
-            .k_s2 = try checkedStrideU32(kf.strides[2]),
-            .k_s3 = try checkedStrideU32(kf.strides[3]),
-            .v_s1 = try checkedStrideU32(vf.strides[1]),
-            .v_s2 = try checkedStrideU32(vf.strides[2]),
-            .v_s3 = try checkedStrideU32(vf.strides[3]),
+            .k_s1 = k_s1,
+            .k_s2 = k_s2,
+            .k_s3 = k_s3,
+            .v_s1 = v_s1,
+            .v_s2 = v_s2,
+            .v_s3 = v_s3,
             .mu_s1 = try checkedStrideU32(mf.strides[1]),
             .mu_s2 = try checkedStrideU32(mf.strides[2]),
             .vm_s1 = try checkedStrideU32(vmf.strides[1]),
@@ -563,13 +605,14 @@ fn validateKvPrep256Dims(
 }
 
 /// Fail-closed contract for `qsa_kvprep_256_{blk,flat}_bf16`.
-/// Caller MUST issue `enc.memoryBarrierBuffers()` after `encodeKvStatsMerge` before calling `encodeKvPrep256`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` after `k`/`v` writes and `encodeKvStatsMerge`
+/// before calling `encodeKvPrep256`.
 pub const KVPREP_256_CONTRACT: op_contract.OpContract(KvPrep256Arg, Route, bool, KvPrep256Dims) = .{
     .args = .init(.{
         .k = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .v = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .k_mu = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .vm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .k_mu = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .vm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .kq = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .ks = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .vq = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -593,12 +636,23 @@ pub const KVPREP_256_FLAT_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_kvprep_256_flat_bf16_metal_math_mode,
 };
 
+/// Encodes `qsa_kvprep_256_{blk,flat}_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()` after
+/// `k`/`v` writes and `encodeKvStatsMerge` before this call, and before `encodePrefillNaxI8Paired`
+/// (and before overwriting `kq`/`ks`/`vq` in a later layer to avoid WAR races).
 pub fn encodeKvPrep256(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: KvPrep256Spec,
 ) DispatchError!DispatchResult {
+    comptime {
+        const r_blk = graphs.graph_qsa_kvprep_256_blk_bf16.single;
+        const r_flat = graphs.graph_qsa_kvprep_256_flat_bf16.single;
+        for ([_][]const u8{ "k", "v", "k_mu", "vm", "kq", "ks", "vq" }) |nm| {
+            if (bufSlot(r_blk, nm) != bufSlot(r_flat, nm)) @compileError("kvprep ABI mismatch on " ++ nm);
+        }
+        if (paramsSlot(r_blk) != paramsSlot(r_flat)) @compileError("kvprep params slot mismatch");
+    }
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const facts: op_contract.Facts(KvPrep256Arg) = .init(.{
         .k = spec.k.facts(),

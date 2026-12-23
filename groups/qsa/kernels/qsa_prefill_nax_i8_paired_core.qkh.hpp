@@ -223,15 +223,78 @@ struct QsaPrefillNaxI8PairedCore {
         const ushort dh = (ushort)QS_HW_WARP_ID();
         const ushort lane = (ushort)QS_HW_LANE_ID();
         const int tid = int(dh) * 32 + int(lane);
-        const short qid = short(lane >> 2u);
-        const short fm = (qid & 4) | (short(lane >> 1u) & 3);
-        const short fn = ((qid & 2) | short(lane & 1u)) * 4;
 
         const int qL = (int)p.qs__op_q_len;
         const int t0 = 2 * tq;
         if (t0 >= qL) return;
         const bool has1 = (t0 + 1) < qL;
         const int t1 = has1 ? (t0 + 1) : t0;
+
+        // Instantiate MPP tensor ops up front so `fm`/`fn` are derived strictly through
+        // `tnx_held_mask<16>` + `TNX_FOR_ALL_IN` (src/mpp.metal rules 1-3).
+        constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, K_SUB, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        constexpr auto qk_acc_desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, 32, K_SUB, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+        mpp::tensor_ops::matmul2d<qk_acc_desc, metal::execution_simdgroup> qk_op_acc;
+
+        metal::tensor<threadgroup int8_t, metal::extents<int, K_SUB, 16>, metal::tensor_inline> Qt(
+            reinterpret_cast<threadgroup int8_t*>(s11.q_stage) + dh * 512,
+            metal::extents<int, K_SUB, 16>(),
+            metal::array<int, 2>({1, K_SUB}));
+        auto q_sl = Qt.template slice<K_SUB, 16>(0, 0);
+        auto qa_ct0 = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto qa_ct1 = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto kb_ct = qk_op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+
+        constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, PV_N, PV_K, false, false, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+        auto pa_ct = pv_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto vb_ct = pv_op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+
+        auto s_ct_probe = qk_op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(qa_ct0)>,
+            metal::remove_addrspace_t<decltype(kb_ct)>, int32_t>();
+        auto o_ct_probe = pv_op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(pa_ct)>,
+            metal::remove_addrspace_t<decltype(vb_ct)>, int32_t>();
+        bool mpp_layout_ok = (short(s_ct_probe.get_capacity()) <= 16) && (short(o_ct_probe.get_capacity()) <= 16);
+        uint s_cnt = 0u;
+        uint o_cnt = 0u;
+        short fm = 0;
+        short fn = 0;
+        TNX_FOR_HELD(s_ct_probe, i, r_loc, c_loc) {
+            if (i == 0u) {
+                fm = short(r_loc);
+                fn = short(c_loc);
+            }
+            if (r_loc != int(fm) + ((i & 4u) ? 8 : 0) || c_loc != int(fn) + ((i & 8u) ? 16 : 0) + int(i & 3u)) {
+                mpp_layout_ok = false;
+            }
+            s_cnt += 1u;
+        }
+        TNX_FOR_HELD(o_ct_probe, i, r_loc, c_loc) {
+            if (r_loc != int(fm) + ((i & 4u) ? 8 : 0) || c_loc != int(fn) + ((i & 8u) ? 16 : 0) + int(i & 3u)) {
+                mpp_layout_ok = false;
+            }
+            o_cnt += 1u;
+        }
+        if (s_cnt != 16u || o_cnt != 16u || (fn & 3) != 0 || fm < 0 || fm >= 8 || fn < 0 || fn >= 16) {
+            mpp_layout_ok = false;
+        }
+        if (!mpp_layout_ok) {
+            const float4 nan4 = float4(TNX_NAN);
+            const ::qs_qsa_k21_detail::QsaK21OfTile of_nan = { nan4, nan4, nan4, nan4, nan4, nan4, nan4, nan4 };
+            const int h_poison = kvh * 8 + int(lane & 7u);
+            const short fn_poison = short((lane >> 3u) * 4u);
+            Store::store_pair(b, kvh, h_poison, qL, t0, t1, has1, dh, fn_poison, p.qs__op_vm_s1, p.qs__op_vm_s2, of_nan, float2(1.0f, 1.0f));
+            return;
+        }
 
         const int offset = p.qs__op_offset;
         const int kL = (int)p.qs__op_k_len;
@@ -291,31 +354,6 @@ struct QsaPrefillNaxI8PairedCore {
             Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, sum_s);
             return;
         }
-
-        constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, K_SUB, false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-        constexpr auto qk_acc_desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, K_SUB, false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
-        mpp::tensor_ops::matmul2d<qk_acc_desc, metal::execution_simdgroup> qk_op_acc;
-
-        metal::tensor<threadgroup int8_t, metal::extents<int, K_SUB, 16>, metal::tensor_inline> Qt(
-            reinterpret_cast<threadgroup int8_t*>(s11.q_stage) + dh * 512,
-            metal::extents<int, K_SUB, 16>(),
-            metal::array<int, 2>({1, K_SUB}));
-        auto q_sl = Qt.template slice<K_SUB, 16>(0, 0);
-        auto qa_ct0 = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        auto qa_ct1 = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        auto kb_ct = qk_op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-
-        constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, PV_N, PV_K, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-        mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
-        auto pa_ct = pv_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        auto vb_ct = pv_op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
 
         const int h_blk_stride = (h_blk_stride_param > 0) ? h_blk_stride_param : n_blk_k;
         const int L_pad_k = n_blk_k * 4;

@@ -142,16 +142,14 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
     // - `select_packed` (5 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
-    // - `decode_parts`: 1 `int bp[32]` for runtime `jj / ratio_v` lookup (all 11 other arrays eliminated).
-    // All other 8 QSA shaders (`prep_idx_q`, `kvstats_part`, `kvstats_merge`, `kvprep_256_blk`,
-    // `kvprep_256_flat`, `score_i8`, `decode_merge_ns65`, `decode_merge_ns64`) enforce 0 allocas.
+    // All other 9 QSA shaders (`prep_idx_q`, `kvstats_part`, `kvstats_merge`, `kvprep_256_blk`,
+    // `kvprep_256_flat`, `score_i8`, `decode_parts`, `decode_merge_ns65`, `decode_merge_ns64`) enforce 0 allocas.
     .{ "qsa_select_packed_f16_t512_k512_d8", 1 },
     .{ "qsa_select_packed_f32_t512_k512_d11", 1 },
     .{ "qsa_select_packed_f32_t512_k64_d11", 1 },
     .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
     .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
     .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
-    .{ "qsa_decode_parts_gqa8_ch32_bf16", 1 },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {
@@ -461,8 +459,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "if (lane == 0u) ks[r] = ksc;",
-        .mut_replacement = "if (lane == 0u) ks[r] = ksc + 1.0f;",
+        .mut_needle = "const float ksc = metal::max(amax, 1e-20f) / 127.0f;",
+        .mut_replacement = "const float ksc = metal::max(amax, 1e-20f) / 63.0f;",
         .file_gen = "air_qsa_kvprep_blk_gen.metal",
         .file_dir = "air_qsa_kvprep_blk_dir.metal",
         .file_mut = "air_qsa_kvprep_blk_mut.metal",

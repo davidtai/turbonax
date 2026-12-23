@@ -26,9 +26,10 @@ pub const PrefillNaxI8PairedSpec = struct {
     k_s: qs.Tensor,
     /// `[1, hkv, l_pad, 256]` I8 block-packed (`BLK_KV=1, BLK_KV_VEC=0`), row-contiguous, 4B aligned.
     v_q: qs.Tensor,
-    /// `[1, hkv, 256]` F32 (strided allowed).
+    /// `[1, hkv, 256]` F32, row-contiguous.
     vm: qs.Tensor,
-    /// `[1, q_len, kb]` I32 (strided allowed; `0x7fffffff` sentinel padded).
+    /// `[1, q_len, 512]` I32, row-contiguous; strictly ascending causal block IDs `< tail_block`,
+    /// padded with `0x7fffffff` sentinel.
     blocks: qs.Tensor,
     /// `[1, hq, q_len, 256]` BF16, row-contiguous, 8-byte aligned, non-aliasing.
     out: qs.Tensor,
@@ -79,10 +80,16 @@ fn validatePrefillDims(
     const l_pad = try op_contract.checkedPosDimU32(kqf.shape[2]);
     if (try op_contract.checkedPosDimU32(kqf.shape[3]) != graphs.HEAD_DIM) return error.InvalidShape;
     if ((l_pad % 4) != 0) return error.InvalidShape;
-    if (opts.h_blk_stride != 0 and opts.h_blk_stride != l_pad / 4) return error.InvalidShape;
-    if (opts.k_len > 0) {
-        const min_pad = prep.ceilDiv(opts.k_len, 4) * 4;
-        if (l_pad < min_pad) return error.InvalidShape;
+    // Preserve v1 `qsa.zig:4167` refusal of `kv_len <= 0`.
+    if (opts.k_len == 0) return error.InvalidShape;
+    const min_pad = prep.ceilDiv(opts.k_len, 4) * 4;
+    if (l_pad < min_pad) return error.InvalidShape;
+    // When `h_blk_stride == 0`, the kernel defaults per-head stride to `ceil(k_len/4)`;
+    // refuse `h_blk_stride == 0` whenever `l_pad > min_pad` to prevent head-1 aliasing.
+    if (opts.h_blk_stride == 0) {
+        if (l_pad != min_pad) return error.InvalidShape;
+    } else if (opts.h_blk_stride != l_pad / 4) {
+        return error.InvalidShape;
     }
 
     if (try op_contract.checkedPosDimU32(vqf.shape[1]) != hkv or
@@ -95,14 +102,16 @@ fn validatePrefillDims(
 
     if (try op_contract.checkedPosDimU32(blf.shape[1]) != q_len) return error.InvalidShape;
     const kb = try op_contract.checkedPosDimU32(blf.shape[2]);
-    if (kb > graphs.PREFILL_TOPK_CAP) return error.InvalidShape;
+    // Preserve v1 `qsa.zig:4358` TOPK_CAP=512 dispatch band (`256 < kb <= 512`), narrowed to served `kb == 512`.
+    if (kb != graphs.PREFILL_TOPK_CAP) return error.InvalidShape;
 
     if (try op_contract.checkedPosDimU32(of.shape[1]) != hq or
         try op_contract.checkedPosDimU32(of.shape[2]) != q_len or
         try op_contract.checkedPosDimU32(of.shape[3]) != graphs.HEAD_DIM) return error.InvalidShape;
 
-    // Alignment requirements for `uint4` q_q loads, `char4` k_q/v_q loads, and `vec<bfloat,4>` out stores.
+    // Alignment requirements for `uint4` q_q loads, `float4` k_s loads, `char4` k_q/v_q loads, and `vec<bfloat,4>` out stores.
     if (!op_contract.isByteOffsetAligned(qqf, 16) or
+        !op_contract.isByteOffsetAligned(ksf, 16) or
         !op_contract.isByteOffsetAligned(kqf, 4) or
         !op_contract.isByteOffsetAligned(vqf, 4) or
         !op_contract.isByteOffsetAligned(of, 8))
@@ -146,8 +155,8 @@ pub const PREFILL_NAX_I8_PAIRED_CONTRACT: op_contract.OpContract(PrefillArg, pre
         .k_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .k_s = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .v_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .vm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
-        .blocks = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .vm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .blocks = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{ .metal = &.{fusion_gen.qsa_prefill_nax_i8_paired_m11_bf16_metal_fn} }),
@@ -160,13 +169,25 @@ pub const PREFILL_NAX_I8_PAIRED_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_prefill_nax_i8_paired_m11_bf16_metal_math_mode,
 };
 
+/// Encodes `qsa_prefill_nax_i8_paired_m11_bf16` (Apple Metal 4.0 NAX).
+///
+/// ## Ordering contract
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `q_q`, `q_s`, `k_q`,
+/// `k_s`, `v_q`, `vm`, or `blocks` was written earlier in the same compute encoder, and before
+/// reusing `out` or overwriting inputs in a later layer (WAR hazard).
+///
+/// ## Precondition & documented deviation from v1
+/// `blocks` rows MUST be strictly ascending with every non-sentinel ID `< tail_block`.
+/// Unlike v1 (which reads out of bounds before `k_s` on negative block IDs), v2 masks negative
+/// block IDs to 0 valid tokens (`uint(bid) < uint(n_blk_k)`). For all valid non-negative block
+/// IDs `< tail_block`, v2 is 0-ULP identical to v1.
 pub fn encodePrefillNaxI8Paired(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: PrefillNaxI8PairedSpec,
 ) prep.DispatchError!prep.DispatchResult {
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const facts: op_contract.Facts(PrefillArg) = .init(.{
         .q_q = spec.q_q.facts(),
         .q_s = spec.q_s.facts(),
@@ -239,18 +260,36 @@ test "qsa/prefill: comptime ABI slots, GQA=8 / alignment / TOPK_CAP refusals" {
     });
     _ = try op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_ok, .{ .k_len = 64, .h_blk_stride = 0 });
 
-    // Empty k_len=0 accepted for safe empty-chunk guard path.
-    _ = try op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_ok, .{ .k_len = 0, .h_blk_stride = 0 });
+    // Preserve v1 `qsa.zig:4167` refusal of `k_len == 0`.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_ok, .{ .k_len = 0, .h_blk_stride = 0 }));
 
-    // Refuses kb > 512, invalid h_blk_stride, and misaligned q_q.
+    // Refuse `h_blk_stride == 0` when `l_pad > ceil(k_len/4)*4` (prevents KV head 1 starting 1 block early),
+    // while accepting explicit `h_blk_stride == l_pad / 4`.
+    var f_padded = f_ok;
+    f_padded.set(.k_q, prep.makeFakeFacts(&.{ 1, 2, 256, 256 }, .int8, 3));
+    f_padded.set(.k_s, prep.makeFakeFacts(&.{2 * 256}, .float32, 4));
+    f_padded.set(.v_q, prep.makeFakeFacts(&.{ 1, 2, 256, 256 }, .int8, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_padded, .{ .k_len = 250, .h_blk_stride = 0 }));
+    _ = try op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_padded, .{ .k_len = 250, .h_blk_stride = 64 });
+
+    // Refuses kb != 512, invalid h_blk_stride, and misaligned q_q / k_s.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &f_ok, .{ .k_len = 64, .h_blk_stride = 7 }));
     var bad_kb = f_ok;
     bad_kb.set(.blocks, prep.makeFakeFacts(&.{ 1, 64, 513 }, .int32, 7));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &bad_kb, .{ .k_len = 64, .h_blk_stride = 0 }));
+    var small_kb = f_ok;
+    small_kb.set(.blocks, prep.makeFakeFacts(&.{ 1, 64, 256 }, .int32, 7));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &small_kb, .{ .k_len = 64, .h_blk_stride = 0 }));
 
     var bad_align = f_ok;
     var qq_un = prep.makeFakeFacts(&.{ 1, 16, 64, 256 }, .int8, 1);
     qq_un.byte_offset = 8;
     bad_align.set(.q_q, qq_un);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &bad_align, .{ .k_len = 64, .h_blk_stride = 0 }));
+
+    var bad_ks_align = f_ok;
+    var ks_un = prep.makeFakeFacts(&.{2 * 64}, .float32, 4);
+    ks_un.byte_offset = 4;
+    bad_ks_align.set(.k_s, ks_un);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PREFILL_NAX_I8_PAIRED_CONTRACT, .metal, &bad_ks_align, .{ .k_len = 64, .h_blk_stride = 0 }));
 }

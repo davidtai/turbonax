@@ -31,7 +31,7 @@ pub const ScoreI8Spec = struct {
     out: qs.Tensor,
     q_row_off: u32 = 0,
     causal_off: i32 = 0,
-    causal_ratio: i32 = 0,
+    causal_ratio: i32 = @intCast(graphs.RATIO_SERVED),
     /// Optional horizontal grid split override; 0 selects v1 `K12_MODE=3` (`target_tgs = 2048`).
     nsh_override: u32 = 0,
 };
@@ -61,9 +61,10 @@ fn validateScoreI8Dims(
     facts: *const op_contract.Facts(ScoreI8Arg),
     opts: ScoreI8Opts,
 ) op_contract.Error!op_contract.Need(ScoreI8Arg, ScoreI8Dims) {
-    // Narrowed to the served Qwen4 L263 domain verified by `tests/qsa_served_gate.zig`.
+    // Narrowed to the served Qwen4 L263 domain verified by `tests/qsa_served_gate.zig`,
+    // preserving v1 `qsa.zig:2059,2120` refusal of `ratio <= 0` (`causal_ratio == 4`).
     if (opts.q_row_off != 0 or opts.nsh_override != 0) return error.InvalidShape;
-    if (opts.causal_ratio != 0 and opts.causal_ratio != @as(i32, @intCast(graphs.RATIO_SERVED))) return error.InvalidShape;
+    if (opts.causal_ratio != @as(i32, @intCast(graphs.RATIO_SERVED))) return error.InvalidShape;
     const qqf = facts.get(.q_q) orelse return error.InvalidShape;
     const qsf = facts.get(.q_s) orelse return error.InvalidShape;
     const pqf = facts.get(.pool_q) orelse return error.InvalidShape;
@@ -126,13 +127,17 @@ pub const SCORE_I8_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_score_i8_nax_nsg4_f16_metal_math_mode,
 };
 
+/// Encodes `qsa_score_i8_nax_nsg4_f16` (Apple Metal 4.0 NAX). Caller MUST issue
+/// `enc.memoryBarrierBuffers()` before this call whenever `q_q`/`q_s`/`pool_q`/`pool_s` were
+/// written earlier in the same compute encoder, and again before `encodeSelectPacked` (and before
+/// reusing `out` to avoid WAR races).
 pub fn encodeScoreI8(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: ScoreI8Spec,
 ) prep.DispatchError!prep.DispatchResult {
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const facts: op_contract.Facts(ScoreI8Arg) = .init(.{
         .q_q = spec.q_q.facts(),
         .q_s = spec.q_s.facts(),
@@ -207,6 +212,30 @@ pub const SelectPackedPolicy = enum {
         };
     }
 
+    pub fn itemsThr(self: SelectPackedPolicy) u32 {
+        return switch (self) {
+            .f16_t128_k512_d8 => 32,
+            else => 16,
+        };
+    }
+
+    pub fn digits(self: SelectPackedPolicy) u32 {
+        return switch (self) {
+            .f16_t512_k512_d8, .f16_t128_k512_d8 => 8,
+            .f32_t512_k512_d11, .f32_t512_k64_d11, .f16_t512_k512_d11 => 11,
+        };
+    }
+
+    pub fn smemBytes(self: SelectPackedPolicy) u32 {
+        return switch (self) {
+            .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(512, 8),
+            .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(512, 11),
+            .f32_t512_k64_d11 => comptime graphs.selectSmemBytes(512, 11),
+            .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(128, 8),
+            .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(512, 11),
+        };
+    }
+
     pub fn bundle(self: SelectPackedPolicy) qs.KernelBundle {
         return switch (self) {
             .f16_t512_k512_d8 => .{
@@ -270,10 +299,21 @@ fn validateSelectPackedDims(
     if (sf.shape[0] != 1 or idf.shape[0] != 1) return error.InvalidShape;
     const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
     const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+    const topk = opts.policy.topK();
     if (try op_contract.checkedPosDimU32(idf.shape[1]) != seq_len or
-        try op_contract.checkedPosDimU32(idf.shape[2]) != opts.policy.topK())
+        try op_contract.checkedPosDimU32(idf.shape[2]) != topk)
     {
         return error.InvalidShape;
+    }
+    // Preserve v1 `qsa.zig:2644` invariant `K = min(nb, block_topk)` and `qsa.zig:2667-2691`
+    // policy windows (`k64` iff `nb == 64`; `DIGITS=8` only within `nb <= TGS * ITEMS_THR`).
+    if (opts.policy == .f32_t512_k64_d11) {
+        if (nb != 64) return error.InvalidShape;
+    } else {
+        if (nb < topk) return error.InvalidShape;
+        if (opts.policy.digits() == 8 and nb > opts.policy.tgs() * opts.policy.itemsThr()) {
+            return error.InvalidShape;
+        }
     }
 
     return .{
@@ -303,12 +343,32 @@ pub const SELECT_PACKED_CONTRACT: op_contract.OpContract(SelectPackedArg, prep.R
     .dims = validateSelectPackedDims,
 };
 
+/// Encodes `qsa_select_packed_*` for any of the 5 served radix policies. Caller MUST issue
+/// `enc.memoryBarrierBuffers()` after `encodeScoreI8` before this call, and again before
+/// `encodePrefillNaxI8Paired` or `encodeDecodeParts` (and before reusing `ids` to avoid WAR races).
 pub fn encodeSelectPacked(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: SelectPackedSpec,
 ) prep.DispatchError!prep.DispatchResult {
+    comptime {
+        const roots = [_]fusion.tree.Root{
+            graphs.graph_qsa_select_packed_f16_t512_k512_d8.single,
+            graphs.graph_qsa_select_packed_f32_t512_k512_d11.single,
+            graphs.graph_qsa_select_packed_f32_t512_k64_d11.single,
+            graphs.graph_qsa_select_packed_f16_t128_k512_d8.single,
+            graphs.graph_qsa_select_packed_f16_t512_k512_d11.single,
+        };
+        for (roots[1..]) |r| {
+            if (prep.bufSlot(r, "scores") != prep.bufSlot(roots[0], "scores") or
+                prep.bufSlot(r, "ids") != prep.bufSlot(roots[0], "ids") or
+                prep.paramsSlot(r) != prep.paramsSlot(roots[0]))
+            {
+                @compileError("select_packed policy ABI layout mismatch");
+            }
+        }
+    }
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const facts: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = spec.scores.facts(),
@@ -342,11 +402,11 @@ pub fn encodeSelectPacked(
         .graph_name = prep.graphNameFromBundle(bundle),
         .grid = grid,
         .tg = tg,
-        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
+        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = spec.policy.smemBytes() },
     };
 }
 
-test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K refusals" {
+test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals" {
     const r_sc = graphs.graph_qsa_score_i8_nax_nsg4_f16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_sc, "q_q"));
     try std.testing.expectEqual(@as(u32, 1), comptime prep.bufSlot(r_sc, "q_s"));
@@ -367,7 +427,8 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K re
     try std.testing.expectEqual(@as(u32, 4431), v_sc.dims.nb);
     try std.testing.expectEqual(@as(u32, 8), v_sc.dims.nsh);
 
-    // Narrowed domain refusals: unsupported causal_ratio, nonzero nsh_override, misaligned pool_q.
+    // Narrowed domain refusals: causal_ratio==0 or <0 (v1 ratio > 0), nonzero nsh_override, misaligned pool_q.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = 0 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = -1 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 4, .causal_ratio = 4 }));
 
@@ -377,7 +438,7 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K re
     bad_sc.set(.pool_q, pq_unaligned);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &bad_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_ratio = 4 }));
 
-    // A4 + B1: odd nb=4431 accepted; policy dtype mismatch & non-served ratio refused.
+    // A4 + B1: odd nb=4431 accepted; policy dtype mismatch, non-served ratio, nb < topK, and d8 window overflow refused.
     const f_sel: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 17724, 4431 }, .float16, 1),
         .ids = prep.makeFakeFacts(&.{ 1, 17724, 512 }, .int32, 2),
@@ -385,4 +446,30 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K re
     _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .ratio = 4 });
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f32_t512_k512_d11, .ratio = 4 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t512_k512_d8, .ratio = 8 }));
+    // t128_d8 refuses nb=4431 > 4096 (v1 qsa.zig:2682 window).
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel, .{ .policy = .f16_t128_k512_d8, .ratio = 4 }));
+    // d11 streaming (nb=9000 > 8192) accepted on d11, refused on d8.
+    const f_stream: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 64, 9000 }, .float16, 1),
+        .ids = prep.makeFakeFacts(&.{ 1, 64, 512 }, .int32, 2),
+    });
+    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d11, .ratio = 4 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d8, .ratio = 4 }));
+    // K=64 requires nb == 64 (v1 qsa.zig:2644 K = min(nb, topk)).
+    const f_k64_bad: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 4, 37 }, .float32, 1),
+        .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_bad, .{ .policy = .f32_t512_k64_d11, .ratio = 4 }));
+    const f_k64_over: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 4, 128 }, .float32, 1),
+        .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_over, .{ .policy = .f32_t512_k64_d11, .ratio = 4 }));
+    // nb < topK refused for K=512.
+    const f_small_nb: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 4, 256 }, .float16, 1),
+        .ids = prep.makeFakeFacts(&.{ 1, 4, 512 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_small_nb, .{ .policy = .f16_t512_k512_d8, .ratio = 4 }));
 }

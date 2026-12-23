@@ -1068,8 +1068,12 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): missing kvstats_part shape/bufs in '{bufs}' | '{cbytes}'")
                     b_s, hkv, kv_len, hd = (int(mc.group(i)) for i in (1, 2, 3, 4))
                     n_splits = gx // 32
-                    if b_s != 1 or hd != sizes.qsa_head_dim or gy != 2 * hkv * 8:
-                        raise ValueError(f"Detail line {dline_no} ({p}): kvstats_part shape mismatch [{b_s},{hkv},{kv_len},{hd}] gy={gy}")
+                    exp_splits = min(64, (kv_len + 255) // 256)
+                    if b_s != 1 or hd != sizes.qsa_head_dim or gy != 2 * hkv * 8 or n_splits != exp_splits:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): kvstats_part shape/splits mismatch "
+                            f"[{b_s},{hkv},{kv_len},{hd}] gy={gy} n_splits={n_splits} exp_splits={exp_splits}"
+                        )
                     raw_kv = hkv * kv_len * hd * 2
                     exp_part = max(4096, mlx_alloc_bucket(2 * hkv * n_splits * hd * 4))
                     if int(mb0.group(1)) < raw_kv or int(mb3.group(1)) < raw_kv or int(mb6.group(1)) != exp_part:
@@ -1288,6 +1292,33 @@ def parse_recording_texts(
                 v2_graph=map_v2_graph(base, gemv, swrot, sum_topk, group_sm, rot_rg, qsa, sizes),
             )
         )
+
+    # Cross-check QSA prefill kv_len labels against the exact c1-derived kv_len of the paired
+    # block-packed kvprep_256 (BLK_KV=1) row for the same (p01_cnt, short_cnt, hkv) tuple.
+    kvprep_blk_exact: dict[tuple[int, int, int], int] = {}
+    for r in rows:
+        if r.base_name == "tnx_qsa_kvprep_256" and r.qsa is not None and r.qsa.blk_kv:
+            for sh in r.shapes:
+                key = (sh.p01_cnt, sh.short_cnt, sh.k_dim)
+                if key in kvprep_blk_exact and kvprep_blk_exact[key] != sh.n_dim:
+                    raise ValueError(
+                        f"Ambiguous kvprep_256 exact kv_len for (p01={sh.p01_cnt}, short={sh.short_cnt}, hkv={sh.k_dim})"
+                    )
+                kvprep_blk_exact[key] = sh.n_dim
+    for r in rows:
+        if r.base_name == "tnx_qsa_prefill_nax_i8_paired":
+            for sh in r.shapes:
+                key = (sh.p01_cnt, sh.short_cnt, sh.gy)
+                if key not in kvprep_blk_exact:
+                    raise ValueError(
+                        f"Line {r.record_line} ({r.pipeline}): prefill shape (q_len={sh.n_dim}, p01={sh.p01_cnt}, "
+                        f"short={sh.short_cnt}, hkv={sh.gy}) has no matching exact-c1 kvprep_256 (BLK_KV=1) row"
+                    )
+                exact_kv = kvprep_blk_exact[key]
+                if sh.k_dim != exact_kv:
+                    raise ValueError(
+                        f"Line {r.record_line} ({r.pipeline}): prefill kv_len={sh.k_dim} != paired kvprep_256 exact c1 kv_len={exact_kv}"
+                    )
 
     return runs_hdr, expected_unique, rows
 
