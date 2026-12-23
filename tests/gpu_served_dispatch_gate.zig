@@ -960,7 +960,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hc_gate.runHcHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29 + 12,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29 + 12 + 8,
     );
 }
 
@@ -1218,6 +1218,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             .hc_prefill_down,
             .hc_silu_quant_rf_part,
             .hc_up_mix_prefill_from_h,
+            .quant_rot,
             => continue,
             else => {},
         }

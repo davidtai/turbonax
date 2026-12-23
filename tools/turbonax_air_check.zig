@@ -1098,7 +1098,66 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_hc_up_mix_dir.metal",
         .file_mut = "air_hc_up_mix_mut.metal",
     },
-    // Proof 28: Prefill INT8 NAX Router + Gate (`MoeRouterTopkGatePrefillI8Core`, L132).
+    // Proof 28: H=256 FWHT Rotation BF16 (`Hint8RotCore` + `QuantBf16Vec8Loader` -> `QuantFwht256Hook` -> `RotOutBf16Store`).
+    .{
+        .name = "quant_hint8_rot_bf16",
+        .filename = "quant_hint8_rot_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__quant_hint8_rot_bf16(",
+        .gen_fn = "qs_fus__quant_hint8_rot_bf16",
+        .dir_fn = "qs_direct__quant_hint8_rot_bf16",
+        .direct_tail =
+        \\struct QsDirectQuantHint8RotBf16Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
+        \\    typedef ::qs_hooks::RotOutBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__quant_hint8_rot_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 1),
+        \\    QS_PARAM(::qs_gen__quant_hint8_rot_bf16__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__quant_hint8_rot_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_x_rot };
+        \\    ::qs_cores::Hint8RotCore::template run<QsDirectQuantHint8RotBf16Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
+        .mut_replacement = "metal::vec<bfloat, 2>(bfloat(v0 + 1.0f), bfloat(v1));",
+        .file_gen = "air_quant_hint8_rot_gen.metal",
+        .file_dir = "air_quant_hint8_rot_dir.metal",
+        .file_mut = "air_quant_hint8_rot_mut.metal",
+    },
+    // Proof 29: H=256 Block-256 Pipelined Int8 Quantizer (`QuantB256FastCore` + `QuantBf16Vec8Loader` -> `QuantFwht256Hook` -> `QuantBlockMajorStore`).
+    .{
+        .name = "quant_b256_fast_bf16",
+        .filename = "quant_b256_fast_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__quant_b256_fast_bf16(",
+        .gen_fn = "qs_fus__quant_b256_fast_bf16",
+        .dir_fn = "qs_direct__quant_b256_fast_bf16",
+        .direct_tail =
+        \\struct QsDirectQuantB256FastBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
+        \\    typedef ::qs_hooks::QuantBlockMajorStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__quant_b256_fast_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_OUT(qs_i8, qs__op_q, 1),
+        \\    QS_BUF_OUT(float, qs__op_s, 2),
+        \\    QS_PARAM(::qs_gen__quant_b256_fast_bf16__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__quant_b256_fast_bf16__metal::Bindings qs__b = { qs__op_x, qs__op_q, qs__op_s };
+        \\    ::qs_cores::QuantB256FastCore::template run<QsDirectQuantB256FastBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)",
+        .mut_replacement = "metal::clamp(metal::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+        .file_gen = "air_quant_b256_fast_gen.metal",
+        .file_dir = "air_quant_b256_fast_dir.metal",
+        .file_mut = "air_quant_b256_fast_mut.metal",
+    },
+    // Proof 30: Prefill INT8 NAX Router + Gate (`MoeRouterTopkGatePrefillI8Core`, L132).
     .{
         .name = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
         .filename = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal.metal",
