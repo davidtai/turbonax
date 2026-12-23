@@ -14,6 +14,7 @@ const nax_int8_graphs = @import("nax_int8_graphs");
 const qsa_graphs = @import("qsa_graphs");
 const gdn_graphs = @import("gdn_graphs");
 const hc_graphs = @import("hc_graphs");
+const dense_int8_graphs = @import("dense_int8_graphs");
 const quant_graphs = @import("quant_graphs");
 const sign_lut = @import("sign_lut");
 
@@ -82,9 +83,10 @@ fn injectGemvTile(
             "        QS_STATIC_CONSTEXPR qs_u32 BN = {d}u;\n" ++
             "        QS_STATIC_CONSTEXPR qs_u32 FG = {d}u;\n" ++
             "        QS_STATIC_CONSTEXPR qs_u32 NSG = {d}u;\n" ++
+            "        QS_STATIC_CONSTEXPR qs_u32 RPT = {d}u;\n" ++
             "        QS_STATIC_CONSTEXPR bool PAIR = {s};\n" ++
             "    }};\n",
-        .{ gt.bm, gt.bn, gt.fg, gt.nsg, if (gt.pair) "true" else "false" },
+        .{ gt.bm, gt.bn, gt.fg, gt.nsg, gt.rpt, if (gt.pair) "true" else "false" },
     );
     try w.writeAll(hdr[insert_at..]);
     return aw.toOwnedSlice();
@@ -152,6 +154,13 @@ fn emitOneGraph(
             }
         };
         switch (root) {
+            .matmul => |m| {
+                if (m.slots.act_prepass) |n| Helper.addNode(&hdrs, &count, n);
+                if (m.slots.act) |n| Helper.addNode(&hdrs, &count, n);
+                Helper.addNode(&hdrs, &count, m.slots.weight);
+                if (m.slots.k_fold) |n| Helper.addNode(&hdrs, &count, n);
+                Helper.addNode(&hdrs, &count, m.slots.store);
+            },
             .gemv => |g| {
                 if (g.slots.act_prepass) |n| Helper.addNode(&hdrs, &count, n);
                 if (g.slots.act) |n| Helper.addNode(&hdrs, &count, n);
@@ -463,6 +472,9 @@ pub fn main(init: std.process.Init) !void {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (hc_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (dense_int8_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (quant_graphs.GRAPHS) |entry| {

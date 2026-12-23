@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+// Composable Apple Metal 4.0 Dense B256F Int8 GEMM Hooks (`groups/dense_int8/`).
+//
+// Swappable KGDAG slots shared across `DenseInt8FoldCore` (16 served `turbonax_gemm_fold_m2_*` rows)
+// and `DenseInt8NarrowCore` (`L188` `tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4` + zero-copy block-major xs):
+//   - `.in`   (`DenseFold128x64S3Loader`, `DenseFold64x128S3_2DLoader`,
+//              `DenseFold64x128S4_2DLoader`, `DenseFold64x128S0Loader`,
+//              `DenseNarrowRowXsLoader`, `DenseNarrowBlkXsLoader`):
+//              owns tile dimensions `(BM, BN, NSG, SWZ, ORDER2D)`, TG coordinate mapping,
+//              device `tA`/`tB` tensor views, and per-block scale staging/lookup.
+//   - `.store` (`DenseFoldBf16Store`, `DenseNarrowBf16Store`):
+//              owns output cooperative-tensor / edge-tile BF16 store (`0-ULP` bit-exact with
+//              `src/kernels/gemm.metal` MODE 2 and `src/w8a8/hint8_decode_narrow.metal` NARROW_OP 1).
+
+#ifndef QS_DENSE_INT8_HOOKS_QKH_HPP
+#define QS_DENSE_INT8_HOOKS_QKH_HPP
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+
+namespace qs_hooks {
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Always-inline held-mask helper (mirrors src/mpp.metal::tnx_held_mask without modifying src/;
+// Metal 4.0 AIR lint rejects unintended outlines when mpp.metal's non-always_inline wrapper outlines).
+template <int CAP, typename C>
+static QS_DEVICE QS_FORCEINLINE ulong qs_dense_i8_held_mask(thread C& c, thread bool& over) {
+    static_assert(CAP <= 64, "one bit an element");
+    over = over || short(c.get_capacity()) > CAP;
+    ulong m = 0;
+#pragma clang loop unroll(full)
+    for (short i = 0; i < CAP; i++) m |= (i < short(c.get_capacity()) && c.is_valid_element(i)) ? (1ul << i) : 0ul;
+    return m;
+}
+#endif
+
+/// Parameterized B256F block-major fold schedule & loader policy for `DenseInt8FoldCore`.
+/// Matches `src/kernels/gemm.metal` (`MODE == 2, INT8 == 1, FB == 256, WROW == 0, SPLIT == 1,
+/// NO_DEAD_TG == 0`) with compile-time `K_V` (`NB = K_V / 256`, exact `SG_B = NB` TG SRAM)
+/// and 0-ULP bit-exact arithmetic and swizzle geometry.
+template <int BM_V, int BN_V, int NSG_V, int SWZ_V, bool ORDER2D_V, int K_V>
+struct DenseFoldB256LoaderImpl {
+    QS_STATIC_CONSTEXPR int kBm = BM_V;
+    QS_STATIC_CONSTEXPR int kBn = BN_V;
+    QS_STATIC_CONSTEXPR int kNsg = NSG_V;
+    QS_STATIC_CONSTEXPR int kSwz = SWZ_V;
+    QS_STATIC_CONSTEXPR bool kOrder2d = ORDER2D_V;
+    QS_STATIC_CONSTEXPR int kK = K_V;
+    QS_STATIC_CONSTEXPR int kFb = 256;
+    QS_STATIC_CONSTEXPR int kNb = K_V / 256;
+    QS_STATIC_CONSTEXPR int kSgB = K_V / 256;
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    /// Decodes `tg_x` into `(tm, tn)` matching `src/kernels/gemm.metal` (`NO_DEAD_TG == 0`, `SPLIT == 1`).
+    /// Returns false if this padded threadgroup is outside `[0, TM) x [0, TN)`.
+    static QS_DEVICE QS_FORCEINLINE bool decode_tile(
+        int tg_x,
+        int m_rows,
+        int n_cols,
+        thread int& tm_out,
+        thread int& tn_out
+    ) {
+        const int tn_tot = (n_cols + kBn - 1) / kBn;
+        const int tm_tot = (m_rows + kBm - 1) / kBm;
+        const int grp = metal::min(1 << kSwz, tm_tot);
+        int tm;
+        int tn;
+        if constexpr (kOrder2d) {
+            const int gc = ((1 << kSwz) < tn_tot) ? (1 << kSwz) : tn_tot;
+            const int bc = (tn_tot + gc - 1) / gc;
+            const int blk = tg_x / (grp * gc);
+            const int w_ = tg_x % (grp * gc);
+            tm = (blk / bc) * grp + (w_ % grp);
+            tn = (blk % bc) * gc + (w_ / grp);
+        } else {
+            const int gi = tg_x / (grp * tn_tot);
+            const int rr = tg_x % (grp * tn_tot);
+            tm = gi * grp + (rr % grp);
+            tn = rr / grp;
+        }
+        if (tm >= tm_tot || tn >= tn_tot) return false;
+        tm_out = tm;
+        tn_out = tn;
+        return true;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_scales(
+        QS_CONST_REF(Bindings) b,
+        int tid,
+        int m0,
+        int n0,
+        int m_rows,
+        int n_cols,
+        threadgroup float* sx,
+        threadgroup float* sw
+    ) {
+        constexpr int NT = kNsg * 32;
+        if constexpr (kNb * kBm <= NT) {
+            if (tid < kNb * kBm) {
+                const int bi = tid / kBm;
+                const int r = tid % kBm;
+                sx[tid] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
+            }
+        } else {
+            static_assert((kNb * kBm) % NT == 0, "kNb * kBm must divide NT");
+            constexpr int ITERS_X = (kNb * kBm) / NT;
+#pragma clang loop unroll(full)
+            for (int it = 0; it < ITERS_X; ++it) {
+                const int idx = it * NT + tid;
+                const int bi = idx / kBm;
+                const int r = idx % kBm;
+                sx[idx] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
+            }
+        }
+        if constexpr (kNb * kBn <= NT) {
+            if (tid < kNb * kBn) {
+                const int bi = tid / kBn;
+                const int col = tid % kBn;
+                sw[tid] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
+            }
+        } else {
+            static_assert((kNb * kBn) % NT == 0, "kNb * kBn must divide NT");
+            constexpr int ITERS_W = (kNb * kBn) / NT;
+#pragma clang loop unroll(full)
+            for (int it = 0; it < ITERS_W; ++it) {
+                const int idx = it * NT + tid;
+                const int bi = idx / kBn;
+                const int col = idx % kBn;
+                sw[idx] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
+            }
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int8_t* x_tile_ptr(
+        QS_CONST_REF(Bindings) b,
+        int m0
+    ) {
+        return const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_x)) + size_t(m0) * size_t(kK);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int8_t* w_tile_ptr(
+        QS_CONST_REF(Bindings) b,
+        int n0
+    ) {
+        return const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w)) + size_t(n0) * size_t(kK);
+    }
+#endif
+};
+
+#define QS_DEFINE_DENSE_FOLD_LOADER(NAME, BM_V, BN_V, NSG_V, SWZ_V, ORDER2D_V, K_V) \
+struct NAME { \
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true; \
+    typedef DenseFoldB256LoaderImpl<BM_V, BN_V, NSG_V, SWZ_V, ORDER2D_V, K_V> Impl; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
+        return float(ctx.qs__op_x[0]); \
+    } \
+};
+
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold128x64S3K512Loader,    128,  64, 8, 3, false,  512)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold128x64S3K2048Loader,   128,  64, 8, 3, false, 2048)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold128x64S3K4096Loader,   128,  64, 8, 3, false, 4096)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S3_2DK512Loader,  64, 128, 8, 3, true,   512)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S3_2DK1024Loader, 64, 128, 8, 3, true,  1024)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S3_2DK2048Loader, 64, 128, 8, 3, true,  2048)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S3_2DK4096Loader, 64, 128, 8, 3, true,  4096)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S4_2DK2048Loader, 64, 128, 8, 4, true,  2048)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K1024Loader,    64, 128, 8, 0, false, 1024)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K2048Loader,    64, 128, 8, 0, false, 2048)
+#undef QS_DEFINE_DENSE_FOLD_LOADER
+
+/// BF16 cooperative-tensor + edge-tile store for `DenseInt8FoldCore` (writes `qs__op_y`).
+struct DenseFoldBf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y[0] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <int BM_V, int BN_V, int CAP_V, typename OpT, typename AT, typename BT, typename AccT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_tile(
+        QS_CONST_REF(Bindings) b,
+        thread OpT& op,
+        thread const AT& a0,
+        thread const BT& b0,
+        ulong hm,
+        bool all_held,
+        bool over,
+        thread AccT& acc,
+        int m0,
+        int n0,
+        int rows,
+        int cols,
+        int m_rows,
+        int n_cols
+    ) {
+        using namespace mpp::tensor_ops;
+        (void)a0;
+        (void)b0;
+        auto dT = op.template get_destination_cooperative_tensor<AT, BT, bfloat>();
+        if (all_held) {
+#pragma clang loop unroll(full)
+            for (short i_ = 0; i_ < CAP_V; ++i_) dT[i_] = bfloat(acc[i_]);
+        } else {
+#pragma clang loop unroll(full)
+            TNX_FOR_HELD_IN_V(hm, CAP_V, i_) dT[i_] = bfloat(acc[i_]);
+        }
+        if (over) {
+            TNX_FOR_HELD_V(dT, i_) dT[i_] = bfloat(TNX_NAN);
+        }
+        device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
+        if (rows == BM_V && cols == BN_V) {
+            tensor<device bfloat, extents<int32_t, BN_V, BM_V>, tensor_inline> tC(
+                y + size_t(m0) * size_t(n_cols) + size_t(n0),
+                extents<int32_t, BN_V, BM_V>(),
+                array<int32_t, 2>({1, n_cols})
+            );
+            dT.store(tC);
+        } else {
+            TNX_FOR_HELD(dT, i_, r_, c_) {
+                const int n = n0 + c_;
+                const int m = m0 + r_;
+                if (m < m_rows && n < n_cols) {
+                    y[size_t(m) * size_t(n_cols) + size_t(n)] = dT[i_];
+                }
+            }
+        }
+    }
+#endif
+};
+
+/// Parameterized narrow 16x64 B256F loader policy (`XS_BLK_MAJOR = false` for served `L188`
+/// `tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4`, or `true` for zero-copy block-major `xs [K/256, M]`).
+template <bool XS_BLK_MAJOR_V>
+struct DenseNarrowB256LoaderImpl {
+    QS_STATIC_CONSTEXPR int kBm = 16;
+    QS_STATIC_CONSTEXPR int kBn = 64;
+    QS_STATIC_CONSTEXPR int kNsg = 4;
+    QS_STATIC_CONSTEXPR bool kXsBlkMajor = XS_BLK_MAJOR_V;
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_xq);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int8_t* wq_ptr(QS_CONST_REF(Bindings) b) {
+        return const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_wq));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_xs(
+        QS_CONST_REF(Bindings) b,
+        int g,
+        int row,
+        int m_rows,
+        int nb
+    ) {
+        if (row >= m_rows) return 0.0f;
+        if constexpr (kXsBlkMajor) {
+            return float(b.qs__op_xs[size_t(g) * size_t(m_rows) + size_t(row)]);
+        } else {
+            return float(b.qs__op_xs[size_t(row) * size_t(nb) + size_t(g)]);
+        }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_ws(
+        QS_CONST_REF(Bindings) b,
+        int g,
+        int col,
+        int n_cols
+    ) {
+        return float(b.qs__op_ws[size_t(g) * size_t(n_cols) + size_t(col)]);
+    }
+#endif
+};
+
+/// Narrow 16x64 B256F loader with row-major `xs [M, K/256]` and block-major `ws [K/256, N]` (L188).
+struct DenseNarrowRowXsLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    typedef DenseNarrowB256LoaderImpl<false> Impl;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return float(ctx.qs__op_xq[0]);
+    }
+};
+
+/// Narrow 16x64 B256F loader with block-major `xs [K/256, M]` and block-major `ws [K/256, N]`.
+struct DenseNarrowBlkXsLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    typedef DenseNarrowB256LoaderImpl<true> Impl;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return float(ctx.qs__op_xq[0]);
+    }
+};
+
+/// BF16 output store for `DenseInt8NarrowCore` (writes `qs__op_y`).
+struct DenseNarrowBf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y[0] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <int CAP_V, typename CT, typename AccT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_tile(
+        QS_CONST_REF(Bindings) b,
+        thread CT& ct_c,
+        ulong hm,
+        bool all_held,
+        bool over,
+        thread AccT& acc,
+        int m0,
+        int n0,
+        int m_rows,
+        int n_cols
+    ) {
+        device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
+        if (over) {
+            TNX_FOR_HELD(ct_c, idx_, row_, col_) {
+                if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
+                    y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = bfloat(TNX_NAN);
+                }
+            }
+        } else if (all_held) {
+#pragma clang loop unroll(full)
+            TNX_FOR_ALL_IN(CAP_V, ct_c, idx_, row_, col_) {
+                if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
+                    y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = bfloat(acc[idx_]);
+                }
+            }
+        } else {
+#pragma clang loop unroll(full)
+            TNX_FOR_HELD_IN(hm, CAP_V, ct_c, idx_, row_, col_) {
+                if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
+                    y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = bfloat(acc[idx_]);
+                }
+            }
+        }
+    }
+#endif
+};
+
+} // namespace qs_hooks
+
+#endif // QS_DENSE_INT8_HOOKS_QKH_HPP

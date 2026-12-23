@@ -100,6 +100,12 @@ GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
     r"([a-z0-9_]+)$"
 )
+GDN_DECODE_1DISP_STRIDED_PIPE_RE = re.compile(
+    r"^qs_ck_tnx_gdn_decode_1disp_strided_"
+    r"(bfloat16_t)_(bfloat16_t|float)_(float)_(bfloat16_t)_(bfloat16_t)_"
+    r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
+    r"([a-z0-9_]+)$"
+)
 HC_L1_FAST_BASES = ("tnx_hc_l1_fast", "tnx_hc_l1_fast_write")
 HC_L2_U2V_BASES = ("tnx_hc_silu_rot_up_mix2_u2v", "tnx_hc_silu_rot_up_mix2_u2v_inj")
 HC_PREFILL_DOWN_BASES = (
@@ -108,6 +114,12 @@ HC_PREFILL_DOWN_BASES = (
 )
 HC_SILU_QUANT_RF_PART_BASE = "tnx_hc_silu_quant_rf_part_inj_f16"
 HC_UP_MIX_PREFILL_FROM_H_BASE = "tnx_hc_up_mix_prefill_from_h"
+DENSE_FOLD_BASE_RE = re.compile(
+    r"^turbonax_gemm_fold_m2_(\d+)x(\d+)_sg(\d+)_s(\d+)(_2d)?_k(\d+)_b(\d+)$"
+)
+DENSE_NARROW_BASE_RE = re.compile(
+    r"^tnx_gemm_i8_narrow_b256f_(bmaj|xsmaj)_bn(\d+)_sg(\d+)$"
+)
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
 C1_SHAPE2_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
 C1_8_SHAPE_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
@@ -168,6 +180,7 @@ class RecordedShape:
     count: int
     n_dim: int
     k_dim: int
+    m_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -394,6 +407,28 @@ class GdnWyStateOutSpec:
 
 
 @dataclass(frozen=True)
+class GdnDecode1DispStridedSpec:
+    st_t: str
+    hk: int
+    hv: int
+    dk: int
+    dv: int
+    conv_c: int
+    tl: int
+    qs_stride: int
+    linear: int
+    z_off: int
+    z_stride: int
+    eps_bits: int
+    ab_stride: int
+    a_off: int
+    b_off: int
+    v1_kernel_name: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class HcL1FastSpec:
     hc: int
     hidden: int
@@ -471,6 +506,33 @@ class HcUpMixPrefillFromHSpec:
 
 
 @dataclass(frozen=True)
+class DenseFoldSpec:
+    bm: int
+    bn: int
+    nsg: int
+    swz: int
+    order2d: bool
+    split: int
+    fb: int
+    n_dim: int
+    k_dim: int
+    out_t: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class DenseNarrowSpec:
+    bm: int
+    bn: int
+    nsg: int
+    xs_blk_major: bool
+    out_t: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class QuantRotSpec:
     kind: str  # "hint8_rot", "quant_b256_r1", "quant_b256_fast", "quant_smallm_b256", "quant_moe_rot256_fast2"
     out_dtype: str  # "bfloat16", "float16", "float32", or "int8"
@@ -513,6 +575,7 @@ class DispatchRow:
     qsa: QsaSpec | None
     router_softmax: RouterSoftmaxSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
+    gdn_decode_1disp_strided: GdnDecode1DispStridedSpec | None
     gdn_rot_and_ab: GdnRotAndAbSpec | None
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None
     gdn_wy_prep: GdnWyPrepSpec | None
@@ -522,6 +585,8 @@ class DispatchRow:
     hc_prefill_down: HcPrefillDownSpec | None
     hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None
     hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None
+    dense_i8_fold: DenseFoldSpec | None
+    dense_i8_narrow: DenseNarrowSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -1167,6 +1232,36 @@ def derive_gdn_wy_state_out_spec(tmpl: dict[str, str]) -> GdnWyStateOutSpec:
     )
 
 
+def derive_gdn_decode_1disp_strided_spec(pipeline: str) -> GdnDecode1DispStridedSpec:
+    m = GDN_DECODE_1DISP_STRIDED_PIPE_RE.match(pipeline)
+    if not m:
+        raise ValueError(f"Malformed gdn_decode_1disp_strided pipeline name: {pipeline}")
+    st_t = "bfloat16" if m.group(2) == "bfloat16_t" else "float32"
+    hk, hv, dk, dv, conv_c, tl, qs_stride, linear, z_off, z_stride, eps_bits, ab_stride, a_off, b_off = (
+        int(m.group(i)) for i in range(6, 20)
+    )
+    return GdnDecode1DispStridedSpec(
+        st_t=st_t,
+        hk=hk,
+        hv=hv,
+        dk=dk,
+        dv=dv,
+        conv_c=conv_c,
+        tl=tl,
+        qs_stride=qs_stride,
+        linear=linear,
+        z_off=z_off,
+        z_stride=z_stride,
+        eps_bits=eps_bits,
+        ab_stride=ab_stride,
+        a_off=a_off,
+        b_off=b_off,
+        v1_kernel_name="tnx_gdn_decode_1disp_strided",
+        v1_source="src/qwen4/epilogue.metal",
+        v1_defines="#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 1\n",
+    )
+
+
 def derive_hc_l1_fast_spec(base: str, tmpl: dict[str, str]) -> HcL1FastSpec:
     with_write = base == "tnx_hc_l1_fast_write"
     return HcL1FastSpec(
@@ -1270,6 +1365,57 @@ def derive_hc_up_mix_prefill_from_h_spec(tmpl: dict[str, str]) -> HcUpMixPrefill
         up_vec4=int(tmpl["UP_VEC4"]),
         v1_source="src/qwen4/hc.metal",
         v1_defines="#define HC_MODE 6\n#define FROM_H 1\n",
+    )
+
+
+def derive_dense_fold_spec(base: str, tmpl: dict[str, str]) -> DenseFoldSpec:
+    m = DENSE_FOLD_BASE_RE.match(base)
+    if not m:
+        raise ValueError(f"Unknown dense_i8_fold base_name: {base}")
+    bm, bn, nsg, swz = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    order2d = m.group(5) is not None
+    split, fb = int(m.group(6)), int(m.group(7))
+    v1_defs = (
+        f"#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n"
+        f"#define BM {bm}\n#define BN {bn}\n#define NSG {nsg}\n#define BK 64\n"
+        f"#define SWZ {swz}\n#define ORDER2D {1 if order2d else 0}\n#define SPLIT {split}\n"
+        f"#define FB {fb}\n#define WROW 0\n#define MODE2_PIPE 0\n#define NO_DEAD_TG 0\n"
+    )
+    return DenseFoldSpec(
+        bm=bm,
+        bn=bn,
+        nsg=nsg,
+        swz=swz,
+        order2d=order2d,
+        split=split,
+        fb=fb,
+        n_dim=int(tmpl["N"]),
+        k_dim=int(tmpl["K"]),
+        out_t=tmpl["T"],
+        v1_source="src/kernels/gemm.metal",
+        v1_defines=v1_defs,
+    )
+
+
+def derive_dense_narrow_spec(base: str, tmpl: dict[str, str]) -> DenseNarrowSpec:
+    m = DENSE_NARROW_BASE_RE.match(base)
+    if not m:
+        raise ValueError(f"Unknown dense_i8_narrow base_name: {base}")
+    xs_blk_major = m.group(1) == "xsmaj"
+    bn, nsg = int(m.group(2)), int(m.group(3))
+    xs_def = "#define XS_BLK_MAJOR 1\n" if xs_blk_major else ""
+    v1_defs = (
+        f"#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n"
+        f"{xs_def}#define BN {bn}\n#define NSG {nsg}\n"
+    )
+    return DenseNarrowSpec(
+        bm=16,
+        bn=bn,
+        nsg=nsg,
+        xs_blk_major=xs_blk_major,
+        out_t=tmpl["T"],
+        v1_source="src/w8a8/hint8_decode_narrow.metal",
+        v1_defines=v1_defs,
     )
 
 
@@ -1556,6 +1702,7 @@ def map_v2_graph(
     qsa: QsaSpec | None = None,
     router_softmax: RouterSoftmaxSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
+    gdn_decode_1disp_strided: GdnDecode1DispStridedSpec | None = None,
     gdn_rot_and_ab: GdnRotAndAbSpec | None = None,
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
     gdn_wy_prep: GdnWyPrepSpec | None = None,
@@ -1565,6 +1712,8 @@ def map_v2_graph(
     hc_prefill_down: HcPrefillDownSpec | None = None,
     hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None = None,
     hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None = None,
+    dense_i8_fold: DenseFoldSpec | None = None,
+    dense_i8_narrow: DenseNarrowSpec | None = None,
     sizes: V2SupportedSizes | None = None,
     quant_rot: QuantRotSpec | None = None,
     coop_b256: CoopB256Spec | None = None,
@@ -1665,6 +1814,8 @@ def map_v2_graph(
         ):
             return "gdn_decode_replay_bf16"
         return None
+    if gdn_decode_1disp_strided is not None:
+        return None
     if gdn_rot_and_ab is not None:
         if (
             gdn_rot_and_ab.k_dim == sizes.gdn_rot_k
@@ -1704,6 +1855,8 @@ def map_v2_graph(
         ):
             if gdn_wy_prep.a_log_t == "bfloat16" and not gdn_wy_prep.has_conv_init:
                 return "gdn_wy_prep_v6_bf16"
+            if gdn_wy_prep.a_log_t == "bfloat16" and gdn_wy_prep.has_conv_init:
+                return "gdn_wy_prep_v6_bf16_init"
             if gdn_wy_prep.a_log_t == "float32" and not gdn_wy_prep.has_conv_init:
                 return "gdn_wy_prep_v6_f32_alog"
             if gdn_wy_prep.a_log_t == "float32" and gdn_wy_prep.has_conv_init:
@@ -1719,12 +1872,11 @@ def map_v2_graph(
             and gdn_wy_state_out.seg_g == sizes.gdn_seg_g
             and gdn_wy_state_out.qk_chunk == 0
         ):
-            if gdn_wy_state_out.st_t == "bfloat16" and gdn_wy_state_out.s_out_t and not gdn_wy_state_out.has_ssm_init:
-                return "gdn_wy_state_out_v6_dv8_bf16_tail"
-            if gdn_wy_state_out.st_t == "float32":
+            if gdn_wy_state_out.st_t in ("bfloat16", "float32"):
+                st_s = "f32" if gdn_wy_state_out.st_t == "float32" else "bf16"
                 tail_s = "tail" if gdn_wy_state_out.s_out_t else "aligned"
                 init_s = "_init" if gdn_wy_state_out.has_ssm_init else ""
-                return f"gdn_wy_state_out_v6_dv8_f32_{tail_s}{init_s}"
+                return f"gdn_wy_state_out_v6_dv8_{st_s}_{tail_s}{init_s}"
         return None
     if hc_l1_fast is not None:
         if (
@@ -1797,6 +1949,40 @@ def map_v2_graph(
                 return "hc_up_mix_prefill_from_h_bn128_swz1"
             if hc_up_mix_prefill_from_h.bn == 32 and hc_up_mix_prefill_from_h.hc6_swz == 0:
                 return "hc_up_mix_prefill_from_h_bn32_swz0"
+        return None
+    if dense_i8_fold is not None:
+        if (
+            dense_i8_fold.out_t == "bfloat16"
+            and dense_i8_fold.nsg == 8
+            and dense_i8_fold.split == 1
+            and dense_i8_fold.fb == 256
+        ):
+            key = (dense_i8_fold.bm, dense_i8_fold.bn, dense_i8_fold.swz, dense_i8_fold.order2d, dense_i8_fold.k_dim)
+            return {
+                (128, 64, 3, False, 512): "dense_i8_fold_128x64_sg8_s3_k512_bf16",
+                (128, 64, 3, False, 2048): "dense_i8_fold_128x64_sg8_s3_k2048_bf16",
+                (128, 64, 3, False, 4096): "dense_i8_fold_128x64_sg8_s3_k4096_bf16",
+                (64, 128, 3, True, 512): "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16",
+                (64, 128, 3, True, 1024): "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16",
+                (64, 128, 3, True, 2048): "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16",
+                (64, 128, 3, True, 4096): "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16",
+                (64, 128, 4, True, 2048): "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16",
+                (64, 128, 0, False, 1024): "dense_i8_fold_64x128_sg8_s0_k1024_bf16",
+                (64, 128, 0, False, 2048): "dense_i8_fold_64x128_sg8_s0_k2048_bf16",
+            }.get(key)
+        return None
+    if dense_i8_narrow is not None:
+        if (
+            dense_i8_narrow.out_t == "bfloat16"
+            and dense_i8_narrow.bm == 16
+            and dense_i8_narrow.bn == 64
+            and dense_i8_narrow.nsg == 4
+        ):
+            return (
+                "dense_i8_narrow_16x64_sg4_xsbm_bf16"
+                if dense_i8_narrow.xs_blk_major
+                else "dense_i8_narrow_16x64_sg4_bf16"
+            )
         return None
     if swiglu_rot is not None:
         if (
@@ -1964,12 +2150,22 @@ def map_v2_graph(
         return None
     if gemv is None:
         return None
-    if gemv.b_blk != 256 or gemv.xt != "bfloat16" or gemv.ty != "bfloat16":
+    if gemv.b_blk != 256 or gemv.xt != "bfloat16":
         return None
-    if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
-        return "nax_int8_gemv_i8_b256f_m1_bf16"
-    if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= sizes.max_compiled_bm:
-        return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
+    if gemv.ty == "bfloat16":
+        if base == "tnx_hint8_gemv_blk_fast3" and gemv.bm == 1:
+            return "nax_int8_gemv_i8_b256f_m1_bf16"
+        if base == "tnx_hint8_gemv_blk_nsg4" and 2 <= gemv.bm <= sizes.max_compiled_bm:
+            return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_bf16"
+        if base == "tnx_hint8_gemv_blk_fast1" and 1 <= gemv.bm <= 6:
+            return f"nax_int8_gemv_i8_b256f_fast1_m{gemv.bm}_bf16"
+        return None
+    if gemv.ty == "float32":
+        if base == "tnx_hint8_gemv_blk_fast1" and 1 <= gemv.bm <= 6:
+            return f"nax_int8_gemv_i8_b256f_fast1_m{gemv.bm}_f32"
+        if base == "tnx_hint8_gemv_blk_nsg4" and 7 <= gemv.bm <= sizes.max_compiled_bm:
+            return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_f32"
+        return None
     return None
 
 
@@ -2123,6 +2319,7 @@ def parse_recording_texts(
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
+        is_gdn_d1d = GDN_DECODE_1DISP_STRIDED_PIPE_RE.match(p) is not None
         is_gdn_rot_ab = base == "tnx_gdn_rot_and_ab"
         is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
         is_gdn_wy_prep = GDN_WY_PREP_V6_PIPE_RE.match(p) is not None
@@ -2132,6 +2329,8 @@ def parse_recording_texts(
         is_hc_prefill_down = base in HC_PREFILL_DOWN_BASES
         is_hc_silu_quant = base == HC_SILU_QUANT_RF_PART_BASE
         is_hc_up_mix = base == HC_UP_MIX_PREFILL_FROM_H_BASE
+        is_dense_fold = DENSE_FOLD_BASE_RE.match(base) is not None
+        is_dense_narrow = DENSE_NARROW_BASE_RE.match(base) is not None
         is_quant_rot = base in QUANT_ROT_BASES
         is_coop_b256 = base in COOP_B256_BASES
         family = (
@@ -2163,6 +2362,8 @@ def parse_recording_texts(
             if is_det5_fin
             else "gdn_decode_replay"
             if is_gdn_replay
+            else "gdn_decode_1disp_strided"
+            if is_gdn_d1d
             else "gdn_rot_and_ab"
             if is_gdn_rot_ab
             else "gdn_norm_gate_quant"
@@ -2181,6 +2382,10 @@ def parse_recording_texts(
             if is_hc_silu_quant
             else "hc_up_mix_prefill_from_h"
             if is_hc_up_mix
+            else "dense_i8_fold"
+            if is_dense_fold
+            else "dense_i8_narrow"
+            if is_dense_narrow
             else "quant_rot"
             if is_quant_rot
             else "moe_coop_b256"
@@ -2201,6 +2406,7 @@ def parse_recording_texts(
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
+        gdn_d1d = derive_gdn_decode_1disp_strided_spec(p) if is_gdn_d1d else None
         gdn_rot_ab = derive_gdn_rot_and_ab_spec(tmpl) if is_gdn_rot_ab else None
         gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
         gdn_wy_prep = derive_gdn_wy_prep_spec(p) if is_gdn_wy_prep else None
@@ -2210,12 +2416,14 @@ def parse_recording_texts(
         hc_pd = derive_hc_prefill_down_spec(base, tmpl) if is_hc_prefill_down else None
         hc_sq = derive_hc_silu_quant_rf_part_spec(base) if is_hc_silu_quant else None
         hc_um = derive_hc_up_mix_prefill_from_h_spec(tmpl) if is_hc_up_mix else None
+        dense_fold = derive_dense_fold_spec(base, tmpl) if is_dense_fold else None
+        dense_narrow = derive_dense_narrow_spec(base, tmpl) if is_dense_narrow else None
         quant_rot = derive_quant_rot_spec(base, tmpl) if is_quant_rot else None
         coop_b256 = derive_coop_b256_spec(base, tmpl) if is_coop_b256 else None
 
-        # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
+        # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
-        agg: dict[tuple[str, int, int, int, int, int, int, int, int], list[int]] = collections.defaultdict(
+        agg: dict[tuple[str, int, int, int, int, int, int, int, int, int], list[int]] = collections.defaultdict(
             lambda: [0, 0]
         )
         pipe_p01 = 0
@@ -2226,6 +2434,7 @@ def parse_recording_texts(
             pipe_p01 += pc
             pipe_short += sc
             pipe_mms.add(mm)
+            m_dim = 0
             n_dim = 0
             k_dim = 0
             if gemv is not None:
@@ -3076,6 +3285,13 @@ def parse_recording_texts(
                         )
                 n_dim = rec_s
                 k_dim = rec_nc
+            elif gdn_d1d is not None:
+                if kind != "th" or gx != 32 or gy != (gdn_d1d.hv // 2) * 32 or gz != 1 or tx != 32 or ty != 32 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_decode_1disp_strided grid/tg {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                    )
+                n_dim = gdn_d1d.tl
+                k_dim = gdn_d1d.qs_stride
             elif hc_l1 is not None:
                 bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
                 mc = C1_12_SHAPE_RE.search(cbytes)
@@ -3211,6 +3427,50 @@ def parse_recording_texts(
                     )
                 n_dim = rec_m
                 k_dim = hc_um.bn
+            elif dense_fold is not None:
+                mc = C1_SHAPE2_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K] in '{cbytes}'")
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                if rec_m <= 0 or rec_k != dense_fold.k_dim:
+                    raise ValueError(f"Detail line {dline_no} ({p}): c1:8=[{rec_m},{rec_k}] != K={dense_fold.k_dim}")
+                tm = (rec_m + dense_fold.bm - 1) // dense_fold.bm
+                tn = (dense_fold.n_dim + dense_fold.bn - 1) // dense_fold.bn
+                swz_w = 1 << dense_fold.swz
+                grp = min(swz_w, tm)
+                m_groups = ((tm + grp - 1) // grp) * grp
+                if dense_fold.order2d:
+                    gc = min(swz_w, tn)
+                    exp_tgs = m_groups * ((tn + gc - 1) // gc) * gc
+                else:
+                    exp_tgs = m_groups * tn
+                exp_tx = dense_fold.nsg * 32
+                exp_gx = exp_tgs * dense_fold.split * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): dense_i8_fold grid/tg {kind}({gx}/{tx}) != ({exp_gx}/{exp_tx}) for M={rec_m}"
+                    )
+                m_dim = rec_m
+                n_dim = dense_fold.n_dim
+                k_dim = rec_k
+            elif dense_narrow is not None:
+                mc1 = C1_SHAPE2_RE.search(cbytes)
+                mc3 = C3_SHAPE_RE.search(cbytes)
+                if not (mc1 and mc3):
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8 or c3:8 in '{cbytes}'")
+                rec_m, rec_k = int(mc1.group(1)), int(mc1.group(2))
+                rec_n, rec_k2 = int(mc3.group(1)), int(mc3.group(2))
+                if rec_m <= 0 or rec_n <= 0 or rec_k != rec_k2 or (rec_n % dense_narrow.bn) != 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): bad dense_i8_narrow shapes [{rec_m},{rec_k}] [{rec_n},{rec_k2}]")
+                exp_tx = dense_narrow.nsg * 32
+                exp_gx = ((rec_m + 15) // 16) * (rec_n // dense_narrow.bn) * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): dense_i8_narrow grid/tg {kind}({gx}/{tx}) != ({exp_gx}/{exp_tx})"
+                    )
+                m_dim = rec_m
+                n_dim = rec_n
+                k_dim = rec_k
             elif quant_rot is not None:
                 mc = C1_8_SHAPE_RE.search(cbytes)
                 if not mc:
@@ -3284,8 +3544,8 @@ def parse_recording_texts(
                     n_dim = int(mc.group(2)) // 8  # M
                     k_dim = (gx // 256) // sub_n  # max_tiles
 
-            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
-            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][0] += pc
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][1] += sc
 
         if pipe_p01 != sum_p01 or pipe_short != sum_short:
             raise ValueError(
@@ -3312,6 +3572,7 @@ def parse_recording_texts(
                 count=cnts[0] + cnts[1],
                 n_dim=k[7],
                 k_dim=k[8],
+                m_dim=k[9],
             )
             for k, cnts in shapes_sorted
         )
@@ -3344,6 +3605,7 @@ def parse_recording_texts(
                 qsa=qsa,
                 router_softmax=router_sm,
                 gdn_decode_replay=gdn_replay,
+                gdn_decode_1disp_strided=gdn_d1d,
                 gdn_rot_and_ab=gdn_rot_ab,
                 gdn_norm_gate_quant=gdn_ngq,
                 gdn_wy_prep=gdn_wy_prep,
@@ -3353,6 +3615,8 @@ def parse_recording_texts(
                 hc_prefill_down=hc_pd,
                 hc_silu_quant_rf_part=hc_sq,
                 hc_up_mix_prefill_from_h=hc_um,
+                dense_i8_fold=dense_fold,
+                dense_i8_narrow=dense_narrow,
                 quant_rot=quant_rot,
                 coop_b256=coop_b256,
                 shapes=parsed_shapes,
@@ -3373,6 +3637,7 @@ def parse_recording_texts(
                     qsa,
                     router_sm,
                     gdn_replay,
+                    gdn_d1d,
                     gdn_rot_ab,
                     gdn_ngq,
                     gdn_wy_prep,
@@ -3382,6 +3647,8 @@ def parse_recording_texts(
                     hc_pd,
                     hc_sq,
                     hc_um,
+                    dense_fold,
+                    dense_narrow,
                     sizes,
                     quant_rot=quant_rot,
                     coop_b256=coop_b256,
@@ -4227,9 +4494,9 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prep_idx_q, qsa_kvstats_part, "
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
-        "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
+        "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
-        "quant_rot, moe_coop_b256, "
+        "dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -4241,6 +4508,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    p01_cnt: u32,")
     out.append("    short_cnt: u32,")
     out.append("    count: u32,")
+    out.append("    m_dim: u32 = 0,")
     out.append("    n_dim: u32,")
     out.append("    k_dim: u32,")
     out.append("};")
@@ -4450,6 +4718,27 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const GdnDecode1DispStridedSpec = struct {")
+    out.append("    st_t: []const u8,")
+    out.append("    hk: u32,")
+    out.append("    hv: u32,")
+    out.append("    dk: u32,")
+    out.append("    dv: u32,")
+    out.append("    conv_c: u32,")
+    out.append("    tl: u32,")
+    out.append("    qs_stride: u32,")
+    out.append("    linear: u32,")
+    out.append("    z_off: u32,")
+    out.append("    z_stride: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    ab_stride: u32,")
+    out.append("    a_off: u32,")
+    out.append("    b_off: u32,")
+    out.append("    v1_kernel_name: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const HcL1FastSpec = struct {")
     out.append("    hc: u32,")
     out.append("    hidden: u32,")
@@ -4541,6 +4830,31 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_needs_sign_lut: bool,")
     out.append("};")
     out.append("")
+    out.append("pub const DenseFoldSpec = struct {")
+    out.append("    bm: u32,")
+    out.append("    bn: u32,")
+    out.append("    nsg: u32,")
+    out.append("    swz: u32,")
+    out.append("    order2d: bool,")
+    out.append("    split: u32,")
+    out.append("    fb: u32,")
+    out.append("    n_dim: u32,")
+    out.append("    k_dim: u32,")
+    out.append("    out_t: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const DenseNarrowSpec = struct {")
+    out.append("    bm: u32,")
+    out.append("    bn: u32,")
+    out.append("    nsg: u32,")
+    out.append("    xs_blk_major: bool,")
+    out.append("    out_t: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const CoopB256Kind = enum { stage1, stage1_splitw, stage2_bm32, stage2_bm64 };")
     out.append("")
     out.append("pub const CoopB256Spec = struct {")
@@ -4574,6 +4888,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    qsa: ?QsaSpec,")
     out.append("    router_softmax: ?RouterSoftmaxSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
+    out.append("    gdn_decode_1disp_strided: ?GdnDecode1DispStridedSpec,")
     out.append("    gdn_rot_and_ab: ?GdnRotAndAbSpec,")
     out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
     out.append("    gdn_wy_prep: ?GdnWyPrepSpec,")
@@ -4583,6 +4898,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    hc_prefill_down: ?HcPrefillDownSpec,")
     out.append("    hc_silu_quant_rf_part: ?HcSiluQuantRfPartSpec,")
     out.append("    hc_up_mix_prefill_from_h: ?HcUpMixPrefillFromHSpec,")
+    out.append("    dense_i8_fold: ?DenseFoldSpec = null,")
+    out.append("    dense_i8_narrow: ?DenseNarrowSpec = null,")
     out.append("    quant_rot: ?QuantRotSpec,")
     out.append("    coop_b256: ?CoopB256Spec,")
     out.append("    shapes: []const RecordedShape,")
@@ -4792,6 +5109,30 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .dv = {dr.dv},")
             out.append(f"            .conv_c = {dr.conv_c},")
             out.append("        },")
+        if r.gdn_decode_1disp_strided is None:
+            out.append("        .gdn_decode_1disp_strided = null,")
+        else:
+            d1 = r.gdn_decode_1disp_strided
+            out.append("        .gdn_decode_1disp_strided = .{")
+            out.append(f'            .st_t = "{zig_escape(d1.st_t)}",')
+            out.append(f"            .hk = {d1.hk},")
+            out.append(f"            .hv = {d1.hv},")
+            out.append(f"            .dk = {d1.dk},")
+            out.append(f"            .dv = {d1.dv},")
+            out.append(f"            .conv_c = {d1.conv_c},")
+            out.append(f"            .tl = {d1.tl},")
+            out.append(f"            .qs_stride = {d1.qs_stride},")
+            out.append(f"            .linear = {d1.linear},")
+            out.append(f"            .z_off = {d1.z_off},")
+            out.append(f"            .z_stride = {d1.z_stride},")
+            out.append(f"            .eps_bits = {d1.eps_bits},")
+            out.append(f"            .ab_stride = {d1.ab_stride},")
+            out.append(f"            .a_off = {d1.a_off},")
+            out.append(f"            .b_off = {d1.b_off},")
+            out.append(f'            .v1_kernel_name = "{zig_escape(d1.v1_kernel_name)}",')
+            out.append(f'            .v1_source = "{zig_escape(d1.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(d1.v1_defines)}",')
+            out.append("        },")
         if r.gdn_rot_and_ab is None:
             out.append("        .gdn_rot_and_ab = null,")
         else:
@@ -4948,6 +5289,33 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(hu.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(hu.v1_defines)}",')
             out.append("        },")
+        if r.dense_i8_fold is not None:
+            df = r.dense_i8_fold
+            out.append("        .dense_i8_fold = .{")
+            out.append(f"            .bm = {df.bm},")
+            out.append(f"            .bn = {df.bn},")
+            out.append(f"            .nsg = {df.nsg},")
+            out.append(f"            .swz = {df.swz},")
+            out.append(f"            .order2d = {'true' if df.order2d else 'false'},")
+            out.append(f"            .split = {df.split},")
+            out.append(f"            .fb = {df.fb},")
+            out.append(f"            .n_dim = {df.n_dim},")
+            out.append(f"            .k_dim = {df.k_dim},")
+            out.append(f'            .out_t = "{zig_escape(df.out_t)}",')
+            out.append(f'            .v1_source = "{zig_escape(df.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(df.v1_defines)}",')
+            out.append("        },")
+        if r.dense_i8_narrow is not None:
+            dn = r.dense_i8_narrow
+            out.append("        .dense_i8_narrow = .{")
+            out.append(f"            .bm = {dn.bm},")
+            out.append(f"            .bn = {dn.bn},")
+            out.append(f"            .nsg = {dn.nsg},")
+            out.append(f"            .xs_blk_major = {'true' if dn.xs_blk_major else 'false'},")
+            out.append(f'            .out_t = "{zig_escape(dn.out_t)}",')
+            out.append(f'            .v1_source = "{zig_escape(dn.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(dn.v1_defines)}",')
+            out.append("        },")
         if r.quant_rot is None:
             out.append("        .quant_rot = null,")
         else:
@@ -4973,11 +5341,12 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
+            m_part = f".m_dim = {s.m_dim}, " if s.m_dim != 0 else ""
             out.append(
                 f"            .{{ .kind = .{s.kind}, .grid = .{{ {s.gx}, {s.gy}, {s.gz} }}, "
                 f".tg = .{{ {s.tx}, {s.ty}, {s.tz} }}, .p01_cnt = {s.p01_cnt}, "
                 f".short_cnt = {s.short_cnt}, .count = {s.count}, "
-                f".n_dim = {s.n_dim}, .k_dim = {s.k_dim} }},"
+                f"{m_part}.n_dim = {s.n_dim}, .k_dim = {s.k_dim} }},"
             )
         out.append("        },")
         out.append(f"        .shape_count_remainder = {r.shape_count_remainder},")
@@ -5080,6 +5449,7 @@ def run_negative_self_tests(
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,
@@ -5089,6 +5459,8 @@ def run_negative_self_tests(
                     hc_prefill_down=r.hc_prefill_down,
                     hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
                     hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
+                    dense_i8_fold=r.dense_i8_fold,
+                    dense_i8_narrow=r.dense_i8_narrow,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -5149,6 +5521,7 @@ def run_negative_self_tests(
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,
@@ -5158,6 +5531,8 @@ def run_negative_self_tests(
                     hc_prefill_down=r.hc_prefill_down,
                     hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
                     hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
+                    dense_i8_fold=r.dense_i8_fold,
+                    dense_i8_narrow=r.dense_i8_narrow,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
