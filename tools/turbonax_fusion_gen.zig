@@ -427,6 +427,60 @@ fn emitOneGraph(
         defer allocator.free(h4_defs);
         try msl.appendSlice(allocator, h4_defs);
     }
+    // Emit QK-norm-RoPE-256 and PLE Layer-2 defines only for units that consume them
+    // so unrelated shaders stay byte-identical.
+    const needs_qk256_defs = comptime blk_qk256: {
+        for (unique_headers) |hname| {
+            if (std.mem.eql(u8, hname, "qsa/qsa_qk_norm_rope_256_core.qkh.hpp")) {
+                break :blk_qk256 true;
+            }
+        }
+        break :blk_qk256 false;
+    };
+    if (needs_qk256_defs) {
+        const qk256_defs = try std.fmt.allocPrint(
+            allocator,
+            "#define TNX_QSA_QK256_HQ {d}\n" ++
+                "#define TNX_QSA_QK256_HK {d}\n" ++
+                "#define TNX_QSA_QK256_HD {d}\n" ++
+                "#define TNX_QSA_QK256_RD {d}\n",
+            .{
+                qsa_graphs.QK256_HQ,
+                qsa_graphs.QK256_HK,
+                qsa_graphs.QK256_HEAD_DIM,
+                qsa_graphs.QK256_ROPE_DIMS,
+            },
+        );
+        defer allocator.free(qk256_defs);
+        try msl.appendSlice(allocator, qk256_defs);
+    }
+    const needs_ple_defs = comptime blk_ple: {
+        for (unique_headers) |hname| {
+            if (std.mem.eql(u8, hname, "hc/ple_core.qkh.hpp")) {
+                break :blk_ple true;
+            }
+        }
+        break :blk_ple false;
+    };
+    if (needs_ple_defs) {
+        const ple_defs = try std.fmt.allocPrint(
+            allocator,
+            "#define TNX_PLE_K_SIZE {d}\n" ++
+                "#define TNX_PLE_DILATION {d}\n" ++
+                "#define TNX_PLE_STATE_LEN {d}\n" ++
+                "#define TNX_PLE_T_TILE {d}\n" ++
+                "#define TNX_PLE_NSG {d}\n",
+            .{
+                hc_graphs.PLE_K_SIZE,
+                hc_graphs.PLE_DILATION,
+                hc_graphs.PLE_STATE_LEN,
+                hc_graphs.PLE_T_TILE,
+                hc_graphs.PLE_NSG,
+            },
+        );
+        defer allocator.free(ple_defs);
+        try msl.appendSlice(allocator, ple_defs);
+    }
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }

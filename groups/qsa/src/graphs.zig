@@ -38,6 +38,16 @@ pub const DECODE_NS_65: u32 = 65;
 pub const PREFILL_TOPK_CAP: u32 = 512;
 pub const PREFILL_CAP_R: u32 = 514;
 
+// Single-owner `mlxserve_qk_norm_rope_256` geometry constants (L123 S=1, L243 S=8, L242 S=32).
+pub const QK256_HQ: u32 = 16;
+pub const QK256_HK: u32 = 2;
+pub const QK256_HEAD_DIM: u32 = 256;
+pub const QK256_ROPE_DIMS: u32 = 64;
+pub const QK256_MIN_SEQ: u32 = 1;
+pub const QK256_MAX_SEQ: u32 = 32;
+pub const QK256_TG_THREADS: u32 = 64;
+pub const QK256_SMEM_BYTES: u32 = 16;
+
 comptime {
     if (IDX_HEADS != 4) @compileError("QSA served graphs require IDX_HEADS == 4");
     if (IDX_DIM != 128) @compileError("QSA served graphs require IDX_DIM == 128");
@@ -46,6 +56,12 @@ comptime {
     if (RATIO_SERVED != 4) @compileError("QSA served graphs require RATIO_SERVED == 4");
     if (DECODE_CH != 32) @compileError("QSA served decode graphs require DECODE_CH == 32");
     if (PREFILL_CAP_R != 514) @compileError("QsaPrefillNaxI8PairedCore requires PREFILL_CAP_R == 514");
+    if (QK256_HQ != 16 or QK256_HK != 2 or QK256_HEAD_DIM != 256 or QK256_ROPE_DIMS != 64) {
+        @compileError("QsaQkNormRope256Core requires HQ=16, HK=2, HD=256, RD=64");
+    }
+    if (QK256_SMEM_BYTES < 8 or (QK256_SMEM_BYTES % 16) != 0) {
+        @compileError("QsaQkNormRope256Core requires 16-byte aligned SMEM >= 8 bytes");
+    }
 }
 
 pub const GraphEntry = struct {
@@ -1398,6 +1414,101 @@ pub const graph_qsa_attn_prefill_qkv_prep_quant_bf16: tree.Graph = .{
     },
 };
 
+// ── 11. QsaQkNormRope256Core (L123 S=1, L243 S=8, L242 S=32) ────────────────
+
+pub const node_qsa_qk_norm_rope_256_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_qk_norm_rope_256_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("k", VT_BF16),
+            bufRo("qw", VT_BF16),
+            bufRo("kw", VT_BF16),
+            bufRo("angles", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = QK256_HEAD_DIM,
+        .cpp_symbol = "QsaQkNormRope256Loader",
+        .cpp_header = "qsa/qsa_qk_norm_rope_256_core.qkh.hpp",
+    },
+    makeRef("qsa_qk_norm_rope_256_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_qk_norm_rope_256_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_qk_norm_rope_256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("oq", VT_BF16),
+            bufWo("ok", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = QK256_HEAD_DIM,
+        .cpp_symbol = "QsaQkNormRope256Store",
+        .cpp_header = "qsa/qsa_qk_norm_rope_256_core.qkh.hpp",
+    },
+    makeRef("qsa_qk_norm_rope_256_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_qk_norm_rope_256_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_qk_norm_rope_256_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = QK256_HEAD_DIM,
+                .cpp_symbol = "QsaQkNormRope256Core",
+                .cpp_header = "qsa/qsa_qk_norm_rope_256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            QK256_SMEM_BYTES,
+            makeRef("qsa_qk_norm_rope_256_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_qk_norm_rope_256_loader, .store = &node_qsa_qk_norm_rope_256_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_kvstats_part_bf16, .math_mode = "mlx_safe" },
@@ -1416,6 +1527,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_decode_merge_ns64_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_qk_norm_rope_256_bf16, .math_mode = "mlx_safe" },
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
@@ -1541,6 +1653,11 @@ pub const AttnPrefillQkvPrepQuantParams = extern struct {
     kv_write_off: u32,
 };
 
+pub const QkNormRope256Params = extern struct {
+    seq_len: u32,
+    eps_bits: u32,
+};
+
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
@@ -1560,6 +1677,7 @@ comptime {
         .{ .g = graph_qsa_decode_merge_ns64_bf16, .sz = @sizeOf(DecodeMergeParams) },
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
+        .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

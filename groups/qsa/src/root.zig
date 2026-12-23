@@ -8,6 +8,7 @@ pub const prefill = @import("prefill.zig");
 pub const decode = @import("decode.zig");
 pub const attn_prefill_epilogue = @import("attn_prefill_epilogue.zig");
 pub const attn_prefill_qkv_prep = @import("attn_prefill_qkv_prep.zig");
+pub const qk_norm_rope_256 = @import("qk_norm_rope_256.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -40,6 +41,11 @@ pub const AttnGateMulQuantPrefillSpec = attn_prefill_epilogue.AttnGateMulQuantPr
 pub const encodeAttnPrefillQkvPrepQuant = attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepQuant;
 pub const AttnPrefillQkvPrepSpec = attn_prefill_qkv_prep.AttnPrefillQkvPrepSpec;
 
+pub const qkNormRope256Bundle = qk_norm_rope_256.qkNormRope256Bundle;
+pub const encodeQkNormRope256 = qk_norm_rope_256.encodeQkNormRope256;
+pub const encodeQkNormRope256WithPso = qk_norm_rope_256.encodeQkNormRope256WithPso;
+pub const QkNormRope256Spec = qk_norm_rope_256.QkNormRope256Spec;
+
 test {
     _ = graphs;
     _ = prep;
@@ -48,4 +54,5 @@ test {
     _ = decode;
     _ = attn_prefill_epilogue;
     _ = attn_prefill_qkv_prep;
+    _ = qk_norm_rope_256;
 }
