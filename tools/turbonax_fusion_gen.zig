@@ -132,11 +132,10 @@ fn emitOneGraph(
             }
             fn addNode(arr: *[16][]const u8, n: *usize, node: *const tree.KernelNode) void {
                 if (node.prologue) |p| addNode(arr, n, p);
-                add(arr, n, node.contract.cpp_header);
                 if (node.epilogue) |e| addNode(arr, n, e);
+                add(arr, n, node.contract.cpp_header);
             }
         };
-        Helper.add(&hdrs, &count, root.contract().cpp_header);
         switch (root) {
             .gemv => |g| {
                 if (g.slots.act_prepass) |n| Helper.addNode(&hdrs, &count, n);
@@ -151,6 +150,9 @@ fn emitOneGraph(
             },
             else => @compileError("unsupported root kind in turbonax-fusion-gen"),
         }
+        // Emit root core header after slot/hook headers so cross-header hook declarations
+        // (e.g. `Fwht256TransformHook` used by `MoeRotRouterGateCore`) are always visible first.
+        Helper.add(&hdrs, &count, root.contract().cpp_header);
         var out: [count][]const u8 = undefined;
         @memcpy(&out, hdrs[0..count]);
         break :blk out;
@@ -160,7 +162,8 @@ fn emitOneGraph(
     inline for (unique_headers) |hname| {
         if (findUnit(units, hname)) |unit_src| {
             if (std.mem.indexOf(u8, unit_src, "tnx_splitmix_sign") != null or
-                std.mem.indexOf(u8, unit_src, "TNX_SIGN_BITS") != null)
+                std.mem.indexOf(u8, unit_src, "TNX_SIGN_BITS") != null or
+                std.mem.indexOf(u8, unit_src, "tnx_sign_mask8") != null)
             {
                 needs_sign_lut = true;
             }
@@ -173,8 +176,16 @@ fn emitOneGraph(
     try msl.appendSlice(allocator, "// AUTO-GENERATED TurboNAX v2 Metal 4.0 fused kernel unit.\n");
     const dim_defs = try std.fmt.allocPrint(
         allocator,
-        "#define TNX_SUPPORTED_INTER {d}\n#define TNX_SUPPORTED_K_OUT {d}\n",
-        .{ nax_int8_graphs.SUPPORTED_INTER, nax_int8_graphs.SUPPORTED_K_OUT },
+        "#define TNX_SUPPORTED_INTER {d}\n" ++
+            "#define TNX_SUPPORTED_K_OUT {d}\n" ++
+            "#define TNX_SUPPORTED_EXPERTS {d}\n" ++
+            "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n",
+        .{
+            nax_int8_graphs.SUPPORTED_INTER,
+            nax_int8_graphs.SUPPORTED_K_OUT,
+            nax_int8_graphs.SUPPORTED_EXPERTS,
+            nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
+        },
     );
     defer allocator.free(dim_defs);
     try msl.appendSlice(allocator, dim_defs);
