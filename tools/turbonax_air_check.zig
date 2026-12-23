@@ -322,6 +322,73 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_sum_topk_dir.metal",
         .file_mut = "air_moe_sum_topk_mut.metal",
     },
+    // Proof 6: Small-M MoE Expert Grouping (`MoeGroupSmallMCore` + `DescCountSortPolicyHook`).
+    .{
+        .name = "nax_int8_moe_group_small_m_desc_e256",
+        .filename = "nax_int8_moe_group_small_m_desc_e256_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_group_small_m_desc_e256(",
+        .gen_fn = "qs_fus__nax_int8_moe_group_small_m_desc_e256",
+        .dir_fn = "qs_direct__nax_int8_moe_group_small_m_desc_e256",
+        .direct_tail =
+        \\struct QsDirectMoeGroupSmallMBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RouteIndsU32Loader, ::qs_hooks::DescCountSortPolicyHook> in_t;
+        \\    typedef ::qs_hooks::RouteGroupedStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_group_small_m_desc_e256(
+        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_active_exp, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_exp_off, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_num_active, 3),
+        \\    QS_BUF_OUT(qs_u32, qs__op_sorted_pair, 4),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::MoeGroupSmallMCore::template smem_bytes<QsDirectMoeGroupSmallMBinding>()];
+        \\    ::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Bindings qs__b = { qs__op_inds, qs__op_active_exp, qs__op_exp_off, qs__op_num_active, qs__op_sorted_pair };
+        \\    ::qs_cores::MoeGroupSmallMCore::template run<QsDirectMoeGroupSmallMBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "b.qs__op_num_active[0] = tot_u;",
+        .mut_replacement = "b.qs__op_num_active[0] = tot_u + 1u;",
+        .file_gen = "air_moe_group_small_m_gen.metal",
+        .file_dir = "air_moe_group_small_m_dir.metal",
+        .file_mut = "air_moe_group_small_m_mut.metal",
+    },
+    // Proof 7: Fused MoE Prologue (`MoeRotRouterGateCore` + chained `Fwht256TransformHook` + `RouterGateLogitsStoreHook`).
+    .{
+        .name = "nax_int8_moe_rot_router_gate_k2048_e256_bf16",
+        .filename = "nax_int8_moe_rot_router_gate_k2048_e256_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_rot_router_gate_k2048_e256_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_rot_router_gate_k2048_e256_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_rot_router_gate_k2048_e256_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeRotRouterGateBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RotRouterGateInputLoader, ::qs_hooks::Fwht256TransformHook> in_t;
+        \\    typedef ::QsChain<::qs_hooks::RouterGateLogitsStoreHook, ::qs_hooks::XRotBf16Vec8Store, ::QsIdentityHook> store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_rot_router_gate_k2048_e256_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_r, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_sg, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_r_logits, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_sg_logit, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_x_rot, 5),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_rot_router_gate_k2048_e256_bf16__metal::Params, qs__params, 6)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::MoeRotRouterGateCore::template smem_bytes<QsDirectMoeRotRouterGateBinding>()];
+        \\    ::qs_gen__nax_int8_moe_rot_router_gate_k2048_e256_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_r, qs__op_w_sg, qs__op_r_logits, qs__op_sg_logit, qs__op_x_rot };
+        \\    ::qs_cores::MoeRotRouterGateCore::template run<QsDirectMoeRotRouterGateBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "sg[m] = bfloat(val);",
+        .mut_replacement = "sg[m] = bfloat(val + 1.0f);",
+        .file_gen = "air_moe_rot_router_gate_gen.metal",
+        .file_dir = "air_moe_rot_router_gate_dir.metal",
+        .file_mut = "air_moe_rot_router_gate_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

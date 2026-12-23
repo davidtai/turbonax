@@ -73,6 +73,9 @@ fn validateSwigluRotDims(
     if (yf.shape[0] != af.shape[0] or yf.shape[1] != @as(i32, @intCast(two_inter))) {
         return error.InvalidShape;
     }
+    if (!op_contract.isByteOffsetAligned(yf, 16) or !op_contract.isByteOffsetAligned(af, 16)) {
+        return error.InvalidShape;
+    }
 
     return .{
         .dims = .{ .m_rows = m_rows, .inter = inter },
@@ -197,5 +200,21 @@ test "nax_int8/swiglu_rot: comptime ABI slots and fail-closed shape/dtype contra
             .act_rot = dispatch.makeFakeFacts(&.{ 4, 512 }, .bfloat16, 1),
         });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_alias, {}));
+
+        var y1_unaligned = dispatch.makeFakeFacts(&.{ 4, 1024 }, .bfloat16, 1);
+        y1_unaligned.byte_offset = 8;
+        const f_unalign_in: op_contract.Facts(SwigluRotArg) = .init(.{
+            .y1 = y1_unaligned,
+            .act_rot = dispatch.makeFakeFacts(&.{ 4, 512 }, .bfloat16, 2),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_unalign_in, {}));
+
+        var out_unaligned = dispatch.makeFakeFacts(&.{ 4, 512 }, .bfloat16, 2);
+        out_unaligned.byte_offset = 8;
+        const f_unalign_out: op_contract.Facts(SwigluRotArg) = .init(.{
+            .y1 = dispatch.makeFakeFacts(&.{ 4, 1024 }, .bfloat16, 1),
+            .act_rot = out_unaligned,
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SWIGLU_ROT_CONTRACT, .metal, &f_unalign_out, {}));
     }
 }

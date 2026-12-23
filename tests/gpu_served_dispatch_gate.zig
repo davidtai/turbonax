@@ -31,6 +31,8 @@ const v1_sign_lut = @import("v1_sign_lut");
 
 const SENTINEL_V1: u16 = 0x5A5A;
 const SENTINEL_V2: u16 = 0xA5A5;
+const SENTINEL_U32_V1: u32 = 0x5A5A5A5A;
+const SENTINEL_U32_V2: u32 = 0xA5A5A5A5;
 const GUARD_ELEMS: usize = 256;
 
 const ABBA_WARMUP: usize = 2;
@@ -586,6 +588,235 @@ fn runOneTimedUs(
     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
 }
 
+fn allocGuardedU32Output(
+    arena: *qs.Arena,
+    len_i: i32,
+    sentinel: u32,
+) !struct { view: qs.Tensor, raw: qs.Tensor } {
+    const out_elems: usize = @intCast(len_i);
+    const total_elems: i32 = @intCast(out_elems + GUARD_ELEMS);
+    const raw = try arena.allocTensor(&.{total_elems}, .uint32);
+    @memset(raw.hostSlice(u32).?, sentinel);
+    var view = try qs.Tensor.initContiguous(
+        raw.mtlBuf(),
+        raw.byteOffset(),
+        raw.hostPtr(),
+        &.{len_i},
+        .uint32,
+    );
+    view.owner = raw.owner;
+    return .{ .view = view, .raw = raw };
+}
+
+fn assertGuardU32Untouched(raw: qs.Tensor, out_elems: usize, sentinel: u32) !void {
+    const slice = raw.hostSlice(u32).?;
+    try std.testing.expectEqual(out_elems + GUARD_ELEMS, slice.len);
+    for (slice[out_elems..], 0..) |v, gi| {
+        if (v != sentinel) {
+            std.debug.print(
+                "U32 GUARD OVERWRITE at guard_idx={d} (elem={d}): got=0x{x:0>8} want=0x{x:0>8}\n",
+                .{ gi, out_elems + gi, v, sentinel },
+            );
+            return error.GuardRegionCorrupted;
+        }
+    }
+}
+
+/// Deterministic Zipf-like skewed expert indices in `[0, e_cnt)` that create deliberate
+/// count ties and hot experts to exercise bitonic descending sort + ascending tie-breaks.
+fn fillDeterministicRouteInds(dst: []u32, e_cnt: u32, seed: u64) void {
+    var st = seed +% 0xD1B54A32D192ED03;
+    for (dst, 0..) |*elem, i| {
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        const r = st *% 0x2545F4914F6CDD1D;
+        if ((i & 1) == 0) {
+            elem.* = @intCast((r % 12) * 17 % e_cnt);
+        } else {
+            elem.* = @intCast(r % e_cnt);
+        }
+    }
+}
+
+fn splitmixSignF64(k_idx: u64) f64 {
+    var z: u64 = k_idx +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return if ((z & 1) == 0) 1.0 else -1.0;
+}
+
+fn compileVerbatimV1GroupSmallMViaCustomKernel(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    row: table.DispatchRow,
+    inds: qs.Tensor,
+    active_exp: qs.Tensor,
+    exp_off: qs.Tensor,
+    num_active: qs.Tensor,
+    sorted_pair: qs.Tensor,
+) !V1CompiledRow {
+    const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
+    const in_names = [_][]const u8{"INDS"};
+    const out_names = [_][]const u8{ "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR" };
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = row.base_name,
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = v1_hint8_moe_fused_src,
+        .header = gs.v1_defines,
+        .atomic_outputs = false,
+        .math_mode = toQsMathMode(row.math_mode),
+    };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "E", .value = .{ .int = @intCast(gs.e_cnt) } },
+    };
+    const inputs = [_]qs.Tensor{inds};
+    const outputs = [_]qs.Tensor{ active_exp, exp_off, num_active, sorted_pair };
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    errdefer gen.deinit(allocator);
+    if (inds.shape[0] > 1) {
+        try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+    }
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn compileVerbatimV1RotRouterGateViaCustomKernel(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    row: table.DispatchRow,
+    x_in: qs.Tensor,
+    w_r: qs.Tensor,
+    w_sg: qs.Tensor,
+    x_rot: qs.Tensor,
+    r_logits: qs.Tensor,
+    sg_logit: qs.Tensor,
+) !V1CompiledRow {
+    const rr = row.rot_router_gate orelse return error.MissingRotRouterGateSpec;
+    const xt_dt = try parseDType(rr.xt);
+    const hdr_full = try std.fmt.allocPrint(allocator, "{s}{s}", .{ rr.v1_defines, v1_sign_lut.SIGN_LUT_HEADER });
+    defer allocator.free(hdr_full);
+    const in_names = [_][]const u8{ "X", "W_R", "W_SG" };
+    const out_names = [_][]const u8{ "X_ROT", "R_LOGITS", "SG_LOGIT" };
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = row.base_name,
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = v1_hint8_moe_fused_src,
+        .header = hdr_full,
+        .atomic_outputs = false,
+        .math_mode = toQsMathMode(row.math_mode),
+    };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "K", .value = .{ .int = @intCast(rr.k_dim) } },
+        .{ .name = "E", .value = .{ .int = @intCast(rr.e_cnt) } },
+        .{ .name = "XT", .value = .{ .dtype = xt_dt } },
+    };
+    const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
+    const outputs = [_]qs.Tensor{ x_rot, r_logits, sg_logit };
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    errdefer gen.deinit(allocator);
+    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn runOneGroupSmallMTimedUs(
+    ctx: *qs.Context,
+    comptime is_v2: bool,
+    v1: *const V1CompiledRow,
+    inds: qs.Tensor,
+    active_exp: qs.Tensor,
+    exp_off: qs.Tensor,
+    num_active: qs.Tensor,
+    sorted_pair: qs.Tensor,
+    v1_grid_threads: [3]u32,
+    v1_tg_threads: [3]u32,
+) !f64 {
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    if (is_v2) {
+        _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+            .inds = inds,
+            .active_exp = active_exp,
+            .exp_off = exp_off,
+            .num_active = num_active,
+            .sorted_pair = sorted_pair,
+        });
+    } else {
+        const inputs = [_]qs.Tensor{inds};
+        const outputs = [_]qs.Tensor{ active_exp, exp_off, num_active, sorted_pair };
+        try qs.custom_kernel.dispatchPsoRw(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            v1.pso,
+            v1.gen.shape_infos,
+            &inputs,
+            &outputs,
+            v1_grid_threads,
+            v1_tg_threads,
+            null,
+        );
+    }
+    enc.end();
+    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+}
+
+fn runOneRotRouterGateTimedUs(
+    ctx: *qs.Context,
+    comptime is_v2: bool,
+    v1: *const V1CompiledRow,
+    x_in: qs.Tensor,
+    w_r: qs.Tensor,
+    w_sg: qs.Tensor,
+    x_rot: qs.Tensor,
+    r_logits: qs.Tensor,
+    sg_logit: qs.Tensor,
+    v1_grid_threads: [3]u32,
+    v1_tg_threads: [3]u32,
+) !f64 {
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    if (is_v2) {
+        _ = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_r = w_r,
+            .w_sg = w_sg,
+            .x_rot = x_rot,
+            .r_logits = r_logits,
+            .sg_logit = sg_logit,
+        });
+    } else {
+        const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
+        const outputs = [_]qs.Tensor{ x_rot, r_logits, sg_logit };
+        try qs.custom_kernel.dispatchPsoRw(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            v1.pso,
+            v1.gen.shape_infos,
+            &inputs,
+            &outputs,
+            v1_grid_threads,
+            v1_tg_threads,
+            null,
+        );
+    }
+    enc.end();
+    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+}
+
 test "host: generated served-dispatch table invariants and coverage accounting" {
     var total_rows: usize = 0;
     var covered_rows: usize = 0;
@@ -595,6 +826,10 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     var covered_swrot_rows: usize = 0;
     var sum_topk_rows: usize = 0;
     var covered_sum_topk_rows: usize = 0;
+    var group_sm_rows: usize = 0;
+    var covered_group_sm_rows: usize = 0;
+    var rot_rg_rows: usize = 0;
+    var covered_rot_rg_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -642,6 +877,29 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
                 try std.testing.expectEqual(table.SUPPORTED_K_OUT, st.k_out);
                 try std.testing.expectEqual(@as(u32, 8), st.topk);
             }
+        } else if (row.family == .moe_group_small_m_desc) {
+            group_sm_rows += 1;
+            const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
+            try std.testing.expectEqualStrings("src/w8a8/hint8_moe_fused.metal", gs.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
+            try std.testing.expect(row.shapes.len > 0);
+            if (row.v2_graph != null) {
+                covered_group_sm_rows += 1;
+                try std.testing.expectEqual(table.SUPPORTED_EXPERTS, gs.e_cnt);
+                try std.testing.expect(gs.sort_desc);
+            }
+        } else if (row.family == .moe_rot_router_gate) {
+            rot_rg_rows += 1;
+            const rr = row.rot_router_gate orelse return error.MissingRotRouterGateSpec;
+            try std.testing.expectEqualStrings("src/w8a8/hint8_moe_fused.metal", rr.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
+            try std.testing.expect(row.shapes.len > 0);
+            if (row.v2_graph != null) {
+                covered_rot_rg_rows += 1;
+                try std.testing.expectEqual(table.SUPPORTED_K_OUT, rr.k_dim);
+                try std.testing.expectEqual(table.SUPPORTED_EXPERTS, rr.e_cnt);
+                try std.testing.expectEqualStrings("bfloat16", rr.xt);
+            }
         }
     }
 
@@ -649,6 +907,9 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(table.MAX_COMPILED_BM, nax_int8.graphs.MAX_COMPILED_BM);
     try std.testing.expectEqual(table.SUPPORTED_INTER, nax_int8.swiglu_rot.SUPPORTED_INTER);
     try std.testing.expectEqual(table.SUPPORTED_K_OUT, nax_int8.sum_topk_shared.SUPPORTED_K_OUT);
+    try std.testing.expectEqual(table.SUPPORTED_EXPERTS, nax_int8.moe_route_gate.MAX_EXPERTS);
+    try std.testing.expectEqual(table.ROUTE_SMALL_M_MAX_PAIRS, nax_int8.moe_route_gate.MAX_SMALL_M_PAIRS);
+    try std.testing.expectEqual(table.ROUTER_MAX_M, nax_int8.moe_route_gate.ROUTER_MAX_M);
 
     // Assert exact recorded row count as a literal once AND equal to generated header constant.
     try std.testing.expectEqual(@as(usize, 791), total_rows);
@@ -659,7 +920,85 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
     try std.testing.expectEqual(@as(usize, 4), sum_topk_rows);
     try std.testing.expectEqual(@as(usize, 4), covered_sum_topk_rows);
-    try std.testing.expectEqual(covered_rows, covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows);
+    try std.testing.expectEqual(@as(usize, 1), group_sm_rows);
+    try std.testing.expectEqual(@as(usize, 1), covered_group_sm_rows);
+    try std.testing.expectEqual(@as(usize, 1), rot_rg_rows);
+    try std.testing.expectEqual(@as(usize, 1), covered_rot_rg_rows);
+    try std.testing.expectEqual(
+        covered_rows,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows,
+    );
+}
+
+test "host: GROUP_SMALL_M_CONTRACT and ROT_ROUTER_GATE_CONTRACT accept every covered row and refuse out-of-range shapes" {
+    const dispatch = nax_int8.dispatch;
+    const rg = nax_int8.moe_route_gate;
+    var covered_shapes: usize = 0;
+    var refused_shapes: usize = 0;
+
+    for (table.ROWS) |row| {
+        if (row.family == .moe_group_small_m_desc) {
+            const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
+            for (row.shapes) |sh| {
+                const pairs = sh.n_dim;
+                const max_u = @min(gs.e_cnt, pairs);
+                const facts: qs.op_contract.Facts(rg.GroupSmallMArg) = .init(.{
+                    .inds = dispatch.makeFakeFacts(&.{pairs}, .uint32, 1),
+                    .active_exp = dispatch.makeFakeFacts(&.{max_u}, .uint32, 2),
+                    .exp_off = dispatch.makeFakeFacts(&.{max_u + 1}, .uint32, 3),
+                    .num_active = dispatch.makeFakeFacts(&.{1}, .uint32, 4),
+                    .sorted_pair = dispatch.makeFakeFacts(&.{pairs}, .uint32, 5),
+                });
+                const v = try qs.op_contract.validate(&rg.GROUP_SMALL_M_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(pairs, v.dims.total_pairs);
+                covered_shapes += 1;
+
+                // Negative: exceed ROUTE_SMALL_M_MAX_PAIRS
+                const over = table.ROUTE_SMALL_M_MAX_PAIRS + 1;
+                const f_over: qs.op_contract.Facts(rg.GroupSmallMArg) = .init(.{
+                    .inds = dispatch.makeFakeFacts(&.{over}, .uint32, 1),
+                    .active_exp = dispatch.makeFakeFacts(&.{table.SUPPORTED_EXPERTS}, .uint32, 2),
+                    .exp_off = dispatch.makeFakeFacts(&.{table.SUPPORTED_EXPERTS + 1}, .uint32, 3),
+                    .num_active = dispatch.makeFakeFacts(&.{1}, .uint32, 4),
+                    .sorted_pair = dispatch.makeFakeFacts(&.{over}, .uint32, 5),
+                });
+                try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&rg.GROUP_SMALL_M_CONTRACT, .metal, &f_over, {}));
+                refused_shapes += 1;
+            }
+        } else if (row.family == .moe_rot_router_gate) {
+            const rr = row.rot_router_gate orelse return error.MissingRotRouterGateSpec;
+            const xt_dt = try parseDType(rr.xt);
+            for (row.shapes) |sh| {
+                const m = sh.n_dim;
+                const facts: qs.op_contract.Facts(rg.RotRouterGateArg) = .init(.{
+                    .x_in = dispatch.makeFakeFacts(&.{ m, rr.k_dim }, xt_dt, 1),
+                    .w_r = dispatch.makeFakeFacts(&.{ rr.k_dim, rr.e_cnt }, .bfloat16, 2),
+                    .w_sg = dispatch.makeFakeFacts(&.{ rr.k_dim, 1 }, .bfloat16, 3),
+                    .x_rot = dispatch.makeFakeFacts(&.{ m, rr.k_dim }, xt_dt, 4),
+                    .r_logits = dispatch.makeFakeFacts(&.{ m, rr.e_cnt }, .bfloat16, 5),
+                    .sg_logit = dispatch.makeFakeFacts(&.{ m, 1 }, .bfloat16, 6),
+                });
+                const v = try qs.op_contract.validate(&rg.ROT_ROUTER_GATE_CONTRACT, .metal, &facts, {});
+                try std.testing.expectEqual(m, v.dims.m_rows);
+                covered_shapes += 1;
+
+                // Negative: exceed ROUTER_MAX_M
+                const bad_m = table.ROUTER_MAX_M + 1;
+                const f_over: qs.op_contract.Facts(rg.RotRouterGateArg) = .init(.{
+                    .x_in = dispatch.makeFakeFacts(&.{ bad_m, rr.k_dim }, xt_dt, 1),
+                    .w_r = dispatch.makeFakeFacts(&.{ rr.k_dim, rr.e_cnt }, .bfloat16, 2),
+                    .w_sg = dispatch.makeFakeFacts(&.{ rr.k_dim, 1 }, .bfloat16, 3),
+                    .x_rot = dispatch.makeFakeFacts(&.{ bad_m, rr.k_dim }, xt_dt, 4),
+                    .r_logits = dispatch.makeFakeFacts(&.{ bad_m, rr.e_cnt }, .bfloat16, 5),
+                    .sg_logit = dispatch.makeFakeFacts(&.{ bad_m, 1 }, .bfloat16, 6),
+                });
+                try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&rg.ROT_ROUTER_GATE_CONTRACT, .metal, &f_over, {}));
+                refused_shapes += 1;
+            }
+        }
+    }
+    try std.testing.expect(covered_shapes > 0);
+    try std.testing.expect(refused_shapes > 0);
 }
 
 test "host: SUM_TOPK_CONTRACT accepts every covered moe_sum_topk_shared row and refuses uncovered widths/dtypes" {
@@ -838,6 +1177,534 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
         var row_weight_sum: f64 = 0.0;
+
+        if (row.family == .moe_group_small_m_desc) {
+            const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
+            for (row.shapes) |shape| {
+                const total_pairs = shape.n_dim;
+                const e_cnt = shape.k_dim;
+                const max_u = @min(e_cnt, total_pairs);
+                const shape_weight: f64 = @floatFromInt(shape.count);
+                try arena.reset();
+                const inds = try arena.allocTensor(&.{@intCast(total_pairs)}, .uint32);
+                fillDeterministicRouteInds(inds.hostSlice(u32).?, e_cnt, @as(u64, row.record_line) * 1009 + total_pairs);
+
+                const ae1 = try allocGuardedU32Output(&arena, @intCast(max_u), SENTINEL_U32_V1);
+                const eo1 = try allocGuardedU32Output(&arena, @intCast(max_u + 1), SENTINEL_U32_V1);
+                const na1 = try allocGuardedU32Output(&arena, 1, SENTINEL_U32_V1);
+                const sp1 = try allocGuardedU32Output(&arena, @intCast(total_pairs), SENTINEL_U32_V1);
+
+                const ae2 = try allocGuardedU32Output(&arena, @intCast(max_u), SENTINEL_U32_V2);
+                const eo2 = try allocGuardedU32Output(&arena, @intCast(max_u + 1), SENTINEL_U32_V2);
+                const na2 = try allocGuardedU32Output(&arena, 1, SENTINEL_U32_V2);
+                const sp2 = try allocGuardedU32Output(&arena, @intCast(total_pairs), SENTINEL_U32_V2);
+
+                var v1 = try compileVerbatimV1GroupSmallMViaCustomKernel(allocator, &ctx, row, inds, ae1.view, eo1.view, na1.view, sp1.view);
+                defer v1.deinit(allocator);
+
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    const inputs = [_]qs.Tensor{inds};
+                    const outputs = [_]qs.Tensor{ ae1.view, eo1.view, na1.view, sp1.view };
+                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
+                    const res = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = inds,
+                        .active_exp = ae2.view,
+                        .exp_off = eo2.view,
+                        .num_active = na2.view,
+                        .sorted_pair = sp2.view,
+                    });
+                    try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, res.grid);
+                    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.tg);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                // 0-ULP bit-exact check across valid outputs + guard tails.
+                const na_v1 = na1.view.hostSlice(u32).?[0];
+                const na_v2 = na2.view.hostSlice(u32).?[0];
+                try std.testing.expectEqual(na_v1, na_v2);
+                try std.testing.expect(na_v2 > 0 and na_v2 <= max_u);
+                try std.testing.expectEqualSlices(u32, ae1.view.hostSlice(u32).?[0..na_v2], ae2.view.hostSlice(u32).?[0..na_v2]);
+                try std.testing.expectEqualSlices(u32, eo1.view.hostSlice(u32).?[0 .. na_v2 + 1], eo2.view.hostSlice(u32).?[0 .. na_v2 + 1]);
+                try std.testing.expectEqualSlices(u32, sp1.view.hostSlice(u32).?, sp2.view.hostSlice(u32).?);
+                try assertGuardU32Untouched(ae1.raw, max_u, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(eo1.raw, max_u + 1, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(na1.raw, 1, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(sp1.raw, total_pairs, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(ae2.raw, max_u, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(eo2.raw, max_u + 1, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(na2.raw, 1, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(sp2.raw, total_pairs, SENTINEL_U32_V2);
+
+                // Exact CPU integer oracle (histogram -> sort desc count / asc id -> prefix -> asc pairs).
+                var counts: [table.SUPPORTED_EXPERTS]u32 = @splat(0);
+                const inds_s = inds.hostSlice(u32).?;
+                for (inds_s) |ex| counts[ex] += 1;
+                const Pair = struct { cnt: u32, ex: u32 };
+                var items: [table.SUPPORTED_EXPERTS]Pair = undefined;
+                for (0..table.SUPPORTED_EXPERTS) |e| items[e] = .{ .cnt = counts[e], .ex = @intCast(e) };
+                std.mem.sort(Pair, &items, {}, struct {
+                    fn less(_: void, a: Pair, b: Pair) bool {
+                        return if (a.cnt != b.cnt) a.cnt > b.cnt else a.ex < b.ex;
+                    }
+                }.less);
+                var ref_na: u32 = 0;
+                var ref_off: u32 = 0;
+                const ae2_s = ae2.view.hostSlice(u32).?;
+                const eo2_s = eo2.view.hostSlice(u32).?;
+                const sp2_s = sp2.view.hostSlice(u32).?;
+                for (items) |it| {
+                    if (it.cnt == 0) break;
+                    try std.testing.expectEqual(it.ex, ae2_s[ref_na]);
+                    try std.testing.expectEqual(ref_off, eo2_s[ref_na]);
+                    var wp = ref_off;
+                    for (inds_s, 0..) |ex, pi| {
+                        if (ex == it.ex) {
+                            try std.testing.expectEqual(@as(u32, @intCast(pi)), sp2_s[wp]);
+                            wp += 1;
+                        }
+                    }
+                    ref_off = wp;
+                    ref_na += 1;
+                }
+                try std.testing.expectEqual(ref_na, na_v2);
+                try std.testing.expectEqual(total_pairs, eo2_s[ref_na]);
+
+                // Input-sensitivity check: perturb inds[0] -> must change sorted_pair or active_exp.
+                const orig0 = inds_s[0];
+                inds_s[0] = (orig0 + 1) % gs.e_cnt;
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc_m, .{
+                    .inds = inds,
+                    .active_exp = ae2.view,
+                    .exp_off = eo2.view,
+                    .num_active = na2.view,
+                    .sorted_pair = sp2.view,
+                });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                try std.testing.expect(!std.mem.eql(u32, sp1.view.hostSlice(u32).?, sp2.view.hostSlice(u32).?) or !std.mem.eql(u32, ae1.view.hostSlice(u32).?[0..na_v1], ae2.view.hostSlice(u32).?[0..na_v1]));
+                inds_s[0] = orig0;
+
+                if (run_timing) {
+                    for (0..ABBA_WARMUP) |_| {
+                        _ = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
+                        _ = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
+                    }
+                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var si: usize = 0;
+                    for (0..ABBA_ROUNDS) |_| {
+                        for (0..ABBA_ITERS_PER_ROUND) |_| {
+                            s_v1[si] = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
+                            s_v2[si] = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
+                            s_v2[si + 1] = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
+                            s_v1[si + 1] = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
+                            si += 2;
+                        }
+                    }
+                    const v1_us = medianUs(&s_v1);
+                    const v2_us = medianUs(&s_v2);
+                    row_weighted_v1 += v1_us * shape_weight;
+                    row_weighted_v2 += v2_us * shape_weight;
+                    row_weight_sum += shape_weight;
+                    std.debug.print(
+                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x |    0\n",
+                        .{ row.record_line, row.base_name, total_pairs, e_cnt, max_u, shape_weight, v1_us, v2_us, v1_us / v2_us },
+                    );
+                } else {
+                    std.debug.print(
+                        "  [0-ULP] L{d:<4} {s:<28} pairs={d:<4} E={d} active={d:<3} cnt={d:<6} oracle=OK guard=OK mismatches=0 PASS\n",
+                        .{ row.record_line, row.base_name, total_pairs, e_cnt, na_v2, shape.count },
+                    );
+                }
+            }
+
+            // Synthetic contract-boundary 0-ULP + CPU-oracle verification across full
+            // `GROUP_SMALL_M_CONTRACT` domain (`1..1024`, `max_u = min(E, pairs)`, multi-pass
+            // `pairs > 256`, and v1's out-of-range `inds[p] >= E` drop path). Excluded from
+            // recorded row-weighted timing.
+            const synth_cases = [_]struct { pairs: u32, with_oob: bool }{
+                .{ .pairs = 1, .with_oob = false },
+                .{ .pairs = 255, .with_oob = false },
+                .{ .pairs = 256, .with_oob = false },
+                .{ .pairs = 257, .with_oob = false },
+                .{ .pairs = nax_int8.graphs.ROUTE_SMALL_M_MAX_PAIRS, .with_oob = false },
+                .{ .pairs = 300, .with_oob = true },
+            };
+            for (synth_cases) |sc| {
+                const total_pairs = sc.pairs;
+                const e_cnt = gs.e_cnt;
+                const max_u = @min(e_cnt, total_pairs);
+                try arena.reset();
+                const inds = try arena.allocTensor(&.{@intCast(total_pairs)}, .uint32);
+                const inds_s = inds.hostSlice(u32).?;
+                fillDeterministicRouteInds(inds_s, e_cnt, @as(u64, row.record_line) * 7919 + total_pairs + @intFromBool(sc.with_oob));
+                if (sc.with_oob) {
+                    // Inject out-of-range expert IDs (>= E) across multiple loop passes.
+                    inds_s[0] = e_cnt;
+                    inds_s[7] = e_cnt + 1;
+                    inds_s[255] = e_cnt + 17;
+                    inds_s[256] = 0xFFFF_FFFF;
+                    inds_s[299] = e_cnt;
+                }
+
+                const ae1 = try allocGuardedU32Output(&arena, @intCast(max_u), SENTINEL_U32_V1);
+                const eo1 = try allocGuardedU32Output(&arena, @intCast(max_u + 1), SENTINEL_U32_V1);
+                const na1 = try allocGuardedU32Output(&arena, 1, SENTINEL_U32_V1);
+                const sp1 = try allocGuardedU32Output(&arena, @intCast(total_pairs), SENTINEL_U32_V1);
+
+                const ae2 = try allocGuardedU32Output(&arena, @intCast(max_u), SENTINEL_U32_V2);
+                const eo2 = try allocGuardedU32Output(&arena, @intCast(max_u + 1), SENTINEL_U32_V2);
+                const na2 = try allocGuardedU32Output(&arena, 1, SENTINEL_U32_V2);
+                const sp2 = try allocGuardedU32Output(&arena, @intCast(total_pairs), SENTINEL_U32_V2);
+
+                var v1 = try compileVerbatimV1GroupSmallMViaCustomKernel(allocator, &ctx, row, inds, ae1.view, eo1.view, na1.view, sp1.view);
+                defer v1.deinit(allocator);
+
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    const inputs = [_]qs.Tensor{inds};
+                    const outputs = [_]qs.Tensor{ ae1.view, eo1.view, na1.view, sp1.view };
+                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
+                    const res = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = inds,
+                        .active_exp = ae2.view,
+                        .exp_off = eo2.view,
+                        .num_active = na2.view,
+                        .sorted_pair = sp2.view,
+                    });
+                    try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                const na_v1 = na1.view.hostSlice(u32).?[0];
+                const na_v2 = na2.view.hostSlice(u32).?[0];
+                try std.testing.expectEqual(na_v1, na_v2);
+                try std.testing.expect(na_v2 <= max_u);
+                const valid_pairs_v1 = eo1.view.hostSlice(u32).?[na_v1];
+                const valid_pairs_v2 = eo2.view.hostSlice(u32).?[na_v2];
+                try std.testing.expectEqual(valid_pairs_v1, valid_pairs_v2);
+                try std.testing.expectEqualSlices(u32, ae1.view.hostSlice(u32).?[0..na_v2], ae2.view.hostSlice(u32).?[0..na_v2]);
+                try std.testing.expectEqualSlices(u32, eo1.view.hostSlice(u32).?[0 .. na_v2 + 1], eo2.view.hostSlice(u32).?[0 .. na_v2 + 1]);
+                try std.testing.expectEqualSlices(u32, sp1.view.hostSlice(u32).?[0..valid_pairs_v2], sp2.view.hostSlice(u32).?[0..valid_pairs_v2]);
+                try assertGuardU32Untouched(ae1.raw, max_u, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(eo1.raw, max_u + 1, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(na1.raw, 1, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(sp1.raw, total_pairs, SENTINEL_U32_V1);
+                try assertGuardU32Untouched(ae2.raw, max_u, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(eo2.raw, max_u + 1, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(na2.raw, 1, SENTINEL_U32_V2);
+                try assertGuardU32Untouched(sp2.raw, total_pairs, SENTINEL_U32_V2);
+
+                var counts: [table.SUPPORTED_EXPERTS]u32 = @splat(0);
+                var ref_valid_pairs: u32 = 0;
+                for (inds_s) |ex| {
+                    if (ex < e_cnt) {
+                        counts[ex] += 1;
+                        ref_valid_pairs += 1;
+                    }
+                }
+                const Pair = struct { cnt: u32, ex: u32 };
+                var items: [table.SUPPORTED_EXPERTS]Pair = undefined;
+                for (0..table.SUPPORTED_EXPERTS) |e| items[e] = .{ .cnt = counts[e], .ex = @intCast(e) };
+                std.mem.sort(Pair, &items, {}, struct {
+                    fn less(_: void, a: Pair, b: Pair) bool {
+                        return if (a.cnt != b.cnt) a.cnt > b.cnt else a.ex < b.ex;
+                    }
+                }.less);
+                var ref_na: u32 = 0;
+                var ref_off: u32 = 0;
+                const ae2_s = ae2.view.hostSlice(u32).?;
+                const eo2_s = eo2.view.hostSlice(u32).?;
+                const sp2_s = sp2.view.hostSlice(u32).?;
+                for (items) |it| {
+                    if (it.cnt == 0) break;
+                    try std.testing.expectEqual(it.ex, ae2_s[ref_na]);
+                    try std.testing.expectEqual(ref_off, eo2_s[ref_na]);
+                    var wp = ref_off;
+                    for (inds_s, 0..) |ex, pi| {
+                        if (ex == it.ex) {
+                            try std.testing.expectEqual(@as(u32, @intCast(pi)), sp2_s[wp]);
+                            wp += 1;
+                        }
+                    }
+                    ref_off = wp;
+                    ref_na += 1;
+                }
+                try std.testing.expectEqual(ref_na, na_v2);
+                try std.testing.expectEqual(ref_valid_pairs, valid_pairs_v2);
+                if (!run_timing) {
+                    std.debug.print(
+                        "  [0-ULP-SYNTH] L{d:<4} {s:<28} pairs={d:<4} oob={d} valid={d:<4} active={d:<3} oracle=OK guard=OK PASS\n",
+                        .{ row.record_line, row.base_name, total_pairs, @intFromBool(sc.with_oob), valid_pairs_v2, na_v2 },
+                    );
+                }
+            }
+
+            if (run_timing) {
+                const rv1 = row_weighted_v1 / row_weight_sum;
+                const rv2 = row_weighted_v2 / row_weight_sum;
+                const rratio = rv1 / rv2;
+                overall_weighted_v1 += row_weighted_v1;
+                overall_weighted_v2 += row_weighted_v2;
+                overall_weight_sum += row_weight_sum;
+                if (rratio < 0.95) failed_rows += 1;
+                std.debug.print(
+                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, rv1, rv2, rratio, if (rratio >= 0.95) "PASS" else "FAIL (<0.95x)" },
+                );
+            }
+            continue;
+        }
+
+        if (row.family == .moe_rot_router_gate) {
+            const rr = row.rot_router_gate orelse return error.MissingRotRouterGateSpec;
+            for (row.shapes) |shape| {
+                const m_rows = shape.n_dim;
+                const k_dim = shape.k_dim;
+                const e_cnt = rr.e_cnt;
+                const shape_weight: f64 = @floatFromInt(shape.count);
+                try arena.reset();
+
+                const x_in = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16);
+                const w_r = try arena.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
+                const w_sg = try arena.allocTensor(&.{ @intCast(k_dim), 1 }, .bfloat16);
+                fillDeterministicBf16(x_in.hostSlice(u16).?, @as(u64, row.record_line) * 1009 + m_rows);
+                fillDeterministicBf16(w_r.hostSlice(u16).?, @as(u64, row.record_line) * 2017 + m_rows * 3);
+                fillDeterministicBf16(w_sg.hostSlice(u16).?, @as(u64, row.record_line) * 4099 + m_rows * 7);
+
+                const xr1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(k_dim), SENTINEL_V1);
+                const rl1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(e_cnt), SENTINEL_V1);
+                const sg1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), 1, SENTINEL_V1);
+
+                const xr2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(k_dim), SENTINEL_V2);
+                const rl2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(e_cnt), SENTINEL_V2);
+                const sg2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), 1, SENTINEL_V2);
+
+                var v1 = try compileVerbatimV1RotRouterGateViaCustomKernel(allocator, &ctx, row, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view);
+                defer v1.deinit(allocator);
+
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
+                    const outputs = [_]qs.Tensor{ xr1.view, rl1.view, sg1.view };
+                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
+                    const res = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = x_in,
+                        .w_r = w_r,
+                        .w_sg = w_sg,
+                        .x_rot = xr2.view,
+                        .r_logits = rl2.view,
+                        .sg_logit = sg2.view,
+                    });
+                    try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                    try std.testing.expectEqual([3]u32{ 1 + e_cnt / 8, m_rows, 1 }, res.grid);
+                    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.tg);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                // Exact 0-ULP bit-for-bit parity across all 3 outputs + guard tails.
+                try std.testing.expectEqualSlices(u16, xr1.view.hostSlice(u16).?, xr2.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, rl1.view.hostSlice(u16).?, rl2.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, sg1.view.hostSlice(u16).?, sg2.view.hostSlice(u16).?);
+                try assertGuardUntouched(xr1.raw, m_rows * k_dim, SENTINEL_V1);
+                try assertGuardUntouched(rl1.raw, m_rows * e_cnt, SENTINEL_V1);
+                try assertGuardUntouched(sg1.raw, m_rows, SENTINEL_V1);
+                try assertGuardUntouched(xr2.raw, m_rows * k_dim, SENTINEL_V2);
+                try assertGuardUntouched(rl2.raw, m_rows * e_cnt, SENTINEL_V2);
+                try assertGuardUntouched(sg2.raw, m_rows, SENTINEL_V2);
+
+                // Independent f64 oracle for X_ROT (SplitMix64 + FWHT256 / 16), R_LOGITS, and SG_LOGIT.
+                const x_s = x_in.hostSlice(u16).?;
+                const wr_s = w_r.hostSlice(u16).?;
+                const wsg_s = w_sg.hostSlice(u16).?;
+                const xr_s = xr2.view.hostSlice(u16).?;
+                const rl_s = rl2.view.hostSlice(u16).?;
+                const sg_s = sg2.view.hostSlice(u16).?;
+                const f32_u: f64 = std.math.ldexp(@as(f64, 1.0), -24);
+                for (0..m_rows) |mi| {
+                    var sg_want: f64 = 0.0;
+                    var sg_abs: f64 = 0.0;
+                    for (0..k_dim) |k| {
+                        const xv: f64 = @floatCast(bf16BitsToF32(x_s[mi * k_dim + k]));
+                        const wv: f64 = @floatCast(bf16BitsToF32(wsg_s[k]));
+                        sg_want += xv * wv;
+                        sg_abs += @abs(xv * wv);
+                    }
+                    const sg_got: f64 = @floatCast(bf16BitsToF32(sg_s[mi]));
+                    try std.testing.expect(@abs(sg_got - sg_want) <= 0.5 * @max(bf16Ulp(sg_want), bf16Ulp(sg_got)) + @as(f64, @floatFromInt(k_dim + 16)) * f32_u * @max(sg_abs, 1.0));
+
+                    for (0..e_cnt) |e| {
+                        var rw: f64 = 0.0;
+                        var ra: f64 = 0.0;
+                        for (0..k_dim) |k| {
+                            const xv: f64 = @floatCast(bf16BitsToF32(x_s[mi * k_dim + k]));
+                            const wv: f64 = @floatCast(bf16BitsToF32(wr_s[k * e_cnt + e]));
+                            rw += xv * wv;
+                            ra += @abs(xv * wv);
+                        }
+                        const rg: f64 = @floatCast(bf16BitsToF32(rl_s[mi * e_cnt + e]));
+                        try std.testing.expect(@abs(rg - rw) <= 0.5 * @max(bf16Ulp(rw), bf16Ulp(rg)) + @as(f64, @floatFromInt(k_dim + 16)) * f32_u * @max(ra, 1.0));
+                    }
+
+                    var blk: usize = 0;
+                    while (blk < k_dim) : (blk += 256) {
+                        var v: [256]f64 = undefined;
+                        var vabs: f64 = 0.0;
+                        for (0..256) |i| {
+                            const xv: f64 = @floatCast(bf16BitsToF32(x_s[mi * k_dim + blk + i]));
+                            v[i] = xv * splitmixSignF64(@intCast(blk + i));
+                            vabs += @abs(xv);
+                        }
+                        var step: usize = 1;
+                        while (step < 256) : (step <<= 1) {
+                            var i: usize = 0;
+                            while (i < 256) : (i += step * 2) {
+                                for (0..step) |j| {
+                                    const a = v[i + j];
+                                    const b = v[i + j + step];
+                                    v[i + j] = a + b;
+                                    v[i + j + step] = a - b;
+                                }
+                            }
+                        }
+                        for (0..256) |i| {
+                            const want = v[i] / 16.0;
+                            const got: f64 = @floatCast(bf16BitsToF32(xr_s[mi * k_dim + blk + i]));
+                            try std.testing.expect(@abs(got - want) <= 0.5 * @max(bf16Ulp(want), bf16Ulp(got)) + 32.0 * f32_u * @max(vabs / 16.0, 1.0));
+                        }
+                    }
+                }
+
+                // Input-sensitivity check: zero W_SG -> sg_logit must diverge from clean output.
+                @memset(w_sg.hostSlice(u16).?, 0);
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                _ = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc_m, .{
+                    .x_in = x_in,
+                    .w_r = w_r,
+                    .w_sg = w_sg,
+                    .x_rot = xr2.view,
+                    .r_logits = rl2.view,
+                    .sg_logit = sg2.view,
+                });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                try std.testing.expect(!std.mem.eql(u16, sg1.view.hostSlice(u16).?, sg2.view.hostSlice(u16).?));
+                fillDeterministicBf16(w_sg.hostSlice(u16).?, @as(u64, row.record_line) * 4099 + m_rows * 7);
+
+                if (run_timing) {
+                    for (0..ABBA_WARMUP) |_| {
+                        _ = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
+                        _ = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
+                    }
+                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var si: usize = 0;
+                    for (0..ABBA_ROUNDS) |_| {
+                        for (0..ABBA_ITERS_PER_ROUND) |_| {
+                            s_v1[si] = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
+                            s_v2[si] = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
+                            s_v2[si + 1] = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
+                            s_v1[si + 1] = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
+                            si += 2;
+                        }
+                    }
+                    const v1_us = medianUs(&s_v1);
+                    const v2_us = medianUs(&s_v2);
+                    row_weighted_v1 += v1_us * shape_weight;
+                    row_weighted_v2 += v2_us * shape_weight;
+                    row_weight_sum += shape_weight;
+                    std.debug.print(
+                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x |    0\n",
+                        .{ row.record_line, row.base_name, m_rows, e_cnt, k_dim, shape_weight, v1_us, v2_us, v1_us / v2_us },
+                    );
+                } else {
+                    std.debug.print(
+                        "  [0-ULP] L{d:<4} {s:<28} M={d} K={d} E={d} cnt={d:<6} f64_oracle=OK guard=OK mismatches=0 PASS\n",
+                        .{ row.record_line, row.base_name, m_rows, k_dim, e_cnt, shape.count },
+                    );
+                }
+            }
+
+            // Synthetic contract-boundary check at `M = ROUTER_MAX_M` (16) against verbatim v1.
+            {
+                const m_rows: u32 = nax_int8.graphs.ROUTER_MAX_M;
+                const k_dim: u32 = rr.k_dim;
+                const e_cnt: u32 = rr.e_cnt;
+                try arena.reset();
+                const x_in = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16);
+                const w_r = try arena.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
+                const w_sg = try arena.allocTensor(&.{ @intCast(k_dim), 1 }, .bfloat16);
+                fillDeterministicBf16(x_in.hostSlice(u16).?, 99001);
+                fillDeterministicBf16(w_r.hostSlice(u16).?, 99002);
+                fillDeterministicBf16(w_sg.hostSlice(u16).?, 99003);
+
+                const xr1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(k_dim), SENTINEL_V1);
+                const rl1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(e_cnt), SENTINEL_V1);
+                const sg1 = try allocGuardedBf16Output(&arena, @intCast(m_rows), 1, SENTINEL_V1);
+
+                const xr2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(k_dim), SENTINEL_V2);
+                const rl2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), @intCast(e_cnt), SENTINEL_V2);
+                const sg2 = try allocGuardedBf16Output(&arena, @intCast(m_rows), 1, SENTINEL_V2);
+
+                var v1 = try compileVerbatimV1RotRouterGateViaCustomKernel(allocator, &ctx, row, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view);
+                defer v1.deinit(allocator);
+
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
+                const outputs = [_]qs.Tensor{ xr1.view, rl1.view, sg1.view };
+                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ (1 + e_cnt / 8) * 256, m_rows, 1 }, .{ 256, 1, 1 }, null);
+                _ = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_in,
+                    .w_r = w_r,
+                    .w_sg = w_sg,
+                    .x_rot = xr2.view,
+                    .r_logits = rl2.view,
+                    .sg_logit = sg2.view,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try std.testing.expectEqualSlices(u16, xr1.view.hostSlice(u16).?, xr2.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, rl1.view.hostSlice(u16).?, rl2.view.hostSlice(u16).?);
+                try std.testing.expectEqualSlices(u16, sg1.view.hostSlice(u16).?, sg2.view.hostSlice(u16).?);
+                try assertGuardUntouched(xr1.raw, m_rows * k_dim, SENTINEL_V1);
+                try assertGuardUntouched(rl1.raw, m_rows * e_cnt, SENTINEL_V1);
+                try assertGuardUntouched(sg1.raw, m_rows, SENTINEL_V1);
+                try assertGuardUntouched(xr2.raw, m_rows * k_dim, SENTINEL_V2);
+                try assertGuardUntouched(rl2.raw, m_rows * e_cnt, SENTINEL_V2);
+                try assertGuardUntouched(sg2.raw, m_rows, SENTINEL_V2);
+                if (!run_timing) {
+                    std.debug.print("  [0-ULP-SYNTH] L{d:<4} {s:<28} M={d} K={d} E={d} guard=OK mismatches=0 PASS\n", .{ row.record_line, row.base_name, m_rows, k_dim, e_cnt });
+                }
+            }
+
+            if (run_timing) {
+                const rv1 = row_weighted_v1 / row_weight_sum;
+                const rv2 = row_weighted_v2 / row_weight_sum;
+                const rratio = rv1 / rv2;
+                overall_weighted_v1 += row_weighted_v1;
+                overall_weighted_v2 += row_weighted_v2;
+                overall_weight_sum += row_weight_sum;
+                if (rratio < 0.95) failed_rows += 1;
+                std.debug.print(
+                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, rv1, rv2, rratio, if (rratio >= 0.95) "PASS" else "FAIL (<0.95x)" },
+                );
+            }
+            continue;
+        }
 
         if (row.family == .moe_swiglu_rot) {
             const sr = row.swiglu_rot orelse return error.MissingSwigluRotSpec;
