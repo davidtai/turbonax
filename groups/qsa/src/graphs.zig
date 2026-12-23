@@ -143,6 +143,7 @@ const ALL_TYPE_PAIRS = [_]c.TypePair{
     .{ .in = VT_F32, .out = VT_F32 },
     .{ .in = VT_F32, .out = VT_BF16 },
     .{ .in = VT_F32, .out = VT_F16 },
+    .{ .in = VT_F32, .out = VT_I8 },
     .{ .in = VT_F16, .out = VT_F16 },
     .{ .in = VT_I8, .out = VT_I8 },
     .{ .in = VT_I32, .out = VT_I32 },
@@ -1142,6 +1143,261 @@ pub const graph_qsa_decode_merge_ns65_bf16 =
 pub const graph_qsa_decode_merge_ns64_bf16 =
     makeDecodeMergeGraph("qsa_decode_merge_ns64_bf16", &node_qsa_decode_merge_ns64_loader, DECODE_NS_64);
 
+// ── 9. Prefill Attention Gate-Mul + FWHT-256 + INT8 Quant (`L215`/`L729`) ────
+
+pub const node_qsa_fwht256_hook: tree.KernelNode = tree.KernelNode.init(
+    "qsa_fwht256_transform_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "Fwht256TransformHook",
+        .cpp_header = "nax_int8/fwht256_row_core.qkh.hpp",
+    },
+    makeRef("qsa_fwht256_transform_hook"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_gate_mul_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_gate_mul_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("attn_out", VT_BF16),
+            bufRo("q_proj", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnGateMulLoader",
+        .cpp_header = "qsa/qsa_attn_gate_mul_quant_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_gate_mul_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_fwht256_hook,
+);
+
+pub const node_qsa_attn_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_quant_i8_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("xq", VT_I8),
+            bufWo("xs", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnQuantI8Store",
+        .cpp_header = "qsa/qsa_attn_gate_mul_quant_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_quant_i8_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_attn_gate_mul_quant_prefill_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_attn_gate_mul_quant_prefill_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_stride", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaAttnGateMulQuantPrefillCore",
+                .cpp_header = "qsa/qsa_attn_gate_mul_quant_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_attn_gate_mul_quant_prefill_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_attn_gate_mul_loader, .store = &node_qsa_attn_quant_i8_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 10. Prefill Attention Q/K/V Prep + Q INT8 Quant (`L267`, `QSA_KERNEL==31`) ─
+
+pub const node_qsa_attn_rms_norm_rope64_hook: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_rms_norm_rope64_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_norm", VT_BF16),
+            bufRo("k_norm", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnRmsNormRope64Hook",
+        .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_rms_norm_rope64_hook"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_qkv_strided_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_qkv_strided_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_proj", VT_BF16),
+            bufRo("k_proj", VT_BF16),
+            bufRo("v_proj", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnQkvStridedLoader",
+        .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_qkv_strided_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_attn_rms_norm_rope64_hook,
+);
+
+pub const node_qsa_attn_qkv_prep_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_qkv_prep_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("q_q", VT_I8),
+            bufWo("q_s", VT_F32),
+            bufWo("ok", VT_BF16),
+            bufWo("ov", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "AttnQkvPrepStore",
+        .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_qkv_prep_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_attn_prefill_qkv_prep_quant_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_attn_prefill_qkv_prep_quant_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
+                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_theta", .spec = .scalar_f32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                    .{ .name = "hq", .spec = .scalar_u32, .required = true },
+                    .{ .name = "hk", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_col_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_col_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kv_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kv_write_off", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaAttnPrefillQkvPrepQuantCore",
+                .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            512,
+            makeRef("qsa_attn_prefill_qkv_prep_quant_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_attn_qkv_strided_loader, .store = &node_qsa_attn_qkv_prep_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_kvstats_part_bf16, .math_mode = "mlx_safe" },
@@ -1158,6 +1414,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_decode_parts_gqa8_ch32_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_decode_merge_ns65_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_decode_merge_ns64_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .math_mode = "mlx_safe" },
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
@@ -1258,6 +1516,31 @@ pub const DecodeMergeParams = extern struct {
     hq: u32,
 };
 
+pub const AttnGateMulQuantPrefillParams = extern struct {
+    m_rows: u32,
+    q_stride: u32,
+};
+
+pub const AttnPrefillQkvPrepQuantParams = extern struct {
+    seq_len: u32,
+    offset: i32,
+    rope_dims: u32,
+    rope_theta: f32,
+    eps: f32,
+    hq: u32,
+    hk: u32,
+    q_s1: u32,
+    q_s2: u32,
+    k_s1: u32,
+    k_s2: u32,
+    k_col_off: u32,
+    v_s1: u32,
+    v_s2: u32,
+    v_col_off: u32,
+    kv_cap: u32,
+    kv_write_off: u32,
+};
+
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
@@ -1275,6 +1558,8 @@ comptime {
         .{ .g = graph_qsa_decode_parts_gqa8_ch32_bf16, .sz = @sizeOf(DecodePartsParams) },
         .{ .g = graph_qsa_decode_merge_ns65_bf16, .sz = @sizeOf(DecodeMergeParams) },
         .{ .g = graph_qsa_decode_merge_ns64_bf16, .sz = @sizeOf(DecodeMergeParams) },
+        .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
+        .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

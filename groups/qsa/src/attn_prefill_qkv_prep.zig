@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fail-closed Quicksilver CBC runtime dispatch for composable Prefill Attention Q/K/V Prep +
+//! Q INT8 Quant (`L267`: `tnx_attn_prefill_qkv_prep_quant_fast`, `QSA_KERNEL == 31, K31_FAST == 0`).
+//!
+//! Accepts either joined `qkvi [S, 9856] bf16` (passed as `q_proj`, `k_proj`, `v_proj` with
+//! `k_col_off = 8192, v_col_off = 8704`) or separate `[S, 8192]`, `[S, 512]`, `[S, 512]` buffers,
+//! and writes `ok`/`ov` either into compact `[1, 2, S, 256]` or directly into a persistent
+//! `[1, 2, kv_cap, 256]` KV cache at `kv_write_off`.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const op_contract = qs.op_contract;
+const fusion_gen = @import("turbonax_fusion_generated");
+const graphs = @import("graphs.zig");
+const prep = @import("prep.zig");
+
+pub const HQ_SERVED: u32 = 16;
+pub const HK_SERVED: u32 = 2;
+pub const HEAD_DIM: u32 = 256;
+pub const ROPE_DIMS: u32 = 64;
+pub const TG_THREADS: u32 = 256;
+pub const MAX_SEQ_LEN: u32 = 65536;
+
+pub const AttnPrefillQkvPrepSpec = struct {
+    /// `[S, q_s1]` bf16 (`q_s1 >= 8192`, e.g. 8192 or 9856 for joined `qkvi`).
+    q_proj: qs.Tensor,
+    /// `[S, k_s1]` bf16 (`k_col_off + 512 <= k_s1`).
+    k_proj: qs.Tensor,
+    /// `[S, v_s1]` bf16 (`v_col_off + 512 <= v_s1`).
+    v_proj: qs.Tensor,
+    /// `[256]` bf16 Q RMSNorm weight, 16-byte aligned.
+    q_norm: qs.Tensor,
+    /// `[256]` bf16 K RMSNorm weight, 16-byte aligned.
+    k_norm: qs.Tensor,
+    /// `[1, 16, S, 256]` int8 quantized Q output, 8-byte aligned.
+    q_q: qs.Tensor,
+    /// `[16 * S]` f32 Q row scales, 4-byte aligned.
+    q_s: qs.Tensor,
+    /// `[1, 2, kv_cap, 256]` bf16 K output (`kv_write_off + S <= kv_cap`), 16-byte aligned.
+    ok: qs.Tensor,
+    /// `[1, 2, kv_cap, 256]` bf16 V output (`kv_write_off + S <= kv_cap`), 16-byte aligned.
+    ov: qs.Tensor,
+    offset: i32,
+    rope_theta: f32,
+    eps: f32,
+    k_col_off: u32 = 0,
+    v_col_off: u32 = 0,
+    kv_write_off: u32 = 0,
+};
+
+pub const AttnPrefillQkvPrepArg = enum(u8) { q_proj, k_proj, v_proj, q_norm, k_norm, q_q, q_s, ok, ov };
+
+pub const AttnPrefillQkvPrepOpts = struct {
+    k_col_off: u32,
+    v_col_off: u32,
+    kv_write_off: u32,
+};
+
+pub const AttnPrefillQkvPrepDims = struct {
+    seq_len: u32,
+    q_s1: u32,
+    k_s1: u32,
+    v_s1: u32,
+    kv_cap: u32,
+};
+
+const ROOT = graphs.graph_qsa_attn_prefill_qkv_prep_quant_bf16.single;
+
+fn validateDims(
+    facts: *const op_contract.Facts(AttnPrefillQkvPrepArg),
+    opts: AttnPrefillQkvPrepOpts,
+) op_contract.Error!op_contract.Need(AttnPrefillQkvPrepArg, AttnPrefillQkvPrepDims) {
+    const qpf = facts.get(.q_proj) orelse return error.InvalidShape;
+    const kpf = facts.get(.k_proj) orelse return error.InvalidShape;
+    const vpf = facts.get(.v_proj) orelse return error.InvalidShape;
+    const qnf = facts.get(.q_norm) orelse return error.InvalidShape;
+    const knf = facts.get(.k_norm) orelse return error.InvalidShape;
+    const qqf = facts.get(.q_q) orelse return error.InvalidShape;
+    const qsf = facts.get(.q_s) orelse return error.InvalidShape;
+    const okf = facts.get(.ok) orelse return error.InvalidShape;
+    const ovf = facts.get(.ov) orelse return error.InvalidShape;
+
+    const s = try op_contract.checkedPosDimU32(qpf.shape[0]);
+    if (s == 0 or s > MAX_SEQ_LEN) return error.InvalidShape;
+    const q_s1 = try op_contract.checkedPosDimU32(qpf.shape[1]);
+    if (q_s1 < HQ_SERVED * 512) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(kpf.shape[0]) != s) return error.InvalidShape;
+    const k_s1 = try op_contract.checkedPosDimU32(kpf.shape[1]);
+    if (@as(u64, opts.k_col_off) + @as(u64, HK_SERVED) * HEAD_DIM > k_s1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(vpf.shape[0]) != s) return error.InvalidShape;
+    const v_s1 = try op_contract.checkedPosDimU32(vpf.shape[1]);
+    if (@as(u64, opts.v_col_off) + @as(u64, HK_SERVED) * HEAD_DIM > v_s1) return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(qnf.shape[0]) != HEAD_DIM) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(knf.shape[0]) != HEAD_DIM) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(qnf, 16) or !op_contract.isByteOffsetAligned(knf, 16)) return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(qqf.shape[0]) != 1 or
+        try op_contract.checkedPosDimU32(qqf.shape[1]) != HQ_SERVED or
+        try op_contract.checkedPosDimU32(qqf.shape[2]) != s or
+        try op_contract.checkedPosDimU32(qqf.shape[3]) != HEAD_DIM)
+    {
+        return error.InvalidShape;
+    }
+    if (try op_contract.checkedPosDimU32(qsf.shape[0]) != HQ_SERVED * s) return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(okf.shape[0]) != 1 or
+        try op_contract.checkedPosDimU32(okf.shape[1]) != HK_SERVED or
+        try op_contract.checkedPosDimU32(okf.shape[3]) != HEAD_DIM)
+    {
+        return error.InvalidShape;
+    }
+    const kv_cap = try op_contract.checkedPosDimU32(okf.shape[2]);
+    if (@as(u64, opts.kv_write_off) + @as(u64, s) > kv_cap) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ovf.shape[0]) != 1 or
+        try op_contract.checkedPosDimU32(ovf.shape[1]) != HK_SERVED or
+        try op_contract.checkedPosDimU32(ovf.shape[2]) != kv_cap or
+        try op_contract.checkedPosDimU32(ovf.shape[3]) != HEAD_DIM)
+    {
+        return error.InvalidShape;
+    }
+
+    if (!op_contract.isByteOffsetAligned(qqf, 8) or
+        !op_contract.isByteOffsetAligned(qsf, 4) or
+        !op_contract.isByteOffsetAligned(okf, 16) or
+        !op_contract.isByteOffsetAligned(ovf, 16))
+    {
+        return error.InvalidShape;
+    }
+
+    return .{
+        .dims = .{ .seq_len = s, .q_s1 = q_s1, .k_s1 = k_s1, .v_s1 = v_s1, .kv_cap = kv_cap },
+        .elems = .init(.{
+            .q_proj = try op_contract.checkedMulU64(s, q_s1),
+            .k_proj = try op_contract.checkedMulU64(s, k_s1),
+            .v_proj = try op_contract.checkedMulU64(s, v_s1),
+            .q_norm = HEAD_DIM,
+            .k_norm = HEAD_DIM,
+            .q_q = try op_contract.checkedMulU64(HQ_SERVED * s, HEAD_DIM),
+            .q_s = @as(u64, HQ_SERVED) * @as(u64, s),
+            .ok = try op_contract.checkedMulU64(HK_SERVED * kv_cap, HEAD_DIM),
+            .ov = try op_contract.checkedMulU64(HK_SERVED * kv_cap, HEAD_DIM),
+        }),
+    };
+}
+
+pub const ATTN_PREFILL_QKV_PREP_CONTRACT: op_contract.OpContract(
+    AttnPrefillQkvPrepArg,
+    prep.Route,
+    AttnPrefillQkvPrepOpts,
+    AttnPrefillQkvPrepDims,
+) = .{
+    .args = .init(.{
+        .q_proj = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .k_proj = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .v_proj = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .q_norm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .k_norm = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .q_q = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .q_s = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ok = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ov = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_fn} }),
+    .dims = validateDims,
+};
+
+pub const ATTN_PREFILL_QKV_PREP_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_fn,
+    .msl_source = fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_msl,
+    .math_mode = fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_math_mode,
+};
+
+pub fn encodeAttnPrefillQkvPrepQuant(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: AttnPrefillQkvPrepSpec,
+) prep.DispatchError!prep.DispatchResult {
+    if (!std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0 or
+        !std.math.isFinite(spec.eps) or spec.eps < 0.0)
+    {
+        return error.InvalidShape;
+    }
+    const facts: op_contract.Facts(AttnPrefillQkvPrepArg) = .init(.{
+        .q_proj = spec.q_proj.facts(),
+        .k_proj = spec.k_proj.facts(),
+        .v_proj = spec.v_proj.facts(),
+        .q_norm = spec.q_norm.facts(),
+        .k_norm = spec.k_norm.facts(),
+        .q_q = spec.q_q.facts(),
+        .q_s = spec.q_s.facts(),
+        .ok = spec.ok.facts(),
+        .ov = spec.ov.facts(),
+    });
+    const opts: AttnPrefillQkvPrepOpts = .{
+        .k_col_off = spec.k_col_off,
+        .v_col_off = spec.v_col_off,
+        .kv_write_off = spec.kv_write_off,
+    };
+    const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &facts, opts);
+
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, ATTN_PREFILL_QKV_PREP_BUNDLE);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+
+    const p: graphs.AttnPrefillQkvPrepQuantParams = .{
+        .seq_len = v.dims.seq_len,
+        .offset = spec.offset,
+        .rope_dims = ROPE_DIMS,
+        .rope_theta = spec.rope_theta,
+        .eps = spec.eps,
+        .hq = HQ_SERVED,
+        .hk = HK_SERVED,
+        .q_s1 = v.dims.q_s1,
+        .q_s2 = 1,
+        .k_s1 = v.dims.k_s1,
+        .k_s2 = 1,
+        .k_col_off = spec.k_col_off,
+        .v_s1 = v.dims.v_s1,
+        .v_s2 = 1,
+        .v_col_off = spec.v_col_off,
+        .kv_cap = v.dims.kv_cap,
+        .kv_write_off = spec.kv_write_off,
+    };
+    const total_tgs: u32 = (HQ_SERVED / 8) * v.dims.seq_len + ((v.dims.seq_len + 1) >> 1);
+    const grid: [3]u32 = .{ total_tgs, 1, 1 };
+    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.q_proj, comptime prep.bufSlot(ROOT, "q_proj"));
+    try enc.setTensorReadOnly(spec.k_proj, comptime prep.bufSlot(ROOT, "k_proj"));
+    try enc.setTensorReadOnly(spec.v_proj, comptime prep.bufSlot(ROOT, "v_proj"));
+    try enc.setTensorReadOnly(spec.q_norm, comptime prep.bufSlot(ROOT, "q_norm"));
+    try enc.setTensorReadOnly(spec.k_norm, comptime prep.bufSlot(ROOT, "k_norm"));
+    try enc.setTensor(spec.q_q, comptime prep.bufSlot(ROOT, "q_q"));
+    try enc.setTensor(spec.q_s, comptime prep.bufSlot(ROOT, "q_s"));
+    try enc.setTensor(spec.ok, comptime prep.bufSlot(ROOT, "ok"));
+    try enc.setTensor(spec.ov, comptime prep.bufSlot(ROOT, "ov"));
+    try enc.setValue(graphs.AttnPrefillQkvPrepQuantParams, &p, comptime prep.paramsSlot(ROOT));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+
+    return .{
+        .graph_name = prep.graphNameFromBundle(ATTN_PREFILL_QKV_PREP_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 512,
+        },
+    };
+}
+
+test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache write and refuses OOB" {
+    const s: usize = 1024;
+    const ok_joined: op_contract.Facts(AttnPrefillQkvPrepArg) = .init(.{
+        .q_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
+        .k_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
+        .v_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
+        .q_norm = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 2),
+        .k_norm = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 3),
+        .q_q = prep.makeFakeFacts(&.{ 1, HQ_SERVED, s, HEAD_DIM }, .int8, 4),
+        .q_s = prep.makeFakeFacts(&.{HQ_SERVED * s}, .float32, 5),
+        .ok = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 6),
+        .ov = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 7),
+    });
+    const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
+        .k_col_off = 8192,
+        .v_col_off = 8704,
+        .kv_write_off = 512,
+    });
+    try std.testing.expectEqual(@as(u32, 1024), v.dims.seq_len);
+    try std.testing.expectEqual(@as(u32, 32768), v.dims.kv_cap);
+
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
+        .k_col_off = 8192,
+        .v_col_off = 8704,
+        .kv_write_off = 32000,
+    }));
+}

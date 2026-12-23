@@ -11,6 +11,7 @@ pub const prefill_route_sort = @import("prefill_route_sort.zig");
 pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 pub const moe_coop_b256 = @import("moe_coop_b256.zig");
 pub const hint4l_moe_decode = @import("hint4l_moe_decode.zig");
+pub const moe_dense_stage1 = @import("moe_dense_stage1.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -66,6 +67,8 @@ pub const encodeMoeCoopStage2Det5B256 = moe_coop_b256.encodeMoeCoopStage2Det5B25
 pub const CoopStage1Spec = moe_coop_b256.CoopStage1Spec;
 pub const CoopStage1SplitWSpec = moe_coop_b256.CoopStage1SplitWSpec;
 pub const CoopStage2Det5Spec = moe_coop_b256.CoopStage2Det5Spec;
+pub const encodeMoeDenseStage1SwigluQuantB256 = moe_dense_stage1.encodeMoeDenseStage1SwigluQuantB256;
+pub const DenseStage1Spec = moe_dense_stage1.DenseStage1Spec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -80,4 +83,5 @@ test {
     _ = moe_det5_finalize;
     _ = moe_coop_b256;
     _ = hint4l_moe_decode;
+    _ = moe_dense_stage1;
 }
