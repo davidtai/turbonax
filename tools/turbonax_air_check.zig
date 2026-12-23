@@ -343,7 +343,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_PARAM(::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Params, qs__params, 5)
         \\    QS_METAL_MIN_ATTRS
         \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[7232u];
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::MoeGroupSmallMCore::template smem_bytes<QsDirectMoeGroupSmallMBinding>()];
         \\    ::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Bindings qs__b = { qs__op_inds, qs__op_active_exp, qs__op_exp_off, qs__op_num_active, qs__op_sorted_pair };
         \\    ::qs_cores::MoeGroupSmallMCore::template run<QsDirectMoeGroupSmallMBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
@@ -377,7 +377,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_PARAM(::qs_gen__nax_int8_moe_rot_router_gate_k2048_e256_bf16__metal::Params, qs__params, 6)
         \\    QS_METAL_MIN_ATTRS
         \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[5120u];
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::MoeRotRouterGateCore::template smem_bytes<QsDirectMoeRotRouterGateBinding>()];
         \\    ::qs_gen__nax_int8_moe_rot_router_gate_k2048_e256_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_r, qs__op_w_sg, qs__op_r_logits, qs__op_sg_logit, qs__op_x_rot };
         \\    ::qs_cores::MoeRotRouterGateCore::template run<QsDirectMoeRotRouterGateBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}

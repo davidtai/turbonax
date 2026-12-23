@@ -235,6 +235,14 @@ fn validateRotRouterGateDims(
     if (try op_contract.checkedPosDimU32(sgf.shape[0]) != m) return error.InvalidShape;
     if (sgf.ndim == 2 and try op_contract.checkedPosDimU32(sgf.shape[1]) != 1) return error.InvalidShape;
 
+    // 16-byte `uint4` loads/stores on `x_in`, `w_sg`, and `x_rot` require 16-byte aligned base offsets.
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wsf, 16) or
+        !op_contract.isByteOffsetAligned(xrf, 16))
+    {
+        return error.InvalidShape;
+    }
+
     return .{
         .dims = .{ .m_rows = m },
         .elems = .init(.{
@@ -421,4 +429,23 @@ test "moe_route_gate: ROT_ROUTER_GATE_CONTRACT accepts M=1..16 K=2048 E=256 bf16
     var aliased = ok_facts;
     aliased.set(.x_rot, fakeFacts(1, &.{ 3, ROUTER_K_DIM }, .bfloat16));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &aliased, {}));
+
+    // Misaligned 8-byte views on `x_in`, `w_sg`, `x_rot` must be refused (16-byte `uint4` accesses).
+    var x_unaligned = fakeFacts(1, &.{ 3, ROUTER_K_DIM }, .bfloat16);
+    x_unaligned.byte_offset = 8;
+    var bad_align_x = ok_facts;
+    bad_align_x.set(.x_in, x_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &bad_align_x, {}));
+
+    var wsg_unaligned = fakeFacts(3, &.{ ROUTER_K_DIM, 1 }, .bfloat16);
+    wsg_unaligned.byte_offset = 8;
+    var bad_align_wsg = ok_facts;
+    bad_align_wsg.set(.w_sg, wsg_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &bad_align_wsg, {}));
+
+    var xrot_unaligned = fakeFacts(4, &.{ 3, ROUTER_K_DIM }, .bfloat16);
+    xrot_unaligned.byte_offset = 8;
+    var bad_align_xrot = ok_facts;
+    bad_align_xrot.set(.x_rot, xrot_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROT_ROUTER_GATE_CONTRACT, .metal, &bad_align_xrot, {}));
 }

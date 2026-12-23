@@ -34,6 +34,9 @@
 #error "TNX_ROUTE_SMALL_M_MAX_PAIRS must be defined by turbonax-fusion-gen from graphs.ROUTE_SMALL_M_MAX_PAIRS"
 #endif
 
+static_assert(TNX_SUPPORTED_EXPERTS == 256, "MoeGroupSmallMCore requires E == 256 == TG threads");
+static_assert(TNX_ROUTE_SMALL_M_MAX_PAIRS >= 1 && TNX_ROUTE_SMALL_M_MAX_PAIRS <= 4096, "TNX_ROUTE_SMALL_M_MAX_PAIRS out of range");
+
 namespace qs_hooks {
 
 struct RouteIndsU32Loader {

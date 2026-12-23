@@ -34,6 +34,13 @@
 #error "TNX_SUPPORTED_EXPERTS must be defined by turbonax-fusion-gen from graphs.SUPPORTED_EXPERTS"
 #endif
 
+static_assert(TNX_SUPPORTED_K_OUT > 0 && (TNX_SUPPORTED_K_OUT % 256) == 0 && TNX_SUPPORTED_K_OUT <= 4096,
+              "MoeRotRouterGateCore requires K % 256 == 0 and K <= 4096");
+static_assert(TNX_SUPPORTED_EXPERTS > 0 && (TNX_SUPPORTED_EXPERTS % 8) == 0,
+              "MoeRotRouterGateCore requires E % 8 == 0");
+static_assert(((TNX_SUPPORTED_K_OUT / 32) % 4) == 0,
+              "MoeRotRouterGateCore requires K_CHUNK = K / 32 to be a multiple of 4");
+
 namespace qs_hooks {
 
 struct RotRouterGateInputLoader {

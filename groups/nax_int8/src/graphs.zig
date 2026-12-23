@@ -23,6 +23,21 @@ pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = 1024;
 /// Single-owner served small-M batch cap for `MoeRotRouterGateCore`.
 pub const ROUTER_MAX_M: u32 = 16;
 
+comptime {
+    if (SUPPORTED_INTER == 0 or (SUPPORTED_INTER % 256) != 0 or SUPPORTED_INTER > 16384)
+        @compileError("SUPPORTED_INTER must be a positive multiple of 256 <= 16384");
+    if (SUPPORTED_EXPERTS != 256)
+        @compileError("MoeGroupSmallMCore requires SUPPORTED_EXPERTS == 256 == TG threads");
+    if (SUPPORTED_K_OUT == 0 or (SUPPORTED_K_OUT % 256) != 0 or SUPPORTED_K_OUT > 4096)
+        @compileError("MoeRotRouterGateCore requires SUPPORTED_K_OUT % 256 == 0 and <= 4096");
+    if ((SUPPORTED_EXPERTS % 8) != 0)
+        @compileError("MoeRotRouterGateCore requires SUPPORTED_EXPERTS % 8 == 0");
+    if (((SUPPORTED_K_OUT / 32) % 4) != 0)
+        @compileError("MoeRotRouterGateCore requires K_CHUNK = SUPPORTED_K_OUT / 32 to be a multiple of 4");
+    if (ROUTE_SMALL_M_MAX_PAIRS == 0 or ROUTE_SMALL_M_MAX_PAIRS > 4096)
+        @compileError("ROUTE_SMALL_M_MAX_PAIRS must be in 1..4096");
+}
+
 pub const GemvTileSpec = struct {
     bm: u32,
     bn: u32,

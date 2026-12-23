@@ -54,10 +54,9 @@ struct Fwht256TransformHook {
         thread float& v7
     ) {
         if constexpr (kMaxK <= 16384) {
-            // Single 32-bit constant-LUT word load for all 8 signs: zero runtime branches,
-            // zero 64-bit SplitMix64 fallback blocks, 0-ULP identical to `tnx_splitmix_sign`.
-            const uint ku = (uint)k0;
-            const uint mask8 = (TNX_SIGN_BITS[ku >> 5u] >> (ku & 31u));
+            // Single 32-bit constant-LUT word load via shared `tnx_sign_mask8_lut`: zero runtime
+            // branches, zero 64-bit SplitMix64 fallback blocks, 0-ULP identical to `tnx_splitmix_sign`.
+            const uint mask8 = tnx_sign_mask8_lut((size_t)(uint)k0);
             v0 = ((mask8 & 1u) != 0u) ? -v0 : v0;
             v1 = (((mask8 >> 1u) & 1u) != 0u) ? -v1 : v1;
             v2 = (((mask8 >> 2u) & 1u) != 0u) ? -v2 : v2;
