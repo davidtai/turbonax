@@ -1907,9 +1907,9 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         std.debug.print("{s} 0-ULP PASS\n", .{uc.label});
     }
 
-    // 5. L1 accepted domain closure (M = 13..16 across all 4 row1 variants vs verbatim v1).
+    // 5. L1 accepted domain closure (M = 2..16 across all 4 row1 variants vs verbatim v1).
     const l1_rows = [_]u32{ 4, 82, 106, 748 };
-    const l1_ms = [_]i32{ 13, 14, 15, 16 };
+    const l1_ms = [_]i32{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     var l1_domain_checked: usize = 0;
     for (l1_rows) |rec_line| {
         var found_row: ?table.DispatchRow = null;
@@ -1990,15 +1990,15 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             enc.end();
             _ = try cb.commitAndWait();
 
-            if (s.with_write) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn1.?, hn2.?, .bfloat16, "edge_l1_m13_16.h_next"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_1, n4_2, .bfloat16, "edge_l1_m13_16.n4"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp1, dp2, .float32, "edge_l1_m13_16.down_part"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "edge_l1_m13_16.inj_part"));
+            if (s.with_write) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn1.?, hn2.?, .bfloat16, "edge_l1_m2_16.h_next"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_1, n4_2, .bfloat16, "edge_l1_m2_16.n4"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp1, dp2, .float32, "edge_l1_m2_16.down_part"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "edge_l1_m2_16.inj_part"));
             l1_domain_checked += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 16), l1_domain_checked);
-    std.debug.print("[HC-EDGE 5/5] L1 M=13..16 x all 4 row1 variants (16/16 shapes) 0-ULP PASS\n", .{});
+    try std.testing.expectEqual(@as(usize, 60), l1_domain_checked);
+    std.debug.print("[HC-EDGE 5/5] L1 M=2..16 x all 4 row1 variants (60/60 shapes) 0-ULP PASS\n", .{});
 }
 
 // =============================================================================
