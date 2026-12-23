@@ -930,7 +930,175 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_group_small_m_hybrid_dir.metal",
         .file_mut = "air_moe_group_small_m_hybrid_mut.metal",
     },
-    // Proof 23: Prefill INT8 NAX Router + Gate (`MoeRouterTopkGatePrefillI8Core`, L132).
+    // Proof 23: HC Decode Launch 1 Fast (`HcL1FastCore`, `tnx_hc_l1_fast` counterpart).
+    .{
+        .name = "hc_l1_fast_noinj_row0",
+        .filename = "hc_l1_fast_noinj_row0_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_l1_fast_noinj_row0(",
+        .gen_fn = "qs_fus__hc_l1_fast_noinj_row0",
+        .dir_fn = "qs_direct__hc_l1_fast_noinj_row0",
+        .direct_tail =
+        \\struct QsDirectHcL1FastBinding {
+        \\    typedef ::qs_hooks::HcL1NoWriteNoInjRow0Loader in_t;
+        \\    typedef ::qs_hooks::HcL1NoWriteNoInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_l1_fast_noinj_row0(
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_down_q, 2),
+        \\    QS_BUF_IN(float, qs__op_down_s, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_n4, 4),
+        \\    QS_BUF_OUT(float, qs__op_down_part, 5),
+        \\    QS_BUF_OUT(float, qs__op_inj_part, 6),
+        \\    QS_PARAM(::qs_gen__hc_l1_fast_noinj_row0__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_l1_fast_noinj_row0__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_down_q, qs__op_down_s, qs__op_n4, qs__op_down_part, qs__op_inj_part };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 4160u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcL1FastCore::template run<QsDirectHcL1FastBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "v0 *= inv_s256; v1 *= inv_s256;",
+        .mut_replacement = "v0 *= (inv_s256 + 1.0f); v1 *= inv_s256;",
+        .file_gen = "air_hc_l1_fast_gen.metal",
+        .file_dir = "air_hc_l1_fast_dir.metal",
+        .file_mut = "air_hc_l1_fast_mut.metal",
+    },
+    // Proof 24: HC Decode Launch 2 U2V (`HcL2U2vCore`, `tnx_hc_silu_rot_up_mix2_u2v` counterpart).
+    .{
+        .name = "hc_l2_u2v_bm1",
+        .filename = "hc_l2_u2v_bm1_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_l2_u2v_bm1(",
+        .gen_fn = "qs_fus__hc_l2_u2v_bm1",
+        .dir_fn = "qs_direct__hc_l2_u2v_bm1",
+        .direct_tail =
+        \\struct QsDirectHcL2U2vBm1Binding {
+        \\    typedef ::qs_hooks::HcL2U2vBm1NoInjLoader in_t;
+        \\    typedef ::qs_hooks::HcL2U2vBm1NoInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_l2_u2v_bm1(
+        \\    QS_BUF_IN(float, qs__op_down_part, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_up_q, 1),
+        \\    QS_BUF_IN(float, qs__op_up_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_n4, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 4),
+        \\    QS_PARAM(::qs_gen__hc_l2_u2v_bm1__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_l2_u2v_bm1__metal::Bindings qs__b = { qs__op_down_part, qs__op_up_q, qs__op_up_s, qs__op_n4, qs__op_mixed };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcL2U2vCore::template run<QsDirectHcL2U2vBm1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(mv_ * 0.25f)",
+        .mut_replacement = "bfloat(mv_ * 0.25f + 1.0f)",
+        .file_gen = "air_hc_l2_u2v_gen.metal",
+        .file_dir = "air_hc_l2_u2v_dir.metal",
+        .file_mut = "air_hc_l2_u2v_mut.metal",
+    },
+    // Proof 25: HC Prefill Mega-Down Split-K FP16 (`HcPrefillDownCore`, `HC_MODE 15` counterpart).
+    .{
+        .name = "hc_prefill_down_split_noinj_f16",
+        .filename = "hc_prefill_down_split_noinj_f16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_prefill_down_split_noinj_f16(",
+        .gen_fn = "qs_fus__hc_prefill_down_split_noinj_f16",
+        .dir_fn = "qs_direct__hc_prefill_down_split_noinj_f16",
+        .direct_tail =
+        \\struct QsDirectHcPrefillDownBinding {
+        \\    typedef ::qs_hooks::HcPrefillDownNoWriteNoInjLoader in_t;
+        \\    typedef ::qs_hooks::HcPrefillDownNoWriteNoInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_prefill_down_split_noinj_f16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_down_q, 2),
+        \\    QS_BUF_IN(float, qs__op_down_s, 3),
+        \\    QS_BUF_OUT(float, qs__op_inv_rms, 4),
+        \\    QS_BUF_OUT(qs_f16, qs__op_down_part, 5),
+        \\    QS_PARAM(::qs_gen__hc_prefill_down_split_noinj_f16__metal::Params, qs__params, 6)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_prefill_down_split_noinj_f16__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_down_q, qs__op_down_s, qs__op_inv_rms, qs__op_down_part };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 9984u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcPrefillDownCore::template run<QsDirectHcPrefillDownBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "dT[i_] = half(acc[i_]);",
+        .mut_replacement = "dT[i_] = half(acc[i_] + 1.0f);",
+        .file_gen = "air_hc_prefill_down_gen.metal",
+        .file_dir = "air_hc_prefill_down_dir.metal",
+        .file_mut = "air_hc_prefill_down_mut.metal",
+    },
+    // Proof 26: HC Prefill SiLU+FWHT256+INT8-RF Reduce (`HcSiluQuantRfPartCore`, `HC_MODE 5` counterpart).
+    .{
+        .name = "hc_silu_quant_rf_part_f16",
+        .filename = "hc_silu_quant_rf_part_f16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_silu_quant_rf_part_f16(",
+        .gen_fn = "qs_fus__hc_silu_quant_rf_part_f16",
+        .dir_fn = "qs_direct__hc_silu_quant_rf_part_f16",
+        .direct_tail =
+        \\struct QsDirectHcSiluQuantRfPartBinding {
+        \\    typedef ::qs_hooks::HcSiluQuantRfPartNoInjLoader in_t;
+        \\    typedef ::qs_hooks::HcSiluQuantRfPartNoInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_silu_quant_rf_part_f16(
+        \\    QS_BUF_IN(qs_f16, qs__op_down_part, 0),
+        \\    QS_BUF_OUT(qs_i8, qs__op_act_q, 1),
+        \\    QS_BUF_OUT(float, qs__op_act_s, 2),
+        \\    QS_PARAM(::qs_gen__hc_silu_quant_rf_part_f16__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_silu_quant_rf_part_f16__metal::Bindings qs__b = { qs__op_down_part, qs__op_act_q, qs__op_act_s };
+        \\    ::qs_cores::HcSiluQuantRfPartCore::template run<QsDirectHcSiluQuantRfPartBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::precise::divide(a, 127.0f)",
+        .mut_replacement = "metal::precise::divide(a + 1.0f, 127.0f)",
+        .file_gen = "air_hc_silu_quant_gen.metal",
+        .file_dir = "air_hc_silu_quant_dir.metal",
+        .file_mut = "air_hc_silu_quant_mut.metal",
+    },
+    // Proof 27: HC Prefill Up-Mix From-H (`HcUpMixPrefillFromHCore`, `HC_MODE 6` counterpart).
+    .{
+        .name = "hc_up_mix_prefill_from_h_bn128_swz1",
+        .filename = "hc_up_mix_prefill_from_h_bn128_swz1_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_up_mix_prefill_from_h_bn128_swz1(",
+        .gen_fn = "qs_fus__hc_up_mix_prefill_from_h_bn128_swz1",
+        .dir_fn = "qs_direct__hc_up_mix_prefill_from_h_bn128_swz1",
+        .direct_tail =
+        \\struct QsDirectHcUpMixPrefillBinding {
+        \\    typedef ::qs_hooks::HcUpMixPrefillBn128Swz1Loader in_t;
+        \\    typedef ::qs_hooks::HcUpMixPrefillBn128Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_up_mix_prefill_from_h_bn128_swz1(
+        \\    QS_BUF_IN(qs_i8, qs__op_act_q, 0),
+        \\    QS_BUF_IN(float, qs__op_act_s, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_up_q, 2),
+        \\    QS_BUF_IN(float, qs__op_up_s, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_cur, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 5),
+        \\    QS_BUF_IN(float, qs__op_inv_rms, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 7),
+        \\    QS_PARAM(::qs_gen__hc_up_mix_prefill_from_h_bn128_swz1__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_up_mix_prefill_from_h_bn128_swz1__metal::Bindings qs__b = { qs__op_act_q, qs__op_act_s, qs__op_up_q, qs__op_up_s, qs__op_h_cur, qs__op_norm_w, qs__op_inv_rms, qs__op_mixed };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 3712u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcUpMixPrefillFromHCore::template run<QsDirectHcUpMixPrefillBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "dT[i] = bfloat(mix_acc[i]);",
+        .mut_replacement = "dT[i] = bfloat(mix_acc[i] + 1.0f);",
+        .file_gen = "air_hc_up_mix_gen.metal",
+        .file_dir = "air_hc_up_mix_dir.metal",
+        .file_mut = "air_hc_up_mix_mut.metal",
+    },
+    // Proof 28: Prefill INT8 NAX Router + Gate (`MoeRouterTopkGatePrefillI8Core`, L132).
     .{
         .name = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16",
         .filename = "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal.metal",
@@ -966,7 +1134,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_prefill_router_i8_dir.metal",
         .file_mut = "air_prefill_router_i8_mut.metal",
     },
-    // Proof 21: Prefill INT8 Split-N/Split-K Router GEMM SK=4 (`MoeRouterSplitNGemmI8Core`, L300).
+    // Proof 29: Prefill INT8 Split-N/Split-K Router GEMM SK=4 (`MoeRouterSplitNGemmI8Core`, L300).
     .{
         .name = "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4",
         .filename = "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4_metal.metal",
@@ -999,7 +1167,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_splitn_gemm_sk4_dir.metal",
         .file_mut = "air_splitn_gemm_sk4_mut.metal",
     },
-    // Proof 22: Prefill INT8 Split-N/Split-K Router Softmax SK=4 (`MoeRouterSplitNSoftmaxI8Core`, L301).
+    // Proof 30: Prefill INT8 Split-N/Split-K Router Softmax SK=4 (`MoeRouterSplitNSoftmaxI8Core`, L301).
     .{
         .name = "nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16",
         .filename = "nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16_metal.metal",
@@ -1033,7 +1201,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_splitn_softmax_sk4_dir.metal",
         .file_mut = "air_splitn_softmax_sk4_mut.metal",
     },
-    // Proof 23: HINT8 Route Tiles B256 (`MoeRouteTilesB256Core`, L369).
+    // Proof 31: HINT8 Route Tiles B256 (`MoeRouteTilesB256Core`, L369).
     .{
         .name = "nax_int8_moe_route_tiles_b256_e256_k8_bm64",
         .filename = "nax_int8_moe_route_tiles_b256_e256_k8_bm64_metal.metal",
@@ -1070,7 +1238,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_route_tiles_b256_dir.metal",
         .file_mut = "air_route_tiles_b256_mut.metal",
     },
-    // Proof 24: HINT8 Route Scan B256 (`MoeRouteScanB256Core`, L160, zero params).
+    // Proof 32: HINT8 Route Scan B256 (`MoeRouteScanB256Core`, L160, zero params).
     .{
         .name = "nax_int8_moe_route_scan_b256_e256_bm64_ntg16",
         .filename = "nax_int8_moe_route_scan_b256_e256_bm64_ntg16_metal.metal",
@@ -1105,7 +1273,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_route_scan_b256_dir.metal",
         .file_mut = "air_route_scan_b256_mut.metal",
     },
-    // Proof 25: HINT4L Parallel Route Pass 1 (`MoeRouteParPass1Core`, L313).
+    // Proof 33: HINT4L Parallel Route Pass 1 (`MoeRouteParPass1Core`, L313).
     .{
         .name = "nax_int8_moe_route_par_pass1_e256",
         .filename = "nax_int8_moe_route_par_pass1_e256_metal.metal",
@@ -1136,7 +1304,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_route_par_pass1_dir.metal",
         .file_mut = "air_route_par_pass1_mut.metal",
     },
-    // Proof 26: HINT4L Parallel Route Pass 2 Inv (`MoeRouteParCore` + `RouteParTwoPassHook`, L314).
+    // Proof 34: HINT4L Parallel Route Pass 2 Inv (`MoeRouteParCore` + `RouteParTwoPassHook`, L314).
     .{
         .name = "nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17",
         .filename = "nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17_metal.metal",

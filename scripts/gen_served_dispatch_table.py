@@ -83,12 +83,22 @@ GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
     r"([a-z0-9_]+)$"
 )
+HC_L1_FAST_BASES = ("tnx_hc_l1_fast", "tnx_hc_l1_fast_write")
+HC_L2_U2V_BASES = ("tnx_hc_silu_rot_up_mix2_u2v", "tnx_hc_silu_rot_up_mix2_u2v_inj")
+HC_PREFILL_DOWN_BASES = (
+    "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_f16",
+    "tnx_hc15_norm_write_down_silu_quant_rf_prefill_split_inj_f16",
+)
+HC_SILU_QUANT_RF_PART_BASE = "tnx_hc_silu_quant_rf_part_inj_f16"
+HC_UP_MIX_PREFILL_FROM_H_BASE = "tnx_hc_up_mix_prefill_from_h"
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
 C1_SHAPE2_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
 C1_SHAPE3_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
 C1_SHAPE4_RE = re.compile(r"c1:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C1_16_SHAPE_RE = C1_SHAPE4_RE
 C1_12_SHAPE_RE = C1_SHAPE3_RE
+C3_SHAPE3_RE = re.compile(r"c3:12=\[(\d+),(\d+),(\d+)\]")
+C6_SHAPE3_RE = re.compile(r"c6:12=\[(\d+),(\d+),(\d+)\]")
 C6_16_SHAPE_RE = re.compile(r"c6:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
 C3_SHAPE_RE = re.compile(r"c3:8=\[(\d+),(\d+)\]")
@@ -345,6 +355,83 @@ class GdnWyStateOutSpec:
 
 
 @dataclass(frozen=True)
+class HcL1FastSpec:
+    hc: int
+    hidden: int
+    n_down: int
+    bm: int
+    nsg: int
+    eps_bits: int
+    with_write: bool
+    with_inj: bool
+    fast3: int
+    row_par: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class HcL2U2vSpec:
+    hc: int
+    hidden: int
+    bm: int
+    nsg: int
+    up_jhs: int
+    u2v_mode: int
+    with_inj: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class HcPrefillDownSpec:
+    hc: int
+    hidden: int
+    bm: int
+    nsg: int
+    mt_down: int
+    eps_bits: int
+    with_write: bool
+    with_inj: bool
+    split_k: int
+    mega_fast: int
+    mega_1pass: int
+    mega_swz_sk: int
+    part_f16: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class HcSiluQuantRfPartSpec:
+    with_inj: bool
+    part_f16: bool
+    hc5_fast: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class HcUpMixPrefillFromHSpec:
+    hc: int
+    hidden: int
+    bm: int
+    bn: int
+    nsg: int
+    up_v2: int
+    q_use_htile: int
+    q_ot_rows: int
+    hc6_swz: int
+    hc6_swz_w_ovr: int
+    up_fast: int
+    mt_up: int
+    up_exp2: int
+    up_vec4: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -370,6 +457,11 @@ class DispatchRow:
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None
     gdn_wy_prep: GdnWyPrepSpec | None
     gdn_wy_state_out: GdnWyStateOutSpec | None
+    hc_l1_fast: HcL1FastSpec | None
+    hc_l2_u2v: HcL2U2vSpec | None
+    hc_prefill_down: HcPrefillDownSpec | None
+    hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None
+    hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -982,6 +1074,112 @@ def derive_gdn_wy_state_out_spec(tmpl: dict[str, str]) -> GdnWyStateOutSpec:
     )
 
 
+def derive_hc_l1_fast_spec(base: str, tmpl: dict[str, str]) -> HcL1FastSpec:
+    with_write = base == "tnx_hc_l1_fast_write"
+    return HcL1FastSpec(
+        hc=int(tmpl["HC"]),
+        hidden=int(tmpl["HIDDEN"]),
+        n_down=int(tmpl["N_DOWN"]),
+        bm=int(tmpl["BM"]),
+        nsg=int(tmpl["NSG"]),
+        eps_bits=int(tmpl["EPS_BITS"]),
+        with_write=with_write,
+        with_inj=(int(tmpl["WITH_INJ"]) != 0),
+        fast3=int(tmpl["FAST3"]),
+        row_par=(int(tmpl["ROW_PAR"]) != 0),
+        v1_source="src/qwen4/hc.metal",
+        v1_defines=f"#define HC_MODE 18\n#define HC_WITH_WRITE {1 if with_write else 0}\n",
+    )
+
+
+def derive_hc_l2_u2v_spec(base: str, tmpl: dict[str, str]) -> HcL2U2vSpec:
+    with_inj = base == "tnx_hc_silu_rot_up_mix2_u2v_inj"
+    return HcL2U2vSpec(
+        hc=int(tmpl["HC"]),
+        hidden=int(tmpl["HIDDEN"]),
+        bm=int(tmpl["BM"]),
+        nsg=int(tmpl["NSG"]),
+        up_jhs=int(tmpl["UP_JHS"]),
+        u2v_mode=int(tmpl["U2V_MODE"]),
+        with_inj=with_inj,
+        v1_source="src/qwen4/hc.metal",
+        v1_defines=(
+            f"#define HC_MODE 17\n"
+            f"#define HC_SUM_PARTIALS 1\n"
+            f"#define HC_WITH_INJ_REDUCE {1 if with_inj else 0}\n"
+        ),
+    )
+
+
+def derive_hc_prefill_down_spec(base: str, tmpl: dict[str, str]) -> HcPrefillDownSpec:
+    with_write = "_write_" in base
+    with_inj = int(tmpl["WITH_INJ"]) != 0
+    return HcPrefillDownSpec(
+        hc=int(tmpl["HC"]),
+        hidden=int(tmpl["HIDDEN"]),
+        bm=int(tmpl["BM"]),
+        nsg=int(tmpl["NSG"]),
+        mt_down=int(tmpl["MT_DOWN"]),
+        eps_bits=int(tmpl["EPS_BITS"]),
+        with_write=with_write,
+        with_inj=with_inj,
+        split_k=int(tmpl["SPLIT_K"]),
+        mega_fast=int(tmpl["MEGA_FAST"]),
+        mega_1pass=int(tmpl["MEGA_1PASS"]),
+        mega_swz_sk=int(tmpl["MEGA_SWZ_SK"]),
+        part_f16=True,
+        v1_source="src/qwen4/hc.metal",
+        v1_defines=(
+            f"#define MEGA_REGH 0\n"
+            f"#define HC_MODE 15\n"
+            f"#define HC_WITH_WRITE {1 if with_write else 0}\n"
+            f"#define SPLIT_K_PART 1\n"
+            f"#define HC_WITH_INJ {1 if with_inj else 0}\n"
+            f"#define PART_F16 1\n"
+            f"#define HC15_DB2 0\n"
+        ),
+    )
+
+
+def derive_hc_silu_quant_rf_part_spec(base: str) -> HcSiluQuantRfPartSpec:
+    if base != HC_SILU_QUANT_RF_PART_BASE:
+        raise ValueError(f"Unknown HC silu_quant_rf_part base_name: {base}")
+    return HcSiluQuantRfPartSpec(
+        with_inj=True,
+        part_f16=True,
+        hc5_fast=False,
+        v1_source="src/qwen4/hc.metal",
+        v1_defines=(
+            "#define HC_MODE 5\n"
+            "#define HC_SUM_PARTIALS 1\n"
+            "#define HC_WITH_INJ_PART 1\n"
+            "#define PART_F16 1\n"
+            "#define HC5_FAST 0\n"
+        ),
+    )
+
+
+def derive_hc_up_mix_prefill_from_h_spec(tmpl: dict[str, str]) -> HcUpMixPrefillFromHSpec:
+    return HcUpMixPrefillFromHSpec(
+        hc=int(tmpl["HC"]),
+        hidden=int(tmpl["HIDDEN"]),
+        bm=int(tmpl["BM"]),
+        bn=int(tmpl["BN"]),
+        nsg=int(tmpl["NSG"]),
+        up_v2=int(tmpl["UP_V2"]),
+        q_use_htile=int(tmpl["Q_USE_HTILE"]),
+        q_ot_rows=int(tmpl["Q_OT_ROWS"]),
+        hc6_swz=int(tmpl["HC6_SWZ"]),
+        hc6_swz_w_ovr=int(tmpl["HC6_SWZ_W_OVR"]),
+        up_fast=int(tmpl["UP_FAST"]),
+        mt_up=int(tmpl["MT_UP"]),
+        up_exp2=int(tmpl["UP_EXP2"]),
+        up_vec4=int(tmpl["UP_VEC4"]),
+        v1_source="src/qwen4/hc.metal",
+        v1_defines="#define HC_MODE 6\n#define FROM_H 1\n",
+    )
+
+
 @dataclass(frozen=True)
 class V2SupportedSizes:
     max_compiled_bm: int
@@ -1038,19 +1236,31 @@ class V2SupportedSizes:
     gdn_dv_split: int
     gdn_serial_nsg: int
     gdn_seg_g: int
+    hc_count: int
+    hc_hidden: int
+    hc_n_down: int
+    hc_eps_bits: int
+    hc_l1_nsg: int
+    hc_l2_nsg: int
+    hc_l2_max_bm: int
+    hc_prefill_bm: int
+    hc_prefill_down_nsg: int
+    hc_prefill_split_k: int
+    hc_prefill_up_nsg: int
 
 
 def read_v2_supported_sizes(
     graphs_zig_path: pathlib.Path,
     qsa_graphs_zig_path: pathlib.Path,
     gdn_graphs_zig_path: pathlib.Path,
+    hc_graphs_zig_path: pathlib.Path,
 ) -> V2SupportedSizes:
     """Single-owner reader: extracts all compiled v2 sizes directly from
-    `groups/nax_int8/src/graphs.zig`, `groups/qsa/src/graphs.zig`, and `groups/gdn/src/graphs.zig`
-    so zero size literals are duplicated."""
+    `groups/{nax_int8,qsa,gdn,hc}/src/graphs.zig` so zero size literals are duplicated."""
     src = graphs_zig_path.read_text(encoding="utf-8")
     qsa_src = qsa_graphs_zig_path.read_text(encoding="utf-8")
     gdn_src = gdn_graphs_zig_path.read_text(encoding="utf-8")
+    hc_src = hc_graphs_zig_path.read_text(encoding="utf-8")
 
     def extract(text: str, path: pathlib.Path, name: str) -> int:
         m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", text)
@@ -1120,6 +1330,17 @@ def read_v2_supported_sizes(
         gdn_dv_split=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_DV_SPLIT"),
         gdn_serial_nsg=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SERIAL_NSG"),
         gdn_seg_g=extract(gdn_src, gdn_graphs_zig_path, "SUPPORTED_SEG_G"),
+        hc_count=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_HC"),
+        hc_hidden=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_HIDDEN"),
+        hc_n_down=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_N_DOWN"),
+        hc_eps_bits=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_EPS_BITS"),
+        hc_l1_nsg=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_L1_NSG"),
+        hc_l2_nsg=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_L2_NSG"),
+        hc_l2_max_bm=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_L2_MAX_BM"),
+        hc_prefill_bm=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_PREFILL_BM"),
+        hc_prefill_down_nsg=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_PREFILL_DOWN_NSG"),
+        hc_prefill_split_k=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_PREFILL_SPLIT_K"),
+        hc_prefill_up_nsg=extract(hc_src, hc_graphs_zig_path, "SUPPORTED_PREFILL_UP_NSG"),
     )
 
 
@@ -1141,6 +1362,11 @@ def map_v2_graph(
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
     gdn_wy_prep: GdnWyPrepSpec | None = None,
     gdn_wy_state_out: GdnWyStateOutSpec | None = None,
+    hc_l1_fast: HcL1FastSpec | None = None,
+    hc_l2_u2v: HcL2U2vSpec | None = None,
+    hc_prefill_down: HcPrefillDownSpec | None = None,
+    hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None = None,
+    hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None = None,
     sizes: V2SupportedSizes | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
@@ -1267,6 +1493,78 @@ def map_v2_graph(
                 tail_s = "tail" if gdn_wy_state_out.s_out_t else "aligned"
                 init_s = "_init" if gdn_wy_state_out.has_ssm_init else ""
                 return f"gdn_wy_state_out_v6_dv8_f32_{tail_s}{init_s}"
+        return None
+    if hc_l1_fast is not None:
+        if (
+            hc_l1_fast.hc == sizes.hc_count
+            and hc_l1_fast.hidden == sizes.hc_hidden
+            and hc_l1_fast.n_down == sizes.hc_n_down
+            and hc_l1_fast.bm == 1
+            and hc_l1_fast.nsg == sizes.hc_l1_nsg
+            and hc_l1_fast.eps_bits == sizes.hc_eps_bits
+            and hc_l1_fast.fast3 == 0
+        ):
+            wr_s = "_write" if hc_l1_fast.with_write else ""
+            inj_s = "_inj" if hc_l1_fast.with_inj else "_noinj"
+            rp_s = "_row1" if hc_l1_fast.row_par else "_row0"
+            return f"hc_l1_fast{wr_s}{inj_s}{rp_s}"
+        return None
+    if hc_l2_u2v is not None:
+        if (
+            hc_l2_u2v.hc == sizes.hc_count
+            and hc_l2_u2v.hidden == sizes.hc_hidden
+            and 1 <= hc_l2_u2v.bm <= sizes.hc_l2_max_bm
+            and hc_l2_u2v.nsg == sizes.hc_l2_nsg
+            and hc_l2_u2v.up_jhs == 1
+            and hc_l2_u2v.u2v_mode == 3
+        ):
+            inj_s = "_inj" if hc_l2_u2v.with_inj else ""
+            return f"hc_l2_u2v_bm{hc_l2_u2v.bm}{inj_s}"
+        return None
+    if hc_prefill_down is not None:
+        if (
+            hc_prefill_down.hc == sizes.hc_count
+            and hc_prefill_down.hidden == sizes.hc_hidden
+            and hc_prefill_down.bm == sizes.hc_prefill_bm
+            and hc_prefill_down.nsg == sizes.hc_prefill_down_nsg
+            and hc_prefill_down.mt_down == 1
+            and hc_prefill_down.eps_bits == sizes.hc_eps_bits
+            and hc_prefill_down.with_inj
+            and hc_prefill_down.split_k == sizes.hc_prefill_split_k
+            and hc_prefill_down.mega_fast == 1
+            and hc_prefill_down.mega_1pass == 1
+            and hc_prefill_down.mega_swz_sk == 1
+            and hc_prefill_down.part_f16
+        ):
+            return (
+                "hc_prefill_write_down_split_inj_f16"
+                if hc_prefill_down.with_write
+                else "hc_prefill_down_split_inj_f16"
+            )
+        return None
+    if hc_silu_quant_rf_part is not None:
+        if hc_silu_quant_rf_part.with_inj and hc_silu_quant_rf_part.part_f16 and not hc_silu_quant_rf_part.hc5_fast:
+            return "hc_silu_quant_rf_part_inj_f16"
+        return None
+    if hc_up_mix_prefill_from_h is not None:
+        if (
+            hc_up_mix_prefill_from_h.hc == sizes.hc_count
+            and hc_up_mix_prefill_from_h.hidden == sizes.hc_hidden
+            and hc_up_mix_prefill_from_h.bm == sizes.hc_prefill_bm
+            and hc_up_mix_prefill_from_h.nsg == sizes.hc_prefill_up_nsg
+            and hc_up_mix_prefill_from_h.up_v2 == 1
+            and hc_up_mix_prefill_from_h.q_use_htile == 0
+            and hc_up_mix_prefill_from_h.q_ot_rows == 16
+            and hc_up_mix_prefill_from_h.hc6_swz_w_ovr == 0
+            and hc_up_mix_prefill_from_h.up_fast == 0
+            and hc_up_mix_prefill_from_h.mt_up == 1
+            and hc_up_mix_prefill_from_h.up_exp2 == 0
+            and hc_up_mix_prefill_from_h.up_vec4 == 0
+        ):
+            if hc_up_mix_prefill_from_h.bn == 128 and hc_up_mix_prefill_from_h.hc6_swz == 1:
+                return "hc_up_mix_prefill_from_h_bn128_swz1"
+            if hc_up_mix_prefill_from_h.bn == 32 and hc_up_mix_prefill_from_h.hc6_swz == 0:
+                return "hc_up_mix_prefill_from_h_bn32_swz0"
         return None
     if swiglu_rot is not None:
         if (
@@ -1580,6 +1878,11 @@ def parse_recording_texts(
         is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
         is_gdn_wy_prep = GDN_WY_PREP_V6_PIPE_RE.match(p) is not None
         is_gdn_wy_so = base == "tnx_gdn_wy_state_out_fused_v6_dv8_smem"
+        is_hc_l1_fast = base in HC_L1_FAST_BASES
+        is_hc_l2_u2v = base in HC_L2_U2V_BASES
+        is_hc_prefill_down = base in HC_PREFILL_DOWN_BASES
+        is_hc_silu_quant = base == HC_SILU_QUANT_RF_PART_BASE
+        is_hc_up_mix = base == HC_UP_MIX_PREFILL_FROM_H_BASE
         family = (
             qsa_family
             if qsa_family is not None
@@ -1613,6 +1916,16 @@ def parse_recording_texts(
             if is_gdn_wy_prep
             else "gdn_wy_state_out_v6_dv8"
             if is_gdn_wy_so
+            else "hc_l1_fast"
+            if is_hc_l1_fast
+            else "hc_l2_u2v"
+            if is_hc_l2_u2v
+            else "hc_prefill_down"
+            if is_hc_prefill_down
+            else "hc_silu_quant_rf_part"
+            if is_hc_silu_quant
+            else "hc_up_mix_prefill_from_h"
+            if is_hc_up_mix
             else ("builtin" if base == "<builtin>" else "other")
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
@@ -1631,6 +1944,11 @@ def parse_recording_texts(
         gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
         gdn_wy_prep = derive_gdn_wy_prep_spec(p) if is_gdn_wy_prep else None
         gdn_wy_so = derive_gdn_wy_state_out_spec(tmpl) if is_gdn_wy_so else None
+        hc_l1 = derive_hc_l1_fast_spec(base, tmpl) if is_hc_l1_fast else None
+        hc_l2 = derive_hc_l2_u2v_spec(base, tmpl) if is_hc_l2_u2v else None
+        hc_pd = derive_hc_prefill_down_spec(base, tmpl) if is_hc_prefill_down else None
+        hc_sq = derive_hc_silu_quant_rf_part_spec(base) if is_hc_silu_quant else None
+        hc_um = derive_hc_up_mix_prefill_from_h_spec(tmpl) if is_hc_up_mix else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -2399,6 +2717,141 @@ def parse_recording_texts(
                         )
                 n_dim = rec_s
                 k_dim = rec_nc
+            elif hc_l1 is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_12_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:12 shape in '{cbytes}'")
+                rec_b, rec_m, rec_k = int(mc.group(1)), int(mc.group(2)), int(mc.group(3))
+                exp_k = hc_l1.hc * hc_l1.hidden
+                if rec_b != 1 or rec_m <= 0 or rec_k != exp_k:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:12=[{rec_b},{rec_m},{rec_k}]")
+                total_tgs = hc_l1.hc * (hc_l1.n_down // hc_l1.nsg + 1)
+                exp_tx = hc_l1.nsg * 32
+                exp_gx, exp_gy = (rec_m * exp_tx, total_tgs) if hc_l1.row_par else (total_tgs * exp_tx, rec_m)
+                if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected hc_l1_fast grid/tg {kind}({gx}x{gy}/{tx}) "
+                        f"for M={rec_m}, ROW_PAR={hc_l1.row_par}"
+                    )
+                exp_n4 = max(4096, mlx_alloc_bucket(rec_m * exp_k * 2))
+                exp_dp = max(4096, mlx_alloc_bucket(rec_m * hc_l1.hc * hc_l1.n_down * 4))
+                n4_key, dp_key = ("b10", "b11") if hc_l1.with_write else ("b7", "b8")
+                if bm.get("b0", 0) < rec_m * exp_k * 2 or bm.get(n4_key) != exp_n4 or bm.get(dp_key) != exp_dp:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): hc_l1_fast buffer mismatch in '{bufs}' "
+                        f"(expected {n4_key}={exp_n4}, {dp_key}={exp_dp} for M={rec_m})"
+                    )
+                n_dim = rec_m
+                k_dim = exp_k
+            elif hc_l2 is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_12_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:12 shape in '{cbytes}'")
+                rec_m, rec_np, rec_nd = int(mc.group(1)), int(mc.group(2)), int(mc.group(3))
+                if rec_m <= 0 or (rec_m % hc_l2.bm) != 0 or rec_nd != sizes.hc_n_down:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:12=[{rec_m},{rec_np},{rec_nd}]")
+                exp_tx = hc_l2.nsg * 32
+                exp_gx = (hc_l2.hidden // (hc_l2.nsg * 2)) * exp_tx
+                exp_gy = rec_m // hc_l2.bm
+                if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected hc_l2_u2v grid/tg {kind}({gx}x{gy}/{tx}) for M={rec_m}, BM={hc_l2.bm}"
+                    )
+                exp_dp = max(4096, mlx_alloc_bucket(rec_m * rec_np * rec_nd * 4))
+                exp_n4 = max(4096, mlx_alloc_bucket(rec_m * hc_l2.hc * hc_l2.hidden * 2))
+                exp_mx = max(4096, mlx_alloc_bucket(rec_m * hc_l2.hidden * 2))
+                mx_key = "b7" if hc_l2.with_inj else "b5"
+                if bm.get("b0") != exp_dp or bm.get("b4") != exp_n4 or bm.get(mx_key) != exp_mx:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): hc_l2_u2v buffer mismatch in '{bufs}' "
+                        f"(expected b0={exp_dp}, b4={exp_n4}, {mx_key}={exp_mx} for M={rec_m})"
+                    )
+                n_dim = rec_m
+                k_dim = hc_l2.hidden
+            elif hc_pd is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_SHAPE2_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8 shape in '{cbytes}'")
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                exp_k = hc_pd.hc * hc_pd.hidden
+                if rec_m <= 0 or rec_k != exp_k:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:8=[{rec_m},{rec_k}]")
+                exp_tx = hc_pd.nsg * 32
+                exp_gx = ((rec_m + hc_pd.bm - 1) // hc_pd.bm) * hc_pd.split_k * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected hc_prefill_down grid/tg {kind}({gx}x{gy}/{tx}) for M={rec_m}"
+                    )
+                exp_ir = max(4096, mlx_alloc_bucket(rec_m * hc_pd.hc * 4))
+                exp_dp = max(4096, mlx_alloc_bucket(hc_pd.split_k * rec_m * sizes.hc_n_down * 2))
+                exp_ip = max(4096, mlx_alloc_bucket(hc_pd.split_k * rec_m * hc_pd.hc * 4))
+                ir_k, dp_k, ip_k = ("b9", "b10", "b11") if hc_pd.with_write else ("b6", "b7", "b8")
+                if bm.get("b0", 0) < rec_m * exp_k * 2 or bm.get(ir_k) != exp_ir or bm.get(dp_k) != exp_dp or bm.get(ip_k) != exp_ip:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): hc_prefill_down buffer mismatch in '{bufs}' "
+                        f"(expected {ir_k}={exp_ir}, {dp_k}={exp_dp}, {ip_k}={exp_ip} for M={rec_m})"
+                    )
+                n_dim = rec_m
+                k_dim = exp_k
+            elif hc_sq is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc1 = C1_12_SHAPE_RE.search(cbytes)
+                mc3 = C3_SHAPE3_RE.search(cbytes)
+                if not (mc1 and mc3):
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:12 or c3:12 in '{cbytes}'")
+                rec_sk, rec_m, rec_nd = int(mc1.group(1)), int(mc1.group(2)), int(mc1.group(3))
+                rec_sk2, rec_m2, rec_hc = int(mc3.group(1)), int(mc3.group(2)), int(mc3.group(3))
+                if rec_sk != rec_sk2 or rec_m != rec_m2 or rec_nd != sizes.hc_n_down or rec_hc != sizes.hc_count:
+                    raise ValueError(f"Detail line {dline_no} ({p}): mismatched c1/c3 shapes in '{cbytes}'")
+                exp_gx = ((rec_m + 3) // 4) * 128
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != 128 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected hc_silu_quant_rf_part grid/tg {kind}({gx}x{gy}/{tx}) for M={rec_m}"
+                    )
+                exp_b0 = max(4096, mlx_alloc_bucket(rec_sk * rec_m * rec_nd * 2))
+                exp_b2 = max(4096, mlx_alloc_bucket(rec_sk * rec_m * rec_hc * 4))
+                exp_b4 = max(4096, mlx_alloc_bucket(rec_m * rec_nd))
+                exp_b5 = max(4096, mlx_alloc_bucket(rec_m * 4))
+                exp_b6 = max(4096, mlx_alloc_bucket(rec_m * rec_hc * 2))
+                if (
+                    bm.get("b0") != exp_b0 or bm.get("b2") != exp_b2
+                    or bm.get("b4") != exp_b4 or bm.get("b5") != exp_b5 or bm.get("b6") != exp_b6
+                ):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): hc_silu_quant_rf_part buffer mismatch in '{bufs}' (M={rec_m}, SK={rec_sk})"
+                    )
+                n_dim = rec_m
+                k_dim = rec_sk
+            elif hc_um is not None:
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                mc = C1_SHAPE2_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8 shape in '{cbytes}'")
+                rec_m, rec_nd = int(mc.group(1)), int(mc.group(2))
+                if rec_m <= 0 or rec_nd != sizes.hc_n_down:
+                    raise ValueError(f"Detail line {dline_no} ({p}): unexpected c1:8=[{rec_m},{rec_nd}]")
+                exp_tx = hc_um.nsg * 32
+                tm = (rec_m + hc_um.bm - 1) // hc_um.bm
+                tn = hc_um.hidden // hc_um.bn
+                exp_gx, exp_gy = (tn * tm * exp_tx, 1) if hc_um.hc6_swz == 1 else (tn * exp_tx, tm)
+                if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected hc_up_mix_prefill_from_h grid/tg {kind}({gx}x{gy}/{tx}) "
+                        f"for M={rec_m}, BN={hc_um.bn}, SWZ={hc_um.hc6_swz}"
+                    )
+                exp_b0 = max(4096, mlx_alloc_bucket(rec_m * rec_nd))
+                exp_b2 = max(4096, mlx_alloc_bucket(rec_m * 4))
+                exp_b7 = max(4096, mlx_alloc_bucket(rec_m * hc_um.hc * 4))
+                exp_b8 = max(4096, mlx_alloc_bucket(rec_m * hc_um.hidden * 2))
+                if bm.get("b0") != exp_b0 or bm.get("b2") != exp_b2 or bm.get("b7") != exp_b7 or bm.get("b8") != exp_b8:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): hc_up_mix_prefill_from_h buffer mismatch in '{bufs}' (M={rec_m})"
+                    )
+                n_dim = rec_m
+                k_dim = hc_um.bn
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
 
@@ -2461,6 +2914,11 @@ def parse_recording_texts(
                 gdn_norm_gate_quant=gdn_ngq,
                 gdn_wy_prep=gdn_wy_prep,
                 gdn_wy_state_out=gdn_wy_so,
+                hc_l1_fast=hc_l1,
+                hc_l2_u2v=hc_l2,
+                hc_prefill_down=hc_pd,
+                hc_silu_quant_rf_part=hc_sq,
+                hc_up_mix_prefill_from_h=hc_um,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -2481,6 +2939,11 @@ def parse_recording_texts(
                     gdn_ngq,
                     gdn_wy_prep,
                     gdn_wy_so,
+                    hc_l1,
+                    hc_l2,
+                    hc_pd,
+                    hc_sq,
+                    hc_um,
                     sizes,
                 ),
             )
@@ -2809,6 +3272,96 @@ def verify_gdn_rules_against_v1_texts(
                 )
 
 
+def verify_hc_rules_against_v1_text(
+    hc_zig_src: str,
+    rows: list[DispatchRow],
+    hc_label: str = "src/qwen4/hc.zig",
+) -> None:
+    """Non-circular cross-check of all 5 HC families' `v1_defines` directly against
+    `src/qwen4/hc.zig` (`getNormRotDownFastKernel`, `getUpMixU2vKernel`,
+    `getNormWriteDownSiluQuantRfPrefillSplitKernel`, `getSiluQuantRfPartInjKernel`,
+    `getUpMixPrefillFromHKernel`).
+    """
+    m_l1 = re.search(r"fn getNormRotDownFastKernel\b.*?\n\}", hc_zig_src, re.S)
+    if not m_l1:
+        raise ValueError(f"Could not locate `fn getNormRotDownFastKernel` in {hc_label}")
+    m_l1_w1 = re.search(r'"tnx_hc_l1_fast_write".*?"(#define HC_MODE 18[^"]+)"', m_l1.group(0), re.S)
+    m_l1_w0 = re.search(r'"tnx_hc_l1_fast".*?"(#define HC_MODE 18[^"]+)"', m_l1.group(0), re.S)
+    if not (m_l1_w1 and m_l1_w0):
+        raise ValueError(f"Could not parse HC_MODE 18 defines in {hc_label}")
+    exp_l1 = {
+        True: m_l1_w1.group(1).replace("\\n", "\n"),
+        False: m_l1_w0.group(1).replace("\\n", "\n"),
+    }
+
+    m_l2 = re.search(r"fn getUpMixU2vKernel\b.*?\n\}", hc_zig_src, re.S)
+    if not m_l2:
+        raise ValueError(f"Could not locate `fn getUpMixU2vKernel` in {hc_label}")
+    l2_srcs = re.findall(r'"(#define HC_MODE 17[^"]+)"', m_l2.group(0))
+    if len(l2_srcs) != 4:
+        raise ValueError(f"Expected 4 HC_MODE 17 define strings in {hc_label}, got {len(l2_srcs)}")
+    exp_l2 = {
+        False: l2_srcs[2].replace("\\n", "\n"),
+        True: l2_srcs[3].replace("\\n", "\n"),
+    }
+
+    m_pd = re.search(r"fn getNormWriteDownSiluQuantRfPrefillSplitKernel\b.*?\n\}", hc_zig_src, re.S)
+    if not m_pd:
+        raise ValueError(f"Could not locate `fn getNormWriteDownSiluQuantRfPrefillSplitKernel` in {hc_label}")
+    pd_body = m_pd.group(0)
+    m_pd_w0 = re.search(r'"(#define MEGA_REGH 0\\n)"\s*\+\+\s*MPP_HEADER\s*\+\+\s*"(\\n#define HC_MODE 15\\n#define HC_WITH_WRITE 0\\n#define SPLIT_K_PART 1\\n#define HC_WITH_INJ 1\\n)"', pd_body)
+    m_pd_w1 = re.search(r'"(#define MEGA_REGH 0\\n)"\s*\+\+\s*MPP_HEADER\s*\+\+\s*"(\\n#define HC_MODE 15\\n#define HC_WITH_WRITE 1\\n#define SPLIT_K_PART 1\\n#define HC_WITH_INJ 1\\n)"', pd_body)
+    if not (m_pd_w0 and m_pd_w1 and '"#define PART_F16 1\\n"' in pd_body and '"#define HC15_DB2 0\\n"' in pd_body):
+        raise ValueError(f"Could not parse HC_MODE 15 split f16 defines in {hc_label}")
+    exp_pd = {
+        False: (m_pd_w0.group(1) + m_pd_w0.group(2).lstrip("\\n") + "#define PART_F16 1\\n#define HC15_DB2 0\\n").replace("\\n", "\n"),
+        True: (m_pd_w1.group(1) + m_pd_w1.group(2).lstrip("\\n") + "#define PART_F16 1\\n#define HC15_DB2 0\\n").replace("\\n", "\n"),
+    }
+
+    m_sq = re.search(r"fn getSiluQuantRfPartInjKernel\b.*?\n\}", hc_zig_src, re.S)
+    if not m_sq:
+        raise ValueError(f"Could not locate `fn getSiluQuantRfPartInjKernel` in {hc_label}")
+    sq_srcs = re.findall(r'"(#define HC_MODE 5[^"]+)"', m_sq.group(0))
+    if len(sq_srcs) != 4:
+        raise ValueError(f"Expected 4 HC_MODE 5 part_inj define strings in {hc_label}, got {len(sq_srcs)}")
+    exp_sq = sq_srcs[1].replace("\\n", "\n")
+
+    m_um = re.search(r"fn getUpMixPrefillFromHKernel\b.*?\n\}", hc_zig_src, re.S)
+    if not m_um:
+        raise ValueError(f"Could not locate `fn getUpMixPrefillFromHKernel` in {hc_label}")
+    m_um_def = re.search(r'MPP_HEADER\s*\+\+\s*"\\n(#define HC_MODE 6[^"]+)"', m_um.group(0))
+    if not m_um_def:
+        raise ValueError(f"Could not parse HC_MODE 6 FROM_H=1 defines in {hc_label}")
+    exp_um = m_um_def.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.hc_l1_fast is not None and r.hc_l1_fast.v1_defines != exp_l1[r.hc_l1_fast.with_write]:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hc_l1_fast defines mismatch vs {hc_label}:\n"
+                f"  got:      {r.hc_l1_fast.v1_defines!r}\n  expected: {exp_l1[r.hc_l1_fast.with_write]!r}"
+            )
+        if r.hc_l2_u2v is not None and r.hc_l2_u2v.v1_defines != exp_l2[r.hc_l2_u2v.with_inj]:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hc_l2_u2v defines mismatch vs {hc_label}:\n"
+                f"  got:      {r.hc_l2_u2v.v1_defines!r}\n  expected: {exp_l2[r.hc_l2_u2v.with_inj]!r}"
+            )
+        if r.hc_prefill_down is not None and r.hc_prefill_down.v1_defines != exp_pd[r.hc_prefill_down.with_write]:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hc_prefill_down defines mismatch vs {hc_label}:\n"
+                f"  got:      {r.hc_prefill_down.v1_defines!r}\n  expected: {exp_pd[r.hc_prefill_down.with_write]!r}"
+            )
+        if r.hc_silu_quant_rf_part is not None and r.hc_silu_quant_rf_part.v1_defines != exp_sq:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hc_silu_quant_rf_part defines mismatch vs {hc_label}:\n"
+                f"  got:      {r.hc_silu_quant_rf_part.v1_defines!r}\n  expected: {exp_sq!r}"
+            )
+        if r.hc_up_mix_prefill_from_h is not None and r.hc_up_mix_prefill_from_h.v1_defines != exp_um:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): hc_up_mix_prefill_from_h defines mismatch vs {hc_label}:\n"
+                f"  got:      {r.hc_up_mix_prefill_from_h.v1_defines!r}\n  expected: {exp_um!r}"
+            )
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
@@ -2817,6 +3370,7 @@ def verify_define_rules_against_v1_zig(
     v1_hint4l_moe_zig_path: pathlib.Path,
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
+    v1_hc_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
     verify_define_rules_against_v1_texts(
@@ -2851,6 +3405,7 @@ def verify_define_rules_against_v1_zig(
         str(v1_epilogue_zig_path),
         str(v1_gdn_chunk_zig_path),
     )
+    verify_hc_rules_against_v1_text(v1_hc_zig_path.read_text(encoding="utf-8"), rows, str(v1_hc_zig_path))
 
 
 def verify_group_small_m_hybrid_rules_against_v1_text(
@@ -3086,6 +3641,10 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const GDN_SUPPORTED_DK: u32 = {sizes.gdn_dk};")
     out.append(f"pub const GDN_SUPPORTED_DV: u32 = {sizes.gdn_dv};")
     out.append(f"pub const GDN_SUPPORTED_ROT_K: u32 = {sizes.gdn_rot_k};")
+    out.append(f"pub const HC_SUPPORTED_COUNT: u32 = {sizes.hc_count};")
+    out.append(f"pub const HC_SUPPORTED_HIDDEN: u32 = {sizes.hc_hidden};")
+    out.append(f"pub const HC_SUPPORTED_N_DOWN: u32 = {sizes.hc_n_down};")
+    out.append(f"pub const HC_SUPPORTED_EPS_BITS: u32 = {sizes.hc_eps_bits};")
     out.append("pub const GridKind = enum { th, tg };")
     out.append(
         "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
@@ -3095,6 +3654,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
+        "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -3297,6 +3857,78 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const HcL1FastSpec = struct {")
+    out.append("    hc: u32,")
+    out.append("    hidden: u32,")
+    out.append("    n_down: u32,")
+    out.append("    bm: u32,")
+    out.append("    nsg: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    with_write: bool,")
+    out.append("    with_inj: bool,")
+    out.append("    fast3: u32,")
+    out.append("    row_par: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const HcL2U2vSpec = struct {")
+    out.append("    hc: u32,")
+    out.append("    hidden: u32,")
+    out.append("    bm: u32,")
+    out.append("    nsg: u32,")
+    out.append("    up_jhs: u32,")
+    out.append("    u2v_mode: u32,")
+    out.append("    with_inj: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const HcPrefillDownSpec = struct {")
+    out.append("    hc: u32,")
+    out.append("    hidden: u32,")
+    out.append("    bm: u32,")
+    out.append("    nsg: u32,")
+    out.append("    mt_down: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    with_write: bool,")
+    out.append("    with_inj: bool,")
+    out.append("    split_k: u32,")
+    out.append("    mega_fast: u32,")
+    out.append("    mega_1pass: u32,")
+    out.append("    mega_swz_sk: u32,")
+    out.append("    part_f16: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const HcSiluQuantRfPartSpec = struct {")
+    out.append("    with_inj: bool,")
+    out.append("    part_f16: bool,")
+    out.append("    hc5_fast: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const HcUpMixPrefillFromHSpec = struct {")
+    out.append("    hc: u32,")
+    out.append("    hidden: u32,")
+    out.append("    bm: u32,")
+    out.append("    bn: u32,")
+    out.append("    nsg: u32,")
+    out.append("    up_v2: u32,")
+    out.append("    q_use_htile: u32,")
+    out.append("    q_ot_rows: u32,")
+    out.append("    hc6_swz: u32,")
+    out.append("    hc6_swz_w_ovr: u32,")
+    out.append("    up_fast: u32,")
+    out.append("    mt_up: u32,")
+    out.append("    up_exp2: u32,")
+    out.append("    up_vec4: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -3322,6 +3954,11 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
     out.append("    gdn_wy_prep: ?GdnWyPrepSpec,")
     out.append("    gdn_wy_state_out: ?GdnWyStateOutSpec,")
+    out.append("    hc_l1_fast: ?HcL1FastSpec,")
+    out.append("    hc_l2_u2v: ?HcL2U2vSpec,")
+    out.append("    hc_prefill_down: ?HcPrefillDownSpec,")
+    out.append("    hc_silu_quant_rf_part: ?HcSiluQuantRfPartSpec,")
+    out.append("    hc_up_mix_prefill_from_h: ?HcUpMixPrefillFromHSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -3574,6 +4211,93 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(ws.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(ws.v1_defines)}",')
             out.append("        },")
+        if r.hc_l1_fast is None:
+            out.append("        .hc_l1_fast = null,")
+        else:
+            h1 = r.hc_l1_fast
+            out.append("        .hc_l1_fast = .{")
+            out.append(f"            .hc = {h1.hc},")
+            out.append(f"            .hidden = {h1.hidden},")
+            out.append(f"            .n_down = {h1.n_down},")
+            out.append(f"            .bm = {h1.bm},")
+            out.append(f"            .nsg = {h1.nsg},")
+            out.append(f"            .eps_bits = {h1.eps_bits},")
+            out.append(f"            .with_write = {'true' if h1.with_write else 'false'},")
+            out.append(f"            .with_inj = {'true' if h1.with_inj else 'false'},")
+            out.append(f"            .fast3 = {h1.fast3},")
+            out.append(f"            .row_par = {'true' if h1.row_par else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(h1.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(h1.v1_defines)}",')
+            out.append("        },")
+        if r.hc_l2_u2v is None:
+            out.append("        .hc_l2_u2v = null,")
+        else:
+            h2 = r.hc_l2_u2v
+            out.append("        .hc_l2_u2v = .{")
+            out.append(f"            .hc = {h2.hc},")
+            out.append(f"            .hidden = {h2.hidden},")
+            out.append(f"            .bm = {h2.bm},")
+            out.append(f"            .nsg = {h2.nsg},")
+            out.append(f"            .up_jhs = {h2.up_jhs},")
+            out.append(f"            .u2v_mode = {h2.u2v_mode},")
+            out.append(f"            .with_inj = {'true' if h2.with_inj else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(h2.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(h2.v1_defines)}",')
+            out.append("        },")
+        if r.hc_prefill_down is None:
+            out.append("        .hc_prefill_down = null,")
+        else:
+            hp = r.hc_prefill_down
+            out.append("        .hc_prefill_down = .{")
+            out.append(f"            .hc = {hp.hc},")
+            out.append(f"            .hidden = {hp.hidden},")
+            out.append(f"            .bm = {hp.bm},")
+            out.append(f"            .nsg = {hp.nsg},")
+            out.append(f"            .mt_down = {hp.mt_down},")
+            out.append(f"            .eps_bits = {hp.eps_bits},")
+            out.append(f"            .with_write = {'true' if hp.with_write else 'false'},")
+            out.append(f"            .with_inj = {'true' if hp.with_inj else 'false'},")
+            out.append(f"            .split_k = {hp.split_k},")
+            out.append(f"            .mega_fast = {hp.mega_fast},")
+            out.append(f"            .mega_1pass = {hp.mega_1pass},")
+            out.append(f"            .mega_swz_sk = {hp.mega_swz_sk},")
+            out.append(f"            .part_f16 = {'true' if hp.part_f16 else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(hp.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(hp.v1_defines)}",')
+            out.append("        },")
+        if r.hc_silu_quant_rf_part is None:
+            out.append("        .hc_silu_quant_rf_part = null,")
+        else:
+            hs = r.hc_silu_quant_rf_part
+            out.append("        .hc_silu_quant_rf_part = .{")
+            out.append(f"            .with_inj = {'true' if hs.with_inj else 'false'},")
+            out.append(f"            .part_f16 = {'true' if hs.part_f16 else 'false'},")
+            out.append(f"            .hc5_fast = {'true' if hs.hc5_fast else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(hs.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(hs.v1_defines)}",')
+            out.append("        },")
+        if r.hc_up_mix_prefill_from_h is None:
+            out.append("        .hc_up_mix_prefill_from_h = null,")
+        else:
+            hu = r.hc_up_mix_prefill_from_h
+            out.append("        .hc_up_mix_prefill_from_h = .{")
+            out.append(f"            .hc = {hu.hc},")
+            out.append(f"            .hidden = {hu.hidden},")
+            out.append(f"            .bm = {hu.bm},")
+            out.append(f"            .bn = {hu.bn},")
+            out.append(f"            .nsg = {hu.nsg},")
+            out.append(f"            .up_v2 = {hu.up_v2},")
+            out.append(f"            .q_use_htile = {hu.q_use_htile},")
+            out.append(f"            .q_ot_rows = {hu.q_ot_rows},")
+            out.append(f"            .hc6_swz = {hu.hc6_swz},")
+            out.append(f"            .hc6_swz_w_ovr = {hu.hc6_swz_w_ovr},")
+            out.append(f"            .up_fast = {hu.up_fast},")
+            out.append(f"            .mt_up = {hu.mt_up},")
+            out.append(f"            .up_exp2 = {hu.up_exp2},")
+            out.append(f"            .up_vec4 = {hu.up_vec4},")
+            out.append(f'            .v1_source = "{zig_escape(hu.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(hu.v1_defines)}",')
+            out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
             out.append(
@@ -3619,6 +4343,7 @@ def run_negative_self_tests(
     v1_hint4l_moe_zig_path: pathlib.Path,
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
+    v1_hc_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
@@ -3631,6 +4356,7 @@ def run_negative_self_tests(
     hint4l_moe_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
     epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
     gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
+    hc_zig_src = v1_hc_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
@@ -3681,6 +4407,11 @@ def run_negative_self_tests(
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,
                     gdn_wy_state_out=r.gdn_wy_state_out,
+                    hc_l1_fast=r.hc_l1_fast,
+                    hc_l2_u2v=r.hc_l2_u2v,
+                    hc_prefill_down=r.hc_prefill_down,
+                    hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
+                    hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -3743,6 +4474,11 @@ def run_negative_self_tests(
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,
                     gdn_wy_state_out=r.gdn_wy_state_out,
+                    hc_l1_fast=r.hc_l1_fast,
+                    hc_l2_u2v=r.hc_l2_u2v,
+                    hc_prefill_down=r.hc_prefill_down,
+                    hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
+                    hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -4167,6 +4903,25 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: route_par PAR_SINGLE_PASS mutant was NOT caught!")
 
+    # Negative test 1l (non-circular): mutate HC_MODE 18 -> 19 and FROM_H 1 -> 0 in src/qwen4/hc.zig!
+    mut_hc_l1 = hc_zig_src.replace('"#define HC_MODE 18\\n#define HC_WITH_WRITE 1\\n"', '"#define HC_MODE 19\\n#define HC_WITH_WRITE 1\\n"', 1)
+    assert mut_hc_l1 != hc_zig_src
+    try:
+        verify_hc_rules_against_v1_text(mut_hc_l1, rows, "<mutated-hc-l1-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS hc_l1_fast HC_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: hc_l1_fast HC_MODE mutant was NOT caught!")
+
+    mut_hc_um = hc_zig_src.replace('MPP_HEADER ++ "\\n#define HC_MODE 6\\n#define FROM_H 1\\n"', 'MPP_HEADER ++ "\\n#define HC_MODE 6\\n#define FROM_H 0\\n"', 1)
+    assert mut_hc_um != hc_zig_src
+    try:
+        verify_hc_rules_against_v1_text(mut_hc_um, rows, "<mutated-hc-upmix-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS hc_up_mix FROM_H mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: hc_up_mix FROM_H mutant was NOT caught!")
+
     # Negative test 2c-prefill-router-sort (pre-parse): mutate M on L132, b1 on L160 scan, and P on L314!
     pr_mut_lines = list(det_lines)
     pr_idx = next(i for i, ln in enumerate(pr_mut_lines) if i >= 2 and "tnx_moe_router_topk_gate_prefill_i8" in ln and "c1:8=[1279,2048]" in ln)
@@ -4203,6 +4958,31 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse route_par_pass2_inv P mutant caught by buffer check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse route_par_pass2_inv P mutant was NOT caught!")
+
+    # Negative test 2c-hc (pre-parse): mutate M in raw detail TSV on hc_l1_fast and hc_prefill_down!
+    hcl1_mut = list(det_lines)
+    hcl1_idx = next(i for i, ln in enumerate(hcl1_mut) if i >= 2 and "tnx_hc_l1_fast_write" in ln and "c1:12=[1,4,8192]" in ln)
+    hcl1_mut[hcl1_idx] = hcl1_mut[hcl1_idx].replace("c1:12=[1,4,8192]", "c1:12=[1,2,8192]", 1).replace("\t1024\t132\t1\t", "\t512\t132\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(hcl1_mut) + "\n", sum_text, sizes, "<pre-parse-hc-l1-m-mutant>")
+    except ValueError as exc:
+        if "hc_l1_fast buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: hc_l1_fast M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse hc_l1_fast M mutant caught by buffer check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse hc_l1_fast M mutant was NOT caught!")
+
+    hcpd_mut = list(det_lines)
+    hcpd_idx = next(i for i, ln in enumerate(hcpd_mut) if i >= 2 and "tnx_hc15_norm_write_down_silu_quant_rf_prefill_split_inj_f16" in ln and "c1:8=[1279,8192]" in ln)
+    hcpd_mut[hcpd_idx] = hcpd_mut[hcpd_idx].replace("c1:8=[1279,8192]", "c1:8=[64,8192]", 1).replace("\t40960\t1\t1\t", "\t2048\t1\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(hcpd_mut) + "\n", sum_text, sizes, "<pre-parse-hc-pd-m-mutant>")
+    except ValueError as exc:
+        if "hc_prefill_down buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: hc_prefill_down M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse hc_prefill_down M mutant caught by buffer check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse hc_prefill_down M mutant was NOT caught!")
 
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
@@ -4278,6 +5058,12 @@ def main() -> int:
         help="Verbatim v1 GDN chunk host dispatch source for wy_prep and wy_state_out define cross-check",
     )
     ap.add_argument(
+        "--v1-hc-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/qwen4/hc.zig"),
+        help="Verbatim v1 HC host dispatch source for HC_MODE 5/6/15/17/18 define cross-check",
+    )
+    ap.add_argument(
         "--graphs-zig",
         type=pathlib.Path,
         default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
@@ -4296,6 +5082,12 @@ def main() -> int:
         help="Single-owner v2 GDN graphs.zig defining SUPPORTED_* constants",
     )
     ap.add_argument(
+        "--hc-graphs-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("groups/hc/src/graphs.zig"),
+        help="Single-owner v2 HC graphs.zig defining SUPPORTED_* constants",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="Check that --out matches freshly generated output without writing",
@@ -4307,7 +5099,7 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    sizes = read_v2_supported_sizes(args.graphs_zig, args.qsa_graphs_zig, args.gdn_graphs_zig)
+    sizes = read_v2_supported_sizes(args.graphs_zig, args.qsa_graphs_zig, args.gdn_graphs_zig, args.hc_graphs_zig)
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv, sizes)
     verify_define_rules_against_v1_zig(
         args.v1_zig,
@@ -4317,6 +5109,7 @@ def main() -> int:
         args.v1_hint4l_moe_zig,
         args.v1_epilogue_zig,
         args.v1_gdn_chunk_zig,
+        args.v1_hc_zig,
         rows,
     )
     rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
@@ -4332,6 +5125,7 @@ def main() -> int:
             args.v1_hint4l_moe_zig,
             args.v1_epilogue_zig,
             args.v1_gdn_chunk_zig,
+            args.v1_hc_zig,
             sizes,
             rows,
             rendered,
