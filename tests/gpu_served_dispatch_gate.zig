@@ -34,6 +34,7 @@ const dense_int8_gate = @import("gpu_dense_int8_gate.zig");
 const det5_gate = @import("gpu_moe_det5_finalize_gate.zig");
 const coop_b256_gate = @import("gpu_moe_coop_b256_gate.zig");
 const hint4l_dec_gate = @import("gpu_hint4l_moe_decode_gate.zig");
+const pr13_attn_ple_gate = @import("gpu_pr13_attn_ple_gate.zig");
 const harness = @import("gpu_gate_harness.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
@@ -969,7 +970,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hint4l_dec_gate.runHint4lDecodeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 6,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 6 + 3 + 5,
     );
 }
 
@@ -2668,4 +2669,12 @@ test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1dis
     try hint4l_dec_gate.runL35OnlyVerification(true, &gate);
     try gdn_gate.runDecode1DispOnlyVerification(true, &gate);
     try gate.finish(3, "PR12-L35-D1D");
+}
+
+test "gpu-pr13-attn-ple-parity: served-dispatch PR13 qk_norm_rope_256 (3 rows) + qsa_pool_norm_rope_quant + PLE Layer-2 (5 rows) bit-exact + f64 oracles + 5 GPU mutants" {
+    try pr13_attn_ple_gate.runPr13AttnPleVerification(false);
+}
+
+test "gpu-pr13-attn-ple-abba: served-dispatch PR13 qk_norm_rope_256 (3 rows) + qsa_pool_norm_rope_quant + PLE Layer-2 (5 rows) bit-exact + paired A/B/B/A" {
+    try pr13_attn_ple_gate.runPr13AttnPleVerification(true);
 }

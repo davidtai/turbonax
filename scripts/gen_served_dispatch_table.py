@@ -73,6 +73,14 @@ HINT4L_DECODE_BASES = (
     "hint4l_moe_gemv_s1_shared_fast_sgs2_r2",
     "hint4l_moe_gemv_stage2_wsum_inline_shared",
 )
+QK256_BASE = "mlxserve_qk_norm_rope_256"
+PLE_LAYER2_BASES = (
+    "tnx_ple_gate_norm_joined",
+    "tnx_ple_dilated_conv_add",
+    "tnx_ple_dilated_conv_add_noprev",
+    "tnx_ple_gate_norm_conv_add_v2",
+    "tnx_ple_gate_norm_conv_add_v2_write",
+)
 QSA_BASES = {
     "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
     "tnx_qsa_kvstats_part": "qsa_kvstats_part",
@@ -318,6 +326,28 @@ class Hint4lDecodeSpec:
     k_dim: int
     n_dim: int
     topk: int
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class QkNormRope256Spec:
+    hq: int
+    hk: int
+    seq_len: int
+    rd: int
+    v1_source: str
+
+
+@dataclass(frozen=True)
+class PleLayer2Spec:
+    kind: str  # "gate_norm_joined" | "dilated_conv_add" | "dilated_conv_add_noprev" | "gate_norm_conv_add_v2" | "gate_norm_conv_add_v2_write"
+    hc: int
+    hidden: int
+    eps_bits: int
+    state_len: int
+    k_size: int
+    dilation: int
     v1_source: str
     v1_defines: str
 
@@ -608,6 +638,8 @@ class DispatchRow:
     quant_rot: QuantRotSpec | None = None
     coop_b256: CoopB256Spec | None = None
     hint4l_decode: Hint4lDecodeSpec | None = None
+    qk_norm_rope_256: QkNormRope256Spec | None = None
+    ple_layer2: PleLayer2Spec | None = None
 
 
 @dataclass(frozen=True)
@@ -1734,6 +1766,8 @@ def map_v2_graph(
     quant_rot: QuantRotSpec | None = None,
     coop_b256: CoopB256Spec | None = None,
     hint4l_decode: Hint4lDecodeSpec | None = None,
+    qk_norm_rope_256: QkNormRope256Spec | None = None,
+    ple_layer2: PleLayer2Spec | None = None,
 ) -> str | None:
     if coop_b256 is not None:
         if coop_b256.kind == "stage1" and coop_b256.bm_t == 64:
@@ -2194,6 +2228,33 @@ def map_v2_graph(
             ):
                 return f"nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m{hint4l_decode.m_tok}_bf16"
         return None
+    if qk_norm_rope_256 is not None:
+        if (
+            qk_norm_rope_256.hq == 16
+            and qk_norm_rope_256.hk == 2
+            and qk_norm_rope_256.rd == 64
+            and 1 <= qk_norm_rope_256.seq_len <= 32
+        ):
+            return "qsa_qk_norm_rope_256_bf16"
+        return None
+    if ple_layer2 is not None:
+        if (
+            ple_layer2.hc == sizes.hc_count
+            and ple_layer2.hidden == sizes.hc_hidden
+            and ple_layer2.eps_bits in (0, sizes.hc_eps_bits)
+            and ple_layer2.state_len in (0, 9)
+            and ple_layer2.k_size in (0, 4)
+            and ple_layer2.dilation in (0, 3)
+        ):
+            ple_map = {
+                "gate_norm_joined": "ple_gate_norm_joined_bf16",
+                "dilated_conv_add": "ple_dilated_conv_add_bf16",
+                "dilated_conv_add_noprev": "ple_dilated_conv_add_noprev_bf16",
+                "gate_norm_conv_add_v2": "ple_gate_norm_conv_add_v2_bf16",
+                "gate_norm_conv_add_v2_write": "ple_gate_norm_conv_add_v2_write_bf16",
+            }
+            return ple_map.get(ple_layer2.kind)
+        return None
     if gemv is None:
         return None
     if gemv.b_blk != 256 or gemv.xt != "bfloat16":
@@ -2363,6 +2424,8 @@ def parse_recording_texts(
         is_det5_bt = base == DET5_BUILD_TABLE_BASE
         is_det5_fin = base in DET5_FIN_BASES
         is_hint4l_decode = base in HINT4L_DECODE_BASES
+        is_qk256 = base == QK256_BASE
+        is_ple_l2 = base in PLE_LAYER2_BASES
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
@@ -2409,6 +2472,10 @@ def parse_recording_texts(
             if is_det5_fin
             else "hint4l_moe_decode"
             if is_hint4l_decode
+            else "qsa_qk_norm_rope_256"
+            if is_qk256
+            else "ple_layer2"
+            if is_ple_l2
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_decode_1disp_strided"
@@ -2481,6 +2548,61 @@ def parse_recording_texts(
                         v1_source="src/hint4l/moe.metal",
                         v1_defines="#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n",
                     )
+        qk256_spec: QkNormRope256Spec | None = None
+        if is_qk256:
+            if (
+                tmpl.get("T") == "bfloat16"
+                and tmpl.get("HV") == "0"
+                and tmpl.get("NORM") == "true"
+            ):
+                qk256_spec = QkNormRope256Spec(
+                    hq=int(tmpl["HQ"]),
+                    hk=int(tmpl["HK"]),
+                    seq_len=int(tmpl["S"]),
+                    rd=int(tmpl["RD"]),
+                    v1_source="kit:src/kernels/rope/qk_norm_rope_256.metal",
+                )
+        ple_l2_spec: PleLayer2Spec | None = None
+        if is_ple_l2:
+            if base == "tnx_ple_gate_norm_joined":
+                ple_l2_spec = PleLayer2Spec(
+                    kind="gate_norm_joined",
+                    hc=int(tmpl["HC"]),
+                    hidden=int(tmpl["HIDDEN"]),
+                    eps_bits=int(tmpl["EPS_BITS"]),
+                    state_len=0,
+                    k_size=0,
+                    dilation=0,
+                    v1_source="src/qwen4/ple.metal",
+                    v1_defines="#define PLE_MODE 1\n#define HAS_JOINED 1\n",
+                )
+            elif base in ("tnx_ple_dilated_conv_add", "tnx_ple_dilated_conv_add_noprev"):
+                has_prev = base == "tnx_ple_dilated_conv_add"
+                c_tot = int(tmpl["C_TOT"])
+                ple_l2_spec = PleLayer2Spec(
+                    kind="dilated_conv_add" if has_prev else "dilated_conv_add_noprev",
+                    hc=sizes.hc_count if c_tot == sizes.hc_count * sizes.hc_hidden else 0,
+                    hidden=sizes.hc_hidden if c_tot == sizes.hc_count * sizes.hc_hidden else c_tot,
+                    eps_bits=0,
+                    state_len=int(tmpl["STATE_LEN"]),
+                    k_size=int(tmpl["K_SIZE"]),
+                    dilation=int(tmpl["DILATION"]),
+                    v1_source="src/qwen4/ple.metal",
+                    v1_defines=f"#define PLE_MODE 2\n#define HAS_PREV {1 if has_prev else 0}\n",
+                )
+            elif base in ("tnx_ple_gate_norm_conv_add_v2", "tnx_ple_gate_norm_conv_add_v2_write"):
+                has_write = base == "tnx_ple_gate_norm_conv_add_v2_write"
+                ple_l2_spec = PleLayer2Spec(
+                    kind="gate_norm_conv_add_v2_write" if has_write else "gate_norm_conv_add_v2",
+                    hc=int(tmpl["HC"]),
+                    hidden=int(tmpl["HIDDEN"]),
+                    eps_bits=int(tmpl["EPS_BITS"]),
+                    state_len=int(tmpl["STATE_LEN"]),
+                    k_size=int(tmpl["K_SIZE"]),
+                    dilation=int(tmpl["DILATION"]),
+                    v1_source="src/qwen4/ple.metal",
+                    v1_defines=f"#define PLE_MODE 5\n#define HAS_WRITE {1 if has_write else 0}\n#define HAS_PREV 0\n",
+                )
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
@@ -2654,6 +2776,23 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage2 shape/gy in '{cbytes}'")
                     n_dim = int(mc.group(2)) // 8  # M
                     k_dim = (gx // 256) // sub_n  # max_tiles
+            elif qk256_spec is not None:
+                n_dim = qk256_spec.seq_len
+                k_dim = 256
+            elif ple_l2_spec is not None:
+                k_dim = ple_l2_spec.hc * ple_l2_spec.hidden
+                if ple_l2_spec.kind == "gate_norm_joined":
+                    n_dim = gy
+                elif ple_l2_spec.kind in ("dilated_conv_add", "dilated_conv_add_noprev"):
+                    mc = re.search(r"c2:12=\[(\d+),(\d+),(\d+)\]", cbytes)
+                    if not mc or int(mc.group(1)) != 1 or int(mc.group(3)) != k_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected PLE conv c2 shape in '{cbytes}'")
+                    n_dim = int(mc.group(2))
+                else:
+                    mc = C3_SHAPE3_RE.search(cbytes)
+                    if not mc or int(mc.group(1)) != 1 or int(mc.group(3)) != k_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected PLE v2 c3 shape in '{cbytes}'")
+                    n_dim = int(mc.group(2))
             elif group_sm is not None:
                 if kind != "th" or gx != 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
                     raise ValueError(
@@ -3624,6 +3763,23 @@ def parse_recording_texts(
                         raise ValueError(f"Detail line {dline_no} ({p}): unexpected stage2 shape/gy in '{cbytes}'")
                     n_dim = int(mc.group(2)) // 8  # M
                     k_dim = (gx // 256) // sub_n  # max_tiles
+            elif qk256_spec is not None:
+                n_dim = qk256_spec.seq_len
+                k_dim = 256
+            elif ple_l2_spec is not None:
+                k_dim = ple_l2_spec.hc * ple_l2_spec.hidden
+                if ple_l2_spec.kind == "gate_norm_joined":
+                    n_dim = gy
+                elif ple_l2_spec.kind in ("dilated_conv_add", "dilated_conv_add_noprev"):
+                    mc = re.search(r"c2:12=\[(\d+),(\d+),(\d+)\]", cbytes)
+                    if not mc or int(mc.group(1)) != 1 or int(mc.group(3)) != k_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected PLE conv c2 shape in '{cbytes}'")
+                    n_dim = int(mc.group(2))
+                else:
+                    mc = C3_SHAPE3_RE.search(cbytes)
+                    if not mc or int(mc.group(1)) != 1 or int(mc.group(3)) != k_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected PLE v2 c3 shape in '{cbytes}'")
+                    n_dim = int(mc.group(2))
 
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][1] += sc
@@ -3701,6 +3857,8 @@ def parse_recording_texts(
                 quant_rot=quant_rot,
                 coop_b256=coop_b256,
                 hint4l_decode=hint4l_dec,
+                qk_norm_rope_256=qk256_spec,
+                ple_layer2=ple_l2_spec,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -3735,6 +3893,8 @@ def parse_recording_texts(
                     quant_rot=quant_rot,
                     coop_b256=coop_b256,
                     hint4l_decode=hint4l_dec,
+                    qk_norm_rope_256=qk256_spec,
+                    ple_layer2=ple_l2_spec,
                 ),
             )
         )
@@ -4635,6 +4795,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
         "dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, hint4l_moe_decode, "
+        "qsa_qk_norm_rope_256, ple_layer2, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -5018,6 +5179,34 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const QkNormRope256Spec = struct {")
+    out.append("    hq: u32,")
+    out.append("    hk: u32,")
+    out.append("    seq_len: u32,")
+    out.append("    rd: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const PleLayer2Kind = enum {")
+    out.append("    gate_norm_joined,")
+    out.append("    dilated_conv_add,")
+    out.append("    dilated_conv_add_noprev,")
+    out.append("    gate_norm_conv_add_v2,")
+    out.append("    gate_norm_conv_add_v2_write,")
+    out.append("};")
+    out.append("")
+    out.append("pub const PleLayer2Spec = struct {")
+    out.append("    kind: PleLayer2Kind,")
+    out.append("    hc: u32,")
+    out.append("    hidden: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    state_len: u32,")
+    out.append("    k_size: u32,")
+    out.append("    dilation: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -5056,6 +5245,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    quant_rot: ?QuantRotSpec,")
     out.append("    coop_b256: ?CoopB256Spec,")
     out.append("    hint4l_decode: ?Hint4lDecodeSpec = null,")
+    out.append("    qk_norm_rope_256: ?QkNormRope256Spec = null,")
+    out.append("    ple_layer2: ?PleLayer2Spec = null,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -5503,6 +5694,28 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .topk = {hd.topk},")
             out.append(f'            .v1_source = "{zig_escape(hd.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(hd.v1_defines)}",')
+            out.append("        },")
+        if r.qk_norm_rope_256 is not None:
+            qk = r.qk_norm_rope_256
+            out.append("        .qk_norm_rope_256 = .{")
+            out.append(f"            .hq = {qk.hq},")
+            out.append(f"            .hk = {qk.hk},")
+            out.append(f"            .seq_len = {qk.seq_len},")
+            out.append(f"            .rd = {qk.rd},")
+            out.append(f'            .v1_source = "{zig_escape(qk.v1_source)}",')
+            out.append("        },")
+        if r.ple_layer2 is not None:
+            pl = r.ple_layer2
+            out.append("        .ple_layer2 = .{")
+            out.append(f"            .kind = .{pl.kind},")
+            out.append(f"            .hc = {pl.hc},")
+            out.append(f"            .hidden = {pl.hidden},")
+            out.append(f"            .eps_bits = {pl.eps_bits},")
+            out.append(f"            .state_len = {pl.state_len},")
+            out.append(f"            .k_size = {pl.k_size},")
+            out.append(f"            .dilation = {pl.dilation},")
+            out.append(f'            .v1_source = "{zig_escape(pl.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(pl.v1_defines)}",')
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:

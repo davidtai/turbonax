@@ -39,6 +39,24 @@ pub const PREFILL_DOWN_SMEM_BYTES: u32 = 9984;
 pub const UP_MIX_BN128_SMEM_BYTES: u32 = 3712;
 pub const UP_MIX_BN32_SMEM_BYTES: u32 = 1408;
 
+// Single-owner PLE Layer-2 geometry constants (L103, L110, L296, L311, L753).
+pub const PLE_K_SIZE: u32 = 4;
+pub const PLE_DILATION: u32 = 3;
+pub const PLE_STATE_LEN: u32 = (PLE_K_SIZE - 1) * PLE_DILATION; // 9
+pub const PLE_T_TILE: u32 = 32;
+pub const PLE_NSG: u32 = 8;
+pub const PLE_TG_THREADS: u32 = 256;
+pub const PLE_JOINED_COLS: u32 = (SUPPORTED_HC + 1) * SUPPORTED_HIDDEN; // 10240
+pub const PLE_GATE_NORM_SMEM_BYTES: u32 = 128; // 4 * NSG * sizeof(float)
+pub const PLE_CONV_ADD_SMEM_BYTES: u32 = 0;
+pub const PLE_V2_SMEM_BYTES: u32 = 128;
+pub const PLE_JOINED_MIN_M: u32 = 1;
+pub const PLE_JOINED_MAX_M: u32 = 64;
+pub const PLE_CONV_MIN_S: u32 = 1;
+pub const PLE_CONV_MAX_S: u32 = 64;
+pub const PLE_V2_MIN_S: u32 = PLE_STATE_LEN; // 9
+pub const PLE_V2_MAX_S: u32 = 32768;
+
 comptime {
     if (SUPPORTED_HC != 4) @compileError("HC v2 cores require SUPPORTED_HC == 4");
     if (SUPPORTED_HIDDEN != 2048) @compileError("HC v2 cores require SUPPORTED_HIDDEN == 2048");
@@ -47,6 +65,9 @@ comptime {
     if (SUPPORTED_L2_GROUPS != 128) @compileError("HcL2U2vCore expects 128 column TGs");
     if (SUPPORTED_PREFILL_BM != 32 or SUPPORTED_PREFILL_SPLIT_K != 4) {
         @compileError("HcPrefillDownCore expects BM == 32 and SPLIT_K == 4");
+    }
+    if (PLE_K_SIZE != 4 or PLE_DILATION != 3 or PLE_STATE_LEN != 9 or PLE_T_TILE != 32) {
+        @compileError("PLE v2 cores require K_SIZE=4, DILATION=3, STATE_LEN=9, T_TILE=32");
     }
 }
 
@@ -810,6 +831,341 @@ pub const graph_hc_up_mix_prefill_from_h_bn32_swz0 = makeHcUpMixGraph(
     "HcUpMixPrefillBn32Store",
 );
 
+// =============================================================================
+// 6. PLE Layer-2 Cores (`PLE_MODE` 1, 2, 5 — 5 graphs covering L103, L110, L296, L311, L753)
+// =============================================================================
+
+pub const PleGateNormParams = extern struct {
+    m_rows: u32,
+};
+
+pub const PleDilatedConvAddParams = extern struct {
+    seq_len: u32,
+};
+
+pub const PleGateNormConvAddV2Params = extern struct {
+    seq_len: u32,
+};
+
+const TILES_PLE = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_K, .k = SUPPORTED_HIDDEN }};
+
+fn makePleGateNormJoinedGraph() tree.Graph {
+    const in_ops = [_]c.OperandDecl{
+        roBuf("j_out", VT_BF16),
+        roBuf("stream_in", VT_BF16),
+        roBuf("norm_key", VT_BF16),
+        roBuf("norm_query", VT_BF16),
+        roBuf("norm_conv", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{
+        woBuf("gv", VT_BF16),
+        woBuf("gvn", VT_BF16),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        "ple_gate_norm_joined_bf16_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleGateNormJoinedLoader",
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub("ple_gate_norm_joined_bf16_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        "ple_gate_norm_joined_bf16_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleGateNormJoinedStore",
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub("ple_gate_norm_joined_bf16_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                "ple_gate_norm_joined_bf16",
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("m_rows")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "PleGateNormJoinedCore",
+                    .cpp_header = "hc/ple_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                PLE_GATE_NORM_SMEM_BYTES,
+                refStub("ple_gate_norm_joined_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+fn makePleDilatedConvAddGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime has_prev: bool,
+) tree.Graph {
+    const ops_prev = [_]c.OperandDecl{
+        roBuf("prev_state", VT_BF16),
+        roBuf("gvn", VT_BF16),
+        roBuf("gv", VT_BF16),
+        roBuf("stream_in", VT_BF16),
+        roBuf("conv_w", VT_BF16),
+    };
+    const ops_noprev = [_]c.OperandDecl{
+        roBuf("gvn", VT_BF16),
+        roBuf("gv", VT_BF16),
+        roBuf("stream_in", VT_BF16),
+        roBuf("conv_w", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{
+        woBuf("out", VT_BF16),
+        woBuf("new_state", VT_BF16),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (has_prev) &ops_prev else &ops_noprev,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleDilatedConvAddStore",
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("seq_len")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "PleDilatedConvAddCore",
+                    .cpp_header = "hc/ple_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                PLE_CONV_ADD_SMEM_BYTES,
+                refStub("ple_dilated_conv_add_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+fn makePleV2Graph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime has_write: bool,
+) tree.Graph {
+    const ops_base = [_]c.OperandDecl{
+        roBuf("j_out", VT_BF16),
+        roBuf("stream_in", VT_BF16),
+        roBuf("norm_key", VT_BF16),
+        roBuf("norm_query", VT_BF16),
+        roBuf("norm_conv", VT_BF16),
+        roBuf("conv_w", VT_BF16),
+    };
+    const ops_write = ops_base ++ [_]c.OperandDecl{
+        roBuf("prev_out", VT_BF16),
+        roBuf("prev_inj", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{
+        woBuf("out", VT_BF16),
+        woBuf("new_state", VT_BF16),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (has_write) &ops_write else &ops_base,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleV2Store",
+            .cpp_header = "hc/ple_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("seq_len")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "PleGateNormConvAddV2Core",
+                    .cpp_header = "hc/ple_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                PLE_V2_SMEM_BYTES,
+                refStub("ple_gate_norm_conv_add_v2_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_ple_gate_norm_joined_bf16 = makePleGateNormJoinedGraph();
+pub const graph_ple_dilated_conv_add_bf16 = makePleDilatedConvAddGraph(
+    "ple_dilated_conv_add_bf16",
+    "PleDilatedConvAddPrevLoader",
+    true,
+);
+pub const graph_ple_dilated_conv_add_noprev_bf16 = makePleDilatedConvAddGraph(
+    "ple_dilated_conv_add_noprev_bf16",
+    "PleDilatedConvAddNoPrevLoader",
+    false,
+);
+pub const graph_ple_gate_norm_conv_add_v2_bf16 = makePleV2Graph(
+    "ple_gate_norm_conv_add_v2_bf16",
+    "PleV2NoWriteLoader",
+    false,
+);
+pub const graph_ple_gate_norm_conv_add_v2_write_bf16 = makePleV2Graph(
+    "ple_gate_norm_conv_add_v2_write_bf16",
+    "PleV2WriteLoader",
+    true,
+);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_l1_fast_noinj_row0 },
     .{ .graph = graph_hc_l1_fast_noinj_row1 },
@@ -842,9 +1198,31 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_silu_quant_rf_part_f16 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn128_swz1 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn32_swz0 },
+    .{ .graph = graph_ple_gate_norm_joined_bf16 },
+    .{ .graph = graph_ple_dilated_conv_add_bf16 },
+    .{ .graph = graph_ple_dilated_conv_add_noprev_bf16 },
+    .{ .graph = graph_ple_gate_norm_conv_add_v2_bf16 },
+    .{ .graph = graph_ple_gate_norm_conv_add_v2_write_bf16 },
 };
 
-test "hc graphs: all 31 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+comptime {
+    const ple_checks = [_]struct { g: tree.Graph, sz: usize }{
+        .{ .g = graph_ple_gate_norm_joined_bf16, .sz = @sizeOf(PleGateNormParams) },
+        .{ .g = graph_ple_dilated_conv_add_bf16, .sz = @sizeOf(PleDilatedConvAddParams) },
+        .{ .g = graph_ple_dilated_conv_add_noprev_bf16, .sz = @sizeOf(PleDilatedConvAddParams) },
+        .{ .g = graph_ple_gate_norm_conv_add_v2_bf16, .sz = @sizeOf(PleGateNormConvAddV2Params) },
+        .{ .g = graph_ple_gate_norm_conv_add_v2_write_bf16, .sz = @sizeOf(PleGateNormConvAddV2Params) },
+    };
+    for (ple_checks) |ck| {
+        @setEvalBranchQuota(200_000);
+        const abi = params.deriveRootAbiLayout(ck.g.single, .metal);
+        if (abi.params_size != ck.sz) {
+            @compileError("PLE Params ABI size mismatch for " ++ ck.g.single.id());
+        }
+    }
+}
+
+test "hc graphs: all 36 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);

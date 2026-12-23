@@ -36,6 +36,8 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
     "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp",
     "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_qk_norm_rope_256_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_pool_norm_rope_quant_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
@@ -48,6 +50,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/hc/kernels/hc_prefill_down_core.qkh.hpp",
     "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp",
     "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp",
+    "groups/hc/kernels/ple_core.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp",
@@ -408,6 +411,9 @@ pub fn build(b: *std.Build) void {
     pr1_gate_mod.addAnonymousImport("v1_hc_metal", .{
         .root_source_file = b.path("src/qwen4/hc.metal"),
     });
+    pr1_gate_mod.addAnonymousImport("v1_ple_metal", .{
+        .root_source_file = b.path("src/qwen4/ple.metal"),
+    });
     pr1_gate_mod.addAnonymousImport("v1_gemm_metal", .{
         .root_source_file = b.path("src/kernels/gemm.metal"),
     });
@@ -421,6 +427,7 @@ pub fn build(b: *std.Build) void {
     var v1_router_gate_dot_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_dot.metal", "");
     var v1_router_softmax_sum_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_softmax_sum.metal", "");
     var v1_router_gate_store_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_store.metal", "");
+    var v1_qk_norm_rope_256_path: std.Build.LazyPath = v1_kit_wf.add("empty_qk_norm_rope_256.metal", "");
     var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
     if (v1_kit_dir) |dir| {
         v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
@@ -429,6 +436,7 @@ pub fn build(b: *std.Build) void {
         v1_router_gate_dot_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_dot.metal" }) };
         v1_router_softmax_sum_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_softmax_sum.metal" }) };
         v1_router_gate_store_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_store.metal" }) };
+        v1_qk_norm_rope_256_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/rope/qk_norm_rope_256.metal" }) };
         v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
     } else if (fetch) {
         const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
@@ -438,6 +446,7 @@ pub fn build(b: *std.Build) void {
         v1_router_gate_dot_path = kit.path("src/kernels/moe/router_gate_dot.metal");
         v1_router_softmax_sum_path = kit.path("src/kernels/moe/router_softmax_sum.metal");
         v1_router_gate_store_path = kit.path("src/kernels/moe/router_gate_store.metal");
+        v1_qk_norm_rope_256_path = kit.path("src/kernels/rope/qk_norm_rope_256.metal");
         v1_kit_digests_path = kit.path("src/kernels/digests.txt");
     }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
@@ -460,6 +469,9 @@ pub fn build(b: *std.Build) void {
     });
     pr1_gate_mod.addAnonymousImport("v1_router_gate_store_metal", .{
         .root_source_file = v1_router_gate_store_path,
+    });
+    pr1_gate_mod.addAnonymousImport("v1_qk_norm_rope_256_metal", .{
+        .root_source_file = v1_qk_norm_rope_256_path,
     });
     pr1_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{
         .root_source_file = v1_kit_digests_path,
