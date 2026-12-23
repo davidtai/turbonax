@@ -962,7 +962,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try dense_int8_gate.runDenseInt8HostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8,
     );
 }
 
@@ -1220,6 +1220,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             .hc_up_mix_prefill_from_h,
             .dense_i8_fold,
             .dense_i8_narrow,
+            .quant_rot,
             => continue,
             else => {},
         }

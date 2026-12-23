@@ -77,6 +77,13 @@ QSA_BASES = {
 }
 ROUTER_SOFTMAX_BASE = "mlxserve_moe_router_softmax"
 ROUTER_SOFTMAX_GATE_BASE = "mlxserve_moe_router_softmax_gate"
+QUANT_ROT_BASES = (
+    "tnx_hint8_rot_bf16",
+    "turbonax_quant_bf16",
+    "turbonax_quant_fast_bf16",
+    "tnx_quant_smallm_b256f_bf16",
+    "hint8_moe_rot_quant256_fast2",
+)
 GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"^qs_ck_tnx_gdn_wy_prep_prework_fused_v6_"
     r"(bfloat16_t|float)_"
@@ -105,6 +112,7 @@ DENSE_NARROW_BASE_RE = re.compile(
 )
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
 C1_SHAPE2_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
+C1_8_SHAPE_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
 C1_SHAPE3_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
 C1_SHAPE4_RE = re.compile(r"c1:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C1_16_SHAPE_RE = C1_SHAPE4_RE
@@ -494,6 +502,16 @@ class DenseNarrowSpec:
 
 
 @dataclass(frozen=True)
+class QuantRotSpec:
+    kind: str  # "hint8_rot", "quant_b256_r1", "quant_b256_fast", "quant_smallm_b256", "quant_moe_rot256_fast2"
+    out_dtype: str  # "bfloat16", "float16", "float32", or "int8"
+    k_tpl: int  # template K / INTER (0 if dynamic)
+    v1_source: str
+    v1_defines: str
+    v1_needs_sign_lut: bool
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -530,6 +548,7 @@ class DispatchRow:
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
+    quant_rot: QuantRotSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1490,6 +1509,63 @@ def read_v2_supported_sizes(
     )
 
 
+def derive_quant_rot_spec(base: str, tmpl: dict[str, str]) -> QuantRotSpec:
+    if base == "tnx_hint8_rot_bf16":
+        if int(tmpl["H_BLK"]) != 256 or int(tmpl["INVB"]) != 1031798784:
+            raise ValueError(f"Unsupported tnx_hint8_rot_bf16 templates: {tmpl}")
+        return QuantRotSpec(
+            kind="hint8_rot",
+            out_dtype=tmpl["OT"],
+            k_tpl=0,
+            v1_source="src/w8a8/hint8_gemv.metal",
+            v1_defines="#define HINT8_STEP 1\n",
+            v1_needs_sign_lut=False,
+        )
+    if base == "turbonax_quant_bf16":
+        if int(tmpl["H"]) != 256 or int(tmpl["B"]) != 256 or int(tmpl["INVB"]) != 1031798784:
+            raise ValueError(f"Unsupported turbonax_quant_bf16 templates: {tmpl}")
+        return QuantRotSpec(
+            kind="quant_b256_r1",
+            out_dtype="int8",
+            k_tpl=int(tmpl["K"]),
+            v1_source="src/w8a8/w8a8_quant.metal",
+            v1_defines="",
+            v1_needs_sign_lut=False,
+        )
+    if base == "turbonax_quant_fast_bf16":
+        if int(tmpl["H"]) != 256 or int(tmpl["B"]) != 256 or int(tmpl["INVB"]) != 1031798784:
+            raise ValueError(f"Unsupported turbonax_quant_fast_bf16 templates: {tmpl}")
+        return QuantRotSpec(
+            kind="quant_b256_fast",
+            out_dtype="int8",
+            k_tpl=int(tmpl["K"]),
+            v1_source="src/w8a8/w8a8_quant.metal",
+            v1_defines="#define QUANT_FAST 1\n",
+            v1_needs_sign_lut=False,
+        )
+    if base == "tnx_quant_smallm_b256f_bf16":
+        return QuantRotSpec(
+            kind="quant_smallm_b256",
+            out_dtype="int8",
+            k_tpl=0,
+            v1_source="src/w8a8/hint8_nax_narrow.metal",
+            v1_defines="#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 0\n",
+            v1_needs_sign_lut=False,
+        )
+    if base == "hint8_moe_rot_quant256_fast2":
+        if tmpl.get("IN_T") != "bfloat16":
+            raise ValueError(f"Unsupported hint8_moe_rot_quant256_fast2 templates: {tmpl}")
+        return QuantRotSpec(
+            kind="quant_moe_rot256_fast2",
+            out_dtype="int8",
+            k_tpl=int(tmpl["INTER"]),
+            v1_source="src/w8a8/hint8_moe_fused.metal",
+            v1_defines="#define FUSED_MOE_MODE 26\n#define RQ_FAST 2\n",
+            v1_needs_sign_lut=True,
+        )
+    raise ValueError(f"Unknown quant_rot base: {base}")
+
+
 def map_v2_graph(
     base: str,
     gemv: GemvSpec | None,
@@ -1517,6 +1593,7 @@ def map_v2_graph(
     dense_i8_fold: DenseFoldSpec | None = None,
     dense_i8_narrow: DenseNarrowSpec | None = None,
     sizes: V2SupportedSizes | None = None,
+    quant_rot: QuantRotSpec | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
     supported sizes parsed from `groups/*/src/graphs.zig`.
@@ -1524,6 +1601,28 @@ def map_v2_graph(
     """
     if sizes is None:
         raise ValueError("sizes (parsed from groups/*/src/graphs.zig) is required")
+    if quant_rot is not None:
+        if quant_rot.kind == "hint8_rot":
+            if quant_rot.out_dtype == "bfloat16":
+                return "quant_hint8_rot_bf16"
+            if quant_rot.out_dtype == "float16":
+                return "quant_hint8_rot_f16"
+            if quant_rot.out_dtype == "float32":
+                return "quant_hint8_rot_f32"
+            return None
+        if quant_rot.kind == "quant_b256_r1":
+            if quant_rot.k_tpl == 2048:
+                return "quant_b256_k2048_bf16"
+            if quant_rot.k_tpl == 1024:
+                return "quant_b256_k1024_bf16"
+            return None
+        if quant_rot.kind == "quant_b256_fast":
+            return "quant_b256_fast_bf16"
+        if quant_rot.kind == "quant_smallm_b256":
+            return "quant_smallm_b256_bf16"
+        if quant_rot.kind == "quant_moe_rot256_fast2":
+            return "quant_moe_rot256_fast2_bf16"
+        return None
     if qsa is not None:
         if base == "tnx_qsa_prep_idx_q" and qsa.elem_t == "bfloat16":
             return "qsa_prep_idx_q_bf16"
@@ -2093,6 +2192,7 @@ def parse_recording_texts(
         is_hc_up_mix = base == HC_UP_MIX_PREFILL_FROM_H_BASE
         is_dense_fold = DENSE_FOLD_BASE_RE.match(base) is not None
         is_dense_narrow = DENSE_NARROW_BASE_RE.match(base) is not None
+        is_quant_rot = base in QUANT_ROT_BASES
         family = (
             qsa_family
             if qsa_family is not None
@@ -2142,6 +2242,8 @@ def parse_recording_texts(
             if is_dense_fold
             else "dense_i8_narrow"
             if is_dense_narrow
+            else "quant_rot"
+            if is_quant_rot
             else ("builtin" if base == "<builtin>" else "other")
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
@@ -2168,6 +2270,7 @@ def parse_recording_texts(
         hc_um = derive_hc_up_mix_prefill_from_h_spec(tmpl) if is_hc_up_mix else None
         dense_fold = derive_dense_fold_spec(base, tmpl) if is_dense_fold else None
         dense_narrow = derive_dense_narrow_spec(base, tmpl) if is_dense_narrow else None
+        quant_rot = derive_quant_rot_spec(base, tmpl) if is_quant_rot else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -3123,6 +3226,63 @@ def parse_recording_texts(
                 m_dim = rec_m
                 n_dim = rec_n
                 k_dim = rec_k
+            elif quant_rot is not None:
+                mc = C1_8_SHAPE_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K] in '{cbytes}'")
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                if rec_m <= 0 or rec_k < 256 or (rec_k % 256) != 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): invalid quant_rot [M,K]=[{rec_m},{rec_k}]")
+                if quant_rot.k_tpl != 0 and rec_k != quant_rot.k_tpl:
+                    raise ValueError(f"Detail line {dline_no} ({p}): recorded K={rec_k} != template K={quant_rot.k_tpl}")
+                bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
+                nb = rec_k // 256
+                if bm.get("b0", 0) < rec_m * rec_k * 2:
+                    raise ValueError(f"Detail line {dline_no} ({p}): b0={bm.get('b0')} < M*K*2={rec_m * rec_k * 2}")
+                if quant_rot.kind == "hint8_rot":
+                    exp_gx = ((nb + 3) // 4) * 128
+                    if kind != "th" or gx != exp_gx or gy != rec_m or gz != 1 or tx != 128 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected hint8_rot grid/tg {kind}({gx}x{gy}/{tx})")
+                    ot_b = DTYPE_BYTES[quant_rot.out_dtype]
+                    if bm.get("b2", 0) < rec_m * rec_k * ot_b:
+                        raise ValueError(f"Detail line {dline_no} ({p}): hint8_rot b2={bm.get('b2')} < M*K*sizeof(OT)={rec_m * rec_k * ot_b}")
+                elif quant_rot.kind == "quant_b256_r1":
+                    exp_gx = rec_m * 256
+                    exp_gy = (nb + 7) // 8
+                    if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected quant_b256_r1 grid/tg {kind}({gx}x{gy}/{tx})")
+                    exp_q = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_s = max(4096, mlx_alloc_bucket(nb * rec_m * 4))
+                    if bm.get("b2", 0) < rec_k * 4 or bm.get("b3") != exp_q or bm.get("b4") != exp_s:
+                        raise ValueError(f"Detail line {dline_no} ({p}): quant_b256_r1 buf mismatch '{bufs}' (exp b3={exp_q}, b4={exp_s} for M={rec_m}, K={rec_k})")
+                elif quant_rot.kind == "quant_b256_fast":
+                    exp_gx = ((rec_m + 7) // 8) * 256
+                    exp_gy = (nb + 7) // 8
+                    if kind != "th" or gx != exp_gx or gy != exp_gy or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected quant_b256_fast grid/tg {kind}({gx}x{gy}/{tx})")
+                    exp_q = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_s = max(4096, mlx_alloc_bucket(nb * rec_m * 4))
+                    if bm.get("b2", 0) < rec_k * 4 or bm.get("b3") != exp_q or bm.get("b4") != exp_s:
+                        raise ValueError(f"Detail line {dline_no} ({p}): quant_b256_fast buf mismatch '{bufs}' (exp b3={exp_q}, b4={exp_s} for M={rec_m}, K={rec_k})")
+                elif quant_rot.kind == "quant_smallm_b256":
+                    exp_gx = nb * 32
+                    if kind != "th" or gx != exp_gx or gy != rec_m or gz != 1 or tx != 32 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected quant_smallm_b256 grid/tg {kind}({gx}x{gy}/{tx})")
+                    exp_q = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_s = max(4096, mlx_alloc_bucket(rec_m * nb * 4))
+                    if bm.get("b2") != exp_q or bm.get("b3") != exp_s:
+                        raise ValueError(f"Detail line {dline_no} ({p}): quant_smallm_b256 buf mismatch '{bufs}' (exp b2={exp_q}, b3={exp_s} for M={rec_m}, K={rec_k})")
+                elif quant_rot.kind == "quant_moe_rot256_fast2":
+                    exp_gx = ((rec_m + 63) // 64) * 256
+                    if kind != "th" or gx != exp_gx or gy != nb or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected quant_moe_rot256_fast2 grid/tg {kind}({gx}x{gy}/{tx})")
+                    exp_q = max(4096, mlx_alloc_bucket(rec_m * rec_k))
+                    exp_s = max(4096, mlx_alloc_bucket(nb * rec_m * 4))
+                    if bm.get("b2") != exp_q or bm.get("b3") != exp_s:
+                        raise ValueError(f"Detail line {dline_no} ({p}): quant_moe_rot256_fast2 buf mismatch '{bufs}' (exp b2={exp_q}, b3={exp_s} for M={rec_m}, K={rec_k})")
+                n_dim = rec_m
+                k_dim = rec_k
+
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][1] += sc
 
@@ -3194,6 +3354,7 @@ def parse_recording_texts(
                 hc_up_mix_prefill_from_h=hc_um,
                 dense_i8_fold=dense_fold,
                 dense_i8_narrow=dense_narrow,
+                quant_rot=quant_rot,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -3223,6 +3384,7 @@ def parse_recording_texts(
                     dense_fold,
                     dense_narrow,
                     sizes,
+                    quant_rot=quant_rot,
                 ),
             )
         )
@@ -3640,6 +3802,70 @@ def verify_hc_rules_against_v1_text(
             )
 
 
+def verify_quant_rot_rules_against_v1_texts(
+    hint8_gemv_zig_src: str,
+    root_zig_src: str,
+    fused_zig_src: str,
+    rows: list[DispatchRow],
+    gemv_label: str = "src/w8a8/hint8_gemv.zig",
+    root_label: str = "src/root.zig",
+    fused_label: str = "src/w8a8/hint8_moe_fused.zig",
+) -> None:
+    """Non-circular cross-check of `QuantRotSpec.v1_defines` directly against
+    `rotKernel` & `narrowQuantKernel` in `src/w8a8/hint8_gemv.zig`,
+    `quantKernel` in `src/root.zig`, and `getRotQuant256Fast2Kernel` in `src/w8a8/hint8_moe_fused.zig`.
+    """
+    m_rot = re.search(r"fn rotKernel\b.*?\n\}", hint8_gemv_zig_src, re.S)
+    if not m_rot:
+        raise ValueError(f"Could not locate `fn rotKernel` in {gemv_label}")
+    m_rot_def = re.search(r'newKernelWithDefines\([^)]*"(#define HINT8_STEP [^"]+)"', m_rot.group(0), re.S)
+    if not m_rot_def:
+        raise ValueError(f"Could not parse HINT8_STEP define in `rotKernel` ({gemv_label})")
+    exp_rot = m_rot_def.group(1).replace("\\n", "\n")
+
+    m_nq = re.search(r"fn narrowQuantKernel\b.*?\n\}", hint8_gemv_zig_src, re.S)
+    if not m_nq:
+        raise ValueError(f"Could not locate `fn narrowQuantKernel` in {gemv_label}")
+    m_nq_def = re.search(r'"(#define NARROW_OP [^"]+)"', m_nq.group(0))
+    if not m_nq_def:
+        raise ValueError(f"Could not parse NARROW_OP define in `narrowQuantKernel` ({gemv_label})")
+    exp_smallm = m_nq_def.group(1).replace("\\n", "\n").replace("{d}", "{}").format(1, 0)
+
+    m_q = re.search(r"fn quantKernel\b.*?\n\}", root_zig_src, re.S)
+    if not m_q:
+        raise ValueError(f"Could not locate `fn quantKernel` in {root_label}")
+    m_q_fast = re.search(r'1\s*=>\s*"(#define QUANT_FAST [^"]+)"\s*\+\+\s*w8a8\.HEADER', m_q.group(0))
+    if not m_q_fast or "else => w8a8.HEADER," not in m_q.group(0):
+        raise ValueError(f"Could not parse QUANT_FAST defines in `quantKernel` ({root_label})")
+    exp_q_r1 = ""
+    exp_q_fast = m_q_fast.group(1).replace("\\n", "\n")
+
+    m_moe = re.search(r"fn getRotQuant256Fast2Kernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_moe:
+        raise ValueError(f"Could not locate `fn getRotQuant256Fast2Kernel` in {fused_label}")
+    m_moe_def = re.search(r'SIGN_LUT_HEADER\s*\+\+\s*"(#define FUSED_MOE_MODE [^"]+)"', m_moe.group(0))
+    if not m_moe_def:
+        raise ValueError(f"Could not parse FUSED_MOE_MODE 26 defines in `getRotQuant256Fast2Kernel` ({fused_label})")
+    exp_moe = m_moe_def.group(1).replace("\\n", "\n")
+
+    expected_by_kind = {
+        "hint8_rot": exp_rot,
+        "quant_b256_r1": exp_q_r1,
+        "quant_b256_fast": exp_q_fast,
+        "quant_smallm_b256": exp_smallm,
+        "quant_moe_rot256_fast2": exp_moe,
+    }
+    for r in rows:
+        if r.quant_rot is None:
+            continue
+        exp = expected_by_kind[r.quant_rot.kind]
+        if r.quant_rot.v1_defines != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): quant_rot ({r.quant_rot.kind}) v1_defines mismatch vs v1 zig:\n"
+                f"  got:      {r.quant_rot.v1_defines!r}\n  expected: {exp!r}"
+            )
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
@@ -3649,10 +3875,12 @@ def verify_define_rules_against_v1_zig(
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     v1_hc_zig_path: pathlib.Path,
+    v1_root_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
+    gemv_src = v1_zig_path.read_text(encoding="utf-8")
     verify_define_rules_against_v1_texts(
-        v1_zig_path.read_text(encoding="utf-8"),
+        gemv_src,
         v1_metal_path.read_text(encoding="utf-8"),
         rows,
         str(v1_zig_path),
@@ -3684,6 +3912,15 @@ def verify_define_rules_against_v1_zig(
         str(v1_gdn_chunk_zig_path),
     )
     verify_hc_rules_against_v1_text(v1_hc_zig_path.read_text(encoding="utf-8"), rows, str(v1_hc_zig_path))
+    verify_quant_rot_rules_against_v1_texts(
+        gemv_src,
+        v1_root_zig_path.read_text(encoding="utf-8"),
+        fused_src,
+        rows,
+        str(v1_zig_path),
+        str(v1_root_zig_path),
+        str(v1_fused_zig_path),
+    )
 
 
 def verify_group_small_m_hybrid_rules_against_v1_text(
@@ -3933,7 +4170,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
-        "dense_i8_fold, dense_i8_narrow, "
+        "dense_i8_fold, dense_i8_narrow, quant_rot, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -4228,6 +4465,25 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    up_vec4: u32,")
     out.append("    v1_source: []const u8,")
     out.append("    v1_defines: []const u8,")
+    out.append("pub const QuantRotKind = enum { hint8_rot, quant_b256_r1, quant_b256_fast, quant_smallm_b256, quant_moe_rot256_fast2 };")
+    out.append("")
+    out.append("};")
+    out.append("")
+    out.append("pub const QuantRotKind = enum {")
+    out.append("    hint8_rot,")
+    out.append("    quant_b256_r1,")
+    out.append("    quant_b256_fast,")
+    out.append("    quant_smallm_b256,")
+    out.append("    quant_moe_rot256_fast2,")
+    out.append("};")
+    out.append("")
+    out.append("pub const QuantRotSpec = struct {")
+    out.append("    kind: QuantRotKind,")
+    out.append("    out_dtype: []const u8,")
+    out.append("    k_tpl: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("    v1_needs_sign_lut: bool,")
     out.append("};")
     out.append("")
     out.append("pub const DenseFoldSpec = struct {")
@@ -4288,6 +4544,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    hc_up_mix_prefill_from_h: ?HcUpMixPrefillFromHSpec,")
     out.append("    dense_i8_fold: ?DenseFoldSpec = null,")
     out.append("    dense_i8_narrow: ?DenseNarrowSpec = null,")
+    out.append("    quant_rot: ?QuantRotSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -4678,6 +4935,18 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(dn.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(dn.v1_defines)}",')
             out.append("        },")
+        if r.quant_rot is None:
+            out.append("        .quant_rot = null,")
+        else:
+            qr = r.quant_rot
+            out.append("        .quant_rot = .{")
+            out.append(f"            .kind = .{qr.kind},")
+            out.append(f'            .out_dtype = "{zig_escape(qr.out_dtype)}",')
+            out.append(f"            .k_tpl = {qr.k_tpl},")
+            out.append(f'            .v1_source = "{zig_escape(qr.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(qr.v1_defines)}",')
+            out.append(f"            .v1_needs_sign_lut = {'true' if qr.v1_needs_sign_lut else 'false'},")
+            out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
             m_part = f".m_dim = {s.m_dim}, " if s.m_dim != 0 else ""
@@ -4725,6 +4994,7 @@ def run_negative_self_tests(
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     v1_hc_zig_path: pathlib.Path,
+    v1_root_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
@@ -4738,6 +5008,7 @@ def run_negative_self_tests(
     epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
     gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
     hc_zig_src = v1_hc_zig_path.read_text(encoding="utf-8")
+    root_zig_src = v1_root_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
@@ -5371,6 +5642,38 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse hc_prefill_down M mutant was NOT caught!")
 
+    # Negative test 1l (non-circular): mutate QUANT_FAST 1 -> 9 in src/root.zig and RQ_FAST 2 -> 9 in hint8_moe_fused.zig!
+    mut_root_qf = root_zig_src.replace('1 => "#define QUANT_FAST 1\\n" ++ w8a8.HEADER,', '1 => "#define QUANT_FAST 9\\n" ++ w8a8.HEADER,', 1)
+    assert mut_root_qf != root_zig_src
+    try:
+        verify_quant_rot_rules_against_v1_texts(zig_src, mut_root_qf, fused_zig_src, rows, "<gemv>", "<mut-root>", "<fused>")
+    except ValueError as exc:
+        print(f"[self-test] PASS quant_rot QUANT_FAST mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: quant_rot QUANT_FAST mutant was NOT caught!")
+
+    mut_moe_rq = fused_zig_src.replace('SIGN_LUT_HEADER ++ "#define FUSED_MOE_MODE 26\\n#define RQ_FAST 2\\n"', 'SIGN_LUT_HEADER ++ "#define FUSED_MOE_MODE 26\\n#define RQ_FAST 9\\n"')
+    assert mut_moe_rq != fused_zig_src
+    try:
+        verify_quant_rot_rules_against_v1_texts(zig_src, root_zig_src, mut_moe_rq, rows, "<gemv>", "<root>", "<mut-fused>")
+    except ValueError as exc:
+        print(f"[self-test] PASS quant_rot RQ_FAST mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: quant_rot RQ_FAST mutant was NOT caught!")
+
+    # Negative test 2c-qr (pre-parse): mutate M in raw detail TSV on quant_b256_fast (L128) while keeping grid valid -> caught by output buffer bucket check!
+    qr_mut = list(det_lines)
+    qr_idx = next(i for i, ln in enumerate(qr_mut) if i >= 2 and "turbonax_quant_fast_bf16" in ln and "c1:8=[1279,2048]" in ln)
+    qr_mut[qr_idx] = qr_mut[qr_idx].replace("c1:8=[1279,2048]", "c1:8=[64,2048]", 1).replace("\t40960\t1\t1\t", "\t2048\t1\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(qr_mut) + "\n", sum_text, sizes, "<pre-parse-quant-rot-m-mutant>")
+    except ValueError as exc:
+        if "quant_b256_fast buf mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: quant_b256_fast M mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse quant_b256_fast M mutant caught by buf bucket check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse quant_b256_fast M mutant was NOT caught!")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
@@ -5451,6 +5754,12 @@ def main() -> int:
         help="Verbatim v1 HC host dispatch source for HC_MODE 5/6/15/17/18 define cross-check",
     )
     ap.add_argument(
+        "--v1-root-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/root.zig"),
+        help="Verbatim v1 root host dispatch source for turbonax_quant_* define cross-check",
+    )
+    ap.add_argument(
         "--graphs-zig",
         type=pathlib.Path,
         default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
@@ -5497,6 +5806,7 @@ def main() -> int:
         args.v1_epilogue_zig,
         args.v1_gdn_chunk_zig,
         args.v1_hc_zig,
+        args.v1_root_zig,
         rows,
     )
     rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
@@ -5513,6 +5823,7 @@ def main() -> int:
             args.v1_epilogue_zig,
             args.v1_gdn_chunk_zig,
             args.v1_hc_zig,
+            args.v1_root_zig,
             sizes,
             rows,
             rendered,
