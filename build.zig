@@ -29,8 +29,10 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
     "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
     "groups/hc/kernels/hc_l1_fast_core.qkh.hpp",
@@ -469,6 +471,30 @@ pub fn build(b: *std.Build) void {
     const run_pr1_gpu = b.addRunArtifact(pr1_gpu_abba_test);
     run_pr1_gpu.has_side_effects = true;
     gpu_pr1_gate_step.dependOn(&run_pr1_gpu.step);
+
+    const gdn_gpu_parity_test = b.addTest(.{
+        .name = "turbonax-gdn-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-gdn-parity:"},
+    });
+    const gdn_gpu_abba_test = b.addTest(.{
+        .name = "turbonax-gdn-served-gate",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-gdn-abba:"},
+    });
+    const gpu_gdn_compile_step = b.step("gpu-gdn-compile", "Compile GDN per-row served-dispatch GPU parity and A/B/B/A gate");
+    gpu_gdn_compile_step.dependOn(&gdn_gpu_parity_test.step);
+    gpu_gdn_compile_step.dependOn(&gdn_gpu_abba_test.step);
+
+    const gpu_gdn_parity_step = b.step("gpu-gdn-parity", "Run GDN served-dispatch GPU 0-ULP parity + f64 oracles + GPU mutants (correctness only, no timing)");
+    const run_gdn_parity = b.addRunArtifact(gdn_gpu_parity_test);
+    run_gdn_parity.has_side_effects = true;
+    gpu_gdn_parity_step.dependOn(&run_gdn_parity.step);
+
+    const gpu_gdn_gate_step = b.step("gpu-gdn-gate", "Run GDN served-dispatch GPU gate (0-ULP + count-weighted A/B/B/A + f64 oracles + GPU mutants)");
+    const run_gdn_gpu = b.addRunArtifact(gdn_gpu_abba_test);
+    run_gdn_gpu.has_side_effects = true;
+    gpu_gdn_gate_step.dependOn(&run_gdn_gpu.step);
 
     const hc_gpu_parity_test = b.addTest(.{
         .name = "turbonax-hc-served-parity",

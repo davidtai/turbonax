@@ -275,7 +275,9 @@ fn emitOneGraph(
             "#define TNX_GDN_FWHT_BLOCK {d}\n" ++
             "#define TNX_GDN_ROT_SMEM_BYTES {d}u\n" ++
             "#define TNX_GDN_WY_PREP_SMEM_BYTES {d}u\n" ++
-            "#define TNX_GDN_WY_SO_SMEM_BYTES {d}u\n",
+            "#define TNX_GDN_WY_SO_SMEM_BYTES {d}u\n" ++
+            "#define TNX_GDN_DECODE_1DISP_MAX_T {d}\n" ++
+            "#define TNX_GDN_DECODE_1DISP_SMEM_BYTES {d}u\n",
         .{
             gdn_graphs.SUPPORTED_HK,
             gdn_graphs.SUPPORTED_HV,
@@ -300,6 +302,8 @@ fn emitOneGraph(
             gdn_graphs.ROT_AND_AB_SMEM_BYTES,
             gdn_graphs.WY_PREP_SMEM_BYTES,
             gdn_graphs.WY_STATE_OUT_SMEM_BYTES,
+            gdn_graphs.SUPPORTED_DECODE_1DISP_MAX_T,
+            gdn_graphs.DECODE_1DISP_SMEM_BYTES,
         },
     );
     defer allocator.free(gdn_defs);
