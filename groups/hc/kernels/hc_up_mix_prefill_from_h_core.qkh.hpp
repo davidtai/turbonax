@@ -167,15 +167,20 @@ struct HcUpMixPrefillFromHCore {
         using namespace mpp::tensor_ops;
         typedef typename Binding::in_t::Impl Loader;
         typedef typename qs_hc6_unwrap_store<typename Binding::store_t>::type::Impl Store;
+        static_assert(Loader::kBn == Store::kBn, "HcUpMixPrefillFromHCore loader/store kBn mismatch");
 
         constexpr int HC = TNX_HC_COUNT;      // 4
         constexpr int HIDDEN = TNX_HC_HIDDEN; // 2048
         constexpr int BM = 32;
         constexpr int BN = Loader::kBn;       // 128 or 32
+        static_assert(BN == 32 || BN == 128, "HcUpMixPrefillFromHCore serves BN in {32, 128}");
+        static_assert((HIDDEN % BN) == 0, "HIDDEN must be divisible by BN");
         constexpr int AK = 256;
         constexpr int NSG = 4;
         constexpr int NT = 32 * NSG;          // 128
         constexpr int CAP = (BM * BN) / NT;   // 32 (BN=128) or 8 (BN=32)
+        static_assert(CAP >= 8 && CAP <= 64, "HcUpMixPrefillFromHCore CAP must fit 8..64");
+        static_assert(HcUpMixPrefillFromHCore::template smem_bytes<Binding>() <= 32768u, "HcUpMixPrefillFromHCore SMEM exceeds 32 KiB limit");
         constexpr int HC6_TN = HIDDEN / BN;
         constexpr int HC6_SWZ_W = (HC6_TN >= 8) ? 8 : HC6_TN;
 

@@ -74,6 +74,7 @@ fn validateHcUpMixDims(
 
     const m = try op_contract.checkedPosDimU32(aqf.shape[0]);
     const m_i: i32 = @intCast(m);
+    if (!op_contract.isByteOffsetAligned(usf, 16) or !op_contract.isByteOffsetAligned(nwf, 16)) return error.InvalidShape;
     if (aqf.shape[1] != SUPPORTED_N_DOWN) return error.InvalidShape;
     if (asf.shape[0] != m_i) return error.InvalidShape;
 

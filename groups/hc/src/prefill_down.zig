@@ -49,6 +49,8 @@ pub const HcPrefillDownSpec = struct {
     down_part: qs.Tensor,
     /// Optional Split-K inject partials `[4, M, 4]`, F32, required iff `inj_w != null`.
     inj_part: ?qs.Tensor = null,
+    /// RMSNorm epsilon (must match compiled `SUPPORTED_EPS_BITS` = `1e-6f`).
+    eps: f32 = @bitCast(graphs.SUPPORTED_EPS_BITS),
 };
 
 pub const HcPrefillDownArg = enum(u8) {
@@ -84,14 +86,23 @@ fn parseHRows(f: op_contract.ArgFacts) op_contract.Error!u32 {
 
 fn validateHcPrefillDownDims(
     facts: *const op_contract.Facts(HcPrefillDownArg),
-    _: void,
+    eps: f32,
 ) op_contract.Error!op_contract.Need(HcPrefillDownArg, HcPrefillDownDims) {
+    if (@as(u32, @bitCast(eps)) != graphs.SUPPORTED_EPS_BITS) return error.InvalidShape;
     const hf = facts.get(.h_in) orelse return error.InvalidShape;
     const nwf = facts.get(.norm_w) orelse return error.InvalidShape;
     const dqf = facts.get(.down_q) orelse return error.InvalidShape;
     const dsf = facts.get(.down_s) orelse return error.InvalidShape;
     const irf = facts.get(.inv_rms) orelse return error.InvalidShape;
     const dpf = facts.get(.down_part) orelse return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(hf, 16) or
+        !op_contract.isByteOffsetAligned(nwf, 16) or
+        !op_contract.isByteOffsetAligned(dqf, 16) or
+        !op_contract.isByteOffsetAligned(dsf, 16))
+    {
+        return error.InvalidShape;
+    }
 
     const m = try parseHRows(hf);
     const m_i: i32 = @intCast(m);
@@ -170,7 +181,7 @@ fn woArg(rank: op_contract.Rank, dt: op_contract.DType, req: bool) op_contract.A
     return .{ .role = .buffer_wo, .required = req, .rank = rank, .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
 }
 
-pub const HC_PREFILL_DOWN_CONTRACT: op_contract.OpContract(HcPrefillDownArg, common.Route, void, HcPrefillDownDims) = .{
+pub const HC_PREFILL_DOWN_CONTRACT: op_contract.OpContract(HcPrefillDownArg, common.Route, f32, HcPrefillDownDims) = .{
     .args = .init(.{
         .h_in = roArg(op_contract.Rank.range(2, 3), .bfloat16, true),
         .norm_w = roArg(op_contract.Rank.range(1, 2), .bfloat16, true),
@@ -275,7 +286,7 @@ pub fn encodeHcPrefillDown(
         .down_part = spec.down_part.facts(),
         .inj_part = if (spec.inj_part) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &facts, {});
+    const v = try op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &facts, spec.eps);
     const d = v.dims;
     if (d.with_write) {
         return dispatchVariant(graphs.graph_hc_prefill_write_down_split_inj_f16.single, .{
@@ -312,11 +323,12 @@ test "hc prefill_down contract: validates split f16 variants and rejects wrong s
         .down_part = common.makeFakeFacts(&.{ 4, 17786, 256 }, .float16, 10),
         .inj_part = common.makeFakeFacts(&.{ 4, 17786, 4 }, .float32, 11),
     });
-    const ok = try op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &base, {});
+    const ok = try op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &base, @bitCast(graphs.SUPPORTED_EPS_BITS));
     try std.testing.expectEqual(@as(u32, 17786), ok.dims.m_rows);
     try std.testing.expect(ok.dims.with_write and ok.dims.with_inj);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &base, 1e-5));
 
     var bad_sk = base;
     bad_sk.set(.down_part, common.makeFakeFacts(&.{ 2, 17786, 256 }, .float16, 10));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_sk, {}));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_sk, @bitCast(graphs.SUPPORTED_EPS_BITS)));
 }

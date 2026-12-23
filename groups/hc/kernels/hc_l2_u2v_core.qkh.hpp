@@ -274,16 +274,16 @@ struct HcL2U2vCore {
         float up_sc;
         Loader::loadUpWeights(b, wrow, part, wv0, wv1, wv2, wv3, up_sc);
 
+        // Pre-issue xnv[0..BM-1] before act_tg+barrier ONLY for BM<=4 (keeps live regs below AGX
+        // occupancy cliff); for BM=5..8 load n4 on demand in the store epilogue after wv0..wv3 die.
+        constexpr bool PRELOAD_XNV = (BM <= 4);
         float xnv0 = 0.0f, xnv1 = 0.0f, xnv2 = 0.0f, xnv3 = 0.0f;
-        float xnv4 = 0.0f, xnv5 = 0.0f, xnv6 = 0.0f, xnv7 = 0.0f;
-        if constexpr (BM > 0) xnv0 = Loader::loadN4Elem(b, m_base + 0, h, j, part);
-        if constexpr (BM > 1) xnv1 = Loader::loadN4Elem(b, m_base + 1, h, j, part);
-        if constexpr (BM > 2) xnv2 = Loader::loadN4Elem(b, m_base + 2, h, j, part);
-        if constexpr (BM > 3) xnv3 = Loader::loadN4Elem(b, m_base + 3, h, j, part);
-        if constexpr (BM > 4) xnv4 = Loader::loadN4Elem(b, m_base + 4, h, j, part);
-        if constexpr (BM > 5) xnv5 = Loader::loadN4Elem(b, m_base + 5, h, j, part);
-        if constexpr (BM > 6) xnv6 = Loader::loadN4Elem(b, m_base + 6, h, j, part);
-        if constexpr (BM > 7) xnv7 = Loader::loadN4Elem(b, m_base + 7, h, j, part);
+        if constexpr (PRELOAD_XNV) {
+            if constexpr (BM > 0) xnv0 = Loader::loadN4Elem(b, m_base + 0, h, j, part);
+            if constexpr (BM > 1) xnv1 = Loader::loadN4Elem(b, m_base + 1, h, j, part);
+            if constexpr (BM > 2) xnv2 = Loader::loadN4Elem(b, m_base + 2, h, j, part);
+            if constexpr (BM > 3) xnv3 = Loader::loadN4Elem(b, m_base + 3, h, j, part);
+        }
 
         // Reduce down_part -> bfloat -> F32 SiLU(fast::exp) -> SplitMix64 -> FWHT256 -> act_tg
         const int n_parts = int(params.qs__op_n_parts);
@@ -407,7 +407,8 @@ struct HcL2U2vCore {
             float mv_ = 0.0f;                                                                           \
             if (part == 0u) {                                                                           \
                 const float sig_ = 1.0f / (1.0f + metal::fast::exp(-(a_ * up_sc)));                     \
-                mv_ = sig_ * (xnv_r_);                                                                  \
+                const float xv_ = PRELOAD_XNV ? (xnv_r_) : Loader::loadN4Elem(b, m_base + (r_), h, j, 0u); \
+                mv_ = sig_ * xv_;                                                                       \
             }                                                                                           \
             mv_ += metal::simd_shuffle_xor(mv_, ushort(4));                                             \
             mv_ += metal::simd_shuffle_xor(mv_, ushort(8));                                             \
@@ -419,10 +420,10 @@ struct HcL2U2vCore {
         TNX_HC_L2_STORE_ROW(1, acc1, xnv1)
         TNX_HC_L2_STORE_ROW(2, acc2, xnv2)
         TNX_HC_L2_STORE_ROW(3, acc3, xnv3)
-        TNX_HC_L2_STORE_ROW(4, acc4, xnv4)
-        TNX_HC_L2_STORE_ROW(5, acc5, xnv5)
-        TNX_HC_L2_STORE_ROW(6, acc6, xnv6)
-        TNX_HC_L2_STORE_ROW(7, acc7, xnv7)
+        TNX_HC_L2_STORE_ROW(4, acc4, 0.0f)
+        TNX_HC_L2_STORE_ROW(5, acc5, 0.0f)
+        TNX_HC_L2_STORE_ROW(6, acc6, 0.0f)
+        TNX_HC_L2_STORE_ROW(7, acc7, 0.0f)
         #undef TNX_HC_L2_STORE_ROW
     }
 #endif

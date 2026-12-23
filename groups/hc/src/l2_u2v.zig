@@ -72,9 +72,15 @@ fn validateHcL2Dims(
     const mxf = facts.get(.mixed) orelse return error.InvalidShape;
 
     const m = try op_contract.checkedPosDimU32(dpf.shape[0]);
+    if (m > graphs.SUPPORTED_L2_MAX_BM) return error.InvalidShape;
     const n_parts = try op_contract.checkedPosDimU32(dpf.shape[1]);
+    if (n_parts != SUPPORTED_HC) return error.InvalidShape;
     if (dpf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
     const m_i: i32 = @intCast(m);
+
+    if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(uqf, 16)) {
+        return error.InvalidShape;
+    }
 
     if (uqf.ndim == 2) {
         if (uqf.shape[0] != SUPPORTED_HC * SUPPORTED_HIDDEN or uqf.shape[1] != SUPPORTED_N_DOWN) return error.InvalidShape;
@@ -82,11 +88,11 @@ fn validateHcL2Dims(
         if (uqf.shape[0] != SUPPORTED_HIDDEN or uqf.shape[1] != SUPPORTED_HC or uqf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
     } else return error.InvalidShape;
 
+    // JHS-transposed up_s ONLY (`[2048, 4]` or flat `[8192]`); reject pre-transpose `[4, 2048]`!
     if (usf.ndim == 1) {
         if (usf.shape[0] != SUPPORTED_HC * SUPPORTED_HIDDEN) return error.InvalidShape;
     } else if (usf.ndim == 2) {
-        if (!((usf.shape[0] == SUPPORTED_HIDDEN and usf.shape[1] == SUPPORTED_HC) or
-            (usf.shape[0] == SUPPORTED_HC and usf.shape[1] == SUPPORTED_HIDDEN))) return error.InvalidShape;
+        if (usf.shape[0] != SUPPORTED_HIDDEN or usf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
     } else return error.InvalidShape;
 
     if (n4f.ndim == 3) {
@@ -109,7 +115,7 @@ fn validateHcL2Dims(
         const ipf = facts.get(.inj_part).?;
         if (ipf.shape[0] != m_i or ipf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
         inj_dim2 = try op_contract.checkedPosDimU32(ipf.shape[2]);
-        if (inj_dim2 != SUPPORTED_HC and inj_dim2 != SUPPORTED_HC * 8) return error.InvalidShape;
+        if (inj_dim2 != SUPPORTED_HC) return error.InvalidShape;
 
         const ijf = facts.get(.inj).?;
         if (ijf.ndim == 2) {
@@ -121,8 +127,9 @@ fn validateHcL2Dims(
         } else return error.InvalidShape;
     }
 
-    const bm = bm_override orelse autoBm(m);
-    if (bm < 1 or bm > graphs.SUPPORTED_L2_MAX_BM or (m % bm) != 0) return error.InvalidShape;
+    // Matches v1 `hc.zig:1552-1560`: U2V serves M in 1..8 with BM == M.
+    const bm = bm_override orelse m;
+    if (bm != m) return error.InvalidShape;
 
     return .{
         .dims = .{
@@ -288,9 +295,14 @@ test "hc l2_u2v contract: validates BM=1..8 with/without inj and rejects bad bm 
     try std.testing.expectEqual(@as(u32, 5), ok.dims.bm);
     try std.testing.expect(ok.dims.with_inj);
 
-    // bm_override that does not divide M refused
+    // Reject pre-transpose [4, 2048] up_s, M > 8, n_parts != 4, inj_dim2 != 4, bad bm, or partial inj
+    var bad_ups = base;
+    bad_ups.set(.up_s, common.makeFakeFacts(&.{ 4, 2048 }, .float32, 3));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_ups, null));
+    var bad_m = base;
+    bad_m.set(.down_part, common.makeFakeFacts(&.{ 9, 4, 256 }, .float32, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_m, null));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &base, 4));
-    // Partial inj (inj_part without inj) refused
     var bad_inj = base;
     bad_inj.set(.inj, null);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_inj, null));

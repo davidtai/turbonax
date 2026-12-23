@@ -316,6 +316,8 @@ struct HcPrefillDownCore {
         using namespace mpp::tensor_ops;
         typedef typename Binding::in_t::Impl Loader;
         typedef typename qs_hc15_unwrap_store<typename Binding::store_t>::type::Impl Store;
+        static_assert(Loader::kWithWrite == Store::kWithWrite, "HcPrefillDownCore loader/store kWithWrite mismatch");
+        static_assert(Loader::kWithInj == Store::kWithInj, "HcPrefillDownCore loader/store kWithInj mismatch");
 
         constexpr int HC = TNX_HC_COUNT;         // 4
         constexpr int HIDDEN = TNX_HC_HIDDEN;    // 2048
@@ -326,11 +328,13 @@ struct HcPrefillDownCore {
         constexpr int NSG = 8;
         constexpr int NT = 32 * NSG;             // 256
         constexpr int SPLIT_K = 4;
+        static_assert(HC == SPLIT_K, "HcPrefillDownCore assumes S_PER_SK == 1 (HC == SPLIT_K)");
         constexpr int NB_STREAM = HIDDEN / FB;   // 8
         constexpr int ROWS_SG = BM / NSG;        // 4
         constexpr int CAP = (BM * BN) / NT;      // 32
         constexpr int XQ_STRIDE = FB + 16;       // 272
         constexpr int XQ_BYTES = BM * XQ_STRIDE; // 8704
+        static_assert(XQ_BYTES + (BM + BN + BM) * 4 == 9984, "HcPrefillDownCore smem_bytes must match exact layout sum");
         constexpr float FLOOR_S = 1e-20f;
         constexpr float INV_127 = 1.0f / 127.0f;
 
@@ -438,8 +442,15 @@ struct HcPrefillDownCore {
                         (inj_v_) = ia_;                                                             \
                     }                                                                               \
                     qs_hooks::tnx_hc15_fwht256_scaled(rv0_, rv1_, rv2_, rv3_, rv4_, rv5_, rv6_, rv7_, lane); \
-                    float tmax_ = metal::max(metal::max(metal::abs(rv0_), metal::abs(rv1_)), metal::max(metal::abs(rv2_), metal::abs(rv3_))); \
-                    tmax_ = metal::max(tmax_, metal::max(metal::max(metal::abs(rv4_), metal::abs(rv5_)), metal::max(metal::abs(rv6_), metal::abs(rv7_)))); \
+                    float tmax_ = 0.0f;                                                             \
+                    tmax_ = metal::max(tmax_, metal::abs(rv0_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv1_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv2_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv3_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv4_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv5_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv6_));                                    \
+                    tmax_ = metal::max(tmax_, metal::abs(rv7_));                                    \
                     const float a_ = metal::simd_max(tmax_);                                        \
                     const float sv_ = metal::max(a_ * INV_127, FLOOR_S);                            \
                     const float inv_ = metal::fast::divide(1.0f, sv_);                              \

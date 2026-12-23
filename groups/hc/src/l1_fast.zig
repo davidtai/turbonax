@@ -47,9 +47,18 @@ pub const HcL1FastSpec = struct {
     down_part: qs.Tensor,
     /// Per-stream inject partials `[M, 4, 4]`, F32, row-contiguous, non-aliasing.
     inj_part: qs.Tensor,
-    /// Explicit `ROW_PAR` grid orientation (`null` selects `true` when `M >= 2 and M <= 16`, else `false`).
+    /// Explicit `ROW_PAR` grid orientation (`null` selects `true` when `M >= 2`, `false` when `M == 1`).
     row_par: ?bool = null,
+    /// RMSNorm epsilon (must match compiled `SUPPORTED_EPS_BITS` = `1e-6f`).
+    eps: f32 = @bitCast(graphs.SUPPORTED_EPS_BITS),
 };
+
+pub const HcL1Extra = struct {
+    row_par: ?bool = null,
+    eps: f32 = @bitCast(graphs.SUPPORTED_EPS_BITS),
+};
+
+pub const MAX_M_ROWS: u32 = 16;
 
 pub const HcL1Arg = enum(u8) {
     h_in,
@@ -107,7 +116,9 @@ fn checkPrevOutShape(f: op_contract.ArgFacts, m: u32) op_contract.Error!void {
 
 fn checkPrevInjShape(f: op_contract.ArgFacts, m: u32) op_contract.Error!void {
     const m_i: i32 = @intCast(m);
-    if (f.ndim == 2) {
+    if (f.ndim == 1) {
+        if (m != 1 or f.shape[0] != SUPPORTED_HC) return error.InvalidShape;
+    } else if (f.ndim == 2) {
         if (f.shape[0] != m_i or f.shape[1] != SUPPORTED_HC) return error.InvalidShape;
     } else if (f.ndim == 3) {
         if (f.shape[0] != 1 or f.shape[1] != m_i or f.shape[2] != SUPPORTED_HC) return error.InvalidShape;
@@ -118,8 +129,9 @@ fn checkPrevInjShape(f: op_contract.ArgFacts, m: u32) op_contract.Error!void {
 
 fn validateHcL1Dims(
     facts: *const op_contract.Facts(HcL1Arg),
-    row_par_opt: ?bool,
+    extra: HcL1Extra,
 ) op_contract.Error!op_contract.Need(HcL1Arg, HcL1Dims) {
+    if (@as(u32, @bitCast(extra.eps)) != graphs.SUPPORTED_EPS_BITS) return error.InvalidShape;
     const hf = facts.get(.h_in) orelse return error.InvalidShape;
     const nwf = facts.get(.norm_w) orelse return error.InvalidShape;
     const dqf = facts.get(.down_q) orelse return error.InvalidShape;
@@ -129,7 +141,18 @@ fn validateHcL1Dims(
     const ipf = facts.get(.inj_part) orelse return error.InvalidShape;
 
     const m = try parseHInRows(hf);
+    if (m > MAX_M_ROWS) return error.InvalidShape;
     const m_i: i32 = @intCast(m);
+
+    // 16-byte alignment for vectorized uint4 / float4 device accesses
+    if (!op_contract.isByteOffsetAligned(hf, 16) or
+        !op_contract.isByteOffsetAligned(nwf, 16) or
+        !op_contract.isByteOffsetAligned(dqf, 16) or
+        !op_contract.isByteOffsetAligned(dsf, 16) or
+        !op_contract.isByteOffsetAligned(n4f, 16))
+    {
+        return error.InvalidShape;
+    }
 
     if (nwf.ndim == 1) {
         if (nwf.shape[0] != SUPPORTED_K) return error.InvalidShape;
@@ -143,6 +166,7 @@ fn validateHcL1Dims(
     const with_inj = facts.get(.inj_w) != null;
     if (facts.get(.inj_w)) |iwf| {
         if (iwf.shape[0] != SUPPORTED_K or iwf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(iwf, 16)) return error.InvalidShape;
     }
 
     const has_po = facts.get(.prev_out) != null;
@@ -151,9 +175,12 @@ fn validateHcL1Dims(
     if (has_po != has_pi or has_po != has_hn) return error.InvalidShape;
     const with_write = has_po;
     if (with_write) {
-        try checkPrevOutShape(facts.get(.prev_out).?, m);
+        const pof = facts.get(.prev_out).?;
+        const hnf = facts.get(.h_next).?;
+        if (!op_contract.isByteOffsetAligned(pof, 16) or !op_contract.isByteOffsetAligned(hnf, 16)) return error.InvalidShape;
+        try checkPrevOutShape(pof, m);
         try checkPrevInjShape(facts.get(.prev_inj).?, m);
-        const hn_m = try parseHInRows(facts.get(.h_next).?);
+        const hn_m = try parseHInRows(hnf);
         if (hn_m != m) return error.InvalidShape;
     }
 
@@ -161,7 +188,10 @@ fn validateHcL1Dims(
     if (dpf.shape[0] != m_i or dpf.shape[1] != SUPPORTED_HC or dpf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
     if (ipf.shape[0] != m_i or ipf.shape[1] != SUPPORTED_HC or ipf.shape[2] != SUPPORTED_HC) return error.InvalidShape;
 
-    const row_par = row_par_opt orelse (m >= 2 and m <= 16);
+    // Enforce compared orientation domain: row0 iff M==1, row1 iff M in 2..16.
+    const expected_row_par = (m >= 2);
+    const row_par = extra.row_par orelse expected_row_par;
+    if (row_par != expected_row_par) return error.InvalidShape;
     const k_elems = try op_contract.checkedMulU64(m, SUPPORTED_K);
 
     return .{
@@ -195,7 +225,7 @@ fn woArg(rank: op_contract.Rank, dt: op_contract.DType, req: bool) op_contract.A
     return .{ .role = .buffer_wo, .required = req, .rank = rank, .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
 }
 
-pub const HC_L1_FAST_CONTRACT: op_contract.OpContract(HcL1Arg, common.Route, ?bool, HcL1Dims) = .{
+pub const HC_L1_FAST_CONTRACT: op_contract.OpContract(HcL1Arg, common.Route, HcL1Extra, HcL1Dims) = .{
     .args = .init(.{
         .h_in = roArg(op_contract.Rank.range(2, 3), .bfloat16, true),
         .norm_w = roArg(op_contract.Rank.range(1, 2), .bfloat16, true),
@@ -203,7 +233,7 @@ pub const HC_L1_FAST_CONTRACT: op_contract.OpContract(HcL1Arg, common.Route, ?bo
         .down_s = roArg(op_contract.Rank.exact(2), .float32, true),
         .inj_w = roArg(op_contract.Rank.exact(2), .bfloat16, false),
         .prev_out = roArg(op_contract.Rank.range(2, 3), .bfloat16, false),
-        .prev_inj = roArg(op_contract.Rank.range(2, 4), .bfloat16, false),
+        .prev_inj = roArg(op_contract.Rank.range(1, 4), .bfloat16, false),
         .h_next = woArg(op_contract.Rank.range(2, 3), .bfloat16, false),
         .n4 = woArg(op_contract.Rank.range(3, 4), .bfloat16, true),
         .down_part = woArg(op_contract.Rank.exact(3), .float32, true),
@@ -302,7 +332,7 @@ pub fn encodeHcL1Fast(
         .down_part = spec.down_part.facts(),
         .inj_part = spec.inj_part.facts(),
     });
-    const v = try op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &facts, spec.row_par);
+    const v = try op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &facts, .{ .row_par = spec.row_par, .eps = spec.eps });
     const d = v.dims;
     const idx: u3 = (@as(u3, @intFromBool(d.with_write)) << 2) |
         (@as(u3, @intFromBool(d.with_inj)) << 1) |
@@ -333,17 +363,22 @@ test "hc l1_fast contract: validates all 8 variants and fails closed on partial 
         .down_part = common.makeFakeFacts(&.{ 4, 4, 256 }, .float32, 10),
         .inj_part = common.makeFakeFacts(&.{ 4, 4, 4 }, .float32, 11),
     });
-    const ok = try op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &base, null);
+    const ok = try op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &base, .{});
     try std.testing.expectEqual(@as(u32, 4), ok.dims.m_rows);
     try std.testing.expect(ok.dims.with_write and ok.dims.with_inj and ok.dims.row_par);
 
-    // Partial deferred write (prev_out without h_next) refused
+    // M > 16, wrong eps, inverted row_par, partial write, and alias are all refused
+    var bad_m = base;
+    bad_m.set(.h_in, common.makeFakeFacts(&.{ 1, 17, 8192 }, .bfloat16, 1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &bad_m, .{}));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &base, .{ .eps = 1e-5 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &base, .{ .row_par = false }));
+
     var bad_partial = base;
     bad_partial.set(.h_next, null);
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &bad_partial, null));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &bad_partial, .{}));
 
-    // Output aliasing input refused
     var bad_alias = base;
     bad_alias.set(.n4, common.makeFakeFacts(&.{ 1, 4, 4, 2048 }, .bfloat16, 1));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &bad_alias, null));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L1_FAST_CONTRACT, .metal, &bad_alias, .{}));
 }

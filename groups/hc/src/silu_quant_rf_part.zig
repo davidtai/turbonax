@@ -51,8 +51,10 @@ fn validateHcSiluQuantDims(
     const asf = facts.get(.act_s) orelse return error.InvalidShape;
 
     const sk = try op_contract.checkedPosDimU32(dpf.shape[0]);
+    if (sk != graphs.SUPPORTED_PREFILL_SPLIT_K) return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(dpf.shape[1]);
     if (dpf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(aqf, 8)) return error.InvalidShape;
     const m_i: i32 = @intCast(m);
 
     if (aqf.shape[0] != m_i or aqf.shape[1] != SUPPORTED_N_DOWN) return error.InvalidShape;

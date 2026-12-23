@@ -36,14 +36,6 @@ static_assert(TNX_HC_COUNT == 4, "HcSiluQuantRfPartCore serves HC == 4");
 namespace qs_hooks {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static QS_DEVICE QS_FORCEINLINE float tnx_hc5_splitmix_sign(size_t k_idx) {
-    ulong z = ulong(k_idx) + 0x9E3779B97F4A7C15ul;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
-    z = z ^ (z >> 31);
-    return ((z & 1ul) == 0ul) ? 1.0f : -1.0f;
-}
-
 static QS_DEVICE QS_FORCEINLINE void tnx_hc5_fwht256_scaled(
     thread float& v0,
     thread float& v1,
@@ -167,7 +159,8 @@ struct HcSiluQuantRfPartStore {
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_i8 q = (qs_i8)(int)v;
+        const float clamped = (v < -127.0f) ? -127.0f : ((v > 127.0f) ? 127.0f : v);
+        const qs_i8 q = (qs_i8)(int)(clamped >= 0.0f ? (clamped + 0.5f) : (clamped - 0.5f));
         ctx.qs__op_act_q[(size_t)ctx.row_idx * 256u + (size_t)ctx.col_idx] = q;
         return q;
     }
@@ -241,6 +234,7 @@ struct HcSiluQuantRfPartCore {
         const qs_u32 lane = QS_HW_LANE_ID();
         typedef typename Binding::in_t::Impl Loader;
         typedef typename qs_hc5_unwrap_store<typename Binding::store_t>::type::Impl Store;
+        static_assert(Loader::kWithInj == Store::kWithInj, "HcSiluQuantRfPartCore loader/store kWithInj mismatch");
 
         constexpr float FLOOR_S = 1e-20f;
         const int M = int(params.qs__op_m_rows);
@@ -254,6 +248,7 @@ struct HcSiluQuantRfPartCore {
         float4 d0, d1;
         Loader::loadDownPartSum(b, sk_cnt, m_stride, base, d0, d1);
 
+        const uint smask = tnx_sign_mask8(size_t(lane) * 8u);
         const float sw0 = d0[0] / (1.0f + metal::fast::exp(-d0[0]));
         const float sw1 = d0[1] / (1.0f + metal::fast::exp(-d0[1]));
         const float sw2 = d0[2] / (1.0f + metal::fast::exp(-d0[2]));
@@ -263,20 +258,26 @@ struct HcSiluQuantRfPartCore {
         const float sw6 = d1[2] / (1.0f + metal::fast::exp(-d1[2]));
         const float sw7 = d1[3] / (1.0f + metal::fast::exp(-d1[3]));
 
-        const size_t k0 = size_t(lane) * 8u;
-        float v0 = sw0 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 0u);
-        float v1 = sw1 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 1u);
-        float v2 = sw2 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 2u);
-        float v3 = sw3 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 3u);
-        float v4 = sw4 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 4u);
-        float v5 = sw5 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 5u);
-        float v6 = sw6 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 6u);
-        float v7 = sw7 * qs_hooks::tnx_hc5_splitmix_sign(k0 + 7u);
+        float v0 = ((smask & 1u) != 0u) ? -sw0 : sw0;
+        float v1 = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
+        float v2 = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
+        float v3 = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
+        float v4 = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
+        float v5 = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
+        float v6 = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
+        float v7 = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
 
         qs_hooks::tnx_hc5_fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
 
-        float t = metal::max(metal::max(metal::abs(v0), metal::abs(v1)), metal::max(metal::abs(v2), metal::abs(v3)));
-        t = metal::max(t, metal::max(metal::max(metal::abs(v4), metal::abs(v5)), metal::max(metal::abs(v6), metal::abs(v7))));
+        float t = 0.0f;
+        t = metal::max(t, metal::abs(v0));
+        t = metal::max(t, metal::abs(v1));
+        t = metal::max(t, metal::abs(v2));
+        t = metal::max(t, metal::abs(v3));
+        t = metal::max(t, metal::abs(v4));
+        t = metal::max(t, metal::abs(v5));
+        t = metal::max(t, metal::abs(v6));
+        t = metal::max(t, metal::abs(v7));
         const float a = metal::simd_max(t);
         const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
         const float inv = metal::precise::divide(1.0f, sv);

@@ -939,8 +939,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "const float inv_s256 = as_type<float>(0x3D800000u);",
-        .mut_replacement = "const float inv_s256 = as_type<float>(0x3D800000u) + 1.0f;",
+        .mut_needle = "v0 *= inv_s256; v1 *= inv_s256;",
+        .mut_replacement = "v0 *= (inv_s256 + 1.0f); v1 *= inv_s256;",
         .file_gen = "air_hc_l1_fast_gen.metal",
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
