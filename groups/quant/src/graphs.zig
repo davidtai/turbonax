@@ -148,7 +148,6 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
 
 pub const QuantParams = extern struct {
     m_rows: u32,
-    k_dim: u32,
 };
 
 const TILES_QUANT = [_]c.TileShape{.{ .m = 1, .n = FWHT_BLOCK, .k = FWHT_BLOCK }};
@@ -180,55 +179,67 @@ fn makeMapSlots(comptime store_out_vt: c.ValueType) tree.MapSlotContracts {
 
 // ── Composed KGDAG Hook Nodes ──
 
-pub const node_fwht256: tree.KernelNode = tree.KernelNode.init(
-    "quant_fwht256_hook",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QUANT,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{},
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = FWHT_BLOCK,
-        .cpp_symbol = "QuantFwht256Hook",
-        .cpp_header = "quant/quant_h256_hooks.qkh.hpp",
-    },
-    refStub("quant_fwht256_hook"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+fn makeFwhtFixedKNode(comptime id: []const u8, comptime cpp_symbol: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QUANT,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FWHT_BLOCK,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "quant/quant_h256_hooks.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
 
-pub const node_in_bf16_rot: tree.KernelNode = tree.KernelNode.init(
-    "quant_bf16_vec8_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QUANT,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{roBuf("x", VT_BF16)},
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = FWHT_BLOCK,
-        .cpp_symbol = "QuantBf16Vec8Loader",
-        .cpp_header = "quant/quant_h256_hooks.qkh.hpp",
-    },
-    refStub("quant_bf16_vec8_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    &node_fwht256,
-);
+fn makeLoaderFixedKNode(comptime id: []const u8, comptime fwht_node: *const tree.KernelNode) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QUANT,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{roBuf("x", VT_BF16)},
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FWHT_BLOCK,
+            .cpp_symbol = "QuantBf16Vec8Loader",
+            .cpp_header = "quant/quant_h256_hooks.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        fwht_node,
+    );
+}
+
+pub const node_fwht256_k512 = makeFwhtFixedKNode("quant_fwht256_k512_hook", "QuantFwht256K512Hook");
+pub const node_fwht256_k1024 = makeFwhtFixedKNode("quant_fwht256_k1024_hook", "QuantFwht256K1024Hook");
+pub const node_fwht256_k2048 = makeFwhtFixedKNode("quant_fwht256_k2048_hook", "QuantFwht256K2048Hook");
+
+pub const node_in_bf16_k512 = makeLoaderFixedKNode("quant_bf16_vec8_k512_loader", &node_fwht256_k512);
+pub const node_in_bf16_k1024 = makeLoaderFixedKNode("quant_bf16_vec8_k1024_loader", &node_fwht256_k1024);
+pub const node_in_bf16_k2048 = makeLoaderFixedKNode("quant_bf16_vec8_k2048_loader", &node_fwht256_k2048);
 
 fn makeRotOutStoreNode(comptime id: []const u8, comptime cpp_symbol: []const u8, comptime out_vt: c.ValueType) tree.KernelNode {
     return tree.KernelNode.init(
@@ -294,6 +305,7 @@ fn makeQuantGraph(
     comptime id: []const u8,
     comptime cpp_symbol: []const u8,
     comptime cpp_header: []const u8,
+    comptime in_node: *const tree.KernelNode,
     comptime store_node: *const tree.KernelNode,
     comptime store_vt: c.ValueType,
 ) tree.Graph {
@@ -310,7 +322,7 @@ fn makeQuantGraph(
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{ scalarU32("m_rows"), scalarU32("k_dim") },
+                    .operands = &.{scalarU32("m_rows")},
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -322,28 +334,30 @@ fn makeQuantGraph(
                 0,
                 refStub(id),
                 METAL_ONLY_BACKEND,
-                .{ .in = &node_in_bf16_rot, .store = store_node },
+                .{ .in = in_node, .store = store_node },
                 makeMapSlots(store_vt),
             ),
         },
     };
 }
 
-// ── 7 Registered Graphs (covering all 8 served rows) ──
+// ── 8 Compile-Time-K Registered Graphs (1:1 with all 8 served rows) ──
 
-pub const graph_quant_hint8_rot_bf16 = makeQuantGraph("quant_hint8_rot_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_store_rot_bf16, VT_BF16);
-pub const graph_quant_hint8_rot_f16 = makeQuantGraph("quant_hint8_rot_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_store_rot_f16, VT_F16);
-pub const graph_quant_hint8_rot_f32 = makeQuantGraph("quant_hint8_rot_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_store_rot_f32, VT_F32);
-pub const graph_quant_b256_bf16 = makeQuantGraph("quant_b256_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_store_quant_bm, VT_I8);
-pub const graph_quant_b256_fast_bf16 = makeQuantGraph("quant_b256_fast_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", &node_store_quant_bm, VT_I8);
-pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", &node_store_quant_rm, VT_I8);
-pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_store_quant_bm, VT_I8);
+pub const graph_quant_hint8_rot_bf16 = makeQuantGraph("quant_hint8_rot_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_k2048, &node_store_rot_bf16, VT_BF16);
+pub const graph_quant_hint8_rot_f16 = makeQuantGraph("quant_hint8_rot_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_k2048, &node_store_rot_f16, VT_F16);
+pub const graph_quant_hint8_rot_f32 = makeQuantGraph("quant_hint8_rot_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_k2048, &node_store_rot_f32, VT_F32);
+pub const graph_quant_b256_k2048_bf16 = makeQuantGraph("quant_b256_k2048_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
+pub const graph_quant_b256_k1024_bf16 = makeQuantGraph("quant_b256_k1024_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k1024, &node_store_quant_bm, VT_I8);
+pub const graph_quant_b256_fast_bf16 = makeQuantGraph("quant_b256_fast_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
+pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_rm, VT_I8);
+pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k512, &node_store_quant_bm, VT_I8);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_bf16 },
     .{ .graph = graph_quant_hint8_rot_f16 },
     .{ .graph = graph_quant_hint8_rot_f32 },
-    .{ .graph = graph_quant_b256_bf16 },
+    .{ .graph = graph_quant_b256_k2048_bf16 },
+    .{ .graph = graph_quant_b256_k1024_bf16 },
     .{ .graph = graph_quant_b256_fast_bf16 },
     .{ .graph = graph_quant_smallm_b256_bf16 },
     .{ .graph = graph_quant_moe_rot256_fast2_bf16 },

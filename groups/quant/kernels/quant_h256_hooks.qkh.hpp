@@ -3,14 +3,15 @@
 //
 // Zero threadgroup memory (`smem_bytes() == 0`), zero barriers, zero stack allocas (8 scalar SSA
 // registers `v0..v7` per lane), 16-byte `uint4` loads/stores, 8-byte `uint2` int8 stores, and
-// single-word constant-LUT `tnx_sign_mask8_lut` for `K <= 16384` (with exact `tnx_splitmix_sign`
-// fallback for `K > 16384`).
+// single-word constant-LUT `tnx_sign_mask8_lut` with compile-time `K` per graph (`K in {512, 1024, 2048}`):
+//   - Zero 64-bit SplitMix64 fallback codegen
+//   - Zero 64-bit runtime row-stride multiplies (`(size_t)m * kDim` compiles to a single shift)
+//   - Branchless IEEE-754 sign-bit XOR for sign flips
 //
-// Swappable KGDAG slots shared across `Hint8RotCore`, `QuantB256R1Core`, `QuantB256FastCore`,
-// `QuantSmallMB256Core`, and `QuantMoeRot256Fast2Core` with zero butterfly duplication:
+// Swappable KGDAG slots shared across all 5 cores with zero butterfly duplication:
 //   - `.in`          (`QuantBf16Vec8Loader`): 16-byte `uint4` load of 8 BF16 elements
-//   - `.in.epilogue` (`QuantFwht256Hook`): SplitMix64 sign flip + 256-point radix-2 FWHT
-//                    (unscaled and `0.0625f`-scaled forms)
+//   - `.in.epilogue` (`QuantFwht256K512Hook` / `QuantFwht256K1024Hook` / `QuantFwht256K2048Hook`):
+//                     compile-time `kDim` + SplitMix64 constant LUT + 256-point radix-2 FWHT
 //   - `.store`       (`RotOutBf16Store` / `RotOutF16Store` / `RotOutF32Store` /
 //                     `QuantBlockMajorStore` / `QuantRowMajorStore`)
 
@@ -23,22 +24,25 @@
 
 namespace qs_hooks {
 
-/// Reusable KGDAG transform hook owning both the 8-element SplitMix64 sign flip and the
-/// 256-point radix-2 FWHT butterfly (unscaled and `1/sqrt(256) = 0.0625f` scaled).
+/// Reusable KGDAG FWHT-256 transform base parameterized by compile-time `K_DIM`.
 /// Exact 0-ULP match with `src/w8a8/w8a8_quant.metal`, `src/w8a8/hint8_gemv.metal`,
 /// `src/w8a8/hint8_nax_narrow.metal`, and `src/w8a8/hint8_moe_fused.metal`.
-struct QuantFwht256Hook {
+template <qs_u32 K_DIM>
+struct QuantFwht256FixedKHook {
+    enum : qs_u32 {
+        kDim = K_DIM,
+        kNumBlocks = K_DIM >> 8u,
+    };
+    static_assert((K_DIM >= 256u) && ((K_DIM & 255u) == 0u) && (K_DIM <= 16384u), "QuantFwht256FixedKHook requires 256 <= K <= 16384 and K % 256 == 0");
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         return v * tnx_splitmix_sign((size_t)ctx.col_idx);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE uint sign_mask8_for(size_t col_off, uint k_dim) {
-        if (k_dim <= 16384u) {
-            return tnx_sign_mask8_lut(col_off);
-        }
-        return tnx_sign_mask8(col_off);
+    static QS_DEVICE QS_FORCEINLINE uint sign_mask8_for(uint col_off) {
+        return tnx_sign_mask8_lut(col_off);
     }
 
     static QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
@@ -52,14 +56,14 @@ struct QuantFwht256Hook {
         thread float& v6,
         thread float& v7
     ) {
-        v0 = ((mask8 & 1u) != 0u) ? -v0 : v0;
-        v1 = (((mask8 >> 1u) & 1u) != 0u) ? -v1 : v1;
-        v2 = (((mask8 >> 2u) & 1u) != 0u) ? -v2 : v2;
-        v3 = (((mask8 >> 3u) & 1u) != 0u) ? -v3 : v3;
-        v4 = (((mask8 >> 4u) & 1u) != 0u) ? -v4 : v4;
-        v5 = (((mask8 >> 5u) & 1u) != 0u) ? -v5 : v5;
-        v6 = (((mask8 >> 6u) & 1u) != 0u) ? -v6 : v6;
-        v7 = (((mask8 >> 7u) & 1u) != 0u) ? -v7 : v7;
+        v0 = as_type<float>(as_type<uint>(v0) ^ ((mask8 & 1u) << 31u));
+        v1 = as_type<float>(as_type<uint>(v1) ^ (((mask8 >> 1u) & 1u) << 31u));
+        v2 = as_type<float>(as_type<uint>(v2) ^ (((mask8 >> 2u) & 1u) << 31u));
+        v3 = as_type<float>(as_type<uint>(v3) ^ (((mask8 >> 3u) & 1u) << 31u));
+        v4 = as_type<float>(as_type<uint>(v4) ^ (((mask8 >> 4u) & 1u) << 31u));
+        v5 = as_type<float>(as_type<uint>(v5) ^ (((mask8 >> 5u) & 1u) << 31u));
+        v6 = as_type<float>(as_type<uint>(v6) ^ (((mask8 >> 6u) & 1u) << 31u));
+        v7 = as_type<float>(as_type<uint>(v7) ^ (((mask8 >> 7u) & 1u) << 31u));
     }
 
     static QS_DEVICE QS_FORCEINLINE void fwht256_unscaled(
@@ -144,6 +148,48 @@ struct QuantFwht256Hook {
 #endif
 };
 
+#define QS_DEFINE_QUANT_FWHT_HOOK(NAME, K_VAL) \
+struct NAME { \
+    using Impl = QuantFwht256FixedKHook<(K_VAL)>; \
+    enum : qs_u32 { \
+        kDim = Impl::kDim, \
+        kNumBlocks = Impl::kNumBlocks, \
+    }; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) { \
+        return Impl::apply(v, ctx); \
+    } \
+    static QS_DEVICE QS_FORCEINLINE uint sign_mask8_for(uint col_off) { \
+        return Impl::sign_mask8_for(col_off); \
+    } \
+    static QS_DEVICE QS_FORCEINLINE void apply_sign_mask8( \
+        uint mask8, \
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3, \
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7 \
+    ) { \
+        Impl::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7); \
+    } \
+    static QS_DEVICE QS_FORCEINLINE void fwht256_unscaled( \
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3, \
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7, \
+        qs_u32 lane \
+    ) { \
+        Impl::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane); \
+    } \
+    static QS_DEVICE QS_FORCEINLINE void fwht256_scaled( \
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3, \
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7, \
+        qs_u32 lane \
+    ) { \
+        Impl::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane); \
+    } \
+}
+
+QS_DEFINE_QUANT_FWHT_HOOK(QuantFwht256K512Hook, 512u);
+QS_DEFINE_QUANT_FWHT_HOOK(QuantFwht256K1024Hook, 1024u);
+QS_DEFINE_QUANT_FWHT_HOOK(QuantFwht256K2048Hook, 2048u);
+#undef QS_DEFINE_QUANT_FWHT_HOOK
+
 /// Vectorized BF16 input loader (`uint4` = 8 BF16 elements = 16 B) reading from `qs__op_x`.
 struct QuantBf16Vec8Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -207,7 +253,7 @@ struct QuantBf16Vec8Loader {
 #endif
 };
 
-/// Vectorized BF16 store (`uint4` = 8 BF16 elements = 16 B) writing to `qs__op_x_rot`.
+/// Vectorized BF16 store writing 8 BF16 elements to `qs__op_x_rot`.
 struct RotOutBf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
 
@@ -242,7 +288,7 @@ struct RotOutBf16Store {
 #endif
 };
 
-/// Vectorized FP16 store (`uint4` = 8 FP16 elements = 16 B) writing to `qs__op_x_rot`.
+/// Vectorized FP16 store writing 8 FP16 elements to `qs__op_x_rot`.
 struct RotOutF16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
 

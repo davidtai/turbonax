@@ -1107,7 +1107,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .dir_fn = "qs_direct__quant_hint8_rot_bf16",
         .direct_tail =
         \\struct QsDirectQuantHint8RotBf16Binding {
-        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256Hook> in_t;
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
         \\    typedef ::qs_hooks::RotOutBf16Store store_t;
         \\};
         \\QS_KERNEL qs_direct__quant_hint8_rot_bf16(
@@ -1136,7 +1136,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .dir_fn = "qs_direct__quant_b256_fast_bf16",
         .direct_tail =
         \\struct QsDirectQuantB256FastBinding {
-        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256Hook> in_t;
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QuantBf16Vec8Loader, ::qs_hooks::QuantFwht256K2048Hook> in_t;
         \\    typedef ::qs_hooks::QuantBlockMajorStore store_t;
         \\};
         \\QS_KERNEL qs_direct__quant_b256_fast_bf16(

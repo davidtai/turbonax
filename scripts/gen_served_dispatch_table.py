@@ -1462,7 +1462,11 @@ def map_v2_graph(
                 return "quant_hint8_rot_f32"
             return None
         if quant_rot.kind == "quant_b256_r1":
-            return "quant_b256_bf16"
+            if quant_rot.k_tpl == 2048:
+                return "quant_b256_k2048_bf16"
+            if quant_rot.k_tpl == 1024:
+                return "quant_b256_k1024_bf16"
+            return None
         if quant_rot.kind == "quant_b256_fast":
             return "quant_b256_fast_bf16"
         if quant_rot.kind == "quant_smallm_b256":

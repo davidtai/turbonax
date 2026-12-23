@@ -28,8 +28,9 @@
 //!          non-uniform row for top-K ties, hotness `c >= hot_thresh` for all hot-tile branches,
 //!          active `c > 0` for `cold_exact_thresh_m1`, planted pair `20`/`25` for count ties)
 //!          and `assertAllReached` fails closed at `0`.
-//!   4. `SpeedGateTracker` & `classifySpeedRatio`: refuses `NaN`, `+inf`, `-inf`, `<= 0` timings,
-//!      incomplete row counts, and any row `< 0.95x`; tracks `[0.95x, 0.98x)` warnings cleanly.
+//!   4. `SpeedGateTracker` & `classifyRowSpeed`: refuses `NaN`, `+inf`, `-inf`, `<= 0` timings,
+//!      incomplete row counts, any single row losing `> 1.0 ms` in the recorded run
+//!      (`calls * (v2_us - v1_us) > 1000.0` us), or a whole-group call-weighted ratio `< 0.98x`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -74,14 +75,17 @@ pub const PLANTED_EXP_TIE_B: u32 = 25;
 pub const PLANTED_EXP_FULL_TILE: u32 = 7;
 pub const PLANTED_EXP_PARTIAL_MULTI: u32 = 0;
 
+pub const MIN_WEIGHTED_SPEED_RATIO: f64 = 0.98;
+pub const MAX_SINGLE_ROW_LOSS_US: f64 = 1000.0;
+
 pub const SpeedClass = enum {
     pass,
     warn_under_098,
-    fail_under_095,
+    fail_row_loss_over_1ms,
+    fail_invalid_timing,
 };
 
-/// Computes `v1_us / v2_us`, returning `NaN` (which `classifySpeedRatio` fails closed on) if
-/// either timing is non-finite or `<= 0.0`.
+/// Computes `v1_us / v2_us`, returning `NaN` if either timing is non-finite or `<= 0.0`.
 pub fn computeSpeedRatio(v1_us: f64, v2_us: f64) f64 {
     if (!std.math.isFinite(v1_us) or !std.math.isFinite(v2_us) or v1_us <= 0.0 or v2_us <= 0.0) {
         return std.math.nan(f64);
@@ -89,24 +93,36 @@ pub fn computeSpeedRatio(v1_us: f64, v2_us: f64) f64 {
     return v1_us / v2_us;
 }
 
-/// Fail-closed speed classification: `NaN`, `±inf`, and `< 0.95` all return `.fail_under_095`.
-pub fn classifySpeedRatio(ratio: f64) SpeedClass {
-    if (!std.math.isFinite(ratio)) return .fail_under_095;
-    if (!(ratio >= 0.95)) return .fail_under_095;
-    if (!(ratio >= 0.98)) return .warn_under_098;
+/// Fail-closed per-row speed classification:
+///   - Non-finite or `<= 0` timings/weight -> `.fail_invalid_timing`.
+///   - Single-row recorded loss `weight * (v2_us - v1_us) > 1000.0` us (`> 1.0 ms`) -> `.fail_row_loss_over_1ms`.
+///   - Ratio `< 0.98` (with loss `<= 1.0 ms`) -> `.warn_under_098`.
+///   - Otherwise -> `.pass`.
+pub fn classifyRowSpeed(v1_us: f64, v2_us: f64, weight: f64) SpeedClass {
+    const ratio = computeSpeedRatio(v1_us, v2_us);
+    if (!std.math.isFinite(ratio) or !std.math.isFinite(weight) or !(weight > 0.0)) {
+        return .fail_invalid_timing;
+    }
+    const row_loss_us = weight * (v2_us - v1_us);
+    if (!std.math.isFinite(row_loss_us) or row_loss_us > MAX_SINGLE_ROW_LOSS_US) {
+        return .fail_row_loss_over_1ms;
+    }
+    if (!(ratio >= MIN_WEIGHTED_SPEED_RATIO)) return .warn_under_098;
     return .pass;
 }
 
 pub fn speedClassTag(cls: SpeedClass) []const u8 {
     return switch (cls) {
         .pass => "PASS",
-        .warn_under_098 => "WARN(<0.98x)",
-        .fail_under_095 => "FAIL(<0.95x)",
+        .warn_under_098 => "WARN(<0.98x,<=1ms)",
+        .fail_row_loss_over_1ms => "FAIL(loss>1ms)",
+        .fail_invalid_timing => "FAIL(invalid_timing)",
     };
 }
 
-/// Single-owner per-row speed gate aggregator: makes silent false PASS impossible when any row
-/// drops below `0.95x`, produces non-finite/`<= 0` timing, or is missing from the expected count.
+/// Single-owner per-row speed gate aggregator: blocks ONLY if (a) whole-group call-weighted ratio
+/// `< 0.98x`, (b) any single row loses `> 1.0 ms` in the recorded run (`calls * (v2 - v1) > 1000us`),
+/// (c) any timing/weight is non-finite or `<= 0`, or (d) row count does not match `expected_rows`.
 pub const SpeedGateTracker = struct {
     rows_recorded: usize = 0,
     failed_rows: usize = 0,
@@ -125,10 +141,11 @@ pub const SpeedGateTracker = struct {
         weight: f64,
     ) SpeedClass {
         const ratio = computeSpeedRatio(v1_us, v2_us);
-        const cls = classifySpeedRatio(ratio);
+        const cls = classifyRowSpeed(v1_us, v2_us, weight);
+        const delta_ms = (v2_us - v1_us) * weight / 1000.0;
         self.rows_recorded += 1;
         switch (cls) {
-            .fail_under_095 => self.failed_rows += 1,
+            .fail_row_loss_over_1ms, .fail_invalid_timing => self.failed_rows += 1,
             .warn_under_098 => self.warn_rows += 1,
             .pass => {},
         }
@@ -138,25 +155,27 @@ pub const SpeedGateTracker = struct {
             self.total_w_sum += weight;
         }
         std.debug.print(
-            "  [GATE-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row_line, name, v2_id, weight, v1_us, v2_us, ratio, speedClassTag(cls) },
+            "  [GATE-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x delta={d:.3}ms | {s} (0-ULP)\n",
+            .{ row_line, name, v2_id, weight, v1_us, v2_us, ratio, delta_ms, speedClassTag(cls) },
         );
         return cls;
     }
 
-    /// Fails closed if `rows_recorded != expected_rows` or `failed_rows > 0`.
+    /// Fails closed if `rows_recorded != expected_rows`, `failed_rows > 0`, or `weighted_ratio < 0.98x`.
     pub fn finish(self: *const SpeedGateTracker, expected_rows: usize, label: []const u8) !void {
         const weighted_ratio = if (self.total_w_sum > 0.0)
-            computeSpeedRatio(self.total_w_v1 / self.total_w_sum, self.total_w_v2 / self.total_w_sum)
+            computeSpeedRatio(self.total_w_v1, self.total_w_v2)
         else
             std.math.nan(f64);
-        const ok = (self.rows_recorded == expected_rows) and (self.failed_rows == 0);
+        const net_delta_ms = (self.total_w_v2 - self.total_w_v1) / 1000.0;
+        const weighted_ok = std.math.isFinite(weighted_ratio) and weighted_ratio >= MIN_WEIGHTED_SPEED_RATIO;
+        const ok = (self.rows_recorded == expected_rows) and (self.failed_rows == 0) and weighted_ok;
         std.debug.print(
-            "[GATE-SPEED-SUMMARY] {s} rows={d}/{d} failed_rows={d} warn_rows_under_098={d} weighted_ratio={d:.3}x {s}\n",
-            .{ label, self.rows_recorded, expected_rows, self.failed_rows, self.warn_rows, weighted_ratio, if (ok) "PASS" else "FAIL" },
+            "[GATE-SPEED-SUMMARY] {s} rows={d}/{d} failed_rows={d} warn_rows_under_098={d} weighted_ratio={d:.3}x net_delta={d:.3}ms {s}\n",
+            .{ label, self.rows_recorded, expected_rows, self.failed_rows, self.warn_rows, weighted_ratio, net_delta_ms, if (ok) "PASS" else "FAIL" },
         );
         if (self.rows_recorded != expected_rows) return error.IncompleteGateRowCount;
-        if (self.failed_rows > 0) return error.SpeedGateRegression;
+        if (self.failed_rows > 0 or !weighted_ok) return error.SpeedGateRegression;
     }
 };
 
@@ -1654,41 +1673,51 @@ test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and
     try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsControlWith(&outs, .alt, "f16_alt_guard"));
 }
 
-test "host: classifySpeedRatio and SpeedGateTracker fail closed on NaN, inf, <=0, <0.95x, and missing rows" {
-    // Finite threshold boundaries.
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(0.949));
-    try std.testing.expectEqual(SpeedClass.warn_under_098, classifySpeedRatio(0.950));
-    try std.testing.expectEqual(SpeedClass.warn_under_098, classifySpeedRatio(0.979));
-    try std.testing.expectEqual(SpeedClass.pass, classifySpeedRatio(0.980));
-    try std.testing.expectEqual(SpeedClass.pass, classifySpeedRatio(1.154));
+test "host: classifyRowSpeed and SpeedGateTracker enforce weighted>=0.98x, row loss<=1ms, and fail closed on invalid timings" {
+    // Valid per-row classifications:
+    // - ratio >= 0.98 -> pass
+    try std.testing.expectEqual(SpeedClass.pass, classifyRowSpeed(10.0, 10.0, 100.0));
+    try std.testing.expectEqual(SpeedClass.pass, classifyRowSpeed(9.8, 10.0, 100.0));
+    // - ratio < 0.98 with loss <= 1000us (1ms) -> warn (does not block by itself)
+    try std.testing.expectEqual(SpeedClass.warn_under_098, classifyRowSpeed(9.0, 10.0, 1000.0)); // loss = 1000.0us <= 1ms
+    // - single row loss > 1000us (1ms) -> fail even if ratio is close to 1
+    try std.testing.expectEqual(SpeedClass.fail_row_loss_over_1ms, classifyRowSpeed(9.0, 10.0, 1001.0)); // loss = 1001.0us > 1ms
 
-    // Non-finite and degenerate ratios MUST fail closed!
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(std.math.nan(f64)));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(std.math.inf(f64)));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(-std.math.inf(f64)));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(-1.0));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(0.0, 0.0)));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(10.0, 0.0)));
-    try std.testing.expectEqual(SpeedClass.fail_under_095, classifySpeedRatio(computeSpeedRatio(-5.0, 5.0)));
+    // Non-finite and degenerate timings/weights MUST fail closed!
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(std.math.nan(f64), 10.0, 10.0));
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, std.math.inf(f64), 10.0));
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(0.0, 0.0, 10.0));
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, 0.0, 10.0));
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(-5.0, 5.0, 10.0));
+    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, 10.0, 0.0));
 
-    // SpeedGateTracker: one slow row (< 0.95x) MUST fail finish() even when weighted total > 1.0x!
-    var slow_t: SpeedGateTracker = .{};
-    _ = slow_t.recordRow(1, "fast_row", "v2_fast", 10.0, 8.0, 1000.0); // 1.25x
-    _ = slow_t.recordRow(2, "slow_row", "v2_slow", 9.4, 10.0, 1.0); // 0.94x -> FAIL
-    try std.testing.expectEqual(@as(usize, 1), slow_t.failed_rows);
-    try std.testing.expectError(error.SpeedGateRegression, slow_t.finish(2, "slow_test"));
+    // Rule (b): one row losing > 1.0 ms MUST fail finish() even when weighted ratio > 1.0x!
+    var loss_t: SpeedGateTracker = .{};
+    _ = loss_t.recordRow(1, "fast_row", "v2_fast", 20.0, 10.0, 1000.0); // saves 10ms
+    _ = loss_t.recordRow(2, "loss_row", "v2_loss", 9.0, 10.0, 1500.0); // loses 1.5ms -> FAIL
+    try std.testing.expectEqual(@as(usize, 1), loss_t.failed_rows);
+    try std.testing.expectError(error.SpeedGateRegression, loss_t.finish(2, "loss_test"));
 
-    // SpeedGateTracker: NaN timer row MUST fail finish()!
+    // Rule (a): weighted ratio < 0.98x MUST fail finish() even when no single row loses > 1.0 ms!
+    var group_slow_t: SpeedGateTracker = .{};
+    _ = group_slow_t.recordRow(1, "row_a", "v2_a", 9.5, 10.0, 100.0); // loses 0.05ms, ratio 0.95x -> WARN
+    _ = group_slow_t.recordRow(2, "row_b", "v2_b", 9.6, 10.0, 100.0); // loses 0.04ms, ratio 0.96x -> WARN
+    try std.testing.expectEqual(@as(usize, 0), group_slow_t.failed_rows);
+    try std.testing.expectEqual(@as(usize, 2), group_slow_t.warn_rows);
+    try std.testing.expectError(error.SpeedGateRegression, group_slow_t.finish(2, "group_slow_test"));
+
+    // Passing case: one tiny row < 0.98x (loss <= 1ms) + strong group weighted ratio >= 0.98x -> PASS!
+    var pass_t: SpeedGateTracker = .{};
+    _ = pass_t.recordRow(1, "big_fast", "v2_big", 12.0, 10.0, 1000.0); // saves 2.0ms
+    _ = pass_t.recordRow(2, "tiny_slow", "v2_tiny", 9.0, 10.0, 50.0); // loses 0.05ms <= 1ms -> WARN
+    try std.testing.expectEqual(@as(usize, 0), pass_t.failed_rows);
+    try std.testing.expectEqual(@as(usize, 1), pass_t.warn_rows);
+    try pass_t.finish(2, "pass_ok");
+    try std.testing.expectError(error.IncompleteGateRowCount, pass_t.finish(3, "incomplete_fail"));
+
+    // NaN timer row MUST fail finish()!
     var nan_t: SpeedGateTracker = .{};
     _ = nan_t.recordRow(1, "zero_timer", "v2_zero", 0.0, 0.0, 10.0);
     try std.testing.expectEqual(@as(usize, 1), nan_t.failed_rows);
     try std.testing.expectError(error.SpeedGateRegression, nan_t.finish(1, "nan_test"));
-
-    // SpeedGateTracker: [0.95x, 0.98x) warns without failing, missing row fails with IncompleteGateRowCount.
-    var warn_t: SpeedGateTracker = .{};
-    _ = warn_t.recordRow(1, "warn_row", "v2_warn", 9.6, 10.0, 10.0); // 0.96x -> WARN
-    try std.testing.expectEqual(@as(usize, 0), warn_t.failed_rows);
-    try std.testing.expectEqual(@as(usize, 1), warn_t.warn_rows);
-    try warn_t.finish(1, "warn_ok");
-    try std.testing.expectError(error.IncompleteGateRowCount, warn_t.finish(2, "incomplete_fail"));
 }

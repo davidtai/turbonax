@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `tnx_hint8_rot_bf16`
-//! (`Hint8RotCore`, graphs `quant_hint8_rot_{bf16,f16,f32}`).
+//! (`Hint8RotCore`, compile-time `K=2048`, graphs `quant_hint8_rot_{bf16,f16,f32}`).
 //!
 //! Covers recorded served rows L5 (OT=bfloat16, 45,625 calls), L90 (OT=float16, 908 calls),
 //! and L194 (OT=float32, 80 calls).
@@ -22,8 +22,30 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = graphs.ROT_TG_THREADS; // 128
 pub const FWHT_BLOCK: u32 = graphs.FWHT_BLOCK; // 256
 
+/// Single-owner served domain for `Hint8RotCore` (used by both `validateHint8RotDims` and the gate).
+pub const Domain = struct {
+    pub const min_m: u32 = 1;
+    /// Exact `op_contract.index_limit / 2048` row cap (`2,097,151` rows -> `M * 2048 <= maxInt(u32)`).
+    pub const max_m: u32 = std.math.maxInt(u32) / 2048;
+    /// Compile-time `K` values served by `quant_hint8_rot_{bf16,f16,f32}` (L5, L90, L194).
+    pub const allowed_ks = [_]u32{2048};
+    pub const x_align_bytes: usize = 16;
+    pub const out_align_bytes: usize = 16;
+
+    pub fn acceptsK(k: u32) bool {
+        inline for (allowed_ks) |ak| {
+            if (k == ak) return true;
+        }
+        return false;
+    }
+
+    pub fn accepts(m: u32, k: u32) bool {
+        return m >= min_m and m <= max_m and acceptsK(k);
+    }
+};
+
 pub const Hint8RotSpec = struct {
-    /// Input activations `[M, K]`, BF16, row-contiguous, 16-byte aligned (`K >= 256, K % 256 == 0`).
+    /// Input activations `[M, K]`, BF16, row-contiguous, 16-byte aligned (`Domain.accepts(M, K)`).
     x: qs.Tensor,
     /// Rotated output `[M, K]`, BF16 / F16 / F32, row-contiguous, 16-byte aligned, non-aliasing.
     x_rot: qs.Tensor,
@@ -46,10 +68,10 @@ fn validateHint8RotDims(
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (k < FWHT_BLOCK or (k % FWHT_BLOCK) != 0) return error.InvalidShape;
+    if (!Domain.accepts(m, k)) return error.InvalidShape;
     if (xrf.shape[0] != xf.shape[0] or xrf.shape[1] != xf.shape[1]) return error.InvalidShape;
-    if ((xf.byte_offset & 15) != 0) return error.InvalidShape;
-    if ((xrf.byte_offset & 15) != 0) return error.InvalidShape;
+    if ((xf.byte_offset & (Domain.x_align_bytes - 1)) != 0) return error.InvalidShape;
+    if ((xrf.byte_offset & (Domain.out_align_bytes - 1)) != 0) return error.InvalidShape;
 
     const elems = try op_contract.checkedMulU64(m, k);
     return .{
@@ -105,7 +127,7 @@ fn dispatchHint8RotGraph(
     const nb = dims.k_dim / FWHT_BLOCK;
     const grid: [3]u32 = .{ common.ceilDiv(nb, graphs.ROT_NSG), dims.m_rows, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-    const p: graphs.QuantParams = .{ .m_rows = dims.m_rows, .k_dim = dims.k_dim };
+    const p: graphs.QuantParams = .{ .m_rows = dims.m_rows };
 
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
@@ -175,45 +197,58 @@ pub fn encodeHint8Rot(
     };
 }
 
-test "quant/hint8_rot: contract accepts bf16/f16/f32 outputs and refuses bad shapes/alignment/aliasing" {
+test "quant/hint8_rot: single-owner Domain min/max/one-past, served K, alignment, and aliasing" {
+    const k_ok: usize = Domain.allowed_ks[0];
     inline for ([_]op_contract.DType{ .bfloat16, .float16, .float32 }) |dt| {
-        const ok: op_contract.Facts(Hint8RotArg) = .init(.{
-            .x = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
-            .x_rot = common.makeFakeFacts(&.{ 4, 2048 }, dt, 2),
-        });
-        const v = try op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &ok, {});
-        try std.testing.expectEqual(@as(u32, 4), v.dims.m_rows);
-        try std.testing.expectEqual(@as(u32, 2048), v.dims.k_dim);
-        try std.testing.expectEqual(dt, v.dims.out_dtype);
+        // min_m and max_m accepted
+        inline for ([_]usize{ Domain.min_m, Domain.max_m }) |m_val| {
+            const ok: op_contract.Facts(Hint8RotArg) = .init(.{
+                .x = common.makeFakeFacts(&.{ m_val, k_ok }, .bfloat16, 1),
+                .x_rot = common.makeFakeFacts(&.{ m_val, k_ok }, dt, 2),
+            });
+            const v = try op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &ok, {});
+            try std.testing.expectEqual(@as(u32, @intCast(m_val)), v.dims.m_rows);
+            try std.testing.expectEqual(@as(u32, @intCast(k_ok)), v.dims.k_dim);
+            try std.testing.expectEqual(dt, v.dims.out_dtype);
+        }
     }
 
-    // Refuse K not multiple of 256
-    const bad_k: op_contract.Facts(Hint8RotArg) = .init(.{
-        .x = common.makeFakeFacts(&.{ 4, 384 }, .bfloat16, 1),
-        .x_rot = common.makeFakeFacts(&.{ 4, 384 }, .bfloat16, 2),
+    // One past max_m refused
+    const over_m: op_contract.Facts(Hint8RotArg) = .init(.{
+        .x = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 1),
+        .x_rot = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 2),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &bad_k, {}));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &over_m, {}));
+
+    // Unserved K refused (even if multiple of 256)
+    for ([_]usize{ 256, 384, 1024, 4096, 65792 }) |bad_k_val| {
+        const bad_k: op_contract.Facts(Hint8RotArg) = .init(.{
+            .x = common.makeFakeFacts(&.{ Domain.min_m, bad_k_val }, .bfloat16, 1),
+            .x_rot = common.makeFakeFacts(&.{ Domain.min_m, bad_k_val }, .bfloat16, 2),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &bad_k, {}));
+    }
 
     // Refuse aliasing x and x_rot
     const alias: op_contract.Facts(Hint8RotArg) = .init(.{
-        .x = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 7),
-        .x_rot = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 7),
+        .x = common.makeFakeFacts(&.{ 4, k_ok }, .bfloat16, 7),
+        .x_rot = common.makeFakeFacts(&.{ 4, k_ok }, .bfloat16, 7),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &alias, {}));
 
     // Refuse unaligned byte_offset
-    var unaligned_x = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1);
+    var unaligned_x = common.makeFakeFacts(&.{ 4, k_ok }, .bfloat16, 1);
     unaligned_x.byte_offset = 2;
     const bad_align: op_contract.Facts(Hint8RotArg) = .init(.{
         .x = unaligned_x,
-        .x_rot = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
+        .x_rot = common.makeFakeFacts(&.{ 4, k_ok }, .bfloat16, 2),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &bad_align, {}));
 
     // Refuse unsupported output dtype (int8)
     const bad_dt: op_contract.Facts(Hint8RotArg) = .init(.{
-        .x = common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
-        .x_rot = common.makeFakeFacts(&.{ 4, 2048 }, .int8, 2),
+        .x = common.makeFakeFacts(&.{ 4, k_ok }, .bfloat16, 1),
+        .x_rot = common.makeFakeFacts(&.{ 4, k_ok }, .int8, 2),
     });
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &bad_dt, {}));
 }

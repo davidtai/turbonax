@@ -6658,7 +6658,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 10240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 40, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "quant_b256_bf16",
+        .v2_graph = "quant_b256_k2048_bf16",
     },
     .{
         .record_line = 128,
@@ -32123,7 +32123,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1024 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "quant_b256_bf16",
+        .v2_graph = "quant_b256_k1024_bf16",
     },
     .{
         .record_line = 783,
