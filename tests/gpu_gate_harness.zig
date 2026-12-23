@@ -225,7 +225,7 @@ pub const GuardedTensor = struct {
 
     pub fn resetSentinelWith(self: GuardedTensor, kind: SentinelKind) !void {
         switch (self.dtype) {
-            .bfloat16 => @memset(self.raw.hostSlice(u16).?, if (!self.is_v2) SENTINEL_BF16_V1 else if (kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
+            .bfloat16, .float16 => @memset(self.raw.hostSlice(u16).?, if (!self.is_v2) SENTINEL_BF16_V1 else if (kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
             .uint32 => @memset(self.raw.hostSlice(u32).?, if (!self.is_v2) SENTINEL_U32_V1 else if (kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2),
             .int32 => @memset(self.raw.hostSlice(i32).?, if (!self.is_v2) SENTINEL_I32_V1 else if (kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2),
             .float32 => @memset(self.raw.hostSlice(u32).?, if (!self.is_v2) SENTINEL_F32_BITS_V1 else if (kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2),
@@ -271,7 +271,7 @@ fn checkGuardTailSlice(comptime T: type, full_raw: []const T, logical_elems: usi
 
 fn assertGuardTailUntouchedWith(gt: GuardedTensor, v2_kind: SentinelKind) !void {
     switch (gt.dtype) {
-        .bfloat16 => try checkGuardTailSlice(u16, gt.raw.hostSlice(u16).?, gt.elems, if (!gt.is_v2) SENTINEL_BF16_V1 else if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
+        .bfloat16, .float16 => try checkGuardTailSlice(u16, gt.raw.hostSlice(u16).?, gt.elems, if (!gt.is_v2) SENTINEL_BF16_V1 else if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),
         .uint32 => try checkGuardTailSlice(u32, gt.raw.hostSlice(u32).?, gt.elems, if (!gt.is_v2) SENTINEL_U32_V1 else if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2),
         .int32 => try checkGuardTailSlice(i32, gt.raw.hostSlice(i32).?, gt.elems, if (!gt.is_v2) SENTINEL_I32_V1 else if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2),
         .float32 => try checkGuardTailSlice(u32, gt.raw.hostSlice(u32).?, gt.elems, if (!gt.is_v2) SENTINEL_F32_BITS_V1 else if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2),
@@ -370,7 +370,7 @@ fn assertPrefixAndUnwrittenSentinelsWith(
     if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
     if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
     return switch (v1.dtype) {
-        .bfloat16 => compareSlicesPrefixAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_elems, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .bfloat16, .float16 => compareSlicesPrefixAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_elems, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
         .uint32 => compareSlicesPrefixAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
         .int32 => compareSlicesPrefixAndUnwritten(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_elems, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
         .float32 => compareSlicesPrefixAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_elems, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
@@ -390,7 +390,7 @@ fn assertMaskedAndUnwrittenSentinelsWith(
     if (v1.elems != v2.elems or v1.dtype != v2.dtype) return error.GuardedShapeMismatch;
     if (v1.is_v2 or !v2.is_v2) return error.GuardedArmMismatch;
     return switch (v1.dtype) {
-        .bfloat16 => compareSlicesMaskedAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_mask, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
+        .bfloat16, .float16 => compareSlicesMaskedAndUnwritten(u16, v1.raw.hostSlice(u16).?, v2.raw.hostSlice(u16).?, v1.elems, written_mask, SENTINEL_BF16_V1, if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2, label),
         .uint32 => compareSlicesMaskedAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_U32_V1, if (v2_kind == .alt) SENTINEL_U32_V2_ALT else SENTINEL_U32_V2, label),
         .int32 => compareSlicesMaskedAndUnwritten(i32, v1.raw.hostSlice(i32).?, v2.raw.hostSlice(i32).?, v1.elems, written_mask, SENTINEL_I32_V1, if (v2_kind == .alt) SENTINEL_I32_V2_ALT else SENTINEL_I32_V2, label),
         .float32 => compareSlicesMaskedAndUnwritten(u32, v1.raw.hostSlice(u32).?, v2.raw.hostSlice(u32).?, v1.elems, written_mask, SENTINEL_F32_BITS_V1, if (v2_kind == .alt) SENTINEL_F32_BITS_V2_ALT else SENTINEL_F32_BITS_V2, label),
@@ -515,7 +515,7 @@ fn countStrictNonSentinelKills(v1_out: GuardedTensor, mut_out: GuardedTensor) !S
     if (v1_out.elems != mut_out.elems or v1_out.dtype != mut_out.dtype) return error.GuardedShapeMismatch;
     if (v1_out.is_v2 or !mut_out.is_v2) return error.GuardedArmMismatch;
     return switch (v1_out.dtype) {
-        .bfloat16 => countStrictKillsSlice(u16, v1_out.raw.hostSlice(u16).?, mut_out.raw.hostSlice(u16).?, v1_out.elems, SENTINEL_BF16_V1, SENTINEL_BF16_V2),
+        .bfloat16, .float16 => countStrictKillsSlice(u16, v1_out.raw.hostSlice(u16).?, mut_out.raw.hostSlice(u16).?, v1_out.elems, SENTINEL_BF16_V1, SENTINEL_BF16_V2),
         .uint32 => countStrictKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_U32_V1, SENTINEL_U32_V2),
         .int32 => countStrictKillsSlice(i32, v1_out.raw.hostSlice(i32).?, mut_out.raw.hostSlice(i32).?, v1_out.elems, SENTINEL_I32_V1, SENTINEL_I32_V2),
         .float32 => countStrictKillsSlice(u32, v1_out.raw.hostSlice(u32).?, mut_out.raw.hostSlice(u32).?, v1_out.elems, SENTINEL_F32_BITS_V1, SENTINEL_F32_BITS_V2),
@@ -1617,6 +1617,41 @@ test "host: strict buffer auditors refuse missing branches and generators reach 
         }
         try ind_tracker.assertAllReached("route_inds_all");
     }
+}
+
+fn makeHostGuardedU16(buf: []u16, logical_elems: usize, dtype: qs.DType, is_v2: bool) GuardedTensor {
+    const raw = qs.Tensor.initContiguous(null, 0, @ptrCast(buf.ptr), &.{@intCast(buf.len)}, dtype) catch unreachable;
+    const view = qs.Tensor.initContiguous(null, 0, @ptrCast(buf.ptr), &.{@intCast(logical_elems)}, dtype) catch unreachable;
+    return .{
+        .raw = raw,
+        .view = view,
+        .elems = logical_elems,
+        .dtype = dtype,
+        .is_v2 = is_v2,
+    };
+}
+
+test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and mutant kills" {
+    var v1_f16 = [_]u16{ 0x3C00, 0x4000, 0xBC00, 0x0000, SENTINEL_BF16_V1, SENTINEL_BF16_V1 };
+    var v2_f16 = [_]u16{ 0x3C00, 0x4000, 0xBC00, 0x0000, SENTINEL_BF16_V2, SENTINEL_BF16_V2 };
+    const g1 = makeHostGuardedU16(&v1_f16, 4, .float16, false);
+    const g2 = makeHostGuardedU16(&v2_f16, 4, .float16, true);
+    const outs = [_]OutputPair{.{ .name = "x_rot_f16", .v1 = g1, .v2 = g2 }};
+
+    try verifyAllOutputsExact(&outs, "f16_ok");
+    v2_f16[1] = 0x4001; // 1-ULP mismatch
+    try std.testing.expectError(error.PositiveControlMismatch, verifyAllOutputsExact(&outs, "f16_mismatch"));
+    const patch: MutantPatch = .{ .name = "f16_mut", .site_class = .rounding, .needle = "a", .replacement = "b" };
+    _ = try evaluateMutantOutputs(&outs, .{
+        .patch = patch,
+        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+        .min_total_kills = 1,
+    });
+    v2_f16[1] = 0x4000;
+    v2_f16[5] = 0x1234; // guard tail corruption
+    try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsExact(&outs, "f16_guard"));
+    v2_f16[5] = SENTINEL_BF16_V2;
+    try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsControlWith(&outs, .alt, "f16_alt_guard"));
 }
 
 test "host: classifySpeedRatio and SpeedGateTracker fail closed on NaN, inf, <=0, <0.95x, and missing rows" {

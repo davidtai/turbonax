@@ -35,7 +35,7 @@ pub const HC_SUPPORTED_HIDDEN: u32 = 2048;
 pub const HC_SUPPORTED_N_DOWN: u32 = 256;
 pub const HC_SUPPORTED_EPS_BITS: u32 = 897988541;
 pub const GridKind = enum { th, tg };
-pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, qsa_prep_idx_q, qsa_kvstats_part, qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, builtin, other };
+pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, qsa_prep_idx_q, qsa_kvstats_part, qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, quant_rot, builtin, other };
 pub const MathMode = enum { mlx_safe, fast, precise };
 
 pub const RecordedShape = struct {
@@ -271,6 +271,25 @@ pub const HcUpMixPrefillFromHSpec = struct {
     up_vec4: u32,
     v1_source: []const u8,
     v1_defines: []const u8,
+pub const QuantRotKind = enum { hint8_rot, quant_b256_r1, quant_b256_fast, quant_smallm_b256, quant_moe_rot256_fast2 };
+
+};
+
+pub const QuantRotKind = enum {
+    hint8_rot,
+    quant_b256_r1,
+    quant_b256_fast,
+    quant_smallm_b256,
+    quant_moe_rot256_fast2,
+};
+
+pub const QuantRotSpec = struct {
+    kind: QuantRotKind,
+    out_dtype: []const u8,
+    k_tpl: u32,
+    v1_source: []const u8,
+    v1_defines: []const u8,
+    v1_needs_sign_lut: bool,
 };
 
 pub const DispatchRow = struct {
@@ -300,6 +319,7 @@ pub const DispatchRow = struct {
     hc_prefill_down: ?HcPrefillDownSpec,
     hc_silu_quant_rf_part: ?HcSiluQuantRfPartSpec,
     hc_up_mix_prefill_from_h: ?HcUpMixPrefillFromHSpec,
+    quant_rot: ?QuantRotSpec,
     shapes: []const RecordedShape,
     shape_count_remainder: u32,
     v2_graph: ?[]const u8,
@@ -346,6 +366,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11701, .short_cnt = 4057, .count = 15758, .n_dim = 4, .k_dim = 8192 },
             .{ .kind = .th, .grid = .{ 768, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 9283, .short_cnt = 781, .count = 10064, .n_dim = 3, .k_dim = 8192 },
@@ -371,7 +392,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "tnx_hint8_rot_bf16",
         .templates = "H_BLK=256,INVB=1031798784,OT=bfloat16",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -390,24 +411,32 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .hint8_rot,
+            .out_dtype = "bfloat16",
+            .k_tpl = 0,
+            .v1_source = "src/w8a8/hint8_gemv.metal",
+            .v1_defines = "#define HINT8_STEP 1\n",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 12200, .short_cnt = 4262, .count = 16462, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 6485, .short_cnt = 653, .count = 7138, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 4889, .short_cnt = 420, .count = 5309, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2212, .short_cnt = 2050, .count = 4262, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2921, .short_cnt = 734, .count = 3655, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1514, .short_cnt = 785, .count = 2299, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1787, .short_cnt = 410, .count = 2197, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 491, .short_cnt = 410, .count = 901, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 491, .short_cnt = 410, .count = 901, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 420, .short_cnt = 420, .count = 840, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 11, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 410, .short_cnt = 410, .count = 820, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 381, .short_cnt = 340, .count = 721, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 49, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 12200, .short_cnt = 4262, .count = 16462, .n_dim = 4, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 6485, .short_cnt = 653, .count = 7138, .n_dim = 5, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 4889, .short_cnt = 420, .count = 5309, .n_dim = 3, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2212, .short_cnt = 2050, .count = 4262, .n_dim = 12, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2921, .short_cnt = 734, .count = 3655, .n_dim = 6, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1514, .short_cnt = 785, .count = 2299, .n_dim = 8, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1787, .short_cnt = 410, .count = 2197, .n_dim = 7, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 491, .short_cnt = 410, .count = 901, .n_dim = 9, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 491, .short_cnt = 410, .count = 901, .n_dim = 10, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 420, .short_cnt = 420, .count = 840, .n_dim = 2, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 11, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 410, .short_cnt = 410, .count = 820, .n_dim = 11, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 381, .short_cnt = 340, .count = 721, .n_dim = 1, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 32, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 49, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 49, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_hint8_rot_bf16",
     },
     .{
         .record_line = 6,
@@ -443,6 +472,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 64, 4, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 4, .k_dim = 512 },
             .{ .kind = .th, .grid = .{ 64, 32, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 32, .k_dim = 512 },
@@ -509,6 +539,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 2048, .k_dim = 512 },
@@ -547,6 +578,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 256, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 12687, .short_cnt = 3432, .count = 16119, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 512, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 4070, .short_cnt = 700, .count = 4770, .n_dim = 0, .k_dim = 0 },
@@ -583,6 +615,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 32 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 512, 40 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 0, .k_dim = 0 },
@@ -624,6 +657,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 32 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 512, 40 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 0, .k_dim = 0 },
@@ -670,6 +704,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 32, .k_dim = 256 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 40, .k_dim = 256 },
@@ -719,6 +754,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 4, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 5, .k_dim = 2048 },
@@ -760,6 +796,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2770, .short_cnt = 320, .count = 3090, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1785, .short_cnt = 1115, .count = 2900, .n_dim = 0, .k_dim = 0 },
@@ -951,6 +988,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 2, 1 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 2495, .short_cnt = 805, .count = 3300, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 64, 2, 1 }, .tg = .{ 64, 2, 1 }, .p01_cnt = 1750, .short_cnt = 65, .count = 1815, .n_dim = 0, .k_dim = 0 },
@@ -1047,6 +1085,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 12002, .short_cnt = 4162, .count = 16164, .n_dim = 4, .k_dim = 2048 },
         },
@@ -1087,6 +1126,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 128, 32 }, .tg = .{ 32, 4, 1 }, .p01_cnt = 3810, .short_cnt = 1560, .count = 5370, .n_dim = 4, .k_dim = 4 },
             .{ .kind = .th, .grid = .{ 32, 128, 32 }, .tg = .{ 32, 4, 1 }, .p01_cnt = 2700, .short_cnt = 300, .count = 3000, .n_dim = 3, .k_dim = 3 },
@@ -1138,6 +1178,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6000, .short_cnt = 2080, .count = 8080, .n_dim = 4, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 5, .k_dim = 2048 },
@@ -1188,6 +1229,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3200, .short_cnt = 320, .count = 3520, .n_dim = 2048, .k_dim = 512 },
@@ -1226,6 +1268,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 2 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 4140, .short_cnt = 2960, .count = 7100, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 2, 2 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 2240, .short_cnt = 0, .count = 2240, .n_dim = 0, .k_dim = 0 },
@@ -1276,6 +1319,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 64, 1, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 4348, .short_cnt = 618, .count = 4966, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 80, 1, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 1975, .short_cnt = 290, .count = 2265, .n_dim = 0, .k_dim = 0 },
@@ -1326,6 +1370,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 2048, .k_dim = 4096 },
             .{ .kind = .th, .grid = .{ 196608, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3570, .short_cnt = 300, .count = 3870, .n_dim = 12288, .k_dim = 2048 },
@@ -1372,6 +1417,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 9522, .short_cnt = 802, .count = 10324, .n_dim = 3, .k_dim = 2048 },
         },
@@ -1405,6 +1451,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 8, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3851, .short_cnt = 159, .count = 4010, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2859, .short_cnt = 581, .count = 3440, .n_dim = 0, .k_dim = 0 },
@@ -1457,6 +1504,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 4 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2495, .short_cnt = 805, .count = 3300, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 2, 4 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1750, .short_cnt = 65, .count = 1815, .n_dim = 0, .k_dim = 0 },
@@ -1505,6 +1553,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1, 2048, 1 }, .tg = .{ 1, 256, 1 }, .p01_cnt = 2495, .short_cnt = 805, .count = 3300, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1, 4096, 1 }, .tg = .{ 1, 256, 1 }, .p01_cnt = 1750, .short_cnt = 65, .count = 1815, .n_dim = 0, .k_dim = 0 },
@@ -1567,6 +1616,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1080, .short_cnt = 1000, .count = 2080, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1080, .short_cnt = 1000, .count = 2080, .n_dim = 2048, .k_dim = 512 },
@@ -1605,6 +1655,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1800, .short_cnt = 40, .count = 1840, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 192, 1, 1 }, .tg = .{ 192, 1, 1 }, .p01_cnt = 1680, .short_cnt = 30, .count = 1710, .n_dim = 0, .k_dim = 0 },
@@ -1657,6 +1708,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8448, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 3, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 8448, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 1, .k_dim = 2048 },
@@ -1700,6 +1752,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 3, .k_dim = 256 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 1, .k_dim = 256 },
@@ -1735,6 +1788,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 64, 8, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 5920, .short_cnt = 1520, .count = 7440, .n_dim = 0, .k_dim = 0 },
         },
@@ -1782,6 +1836,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1440, .short_cnt = 360, .count = 1800, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1440, .short_cnt = 360, .count = 1800, .n_dim = 2048, .k_dim = 512 },
@@ -1830,6 +1885,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6402, .short_cnt = 642, .count = 7044, .n_dim = 5, .k_dim = 2048 },
         },
@@ -1863,6 +1919,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 4, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1501, .short_cnt = 521, .count = 2022, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 512, 3, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1192, .short_cnt = 102, .count = 1294, .n_dim = 0, .k_dim = 0 },
@@ -1908,6 +1965,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16, 1, 1 }, .tg = .{ 16, 1, 1 }, .p01_cnt = 2360, .short_cnt = 420, .count = 2780, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 16, 4, 1 }, .tg = .{ 16, 4, 1 }, .p01_cnt = 740, .short_cnt = 735, .count = 1475, .n_dim = 0, .k_dim = 0 },
@@ -1956,6 +2014,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 27 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 0, .k_dim = 0 },
         },
@@ -1989,6 +2048,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 0, .k_dim = 0 },
         },
@@ -2022,6 +2082,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 3481, .short_cnt = 1531, .count = 5012, .n_dim = 0, .k_dim = 0 },
         },
@@ -2055,6 +2116,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3481, .short_cnt = 131, .count = 3612, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 470, .short_cnt = 450, .count = 920, .n_dim = 0, .k_dim = 0 },
@@ -2091,6 +2153,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3481, .short_cnt = 131, .count = 3612, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 470, .short_cnt = 450, .count = 920, .n_dim = 0, .k_dim = 0 },
@@ -2141,6 +2204,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 760, .short_cnt = 400, .count = 1160, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 760, .short_cnt = 400, .count = 1160, .n_dim = 2048, .k_dim = 512 },
@@ -2190,6 +2254,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1080, .short_cnt = 1000, .count = 2080, .n_dim = 12, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 400, .count = 1160, .n_dim = 8, .k_dim = 2048 },
@@ -2227,6 +2292,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 133120, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1760, .short_cnt = 0, .count = 1760, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 131072, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 730, .short_cnt = 730, .count = 1460, .n_dim = 0, .k_dim = 0 },
@@ -2288,6 +2354,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 880, .short_cnt = 200, .count = 1080, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 880, .short_cnt = 200, .count = 1080, .n_dim = 2048, .k_dim = 512 },
@@ -2326,6 +2393,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2162, .short_cnt = 2002, .count = 4164, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 65536, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 80, .short_cnt = 80, .count = 160, .n_dim = 0, .k_dim = 0 },
@@ -2360,6 +2428,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 64, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 2495, .short_cnt = 805, .count = 3300, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 256, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 500, .short_cnt = 162, .count = 662, .n_dim = 0, .k_dim = 0 },
@@ -2394,6 +2463,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 128, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2382, .short_cnt = 442, .count = 2824, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 302, .short_cnt = 72, .count = 374, .n_dim = 0, .k_dim = 0 },
@@ -2449,6 +2519,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2360, .short_cnt = 420, .count = 2780, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 270, .short_cnt = 40, .count = 310, .n_dim = 0, .k_dim = 0 },
@@ -2514,6 +2585,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2882, .short_cnt = 722, .count = 3604, .n_dim = 6, .k_dim = 2048 },
         },
@@ -2547,6 +2619,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 16 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1094, .short_cnt = 4, .count = 1098, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 4, 16 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1013, .short_cnt = 3, .count = 1016, .n_dim = 0, .k_dim = 0 },
@@ -2587,6 +2660,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4800, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1091, .short_cnt = 1, .count = 1092, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 6400, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1001, .short_cnt = 1, .count = 1002, .n_dim = 0, .k_dim = 0 },
@@ -2645,6 +2719,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 3, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 3, .k_dim = 4537 },
             .{ .kind = .th, .grid = .{ 512, 3, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 3, .k_dim = 4454 },
@@ -2983,6 +3058,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 128, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2360, .short_cnt = 420, .count = 2780, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 128, 2, 1 }, .tg = .{ 128, 2, 1 }, .p01_cnt = 280, .short_cnt = 50, .count = 330, .n_dim = 0, .k_dim = 0 },
@@ -3031,6 +3107,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 6144, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 560, .short_cnt = 10, .count = 570, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 500, .short_cnt = 0, .count = 500, .n_dim = 0, .k_dim = 0 },
@@ -3084,6 +3161,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2360, .short_cnt = 420, .count = 2780, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 2, 1 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 280, .short_cnt = 50, .count = 330, .n_dim = 0, .k_dim = 0 },
@@ -3124,6 +3202,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 96, 1, 1 }, .tg = .{ 96, 1, 1 }, .p01_cnt = 560, .short_cnt = 10, .count = 570, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 128, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 455, .short_cnt = 14, .count = 469, .n_dim = 0, .k_dim = 0 },
@@ -3198,6 +3277,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 2048, .k_dim = 4096 },
             .{ .kind = .th, .grid = .{ 196608, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 570, .short_cnt = 540, .count = 1110, .n_dim = 12288, .k_dim = 2048 },
@@ -3244,6 +3324,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1522, .short_cnt = 1442, .count = 2964, .n_dim = 1, .k_dim = 2048 },
         },
@@ -3290,6 +3371,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 33792, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1483, .short_cnt = 1405, .count = 2888, .n_dim = 1, .k_dim = 8192 },
         },
@@ -3323,6 +3405,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 2581, .short_cnt = 301, .count = 2882, .n_dim = 0, .k_dim = 0 },
         },
@@ -3356,6 +3439,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 5376, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 501, .short_cnt = 521, .count = 1022, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 16128, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 251, .short_cnt = 251, .count = 502, .n_dim = 0, .k_dim = 0 },
@@ -3400,6 +3484,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 482, .short_cnt = 402, .count = 884, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 65536, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 482, .short_cnt = 402, .count = 884, .n_dim = 0, .k_dim = 0 },
@@ -3436,6 +3521,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 64, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1750, .short_cnt = 65, .count = 1815, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 256, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 420, .short_cnt = 63, .count = 483, .n_dim = 0, .k_dim = 0 },
@@ -3472,6 +3558,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 128, 128, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1742, .short_cnt = 67, .count = 1809, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 128, 64, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 235, .short_cnt = 225, .count = 460, .n_dim = 0, .k_dim = 0 },
@@ -3508,6 +3595,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 11008, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1786, .short_cnt = 26, .count = 1812, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 11264, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 150, .count = 300, .n_dim = 0, .k_dim = 0 },
@@ -3546,6 +3634,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 8, 20 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1741, .short_cnt = 66, .count = 1807, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 4, 20 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 235, .short_cnt = 225, .count = 460, .n_dim = 0, .k_dim = 0 },
@@ -3582,6 +3671,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 49152, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1741, .short_cnt = 66, .count = 1807, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 24576, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 235, .short_cnt = 225, .count = 460, .n_dim = 0, .k_dim = 0 },
@@ -3628,6 +3718,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1522, .short_cnt = 802, .count = 2324, .n_dim = 8, .k_dim = 2048 },
         },
@@ -3661,6 +3752,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 64, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1565, .short_cnt = 65, .count = 1630, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 256, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 363, .short_cnt = 83, .count = 446, .n_dim = 0, .k_dim = 0 },
@@ -3707,6 +3799,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1762, .short_cnt = 402, .count = 2164, .n_dim = 7, .k_dim = 2048 },
         },
@@ -3740,6 +3833,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1651, .short_cnt = 181, .count = 1832, .n_dim = 0, .k_dim = 0 },
         },
@@ -3787,6 +3881,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 240, .short_cnt = 200, .count = 440, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 240, .short_cnt = 200, .count = 440, .n_dim = 2048, .k_dim = 512 },
@@ -3839,6 +3934,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 240, .short_cnt = 200, .count = 440, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 240, .short_cnt = 200, .count = 440, .n_dim = 2048, .k_dim = 512 },
@@ -3877,6 +3973,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 4, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 500, .short_cnt = 500, .count = 1000, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 160, .short_cnt = 160, .count = 320, .n_dim = 0, .k_dim = 0 },
@@ -3913,6 +4010,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 11, 4, 16 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 300, .short_cnt = 300, .count = 600, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 12, 4, 16 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 200, .short_cnt = 200, .count = 400, .n_dim = 0, .k_dim = 0 },
@@ -3965,6 +4063,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 2048, .k_dim = 4096 },
             .{ .kind = .th, .grid = .{ 196608, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 300, .short_cnt = 300, .count = 600, .n_dim = 12288, .k_dim = 2048 },
@@ -4015,6 +4114,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 200, .short_cnt = 200, .count = 400, .n_dim = 1024, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 200, .short_cnt = 200, .count = 400, .n_dim = 2048, .k_dim = 512 },
@@ -4063,6 +4163,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 802, .short_cnt = 802, .count = 1604, .n_dim = 2, .k_dim = 2048 },
         },
@@ -4096,6 +4197,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 751, .short_cnt = 751, .count = 1502, .n_dim = 0, .k_dim = 0 },
         },
@@ -4129,6 +4231,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 9 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 0, .k_dim = 0 },
         },
@@ -4162,6 +4265,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 0, .k_dim = 0 },
         },
@@ -4195,6 +4299,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 129, .short_cnt = 19, .count = 148, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 48, .short_cnt = 58, .count = 106, .n_dim = 0, .k_dim = 0 },
@@ -4348,6 +4453,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 301, .short_cnt = 105, .count = 406, .n_dim = 4, .k_dim = 8192 },
             .{ .kind = .th, .grid = .{ 768, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 239, .short_cnt = 21, .count = 260, .n_dim = 3, .k_dim = 8192 },
@@ -4392,6 +4498,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1091, .short_cnt = 1, .count = 1092, .n_dim = 0, .k_dim = 0 },
         },
@@ -4425,6 +4532,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 252, .short_cnt = 55, .count = 307, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 3072, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 218, .short_cnt = 10, .count = 228, .n_dim = 0, .k_dim = 0 },
@@ -4473,6 +4581,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1021, .short_cnt = 31, .count = 1052, .n_dim = 0, .k_dim = 0 },
         },
@@ -4506,6 +4615,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1001, .short_cnt = 1, .count = 1002, .n_dim = 0, .k_dim = 0 },
         },
@@ -4539,6 +4649,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 991, .short_cnt = 1, .count = 992, .n_dim = 0, .k_dim = 0 },
         },
@@ -4572,6 +4683,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 751, .short_cnt = 211, .count = 962, .n_dim = 0, .k_dim = 0 },
         },
@@ -4605,6 +4717,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 73472, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 110, .short_cnt = 0, .count = 110, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 72960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 100, .short_cnt = 0, .count = 100, .n_dim = 0, .k_dim = 0 },
@@ -4636,7 +4749,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "tnx_hint8_rot_bf16",
         .templates = "H_BLK=256,INVB=1031798784,OT=float16",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -4655,21 +4768,29 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .hint8_rot,
+            .out_dtype = "float16",
+            .k_tpl = 0,
+            .v1_source = "src/w8a8/hint8_gemv.metal",
+            .v1_defines = "#define HINT8_STEP 1\n",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 369, .short_cnt = 17, .count = 386, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 160, .short_cnt = 49, .count = 209, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 104, .short_cnt = 6, .count = 110, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 79, .short_cnt = 7, .count = 86, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 35, .short_cnt = 8, .count = 43, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 17, .short_cnt = 8, .count = 25, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 13, .short_cnt = 10, .count = 23, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 12, .count = 22, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2, .short_cnt = 0, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 0, .count = 1, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 0, .count = 1, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 369, .short_cnt = 17, .count = 386, .n_dim = 7, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 160, .short_cnt = 49, .count = 209, .n_dim = 3, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 104, .short_cnt = 6, .count = 110, .n_dim = 4, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 79, .short_cnt = 7, .count = 86, .n_dim = 5, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 35, .short_cnt = 8, .count = 43, .n_dim = 6, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 17, .short_cnt = 8, .count = 25, .n_dim = 8, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 13, .short_cnt = 10, .count = 23, .n_dim = 1, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 12, .count = 22, .n_dim = 2, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2, .short_cnt = 0, .count = 2, .n_dim = 12, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 0, .count = 1, .n_dim = 9, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 0, .count = 1, .n_dim = 10, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_hint8_rot_f16",
     },
     .{
         .record_line = 91,
@@ -4704,6 +4825,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 420, .short_cnt = 420, .count = 840, .n_dim = 1, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 1280, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 8, .k_dim = 2048 },
@@ -4738,6 +4860,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 16, 1 }, .tg = .{ 32, 4, 2 }, .p01_cnt = 410, .short_cnt = 420, .count = 830, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 20, 16, 1 }, .tg = .{ 32, 4, 2 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -4772,6 +4895,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 420, .short_cnt = 420, .count = 840, .n_dim = 0, .k_dim = 0 },
         },
@@ -4805,6 +4929,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 751, .short_cnt = 61, .count = 812, .n_dim = 0, .k_dim = 0 },
         },
@@ -4838,6 +4963,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 18 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 0, .k_dim = 0 },
         },
@@ -4871,6 +4997,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 0, .k_dim = 0 },
         },
@@ -4904,6 +5031,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 166, .short_cnt = 86, .count = 252, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 166, .short_cnt = 86, .count = 252, .n_dim = 0, .k_dim = 0 },
@@ -4945,6 +5073,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 481, .short_cnt = 271, .count = 752, .n_dim = 0, .k_dim = 0 },
         },
@@ -4978,6 +5107,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 751, .short_cnt = 1, .count = 752, .n_dim = 0, .k_dim = 0 },
         },
@@ -5011,6 +5141,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 172, .short_cnt = 172, .count = 344, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 82, .short_cnt = 82, .count = 164, .n_dim = 0, .k_dim = 0 },
@@ -5057,6 +5188,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 72704, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 110, .short_cnt = 0, .count = 110, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 71680, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 100, .short_cnt = 0, .count = 100, .n_dim = 0, .k_dim = 0 },
@@ -5107,6 +5239,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 16, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 52, .count = 202, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 119, .short_cnt = 10, .count = 129, .n_dim = 0, .k_dim = 0 },
@@ -5155,6 +5288,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 52, .count = 202, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 119, .short_cnt = 10, .count = 129, .n_dim = 0, .k_dim = 0 },
@@ -5202,6 +5336,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16, 4, 1 }, .tg = .{ 16, 4, 1 }, .p01_cnt = 140, .short_cnt = 52, .count = 192, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 16, 3, 1 }, .tg = .{ 16, 3, 1 }, .p01_cnt = 122, .short_cnt = 12, .count = 134, .n_dim = 0, .k_dim = 0 },
@@ -5247,6 +5382,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 52, .count = 202, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 119, .short_cnt = 10, .count = 129, .n_dim = 0, .k_dim = 0 },
@@ -5304,6 +5440,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 52, .count = 202, .n_dim = 4, .k_dim = 8192 },
             .{ .kind = .th, .grid = .{ 768, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 119, .short_cnt = 10, .count = 129, .n_dim = 3, .k_dim = 8192 },
@@ -5347,6 +5484,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 301, .short_cnt = 301, .count = 602, .n_dim = 0, .k_dim = 0 },
         },
@@ -5380,6 +5518,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 451, .short_cnt = 151, .count = 602, .n_dim = 0, .k_dim = 0 },
         },
@@ -5413,6 +5552,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 75008, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 90, .short_cnt = 0, .count = 90, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 74240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 60, .short_cnt = 0, .count = 60, .n_dim = 0, .k_dim = 0 },
@@ -5461,6 +5601,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 346, .short_cnt = 120, .count = 466, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 2048, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 25, .short_cnt = 25, .count = 50, .n_dim = 0, .k_dim = 0 },
@@ -5497,6 +5638,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 84, 2, 1 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 100, .short_cnt = 100, .count = 200, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 126, 2, 1 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 100, .short_cnt = 100, .count = 200, .n_dim = 0, .k_dim = 0 },
@@ -5531,6 +5673,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 5, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 50, .short_cnt = 50, .count = 100, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 6, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 50, .short_cnt = 50, .count = 100, .n_dim = 0, .k_dim = 0 },
@@ -5567,6 +5710,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 72704, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 60, .short_cnt = 0, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 72192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 50, .short_cnt = 0, .count = 50, .n_dim = 0, .k_dim = 0 },
@@ -5616,6 +5760,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 331, .short_cnt = 61, .count = 392, .n_dim = 0, .k_dim = 0 },
         },
@@ -5649,6 +5794,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 350, .short_cnt = 15, .count = 365, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
@@ -5686,6 +5832,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 353, .short_cnt = 18, .count = 371, .n_dim = 0, .k_dim = 0 },
         },
@@ -5719,6 +5866,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 7, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 349, .short_cnt = 14, .count = 363, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 0, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -5755,6 +5903,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 311, .short_cnt = 1, .count = 312, .n_dim = 0, .k_dim = 0 },
         },
@@ -5788,6 +5937,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 151, .short_cnt = 151, .count = 302, .n_dim = 0, .k_dim = 0 },
         },
@@ -5821,6 +5971,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 151, .short_cnt = 151, .count = 302, .n_dim = 0, .k_dim = 0 },
         },
@@ -5854,6 +6005,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 151, .short_cnt = 151, .count = 302, .n_dim = 0, .k_dim = 0 },
         },
@@ -5887,6 +6039,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 }, .p01_cnt = 168, .short_cnt = 88, .count = 256, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 2, 1, 1 }, .tg = .{ 2, 1, 1 }, .p01_cnt = 7, .short_cnt = 7, .count = 14, .n_dim = 0, .k_dim = 0 },
@@ -5922,6 +6075,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1152, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 140, .short_cnt = 140, .count = 280, .n_dim = 0, .k_dim = 0 },
         },
@@ -5955,6 +6109,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 102, .short_cnt = 4, .count = 106, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 77, .short_cnt = 5, .count = 82, .n_dim = 0, .k_dim = 0 },
@@ -5995,6 +6150,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 151, .short_cnt = 121, .count = 272, .n_dim = 0, .k_dim = 0 },
         },
@@ -6028,6 +6184,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 245, .short_cnt = 18, .count = 263, .n_dim = 0, .k_dim = 0 },
         },
@@ -6042,7 +6199,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "turbonax_quant_bf16",
         .templates = "K=2048,H=256,B=256,INVB=1031798784",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -6061,16 +6218,24 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .quant_b256_r1,
+            .out_dtype = "int8",
+            .k_tpl = 2048,
+            .v1_source = "src/w8a8/w8a8_quant.metal",
+            .v1_defines = "",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 12544, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 81, .count = 81, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 7168, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 10240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 256, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 12544, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 81, .count = 81, .n_dim = 49, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 32, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 64, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 7168, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 28, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 10240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 40, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_b256_bf16",
     },
     .{
         .record_line = 128,
@@ -6080,7 +6245,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "turbonax_quant_fast_bf16",
         .templates = "K=2048,H=256,B=256,INVB=1031798784",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -6099,15 +6264,24 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .quant_b256_fast,
+            .out_dtype = "int8",
+            .k_tpl = 2048,
+            .v1_source = "src/w8a8/w8a8_quant.metal",
+            .v1_defines = "#define QUANT_FAST 1\n",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 81, .short_cnt = 81, .count = 162, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 567296, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 82, .short_cnt = 1, .count = 83, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 43008, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 2268672, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 81, .short_cnt = 81, .count = 162, .n_dim = 1279, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 567296, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 81, .short_cnt = 0, .count = 81, .n_dim = 17724, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 512, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 43008, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 1340, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 567296, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 17723, .k_dim = 2048 },
+            .{ .kind = .th, .grid = .{ 2268672, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 70892, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_b256_fast_bf16",
     },
     .{
         .record_line = 129,
@@ -6136,6 +6310,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 20480, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
@@ -6179,6 +6354,7 @@ pub const ROWS = [_]DispatchRow{
             .v1_defines = "#define HC_MODE 5\n#define HC_SUM_PARTIALS 1\n#define HC_WITH_INJ_PART 1\n#define PART_F16 1\n#define HC5_FAST 0\n",
         },
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 80, .short_cnt = 80, .count = 160, .n_dim = 1279, .k_dim = 4 },
             .{ .kind = .th, .grid = .{ 567168, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 80, .short_cnt = 0, .count = 80, .n_dim = 17724, .k_dim = 4 },
@@ -6231,6 +6407,7 @@ pub const ROWS = [_]DispatchRow{
             .v1_source = "src/qwen4/hc.metal",
             .v1_defines = "#define HC_MODE 6\n#define FROM_H 1\n",
         },
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 81920, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 80, .short_cnt = 80, .count = 160, .n_dim = 1279, .k_dim = 128 },
             .{ .kind = .th, .grid = .{ 1134592, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 80, .short_cnt = 0, .count = 80, .n_dim = 17724, .k_dim = 128 },
@@ -6266,6 +6443,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 10240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
@@ -6318,6 +6496,7 @@ pub const ROWS = [_]DispatchRow{
         },
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 78, .short_cnt = 78, .count = 156, .n_dim = 1279, .k_dim = 8192 },
             .{ .kind = .th, .grid = .{ 567296, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 78, .short_cnt = 0, .count = 78, .n_dim = 17724, .k_dim = 8192 },
@@ -6353,6 +6532,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 74752, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 72448, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 0, .k_dim = 0 },
@@ -6396,6 +6576,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 211, .short_cnt = 1, .count = 212, .n_dim = 0, .k_dim = 0 },
         },
@@ -6429,6 +6610,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16, 8192, 1 }, .tg = .{ 16, 16, 1 }, .p01_cnt = 84, .short_cnt = 84, .count = 168, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 128, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -6464,6 +6646,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 116, .short_cnt = 5, .count = 121, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11, .short_cnt = 11, .count = 22, .n_dim = 0, .k_dim = 0 },
@@ -6513,6 +6696,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 150, .short_cnt = 52, .count = 202, .n_dim = 4, .k_dim = 2048 },
         },
@@ -6546,6 +6730,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 80, .count = 120, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 131072, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
@@ -6580,6 +6765,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 31, .short_cnt = 71, .count = 102, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 131072, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
@@ -6615,6 +6801,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 171, .short_cnt = 1, .count = 172, .n_dim = 0, .k_dim = 0 },
         },
@@ -6648,6 +6835,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 84, .short_cnt = 84, .count = 168, .n_dim = 0, .k_dim = 0 },
         },
@@ -6681,6 +6869,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4, 8192, 1 }, .tg = .{ 4, 64, 1 }, .p01_cnt = 80, .short_cnt = 80, .count = 160, .n_dim = 0, .k_dim = 0 },
         },
@@ -6714,6 +6903,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16896, 16, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 78, .short_cnt = 78, .count = 156, .n_dim = 0, .k_dim = 0 },
         },
@@ -6747,6 +6937,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 4, 16, 1 }, .tg = .{ 1024, 1, 1 }, .p01_cnt = 20, .short_cnt = 30, .count = 50, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 8, 16, 1 }, .tg = .{ 1024, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -6784,6 +6975,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 2, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 80, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
@@ -6819,6 +7011,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 98304, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
@@ -6854,6 +7047,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 73216, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 73984, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -6876,7 +7070,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint8_moe_rot_quant256_fast2",
         .templates = "IN_T=bfloat16,INTER=512",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -6895,18 +7089,26 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .quant_moe_rot256_fast2,
+            .out_dtype = "int8",
+            .k_tpl = 512,
+            .v1_source = "src/w8a8/hint8_moe_fused.metal",
+            .v1_defines = "#define FUSED_MOE_MODE 26\n#define RQ_FAST 2\n",
+            .v1_needs_sign_lut = true,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 40960, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 567296, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 1024, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 1280, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 2048, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
-            .{ .kind = .th, .grid = .{ 16384, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 40960, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 10232, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 567296, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 141792, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 64, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 1024, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 224, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 1280, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 320, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 2048, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 512, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 2048, .k_dim = 512 },
+            .{ .kind = .th, .grid = .{ 16384, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 4096, .k_dim = 512 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_moe_rot256_fast2_bf16",
     },
     .{
         .record_line = 150,
@@ -6935,6 +7137,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 133, .short_cnt = 3, .count = 136, .n_dim = 0, .k_dim = 0 },
         },
@@ -6968,6 +7171,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 72192, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 60, .short_cnt = 0, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 72448, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -7017,6 +7221,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 119, .short_cnt = 10, .count = 129, .n_dim = 3, .k_dim = 2048 },
         },
@@ -7050,6 +7255,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 49, .short_cnt = 47, .count = 96, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 9, .short_cnt = 7, .count = 16, .n_dim = 0, .k_dim = 0 },
@@ -7085,6 +7291,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 262144, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 83, .short_cnt = 43, .count = 126, .n_dim = 0, .k_dim = 0 },
         },
@@ -7118,6 +7325,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 111, .short_cnt = 2, .count = 113, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4, .short_cnt = 3, .count = 7, .n_dim = 0, .k_dim = 0 },
@@ -7153,6 +7361,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2, 1, 1 }, .tg = .{ 2, 1, 1 }, .p01_cnt = 29, .short_cnt = 29, .count = 58, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 3, 1, 1 }, .tg = .{ 3, 1, 1 }, .p01_cnt = 25, .short_cnt = 25, .count = 50, .n_dim = 0, .k_dim = 0 },
@@ -7189,6 +7398,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 106496, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 632832, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -7224,6 +7434,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1279, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 17724, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -7259,6 +7470,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 81, .short_cnt = 41, .count = 122, .n_dim = 0, .k_dim = 0 },
         },
@@ -7292,6 +7504,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 81, .short_cnt = 41, .count = 122, .n_dim = 0, .k_dim = 0 },
         },
@@ -7325,6 +7538,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 81, .short_cnt = 41, .count = 122, .n_dim = 0, .k_dim = 0 },
         },
@@ -7358,6 +7572,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 64, 4, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 34, .short_cnt = 1, .count = 35, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 64, 3, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 33, .short_cnt = 0, .count = 33, .n_dim = 0, .k_dim = 0 },
@@ -7399,6 +7614,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 34, .short_cnt = 1, .count = 35, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 24576, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 33, .short_cnt = 0, .count = 33, .n_dim = 0, .k_dim = 0 },
@@ -7445,6 +7661,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 256, .k_dim = 256 },
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 392, .k_dim = 256 },
@@ -7479,6 +7696,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 68, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 2048, 104, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -7513,6 +7731,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 68, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 104, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 0, .k_dim = 0 },
@@ -7547,6 +7766,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 256 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 40, .short_cnt = 80, .count = 120, .n_dim = 0, .k_dim = 0 },
         },
@@ -7580,6 +7800,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 256 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 40, .short_cnt = 80, .count = 120, .n_dim = 0, .k_dim = 0 },
         },
@@ -7624,6 +7845,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 32, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 256, 49, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 49, .k_dim = 2048 },
@@ -7665,6 +7887,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 64, 256, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 256, .k_dim = 512 },
             .{ .kind = .th, .grid = .{ 64, 392, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 0, .short_cnt = 40, .count = 40, .n_dim = 392, .k_dim = 512 },
@@ -7699,6 +7922,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 60, .short_cnt = 60, .count = 120, .n_dim = 0, .k_dim = 0 },
         },
@@ -7732,6 +7956,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 248320, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 45, .short_cnt = 45, .count = 90, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 248320, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -7768,6 +7993,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 110, .short_cnt = 1, .count = 111, .n_dim = 0, .k_dim = 0 },
         },
@@ -7801,6 +8027,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 55, .short_cnt = 55, .count = 110, .n_dim = 0, .k_dim = 0 },
         },
@@ -7834,6 +8061,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 71424, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 71680, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -7891,6 +8119,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 50, .short_cnt = 50, .count = 100, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -7924,6 +8153,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 48, .short_cnt = 46, .count = 94, .n_dim = 0, .k_dim = 0 },
         },
@@ -7957,6 +8187,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1, 4096, 1 }, .tg = .{ 1, 256, 1 }, .p01_cnt = 24, .short_cnt = 24, .count = 48, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1, 5120, 1 }, .tg = .{ 1, 256, 1 }, .p01_cnt = 12, .short_cnt = 12, .count = 24, .n_dim = 0, .k_dim = 0 },
@@ -8004,6 +8235,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 40, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 1279, .k_dim = 4096 },
             .{ .kind = .th, .grid = .{ 4096, 554, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 17724, .k_dim = 4096 },
@@ -8039,6 +8271,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 786432, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 49152, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 31, .count = 32, .n_dim = 0, .k_dim = 0 },
@@ -8073,6 +8306,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 128, 32 }, .tg = .{ 32, 4, 1 }, .p01_cnt = 30, .short_cnt = 60, .count = 90, .n_dim = 0, .k_dim = 0 },
         },
@@ -8106,6 +8340,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 32, 64 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 49, 64 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 0, .short_cnt = 30, .count = 30, .n_dim = 0, .k_dim = 0 },
@@ -8152,6 +8387,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 32, .k_dim = 4096 },
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 30, .count = 30, .n_dim = 49, .k_dim = 4096 },
@@ -8204,6 +8440,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 20, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 1279, .k_dim = 20 },
             .{ .kind = .th, .grid = .{ 4096, 277, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 17724, .k_dim = 277 },
@@ -8251,6 +8488,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 1279, .k_dim = 20 },
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 17724, .k_dim = 277 },
@@ -8295,6 +8533,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 80, .short_cnt = 8, .count = 88, .n_dim = 5, .k_dim = 2048 },
         },
@@ -8328,6 +8567,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 212992, 16, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 33280, 16, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -8362,6 +8602,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 49152, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 39424, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -8397,6 +8638,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 73216, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 74240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -8436,6 +8678,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 71680, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 73984, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -8456,7 +8699,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "tnx_quant_smallm_b256f_bf16",
         .templates = "",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -8475,11 +8718,19 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .quant_smallm_b256,
+            .out_dtype = "int8",
+            .k_tpl = 0,
+            .v1_source = "src/w8a8/hint8_nax_narrow.metal",
+            .v1_defines = "#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 0\n",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 32, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_smallm_b256_bf16",
     },
     .{
         .record_line = 192,
@@ -8508,6 +8759,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1048576, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
         },
@@ -8541,6 +8793,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 524288, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
         },
@@ -8555,7 +8808,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "tnx_hint8_rot_bf16",
         .templates = "H_BLK=256,INVB=1031798784,OT=float32",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -8574,11 +8827,19 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .hint8_rot,
+            .out_dtype = "float32",
+            .k_tpl = 0,
+            .v1_source = "src/w8a8/hint8_gemv.metal",
+            .v1_defines = "#define HINT8_STEP 1\n",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 40, .short_cnt = 40, .count = 80, .n_dim = 1, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_hint8_rot_f32",
     },
     .{
         .record_line = 195,
@@ -8607,6 +8868,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 77, .short_cnt = 1, .count = 78, .n_dim = 0, .k_dim = 0 },
         },
@@ -8640,6 +8902,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16896, 49, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 78, .count = 78, .n_dim = 0, .k_dim = 0 },
         },
@@ -8686,6 +8949,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 33792, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 39, .short_cnt = 37, .count = 76, .n_dim = 1, .k_dim = 8192 },
         },
@@ -8719,6 +8983,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 73216, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 71680, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -8758,6 +9023,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8, 1, 1 }, .tg = .{ 8, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 12, 1, 1 }, .tg = .{ 12, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -8806,6 +9072,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 67, .short_cnt = 2, .count = 69, .n_dim = 0, .k_dim = 0 },
         },
@@ -8839,6 +9106,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 61, .short_cnt = 1, .count = 62, .n_dim = 0, .k_dim = 0 },
         },
@@ -8872,6 +9140,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 61, .short_cnt = 1, .count = 62, .n_dim = 0, .k_dim = 0 },
         },
@@ -8905,6 +9174,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 30, .short_cnt = 30, .count = 60, .n_dim = 0, .k_dim = 0 },
         },
@@ -8938,6 +9208,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 51, .short_cnt = 2, .count = 53, .n_dim = 0, .k_dim = 0 },
         },
@@ -8971,6 +9242,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 27, .short_cnt = 25, .count = 52, .n_dim = 0, .k_dim = 0 },
         },
@@ -9004,6 +9276,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 32, 2048, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9056,6 +9329,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 25, .short_cnt = 25, .count = 50, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -9089,6 +9363,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 16, 1, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 20, .short_cnt = 20, .count = 40, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 64, 1, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9123,6 +9398,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 5, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 0, .short_cnt = 20, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 6, 16, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 0, .short_cnt = 20, .count = 20, .n_dim = 0, .k_dim = 0 },
@@ -9158,6 +9434,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 44, .short_cnt = 4, .count = 48, .n_dim = 0, .k_dim = 0 },
         },
@@ -9201,6 +9478,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 23, .short_cnt = 22, .count = 45, .n_dim = 1, .k_dim = 2048 },
         },
@@ -9244,6 +9522,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 36, .short_cnt = 9, .count = 45, .n_dim = 6, .k_dim = 2048 },
         },
@@ -9277,6 +9556,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 632832, 16, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 16640, 16, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
@@ -9311,6 +9591,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1146880, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -9346,6 +9627,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 160, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 0, .short_cnt = 10, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9382,6 +9664,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1146880, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 40, .short_cnt = 0, .count = 40, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -9416,6 +9699,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 35, .short_cnt = 5, .count = 40, .n_dim = 0, .k_dim = 0 },
         },
@@ -9462,6 +9746,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 33792, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 18, .short_cnt = 18, .count = 36, .n_dim = 1, .k_dim = 8192 },
         },
@@ -9509,6 +9794,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 18, .short_cnt = 18, .count = 36, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -9542,6 +9828,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 14, .short_cnt = 14, .count = 28, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -9580,6 +9867,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 33, .short_cnt = 1, .count = 34, .n_dim = 0, .k_dim = 0 },
         },
@@ -9613,6 +9901,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 818560, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 31360, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 0, .short_cnt = 10, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9648,6 +9937,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 31, .short_cnt = 1, .count = 32, .n_dim = 0, .k_dim = 0 },
         },
@@ -9681,6 +9971,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 31, .short_cnt = 1, .count = 32, .n_dim = 0, .k_dim = 0 },
         },
@@ -9714,6 +10005,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 65536, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6, .short_cnt = 5, .count = 11, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 65536, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6, .short_cnt = 5, .count = 11, .n_dim = 0, .k_dim = 0 },
@@ -9749,6 +10041,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 73984, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 20, .short_cnt = 0, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 72704, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9784,6 +10077,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 630784, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 39424, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 11, .count = 12, .n_dim = 0, .k_dim = 0 },
@@ -9818,6 +10112,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 7077888, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 24576, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -9852,6 +10147,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 30, .short_cnt = 1, .count = 31, .n_dim = 0, .k_dim = 0 },
         },
@@ -9885,6 +10181,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 554, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 30, .short_cnt = 0, .count = 30, .n_dim = 0, .k_dim = 0 },
         },
@@ -9918,6 +10215,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 141824, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 2268672, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -9965,6 +10263,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 22, .short_cnt = 5, .count = 27, .n_dim = 7, .k_dim = 2048 },
         },
@@ -10008,6 +10307,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 18, .short_cnt = 9, .count = 27, .n_dim = 8, .k_dim = 2048 },
         },
@@ -10055,6 +10355,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 128, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 1, .k_dim = 128 },
             .{ .kind = .th, .grid = .{ 2268672, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 128 },
@@ -10091,6 +10392,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 70912, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 75008, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -10127,6 +10429,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 21, .short_cnt = 3, .count = 24, .n_dim = 0, .k_dim = 0 },
         },
@@ -10174,6 +10477,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 1, .k_dim = 64 },
             .{ .kind = .th, .grid = .{ 512, 2, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 2, .k_dim = 64 },
@@ -10218,6 +10522,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 20, .short_cnt = 2, .count = 22, .n_dim = 0, .k_dim = 0 },
         },
@@ -10251,6 +10556,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 71424, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 74752, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
@@ -10286,6 +10592,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 32, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 512, 49, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 0, .short_cnt = 5, .count = 5, .n_dim = 0, .k_dim = 0 },
@@ -10324,6 +10631,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
         },
@@ -10357,6 +10665,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 36864, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
         },
@@ -10390,6 +10699,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 9216, 1, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
         },
@@ -10433,6 +10743,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 2, .k_dim = 2048 },
         },
@@ -10466,6 +10777,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 896, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
@@ -10517,6 +10829,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -10564,6 +10877,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -10597,6 +10911,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 10, .count = 20, .n_dim = 0, .k_dim = 0 },
         },
@@ -10630,6 +10945,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8, 1, 1 }, .tg = .{ 8, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4, 1, 1 }, .tg = .{ 4, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -10671,6 +10987,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 8, 1, 4 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 10, .count = 15, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 32, 1, 4 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2, .short_cnt = 3, .count = 5, .n_dim = 0, .k_dim = 0 },
@@ -10705,6 +11022,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 32, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 8, .short_cnt = 6, .count = 14, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 1, 8, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -10757,6 +11075,7 @@ pub const ROWS = [_]DispatchRow{
             .v1_source = "src/qwen4/hc.metal",
             .v1_defines = "#define HC_MODE 6\n#define FROM_H 1\n",
         },
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 28, .k_dim = 32 },
             .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 40, .k_dim = 32 },
@@ -10806,6 +11125,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 2, .k_dim = 64 },
             .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 2, .k_dim = 1 },
@@ -10854,6 +11174,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 32, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 64 },
             .{ .kind = .th, .grid = .{ 32, 32, 1 }, .tg = .{ 32, 8, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 256, .k_dim = 1 },
@@ -10889,6 +11210,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 8, 20, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 8, 32, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 0, .count = 5, .n_dim = 0, .k_dim = 0 },
@@ -10925,6 +11247,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 12, .short_cnt = 4, .count = 16, .n_dim = 0, .k_dim = 0 },
         },
@@ -10972,6 +11295,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1134336, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 2 },
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 256, .k_dim = 2 },
@@ -11020,6 +11344,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1134336, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 17724 },
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 64, .k_dim = 256 },
@@ -11054,6 +11379,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 25165824, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 8, .short_cnt = 8, .count = 16, .n_dim = 0, .k_dim = 0 },
         },
@@ -11087,6 +11413,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 8, .short_cnt = 6, .count = 14, .n_dim = 0, .k_dim = 0 },
         },
@@ -11120,6 +11447,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 6, .short_cnt = 8, .count = 14, .n_dim = 0, .k_dim = 0 },
         },
@@ -11167,6 +11495,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16640, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 65, .k_dim = 2 },
             .{ .kind = .th, .grid = .{ 16384, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 2 },
@@ -11215,6 +11544,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 277, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 4431 },
             .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 128, .k_dim = 2048 },
@@ -11250,6 +11580,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 12, .short_cnt = 2, .count = 14, .n_dim = 0, .k_dim = 0 },
         },
@@ -11283,6 +11614,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 9, .short_cnt = 3, .count = 12, .n_dim = 0, .k_dim = 0 },
         },
@@ -11316,6 +11648,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 0, .k_dim = 0 },
         },
@@ -11349,6 +11682,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 11343360, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11383,6 +11717,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 16 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 6, .short_cnt = 6, .count = 12, .n_dim = 0, .k_dim = 0 },
         },
@@ -11416,6 +11751,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 4, 8 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 8, 8 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
@@ -11450,6 +11786,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
@@ -11498,6 +11835,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 16, .k_dim = 65 },
         },
@@ -11531,6 +11869,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 72448, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11565,6 +11904,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 74496, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11613,6 +11953,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 17724, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 17724, .k_dim = 4431 },
             .{ .kind = .th, .grid = .{ 512, 256, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 256, .k_dim = 4431 },
@@ -11647,6 +11988,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16640, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 11, .short_cnt = 1, .count = 12, .n_dim = 0, .k_dim = 0 },
         },
@@ -11680,6 +12022,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 5734400, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 20480, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11714,6 +12057,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 29568, 16, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 34048, 16, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11751,6 +12095,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 29568, 32, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 34048, 32, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11799,6 +12144,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 28, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 28, .k_dim = 2048 },
             .{ .kind = .th, .grid = .{ 256, 40, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 40, .k_dim = 2048 },
@@ -11836,6 +12182,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 28, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 40, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11873,6 +12220,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 28, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 40, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11910,6 +12258,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 28, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 40, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11947,6 +12296,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 896, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -11998,6 +12348,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12045,6 +12396,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12092,6 +12444,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12139,6 +12492,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12186,6 +12540,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12233,6 +12588,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12280,6 +12636,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12313,6 +12670,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
         },
@@ -12346,6 +12704,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 0, .k_dim = 0 },
         },
@@ -12379,6 +12738,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4431, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 10, .short_cnt = 0, .count = 10, .n_dim = 0, .k_dim = 0 },
         },
@@ -12412,6 +12772,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 7, .short_cnt = 2, .count = 9, .n_dim = 0, .k_dim = 0 },
         },
@@ -12458,6 +12819,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 33792, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 5, .short_cnt = 4, .count = 9, .n_dim = 1, .k_dim = 8192 },
         },
@@ -12491,6 +12853,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 2048, 32, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -12527,6 +12890,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .tg, .grid = .{ 3, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -12579,6 +12943,7 @@ pub const ROWS = [_]DispatchRow{
         },
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 1279, .k_dim = 8192 },
             .{ .kind = .th, .grid = .{ 2048, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 8192 },
@@ -12628,6 +12993,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1986560, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 248320, .k_dim = 2048 },
         },
@@ -12661,6 +13027,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 2, 4 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 1, 4 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -12696,6 +13063,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 896, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -12732,6 +13100,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 64, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 4, .short_cnt = 4, .count = 8, .n_dim = 0, .k_dim = 0 },
         },
@@ -12765,6 +13134,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -12798,6 +13168,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -12831,6 +13202,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 5, .short_cnt = 1, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -12864,6 +13236,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 5, .short_cnt = 1, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -12897,6 +13270,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 16 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -12944,6 +13318,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 128, 256, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 256, .k_dim = 1024 },
             .{ .kind = .th, .grid = .{ 128, 256, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 256, .k_dim = 2048 },
@@ -12979,6 +13354,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 64, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 0, .k_dim = 0 },
         },
@@ -13012,6 +13388,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 4, .short_cnt = 1, .count = 5, .n_dim = 0, .k_dim = 0 },
         },
@@ -13045,6 +13422,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 42, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -13080,6 +13458,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 20480, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 2, .count = 3, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 409600, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -13114,6 +13493,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -13148,6 +13528,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -13182,6 +13563,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16640, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13215,6 +13597,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13248,6 +13631,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 3, .short_cnt = 1, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13281,6 +13665,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 3, .short_cnt = 1, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13314,6 +13699,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 3, .short_cnt = 1, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13347,6 +13733,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13380,6 +13767,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13413,6 +13801,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13446,6 +13835,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13479,6 +13869,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13512,6 +13903,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13545,6 +13937,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13578,6 +13971,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13611,6 +14005,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13644,6 +14039,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13677,6 +14073,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13710,6 +14107,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13743,6 +14141,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13776,6 +14175,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13809,6 +14209,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13842,6 +14243,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13875,6 +14277,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13908,6 +14311,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13941,6 +14345,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -13974,6 +14379,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14007,6 +14413,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14040,6 +14447,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14073,6 +14481,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14106,6 +14515,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14157,6 +14567,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1 },
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 65, .k_dim = 2 },
@@ -14209,6 +14620,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1 },
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 65, .k_dim = 2 },
@@ -14243,6 +14655,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16896, 16, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14276,6 +14689,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14309,6 +14723,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14342,6 +14757,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -14390,6 +14806,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 1, .k_dim = 4431 },
             .{ .kind = .th, .grid = .{ 512, 3, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 3, .k_dim = 4431 },
@@ -14424,6 +14841,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 8192, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 8192, 12, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -14458,6 +14876,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 1024, 12, 1 }, .tg = .{ 1024, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -14492,6 +14911,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 96, 2, 16 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14525,6 +14945,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1179648, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 4587520, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -14559,6 +14980,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 4, 1 }, .tg = .{ 256, 4, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 128, 8, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
@@ -14593,6 +15015,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 16, 1, 1 }, .tg = .{ 32, 2, 2 }, .p01_cnt = 2, .short_cnt = 2, .count = 4, .n_dim = 0, .k_dim = 0 },
         },
@@ -14626,6 +15049,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14659,6 +15083,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14692,6 +15117,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 2, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14725,6 +15151,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14758,6 +15185,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14791,6 +15219,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14824,6 +15253,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 2, .short_cnt = 1, .count = 3, .n_dim = 0, .k_dim = 0 },
         },
@@ -14857,6 +15287,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 40960, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
             .{ .kind = .th, .grid = .{ 5898240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 0, .count = 1, .n_dim = 0, .k_dim = 0 },
@@ -14891,6 +15322,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 32, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -14924,6 +15356,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -14957,6 +15390,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 130, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -14990,6 +15424,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15023,6 +15458,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 512, 1, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15056,6 +15492,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15089,6 +15526,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15122,6 +15560,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15155,6 +15594,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15188,6 +15628,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15221,6 +15662,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15254,6 +15696,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15287,6 +15730,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15320,6 +15764,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15353,6 +15798,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15386,6 +15832,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15419,6 +15866,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15452,6 +15900,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15485,6 +15934,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15518,6 +15968,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15551,6 +16002,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15584,6 +16036,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15617,6 +16070,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15650,6 +16104,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15683,6 +16138,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15716,6 +16172,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15749,6 +16206,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15782,6 +16240,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15815,6 +16274,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15848,6 +16308,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15881,6 +16342,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15914,6 +16376,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15947,6 +16410,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -15980,6 +16444,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16013,6 +16478,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16046,6 +16512,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16079,6 +16546,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16112,6 +16580,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16145,6 +16614,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16178,6 +16648,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16211,6 +16682,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16244,6 +16716,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16277,6 +16750,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16310,6 +16784,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16343,6 +16818,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16376,6 +16852,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16409,6 +16886,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16442,6 +16920,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16475,6 +16954,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16508,6 +16988,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16541,6 +17022,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16574,6 +17056,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16607,6 +17090,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16640,6 +17124,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16673,6 +17158,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16706,6 +17192,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16739,6 +17226,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16772,6 +17260,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16805,6 +17294,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16838,6 +17328,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16871,6 +17362,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16904,6 +17396,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16937,6 +17430,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -16970,6 +17464,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17003,6 +17498,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17036,6 +17532,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17069,6 +17566,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17102,6 +17600,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17135,6 +17634,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17168,6 +17668,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17201,6 +17702,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17234,6 +17736,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17267,6 +17770,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17300,6 +17804,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17333,6 +17838,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17366,6 +17872,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17399,6 +17906,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17432,6 +17940,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17465,6 +17974,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17498,6 +18008,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17531,6 +18042,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17564,6 +18076,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17597,6 +18110,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17630,6 +18144,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17663,6 +18178,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17696,6 +18212,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17729,6 +18246,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17762,6 +18280,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17795,6 +18314,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17828,6 +18348,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17861,6 +18382,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17894,6 +18416,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17927,6 +18450,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17960,6 +18484,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -17993,6 +18518,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18026,6 +18552,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18059,6 +18586,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18092,6 +18620,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18125,6 +18654,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18158,6 +18688,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18191,6 +18722,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18224,6 +18756,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18257,6 +18790,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18290,6 +18824,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18323,6 +18858,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18356,6 +18892,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18389,6 +18926,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18422,6 +18960,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18455,6 +18994,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18488,6 +19028,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18521,6 +19062,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18554,6 +19096,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18587,6 +19130,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18620,6 +19164,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18653,6 +19198,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18686,6 +19232,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18719,6 +19266,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18752,6 +19300,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18785,6 +19334,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18818,6 +19368,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18851,6 +19402,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18884,6 +19436,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18917,6 +19470,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18950,6 +19504,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -18983,6 +19538,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19016,6 +19572,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19049,6 +19606,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19082,6 +19640,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19115,6 +19674,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19148,6 +19708,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19181,6 +19742,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19214,6 +19776,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19247,6 +19810,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19280,6 +19844,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19313,6 +19878,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19346,6 +19912,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19379,6 +19946,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19412,6 +19980,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19445,6 +20014,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19478,6 +20048,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19511,6 +20082,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19544,6 +20116,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19577,6 +20150,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19610,6 +20184,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19643,6 +20218,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19676,6 +20252,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19709,6 +20286,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19742,6 +20320,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19775,6 +20354,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19808,6 +20388,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19841,6 +20422,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19874,6 +20456,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19907,6 +20490,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19940,6 +20524,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -19973,6 +20558,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20006,6 +20592,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20039,6 +20626,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20072,6 +20660,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20105,6 +20694,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20138,6 +20728,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20171,6 +20762,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20204,6 +20796,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20237,6 +20830,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20270,6 +20864,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20303,6 +20898,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20336,6 +20932,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20369,6 +20966,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20402,6 +21000,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20435,6 +21034,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20468,6 +21068,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20501,6 +21102,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20534,6 +21136,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20567,6 +21170,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20600,6 +21204,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20633,6 +21238,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20666,6 +21272,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20699,6 +21306,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20732,6 +21340,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20765,6 +21374,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20798,6 +21408,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20831,6 +21442,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20864,6 +21476,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20897,6 +21510,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20930,6 +21544,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20963,6 +21578,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -20996,6 +21612,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21029,6 +21646,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21062,6 +21680,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21095,6 +21714,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21128,6 +21748,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21161,6 +21782,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21194,6 +21816,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21227,6 +21850,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21260,6 +21884,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21293,6 +21918,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21326,6 +21952,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21359,6 +21986,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21392,6 +22020,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21425,6 +22054,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21458,6 +22088,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21491,6 +22122,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21524,6 +22156,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21557,6 +22190,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21590,6 +22224,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21623,6 +22258,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21656,6 +22292,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21689,6 +22326,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21722,6 +22360,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21755,6 +22394,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21788,6 +22428,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21821,6 +22462,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21854,6 +22496,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21887,6 +22530,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21920,6 +22564,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21953,6 +22598,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -21986,6 +22632,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22019,6 +22666,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22052,6 +22700,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22085,6 +22734,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22118,6 +22768,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22151,6 +22802,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22184,6 +22836,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22217,6 +22870,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22250,6 +22904,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22283,6 +22938,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22316,6 +22972,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22349,6 +23006,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22382,6 +23040,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22415,6 +23074,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22448,6 +23108,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22481,6 +23142,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22514,6 +23176,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22547,6 +23210,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22580,6 +23244,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22613,6 +23278,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22646,6 +23312,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22679,6 +23346,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22712,6 +23380,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22745,6 +23414,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22778,6 +23448,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22811,6 +23482,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22844,6 +23516,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22877,6 +23550,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22910,6 +23584,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22943,6 +23618,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -22976,6 +23652,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23009,6 +23686,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23042,6 +23720,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23075,6 +23754,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23108,6 +23788,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23141,6 +23822,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23174,6 +23856,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23207,6 +23890,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23240,6 +23924,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23273,6 +23958,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23306,6 +23992,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23339,6 +24026,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23372,6 +24060,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23405,6 +24094,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23438,6 +24128,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23471,6 +24162,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23504,6 +24196,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23537,6 +24230,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23570,6 +24264,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23603,6 +24298,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23636,6 +24332,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23669,6 +24366,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23702,6 +24400,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23735,6 +24434,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23768,6 +24468,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23801,6 +24502,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23834,6 +24536,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23867,6 +24570,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23900,6 +24604,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23933,6 +24638,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23966,6 +24672,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -23999,6 +24706,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24032,6 +24740,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24065,6 +24774,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24098,6 +24808,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24131,6 +24842,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24164,6 +24876,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24197,6 +24910,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24230,6 +24944,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24263,6 +24978,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24296,6 +25012,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24329,6 +25046,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24362,6 +25080,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24395,6 +25114,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24428,6 +25148,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24461,6 +25182,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24494,6 +25216,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24527,6 +25250,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24560,6 +25284,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24593,6 +25318,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24626,6 +25352,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24659,6 +25386,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24692,6 +25420,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24725,6 +25454,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24758,6 +25488,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24791,6 +25522,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24824,6 +25556,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24857,6 +25590,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24890,6 +25624,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24923,6 +25658,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24956,6 +25692,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -24989,6 +25726,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25022,6 +25760,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25055,6 +25794,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25088,6 +25828,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25121,6 +25862,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25154,6 +25896,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25187,6 +25930,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25220,6 +25964,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25253,6 +25998,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 8, 20 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25286,6 +26032,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 256, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25319,6 +26066,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25352,6 +26100,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25385,6 +26134,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25418,6 +26168,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 10, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25451,6 +26202,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25484,6 +26236,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25517,6 +26270,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25550,6 +26304,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 11, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25583,6 +26338,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25616,6 +26372,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25649,6 +26406,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25682,6 +26440,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 12, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25715,6 +26474,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25748,6 +26508,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25781,6 +26542,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25814,6 +26576,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25847,6 +26610,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25880,6 +26644,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25913,6 +26678,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25946,6 +26712,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -25979,6 +26746,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26012,6 +26780,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26045,6 +26814,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26078,6 +26848,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26111,6 +26882,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26144,6 +26916,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26177,6 +26950,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26210,6 +26984,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 4, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26243,6 +27018,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26276,6 +27052,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26309,6 +27086,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26342,6 +27120,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 5, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26375,6 +27154,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26408,6 +27188,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26441,6 +27222,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26474,6 +27256,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 6, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26507,6 +27290,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26540,6 +27324,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26573,6 +27358,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26606,6 +27392,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 7, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26639,6 +27426,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26672,6 +27460,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26705,6 +27494,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26738,6 +27528,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 8, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26771,6 +27562,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26804,6 +27596,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26837,6 +27630,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26870,6 +27664,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 9, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26903,6 +27698,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 128, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26936,6 +27732,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -26969,6 +27766,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27002,6 +27800,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27035,6 +27834,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27068,6 +27868,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27101,6 +27902,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27134,6 +27936,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27167,6 +27970,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27200,6 +28004,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27233,6 +28038,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27266,6 +28072,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27299,6 +28106,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27332,6 +28140,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27365,6 +28174,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32, 512, 1 }, .tg = .{ 32, 32, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27411,6 +28221,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1 },
         },
@@ -27457,6 +28268,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1 },
         },
@@ -27503,6 +28315,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 65, .k_dim = 2 },
         },
@@ -27549,6 +28362,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 32768, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 65, .k_dim = 2 },
         },
@@ -27595,6 +28409,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 132, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 16, .k_dim = 8192 },
         },
@@ -27628,6 +28443,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16896, 49, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 0, .short_cnt = 2, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27661,6 +28477,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 7946240, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27694,6 +28511,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 16, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27727,6 +28545,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27760,6 +28579,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 3, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27793,6 +28613,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27826,6 +28647,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27859,6 +28681,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27892,6 +28715,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27925,6 +28749,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 496640, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -27972,6 +28797,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 16, .k_dim = 64 },
         },
@@ -28005,6 +28831,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 2048, 2, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28052,6 +28879,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 4096, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 2 },
         },
@@ -28085,6 +28913,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28118,6 +28947,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28151,6 +28981,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28184,6 +29015,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28217,6 +29049,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28250,6 +29083,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28283,6 +29117,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28316,6 +29151,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1024, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28349,6 +29185,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28382,6 +29219,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28415,6 +29253,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1280, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28448,6 +29287,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 1536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28481,6 +29321,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28514,6 +29355,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28547,6 +29389,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 10240, 2, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28580,6 +29423,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 958464, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28613,6 +29457,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 20480, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28646,6 +29491,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 69888, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28679,6 +29525,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 86016, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28712,6 +29559,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .th, .grid = .{ 20480, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28726,7 +29574,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "turbonax_quant_bf16",
         .templates = "K=1024,H=256,B=256,INVB=1031798784",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .quant_rot,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -28745,11 +29593,19 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = .{
+            .kind = .quant_b256_r1,
+            .out_dtype = "int8",
+            .k_tpl = 1024,
+            .v1_source = "src/w8a8/w8a8_quant.metal",
+            .v1_defines = "",
+            .v1_needs_sign_lut = false,
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 16384, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 64, .k_dim = 1024 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "quant_b256_bf16",
     },
     .{
         .record_line = 783,
@@ -28778,6 +29634,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 256, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28811,6 +29668,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 64, 1, 4 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28844,6 +29702,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28877,6 +29736,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28910,6 +29770,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28943,6 +29804,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -28976,6 +29838,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -29009,6 +29872,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -29042,6 +29906,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -29075,6 +29940,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 128, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -29108,6 +29974,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 1, 32, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
@@ -29141,6 +30008,7 @@ pub const ROWS = [_]DispatchRow{
         .hc_prefill_down = null,
         .hc_silu_quant_rf_part = null,
         .hc_up_mix_prefill_from_h = null,
+        .quant_rot = null,
         .shapes = &.{
             .{ .kind = .tg, .grid = .{ 4, 64, 1 }, .tg = .{ 64, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 0, .k_dim = 0 },
         },
