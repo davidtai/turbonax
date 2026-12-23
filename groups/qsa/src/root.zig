@@ -6,6 +6,8 @@ pub const prep = @import("prep.zig");
 pub const score_select = @import("score_select.zig");
 pub const prefill = @import("prefill.zig");
 pub const decode = @import("decode.zig");
+pub const attn_prefill_epilogue = @import("attn_prefill_epilogue.zig");
+pub const attn_prefill_qkv_prep = @import("attn_prefill_qkv_prep.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -33,10 +35,17 @@ pub const DecodePartsSpec = decode.DecodePartsSpec;
 pub const encodeDecodeMerge = decode.encodeDecodeMerge;
 pub const DecodeMergeSpec = decode.DecodeMergeSpec;
 
+pub const encodeAttnGateMulQuantPrefill = attn_prefill_epilogue.encodeAttnGateMulQuantPrefill;
+pub const AttnGateMulQuantPrefillSpec = attn_prefill_epilogue.AttnGateMulQuantPrefillSpec;
+pub const encodeAttnPrefillQkvPrepQuant = attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepQuant;
+pub const AttnPrefillQkvPrepSpec = attn_prefill_qkv_prep.AttnPrefillQkvPrepSpec;
+
 test {
     _ = graphs;
     _ = prep;
     _ = score_select;
     _ = prefill;
     _ = decode;
+    _ = attn_prefill_epilogue;
+    _ = attn_prefill_qkv_prep;
 }

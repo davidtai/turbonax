@@ -27,12 +27,15 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_decode_s1_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_decode_s2_core.qkh.hpp",
+    "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
     "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
     "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
@@ -678,6 +681,56 @@ pub fn build(b: *std.Build) void {
     const run_bf16_lmhead_gpu = b.addRunArtifact(bf16_lmhead_abba_test);
     run_bf16_lmhead_gpu.has_side_effects = true;
     gpu_bf16_lmhead_gate_step.dependOn(&run_bf16_lmhead_gpu.step);
+
+    // Prefill shared-expert dense stage-1 (L129) + attention gate-mul-quant (L215/L729) + QKV prep-quant (L267) GPU gate
+    const prefill_shared_attn_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_prefill_shared_attn_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
+        },
+    });
+    prefill_shared_attn_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal"),
+    });
+    prefill_shared_attn_gate_mod.addAnonymousImport("v1_epilogue_metal", .{
+        .root_source_file = b.path("src/qwen4/epilogue.metal"),
+    });
+    prefill_shared_attn_gate_mod.addAnonymousImport("v1_qsa_metal", .{
+        .root_source_file = b.path("src/attention/qsa.metal"),
+    });
+    prefill_shared_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("src/mpp.metal"),
+    });
+
+    const prefill_shared_attn_parity_test = b.addTest(.{
+        .name = "turbonax-prefill-shared-attn-parity",
+        .root_module = prefill_shared_attn_gate_mod,
+        .filters = &.{"gpu-prefill-shared-attn-parity:"},
+    });
+    const prefill_shared_attn_abba_test = b.addTest(.{
+        .name = "turbonax-prefill-shared-attn-gate",
+        .root_module = prefill_shared_attn_gate_mod,
+        .filters = &.{"gpu-prefill-shared-attn-abba:"},
+    });
+    const gpu_prefill_shared_attn_compile_step = b.step("gpu-prefill-shared-attn-compile", "Compile prefill shared-expert + attn prep/epilogue GPU parity and A/B/B/A gate");
+    gpu_prefill_shared_attn_compile_step.dependOn(&prefill_shared_attn_parity_test.step);
+    gpu_prefill_shared_attn_compile_step.dependOn(&prefill_shared_attn_abba_test.step);
+
+    const gpu_prefill_shared_attn_parity_step = b.step("gpu-prefill-shared-attn-parity", "Run L129/L215/L729/L267 GPU 0-ULP parity + mutant kills");
+    const run_prefill_shared_attn_parity = b.addRunArtifact(prefill_shared_attn_parity_test);
+    run_prefill_shared_attn_parity.has_side_effects = true;
+    gpu_prefill_shared_attn_parity_step.dependOn(&run_prefill_shared_attn_parity.step);
+
+    const gpu_prefill_shared_attn_gate_step = b.step("gpu-prefill-shared-attn-gate", "Run L129/L215/L729/L267 GPU gate (0-ULP + paired A/B/B/A)");
+    const run_prefill_shared_attn_gpu = b.addRunArtifact(prefill_shared_attn_abba_test);
+    run_prefill_shared_attn_gpu.has_side_effects = true;
+    gpu_prefill_shared_attn_gate_step.dependOn(&run_prefill_shared_attn_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

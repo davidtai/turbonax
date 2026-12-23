@@ -3827,6 +3827,124 @@ pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16 =
 pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16 =
     makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16", &node_h4_decode_s2_m3_loader, 3);
 
+// ── Prefill Shared-Expert Dense Stage-1 SwiGLU + FWHT-256 + INT8 Quant (`L142`) ──
+
+pub const DENSE_S1_SMEM_BYTES: u32 = 8704;
+
+pub const node_dense_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_dense_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "MoeDenseStage1Loader",
+        .cpp_header = "nax_int8/moe_dense_stage1_b256_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_fwht256_transform_hook,
+);
+
+pub const node_dense_s1_quant_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_dense_s1_quant_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_q", .spec = .{ .buffer_wo = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "act_s", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 32,
+        .block_k = SUPPORTED_INTER,
+        .cpp_symbol = "MoeDenseStage1QuantStore",
+        .cpp_header = "nax_int8/moe_dense_stage1_b256_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_DENSE_S1: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROT_ROUTER_GATE,
+        .accepted_type_pairs = &.{ .{ .in = VT_I8, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROT_ROUTER_GATE,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROT_ROUTER_GATE,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 32,
+                .block_k = SUPPORTED_K_OUT,
+                .cpp_symbol = "MoeDenseStage1SwigluQuantB256Core",
+                .cpp_header = "nax_int8/moe_dense_stage1_b256_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            DENSE_S1_SMEM_BYTES,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_dense_s1_loader, .store = &node_dense_s1_quant_store },
+            MAP_SLOTS_DENSE_S1,
+        ),
+    },
+};
+
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
 const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
@@ -3908,6 +4026,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = blk: {
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16,
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16,
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16,
+        graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512,
     };
     for (extra_graphs) |eg| {
         entries[idx] = .{ .graph = eg, .gemv_tile = null, .math_mode = "mlx_safe" };

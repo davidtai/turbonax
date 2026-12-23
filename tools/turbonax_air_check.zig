@@ -175,6 +175,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", 2 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
+    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
+    // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
+    .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -188,6 +191,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {
@@ -1489,6 +1493,108 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_route_par_pass2_gen.metal",
         .file_dir = "air_route_par_pass2_dir.metal",
         .file_mut = "air_route_par_pass2_mut.metal",
+    },
+    // Proof 35: Dense Stage-1 SwiGLU + FWHT-256 + INT8 Quant (`MoeDenseStage1SwigluQuantB256Core`, L129).
+    .{
+        .name = "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512",
+        .filename = "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512(",
+        .gen_fn = "qs_fus__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512",
+        .dir_fn = "qs_direct__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512",
+        .direct_tail =
+        \\struct QsDirectDenseS1Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::MoeDenseStage1Loader, ::qs_hooks::Fwht256TransformHook> in_t;
+        \\    typedef ::qs_hooks::MoeDenseStage1QuantStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512(
+        \\    QS_BUF_IN(qs_i8, qs__op_xq, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_gu, 1),
+        \\    QS_BUF_IN(float, qs__op_xs, 2),
+        \\    QS_BUF_IN(float, qs__op_ws_gu, 3),
+        \\    QS_BUF_OUT(qs_i8, qs__op_act_q, 4),
+        \\    QS_BUF_OUT(float, qs__op_act_s, 5),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512__metal::Params, qs__params, 6)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512__metal::Bindings qs__b = { qs__op_xq, qs__op_w_gu, qs__op_xs, qs__op_ws_gu, qs__op_act_q, qs__op_act_s };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 8704u) __attribute__((aligned(16)));
+        \\    ::qs_cores::MoeDenseStage1SwigluQuantB256Core::template run<QsDirectDenseS1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "((g_val / (1.0f + metal::exp(-g_val))) * acc_u[i_])",
+        .mut_replacement = "((g_val / (1.0f + metal::exp(g_val))) * acc_u[i_])",
+        .file_gen = "air_dense_s1_gen.metal",
+        .file_dir = "air_dense_s1_dir.metal",
+        .file_mut = "air_dense_s1_mut.metal",
+    },
+    // Proof 36: Prefill Attention Gate-Mul + FWHT-256 + INT8 Quant (`QsaAttnGateMulQuantPrefillCore`, L215/L729).
+    .{
+        .name = "qsa_attn_gate_mul_quant_prefill_bf16",
+        .filename = "qsa_attn_gate_mul_quant_prefill_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_gate_mul_quant_prefill_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_gate_mul_quant_prefill_bf16",
+        .dir_fn = "qs_direct__qsa_attn_gate_mul_quant_prefill_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnEpi4Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnGateMulLoader, ::qs_hooks::Fwht256TransformHook> in_t;
+        \\    typedef ::qs_hooks::AttnQuantI8Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_gate_mul_quant_prefill_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_attn_out, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 1),
+        \\    QS_BUF_OUT(qs_i8, qs__op_xq, 2),
+        \\    QS_BUF_OUT(float, qs__op_xs, 3),
+        \\    QS_PARAM(::qs_gen__qsa_attn_gate_mul_quant_prefill_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_gate_mul_quant_prefill_bf16__metal::Bindings qs__b = { qs__op_attn_out, qs__op_q_proj, qs__op_xq, qs__op_xs };
+        \\    ::qs_cores::QsaAttnGateMulQuantPrefillCore::template run<QsDirectAttnEpi4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[0])))",
+        .mut_replacement = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(float(g0[0])))",
+        .file_gen = "air_attn_epi4_gen.metal",
+        .file_dir = "air_attn_epi4_dir.metal",
+        .file_mut = "air_attn_epi4_mut.metal",
+    },
+    // Proof 37: Prefill Attention Q/K/V Prep + Q INT8 Quant (`QsaAttnPrefillQkvPrepQuantCore`, L267).
+    .{
+        .name = "qsa_attn_prefill_qkv_prep_quant_bf16",
+        .filename = "qsa_attn_prefill_qkv_prep_quant_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_prefill_qkv_prep_quant_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_prefill_qkv_prep_quant_bf16",
+        .dir_fn = "qs_direct__qsa_attn_prefill_qkv_prep_quant_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnQkvPrepBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnQkvStridedLoader, ::qs_hooks::AttnRmsNormRope64Hook> in_t;
+        \\    typedef ::qs_hooks::AttnQkvPrepStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_prefill_qkv_prep_quant_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_proj, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v_proj, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 4),
+        \\    QS_BUF_OUT(qs_i8, qs__op_q_q, 5),
+        \\    QS_BUF_OUT(float, qs__op_q_s, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ok, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ov, 8),
+        \\    QS_PARAM(::qs_gen__qsa_attn_prefill_qkv_prep_quant_bf16__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_prefill_qkv_prep_quant_bf16__metal::Bindings qs__b = { qs__op_q_proj, qs__op_k_proj, qs__op_v_proj, qs__op_q_norm, qs__op_k_norm, qs__op_q_q, qs__op_q_s, qs__op_ok, qs__op_ov };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::QsaAttnPrefillQkvPrepQuantCore::template run<QsDirectAttnQkvPrepBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const float qsc = metal::max(amax, 1e-20f) / 127.0f;",
+        .mut_replacement = "const float qsc = (metal::max(amax, 1e-20f) + 1.0f) / 127.0f;",
+        .file_gen = "air_attn_qkv_prep_gen.metal",
+        .file_dir = "air_attn_qkv_prep_dir.metal",
+        .file_mut = "air_attn_qkv_prep_mut.metal",
     },
 };
 
