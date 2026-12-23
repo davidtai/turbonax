@@ -67,6 +67,12 @@ GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
     r"([a-z0-9_]+)$"
 )
+GDN_DECODE_1DISP_STRIDED_PIPE_RE = re.compile(
+    r"^qs_ck_tnx_gdn_decode_1disp_strided_"
+    r"(bfloat16_t)_(bfloat16_t|float)_(float)_(bfloat16_t)_(bfloat16_t)_"
+    r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
+    r"([a-z0-9_]+)$"
+)
 HC_L1_FAST_BASES = ("tnx_hc_l1_fast", "tnx_hc_l1_fast_write")
 HC_L2_U2V_BASES = ("tnx_hc_silu_rot_up_mix2_u2v", "tnx_hc_silu_rot_up_mix2_u2v_inj")
 HC_PREFILL_DOWN_BASES = (
@@ -301,6 +307,28 @@ class GdnWyStateOutSpec:
 
 
 @dataclass(frozen=True)
+class GdnDecode1DispStridedSpec:
+    st_t: str
+    hk: int
+    hv: int
+    dk: int
+    dv: int
+    conv_c: int
+    tl: int
+    qs_stride: int
+    linear: int
+    z_off: int
+    z_stride: int
+    eps_bits: int
+    ab_stride: int
+    a_off: int
+    b_off: int
+    v1_kernel_name: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class HcL1FastSpec:
     hc: int
     hidden: int
@@ -396,6 +424,7 @@ class DispatchRow:
     qsa: QsaSpec | None
     router_softmax: RouterSoftmaxSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
+    gdn_decode_1disp_strided: GdnDecode1DispStridedSpec | None
     gdn_rot_and_ab: GdnRotAndAbSpec | None
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None
     gdn_wy_prep: GdnWyPrepSpec | None
@@ -890,6 +919,36 @@ def derive_gdn_wy_state_out_spec(tmpl: dict[str, str]) -> GdnWyStateOutSpec:
     )
 
 
+def derive_gdn_decode_1disp_strided_spec(pipeline: str) -> GdnDecode1DispStridedSpec:
+    m = GDN_DECODE_1DISP_STRIDED_PIPE_RE.match(pipeline)
+    if not m:
+        raise ValueError(f"Malformed gdn_decode_1disp_strided pipeline name: {pipeline}")
+    st_t = "bfloat16" if m.group(2) == "bfloat16_t" else "float32"
+    hk, hv, dk, dv, conv_c, tl, qs_stride, linear, z_off, z_stride, eps_bits, ab_stride, a_off, b_off = (
+        int(m.group(i)) for i in range(6, 20)
+    )
+    return GdnDecode1DispStridedSpec(
+        st_t=st_t,
+        hk=hk,
+        hv=hv,
+        dk=dk,
+        dv=dv,
+        conv_c=conv_c,
+        tl=tl,
+        qs_stride=qs_stride,
+        linear=linear,
+        z_off=z_off,
+        z_stride=z_stride,
+        eps_bits=eps_bits,
+        ab_stride=ab_stride,
+        a_off=a_off,
+        b_off=b_off,
+        v1_kernel_name="tnx_gdn_decode_1disp_strided",
+        v1_source="src/qwen4/epilogue.metal",
+        v1_defines="#define EPI_MODE 11\n#define FUSE_AB 0\n#define STATE_OUT 1\n",
+    )
+
+
 def derive_hc_l1_fast_spec(base: str, tmpl: dict[str, str]) -> HcL1FastSpec:
     with_write = base == "tnx_hc_l1_fast_write"
     return HcL1FastSpec(
@@ -1145,6 +1204,7 @@ def map_v2_graph(
     qsa: QsaSpec | None = None,
     router_softmax: RouterSoftmaxSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
+    gdn_decode_1disp_strided: GdnDecode1DispStridedSpec | None = None,
     gdn_rot_and_ab: GdnRotAndAbSpec | None = None,
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
     gdn_wy_prep: GdnWyPrepSpec | None = None,
@@ -1220,6 +1280,19 @@ def map_v2_graph(
         ):
             return "gdn_decode_replay_bf16"
         return None
+    if gdn_decode_1disp_strided is not None:
+        if (
+            gdn_decode_1disp_strided.st_t == "bfloat16"
+            and gdn_decode_1disp_strided.hk == sizes.gdn_hk
+            and gdn_decode_1disp_strided.hv == sizes.gdn_hv
+            and gdn_decode_1disp_strided.dk == sizes.gdn_dk
+            and gdn_decode_1disp_strided.dv == sizes.gdn_dv
+            and gdn_decode_1disp_strided.conv_c == sizes.gdn_conv_c
+            and 1 <= gdn_decode_1disp_strided.tl <= 12
+            and gdn_decode_1disp_strided.linear == 1
+        ):
+            return "gdn_decode_1disp_strided_bf16"
+        return None
     if gdn_rot_and_ab is not None:
         if (
             gdn_rot_and_ab.k_dim == sizes.gdn_rot_k
@@ -1259,6 +1332,8 @@ def map_v2_graph(
         ):
             if gdn_wy_prep.a_log_t == "bfloat16" and not gdn_wy_prep.has_conv_init:
                 return "gdn_wy_prep_v6_bf16"
+            if gdn_wy_prep.a_log_t == "bfloat16" and gdn_wy_prep.has_conv_init:
+                return "gdn_wy_prep_v6_bf16_init"
             if gdn_wy_prep.a_log_t == "float32" and not gdn_wy_prep.has_conv_init:
                 return "gdn_wy_prep_v6_f32_alog"
             if gdn_wy_prep.a_log_t == "float32" and gdn_wy_prep.has_conv_init:
@@ -1274,12 +1349,11 @@ def map_v2_graph(
             and gdn_wy_state_out.seg_g == sizes.gdn_seg_g
             and gdn_wy_state_out.qk_chunk == 0
         ):
-            if gdn_wy_state_out.st_t == "bfloat16" and gdn_wy_state_out.s_out_t and not gdn_wy_state_out.has_ssm_init:
-                return "gdn_wy_state_out_v6_dv8_bf16_tail"
-            if gdn_wy_state_out.st_t == "float32":
+            if gdn_wy_state_out.st_t in ("bfloat16", "float32"):
+                st_s = "f32" if gdn_wy_state_out.st_t == "float32" else "bf16"
                 tail_s = "tail" if gdn_wy_state_out.s_out_t else "aligned"
                 init_s = "_init" if gdn_wy_state_out.has_ssm_init else ""
-                return f"gdn_wy_state_out_v6_dv8_f32_{tail_s}{init_s}"
+                return f"gdn_wy_state_out_v6_dv8_{st_s}_{tail_s}{init_s}"
         return None
     if hc_l1_fast is not None:
         if (
@@ -1543,6 +1617,7 @@ def parse_recording_texts(
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
+        is_gdn_d1d = GDN_DECODE_1DISP_STRIDED_PIPE_RE.match(p) is not None
         is_gdn_rot_ab = base == "tnx_gdn_rot_and_ab"
         is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
         is_gdn_wy_prep = GDN_WY_PREP_V6_PIPE_RE.match(p) is not None
@@ -1571,6 +1646,8 @@ def parse_recording_texts(
             if is_router_sm
             else "gdn_decode_replay"
             if is_gdn_replay
+            else "gdn_decode_1disp_strided"
+            if is_gdn_d1d
             else "gdn_rot_and_ab"
             if is_gdn_rot_ab
             else "gdn_norm_gate_quant"
@@ -1600,6 +1677,7 @@ def parse_recording_texts(
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
+        gdn_d1d = derive_gdn_decode_1disp_strided_spec(p) if is_gdn_d1d else None
         gdn_rot_ab = derive_gdn_rot_and_ab_spec(tmpl) if is_gdn_rot_ab else None
         gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
         gdn_wy_prep = derive_gdn_wy_prep_spec(p) if is_gdn_wy_prep else None
@@ -2175,6 +2253,13 @@ def parse_recording_texts(
                         )
                 n_dim = rec_s
                 k_dim = rec_nc
+            elif gdn_d1d is not None:
+                if kind != "th" or gx != 32 or gy != (gdn_d1d.hv // 2) * 32 or gz != 1 or tx != 32 or ty != 32 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected gdn_decode_1disp_strided grid/tg {kind}({gx}x{gy}x{gz}/{tx}x{ty}x{tz})"
+                    )
+                n_dim = gdn_d1d.tl
+                k_dim = gdn_d1d.qs_stride
             elif hc_l1 is not None:
                 bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
                 mc = C1_12_SHAPE_RE.search(cbytes)
@@ -2365,6 +2450,7 @@ def parse_recording_texts(
                 qsa=qsa,
                 router_softmax=router_sm,
                 gdn_decode_replay=gdn_replay,
+                gdn_decode_1disp_strided=gdn_d1d,
                 gdn_rot_and_ab=gdn_rot_ab,
                 gdn_norm_gate_quant=gdn_ngq,
                 gdn_wy_prep=gdn_wy_prep,
@@ -2387,6 +2473,7 @@ def parse_recording_texts(
                     qsa,
                     router_sm,
                     gdn_replay,
+                    gdn_d1d,
                     gdn_rot_ab,
                     gdn_ngq,
                     gdn_wy_prep,
@@ -2977,7 +3064,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prep_idx_q, qsa_kvstats_part, "
         "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
-        "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
+        "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
         "builtin, other };"
     )
@@ -3146,6 +3233,27 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const GdnDecode1DispStridedSpec = struct {")
+    out.append("    st_t: []const u8,")
+    out.append("    hk: u32,")
+    out.append("    hv: u32,")
+    out.append("    dk: u32,")
+    out.append("    dv: u32,")
+    out.append("    conv_c: u32,")
+    out.append("    tl: u32,")
+    out.append("    qs_stride: u32,")
+    out.append("    linear: u32,")
+    out.append("    z_off: u32,")
+    out.append("    z_stride: u32,")
+    out.append("    eps_bits: u32,")
+    out.append("    ab_stride: u32,")
+    out.append("    a_off: u32,")
+    out.append("    b_off: u32,")
+    out.append("    v1_kernel_name: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const HcL1FastSpec = struct {")
     out.append("    hc: u32,")
     out.append("    hidden: u32,")
@@ -3236,6 +3344,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    qsa: ?QsaSpec,")
     out.append("    router_softmax: ?RouterSoftmaxSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
+    out.append("    gdn_decode_1disp_strided: ?GdnDecode1DispStridedSpec,")
     out.append("    gdn_rot_and_ab: ?GdnRotAndAbSpec,")
     out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
     out.append("    gdn_wy_prep: ?GdnWyPrepSpec,")
@@ -3383,6 +3492,30 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .dk = {dr.dk},")
             out.append(f"            .dv = {dr.dv},")
             out.append(f"            .conv_c = {dr.conv_c},")
+            out.append("        },")
+        if r.gdn_decode_1disp_strided is None:
+            out.append("        .gdn_decode_1disp_strided = null,")
+        else:
+            d1 = r.gdn_decode_1disp_strided
+            out.append("        .gdn_decode_1disp_strided = .{")
+            out.append(f'            .st_t = "{zig_escape(d1.st_t)}",')
+            out.append(f"            .hk = {d1.hk},")
+            out.append(f"            .hv = {d1.hv},")
+            out.append(f"            .dk = {d1.dk},")
+            out.append(f"            .dv = {d1.dv},")
+            out.append(f"            .conv_c = {d1.conv_c},")
+            out.append(f"            .tl = {d1.tl},")
+            out.append(f"            .qs_stride = {d1.qs_stride},")
+            out.append(f"            .linear = {d1.linear},")
+            out.append(f"            .z_off = {d1.z_off},")
+            out.append(f"            .z_stride = {d1.z_stride},")
+            out.append(f"            .eps_bits = {d1.eps_bits},")
+            out.append(f"            .ab_stride = {d1.ab_stride},")
+            out.append(f"            .a_off = {d1.a_off},")
+            out.append(f"            .b_off = {d1.b_off},")
+            out.append(f'            .v1_kernel_name = "{zig_escape(d1.v1_kernel_name)}",')
+            out.append(f'            .v1_source = "{zig_escape(d1.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(d1.v1_defines)}",')
             out.append("        },")
         if r.gdn_rot_and_ab is None:
             out.append("        .gdn_rot_and_ab = null,")
@@ -3641,6 +3774,7 @@ def run_negative_self_tests(
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,
@@ -3705,6 +3839,7 @@ def run_negative_self_tests(
                     qsa=r.qsa,
                     router_softmax=r.router_softmax,
                     gdn_decode_replay=r.gdn_decode_replay,
+                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
                     gdn_wy_prep=r.gdn_wy_prep,

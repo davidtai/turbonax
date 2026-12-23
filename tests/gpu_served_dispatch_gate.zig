@@ -958,7 +958,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hc_gate.runHcHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29,
     );
 }
 
@@ -1207,6 +1207,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         if (row.family == .moe_sum_topk_shared) covered_sum_topk_rows += 1;
         switch (row.family) {
             .gdn_decode_replay,
+            .gdn_decode_1disp_strided,
             .gdn_rot_and_ab,
             .gdn_norm_gate_quant,
             .gdn_wy_prep_v6,
@@ -2553,11 +2554,11 @@ test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" 
     try hc_gate.runHcPerRowVerification(true);
 }
 
-test "gpu-gdn-parity: served-dispatch PR6 GDN 12-row bit-exact (distinct sentinels + guard) + f64 oracle + GPU mutants" {
+test "gpu-gdn-parity: served-dispatch GDN 14-row + BF16 state + #12/#13 bit-exact (distinct sentinels + guard) + f64 oracles + GPU mutants" {
     try gdn_gate.runGdnPerRowVerification(false);
 }
 
-test "gpu-gdn-abba: served-dispatch PR6 GDN 12-row bit-exact + paired A/B/B/A" {
+test "gpu-gdn-abba: served-dispatch GDN 14-row + BF16 state + #12/#13 bit-exact + paired A/B/B/A" {
     try gdn_gate.runGdnPerRowVerification(true);
 }
 

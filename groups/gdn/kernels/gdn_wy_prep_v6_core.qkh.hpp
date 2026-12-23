@@ -17,6 +17,7 @@
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::in_t`:
 //       * `GdnWyPrepBf16NoInitLoader`     (`ALogT=bfloat, HasConvInit=false`, main served row)
+//       * `GdnWyPrepBf16InitLoader`       (`ALogT=bfloat, HasConvInit=true`)
 //       * `GdnWyPrepF32ALogNoInitLoader`  (`ALogT=float,  HasConvInit=false`)
 //       * `GdnWyPrepF32ALogInitLoader`    (`ALogT=float,  HasConvInit=true`)
 //   - `Binding::store_t` (`GdnWyPrepStore`): writes `w, u, a, g_cum, q_out, k_out, conv_out`
@@ -190,6 +191,12 @@ struct GdnWyPrepLoader {
 
 struct GdnWyPrepBf16NoInitLoader {
     typedef GdnWyPrepLoader<false, false> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyPrepBf16InitLoader {
+    typedef GdnWyPrepLoader<false, true> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };

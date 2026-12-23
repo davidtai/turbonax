@@ -41,11 +41,18 @@ pub const SUPPORTED_ROT_MAX_M: u32 = 512;
 pub const SUPPORTED_FWHT_BLOCK: u32 = 256;
 pub const SUPPORTED_REPLAY_MAX_T: u32 = 12; // served maximum decode_replay window & path length
 pub const SUPPORTED_NGQ_RPS1_MAX_M: u32 = 63; // explicit rps1 valid for M < 64 (M >= 64 uses rps4)
+pub const SUPPORTED_NGR_MIN_M: u32 = 1;
+pub const SUPPORTED_NGR_MAX_M: u32 = 12; // matches nax_int8 MAX_COMPILED_BM (decode/verify norm_gate_rot)
+pub const SUPPORTED_DECODE_1DISP_MIN_T: u32 = 1;
+pub const SUPPORTED_DECODE_1DISP_MAX_T: u32 = 12;
+pub const SUPPORTED_DECODE_1DISP_MAX_BATCH: u32 = 1;
+pub const SUPPORTED_WY_MAX_BATCH: u32 = 1;
 
 // Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
 pub const ROT_AND_AB_SMEM_BYTES: u32 = SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4; // 5120
 pub const WY_PREP_SMEM_BYTES: u32 = 16384;
 pub const WY_STATE_OUT_SMEM_BYTES: u32 = 8192;
+pub const DECODE_1DISP_SMEM_BYTES: u32 = SUPPORTED_DECODE_1DISP_MAX_T * (128 * 2 + 128 * 2 + 256 * 2 + 2 * 4 + 2 * 4); // 12480
 
 comptime {
     // Mirror v1 Metal static_asserts and host preconditions directly on the single-owner constants.
@@ -593,6 +600,7 @@ fn makeWyPrepLoader(
 }
 
 pub const node_gdn_wy_prep_bf16_loader = makeWyPrepLoader("gdn_wy_prep_bf16_loader", "GdnWyPrepBf16NoInitLoader", VT_BF16, false);
+pub const node_gdn_wy_prep_bf16_init_loader = makeWyPrepLoader("gdn_wy_prep_bf16_init_loader", "GdnWyPrepBf16InitLoader", VT_BF16, true);
 pub const node_gdn_wy_prep_f32_alog_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_loader", "GdnWyPrepF32ALogNoInitLoader", VT_F32, false);
 pub const node_gdn_wy_prep_f32_alog_init_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_init_loader", "GdnWyPrepF32ALogInitLoader", VT_F32, true);
 
@@ -668,6 +676,7 @@ fn makeWyPrepGraph(comptime id: []const u8, comptime loader: *const tree.KernelN
 }
 
 pub const graph_gdn_wy_prep_v6_bf16 = makeWyPrepGraph("gdn_wy_prep_v6_bf16", &node_gdn_wy_prep_bf16_loader);
+pub const graph_gdn_wy_prep_v6_bf16_init = makeWyPrepGraph("gdn_wy_prep_v6_bf16_init", &node_gdn_wy_prep_bf16_init_loader);
 pub const graph_gdn_wy_prep_v6_f32_alog = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog", &node_gdn_wy_prep_f32_alog_loader);
 pub const graph_gdn_wy_prep_v6_f32_alog_init = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog_init", &node_gdn_wy_prep_f32_alog_init_loader);
 
@@ -761,9 +770,11 @@ fn makeWyStateOutStore(
 }
 
 pub const node_gdn_wy_so_bf16_noinit_loader = makeWyStateOutLoader("gdn_wy_so_bf16_noinit_loader", "GdnWyStateOutBf16NoInitLoader", VT_BF16, false);
+pub const node_gdn_wy_so_bf16_init_loader = makeWyStateOutLoader("gdn_wy_so_bf16_init_loader", "GdnWyStateOutBf16InitLoader", VT_BF16, true);
 pub const node_gdn_wy_so_f32_noinit_loader = makeWyStateOutLoader("gdn_wy_so_f32_noinit_loader", "GdnWyStateOutF32NoInitLoader", VT_F32, false);
 pub const node_gdn_wy_so_f32_init_loader = makeWyStateOutLoader("gdn_wy_so_f32_init_loader", "GdnWyStateOutF32InitLoader", VT_F32, true);
 
+pub const node_gdn_wy_so_bf16_aligned_store = makeWyStateOutStore("gdn_wy_so_bf16_aligned_store", "GdnWyStateOutBf16AlignedStore", VT_BF16);
 pub const node_gdn_wy_so_bf16_tail_store = makeWyStateOutStore("gdn_wy_so_bf16_tail_store", "GdnWyStateOutBf16TailStore", VT_BF16);
 pub const node_gdn_wy_so_f32_aligned_store = makeWyStateOutStore("gdn_wy_so_f32_aligned_store", "GdnWyStateOutF32AlignedStore", VT_F32);
 pub const node_gdn_wy_so_f32_tail_store = makeWyStateOutStore("gdn_wy_so_f32_tail_store", "GdnWyStateOutF32TailStore", VT_F32);
@@ -811,9 +822,24 @@ fn makeWyStateOutGraph(
     };
 }
 
+pub const graph_gdn_wy_state_out_v6_dv8_bf16_aligned = makeWyStateOutGraph(
+    "gdn_wy_state_out_v6_dv8_bf16_aligned",
+    &node_gdn_wy_so_bf16_noinit_loader,
+    &node_gdn_wy_so_bf16_aligned_store,
+);
+pub const graph_gdn_wy_state_out_v6_dv8_bf16_aligned_init = makeWyStateOutGraph(
+    "gdn_wy_state_out_v6_dv8_bf16_aligned_init",
+    &node_gdn_wy_so_bf16_init_loader,
+    &node_gdn_wy_so_bf16_aligned_store,
+);
 pub const graph_gdn_wy_state_out_v6_dv8_bf16_tail = makeWyStateOutGraph(
     "gdn_wy_state_out_v6_dv8_bf16_tail",
     &node_gdn_wy_so_bf16_noinit_loader,
+    &node_gdn_wy_so_bf16_tail_store,
+);
+pub const graph_gdn_wy_state_out_v6_dv8_bf16_tail_init = makeWyStateOutGraph(
+    "gdn_wy_state_out_v6_dv8_bf16_tail_init",
+    &node_gdn_wy_so_bf16_init_loader,
     &node_gdn_wy_so_bf16_tail_store,
 );
 pub const graph_gdn_wy_state_out_v6_dv8_f32_aligned = makeWyStateOutGraph(
@@ -838,6 +864,265 @@ pub const graph_gdn_wy_state_out_v6_dv8_f32_tail_init = makeWyStateOutGraph(
 );
 
 // ============================================================================
+// 6. GdnNormGateRotCore (`tnx_gdn_norm_gate_rot`, EPI_MODE == 1)
+// ============================================================================
+
+const TILES_NGR = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_FWHT_BLOCK, .k = SUPPORTED_FWHT_BLOCK }};
+
+pub const node_gdn_ngr_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ngr_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_NGR,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            roBuf("y", VT_BF16),
+            roBuf("z_buf", VT_BF16),
+            roBuf("norm_w", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_FWHT_BLOCK,
+        .cpp_symbol = "GdnNormGateRotBf16Loader",
+        .cpp_header = "gdn/gdn_norm_gate_rot_core.qkh.hpp",
+    },
+    refStub("gdn_ngr_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gdn_ngr_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ngr_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_NGR,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            woBuf("x_rot", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_FWHT_BLOCK,
+        .cpp_symbol = "GdnNormGateRotBf16Store",
+        .cpp_header = "gdn/gdn_norm_gate_rot_core.qkh.hpp",
+    },
+    refStub("gdn_ngr_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_gdn_norm_gate_rot_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "gdn_norm_gate_rot_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_NGR,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "hv", .spec = .scalar_u32, .required = true },
+                    .{ .name = "z_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "z_stride", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_FWHT_BLOCK,
+                .cpp_symbol = "GdnNormGateRotCore",
+                .cpp_header = "gdn/gdn_norm_gate_rot_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            refStub("gdn_norm_gate_rot_core"),
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_gdn_ngr_bf16_loader,
+                .store = &node_gdn_ngr_bf16_store,
+            },
+            makeMapSlots(&TILES_NGR, VT_BF16, VT_BF16),
+        ),
+    },
+};
+
+// ============================================================================
+// 7. GdnDecode1DispCore (`tnx_gdn_decode_1disp_strided`, EPI_MODE == 11)
+// ============================================================================
+
+const TILES_D1D = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_DK, .k = SUPPORTED_DK }};
+
+fn makeDecode1DispLoader(
+    comptime id: []const u8,
+    comptime sym: []const u8,
+    comptime state_vt: c.ValueType,
+    comptime a_log_vt: c.ValueType,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_D1D,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                roBuf("qkv", VT_BF16),
+                roBuf("a_in", VT_BF16),
+                roBuf("b_in", VT_BF16),
+                roBuf("conv_state", VT_BF16),
+                roBuf("state_in", state_vt),
+                roBuf("conv_w", VT_BF16),
+                roBuf("a_log", a_log_vt),
+                roBuf("dt_bias", VT_BF16),
+                roBuf("q_scale", VT_BF16),
+                roBuf("k_scale", VT_BF16),
+                roBuf("z_buf", VT_BF16),
+                roBuf("norm_w", VT_BF16),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = "gdn/gdn_decode_1disp_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeDecode1DispStore(
+    comptime id: []const u8,
+    comptime sym: []const u8,
+    comptime state_vt: c.ValueType,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_D1D,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                woBuf("x_rot", VT_BF16),
+                woBuf("conv_out", VT_BF16),
+                woBuf("state_out", state_vt),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = "gdn/gdn_decode_1disp_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_gdn_d1d_bf16_loader = makeDecode1DispLoader("gdn_d1d_bf16_loader", "GdnDecode1DispBf16Loader", VT_BF16, VT_BF16);
+pub const node_gdn_d1d_bf16_f32_alog_loader = makeDecode1DispLoader("gdn_d1d_bf16_f32_alog_loader", "GdnDecode1DispBf16F32ALogLoader", VT_BF16, VT_F32);
+pub const node_gdn_d1d_f32_loader = makeDecode1DispLoader("gdn_d1d_f32_loader", "GdnDecode1DispF32Loader", VT_F32, VT_F32);
+
+pub const node_gdn_d1d_bf16_store = makeDecode1DispStore("gdn_d1d_bf16_store", "GdnDecode1DispBf16Store", VT_BF16);
+pub const node_gdn_d1d_f32_store = makeDecode1DispStore("gdn_d1d_f32_store", "GdnDecode1DispF32Store", VT_F32);
+
+fn makeDecode1DispGraph(
+    comptime id: []const u8,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_D1D,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "tl", .spec = .scalar_u32, .required = true },
+                        .{ .name = "qs_stride", .spec = .scalar_u32, .required = true },
+                        .{ .name = "ab_stride", .spec = .scalar_u32, .required = true },
+                        .{ .name = "a_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "b_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "z_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "z_stride", .spec = .scalar_u32, .required = true },
+                        .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_DK,
+                    .cpp_symbol = "GdnDecode1DispCore",
+                    .cpp_header = "gdn/gdn_decode_1disp_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                DECODE_1DISP_SMEM_BYTES,
+                refStub("gdn_decode_1disp_core"),
+                METAL_ONLY_BACKEND,
+                .{
+                    .in = loader,
+                    .store = store,
+                },
+                makeMapSlots(&TILES_D1D, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_gdn_decode_1disp_strided_bf16 = makeDecode1DispGraph(
+    "gdn_decode_1disp_strided_bf16",
+    &node_gdn_d1d_bf16_loader,
+    &node_gdn_d1d_bf16_store,
+);
+pub const graph_gdn_decode_1disp_strided_bf16_f32_alog = makeDecode1DispGraph(
+    "gdn_decode_1disp_strided_bf16_f32_alog",
+    &node_gdn_d1d_bf16_f32_alog_loader,
+    &node_gdn_d1d_bf16_store,
+);
+pub const graph_gdn_decode_1disp_strided_f32 = makeDecode1DispGraph(
+    "gdn_decode_1disp_strided_f32",
+    &node_gdn_d1d_f32_loader,
+    &node_gdn_d1d_f32_store,
+);
+
+// ============================================================================
 // Registered GDN graph table + ABI params structs
 // ============================================================================
 
@@ -847,13 +1132,21 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps1_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps4_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_prep_v6_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_wy_prep_v6_bf16_init, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_prep_v6_f32_alog, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_prep_v6_f32_alog_init, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_aligned, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_aligned_init, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_tail, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_tail_init, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_aligned, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_aligned_init, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail_init, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_norm_gate_rot_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_decode_1disp_strided_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_decode_1disp_strided_bf16_f32_alog, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_decode_1disp_strided_f32, .math_mode = "mlx_safe" },
 };
 
 pub const RotAndAbParams = extern struct {
@@ -873,6 +1166,24 @@ pub const WyStateOutParams = extern struct {
     seq_len: u32,
 };
 
+pub const NormGateRotParams = extern struct {
+    hv: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+pub const Decode1DispParams = extern struct {
+    tl: u32,
+    qs_stride: u32,
+    ab_stride: u32,
+    a_off: u32,
+    b_off: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
 comptime {
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
@@ -886,6 +1197,10 @@ comptime {
         }
         const expected_size: usize = if (std.mem.startsWith(u8, rid, "gdn_wy_state_out_"))
             @sizeOf(WyStateOutParams)
+        else if (std.mem.eql(u8, rid, "gdn_norm_gate_rot_bf16"))
+            @sizeOf(NormGateRotParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_decode_1disp_"))
+            @sizeOf(Decode1DispParams)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {

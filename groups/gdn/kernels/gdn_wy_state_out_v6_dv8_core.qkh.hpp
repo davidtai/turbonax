@@ -13,9 +13,11 @@
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::in_t`:
 //       * `GdnWyStateOutBf16NoInitLoader` (`StT=bfloat, HasSsmInit=false`, main served row)
+//       * `GdnWyStateOutBf16InitLoader`   (`StT=bfloat, HasSsmInit=true`)
 //       * `GdnWyStateOutF32NoInitLoader`  (`StT=float,  HasSsmInit=false`)
 //       * `GdnWyStateOutF32InitLoader`    (`StT=float,  HasSsmInit=true`)
 //   - `Binding::store_t`:
+//       * `GdnWyStateOutBf16AlignedStore` (`StT=bfloat, SOutTail=false`)
 //       * `GdnWyStateOutBf16TailStore`    (`StT=bfloat, SOutTail=true`,  main served row)
 //       * `GdnWyStateOutF32AlignedStore`  (`StT=float,  SOutTail=false`)
 //       * `GdnWyStateOutF32TailStore`     (`StT=float,  SOutTail=true`)
@@ -103,6 +105,12 @@ struct GdnWyStateOutBf16NoInitLoader {
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
+struct GdnWyStateOutBf16InitLoader {
+    typedef GdnWyStateOutLoader<false, true> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
 struct GdnWyStateOutF32NoInitLoader {
     typedef GdnWyStateOutLoader<true, false> Impl;
     template <typename CtxT>
@@ -141,6 +149,12 @@ struct GdnWyStateOutStore {
         }
     }
 #endif
+};
+
+struct GdnWyStateOutBf16AlignedStore {
+    typedef GdnWyStateOutStore<false, false> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
 };
 
 struct GdnWyStateOutBf16TailStore {

@@ -25,6 +25,7 @@ pub const SUPPORTED_DK: u32 = graphs.SUPPORTED_DK; // 128
 pub const SUPPORTED_DV: u32 = graphs.SUPPORTED_DV; // 128
 pub const SUPPORTED_CHUNK_BT: u32 = graphs.SUPPORTED_CHUNK_BT; // 64
 pub const MIN_SEQ_LEN: u32 = graphs.SUPPORTED_WY_MIN_SEQ_LEN; // 64
+pub const MAX_BATCH: u32 = graphs.SUPPORTED_WY_MAX_BATCH; // 1
 pub const SUPPORTED_DV_SPLIT: u32 = graphs.SUPPORTED_DV_SPLIT; // 8
 
 pub const WyStateOutSpec = struct {
@@ -74,7 +75,7 @@ fn validateWyStateOutDims(
     const so = facts.get(.state_out) orelse return error.InvalidShape;
 
     const batch = try op_contract.checkedPosDimU32(gc.shape[0]);
-    if (batch != 1) return error.InvalidShape;
+    if (batch > MAX_BATCH) return error.InvalidShape;
     if (gc.shape[1] != SUPPORTED_HV or gc.shape[3] != SUPPORTED_CHUNK_BT) return error.InvalidShape;
     const n_chunks = try op_contract.checkedPosDimU32(gc.shape[2]);
     if (n_chunks > std.math.maxInt(i32) / SUPPORTED_CHUNK_BT) return error.InvalidShape;
@@ -85,10 +86,6 @@ fn validateWyStateOutDims(
     const state_f32 = so.dtype == .float32;
     const s_out_tail = (seq_len % SUPPORTED_CHUNK_BT) != 0;
     const has_ssm_init = si != null;
-
-    // Only the 5 recorded served combinations exist:
-    //   (bf16, tail, no_init) and (f32, aligned/tail, no_init/init).
-    if (!state_f32 and (!s_out_tail or has_ssm_init)) return error.InvalidDType;
 
     if (si) |sif| {
         if (sif.dtype != so.dtype) return error.InvalidDType;
@@ -179,7 +176,10 @@ pub const WY_STATE_OUT_CONTRACT: op_contract.OpContract(WyStateOutArg, common.Ro
     }),
     .kernels = .init(.{
         .metal = &.{
+            fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_metal_fn,
+            fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_init_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_metal_fn,
+            fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_init_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_init_metal_fn,
             fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_metal_fn,
@@ -212,11 +212,23 @@ pub fn encodeWyStateOutV6Dv8(
         .state_out = spec.state_out.facts(),
     });
     const v = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &facts, {});
-    const bundle: qs.KernelBundle = if (!v.dims.state_f32) .{
+    const bundle: qs.KernelBundle = if (!v.dims.state_f32) (if (!v.dims.s_out_tail and !v.dims.has_ssm_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_metal_math_mode,
+    } else if (!v.dims.s_out_tail and v.dims.has_ssm_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_init_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_init_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_aligned_init_metal_math_mode,
+    } else if (!v.dims.has_ssm_init) .{
         .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_metal_fn,
         .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_metal_msl,
         .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_metal_math_mode,
-    } else if (!v.dims.s_out_tail and !v.dims.has_ssm_init) .{
+    } else .{
+        .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_init_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_init_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_bf16_tail_init_metal_math_mode,
+    }) else if (!v.dims.s_out_tail and !v.dims.has_ssm_init) .{
         .fn_name_z = fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_metal_fn,
         .msl_source = fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_metal_msl,
         .math_mode = fusion_gen.gdn_wy_state_out_v6_dv8_f32_aligned_metal_math_mode,
@@ -279,18 +291,21 @@ pub fn encodeWyStateOutV6Dv8(
 }
 
 test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
-    const r0 = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
-    const r1 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_aligned.single;
-    const r2 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail.single;
-    inline for (.{ r0, r1, r2 }) |root| {
+    const r0 = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_aligned.single;
+    const r1 = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
+    const r2 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_aligned.single;
+    const r3 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail.single;
+    inline for (.{ r0, r1, r2, r3 }) |root| {
         try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "q"));
         try std.testing.expectEqual(@as(u32, 6), comptime common.bufSlot(root, "y"));
         try std.testing.expectEqual(@as(u32, 7), comptime common.bufSlot(root, "state_out"));
         try std.testing.expectEqual(@as(u32, 8), comptime common.paramsSlot(root));
     }
-    const r3 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_aligned_init.single;
-    const r4 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
-    inline for (.{ r3, r4 }) |root| {
+    const r4 = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_aligned_init.single;
+    const r5 = graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail_init.single;
+    const r6 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_aligned_init.single;
+    const r7 = graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
+    inline for (.{ r4, r5, r6, r7 }) |root| {
         try std.testing.expectEqual(@as(u32, 6), comptime common.bufSlot(root, "state_in"));
         try std.testing.expectEqual(@as(u32, 7), comptime common.bufSlot(root, "y"));
         try std.testing.expectEqual(@as(u32, 8), comptime common.bufSlot(root, "state_out"));
@@ -298,48 +313,68 @@ test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
     }
 
     const ok: op_contract.Facts(WyStateOutArg) = .init(.{
-        .q = common.makeFakeFacts(&.{ 1, 1280, 16, 128 }, .bfloat16, 1),
-        .k = common.makeFakeFacts(&.{ 1, 1280, 16, 128 }, .bfloat16, 2),
-        .w = common.makeFakeFacts(&.{ 1, 32, 20, 64, 128 }, .bfloat16, 3),
-        .u = common.makeFakeFacts(&.{ 1, 32, 20, 64, 128 }, .bfloat16, 4),
-        .a = common.makeFakeFacts(&.{ 1, 32, 20, 64, 64 }, .bfloat16, 5),
-        .g_cum = common.makeFakeFacts(&.{ 1, 32, 20, 64 }, .float32, 6),
+        .q = common.makeFakeFacts(&.{ MAX_BATCH, 1280, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 1),
+        .k = common.makeFakeFacts(&.{ MAX_BATCH, 1280, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 2),
+        .w = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 3),
+        .u = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 4),
+        .a = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_CHUNK_BT }, .bfloat16, 5),
+        .g_cum = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT }, .float32, 6),
         .state_in = null,
-        .y = common.makeFakeFacts(&.{ 1, 1279, 32, 128 }, .bfloat16, 7),
-        .state_out = common.makeFakeFacts(&.{ 1, 32, 128, 128 }, .bfloat16, 8),
+        .y = common.makeFakeFacts(&.{ MAX_BATCH, 1279, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 7),
+        .state_out = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 8),
     });
     const v = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &ok, {});
     try std.testing.expectEqual(@as(u32, 20), v.dims.n_chunks);
     try std.testing.expectEqual(@as(u32, 1279), v.dims.seq_len);
     try std.testing.expect(v.dims.s_out_tail);
 
-    // Unsupported combination: bf16 aligned without tail fails closed.
-    var bad_bf_aligned = ok;
-    bad_bf_aligned.set(.y, common.makeFakeFacts(&.{ 1, 1280, 32, 128 }, .bfloat16, 7));
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bad_bf_aligned, {}));
+    // All 4 BF16 combinations ({aligned, tail} x {no_init, init}) validate cleanly.
+    var bf_aligned = ok;
+    bf_aligned.set(.y, common.makeFakeFacts(&.{ MAX_BATCH, 1280, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 7));
+    const va = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bf_aligned, {});
+    try std.testing.expect(!va.dims.state_f32 and !va.dims.s_out_tail and !va.dims.has_ssm_init);
 
-    // Refuses batch > 1 (gate-verified domain is B == 1).
+    var bf_aligned_init = bf_aligned;
+    bf_aligned_init.set(.state_in, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 9));
+    const vai = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bf_aligned_init, {});
+    try std.testing.expect(!vai.dims.state_f32 and !vai.dims.s_out_tail and vai.dims.has_ssm_init);
+
+    var bf_tail_init = ok;
+    bf_tail_init.set(.state_in, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 9));
+    const vti = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bf_tail_init, {});
+    try std.testing.expect(!vti.dims.state_f32 and vti.dims.s_out_tail and vti.dims.has_ssm_init);
+
+    // Mismatched state_in vs state_out dtype fails closed.
+    var bad_st_mix = bf_tail_init;
+    bad_st_mix.set(.state_in, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .float32, 9));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &bad_st_mix, {}));
+
+    // Refuses batch > MAX_BATCH (gate-verified domain is B == 1).
     var b2 = ok;
-    b2.set(.q, common.makeFakeFacts(&.{ 2, 1280, 16, 128 }, .bfloat16, 1));
-    b2.set(.k, common.makeFakeFacts(&.{ 2, 1280, 16, 128 }, .bfloat16, 2));
-    b2.set(.w, common.makeFakeFacts(&.{ 2, 32, 20, 64, 128 }, .bfloat16, 3));
-    b2.set(.u, common.makeFakeFacts(&.{ 2, 32, 20, 64, 128 }, .bfloat16, 4));
-    b2.set(.a, common.makeFakeFacts(&.{ 2, 32, 20, 64, 64 }, .bfloat16, 5));
-    b2.set(.g_cum, common.makeFakeFacts(&.{ 2, 32, 20, 64 }, .float32, 6));
-    b2.set(.y, common.makeFakeFacts(&.{ 2, 1279, 32, 128 }, .bfloat16, 7));
-    b2.set(.state_out, common.makeFakeFacts(&.{ 2, 32, 128, 128 }, .bfloat16, 8));
+    b2.set(.q, common.makeFakeFacts(&.{ MAX_BATCH + 1, 1280, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 1));
+    b2.set(.k, common.makeFakeFacts(&.{ MAX_BATCH + 1, 1280, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 2));
+    b2.set(.w, common.makeFakeFacts(&.{ MAX_BATCH + 1, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 3));
+    b2.set(.u, common.makeFakeFacts(&.{ MAX_BATCH + 1, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 4));
+    b2.set(.a, common.makeFakeFacts(&.{ MAX_BATCH + 1, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT, SUPPORTED_CHUNK_BT }, .bfloat16, 5));
+    b2.set(.g_cum, common.makeFakeFacts(&.{ MAX_BATCH + 1, SUPPORTED_HV, 20, SUPPORTED_CHUNK_BT }, .float32, 6));
+    b2.set(.y, common.makeFakeFacts(&.{ MAX_BATCH + 1, 1279, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 7));
+    b2.set(.state_out, common.makeFakeFacts(&.{ MAX_BATCH + 1, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 8));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &b2, {}));
 
-    // Refuses seq_len < 64.
-    var s63 = ok;
-    s63.set(.q, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 1));
-    s63.set(.k, common.makeFakeFacts(&.{ 1, 64, 16, 128 }, .bfloat16, 2));
-    s63.set(.w, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 3));
-    s63.set(.u, common.makeFakeFacts(&.{ 1, 32, 1, 64, 128 }, .bfloat16, 4));
-    s63.set(.a, common.makeFakeFacts(&.{ 1, 32, 1, 64, 64 }, .bfloat16, 5));
-    s63.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1, 64 }, .float32, 6));
-    s63.set(.y, common.makeFakeFacts(&.{ 1, 63, 32, 128 }, .bfloat16, 7));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &s63, {}));
+    // Accepts exact MIN_SEQ_LEN (64) and refuses MIN_SEQ_LEN - 1 (63).
+    var s_min = ok;
+    s_min.set(.q, common.makeFakeFacts(&.{ MAX_BATCH, MIN_SEQ_LEN, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 1));
+    s_min.set(.k, common.makeFakeFacts(&.{ MAX_BATCH, MIN_SEQ_LEN, SUPPORTED_HK, SUPPORTED_DK }, .bfloat16, 2));
+    s_min.set(.w, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 1, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 3));
+    s_min.set(.u, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 1, SUPPORTED_CHUNK_BT, SUPPORTED_DK }, .bfloat16, 4));
+    s_min.set(.a, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 1, SUPPORTED_CHUNK_BT, SUPPORTED_CHUNK_BT }, .bfloat16, 5));
+    s_min.set(.g_cum, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, 1, SUPPORTED_CHUNK_BT }, .float32, 6));
+    s_min.set(.y, common.makeFakeFacts(&.{ MAX_BATCH, MIN_SEQ_LEN, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 7));
+    _ = try op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &s_min, {});
+
+    var s_under = s_min;
+    s_under.set(.y, common.makeFakeFacts(&.{ MAX_BATCH, MIN_SEQ_LEN - 1, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 7));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &s_under, {}));
 
     // Refuses huge n_chunks whose s_qk = n_chunks * 64 = 2^31 would overflow i32 (no @intCast trap/UB).
     // Use consistent fake facts with y.shape[1] = 2^31 - 1 so the seq_len window check alone would pass.
