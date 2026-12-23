@@ -15,6 +15,12 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_sum_topk_shared_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -64,6 +70,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const qsa_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/qsa/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -80,6 +92,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
                 .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },
+                .{ .name = "qsa_graphs", .module = qsa_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
             },
         }),
@@ -89,6 +102,7 @@ pub fn build(b: *std.Build) void {
     gen_cmd.setName("turbonax-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    gen_cmd.addFileArg(b.path("src/mpp.metal"));
     for (v2_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
@@ -100,6 +114,16 @@ pub fn build(b: *std.Build) void {
 
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const qsa_mod = b.addModule("turbonax_qsa", .{
+        .root_source_file = b.path("groups/qsa/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -120,6 +144,15 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_nax_int8_unit.step);
     step.dependOn(&run_nax_int8_unit.step);
 
+    const qsa_unit_test = b.addTest(.{
+        .name = "turbonax-qsa-test",
+        .root_module = qsa_mod,
+        .filters = v2_filters,
+    });
+    const run_qsa_unit = b.addRunArtifact(qsa_unit_test);
+    v2_step.dependOn(&run_qsa_unit.step);
+    step.dependOn(&run_qsa_unit.step);
+
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
         "python3",
@@ -135,6 +168,8 @@ pub fn build(b: *std.Build) void {
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_moe_fused.zig"));
+    table_check_cmd.addFileInput(b.path("src/attention/qsa.zig"));
+    table_check_cmd.addFileInput(b.path("groups/qsa/src/graphs.zig"));
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
@@ -179,6 +214,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
@@ -187,6 +223,9 @@ pub fn build(b: *std.Build) void {
     });
     pr1_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{
         .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_qsa_metal", .{
+        .root_source_file = b.path("src/attention/qsa.metal"),
     });
 
     // Host-only invariant test inside gpu_served_dispatch_gate.zig

@@ -47,9 +47,23 @@ SUM_TOPK_SHARED_BASES = (
 )
 GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
 ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
+QSA_BASES = {
+    "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
+    "tnx_qsa_kvstats_part": "qsa_kvstats_part",
+    "tnx_qsa_kvstats_merge": "qsa_kvstats_merge",
+    "tnx_qsa_kvprep_256": "qsa_kvprep_256",
+    "tnx_qsa_score_i8": "qsa_score_i8",
+    "tnx_qsa_select_packed": "qsa_select_packed",
+    "tnx_qsa_prefill_nax_i8_paired": "qsa_prefill_nax_i8_paired",
+    "tnx_qsa_decode_parts": "qsa_decode_parts",
+    "tnx_qsa_decode_merge": "qsa_decode_merge",
+}
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
+C1_SHAPE3_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
+C1_SHAPE4_RE = re.compile(r"c1:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C2_SHAPE_RE = re.compile(r"c2:8=\[(\d+),(\d+)\]")
 C3_SHAPE_RE = re.compile(r"c3:8=\[(\d+),(\d+)\]")
+C4_SHAPE3_RE = re.compile(r"c4:12=\[(\d+),(\d+),(\d+)\]")
 B0_LEN_RE = re.compile(r"\bb0=(\d+)\b")
 B1_LEN_RE = re.compile(r"\bb1=(\d+)\b")
 B2_LEN_RE = re.compile(r"\bb2=(\d+)\b")
@@ -57,6 +71,11 @@ B3_LEN_RE = re.compile(r"\bb3=(\d+)\b")
 B4_LEN_RE = re.compile(r"\bb4=(\d+)\b")
 B5_LEN_RE = re.compile(r"\bb5=(\d+)\b")
 B6_LEN_RE = re.compile(r"\bb6=(\d+)\b")
+B7_LEN_RE = re.compile(r"\bb7=(\d+)\b")
+B8_LEN_RE = re.compile(r"\bb8=(\d+)\b")
+B9_LEN_RE = re.compile(r"\bb9=(\d+)\b")
+B10_LEN_RE = re.compile(r"\bb10=(\d+)\b")
+B11_LEN_RE = re.compile(r"\bb11=(\d+)\b")
 
 DTYPE_BYTES = {
     "bfloat16": 2,
@@ -151,6 +170,23 @@ class RotRouterGateSpec:
 
 
 @dataclass(frozen=True)
+class QsaSpec:
+    elem_t: str
+    tgs: int
+    topk: int
+    digits: int
+    items_thr: int
+    gqa: int
+    ch: int
+    ns: int
+    blk_kv: bool
+    k_mode: int
+    v1_source: str
+    v1_header_define: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -165,6 +201,7 @@ class DispatchRow:
     sum_topk: SumTopkSpec | None
     group_small_m: GroupSmallMSpec | None
     rot_router_gate: RotRouterGateSpec | None
+    qsa: QsaSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -453,6 +490,85 @@ def derive_rot_router_gate_spec(base: str, tmpl: dict[str, str]) -> RotRouterGat
     )
 
 
+def derive_qsa_spec(base: str, tmpl: dict[str, str]) -> QsaSpec:
+    if base == "tnx_qsa_prep_idx_q":
+        return QsaSpec(
+            elem_t=tmpl["QNORM_T"], tgs=128, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=0, blk_kv=False, k_mode=19,
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 19\n",
+        )
+    if base == "tnx_qsa_kvstats_part":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=256, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=0, blk_kv=False, k_mode=22,
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 22\n",
+        )
+    if base == "tnx_qsa_kvstats_merge":
+        return QsaSpec(
+            elem_t="float32", tgs=256, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=0, blk_kv=False, k_mode=23,
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 23\n",
+        )
+    if base == "tnx_qsa_kvprep_256":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=256, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=0, blk_kv=(int(tmpl["BLK_KV"]) != 0), k_mode=24,
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 24\n",
+        )
+    if base == "tnx_qsa_score_i8":
+        return QsaSpec(
+            elem_t=tmpl["OUT_T"], tgs=int(tmpl["NSGVAL"]) * 32, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=0, blk_kv=False, k_mode=int(tmpl["K12_MODE"]),
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_NAX\n",
+            v1_defines="#define QSA_KERNEL 12\n",
+        )
+    if base == "tnx_qsa_select_packed":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=int(tmpl["TGS"]), topk=int(tmpl["K"]),
+            digits=int(tmpl["DIGITS"]), items_thr=int(tmpl["ITEMS_THR"]),
+            gqa=0, ch=0, ns=0, blk_kv=False, k_mode=int(tmpl["K2_FAST"]),
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 2\n#define QSA_SELECT_PACKED 1\n",
+        )
+    if base == "tnx_qsa_prefill_nax_i8_paired":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=128, topk=int(tmpl["TOPK_CAP"]), digits=0, items_thr=0,
+            gqa=int(tmpl["GQA"]), ch=0, ns=0, blk_kv=(int(tmpl["BLK_KV_VEC"]) == 0),
+            k_mode=int(tmpl["K21_MODE"]),
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_NAX\n",
+            v1_defines="#define QSA_KERNEL 21\n",
+        )
+    if base == "tnx_qsa_decode_parts":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=256, topk=0, digits=0, items_thr=0,
+            gqa=int(tmpl["GQA"]), ch=int(tmpl["CH"]), ns=0, blk_kv=False,
+            k_mode=int(tmpl["RATIO_DIV_CH"]),
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 7\n",
+        )
+    if base == "tnx_qsa_decode_merge":
+        return QsaSpec(
+            elem_t=tmpl["T"], tgs=256, topk=0, digits=0, items_thr=0,
+            gqa=0, ch=0, ns=int(tmpl["NS"]), blk_kv=False, k_mode=8,
+            v1_source="src/attention/qsa.metal",
+            v1_header_define="#define QSA_HEADER_STD\n",
+            v1_defines="#define QSA_KERNEL 8\n",
+        )
+    raise ValueError(f"Unknown QSA base_name: {base}")
+
+
 @dataclass(frozen=True)
 class V2SupportedSizes:
     max_compiled_bm: int
@@ -461,26 +577,51 @@ class V2SupportedSizes:
     supported_experts: int
     route_small_m_max_pairs: int
     router_max_m: int
+    qsa_idx_heads: int
+    qsa_idx_dim: int
+    qsa_head_dim: int
+    qsa_gqa_served: int
+    qsa_ratio_served: int
+    qsa_decode_ch: int
+    qsa_decode_ns_64: int
+    qsa_decode_ns_65: int
+    qsa_prefill_topk_cap: int
+    qsa_prefill_cap_r: int
 
 
-def read_v2_supported_sizes(graphs_zig_path: pathlib.Path) -> V2SupportedSizes:
+def read_v2_supported_sizes(
+    graphs_zig_path: pathlib.Path,
+    qsa_graphs_zig_path: pathlib.Path,
+) -> V2SupportedSizes:
     """Single-owner reader: extracts all compiled v2 sizes directly from
-    `groups/nax_int8/src/graphs.zig` so zero size literals are duplicated."""
+    `groups/nax_int8/src/graphs.zig` and `groups/qsa/src/graphs.zig` so zero size literals
+    are duplicated."""
     src = graphs_zig_path.read_text(encoding="utf-8")
+    qsa_src = qsa_graphs_zig_path.read_text(encoding="utf-8")
 
-    def extract(name: str) -> int:
-        m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", src)
+    def extract(text: str, path: pathlib.Path, name: str) -> int:
+        m = re.search(rf"pub const {name}:\s*u32\s*=\s*(\d+);", text)
         if not m:
-            raise ValueError(f"Could not parse `pub const {name}: u32` in {graphs_zig_path}")
+            raise ValueError(f"Could not parse `pub const {name}: u32` in {path}")
         return int(m.group(1))
 
     return V2SupportedSizes(
-        max_compiled_bm=extract("MAX_COMPILED_BM"),
-        supported_inter=extract("SUPPORTED_INTER"),
-        supported_k_out=extract("SUPPORTED_K_OUT"),
-        supported_experts=extract("SUPPORTED_EXPERTS"),
-        route_small_m_max_pairs=extract("ROUTE_SMALL_M_MAX_PAIRS"),
-        router_max_m=extract("ROUTER_MAX_M"),
+        max_compiled_bm=extract(src, graphs_zig_path, "MAX_COMPILED_BM"),
+        supported_inter=extract(src, graphs_zig_path, "SUPPORTED_INTER"),
+        supported_k_out=extract(src, graphs_zig_path, "SUPPORTED_K_OUT"),
+        supported_experts=extract(src, graphs_zig_path, "SUPPORTED_EXPERTS"),
+        route_small_m_max_pairs=extract(src, graphs_zig_path, "ROUTE_SMALL_M_MAX_PAIRS"),
+        router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
+        qsa_idx_heads=extract(qsa_src, qsa_graphs_zig_path, "IDX_HEADS"),
+        qsa_idx_dim=extract(qsa_src, qsa_graphs_zig_path, "IDX_DIM"),
+        qsa_head_dim=extract(qsa_src, qsa_graphs_zig_path, "HEAD_DIM"),
+        qsa_gqa_served=extract(qsa_src, qsa_graphs_zig_path, "GQA_SERVED"),
+        qsa_ratio_served=extract(qsa_src, qsa_graphs_zig_path, "RATIO_SERVED"),
+        qsa_decode_ch=extract(qsa_src, qsa_graphs_zig_path, "DECODE_CH"),
+        qsa_decode_ns_64=extract(qsa_src, qsa_graphs_zig_path, "DECODE_NS_64"),
+        qsa_decode_ns_65=extract(qsa_src, qsa_graphs_zig_path, "DECODE_NS_65"),
+        qsa_prefill_topk_cap=extract(qsa_src, qsa_graphs_zig_path, "PREFILL_TOPK_CAP"),
+        qsa_prefill_cap_r=extract(qsa_src, qsa_graphs_zig_path, "PREFILL_CAP_R"),
     )
 
 
@@ -491,14 +632,62 @@ def map_v2_graph(
     sum_topk: SumTopkSpec | None = None,
     group_small_m: GroupSmallMSpec | None = None,
     rot_router_gate: RotRouterGateSpec | None = None,
+    qsa: QsaSpec | None = None,
     sizes: V2SupportedSizes | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
-    supported sizes parsed from `groups/nax_int8/src/graphs.zig`.
+    supported sizes parsed from `groups/*/src/graphs.zig`.
     Every other row in the recording gets `None` and counts as uncovered.
     """
     if sizes is None:
-        raise ValueError("sizes (parsed from groups/nax_int8/src/graphs.zig) is required")
+        raise ValueError("sizes (parsed from groups/*/src/graphs.zig) is required")
+    if qsa is not None:
+        if base == "tnx_qsa_prep_idx_q" and qsa.elem_t == "bfloat16":
+            return "qsa_prep_idx_q_bf16"
+        if base == "tnx_qsa_kvstats_part" and qsa.elem_t == "bfloat16":
+            return "qsa_kvstats_part_bf16"
+        if base == "tnx_qsa_kvstats_merge":
+            return "qsa_kvstats_merge_f32"
+        if base == "tnx_qsa_kvprep_256" and qsa.elem_t == "bfloat16":
+            return "qsa_kvprep_256_blk_bf16" if qsa.blk_kv else "qsa_kvprep_256_flat_bf16"
+        if base == "tnx_qsa_score_i8" and qsa.elem_t == "float16" and qsa.tgs == 128 and qsa.k_mode == 3:
+            return "qsa_score_i8_nax_nsg4_f16"
+        if base == "tnx_qsa_select_packed" and qsa.k_mode == 1:
+            if qsa.elem_t == "float16" and qsa.tgs == 512 and qsa.topk == 512 and qsa.digits == 8 and qsa.items_thr == 16:
+                return "qsa_select_packed_f16_t512_k512_d8"
+            if qsa.elem_t == "float32" and qsa.tgs == 512 and qsa.topk == 512 and qsa.digits == 11 and qsa.items_thr == 16:
+                return "qsa_select_packed_f32_t512_k512_d11"
+            if qsa.elem_t == "float32" and qsa.tgs == 512 and qsa.topk == 64 and qsa.digits == 11 and qsa.items_thr == 16:
+                return "qsa_select_packed_f32_t512_k64_d11"
+            if qsa.elem_t == "float16" and qsa.tgs == 128 and qsa.topk == 512 and qsa.digits == 8 and qsa.items_thr == 32:
+                return "qsa_select_packed_f16_t128_k512_d8"
+            if qsa.elem_t == "float16" and qsa.tgs == 512 and qsa.topk == 512 and qsa.digits == 11 and qsa.items_thr == 16:
+                return "qsa_select_packed_f16_t512_k512_d11"
+            return None
+        if (
+            base == "tnx_qsa_prefill_nax_i8_paired"
+            and qsa.elem_t == "bfloat16"
+            and qsa.gqa == sizes.qsa_gqa_served
+            and qsa.topk == sizes.qsa_prefill_topk_cap
+            and qsa.k_mode == 11
+            and qsa.blk_kv
+        ):
+            return "qsa_prefill_nax_i8_paired_m11_bf16"
+        if (
+            base == "tnx_qsa_decode_parts"
+            and qsa.elem_t == "bfloat16"
+            and qsa.gqa == sizes.qsa_gqa_served
+            and qsa.ch == sizes.qsa_decode_ch
+            and qsa.k_mode == 1
+        ):
+            return "qsa_decode_parts_gqa8_ch32_bf16"
+        if base == "tnx_qsa_decode_merge" and qsa.elem_t == "bfloat16":
+            if qsa.ns == sizes.qsa_decode_ns_65:
+                return "qsa_decode_merge_ns65_bf16"
+            if qsa.ns == sizes.qsa_decode_ns_64:
+                return "qsa_decode_merge_ns64_bf16"
+            return None
+        return None
     if swiglu_rot is not None:
         if (
             swiglu_rot.in_t == "bfloat16"
@@ -642,22 +831,27 @@ def parse_recording_texts(
         is_sum_topk = base in SUM_TOPK_SHARED_BASES
         is_group_sm = base == GROUP_SMALL_M_BASE
         is_rot_rg = base == ROT_ROUTER_GATE_BASE
+        qsa_family = QSA_BASES.get(base)
         family = (
-            "hint8_gemv"
-            if is_gemv
+            qsa_family
+            if qsa_family is not None
             else (
-                "moe_swiglu_rot"
-                if is_swrot
+                "hint8_gemv"
+                if is_gemv
                 else (
-                    "moe_sum_topk_shared"
-                    if is_sum_topk
+                    "moe_swiglu_rot"
+                    if is_swrot
                     else (
-                        "moe_group_small_m_desc"
-                        if is_group_sm
+                        "moe_sum_topk_shared"
+                        if is_sum_topk
                         else (
-                            "moe_rot_router_gate"
-                            if is_rot_rg
-                            else ("builtin" if base == "<builtin>" else "other")
+                            "moe_group_small_m_desc"
+                            if is_group_sm
+                            else (
+                                "moe_rot_router_gate"
+                                if is_rot_rg
+                                else ("builtin" if base == "<builtin>" else "other")
+                            )
                         )
                     )
                 )
@@ -668,6 +862,7 @@ def parse_recording_texts(
         sum_topk = derive_sum_topk_spec(base, tmpl) if is_sum_topk else None
         group_sm = derive_group_small_m_spec(base, tmpl) if is_group_sm else None
         rot_rg = derive_rot_router_gate_spec(base, tmpl) if is_rot_rg else None
+        qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
 
         # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
@@ -851,6 +1046,191 @@ def parse_recording_texts(
                     )
                 n_dim = gy
                 k_dim = rot_rg.k_dim
+            elif qsa is not None:
+                if base == "tnx_qsa_prep_idx_q":
+                    if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 128) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected prep_idx_q grid/tg")
+                    n_q = gx // 128
+                    mb6 = B6_LEN_RE.search(bufs)
+                    if not mb6:
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing b6 in '{bufs}'")
+                    exp_out = max(4096, mlx_alloc_bucket(sizes.qsa_idx_heads * n_q * sizes.qsa_idx_dim * 2))
+                    if int(mb6.group(1)) != exp_out:
+                        raise ValueError(f"Detail line {dline_no} ({p}): prep_idx_q b6={mb6.group(1)} != {exp_out} (n_q={n_q})")
+                    n_dim = n_q
+                    k_dim = sizes.qsa_idx_dim
+                elif base == "tnx_qsa_kvstats_part":
+                    if kind != "th" or tx != 32 or ty != 8 or tz != 1 or gz != 1 or (gx % 32) != 0 or (gy % 8) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected kvstats_part grid/tg")
+                    mc = C1_SHAPE4_RE.search(cbytes)
+                    mb0, mb3, mb6 = B0_LEN_RE.search(bufs), B3_LEN_RE.search(bufs), B6_LEN_RE.search(bufs)
+                    if not (mc and mb0 and mb3 and mb6):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing kvstats_part shape/bufs in '{bufs}' | '{cbytes}'")
+                    b_s, hkv, kv_len, hd = (int(mc.group(i)) for i in (1, 2, 3, 4))
+                    n_splits = gx // 32
+                    if b_s != 1 or hd != sizes.qsa_head_dim or gy != 2 * hkv * 8:
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvstats_part shape mismatch [{b_s},{hkv},{kv_len},{hd}] gy={gy}")
+                    raw_kv = hkv * kv_len * hd * 2
+                    exp_part = max(4096, mlx_alloc_bucket(2 * hkv * n_splits * hd * 4))
+                    if int(mb0.group(1)) < raw_kv or int(mb3.group(1)) < raw_kv or int(mb6.group(1)) != exp_part:
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvstats_part buffer mismatch in '{bufs}' (need b0/b3>={raw_kv}, b6={exp_part})")
+                    n_dim = kv_len
+                    k_dim = n_splits
+                elif base == "tnx_qsa_kvstats_merge":
+                    if kind != "th" or gx != sizes.qsa_head_dim or tx != sizes.qsa_head_dim or ty != 1 or tz != 1 or gz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected kvstats_merge grid/tg")
+                    mc = C1_SHAPE4_RE.search(cbytes)
+                    mb0, mb3, mb4 = B0_LEN_RE.search(bufs), B3_LEN_RE.search(bufs), B4_LEN_RE.search(bufs)
+                    if not (mc and mb0 and mb3 and mb4):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing kvstats_merge shape/bufs")
+                    two, hkv, n_splits, hd = (int(mc.group(i)) for i in (1, 2, 3, 4))
+                    if two != 2 or hkv != gy or hd != sizes.qsa_head_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvstats_merge shape mismatch")
+                    exp_part = max(4096, mlx_alloc_bucket(2 * hkv * n_splits * hd * 4))
+                    exp_stat = max(4096, mlx_alloc_bucket(hkv * hd * 4))
+                    if int(mb0.group(1)) != exp_part or int(mb3.group(1)) != exp_stat or int(mb4.group(1)) != exp_stat:
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvstats_merge buffer mismatch")
+                    n_dim = hkv
+                    k_dim = n_splits
+                elif base == "tnx_qsa_kvprep_256":
+                    if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 256) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected kvprep_256 grid/tg")
+                    mc = C1_SHAPE4_RE.search(cbytes)
+                    mb0, mb3, mb9, mb10, mb11 = (
+                        B0_LEN_RE.search(bufs), B3_LEN_RE.search(bufs),
+                        B9_LEN_RE.search(bufs), B10_LEN_RE.search(bufs), B11_LEN_RE.search(bufs),
+                    )
+                    if not (mc and mb0 and mb3 and mb9 and mb10 and mb11):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing kvprep_256 shape/bufs")
+                    b_s, hkv, kv_len, hd = (int(mc.group(i)) for i in (1, 2, 3, 4))
+                    kv_pad = ((kv_len + 3) // 4) * 4 if qsa.blk_kv else kv_len
+                    exp_gx = ((hkv * kv_pad + 7) // 8) * 256
+                    if b_s != 1 or hd != sizes.qsa_head_dim or gx != exp_gx:
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvprep_256 grid/shape mismatch gx={gx} exp={exp_gx}")
+                    raw_kv = hkv * kv_len * hd * 2
+                    exp_q = max(4096, mlx_alloc_bucket(hkv * kv_pad * hd))
+                    exp_s = max(4096, mlx_alloc_bucket(hkv * kv_pad * 4))
+                    if (
+                        int(mb0.group(1)) < raw_kv or int(mb3.group(1)) < raw_kv
+                        or int(mb9.group(1)) != exp_q or int(mb10.group(1)) != exp_s or int(mb11.group(1)) != exp_q
+                    ):
+                        raise ValueError(f"Detail line {dline_no} ({p}): kvprep_256 buffer mismatch in '{bufs}'")
+                    n_dim = kv_len
+                    k_dim = hkv
+                elif base == "tnx_qsa_score_i8":
+                    if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gz != 1 or (gx % 128) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected score_i8 grid/tg")
+                    mc1 = C1_SHAPE4_RE.search(cbytes)
+                    mc4 = C4_SHAPE3_RE.search(cbytes)
+                    mb0, mb2, mb3, mb5, mb7 = (
+                        B0_LEN_RE.search(bufs), B2_LEN_RE.search(bufs),
+                        B3_LEN_RE.search(bufs), B5_LEN_RE.search(bufs), B7_LEN_RE.search(bufs),
+                    )
+                    if not (mc1 and mc4 and mb0 and mb2 and mb3 and mb5 and mb7):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing score_i8 shape/bufs")
+                    b_s, nh, rows_q, d_q = (int(mc1.group(i)) for i in (1, 2, 3, 4))
+                    bp, nb, d_p = (int(mc4.group(i)) for i in (1, 2, 3))
+                    if b_s != 1 or bp != 1 or nh != sizes.qsa_idx_heads or d_q != sizes.qsa_idx_dim or d_p != sizes.qsa_idx_dim:
+                        raise ValueError(f"Detail line {dline_no} ({p}): score_i8 shape mismatch")
+                    if gy != (rows_q + 63) // 64:
+                        raise ValueError(f"Detail line {dline_no} ({p}): score_i8 gy={gy} != ceil({rows_q}/64)")
+                    exp_qq = max(4096, mlx_alloc_bucket(nh * rows_q * d_q))
+                    exp_qs = max(4096, mlx_alloc_bucket(nh * rows_q * 4))
+                    exp_pq = max(4096, mlx_alloc_bucket(nb * d_p))
+                    exp_ps = max(4096, mlx_alloc_bucket(nb * 4))
+                    exp_out = max(4096, mlx_alloc_bucket(rows_q * nb * DTYPE_BYTES[qsa.elem_t]))
+                    if (
+                        int(mb0.group(1)) != exp_qq or int(mb2.group(1)) != exp_qs
+                        or int(mb3.group(1)) != exp_pq or int(mb5.group(1)) != exp_ps or int(mb7.group(1)) != exp_out
+                    ):
+                        raise ValueError(f"Detail line {dline_no} ({p}): score_i8 buffer mismatch in '{bufs}'")
+                    n_dim = rows_q
+                    k_dim = nb
+                elif base == "tnx_qsa_select_packed":
+                    if kind != "th" or gx != qsa.tgs or tx != qsa.tgs or ty != 1 or tz != 1 or gz != 1:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected select_packed grid/tg")
+                    mc1 = C1_SHAPE3_RE.search(cbytes)
+                    mb0, mb3 = B0_LEN_RE.search(bufs), B3_LEN_RE.search(bufs)
+                    if not (mc1 and mb0 and mb3):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing select_packed shape/bufs")
+                    b_s, seq_len, nb = (int(mc1.group(i)) for i in (1, 2, 3))
+                    if b_s != 1 or seq_len != gy:
+                        raise ValueError(f"Detail line {dline_no} ({p}): select_packed shape mismatch seq_len={seq_len} gy={gy}")
+                    esz = DTYPE_BYTES[qsa.elem_t]
+                    exp_sc = max(4096, mlx_alloc_bucket(seq_len * nb * esz))
+                    exp_ids = max(4096, mlx_alloc_bucket(seq_len * qsa.topk * 4))
+                    if int(mb0.group(1)) != exp_sc or int(mb3.group(1)) != exp_ids:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): recorded b0={mb0.group(1)}/b3={mb3.group(1)} != "
+                            f"expected select_packed ({exp_sc}/{exp_ids}) for seq={seq_len}, nb={nb}, K={qsa.topk}"
+                        )
+                    n_dim = seq_len
+                    k_dim = nb
+                elif base == "tnx_qsa_prefill_nax_i8_paired":
+                    if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gz != 1 or (gx % 128) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected prefill_nax_i8_paired grid/tg")
+                    mc1 = C1_SHAPE4_RE.search(cbytes)
+                    mb0, mb2, mb3, mb8, mb11 = (
+                        B0_LEN_RE.search(bufs), B2_LEN_RE.search(bufs),
+                        B3_LEN_RE.search(bufs), B8_LEN_RE.search(bufs), B11_LEN_RE.search(bufs),
+                    )
+                    if not (mc1 and mb0 and mb2 and mb3 and mb8 and mb11):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing prefill_nax_i8_paired shape/bufs")
+                    b_s, hq, q_len, hd = (int(mc1.group(i)) for i in (1, 2, 3, 4))
+                    hkv = gy
+                    if b_s != 1 or hd != sizes.qsa_head_dim or hq != hkv * qsa.gqa or gx != ((q_len + 1) // 2) * 128:
+                        raise ValueError(f"Detail line {dline_no} ({p}): prefill_nax_i8_paired grid/shape mismatch")
+                    exp_qq = max(4096, mlx_alloc_bucket(hq * q_len * hd))
+                    exp_qs = max(4096, mlx_alloc_bucket(hq * q_len * 4))
+                    exp_blk = max(4096, mlx_alloc_bucket(q_len * qsa.topk * 4))
+                    exp_out = max(4096, mlx_alloc_bucket(hq * q_len * hd * 2))
+                    if (
+                        int(mb0.group(1)) != exp_qq or int(mb2.group(1)) != exp_qs
+                        or int(mb8.group(1)) != exp_blk or int(mb11.group(1)) != exp_out
+                    ):
+                        raise ValueError(f"Detail line {dline_no} ({p}): prefill_nax_i8_paired buffer mismatch")
+                    kv_len_est = q_len if q_len >= 256 else 256
+                    exp_kq = max(4096, mlx_alloc_bucket(hkv * kv_len_est * hd))
+                    if int(mb3.group(1)) != exp_kq:
+                        raise ValueError(f"Detail line {dline_no} ({p}): prefill_nax_i8_paired b3={mb3.group(1)} != {exp_kq}")
+                    n_dim = q_len
+                    k_dim = kv_len_est
+                elif base == "tnx_qsa_decode_parts":
+                    if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gz != 1 or (gx % 256) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected decode_parts grid/tg")
+                    ns = gx // 256
+                    hkv = gy
+                    hq = hkv * qsa.gqa
+                    mb0, mb2, mb9, mb10 = (
+                        B0_LEN_RE.search(bufs), B2_LEN_RE.search(bufs),
+                        B9_LEN_RE.search(bufs), B10_LEN_RE.search(bufs),
+                    )
+                    if not (mb0 and mb2 and mb9 and mb10):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing decode_parts bufs")
+                    exp_q = max(4096, mlx_alloc_bucket(hq * sizes.qsa_head_dim * 2))
+                    exp_pacc = max(4096, mlx_alloc_bucket(hq * ns * sizes.qsa_head_dim * 4))
+                    exp_pml = max(4096, mlx_alloc_bucket(hq * ns * 2 * 4))
+                    if int(mb0.group(1)) != exp_q or int(mb9.group(1)) != exp_pacc or int(mb10.group(1)) != exp_pml:
+                        raise ValueError(
+                            f"Detail line {dline_no} ({p}): decode_parts buffer mismatch in '{bufs}' "
+                            f"(expected b0={exp_q}, b9={exp_pacc}, b10={exp_pml} for hkv={hkv}, ns={ns})"
+                        )
+                    n_dim = ns
+                    k_dim = hkv
+                elif base == "tnx_qsa_decode_merge":
+                    if kind != "th" or tx != 256 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 256) != 0:
+                        raise ValueError(f"Detail line {dline_no} ({p}): unexpected decode_merge grid/tg")
+                    hq = gx // 256
+                    mb0, mb1, mb2 = B0_LEN_RE.search(bufs), B1_LEN_RE.search(bufs), B2_LEN_RE.search(bufs)
+                    if not (mb0 and mb1 and mb2):
+                        raise ValueError(f"Detail line {dline_no} ({p}): missing decode_merge bufs")
+                    exp_pacc = max(4096, mlx_alloc_bucket(hq * qsa.ns * sizes.qsa_head_dim * 4))
+                    exp_pml = max(4096, mlx_alloc_bucket(hq * qsa.ns * 2 * 4))
+                    exp_out = max(4096, mlx_alloc_bucket(hq * sizes.qsa_head_dim * 2))
+                    if int(mb0.group(1)) != exp_pacc or int(mb1.group(1)) != exp_pml or int(mb2.group(1)) != exp_out:
+                        raise ValueError(f"Detail line {dline_no} ({p}): decode_merge buffer mismatch")
+                    n_dim = hq
+                    k_dim = qsa.ns
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
             agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
 
@@ -902,9 +1282,10 @@ def parse_recording_texts(
                 sum_topk=sum_topk,
                 group_small_m=group_sm,
                 rot_router_gate=rot_rg,
+                qsa=qsa,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
-                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk, group_sm, rot_rg, sizes),
+                v2_graph=map_v2_graph(base, gemv, swrot, sum_topk, group_sm, rot_rg, qsa, sizes),
             )
         )
 
@@ -1082,10 +1463,51 @@ def verify_sum_topk_rules_against_v1_text(
             )
 
 
+def verify_qsa_rules_against_v1_text(
+    qsa_zig_src: str,
+    rows: list[DispatchRow],
+    v1_qsa_label: str = "src/attention/qsa.zig",
+) -> None:
+    """Non-circular cross-check of `QsaSpec.v1_defines` and `v1_header_define` directly
+    against `src/attention/qsa.zig` (`QSA_SRC_*`, `QSA_HDR_*`, and `compileMetalKernel` calls).
+    """
+    bindings = {
+        "tnx_qsa_prep_idx_q": ("QSA_SRC_PREP_IDX_Q", "QSA_HDR_STD"),
+        "tnx_qsa_kvstats_part": ("QSA_SRC_KVSTATS_PART", "QSA_HDR_STD"),
+        "tnx_qsa_kvstats_merge": ("QSA_SRC_KVSTATS_MERGE", "QSA_HDR_STD"),
+        "tnx_qsa_kvprep_256": ("QSA_SRC_KVPREP_256", "QSA_HDR_STD"),
+        "tnx_qsa_score_i8": ("QSA_SRC_SCORE_I8", "QSA_HDR_NAX"),
+        "tnx_qsa_select_packed": ("QSA_SRC_SELECT_PACKED", "QSA_HDR_STD"),
+        "tnx_qsa_prefill_nax_i8_paired": ("QSA_SRC_PREFILL_NAX_I8_PAIRED", "QSA_HDR_NAX"),
+        "tnx_qsa_decode_parts": ("QSA_SRC_DECODE_PARTS", "QSA_HDR_STD"),
+        "tnx_qsa_decode_merge": ("QSA_SRC_DECODE_MERGE", "QSA_HDR_STD"),
+    }
+    parsed: dict[str, tuple[str, str]] = {}
+    for base, (src_c, hdr_c) in bindings.items():
+        m_s = re.search(rf'const {src_c}:\s*\[\*:0\]const u8\s*=\s*"([^"]+)"\s*\+\+\s*QSA_METAL_SRC;', qsa_zig_src)
+        m_h = re.search(rf'const {hdr_c}:\s*\[\*:0\]const u8\s*=\s*"([^"]+)"\s*\+\+\s*QSA_METAL_SRC;', qsa_zig_src)
+        m_call = re.search(rf'"{re.escape(base)}",.*?{src_c},\s*{hdr_c},', qsa_zig_src, re.S)
+        if not (m_s and m_h and m_call):
+            raise ValueError(f"Could not parse `{base}` -> ({src_c}, {hdr_c}) in {v1_qsa_label}")
+        parsed[base] = (m_h.group(1).replace("\\n", "\n"), m_s.group(1).replace("\\n", "\n"))
+
+    for r in rows:
+        if r.qsa is None:
+            continue
+        exp = parsed.get(r.base_name)
+        if exp is None or (r.qsa.v1_header_define, r.qsa.v1_defines) != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): qsa v1 defines/header mismatch vs {v1_qsa_label}.\n"
+                f"  got:      ({r.qsa.v1_header_define!r}, {r.qsa.v1_defines!r})\n"
+                f"  expected: {exp!r}"
+            )
+
+
 def verify_define_rules_against_v1_zig(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
+    v1_qsa_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
     verify_define_rules_against_v1_texts(
@@ -1099,6 +1521,7 @@ def verify_define_rules_against_v1_zig(
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_qsa_rules_against_v1_text(v1_qsa_zig_path.read_text(encoding="utf-8"), rows, str(v1_qsa_zig_path))
 
 
 def verify_moe_route_gate_rules_against_v1_text(
@@ -1170,8 +1593,23 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const SUPPORTED_EXPERTS: u32 = {sizes.supported_experts};")
     out.append(f"pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = {sizes.route_small_m_max_pairs};")
     out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")
+    out.append(f"pub const QSA_IDX_HEADS: u32 = {sizes.qsa_idx_heads};")
+    out.append(f"pub const QSA_IDX_DIM: u32 = {sizes.qsa_idx_dim};")
+    out.append(f"pub const QSA_HEAD_DIM: u32 = {sizes.qsa_head_dim};")
+    out.append(f"pub const QSA_GQA_SERVED: u32 = {sizes.qsa_gqa_served};")
+    out.append(f"pub const QSA_RATIO_SERVED: u32 = {sizes.qsa_ratio_served};")
+    out.append(f"pub const QSA_DECODE_CH: u32 = {sizes.qsa_decode_ch};")
+    out.append(f"pub const QSA_DECODE_NS_64: u32 = {sizes.qsa_decode_ns_64};")
+    out.append(f"pub const QSA_DECODE_NS_65: u32 = {sizes.qsa_decode_ns_65};")
+    out.append(f"pub const QSA_PREFILL_TOPK_CAP: u32 = {sizes.qsa_prefill_topk_cap};")
+    out.append(f"pub const QSA_PREFILL_CAP_R: u32 = {sizes.qsa_prefill_cap_r};")
     out.append("pub const GridKind = enum { th, tg };")
-    out.append("pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_rot_router_gate, builtin, other };")
+    out.append(
+        "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
+        "moe_group_small_m_desc, moe_rot_router_gate, qsa_prep_idx_q, qsa_kvstats_part, "
+        "qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, "
+        "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, builtin, other };"
+    )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
     out.append("")
     out.append("pub const RecordedShape = struct {")
@@ -1238,6 +1676,22 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const QsaSpec = struct {")
+    out.append("    elem_t: []const u8,")
+    out.append("    tgs: u32,")
+    out.append("    topk: u32,")
+    out.append("    digits: u32,")
+    out.append("    items_thr: u32,")
+    out.append("    gqa: u32,")
+    out.append("    ch: u32,")
+    out.append("    ns: u32,")
+    out.append("    blk_kv: bool,")
+    out.append("    k_mode: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_header_define: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -1252,6 +1706,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    sum_topk: ?SumTopkSpec,")
     out.append("    group_small_m: ?GroupSmallMSpec,")
     out.append("    rot_router_gate: ?RotRouterGateSpec,")
+    out.append("    qsa: ?QsaSpec,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -1337,6 +1792,25 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(rr.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(rr.v1_defines)}",')
             out.append("        },")
+        if r.qsa is None:
+            out.append("        .qsa = null,")
+        else:
+            q = r.qsa
+            out.append("        .qsa = .{")
+            out.append(f'            .elem_t = "{zig_escape(q.elem_t)}",')
+            out.append(f"            .tgs = {q.tgs},")
+            out.append(f"            .topk = {q.topk},")
+            out.append(f"            .digits = {q.digits},")
+            out.append(f"            .items_thr = {q.items_thr},")
+            out.append(f"            .gqa = {q.gqa},")
+            out.append(f"            .ch = {q.ch},")
+            out.append(f"            .ns = {q.ns},")
+            out.append(f"            .blk_kv = {'true' if q.blk_kv else 'false'},")
+            out.append(f"            .k_mode = {q.k_mode},")
+            out.append(f'            .v1_source = "{zig_escape(q.v1_source)}",')
+            out.append(f'            .v1_header_define = "{zig_escape(q.v1_header_define)}",')
+            out.append(f'            .v1_defines = "{zig_escape(q.v1_defines)}",')
+            out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
             out.append(
@@ -1378,6 +1852,7 @@ def run_negative_self_tests(
     v1_zig_path: pathlib.Path,
     v1_metal_path: pathlib.Path,
     v1_fused_zig_path: pathlib.Path,
+    v1_qsa_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
@@ -1385,6 +1860,7 @@ def run_negative_self_tests(
     zig_src = v1_zig_path.read_text(encoding="utf-8")
     metal_src = v1_metal_path.read_text(encoding="utf-8")
     fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
+    qsa_zig_src = v1_qsa_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
     # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
@@ -1424,6 +1900,7 @@ def run_negative_self_tests(
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
                     rot_router_gate=r.rot_router_gate,
+                    qsa=r.qsa,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1475,6 +1952,7 @@ def run_negative_self_tests(
                     sum_topk=r.sum_topk,
                     group_small_m=r.group_small_m,
                     rot_router_gate=r.rot_router_gate,
+                    qsa=r.qsa,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -1632,6 +2110,60 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse rot_router_gate M mutant was NOT caught!")
 
+    # Negative test 1h (non-circular): mutate QSA_SRC_SELECT_PACKED QSA_KERNEL 2 -> 3 in qsa.zig!
+    mut_qsa_sel = qsa_zig_src.replace(
+        'const QSA_SRC_SELECT_PACKED: [*:0]const u8 = "#define QSA_KERNEL 2\\n#define QSA_SELECT_PACKED 1\\n" ++ QSA_METAL_SRC;',
+        'const QSA_SRC_SELECT_PACKED: [*:0]const u8 = "#define QSA_KERNEL 3\\n#define QSA_SELECT_PACKED 1\\n" ++ QSA_METAL_SRC;',
+        1,
+    )
+    assert mut_qsa_sel != qsa_zig_src
+    try:
+        verify_qsa_rules_against_v1_text(mut_qsa_sel, rows, "<mutated-qsa-select-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS qsa select_packed kernel mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: qsa select_packed kernel mutant was NOT caught!")
+
+    # Negative test 1i (non-circular): mutate QSA_HDR_NAX -> QSA_HDR_STD on prefill_nax_i8_paired in qsa.zig!
+    mut_qsa_hdr = qsa_zig_src.replace(
+        "QSA_SRC_PREFILL_NAX_I8_PAIRED,\n            QSA_HDR_NAX,",
+        "QSA_SRC_PREFILL_NAX_I8_PAIRED,\n            QSA_HDR_STD,",
+        1,
+    )
+    assert mut_qsa_hdr != qsa_zig_src
+    try:
+        verify_qsa_rules_against_v1_text(mut_qsa_hdr, rows, "<mutated-qsa-hdr-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS qsa prefill NAX header mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: qsa prefill NAX header mutant was NOT caught!")
+
+    # Negative test 2c-qsa-sel (pre-parse): mutate nb=4431 -> nb=2048 on L274 select_packed BEFORE parsing!
+    qs_mut_lines = list(det_lines)
+    qs_idx = next(i for i, ln in enumerate(qs_mut_lines) if i >= 2 and "tnx_qsa_select_packed_half_512_512_8_1_16_" in ln and "c1:12=[1,17724,4431]" in ln)
+    qs_mut_lines[qs_idx] = qs_mut_lines[qs_idx].replace("c1:12=[1,17724,4431]", "c1:12=[1,17724,2048]", 1)
+    try:
+        parse_recording_texts("\n".join(qs_mut_lines) + "\n", sum_text, sizes, "<pre-parse-qsa-sel-nb-mutant>")
+    except ValueError as exc:
+        if "expected select_packed" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: qsa select_packed nb mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse qsa select_packed nb mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse qsa select_packed nb mutant was NOT caught!")
+
+    # Negative test 2c-qsa-dec (pre-parse): mutate gy=2 -> gy=4 on L262 decode_parts BEFORE parsing!
+    qd_mut_lines = list(det_lines)
+    qd_idx = next(i for i, ln in enumerate(qd_mut_lines) if i >= 2 and "tnx_qsa_decode_parts_bfloat16_t_8_32_1_" in ln and "\t16640\t2\t1\t" in ln)
+    qd_mut_lines[qd_idx] = qd_mut_lines[qd_idx].replace("\t16640\t2\t1\t", "\t16640\t4\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(qd_mut_lines) + "\n", sum_text, sizes, "<pre-parse-qsa-dec-gy-mutant>")
+    except ValueError as exc:
+        if "decode_parts buffer mismatch" not in exc.args[0]:
+            raise RuntimeError(f"FAIL: qsa decode_parts gy mutant failed for wrong reason: {exc.args[0]}")
+        print(f"[self-test] PASS pre-parse qsa decode_parts gy mutant caught by b0/b9/b10 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse qsa decode_parts gy mutant was NOT caught!")
+
     # Negative test 2d: verify rendered table diff catches drift.
     mut_rendered = rendered.replace(".k_dim = 4096", ".k_dim = 2048", 1)
     assert mut_rendered != rendered
@@ -1682,10 +2214,22 @@ def main() -> int:
         help="Verbatim v1 MoE fused host dispatch source for swiglu_rot and sum_topk define cross-check",
     )
     ap.add_argument(
+        "--v1-qsa-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/attention/qsa.zig"),
+        help="Verbatim v1 QSA host dispatch source for QSA_KERNEL and QSA_HEADER_* cross-check",
+    )
+    ap.add_argument(
         "--graphs-zig",
         type=pathlib.Path,
         default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
         help="Single-owner v2 graphs.zig defining MAX_COMPILED_BM, SUPPORTED_INTER, and SUPPORTED_K_OUT",
+    )
+    ap.add_argument(
+        "--qsa-graphs-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("groups/qsa/src/graphs.zig"),
+        help="Single-owner v2 QSA graphs.zig defining QSA_IDX_HEADS..QSA_PREFILL_CAP_R",
     )
     ap.add_argument(
         "--check",
@@ -1699,13 +2243,15 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    sizes = read_v2_supported_sizes(args.graphs_zig)
+    sizes = read_v2_supported_sizes(args.graphs_zig, args.qsa_graphs_zig)
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv, sizes)
-    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, args.v1_fused_zig, rows)
+    verify_define_rules_against_v1_zig(args.v1_zig, args.v1_metal, args.v1_fused_zig, args.v1_qsa_zig, rows)
     rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
 
     if args.self_test:
-        run_negative_self_tests(args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, sizes, rows, rendered)
+        run_negative_self_tests(
+            args.detail, args.tsv, args.v1_zig, args.v1_metal, args.v1_fused_zig, args.v1_qsa_zig, sizes, rows, rendered
+        )
 
     if args.check:
         if not args.out.exists():

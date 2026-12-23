@@ -1,0 +1,1273 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Composable Metal 4.0 QSA (Query-Sparse Attention) KGDAG graphs (`turbonax_qsa`).
+//!
+//! Single owner of ALL served QSA compile-time constants (exported as `#define TNX_QSA_*` by
+//! `turbonax-fusion-gen` and read by `scripts/gen_served_dispatch_table.py`).
+//!
+//! Covers all 15 served QSA prefill, selection, and S=1 decode rows:
+//!   - `qsa_prep_idx_q_bf16`                      (L234: `tnx_qsa_prep_idx_q`)
+//!   - `qsa_kvstats_part_bf16`                    (L254: `tnx_qsa_kvstats_part`)
+//!   - `qsa_kvstats_merge_f32`                    (L253: `tnx_qsa_kvstats_merge`)
+//!   - `qsa_kvprep_256_blk_bf16`                  (L257: `tnx_qsa_kvprep_256`, `BLK_KV=1`)
+//!   - `qsa_kvprep_256_flat_bf16`                 (L761: `tnx_qsa_kvprep_256`, `BLK_KV=0`)
+//!   - `qsa_score_i8_nax_nsg4_f16`                (L263: `tnx_qsa_score_i8`, `NSGVAL=4, K12_MODE=3, OUT_T=half`)
+//!   - `qsa_select_packed_f16_t512_k512_d8`       (L274: `half,  512, 512, 8,  1, 16`)
+//!   - `qsa_select_packed_f32_t512_k512_d11`      (L51:  `float, 512, 512, 11, 1, 16`)
+//!   - `qsa_select_packed_f32_t512_k64_d11`       (L237: `float, 512, 64,  11, 1, 16`)
+//!   - `qsa_select_packed_f16_t128_k512_d8`       (L308: `half,  128, 512, 8,  1, 32`)
+//!   - `qsa_select_packed_f16_t512_k512_d11`      (L350: `half,  512, 512, 11, 1, 16`)
+//!   - `qsa_prefill_nax_i8_paired_m11_bf16`       (L258: `tnx_qsa_prefill_nax_i8_paired`, `K21_MODE=11`)
+//!   - `qsa_decode_parts_gqa8_ch32_bf16`          (L262: `tnx_qsa_decode_parts`, `GQA=8, CH=32, RATIO_DIV_CH=1`)
+//!   - `qsa_decode_merge_ns65_bf16`               (L271: `tnx_qsa_decode_merge`, `NS=65`)
+//!   - `qsa_decode_merge_ns64_bf16`               (L759: `tnx_qsa_decode_merge`, `NS=64`)
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+const c = fusion.contract;
+const tree = fusion.tree;
+const params = fusion.params;
+
+pub const IDX_HEADS: u32 = 4;
+pub const IDX_DIM: u32 = 128;
+pub const HEAD_DIM: u32 = 256;
+pub const GQA_SERVED: u32 = 8;
+pub const RATIO_SERVED: u32 = 4;
+pub const DECODE_CH: u32 = 32;
+pub const DECODE_NS_64: u32 = 64;
+pub const DECODE_NS_65: u32 = 65;
+pub const PREFILL_TOPK_CAP: u32 = 512;
+pub const PREFILL_CAP_R: u32 = 514;
+
+comptime {
+    if (IDX_HEADS != 4) @compileError("QSA served graphs require IDX_HEADS == 4");
+    if (IDX_DIM != 128) @compileError("QSA served graphs require IDX_DIM == 128");
+    if (HEAD_DIM != 256) @compileError("QSA served graphs require HEAD_DIM == 256");
+    if (GQA_SERVED != 8) @compileError("QSA served graphs require GQA_SERVED == 8");
+    if (RATIO_SERVED != 4) @compileError("QSA served graphs require RATIO_SERVED == 4");
+    if (DECODE_CH != 32) @compileError("QSA served decode graphs require DECODE_CH == 32");
+    if (PREFILL_CAP_R != 514) @compileError("QsaPrefillNaxI8PairedCore requires PREFILL_CAP_R == 514");
+}
+
+pub const GraphEntry = struct {
+    graph: tree.Graph,
+    math_mode: []const u8 = "mlx_safe",
+};
+
+const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8, .int32, .uint32 };
+const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
+
+const ALL_VT: c.ValueTypeSet = .{
+    .dtypes = &ALL_DTYPES,
+    .quants = &ALL_QUANTS,
+};
+
+const ALL_ADDR: c.AddrSpaceSet = .{
+    .device_global = true,
+    .constant = true,
+    .threadgroup = false,
+};
+
+const ALL_DOMAINS: c.IndexDomainSet = .{
+    .element = true,
+    .row = true,
+    .col = true,
+    .block = true,
+    .group = true,
+    .tile = true,
+    .flat_param = true,
+    .indexed_list = false,
+    .mask = false,
+    .stencil_state = false,
+};
+
+const ROOT_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 10,
+};
+
+const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
+const VT_F32: c.ValueType = .{ .dtype = .float32 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
+const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
+
+const METAL_ONLY_BACKEND: c.BackendImpls = .{
+    .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
+    .cuda = null,
+    .hip = null,
+    .rdna4_hsa = null,
+};
+
+const FULL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+const COL_CONTEXT: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+fn makeRef(comptime tag: []const u8) *const fn (*tree.CpuRefContext) anyerror!void {
+    return struct {
+        fn run(ctx: *tree.CpuRefContext) anyerror!void {
+            try ctx.record(tag);
+        }
+    }.run;
+}
+
+const TILES_QSA = [_]c.TileShape{
+    .{ .m = 1, .n = HEAD_DIM, .k = IDX_DIM },
+};
+
+const ALL_TYPE_PAIRS = [_]c.TypePair{
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    .{ .in = VT_BF16, .out = VT_F32 },
+    .{ .in = VT_F32, .out = VT_F32 },
+    .{ .in = VT_F32, .out = VT_BF16 },
+    .{ .in = VT_F32, .out = VT_F16 },
+    .{ .in = VT_F16, .out = VT_F16 },
+    .{ .in = VT_I8, .out = VT_I8 },
+    .{ .in = VT_I32, .out = VT_I32 },
+};
+
+const MAP_SLOTS_QSA: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_QSA,
+        .accepted_type_pairs = &ALL_TYPE_PAIRS,
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_QSA,
+        .accepted_type_pairs = &ALL_TYPE_PAIRS,
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+fn bufRo(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } },
+        .required = true,
+    };
+}
+
+fn bufWo(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .{ .buffer_wo = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } },
+        .required = true,
+    };
+}
+
+// ── 1. QsaPrepIdxQCore (L234) ────────────────────────────────────────────────
+
+pub const node_qsa_rms_norm_rope64_hook: tree.KernelNode = tree.KernelNode.init(
+    "qsa_rms_norm_rope64_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_norm", VT_BF16),
+            bufRo("pos", VT_I32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaRmsNormRope64Hook",
+        .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+    },
+    makeRef("qsa_rms_norm_rope64_hook"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_idx_q_slice_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_idx_q_slice_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufRo("qk", VT_BF16)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaIdxQSliceLoader",
+        .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+    },
+    makeRef("qsa_idx_q_slice_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_rms_norm_rope64_hook,
+);
+
+pub const node_qsa_idx_q_transpose_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_idx_q_transpose_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufWo("out", VT_BF16)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaIdxQTransposeStore",
+        .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+    },
+    makeRef("qsa_idx_q_transpose_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_prep_idx_q_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_prep_idx_q_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "n_q", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_theta", .spec = .scalar_f32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                    .{ .name = "use_offset", .spec = .scalar_u32, .required = true },
+                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
+                    .{ .name = "qk_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "qk_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pos_s0", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaPrepIdxQCore",
+                .cpp_header = "qsa/qsa_prep_idx_q_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_prep_idx_q_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_idx_q_slice_loader, .store = &node_qsa_idx_q_transpose_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 2. QsaKvStatsPartCore (L254), QsaKvStatsMergeCore (L253), QsaKvPrep256Core (L257, L761) ──
+
+pub const node_qsa_kv_strided_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kv_strided_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{ bufRo("k", VT_BF16), bufRo("v", VT_BF16) },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvStridedBf16Loader",
+        .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+    },
+    makeRef("qsa_kv_strided_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_kvstats_part_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kvstats_part_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufWo("part", VT_F32)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvStatsPartStore",
+        .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+    },
+    makeRef("qsa_kvstats_part_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_kvstats_part_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_kvstats_part_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_splits", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s3", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaKvStatsPartCore",
+                .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            8 * HEAD_DIM * 4,
+            makeRef("qsa_kvstats_part_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_kv_strided_bf16_loader, .store = &node_qsa_kvstats_part_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+pub const node_qsa_kvstats_part_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kvstats_part_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufRo("part", VT_F32)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvStatsPartLoader",
+        .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+    },
+    makeRef("qsa_kvstats_part_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_kvstats_merge_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kvstats_merge_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{ bufWo("k_mu", VT_F32), bufWo("vm", VT_F32) },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvStatsMergeStore",
+        .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+    },
+    makeRef("qsa_kvstats_merge_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_kvstats_merge_f32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_kvstats_merge_f32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_splits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaKvStatsMergeCore",
+                .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_kvstats_merge_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_kvstats_part_loader, .store = &node_qsa_kvstats_merge_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+pub const node_qsa_kvprep_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_kvprep_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("k", VT_BF16),
+            bufRo("v", VT_BF16),
+            bufRo("k_mu", VT_F32),
+            bufRo("vm", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaKvPrepBf16Loader",
+        .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+    },
+    makeRef("qsa_kvprep_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeKvPrepStoreNode(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QSA,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                bufWo("kq", VT_I8),
+                bufWo("ks", VT_F32),
+                bufWo("vq", VT_I8),
+            },
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = HEAD_DIM,
+            .cpp_symbol = sym,
+            .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+        },
+        makeRef(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_qsa_kv_block_packed_store = makeKvPrepStoreNode("qsa_kv_block_packed_store", "QsaKvBlockPackedStore");
+pub const node_qsa_kv_flat_store = makeKvPrepStoreNode("qsa_kv_flat_store", "QsaKvFlatStore");
+
+fn makeKvPrepGraph(comptime id: []const u8, comptime store: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+                        .{ .name = "kv_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_s3", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "v_s3", .spec = .scalar_u32, .required = true },
+                        .{ .name = "mu_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "mu_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "vm_s1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "vm_s2", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = HEAD_DIM,
+                    .cpp_symbol = "QsaKvPrep256Core",
+                    .cpp_header = "qsa/qsa_kvprep_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                makeRef("qsa_kvprep_256_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &node_qsa_kvprep_bf16_loader, .store = store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_kvprep_256_blk_bf16 = makeKvPrepGraph("qsa_kvprep_256_blk_bf16", &node_qsa_kv_block_packed_store);
+pub const graph_qsa_kvprep_256_flat_bf16 = makeKvPrepGraph("qsa_kvprep_256_flat_bf16", &node_qsa_kv_flat_store);
+
+// ── 3. QsaScoreI8NaxCore (L263) ──────────────────────────────────────────────
+
+pub const node_qsa_score_i8_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_i8_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_q", VT_I8),
+            bufRo("q_s", VT_F32),
+            bufRo("pool_q", VT_I8),
+            bufRo("pool_s", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreI8Loader",
+        .cpp_header = "qsa/qsa_score_i8_core.qkh.hpp",
+    },
+    makeRef("qsa_score_i8_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_score_half_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_half_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufWo("out", VT_F16)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreHalfStore",
+        .cpp_header = "qsa/qsa_score_i8_core.qkh.hpp",
+    },
+    makeRef("qsa_score_half_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_score_i8_nax_nsg4_f16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_score_i8_nax_nsg4_f16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_tot_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_row_off", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nsh", .spec = .scalar_u32, .required = true },
+                    .{ .name = "causal_off", .spec = .scalar_i32, .required = true },
+                    .{ .name = "causal_ratio", .spec = .scalar_i32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaScoreI8NaxCore",
+                .cpp_header = "qsa/qsa_score_i8_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            4096 + 128,
+            makeRef("qsa_score_i8_nax_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_score_i8_loader, .store = &node_qsa_score_half_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 4. QsaSelectPackedCore (ALL 5 served rows: L274, L51, L237, L308, L350) ──
+
+pub const node_qsa_select_id_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_select_id_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufWo("ids", VT_I32)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaSelectIdStore",
+        .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
+    },
+    makeRef("qsa_select_id_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeSelectLoader(comptime id: []const u8, comptime sym: []const u8, comptime vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QSA,
+            .type_pairs = &.{.{ .in = vt, .out = vt }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{bufRo("scores", vt)},
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = IDX_DIM,
+            .cpp_symbol = sym,
+            .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
+        },
+        makeRef(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_qsa_select_f16_t512_k512_d8_loader = makeSelectLoader("qsa_select_f16_t512_k512_d8_loader", "QsaSelectHalf512K512D8Loader", VT_F16);
+pub const node_qsa_select_f32_t512_k512_d11_loader = makeSelectLoader("qsa_select_f32_t512_k512_d11_loader", "QsaSelectF32T512K512D11Loader", VT_F32);
+pub const node_qsa_select_f32_t512_k64_d11_loader = makeSelectLoader("qsa_select_f32_t512_k64_d11_loader", "QsaSelectF32T512K64D11Loader", VT_F32);
+pub const node_qsa_select_f16_t128_k512_d8_loader = makeSelectLoader("qsa_select_f16_t128_k512_d8_loader", "QsaSelectHalf128K512D8Loader", VT_F16);
+pub const node_qsa_select_f16_t512_k512_d11_loader = makeSelectLoader("qsa_select_f16_t512_k512_d11_loader", "QsaSelectHalf512K512D11Loader", VT_F16);
+
+fn selectSmemBytes(comptime tgs: u32, comptime digits: u32) u32 {
+    const bins: u32 = if (digits == 8) 256 else 2048;
+    const nbanks: u32 = if (digits == 8) 2 else 1;
+    const hist_db: u32 = if (digits == 8 and tgs >= 64) 2 else 1;
+    const hist_b: u32 = hist_db * nbanks * bins * 4;
+    const nsimd: u32 = tgs / 32;
+    const sgs_b: u32 = ((2 * nsimd * 4) + 15) & ~@as(u32, 15);
+    return hist_b + sgs_b + 32;
+}
+
+fn makeSelectGraph(
+    comptime id: []const u8,
+    comptime loader: *const tree.KernelNode,
+    comptime in_vt: c.ValueType,
+    comptime tgs: u32,
+    comptime digits: u32,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = in_vt, .out = VT_I32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nb", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_offset", .spec = .scalar_i32, .required = true },
+                        .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = IDX_DIM,
+                    .cpp_symbol = "QsaSelectPackedCore",
+                    .cpp_header = "qsa/qsa_select_packed_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                selectSmemBytes(tgs, digits),
+                makeRef("qsa_select_packed_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_qsa_select_id_store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_select_packed_f16_t512_k512_d8 =
+    makeSelectGraph("qsa_select_packed_f16_t512_k512_d8", &node_qsa_select_f16_t512_k512_d8_loader, VT_F16, 512, 8);
+pub const graph_qsa_select_packed_f32_t512_k512_d11 =
+    makeSelectGraph("qsa_select_packed_f32_t512_k512_d11", &node_qsa_select_f32_t512_k512_d11_loader, VT_F32, 512, 11);
+pub const graph_qsa_select_packed_f32_t512_k64_d11 =
+    makeSelectGraph("qsa_select_packed_f32_t512_k64_d11", &node_qsa_select_f32_t512_k64_d11_loader, VT_F32, 512, 11);
+pub const graph_qsa_select_packed_f16_t128_k512_d8 =
+    makeSelectGraph("qsa_select_packed_f16_t128_k512_d8", &node_qsa_select_f16_t128_k512_d8_loader, VT_F16, 128, 8);
+pub const graph_qsa_select_packed_f16_t512_k512_d11 =
+    makeSelectGraph("qsa_select_packed_f16_t512_k512_d11", &node_qsa_select_f16_t512_k512_d11_loader, VT_F16, 512, 11);
+
+// ── 5. QsaPrefillNaxI8PairedCore (L258, K21_MODE=11) ─────────────────────────
+
+pub const node_qsa_paired_blk_kv_i8_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_paired_blk_kv_i8_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q_q", VT_I8),
+            bufRo("q_s", VT_F32),
+            bufRo("k_q", VT_I8),
+            bufRo("k_s", VT_F32),
+            bufRo("v_q", VT_I8),
+            bufRo("blocks", VT_I32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaPairedBlkKvI8Loader",
+        .cpp_header = "qsa/qsa_prefill_nax_i8_paired_core.qkh.hpp",
+    },
+    makeRef("qsa_paired_blk_kv_i8_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_prefill_vm_scale_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_prefill_vm_scale_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("vm", VT_F32),
+            bufWo("out", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaPrefillVmScaleBf16Store",
+        .cpp_header = "qsa/qsa_prefill_nax_i8_paired_core.qkh.hpp",
+    },
+    makeRef("qsa_prefill_vm_scale_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_prefill_nax_i8_paired_m11_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_prefill_nax_i8_paired_m11_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
+                    .{ .name = "k_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kb", .spec = .scalar_u32, .required = true },
+                    .{ .name = "scale", .spec = .scalar_f32, .required = true },
+                    .{ .name = "h_blk_stride", .spec = .scalar_u32, .required = true },
+                    .{ .name = "bl_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "bl_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "vm_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "vm_s2", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaPrefillNaxI8PairedCore",
+                .cpp_header = "qsa/qsa_prefill_nax_i8_paired_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            12592,
+            makeRef("qsa_prefill_nax_i8_paired_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_paired_blk_kv_i8_loader, .store = &node_qsa_prefill_vm_scale_bf16_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 6. QsaDecodePartsCore (L262) & QsaDecodeMergeCore (L271 NS=65, L759 NS=64) ──
+
+pub const node_qsa_decode_kv_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_decode_kv_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("k", VT_BF16),
+            bufRo("v", VT_BF16),
+            bufRo("blocks", VT_I32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaDecodeKvBf16Loader",
+        .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_decode_kv_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_decode_partial_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_decode_partial_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("pacc", VT_F32),
+            bufWo("pml", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaDecodePartialStore",
+        .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_decode_partial_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_decode_parts_gqa8_ch32_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_decode_parts_gqa8_ch32_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "kb", .spec = .scalar_u32, .required = true },
+                    .{ .name = "scale", .spec = .scalar_f32, .required = true },
+                    .{ .name = "ns", .spec = .scalar_u32, .required = true },
+                    .{ .name = "bl_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "k_s3", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s1", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s2", .spec = .scalar_u32, .required = true },
+                    .{ .name = "v_s3", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaDecodePartsCore",
+                .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_decode_parts_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_decode_kv_bf16_loader, .store = &node_qsa_decode_partial_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+fn makeDecodeMergeLoader(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QSA,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                bufRo("pacc", VT_F32),
+                bufRo("pml", VT_F32),
+            },
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = HEAD_DIM,
+            .cpp_symbol = sym,
+            .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+        },
+        makeRef(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_qsa_decode_merge_ns65_loader = makeDecodeMergeLoader("qsa_decode_merge_ns65_loader", "QsaDecodeMergeNs65Loader");
+pub const node_qsa_decode_merge_ns64_loader = makeDecodeMergeLoader("qsa_decode_merge_ns64_loader", "QsaDecodeMergeNs64Loader");
+
+pub const node_qsa_decode_merge_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_decode_merge_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{bufWo("out", VT_BF16)},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaDecodeMergeBf16Store",
+        .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_decode_merge_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeDecodeMergeGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime ns: u32) tree.Graph {
+    const smem: u32 = ((ns + 1) * 4 + 15) & ~@as(u32, 15);
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "hq", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = HEAD_DIM,
+                    .cpp_symbol = "QsaDecodeMergeCore",
+                    .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem,
+                makeRef("qsa_decode_merge_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_qsa_decode_merge_bf16_store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_decode_merge_ns65_bf16 =
+    makeDecodeMergeGraph("qsa_decode_merge_ns65_bf16", &node_qsa_decode_merge_ns65_loader, DECODE_NS_65);
+pub const graph_qsa_decode_merge_ns64_bf16 =
+    makeDecodeMergeGraph("qsa_decode_merge_ns64_bf16", &node_qsa_decode_merge_ns64_loader, DECODE_NS_64);
+
+pub const GRAPHS = [_]GraphEntry{
+    .{ .graph = graph_qsa_prep_idx_q_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_kvstats_part_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_kvstats_merge_f32, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_kvprep_256_blk_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_kvprep_256_flat_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_score_i8_nax_nsg4_f16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_f16_t512_k512_d8, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_f32_t512_k512_d11, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_f32_t512_k64_d11, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_f16_t128_k512_d8, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_select_packed_f16_t512_k512_d11, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_prefill_nax_i8_paired_m11_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_decode_parts_gqa8_ch32_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_decode_merge_ns65_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_decode_merge_ns64_bf16, .math_mode = "mlx_safe" },
+};
+
+// ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
+
+pub const PrepIdxQParams = extern struct {
+    n_q: u32,
+    rope_dims: u32,
+    rope_theta: f32,
+    eps: f32,
+    use_offset: u32,
+    offset: i32,
+    qk_s1: u32,
+    qk_s2: u32,
+    pos_s0: u32,
+};
+
+pub const KvStatsPartParams = extern struct {
+    hkv: u32,
+    k_len: u32,
+    n_splits: u32,
+    k_s1: u32,
+    k_s2: u32,
+    k_s3: u32,
+    v_s1: u32,
+    v_s2: u32,
+    v_s3: u32,
+};
+
+pub const KvStatsMergeParams = extern struct {
+    hkv: u32,
+    k_len: u32,
+    n_splits: u32,
+};
+
+pub const KvPrep256Params = extern struct {
+    hkv: u32,
+    kv_len: u32,
+    k_s1: u32,
+    k_s2: u32,
+    k_s3: u32,
+    v_s1: u32,
+    v_s2: u32,
+    v_s3: u32,
+    mu_s1: u32,
+    mu_s2: u32,
+    vm_s1: u32,
+    vm_s2: u32,
+};
+
+pub const ScoreI8Params = extern struct {
+    q_tot_rows: u32,
+    q_row_off: u32,
+    nb: u32,
+    rows: u32,
+    nsh: u32,
+    causal_off: i32,
+    causal_ratio: i32,
+};
+
+pub const SelectPackedParams = extern struct {
+    seq_len: u32,
+    nb: u32,
+    q_offset: i32,
+    ratio: u32,
+};
+
+pub const PrefillNaxI8PairedParams = extern struct {
+    q_len: u32,
+    offset: i32,
+    k_len: u32,
+    kb: u32,
+    scale: f32,
+    h_blk_stride: u32,
+    bl_s1: u32,
+    bl_s2: u32,
+    vm_s1: u32,
+    vm_s2: u32,
+};
+
+pub const DecodePartsParams = extern struct {
+    ratio: u32,
+    k_len: u32,
+    kb: u32,
+    scale: f32,
+    ns: u32,
+    bl_s2: u32,
+    q_s1: u32,
+    q_s3: u32,
+    k_s1: u32,
+    k_s2: u32,
+    k_s3: u32,
+    v_s1: u32,
+    v_s2: u32,
+    v_s3: u32,
+};
+
+pub const DecodeMergeParams = extern struct {
+    hq: u32,
+};
+
+comptime {
+    const checks = [_]struct { g: tree.Graph, sz: usize }{
+        .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
+        .{ .g = graph_qsa_kvstats_part_bf16, .sz = @sizeOf(KvStatsPartParams) },
+        .{ .g = graph_qsa_kvstats_merge_f32, .sz = @sizeOf(KvStatsMergeParams) },
+        .{ .g = graph_qsa_kvprep_256_blk_bf16, .sz = @sizeOf(KvPrep256Params) },
+        .{ .g = graph_qsa_kvprep_256_flat_bf16, .sz = @sizeOf(KvPrep256Params) },
+        .{ .g = graph_qsa_score_i8_nax_nsg4_f16, .sz = @sizeOf(ScoreI8Params) },
+        .{ .g = graph_qsa_select_packed_f16_t512_k512_d8, .sz = @sizeOf(SelectPackedParams) },
+        .{ .g = graph_qsa_select_packed_f32_t512_k512_d11, .sz = @sizeOf(SelectPackedParams) },
+        .{ .g = graph_qsa_select_packed_f32_t512_k64_d11, .sz = @sizeOf(SelectPackedParams) },
+        .{ .g = graph_qsa_select_packed_f16_t128_k512_d8, .sz = @sizeOf(SelectPackedParams) },
+        .{ .g = graph_qsa_select_packed_f16_t512_k512_d11, .sz = @sizeOf(SelectPackedParams) },
+        .{ .g = graph_qsa_prefill_nax_i8_paired_m11_bf16, .sz = @sizeOf(PrefillNaxI8PairedParams) },
+        .{ .g = graph_qsa_decode_parts_gqa8_ch32_bf16, .sz = @sizeOf(DecodePartsParams) },
+        .{ .g = graph_qsa_decode_merge_ns65_bf16, .sz = @sizeOf(DecodeMergeParams) },
+        .{ .g = graph_qsa_decode_merge_ns64_bf16, .sz = @sizeOf(DecodeMergeParams) },
+    };
+    for (checks) |ck| {
+        @setEvalBranchQuota(200_000);
+        const abi = params.deriveRootAbiLayout(ck.g.single, .metal);
+        if (abi.params_size != ck.sz) {
+            @compileError("QSA Params ABI size mismatch for " ++ ck.g.single.id());
+        }
+    }
+}

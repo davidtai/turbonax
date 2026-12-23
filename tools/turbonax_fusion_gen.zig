@@ -2,11 +2,16 @@
 //! Build-time DAG -> Metal 4.0 device shader & Zig bundle generator (`turbonax-fusion-gen`).
 //!
 //! Imports Quicksilver's `quickgroup_fusion` DAG compiler directly and emits self-contained
-//! Metal 4.0 `.metal` shaders plus `turbonax_fusion_generated.zig` for all registered v2 graphs.
+//! Metal 4.0 `.metal` shaders plus `turbonax_fusion_generated.zig` for all registered v2 graphs
+//! across all TurboNAX kernel groups (`nax_int8`, `qsa`, ...).
+//!
+//! CLI:
+//!   turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> <unit.qkh.hpp...>
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
+const qsa_graphs = @import("qsa_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -96,8 +101,9 @@ fn emitOneGraph(
     out_dir: []const u8,
     zig_w: *std.Io.Writer,
     qs_kernel_h: []const u8,
+    mpp_metal: []const u8,
     units: []const LoadedUnit,
-    comptime entry: nax_int8_graphs.GraphEntry,
+    comptime entry: anytype,
 ) !void {
     const root = entry.graph.single;
     const abi = comptime blk: {
@@ -106,10 +112,12 @@ fn emitOneGraph(
     };
     const hdr_raw = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(hdr_raw);
-    const hdr = if (entry.gemv_tile) |gt|
-        try injectGemvTile(allocator, hdr_raw, gt)
-    else
-        try allocator.dupe(u8, hdr_raw);
+    const hdr = if (comptime @hasField(@TypeOf(entry), "gemv_tile")) blk_hdr: {
+        if (entry.gemv_tile) |gt| {
+            break :blk_hdr try injectGemvTile(allocator, hdr_raw, gt);
+        }
+        break :blk_hdr try allocator.dupe(u8, hdr_raw);
+    } else try allocator.dupe(u8, hdr_raw);
     defer allocator.free(hdr);
 
     const kbody_raw = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
@@ -159,6 +167,7 @@ fn emitOneGraph(
     };
 
     var needs_sign_lut = false;
+    var needs_mpp = false;
     inline for (unique_headers) |hname| {
         if (findUnit(units, hname)) |unit_src| {
             if (std.mem.indexOf(u8, unit_src, "tnx_splitmix_sign") != null or
@@ -166,6 +175,12 @@ fn emitOneGraph(
                 std.mem.indexOf(u8, unit_src, "tnx_sign_mask8") != null)
             {
                 needs_sign_lut = true;
+            }
+            if (std.mem.indexOf(u8, unit_src, "mpp::tensor_ops") != null or
+                std.mem.indexOf(u8, unit_src, "TNX_FOR_HELD") != null or
+                std.mem.indexOf(u8, unit_src, "matmul2d") != null)
+            {
+                needs_mpp = true;
             }
         }
     }
@@ -179,12 +194,32 @@ fn emitOneGraph(
         "#define TNX_SUPPORTED_INTER {d}\n" ++
             "#define TNX_SUPPORTED_K_OUT {d}\n" ++
             "#define TNX_SUPPORTED_EXPERTS {d}\n" ++
-            "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n",
+            "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n" ++
+            "#define TNX_QSA_IDX_HEADS {d}\n" ++
+            "#define TNX_QSA_IDX_DIM {d}\n" ++
+            "#define TNX_QSA_HEAD_DIM {d}\n" ++
+            "#define TNX_QSA_GQA_SERVED {d}\n" ++
+            "#define TNX_QSA_RATIO_SERVED {d}\n" ++
+            "#define TNX_QSA_DECODE_CH {d}\n" ++
+            "#define TNX_QSA_DECODE_NS_64 {d}\n" ++
+            "#define TNX_QSA_DECODE_NS_65 {d}\n" ++
+            "#define TNX_QSA_PREFILL_TOPK_CAP {d}\n" ++
+            "#define TNX_QSA_PREFILL_CAP_R {d}\n",
         .{
             nax_int8_graphs.SUPPORTED_INTER,
             nax_int8_graphs.SUPPORTED_K_OUT,
             nax_int8_graphs.SUPPORTED_EXPERTS,
             nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
+            qsa_graphs.IDX_HEADS,
+            qsa_graphs.IDX_DIM,
+            qsa_graphs.HEAD_DIM,
+            qsa_graphs.GQA_SERVED,
+            qsa_graphs.RATIO_SERVED,
+            qsa_graphs.DECODE_CH,
+            qsa_graphs.DECODE_NS_64,
+            qsa_graphs.DECODE_NS_65,
+            qsa_graphs.PREFILL_TOPK_CAP,
+            qsa_graphs.PREFILL_CAP_R,
         },
     );
     defer allocator.free(dim_defs);
@@ -194,6 +229,11 @@ fn emitOneGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (needs_mpp) {
+        try msl.appendSlice(allocator, "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400\n");
+        try msl.appendSlice(allocator, mpp_metal);
+        try msl.appendSlice(allocator, "\n#endif\n");
+    }
     if (needs_sign_lut) {
         try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
         try msl.append(allocator, '\n');
@@ -234,19 +274,22 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len < 4) {
-        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <unit.qkh.hpp...>\n", .{});
+    if (args.len < 5) {
+        std.debug.print("usage: turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> <unit.qkh.hpp...>\n", .{});
         return error.InvalidArguments;
     }
 
     const out_dir = args[1];
     const qs_kernel_h_path = args[2];
-    const unit_paths = args[3..];
+    const mpp_metal_path = args[3];
+    const unit_paths = args[4..];
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir);
 
     const qs_kernel_h = try cwd.readFileAlloc(io, qs_kernel_h_path, allocator, .limited(MAX_UNIT_BYTES));
     defer allocator.free(qs_kernel_h);
+    const mpp_metal = try cwd.readFileAlloc(io, mpp_metal_path, allocator, .limited(MAX_UNIT_BYTES));
+    defer allocator.free(mpp_metal);
 
     var units: std.ArrayList(LoadedUnit) = .empty;
     defer {
@@ -273,7 +316,10 @@ pub fn main(init: std.process.Init) !void {
     );
 
     inline for (nax_int8_graphs.GRAPHS) |entry| {
-        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, units.items, entry);
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (qsa_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir, "turbonax_fusion_generated.zig" });

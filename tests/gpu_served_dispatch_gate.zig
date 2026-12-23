@@ -24,6 +24,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
+const qsa = @import("turbonax_qsa");
+const qsa_gate = @import("qsa_served_gate.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -830,6 +832,8 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     var covered_group_sm_rows: usize = 0;
     var rot_rg_rows: usize = 0;
     var covered_rot_rg_rows: usize = 0;
+    var qsa_rows: usize = 0;
+    var covered_qsa_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -900,6 +904,13 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
                 try std.testing.expectEqual(table.SUPPORTED_EXPERTS, rr.e_cnt);
                 try std.testing.expectEqualStrings("bfloat16", rr.xt);
             }
+        } else if (qsa_gate.isQsaFamily(row.family)) {
+            qsa_rows += 1;
+            const qs_spec = row.qsa orelse return error.MissingQsaSpec;
+            try std.testing.expectEqualStrings("src/attention/qsa.metal", qs_spec.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
+            try std.testing.expect(row.shapes.len > 0);
+            if (row.v2_graph != null) covered_qsa_rows += 1;
         }
     }
 
@@ -910,6 +921,16 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(table.SUPPORTED_EXPERTS, nax_int8.moe_route_gate.MAX_EXPERTS);
     try std.testing.expectEqual(table.ROUTE_SMALL_M_MAX_PAIRS, nax_int8.moe_route_gate.MAX_SMALL_M_PAIRS);
     try std.testing.expectEqual(table.ROUTER_MAX_M, nax_int8.moe_route_gate.ROUTER_MAX_M);
+    try std.testing.expectEqual(table.QSA_IDX_HEADS, qsa.graphs.IDX_HEADS);
+    try std.testing.expectEqual(table.QSA_IDX_DIM, qsa.graphs.IDX_DIM);
+    try std.testing.expectEqual(table.QSA_HEAD_DIM, qsa.graphs.HEAD_DIM);
+    try std.testing.expectEqual(table.QSA_GQA_SERVED, qsa.graphs.GQA_SERVED);
+    try std.testing.expectEqual(table.QSA_RATIO_SERVED, qsa.graphs.RATIO_SERVED);
+    try std.testing.expectEqual(table.QSA_DECODE_CH, qsa.graphs.DECODE_CH);
+    try std.testing.expectEqual(table.QSA_DECODE_NS_64, qsa.graphs.DECODE_NS_64);
+    try std.testing.expectEqual(table.QSA_DECODE_NS_65, qsa.graphs.DECODE_NS_65);
+    try std.testing.expectEqual(table.QSA_PREFILL_TOPK_CAP, qsa.graphs.PREFILL_TOPK_CAP);
+    try std.testing.expectEqual(table.QSA_PREFILL_CAP_R, qsa.graphs.PREFILL_CAP_R);
 
     // Assert exact recorded row count as a literal once AND equal to generated header constant.
     try std.testing.expectEqual(@as(usize, 791), total_rows);
@@ -924,9 +945,11 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 1), covered_group_sm_rows);
     try std.testing.expectEqual(@as(usize, 1), rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 1), covered_rot_rg_rows);
+    try std.testing.expectEqual(@as(usize, 15), qsa_rows);
+    try std.testing.expectEqual(@as(usize, 15), covered_qsa_rows);
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows,
     );
 }
 
@@ -1141,7 +1164,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
-    var arena = try ctx.createArena(128 * 1024 * 1024);
+    var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
@@ -1177,6 +1200,17 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
         var row_weight_sum: f64 = 0.0;
+
+        if (qsa_gate.isQsaFamily(row.family)) {
+            const qres = try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing);
+            if (run_timing) {
+                overall_weighted_v1 += qres.weighted_v1;
+                overall_weighted_v2 += qres.weighted_v2;
+                overall_weight_sum += qres.weight_sum;
+                if (qres.failed) failed_rows += 1;
+            }
+            continue;
+        }
 
         if (row.family == .moe_group_small_m_desc) {
             const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
@@ -2461,6 +2495,9 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             .{ m_rows, inter, stats.worst_idx, ref_out[stats.worst_idx], stats.worst_err, stats.worst_bound, stats.worst_ratio * 100.0 },
         );
     }
+
+    // QSA synthetic boundary, #33 A2/A4/A5/A6/B1, f64 oracle, and BOTH latent qsa.qkh.hpp guard GPU tests.
+    try qsa_gate.runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
 
     // Complete per-row coverage accounting directly from table.ROWS.
     std.debug.print(
