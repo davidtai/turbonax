@@ -24,6 +24,7 @@ pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
 pub const SUPPORTED_DK: u32 = graphs.SUPPORTED_DK; // 128
 pub const SUPPORTED_CHUNK_BT: u32 = graphs.SUPPORTED_CHUNK_BT; // 64
 pub const MIN_SEQ_LEN: u32 = graphs.SUPPORTED_WY_MIN_SEQ_LEN; // 64 (matches v1 validatePreworkArgsMode)
+pub const MAX_BATCH: u32 = graphs.SUPPORTED_WY_MAX_BATCH; // 1
 pub const SUPPORTED_QKV_STRIDE: u32 = graphs.SUPPORTED_QKV_STRIDE; // 12288
 pub const SUPPORTED_AB_STRIDE: u32 = graphs.SUPPORTED_AB_STRIDE; // 64
 pub const SUPPORTED_CONV_DIM: u32 = graphs.SUPPORTED_CONV_DIM; // 8192
@@ -114,7 +115,7 @@ fn validateWyPrepDims(
     const co = facts.get(.conv_out) orelse return error.InvalidShape;
 
     const batch = try op_contract.checkedPosDimU32(qkv.shape[0]);
-    if (batch != 1) return error.InvalidShape;
+    if (batch > MAX_BATCH) return error.InvalidShape;
     const seq_len = try op_contract.checkedPosDimU32(qkv.shape[1]);
     if (seq_len < MIN_SEQ_LEN) return error.InvalidShape;
     if (qkv.shape[2] != SUPPORTED_QKV_STRIDE) return error.InvalidShape;
@@ -124,8 +125,6 @@ fn validateWyPrepDims(
 
     const has_conv_init = cs != null;
     const a_log_f32 = al.dtype == .float32;
-    // Only the 3 recorded served combinations exist: (bf16, no_init), (f32, no_init), (f32, init).
-    if (has_conv_init and !a_log_f32) return error.InvalidDType;
 
     if (cs) |csf| {
         if (csf.shape[0] != qkv.shape[0] or csf.shape[1] != SUPPORTED_CONV_STATE_ROWS or csf.shape[2] != SUPPORTED_CONV_DIM) {
@@ -236,6 +235,7 @@ pub const WY_PREP_CONTRACT: op_contract.OpContract(WyPrepArg, common.Route, void
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.gdn_wy_prep_v6_bf16_metal_fn,
+            fusion_gen.gdn_wy_prep_v6_bf16_init_metal_fn,
             fusion_gen.gdn_wy_prep_v6_f32_alog_metal_fn,
             fusion_gen.gdn_wy_prep_v6_f32_alog_init_metal_fn,
         },
@@ -273,10 +273,14 @@ pub fn encodeWyPrepV6(
         .conv_out = spec.conv_out.facts(),
     });
     const v = try op_contract.validate(&WY_PREP_CONTRACT, .metal, &facts, {});
-    const bundle: qs.KernelBundle = if (!v.dims.a_log_f32) .{
+    const bundle: qs.KernelBundle = if (!v.dims.a_log_f32 and !v.dims.has_conv_init) .{
         .fn_name_z = fusion_gen.gdn_wy_prep_v6_bf16_metal_fn,
         .msl_source = fusion_gen.gdn_wy_prep_v6_bf16_metal_msl,
         .math_mode = fusion_gen.gdn_wy_prep_v6_bf16_metal_math_mode,
+    } else if (!v.dims.a_log_f32 and v.dims.has_conv_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_prep_v6_bf16_init_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_prep_v6_bf16_init_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_prep_v6_bf16_init_metal_math_mode,
     } else if (!v.dims.has_conv_init) .{
         .fn_name_z = fusion_gen.gdn_wy_prep_v6_f32_alog_metal_fn,
         .msl_source = fusion_gen.gdn_wy_prep_v6_f32_alog_metal_msl,
@@ -345,7 +349,8 @@ pub fn encodeWyPrepV6(
 test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
     const r0 = graphs.graph_gdn_wy_prep_v6_bf16.single;
     const r1 = graphs.graph_gdn_wy_prep_v6_f32_alog.single;
-    const r2 = graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
+    const r2 = graphs.graph_gdn_wy_prep_v6_bf16_init.single;
+    const r3 = graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
     inline for (.{ r0, r1 }) |root| {
         try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
         try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(root, "conv_w"));
@@ -364,9 +369,11 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
         try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(root, "conv_out"));
         try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(root));
     }
-    try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(r2, "conv_state"));
-    try std.testing.expectEqual(@as(u32, 15), comptime common.bufSlot(r2, "conv_out"));
-    try std.testing.expectEqual(@as(u32, 16), comptime common.paramsSlot(r2));
+    inline for (.{ r2, r3 }) |root| {
+        try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(root, "conv_state"));
+        try std.testing.expectEqual(@as(u32, 15), comptime common.bufSlot(root, "conv_out"));
+        try std.testing.expectEqual(@as(u32, 16), comptime common.paramsSlot(root));
+    }
 
     const ok: op_contract.Facts(WyPrepArg) = .init(.{
         .qkv = common.makeFakeFacts(&.{ 1, 1279, 12288 }, .bfloat16, 1),
@@ -391,10 +398,11 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
     try std.testing.expect(!v.dims.a_log_f32);
     try std.testing.expect(!v.dims.has_conv_init);
 
-    // Unsupported combination: bf16 a_log + conv_state fails closed.
-    var bad_combo = ok;
-    bad_combo.set(.conv_state, common.makeFakeFacts(&.{ 1, 3, 8192 }, .bfloat16, 99));
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&WY_PREP_CONTRACT, .metal, &bad_combo, {}));
+    // BF16 a_log + conv_state init validates cleanly.
+    var bf_init = ok;
+    bf_init.set(.conv_state, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 99));
+    const v_bf_init = try op_contract.validate(&WY_PREP_CONTRACT, .metal, &bf_init, {});
+    try std.testing.expect(!v_bf_init.dims.a_log_f32 and v_bf_init.dims.has_conv_init);
 
     // Refuses seq_len < 64 (v1 validatePreworkArgsMode floor; S < 3 leaves conv_out rows unwritten).
     inline for (.{ 1, 2, 63 }) |bad_s| {

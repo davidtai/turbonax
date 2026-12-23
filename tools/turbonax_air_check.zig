@@ -140,6 +140,12 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m9_f32", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m10_f32", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m11_f32", 1 },
+    .{ "nax_int8_gemv_i8_b256f_m12_f32", 1 },
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
     // - `select_packed` (5 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).

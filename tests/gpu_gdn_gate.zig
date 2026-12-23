@@ -28,6 +28,7 @@ const qs = @import("quicksilver");
 const gdn = @import("turbonax_gdn");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
+const harness = @import("gpu_gate_harness.zig");
 const v1_epilogue_src = @embedFile("v1_epilogue_metal");
 const v1_gdn_chunk_src = @embedFile("v1_gdn_chunk_metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
@@ -2490,6 +2491,555 @@ fn verifyWyStateOutRow(
     }
 }
 
+// ============================================================================
+// 6. All 4 BF16 `wy_state_out` variants + `wy_prep_v6_bf16_init` (0-ULP vs v1)
+// ============================================================================
+
+fn compileV1WyStateOutDirect(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    st_dt: qs.DType,
+    s_out_t: bool,
+    has_ssm_init: bool,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+) !V1Compiled {
+    const hdr = try std.fmt.allocPrint(
+        allocator,
+        "{s}\n#define WY_KERNEL 2\n#define WY_FAST 1\n#define WY_V6 1\n#define WY_DV8_SMEM 1\n",
+        .{v1_mpp_header},
+    );
+    defer allocator.free(hdr);
+    const in_names = [_][]const u8{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" };
+    const out_names = [_][]const u8{ "y", "state_out" };
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = "tnx_gdn_wy_state_out_fused_v6_dv8_smem",
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = v1_gdn_chunk_src,
+        .header = hdr,
+        .atomic_outputs = false,
+        .math_mode = .mlx_safe,
+    };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "StT", .value = .{ .dtype = st_dt } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HK", .value = .{ .int = gdn.graphs.SUPPORTED_HK } },
+        .{ .name = "HV", .value = .{ .int = gdn.graphs.SUPPORTED_HV } },
+        .{ .name = "DV_SPLIT", .value = .{ .int = gdn.graphs.SUPPORTED_DV_SPLIT } },
+        .{ .name = "SERIAL_NSG", .value = .{ .int = gdn.graphs.SUPPORTED_SERIAL_NSG } },
+        .{ .name = "SEG_G", .value = .{ .int = gdn.graphs.SUPPORTED_SEG_G } },
+        .{ .name = "S_OUT_T", .value = .{ .int = if (s_out_t) 1 else 0 } },
+        .{ .name = "QK_CHUNK", .value = .{ .int = 0 } },
+        .{ .name = "HAS_SSM_INIT", .value = .{ .int = if (has_ssm_init) 1 else 0 } },
+    };
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    errdefer gen.deinit(allocator);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Context) !void {
+    const hk: usize = gdn.graphs.SUPPORTED_HK;
+    const hv: usize = gdn.graphs.SUPPORTED_HV;
+    const c_dim: usize = gdn.graphs.SUPPORTED_CONV_DIM;
+
+    const Case = struct {
+        seq_len: usize,
+        has_init: bool,
+        want_graph: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .seq_len = gdn.wy_state_out.MIN_SEQ_LEN, .has_init = false, .want_graph = "gdn_wy_state_out_v6_dv8_bf16_aligned" },
+        .{ .seq_len = 128, .has_init = false, .want_graph = "gdn_wy_state_out_v6_dv8_bf16_aligned" },
+        .{ .seq_len = 128, .has_init = true, .want_graph = "gdn_wy_state_out_v6_dv8_bf16_aligned_init" },
+        .{ .seq_len = 127, .has_init = false, .want_graph = "gdn_wy_state_out_v6_dv8_bf16_tail" },
+        .{ .seq_len = 127, .has_init = true, .want_graph = "gdn_wy_state_out_v6_dv8_bf16_tail_init" },
+    };
+    const grid_th: [3]u32 = .{ gdn.graphs.SUPPORTED_HV * gdn.graphs.SUPPORTED_DV_SPLIT * gdn.wy_state_out.TG_THREADS, 1, 1 };
+    const tg_th: [3]u32 = .{ gdn.wy_state_out.TG_THREADS, 1, 1 };
+
+    for (cases, 0..) |cs, ci| {
+        const nc: usize = (cs.seq_len + 63) / 64;
+        const s_qk: usize = nc * 64;
+        const s_out_t: bool = (cs.seq_len % 64) != 0;
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const q = try arena.allocTensor(&.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16);
+        const w = try arena.allocTensor(&.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16);
+        const u = try arena.allocTensor(&.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16);
+        const a = try arena.allocTensor(&.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16);
+        const g_cum = try arena.allocTensor(&.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32);
+        const state_in_v1 = if (cs.has_init)
+            try arena.allocTensor(&.{ 1, @intCast(hv), 128, 128 }, .bfloat16)
+        else
+            try arena.allocTensor(&.{1}, .bfloat16);
+        const s_out_1d = try arena.allocTensor(&.{1}, .int32);
+        s_out_1d.hostSlice(i32).?[0] = @intCast(cs.seq_len);
+        const s_out_0d = try scalarView(s_out_1d);
+
+        const y1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(cs.seq_len), @intCast(hv), 128 }, .bfloat16, false);
+        const st1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, .bfloat16, false);
+        const y2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(cs.seq_len), @intCast(hv), 128 }, .bfloat16, true);
+        const st2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, .bfloat16, true);
+
+        const seed: u64 = 9100 + ci * 97;
+        fillDeterministicBf16Scale(q.hostSlice(u16).?, seed + 1, 0.2);
+        fillDeterministicBf16Scale(k.hostSlice(u16).?, seed + 2, 0.2);
+        fillDeterministicBf16Scale(w.hostSlice(u16).?, seed + 3, 0.2);
+        fillDeterministicBf16Scale(u.hostSlice(u16).?, seed + 4, 0.2);
+        fillDeterministicBf16Scale(a.hostSlice(u16).?, seed + 5, 0.2);
+        fillDeterministicF32Range(g_cum.hostSlice(f32).?, seed + 6, -1.2, -0.02);
+        fillDeterministicBf16Scale(state_in_v1.hostSlice(u16).?, seed + 7, 0.2);
+
+        const v1_ins = [_]qs.Tensor{ q, k, w, u, a, g_cum, state_in_v1, s_out_0d };
+        const v1_outs = [_]qs.Tensor{ y1.view, st1.view };
+        var v1 = try compileV1WyStateOutDirect(allocator, ctx, .bfloat16, s_out_t, cs.has_init, &v1_ins, &v1_outs);
+        defer v1.deinit(allocator);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, tg_th, null);
+        const res = try gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, .{
+            .q = q,
+            .k = k,
+            .w = w,
+            .u = u,
+            .a = a,
+            .g_cum = g_cum,
+            .state_in = if (cs.has_init) state_in_v1 else null,
+            .y = y2.view,
+            .state_out = st2.view,
+        });
+        try std.testing.expectEqualStrings(cs.want_graph, res.graph_name);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const outs = [_]harness.OutputPair{
+            .{ .name = "wy_state_out_bf16.y", .v1 = y1, .v2 = y2 },
+            .{ .name = "wy_state_out_bf16.state_out", .v1 = st1, .v2 = st2 },
+        };
+        try harness.verifyAllOutputsExact(&outs, cs.want_graph);
+        std.debug.print("  [GDN-BF16-WY-SO] {s:<42} S={d:<4} init={} guard=OK mis=0 PASS\n", .{ cs.want_graph, cs.seq_len, cs.has_init });
+    }
+
+    // Also verify `gdn_wy_prep_v6_bf16_init` (ALog=bf16, has_conv_init=true) 0-ULP vs verbatim v1.
+    {
+        const seq_len: usize = 127;
+        const nc: usize = 2;
+        const s_qk: usize = nc * 64;
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const qkv = try arena.allocTensor(&.{ 1, @intCast(seq_len), gdn.graphs.SUPPORTED_QKV_STRIDE }, .bfloat16);
+        const conv_st = try arena.allocTensor(&.{ 1, 3, @intCast(c_dim) }, .bfloat16);
+        const conv_w = try arena.allocTensor(&.{ @intCast(c_dim), 4 }, .bfloat16);
+        const ab = try arena.allocTensor(&.{ 1, @intCast(seq_len), gdn.graphs.SUPPORTED_AB_STRIDE }, .bfloat16);
+        const a_log = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+        const dt_bias = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+        const q_sc = try arena.allocTensor(&.{1}, .bfloat16);
+        const k_sc = try arena.allocTensor(&.{1}, .bfloat16);
+        q_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / 128.0);
+        k_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / @sqrt(128.0));
+        fillDeterministicBf16Scale(qkv.hostSlice(u16).?, 9301, 0.4);
+        fillDeterministicBf16Scale(conv_st.hostSlice(u16).?, 9302, 0.4);
+        fillDeterministicBf16Scale(conv_w.hostSlice(u16).?, 9303, 0.3);
+        fillDeterministicBf16Scale(ab.hostSlice(u16).?, 9304, 0.5);
+        fillDeterministicBf16Range(a_log.hostSlice(u16).?, 9305, -2.5, -0.1);
+        fillDeterministicBf16Range(dt_bias.hostSlice(u16).?, 9306, -1.0, 1.0);
+
+        const w1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
+        const u_out1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
+        const a1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, false);
+        const gc1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, false);
+        const qo1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
+        const ko1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
+        const co1 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
+
+        const w2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
+        const u_out2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
+        const a2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, true);
+        const gc2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, true);
+        const qo2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
+        const ko2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
+        const co2 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
+
+        const hdr = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n#define WY_KERNEL 1\n#define PREWORK 1\n#define WY_PREP_NAX 1\n#define WY_FAST 1\n#define WY_V6 1\n",
+            .{v1_mpp_header},
+        );
+        defer allocator.free(hdr);
+        const in_names = [_][]const u8{ "qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "q_scale", "k_scale" };
+        const out_names = [_][]const u8{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" };
+        const v1_ins = [_]qs.Tensor{ qkv, conv_st, conv_w, ab, ab, a_log, dt_bias, try scalarView(q_sc), try scalarView(k_sc) };
+        const v1_outs = [_]qs.Tensor{ w1.view, u_out1.view, a1.view, gc1.view, qo1.view, ko1.view, co1.view };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "InT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "HK", .value = .{ .int = gdn.graphs.SUPPORTED_HK } },
+            .{ .name = "HV", .value = .{ .int = gdn.graphs.SUPPORTED_HV } },
+            .{ .name = "QKV_STRIDE", .value = .{ .int = gdn.graphs.SUPPORTED_QKV_STRIDE } },
+            .{ .name = "QKV_OFF", .value = .{ .int = gdn.graphs.SUPPORTED_QKV_OFF } },
+            .{ .name = "A_STRIDE", .value = .{ .int = gdn.graphs.SUPPORTED_AB_STRIDE } },
+            .{ .name = "A_OFF", .value = .{ .int = gdn.graphs.SUPPORTED_A_OFF } },
+            .{ .name = "B_STRIDE", .value = .{ .int = gdn.graphs.SUPPORTED_AB_STRIDE } },
+            .{ .name = "B_OFF", .value = .{ .int = gdn.graphs.SUPPORTED_B_OFF } },
+            .{ .name = "EPS_BITS", .value = .{ .int = gdn.graphs.SUPPORTED_EPS_BITS } },
+            .{ .name = "QK_CHUNK", .value = .{ .int = 0 } },
+            .{ .name = "HAS_CONV_INIT", .value = .{ .int = 1 } },
+            .{ .name = "WY_STEP2_NAX", .value = .{ .int = 0 } },
+        };
+        var gen = try qs.custom_kernel.generateSource(allocator, .{
+            .name = "tnx_gdn_wy_prep_prework_fused_v6",
+            .input_names = &in_names,
+            .output_names = &out_names,
+            .source = v1_gdn_chunk_src,
+            .header = hdr,
+            .atomic_outputs = false,
+            .math_mode = .mlx_safe,
+        }, &v1_ins, &v1_outs, &targs);
+        defer gen.deinit(allocator);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = gen.fn_name_z,
+            .msl_source = gen.source,
+            .math_mode = .mlx_safe,
+        });
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, pso, gen.shape_infos, &v1_ins, &v1_outs, .{ gdn.graphs.SUPPORTED_HK * 256, @intCast(nc), 1 }, .{ 256, 1, 1 }, null);
+        const res = try gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = qkv,
+            .conv_state = conv_st,
+            .conv_w = conv_w,
+            .a_in = ab,
+            .b_in = ab,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .w = w2.view,
+            .u = u_out2.view,
+            .a = a2.view,
+            .g_cum = gc2.view,
+            .q_out = qo2.view,
+            .k_out = ko2.view,
+            .conv_out = co2.view,
+        });
+        try std.testing.expectEqualStrings("gdn_wy_prep_v6_bf16_init", res.graph_name);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const outs = [_]harness.OutputPair{
+            .{ .name = "wy_prep_bf16_init.w", .v1 = w1, .v2 = w2 },
+            .{ .name = "wy_prep_bf16_init.u", .v1 = u_out1, .v2 = u_out2 },
+            .{ .name = "wy_prep_bf16_init.a", .v1 = a1, .v2 = a2 },
+            .{ .name = "wy_prep_bf16_init.g_cum", .v1 = gc1, .v2 = gc2 },
+            .{ .name = "wy_prep_bf16_init.q_out", .v1 = qo1, .v2 = qo2 },
+            .{ .name = "wy_prep_bf16_init.k_out", .v1 = ko1, .v2 = ko2 },
+            .{ .name = "wy_prep_bf16_init.conv_out", .v1 = co1, .v2 = co2 },
+        };
+        try harness.verifyAllOutputsExact(&outs, "gdn_wy_prep_v6_bf16_init");
+        std.debug.print("  [GDN-BF16-WY-PREP] gdn_wy_prep_v6_bf16_init S={d} guard=OK mis=0 PASS\n", .{seq_len});
+    }
+}
+
+// ============================================================================
+// 7. `#13` Decode GDN Norm-Gate-Rot (`GdnNormGateRotCore`, EPI_MODE == 1)
+// ============================================================================
+
+fn compileV1NormGateRot(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    hv: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+) !V1Compiled {
+    const hdr = try std.fmt.allocPrint(allocator, "{s}#define EPI_MODE 1\n", .{v1_sign_lut.SIGN_LUT_HEADER});
+    defer allocator.free(hdr);
+    const in_names = [_][]const u8{ "y", "z_buf", "norm_w" };
+    const out_names = [_][]const u8{"x_rot"};
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "YT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ZT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "NT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ROT_T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "HV", .value = .{ .int = @intCast(hv) } },
+        .{ .name = "Z_OFF", .value = .{ .int = @intCast(z_off) } },
+        .{ .name = "Z_STRIDE", .value = .{ .int = @intCast(z_stride) } },
+        .{ .name = "EPS_BITS", .value = .{ .int = @intCast(eps_bits) } },
+    };
+    var gen = try qs.custom_kernel.generateSource(allocator, .{
+        .name = "tnx_gdn_norm_gate_rot",
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = v1_epilogue_src,
+        .header = hdr,
+        .atomic_outputs = false,
+        .math_mode = .mlx_safe,
+    }, inputs, outputs, &targs);
+    errdefer gen.deinit(allocator);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = .mlx_safe,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn fwht256F64(buf: *[256]f64) void {
+    var stride: usize = 1;
+    while (stride < 256) : (stride <<= 1) {
+        var i: usize = 0;
+        while (i < 256) : (i += stride * 2) {
+            for (0..stride) |j| {
+                const a = buf[i + j];
+                const b = buf[i + j + stride];
+                buf[i + j] = a + b;
+                buf[i + j + stride] = a - b;
+            }
+        }
+    }
+    for (buf) |*v| v.* *= 0.0625;
+}
+
+const NgrMutantCtx = struct {
+    y: qs.Tensor,
+    z_buf: qs.Tensor,
+    norm_w: qs.Tensor,
+    x_rot: qs.Tensor,
+    hv: u32,
+    m_rows: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+fn dispatchNgrMutant(ctx: *qs.Context, pso: qs.Pipeline, u: NgrMutantCtx) !void {
+    const facts: qs.op_contract.Facts(gdn.norm_gate_rot.NormGateRotArg) = .init(.{
+        .y = u.y.facts(),
+        .z_buf = u.z_buf.facts(),
+        .norm_w = u.norm_w.facts(),
+        .x_rot = u.x_rot.facts(),
+    });
+    const v = try qs.op_contract.validate(&gdn.norm_gate_rot.NORM_GATE_ROT_CONTRACT, .metal, &facts, .{
+        .z_off = u.z_off,
+        .eps = @bitCast(u.eps_bits),
+    });
+    const root = gdn.graphs.graph_gdn_norm_gate_rot_bf16.single;
+    const p: gdn.graphs.NormGateRotParams = .{
+        .hv = u.hv,
+        .z_off = u.z_off,
+        .z_stride = u.z_stride,
+        .eps_bits = u.eps_bits,
+    };
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(u.y, comptime gdn.common.bufSlot(root, "y"));
+    try enc.setTensorReadOnly(u.z_buf, comptime gdn.common.bufSlot(root, "z_buf"));
+    try enc.setTensorReadOnly(u.norm_w, comptime gdn.common.bufSlot(root, "norm_w"));
+    try enc.setTensor(u.x_rot, comptime gdn.common.bufSlot(root, "x_rot"));
+    try enc.setValue(gdn.graphs.NormGateRotParams, &p, comptime gdn.common.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ u.hv / 2, u.m_rows, 1 }, .{ gdn.norm_gate_rot.TG_THREADS, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
+fn timeNormGateRotUs(
+    ctx: *qs.Context,
+    comptime is_v2: bool,
+    v1: *const V1Compiled,
+    v1_ins: []const qs.Tensor,
+    v1_outs: []const qs.Tensor,
+    v2_spec: gdn.norm_gate_rot.NormGateRotSpec,
+    grid_th: [3]u32,
+) !f64 {
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    if (is_v2) {
+        _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, v2_spec);
+    } else {
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid_th, .{ 32, 1, 1 }, null);
+    }
+    enc.end();
+    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+}
+
+fn verifyNormGateRot(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    comptime run_timing: bool,
+    speed_gate: *harness.SpeedGateTracker,
+) !void {
+    const Case = struct { m: u32, z_lay: gdn.norm_gate_rot.ZLayout, rank4_y: bool };
+    const cases = [_]Case{
+        .{ .m = gdn.norm_gate_rot.MIN_M, .z_lay = gdn.norm_gate_rot.SERVED_Z_LAYOUTS[0], .rank4_y = false },
+        .{ .m = 4, .z_lay = gdn.norm_gate_rot.SERVED_Z_LAYOUTS[0], .rank4_y = false },
+        .{ .m = 8, .z_lay = gdn.norm_gate_rot.SERVED_Z_LAYOUTS[0], .rank4_y = false },
+        .{ .m = gdn.norm_gate_rot.MAX_M, .z_lay = gdn.norm_gate_rot.SERVED_Z_LAYOUTS[0], .rank4_y = false },
+        .{ .m = gdn.norm_gate_rot.MAX_M, .z_lay = gdn.norm_gate_rot.SERVED_Z_LAYOUTS[1], .rank4_y = true },
+    };
+    const eps_f32: f32 = @bitCast(gdn.graphs.SUPPORTED_EPS_BITS);
+
+    for (cases, 0..) |cs, ci| {
+        const m: usize = cs.m;
+        const hv: usize = gdn.norm_gate_rot.SUPPORTED_HV;
+        const row_dim: usize = gdn.norm_gate_rot.SUPPORTED_ROW_DIM;
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const y_raw = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), 128 }, .bfloat16);
+        var y_v1 = try qs.Tensor.initContiguous(y_raw.mtlBuf(), y_raw.byteOffset(), y_raw.hostPtr(), &.{ 1, @intCast(m), @intCast(hv), 128 }, .bfloat16);
+        y_v1.owner = y_raw.owner;
+        const y_v2 = if (cs.rank4_y) y_v1 else y_raw;
+        const z_buf = try arena.allocTensor(&.{ @intCast(m), @intCast(cs.z_lay.z_stride) }, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+        const x1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(row_dim) }, .bfloat16, false);
+        const x2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(row_dim) }, .bfloat16, true);
+
+        const seed: u64 = 9500 + ci * 131;
+        fillDeterministicBf16Scale(y_raw.hostSlice(u16).?, seed + 1, 1.5);
+        fillDeterministicBf16Scale(z_buf.hostSlice(u16).?, seed + 2, 2.0);
+        fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, seed + 3, 1.2);
+
+        const v1_ins = [_]qs.Tensor{ y_v1, z_buf, norm_w };
+        const v1_outs = [_]qs.Tensor{x1.view};
+        var v1 = try compileV1NormGateRot(allocator, ctx, gdn.norm_gate_rot.SUPPORTED_HV, cs.z_lay.z_off, cs.z_lay.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, &v1_ins, &v1_outs);
+        defer v1.deinit(allocator);
+        const grid_th: [3]u32 = .{ (gdn.norm_gate_rot.SUPPORTED_HV / 2) * 32, cs.m, 1 };
+        const v2_spec: gdn.norm_gate_rot.NormGateRotSpec = .{
+            .y_in = y_v2,
+            .z_buf = z_buf,
+            .norm_w = norm_w,
+            .x_rot_out = x2.view,
+            .z_off = cs.z_lay.z_off,
+            .eps = eps_f32,
+        };
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, .{ 32, 1, 1 }, null);
+            const res = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, v2_spec);
+            try std.testing.expectEqualStrings("gdn_norm_gate_rot_bf16", res.graph_name);
+            try std.testing.expectEqual([3]u32{ gdn.norm_gate_rot.SUPPORTED_HV / 2, cs.m, 1 }, res.grid);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const outs = [_]harness.OutputPair{.{ .name = "norm_gate_rot.x_rot", .v1 = x1, .v2 = x2 }};
+        try harness.verifyAllOutputsExact(&outs, "gdn_norm_gate_rot_bf16");
+
+        // Independent CPU f64 oracle + GPU mutant + timing on the representative M=4 HV=32 standalone shape.
+        if (ci == 1) {
+            const y_s = y_raw.hostSlice(u16).?;
+            const z_s = z_buf.hostSlice(u16).?;
+            const nw_s = norm_w.hostSlice(u16).?;
+            const got_s = x2.view.hostSlice(u16).?;
+            var max_rel: f64 = 0.0;
+            for (0..m) |mi| {
+                for (0..(hv / 2)) |blk_i| {
+                    var vec256: [256]f64 = undefined;
+                    for (0..2) |half| {
+                        const h = blk_i * 2 + half;
+                        var sum_sq: f64 = 0.0;
+                        for (0..128) |d| {
+                            const yv: f64 = @floatCast(bf16BitsToF32(y_s[(mi * hv + h) * 128 + d]));
+                            sum_sq += yv * yv;
+                        }
+                        const inv_rms = 1.0 / @sqrt(sum_sq / 128.0 + @as(f64, eps_f32));
+                        for (0..128) |d| {
+                            const yv: f64 = @floatCast(bf16BitsToF32(y_s[(mi * hv + h) * 128 + d]));
+                            const nwv: f64 = @floatCast(bf16BitsToF32(nw_s[d]));
+                            const zv: f64 = @floatCast(bf16BitsToF32(z_s[mi * cs.z_lay.z_stride + cs.z_lay.z_off + h * 128 + d]));
+                            const g_sig = 1.0 / (1.0 + @exp(-zv));
+                            const k_idx: u64 = @intCast(blk_i * 256 + half * 128 + d);
+                            const sgn: f64 = if (v1_sign_lut.splitmixSignBit(k_idx) == 0) 1.0 else -1.0;
+                            vec256[half * 128 + d] = (yv * inv_rms * nwv * g_sig) * sgn;
+                        }
+                    }
+                    fwht256F64(&vec256);
+                    for (0..256) |kk| {
+                        const want = vec256[kk];
+                        const got: f64 = @floatCast(bf16BitsToF32(got_s[mi * row_dim + blk_i * 256 + kk]));
+                        const err = @abs(got - want);
+                        const bound = 4.0 * bf16Ulp(@max(@abs(want), @abs(got))) + 0.03;
+                        if (err > bound) return error.OracleBoundExceeded;
+                        max_rel = @max(max_rel, err / bound);
+                    }
+                }
+            }
+            const mut_cases = [_]harness.MutantExpectation{
+                .{
+                    .patch = .{
+                        .name = "ngr_flip_sigmoid_sign",
+                        .site_class = .sign_or_scale,
+                        .needle = "const float g = 1.0f / (1.0f + metal::exp(-float(zv)));",
+                        .replacement = "const float g = 1.0f / (1.0f + metal::exp(float(zv)));",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    .min_total_kills = 1,
+                },
+            };
+            try harness.runGpuMutantSuite(
+                NgrMutantCtx,
+                allocator,
+                ctx,
+                "gdn_norm_gate_rot_bf16",
+                fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
+                fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
+                fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
+                &outs,
+                &mut_cases,
+                .{
+                    .y = y_v2,
+                    .z_buf = z_buf,
+                    .norm_w = norm_w,
+                    .x_rot = x2.view,
+                    .hv = gdn.norm_gate_rot.SUPPORTED_HV,
+                    .m_rows = cs.m,
+                    .z_off = cs.z_lay.z_off,
+                    .z_stride = cs.z_lay.z_stride,
+                    .eps_bits = gdn.graphs.SUPPORTED_EPS_BITS,
+                },
+                dispatchNgrMutant,
+            );
+            std.debug.print("  [GDN-NGR-ORACLE+MUT] M={d} HV={d} f64_max_rel={d:.3} gpu_mutant=KILLED PASS\n", .{ cs.m, gdn.norm_gate_rot.SUPPORTED_HV, max_rel });
+
+            if (run_timing) {
+                var warm_us: f64 = 0.0;
+                while (warm_us < 60_000.0) {
+                    warm_us += try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                    warm_us += try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                }
+                var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                var si: usize = 0;
+                for (0..ABBA_ROUNDS) |_| {
+                    for (0..ABBA_ITERS_PER_ROUND) |_| {
+                        s_v1[si] = try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                        s_v2[si] = try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                        s_v2[si + 1] = try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                        s_v1[si + 1] = try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
+                        si += 2;
+                    }
+                }
+                _ = speed_gate.recordRow(0, "tnx_gdn_norm_gate_rot", "gdn_norm_gate_rot_bf16", medianUs(&s_v1), medianUs(&s_v2), 1.0);
+            }
+        }
+        std.debug.print("  [GDN-NGR-0ULP] M={d:<4} HV={d:<2} z_off={d:<4} z_str={d:<5} guard=OK mis=0 PASS\n", .{ cs.m, gdn.norm_gate_rot.SUPPORTED_HV, cs.z_lay.z_off, cs.z_lay.z_stride });
+    }
+}
+
 pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
@@ -2497,7 +3047,7 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + Paired A/B/B/A" else "0-ULP Parity + Oracle + Mutants Only";
-    std.debug.print("\n=== TurboNAX PR #6 GDN Served-Dispatch Verification ({s}) ===\n", .{mode_label});
+    std.debug.print("\n=== TurboNAX GDN Served-Dispatch + BF16 State + #13 Verification ({s}) ===\n", .{mode_label});
 
     var gdn_rows_checked: usize = 0;
     var failed_rows: usize = 0;
@@ -2505,6 +3055,7 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     var tot_w_v1: f64 = 0.0;
     var tot_w_v2: f64 = 0.0;
     var tot_w_sum: f64 = 0.0;
+    var new_speed_gate: harness.SpeedGateTracker = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
@@ -2530,6 +3081,15 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
             },
             else => {},
         }
+    }
+    // All 4 BF16 `wy_state_out` variants + `wy_prep_v6_bf16_init`.
+    try verifyAllBf16WyStateOutAndPrepInit(allocator, &ctx);
+
+    // `#13` Decode GDN Norm-Gate-Rot (`gdn_norm_gate_rot_bf16`).
+    try verifyNormGateRot(allocator, &ctx, run_timing, &new_speed_gate);
+
+    if (run_timing) {
+        try new_speed_gate.finish(1, "GDN-#13");
     }
     try std.testing.expectEqual(@as(usize, 12), gdn_rows_checked);
     try std.testing.expectEqual(@as(usize, 0), failed_rows);
