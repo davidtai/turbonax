@@ -139,6 +139,17 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m11_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
+    // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
+    // - `select_packed` (5 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
+    // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
+    // All other 9 QSA shaders (`prep_idx_q`, `kvstats_part`, `kvstats_merge`, `kvprep_256_blk`,
+    // `kvprep_256_flat`, `score_i8`, `decode_parts`, `decode_merge_ns65`, `decode_merge_ns64`) enforce 0 allocas.
+    .{ "qsa_select_packed_f16_t512_k512_d8", 1 },
+    .{ "qsa_select_packed_f32_t512_k512_d11", 1 },
+    .{ "qsa_select_packed_f32_t512_k64_d11", 1 },
+    .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
+    .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
+    .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {
@@ -389,7 +400,235 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_rot_router_gate_dir.metal",
         .file_mut = "air_moe_rot_router_gate_mut.metal",
     },
-    // Proof 8: GDN Decode Replay (`GdnDecodeReplayCore`, `msv_gdn_decode_replay` counterpart).
+    // Proof 8: QSA Prep Indexer Q (`QsaPrepIdxQCore` + chained `QsaIdxQSliceLoader` -> `QsaRmsNormRope64Hook`).
+    .{
+        .name = "qsa_prep_idx_q_bf16",
+        .filename = "qsa_prep_idx_q_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_prep_idx_q_bf16(",
+        .gen_fn = "qs_fus__qsa_prep_idx_q_bf16",
+        .dir_fn = "qs_direct__qsa_prep_idx_q_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaPrepIdxQBinding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::QsaIdxQSliceLoader, ::qs_hooks::QsaRmsNormRope64Hook> in_t;
+        \\    typedef ::qs_hooks::QsaIdxQTransposeStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_prep_idx_q_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qk, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_pos, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 3),
+        \\    QS_PARAM(::qs_gen__qsa_prep_idx_q_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_prep_idx_q_bf16__metal::Bindings qs__b = { qs__op_qk, qs__op_q_norm, qs__op_pos, qs__op_out };
+        \\    ::qs_cores::QsaPrepIdxQCore::template run<QsDirectQsaPrepIdxQBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "out[out_base + lane] = bfloat(v0);",
+        .mut_replacement = "out[out_base + lane] = bfloat(v0 + 1.0f);",
+        .file_gen = "air_qsa_prep_idx_q_gen.metal",
+        .file_dir = "air_qsa_prep_idx_q_dir.metal",
+        .file_mut = "air_qsa_prep_idx_q_mut.metal",
+    },
+    // Proof 9: QSA KV Prep 256 Block-Packed (`QsaKvPrep256Core` + `QsaKvBlockPackedStore`).
+    .{
+        .name = "qsa_kvprep_256_blk_bf16",
+        .filename = "qsa_kvprep_256_blk_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_kvprep_256_blk_bf16(",
+        .gen_fn = "qs_fus__qsa_kvprep_256_blk_bf16",
+        .dir_fn = "qs_direct__qsa_kvprep_256_blk_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaKvPrep256BlkBinding {
+        \\    typedef ::qs_hooks::QsaKvPrepBf16Loader in_t;
+        \\    typedef ::qs_hooks::QsaKvBlockPackedStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_kvprep_256_blk_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_k, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v, 1),
+        \\    QS_BUF_IN(float, qs__op_k_mu, 2),
+        \\    QS_BUF_IN(float, qs__op_vm, 3),
+        \\    QS_BUF_OUT(qs_i8, qs__op_kq, 4),
+        \\    QS_BUF_OUT(float, qs__op_ks, 5),
+        \\    QS_BUF_OUT(qs_i8, qs__op_vq, 6),
+        \\    QS_PARAM(::qs_gen__qsa_kvprep_256_blk_bf16__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_kvprep_256_blk_bf16__metal::Bindings qs__b = { qs__op_k, qs__op_v, qs__op_k_mu, qs__op_vm, qs__op_kq, qs__op_ks, qs__op_vq };
+        \\    ::qs_cores::QsaKvPrep256Core::template run<QsDirectQsaKvPrep256BlkBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const float ksc = metal::max(amax, 1e-20f) / 127.0f;",
+        .mut_replacement = "const float ksc = metal::max(amax, 1e-20f) / 63.0f;",
+        .file_gen = "air_qsa_kvprep_blk_gen.metal",
+        .file_dir = "air_qsa_kvprep_blk_dir.metal",
+        .file_mut = "air_qsa_kvprep_blk_mut.metal",
+    },
+    // Proof 10: QSA NAX INT8 Block Scorer (`QsaScoreI8NaxCore`, `src/mpp.metal`).
+    .{
+        .name = "qsa_score_i8_nax_nsg4_f16",
+        .filename = "qsa_score_i8_nax_nsg4_f16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_score_i8_nax_nsg4_f16(",
+        .gen_fn = "qs_fus__qsa_score_i8_nax_nsg4_f16",
+        .dir_fn = "qs_direct__qsa_score_i8_nax_nsg4_f16",
+        .direct_tail =
+        \\struct QsDirectQsaScoreI8Binding {
+        \\    typedef ::qs_hooks::QsaScoreI8Loader in_t;
+        \\    typedef ::qs_hooks::QsaScoreHalfStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_score_i8_nax_nsg4_f16(
+        \\    QS_BUF_IN(qs_i8, qs__op_q_q, 0),
+        \\    QS_BUF_IN(float, qs__op_q_s, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_pool_q, 2),
+        \\    QS_BUF_IN(float, qs__op_pool_s, 3),
+        \\    QS_BUF_OUT(qs_f16, qs__op_out, 4),
+        \\    QS_PARAM(::qs_gen__qsa_score_i8_nax_nsg4_f16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaScoreI8NaxCore::template smem_bytes<QsDirectQsaScoreI8Binding>()];
+        \\    ::qs_gen__qsa_score_i8_nax_nsg4_f16__metal::Bindings qs__b = { qs__op_q_q, qs__op_q_s, qs__op_pool_q, qs__op_pool_s, qs__op_out };
+        \\    ::qs_cores::QsaScoreI8NaxCore::template run<QsDirectQsaScoreI8Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::vec<half, 4>(half(acc0.x), half(acc0.y), half(acc0.z), half(acc0.w));",
+        .mut_replacement = "metal::vec<half, 4>(half(acc0.x + 1.0f), half(acc0.y), half(acc0.z), half(acc0.w));",
+        .file_gen = "air_qsa_score_i8_gen.metal",
+        .file_dir = "air_qsa_score_i8_dir.metal",
+        .file_mut = "air_qsa_score_i8_mut.metal",
+    },
+    // Proof 11: QSA Packed MSD-Radix Top-K Selector (`QsaSelectPackedCore` + `QsaSelectHalf512K512D8Loader`).
+    .{
+        .name = "qsa_select_packed_f16_t512_k512_d8",
+        .filename = "qsa_select_packed_f16_t512_k512_d8_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_select_packed_f16_t512_k512_d8(",
+        .gen_fn = "qs_fus__qsa_select_packed_f16_t512_k512_d8",
+        .dir_fn = "qs_direct__qsa_select_packed_f16_t512_k512_d8",
+        .direct_tail =
+        \\struct QsDirectQsaSelectPackedBinding {
+        \\    typedef ::qs_hooks::QsaSelectHalf512K512D8Loader in_t;
+        \\    typedef ::qs_hooks::QsaSelectIdStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_select_packed_f16_t512_k512_d8(
+        \\    QS_BUF_IN(qs_f16, qs__op_scores, 0),
+        \\    QS_BUF_OUT(qs_i32, qs__op_ids, 1),
+        \\    QS_PARAM(::qs_gen__qsa_select_packed_f16_t512_k512_d8__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaSelectPackedCore::template smem_bytes<QsDirectQsaSelectPackedBinding>()];
+        \\    ::qs_gen__qsa_select_packed_f16_t512_k512_d8__metal::Bindings qs__b = { qs__op_scores, qs__op_ids };
+        \\    ::qs_cores::QsaSelectPackedCore::template run<QsDirectQsaSelectPackedBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "outp[pos] = val;",
+        .mut_replacement = "outp[pos] = val + 1;",
+        .file_gen = "air_qsa_select_packed_gen.metal",
+        .file_dir = "air_qsa_select_packed_dir.metal",
+        .file_mut = "air_qsa_select_packed_mut.metal",
+    },
+    // Proof 12: QSA Paired NAX INT8 Prefill (`QsaPrefillNaxI8PairedCore`, `K21_MODE=11`, `src/mpp.metal`).
+    .{
+        .name = "qsa_prefill_nax_i8_paired_m11_bf16",
+        .filename = "qsa_prefill_nax_i8_paired_m11_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_prefill_nax_i8_paired_m11_bf16(",
+        .gen_fn = "qs_fus__qsa_prefill_nax_i8_paired_m11_bf16",
+        .dir_fn = "qs_direct__qsa_prefill_nax_i8_paired_m11_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaPrefillPairedBinding {
+        \\    typedef ::qs_hooks::QsaPairedBlkKvI8Loader in_t;
+        \\    typedef ::qs_hooks::QsaPrefillVmScaleBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_prefill_nax_i8_paired_m11_bf16(
+        \\    QS_BUF_IN(qs_i8, qs__op_q_q, 0),
+        \\    QS_BUF_IN(float, qs__op_q_s, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_k_q, 2),
+        \\    QS_BUF_IN(float, qs__op_k_s, 3),
+        \\    QS_BUF_IN(qs_i8, qs__op_v_q, 4),
+        \\    QS_BUF_IN(qs_i32, qs__op_blocks, 5),
+        \\    QS_BUF_IN(float, qs__op_vm, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 7),
+        \\    QS_PARAM(::qs_gen__qsa_prefill_nax_i8_paired_m11_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaPrefillNaxI8PairedCore::template smem_bytes<QsDirectQsaPrefillPairedBinding>()];
+        \\    ::qs_gen__qsa_prefill_nax_i8_paired_m11_bf16__metal::Bindings qs__b = { qs__op_q_q, qs__op_q_s, qs__op_k_q, qs__op_k_s, qs__op_v_q, qs__op_blocks, qs__op_vm, qs__op_out };
+        \\    ::qs_cores::QsaPrefillNaxI8PairedCore::template run<QsDirectQsaPrefillPairedBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const float4 scaled = vals * (vm4 * rr);",
+        .mut_replacement = "const float4 scaled = vals * (vm4 * rr) + 1.0f;",
+        .file_gen = "air_qsa_prefill_paired_gen.metal",
+        .file_dir = "air_qsa_prefill_paired_dir.metal",
+        .file_mut = "air_qsa_prefill_paired_mut.metal",
+    },
+    // Proof 13: QSA S=1 Split-KV Decode Parts (`QsaDecodePartsCore`).
+    .{
+        .name = "qsa_decode_parts_gqa8_ch32_bf16",
+        .filename = "qsa_decode_parts_gqa8_ch32_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_decode_parts_gqa8_ch32_bf16(",
+        .gen_fn = "qs_fus__qsa_decode_parts_gqa8_ch32_bf16",
+        .dir_fn = "qs_direct__qsa_decode_parts_gqa8_ch32_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaDecodePartsBinding {
+        \\    typedef ::qs_hooks::QsaDecodeKvBf16Loader in_t;
+        \\    typedef ::qs_hooks::QsaDecodePartialStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_decode_parts_gqa8_ch32_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v, 2),
+        \\    QS_BUF_IN(qs_i32, qs__op_blocks, 3),
+        \\    QS_BUF_OUT(float, qs__op_pacc, 4),
+        \\    QS_BUF_OUT(float, qs__op_pml, 5),
+        \\    QS_PARAM(::qs_gen__qsa_decode_parts_gqa8_ch32_bf16__metal::Params, qs__params, 6)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_decode_parts_gqa8_ch32_bf16__metal::Bindings qs__b = { qs__op_q, qs__op_k, qs__op_v, qs__op_blocks, qs__op_pacc, qs__op_pml };
+        \\    ::qs_cores::QsaDecodePartsCore::template run<QsDirectQsaDecodePartsBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*reinterpret_cast<device float4*>(pa) = acc_lo;",
+        .mut_replacement = "*reinterpret_cast<device float4*>(pa) = acc_lo + 1.0f;",
+        .file_gen = "air_qsa_decode_parts_gen.metal",
+        .file_dir = "air_qsa_decode_parts_dir.metal",
+        .file_mut = "air_qsa_decode_parts_mut.metal",
+    },
+    // Proof 14: QSA S=1 Split-KV Decode Merge (`QsaDecodeMergeCore` + `QsaDecodeMergeNs65Loader`).
+    .{
+        .name = "qsa_decode_merge_ns65_bf16",
+        .filename = "qsa_decode_merge_ns65_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_decode_merge_ns65_bf16(",
+        .gen_fn = "qs_fus__qsa_decode_merge_ns65_bf16",
+        .dir_fn = "qs_direct__qsa_decode_merge_ns65_bf16",
+        .direct_tail =
+        \\struct QsDirectQsaDecodeMergeBinding {
+        \\    typedef ::qs_hooks::QsaDecodeMergeNs65Loader in_t;
+        \\    typedef ::qs_hooks::QsaDecodeMergeBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_decode_merge_ns65_bf16(
+        \\    QS_BUF_IN(float, qs__op_pacc, 0),
+        \\    QS_BUF_IN(float, qs__op_pml, 1),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 2),
+        \\    QS_PARAM(::qs_gen__qsa_decode_merge_ns65_bf16__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaDecodeMergeCore::template smem_bytes<QsDirectQsaDecodeMergeBinding>()];
+        \\    ::qs_gen__qsa_decode_merge_ns65_bf16__metal::Bindings qs__b = { qs__op_pacc, qs__op_pml, qs__op_out };
+        \\    ::qs_cores::QsaDecodeMergeCore::template run<QsDirectQsaDecodeMergeBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "reinterpret_cast<device bfloat*>(b.qs__op_out)[idx] = bfloat(val);",
+        .mut_replacement = "reinterpret_cast<device bfloat*>(b.qs__op_out)[idx] = bfloat(val + 1.0f);",
+        .file_gen = "air_qsa_decode_merge_gen.metal",
+        .file_dir = "air_qsa_decode_merge_dir.metal",
+        .file_mut = "air_qsa_decode_merge_mut.metal",
+    },
+    // Proof 15: GDN Decode Replay (`GdnDecodeReplayCore`, `msv_gdn_decode_replay` counterpart).
     .{
         .name = "gdn_decode_replay_bf16",
         .filename = "gdn_decode_replay_bf16_metal.metal",

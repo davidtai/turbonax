@@ -2,11 +2,16 @@
 //! Build-time DAG -> Metal 4.0 device shader & Zig bundle generator (`turbonax-fusion-gen`).
 //!
 //! Imports Quicksilver's `quickgroup_fusion` DAG compiler directly and emits self-contained
-//! Metal 4.0 `.metal` shaders plus `turbonax_fusion_generated.zig` for all registered v2 graphs.
+//! Metal 4.0 `.metal` shaders plus `turbonax_fusion_generated.zig` for all registered v2 graphs
+//! across all TurboNAX kernel groups (`nax_int8`, `qsa`, ...).
+//!
+//! CLI:
+//!   turbonax-fusion-gen <out_dir> <qs_kernel.h> <mpp.metal> <unit.qkh.hpp...>
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
+const qsa_graphs = @import("qsa_graphs");
 const gdn_graphs = @import("gdn_graphs");
 const sign_lut = @import("sign_lut");
 
@@ -108,13 +113,12 @@ fn emitOneGraph(
     };
     const hdr_raw = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(hdr_raw);
-    const hdr = if (@hasField(@TypeOf(entry), "gemv_tile"))
-        (if (entry.gemv_tile) |gt|
-            try injectGemvTile(allocator, hdr_raw, gt)
-        else
-            try allocator.dupe(u8, hdr_raw))
-    else
-        try allocator.dupe(u8, hdr_raw);
+    const hdr = if (comptime @hasField(@TypeOf(entry), "gemv_tile")) blk_hdr: {
+        if (entry.gemv_tile) |gt| {
+            break :blk_hdr try injectGemvTile(allocator, hdr_raw, gt);
+        }
+        break :blk_hdr try allocator.dupe(u8, hdr_raw);
+    } else try allocator.dupe(u8, hdr_raw);
     defer allocator.free(hdr);
 
     const kbody_raw = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
@@ -186,13 +190,44 @@ fn emitOneGraph(
     defer msl.deinit(allocator);
     try msl.appendSlice(allocator, "// SPDX-License-Identifier: Apache-2.0\n");
     try msl.appendSlice(allocator, "// AUTO-GENERATED TurboNAX v2 Metal 4.0 fused kernel unit.\n");
-    const dim_defs = try std.fmt.allocPrint(
+    const nax_qsa_defs = try std.fmt.allocPrint(
         allocator,
         "#define TNX_SUPPORTED_INTER {d}\n" ++
             "#define TNX_SUPPORTED_K_OUT {d}\n" ++
             "#define TNX_SUPPORTED_EXPERTS {d}\n" ++
             "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n" ++
-            "#define TNX_GDN_HK {d}\n" ++
+            "#define TNX_QSA_IDX_HEADS {d}\n" ++
+            "#define TNX_QSA_IDX_DIM {d}\n" ++
+            "#define TNX_QSA_HEAD_DIM {d}\n" ++
+            "#define TNX_QSA_GQA_SERVED {d}\n" ++
+            "#define TNX_QSA_RATIO_SERVED {d}\n" ++
+            "#define TNX_QSA_DECODE_CH {d}\n" ++
+            "#define TNX_QSA_DECODE_NS_64 {d}\n" ++
+            "#define TNX_QSA_DECODE_NS_65 {d}\n" ++
+            "#define TNX_QSA_PREFILL_TOPK_CAP {d}\n" ++
+            "#define TNX_QSA_PREFILL_CAP_R {d}\n",
+        .{
+            nax_int8_graphs.SUPPORTED_INTER,
+            nax_int8_graphs.SUPPORTED_K_OUT,
+            nax_int8_graphs.SUPPORTED_EXPERTS,
+            nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
+            qsa_graphs.IDX_HEADS,
+            qsa_graphs.IDX_DIM,
+            qsa_graphs.HEAD_DIM,
+            qsa_graphs.GQA_SERVED,
+            qsa_graphs.RATIO_SERVED,
+            qsa_graphs.DECODE_CH,
+            qsa_graphs.DECODE_NS_64,
+            qsa_graphs.DECODE_NS_65,
+            qsa_graphs.PREFILL_TOPK_CAP,
+            qsa_graphs.PREFILL_CAP_R,
+        },
+    );
+    defer allocator.free(nax_qsa_defs);
+    try msl.appendSlice(allocator, nax_qsa_defs);
+    const gdn_defs = try std.fmt.allocPrint(
+        allocator,
+        "#define TNX_GDN_HK {d}\n" ++
             "#define TNX_GDN_HV {d}\n" ++
             "#define TNX_GDN_DK {d}\n" ++
             "#define TNX_GDN_DV {d}\n" ++
@@ -216,10 +251,6 @@ fn emitOneGraph(
             "#define TNX_GDN_WY_PREP_SMEM_BYTES {d}u\n" ++
             "#define TNX_GDN_WY_SO_SMEM_BYTES {d}u\n",
         .{
-            nax_int8_graphs.SUPPORTED_INTER,
-            nax_int8_graphs.SUPPORTED_K_OUT,
-            nax_int8_graphs.SUPPORTED_EXPERTS,
-            nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
             gdn_graphs.SUPPORTED_HK,
             gdn_graphs.SUPPORTED_HV,
             gdn_graphs.SUPPORTED_DK,
@@ -245,16 +276,17 @@ fn emitOneGraph(
             gdn_graphs.WY_STATE_OUT_SMEM_BYTES,
         },
     );
-    defer allocator.free(dim_defs);
-    try msl.appendSlice(allocator, dim_defs);
+    defer allocator.free(gdn_defs);
+    try msl.appendSlice(allocator, gdn_defs);
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
     if (needs_mpp) {
+        try msl.appendSlice(allocator, "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400\n");
         try msl.appendSlice(allocator, mpp_metal);
-        try msl.append(allocator, '\n');
+        try msl.appendSlice(allocator, "\n#endif\n");
     }
     if (needs_sign_lut) {
         try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
@@ -338,6 +370,9 @@ pub fn main(init: std.process.Init) !void {
     );
 
     inline for (nax_int8_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (qsa_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (gdn_graphs.GRAPHS) |entry| {

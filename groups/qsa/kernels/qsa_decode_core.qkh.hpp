@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: Apache-2.0
+// Composable Apple Metal 4.0 QSA S=1 Split-KV Decode Cores (`hd = 256`, `GQA = 8`, `CH = 32`):
+//   1. `QsaDecodePartsCore` (`QSA_KERNEL == 7`, `tnx_qsa_decode_parts`, `RATIO_DIV_CH = 1`, L262)
+//   2. `QsaDecodeMergeCore` (`QSA_KERNEL == 8`, `tnx_qsa_decode_merge`, ONE core with swappable
+//      `QsaDecodeMergeNs65Loader` (L271) and `QsaDecodeMergeNs64Loader` (L759), tied together on
+//      the host via single-owner `QsaDecodeSplitPlan`)
+//
+// Exact 0-ULP equivalence with verbatim `src/attention/qsa.metal`, zero direct buffer accesses
+// in cores, zero stack allocas, `.mlx_safe`.
+
+#ifndef QS_QSA_DECODE_CORE_QKH_HPP
+#define QS_QSA_DECODE_CORE_QKH_HPP
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_stdlib>
+#endif
+
+#ifndef TNX_QSA_HEAD_DIM
+#error "TNX_QSA_HEAD_DIM must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
+#endif
+#ifndef TNX_QSA_GQA_SERVED
+#error "TNX_QSA_GQA_SERVED must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
+#endif
+#ifndef TNX_QSA_DECODE_CH
+#error "TNX_QSA_DECODE_CH must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
+#endif
+#ifndef TNX_QSA_DECODE_NS_64
+#error "TNX_QSA_DECODE_NS_64 must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
+#endif
+#ifndef TNX_QSA_DECODE_NS_65
+#error "TNX_QSA_DECODE_NS_65 must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
+#endif
+
+static_assert(TNX_QSA_HEAD_DIM == 256, "QsaDecode cores require HEAD_DIM == 256");
+static_assert(TNX_QSA_GQA_SERVED == 8, "QsaDecodePartsCore served graph requires GQA == 8");
+static_assert(TNX_QSA_DECODE_CH == 32, "QsaDecodePartsCore served graph requires CH == 32");
+
+namespace qs_qsa_decode_detail {
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+static QS_DEVICE QS_FORCEINLINE float bf_lo(uint w) { return as_type<float>(w << 16); }
+static QS_DEVICE QS_FORCEINLINE float bf_hi(uint w) { return as_type<float>(w & 0xffff0000u); }
+
+struct F32x8 {
+    float4 lo;
+    float4 hi;
+};
+
+static QS_DEVICE QS_FORCEINLINE F32x8 unpack8_f32(uint4 r) {
+    return F32x8{
+        float4(bf_lo(r.x), bf_hi(r.x), bf_lo(r.y), bf_hi(r.y)),
+        float4(bf_lo(r.z), bf_hi(r.z), bf_lo(r.w), bf_hi(r.w))
+    };
+}
+
+static QS_DEVICE QS_FORCEINLINE float reduce8(float4 lo, float4 hi, ushort lane) {
+    const bool b4 = (lane & 16u) != 0u;
+    const bool b3 = (lane & 8u) != 0u;
+    const bool b2 = (lane & 4u) != 0u;
+    const float4 w = float4(
+        (b4 ? hi.x : lo.x) + metal::simd_shuffle_xor(b4 ? lo.x : hi.x, ushort(16)),
+        (b4 ? hi.y : lo.y) + metal::simd_shuffle_xor(b4 ? lo.y : hi.y, ushort(16)),
+        (b4 ? hi.z : lo.z) + metal::simd_shuffle_xor(b4 ? lo.z : hi.z, ushort(16)),
+        (b4 ? hi.w : lo.w) + metal::simd_shuffle_xor(b4 ? lo.w : hi.w, ushort(16)));
+    const float2 x = float2(
+        (b3 ? w.z : w.x) + metal::simd_shuffle_xor(b3 ? w.x : w.z, ushort(8)),
+        (b3 ? w.w : w.y) + metal::simd_shuffle_xor(b3 ? w.y : w.w, ushort(8)));
+    float y = (b2 ? x.y : x.x) + metal::simd_shuffle_xor(b2 ? x.x : x.y, ushort(4));
+    y += metal::simd_shuffle_xor(y, ushort(1));
+    return y + metal::simd_shuffle_xor(y, ushort(2));
+}
+#endif
+
+} // namespace qs_qsa_decode_detail
+
+namespace qs_hooks {
+
+// ── 1. Hooks for `QsaDecodePartsCore` ────────────────────────────────────────
+
+struct QsaDecodeKvBf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR int kGqa = TNX_QSA_GQA_SERVED;
+    QS_STATIC_CONSTEXPR int kCh = TNX_QSA_DECODE_CH;
+    QS_STATIC_CONSTEXPR int kRatioDivCh = 1;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_q[(size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE int load_block(QS_CONST_REF(Bindings) b, long idx) {
+        return reinterpret_cast<const device int*>(b.qs__op_blocks)[idx];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE ::qs_qsa_decode_detail::F32x8 load_q_vec8(
+        QS_CONST_REF(Bindings) b,
+        long q_base,
+        long q_s3,
+        bool q_vec,
+        ushort lane
+    ) {
+        const device bfloat* q = reinterpret_cast<const device bfloat*>(b.qs__op_q);
+        if (q_vec) {
+            return ::qs_qsa_decode_detail::unpack8_f32(*(reinterpret_cast<const device uint4*>(q + q_base) + lane));
+        }
+        const long l0 = (long)(lane * 8u);
+        return ::qs_qsa_decode_detail::F32x8{
+            float4(
+                float(q[q_base + (l0 + 0l) * q_s3]), float(q[q_base + (l0 + 1l) * q_s3]),
+                float(q[q_base + (l0 + 2l) * q_s3]), float(q[q_base + (l0 + 3l) * q_s3])),
+            float4(
+                float(q[q_base + (l0 + 4l) * q_s3]), float(q[q_base + (l0 + 5l) * q_s3]),
+                float(q[q_base + (l0 + 6l) * q_s3]), float(q[q_base + (l0 + 7l) * q_s3]))
+        };
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_k_vec_fast(
+        QS_CONST_REF(Bindings) b, long k_base, int pos, long k_s2, ushort lane
+    ) {
+        const device bfloat* k = reinterpret_cast<const device bfloat*>(b.qs__op_k);
+        return *(reinterpret_cast<const device uint4*>(k + k_base + (long)pos * k_s2) + lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_v_vec_fast(
+        QS_CONST_REF(Bindings) b, long v_base, int pos, long v_s2, ushort lane
+    ) {
+        const device bfloat* v = reinterpret_cast<const device bfloat*>(b.qs__op_v);
+        return *(reinterpret_cast<const device uint4*>(v + v_base + (long)pos * v_s2) + lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_k_pack8(
+        QS_CONST_REF(Bindings) b,
+        long k_base,
+        int pos,
+        long k_s2,
+        long k_s3,
+        bool k_vec,
+        ushort lane
+    ) {
+        const device bfloat* k = reinterpret_cast<const device bfloat*>(b.qs__op_k);
+        const long rb_k = k_base + (long)pos * k_s2;
+        if (k_vec) {
+            return *(reinterpret_cast<const device uint4*>(k + rb_k) + lane);
+        }
+        const long l0 = (long)(lane * 8u);
+        return uint4(
+            as_type<uint>(metal::vec<bfloat, 2>(k[rb_k + (l0 + 0l) * k_s3], k[rb_k + (l0 + 1l) * k_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(k[rb_k + (l0 + 2l) * k_s3], k[rb_k + (l0 + 3l) * k_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(k[rb_k + (l0 + 4l) * k_s3], k[rb_k + (l0 + 5l) * k_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(k[rb_k + (l0 + 6l) * k_s3], k[rb_k + (l0 + 7l) * k_s3])));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_v_pack8(
+        QS_CONST_REF(Bindings) b,
+        long v_base,
+        int pos,
+        long v_s2,
+        long v_s3,
+        bool v_vec,
+        ushort lane
+    ) {
+        const device bfloat* v = reinterpret_cast<const device bfloat*>(b.qs__op_v);
+        const long rb_v = v_base + (long)pos * v_s2;
+        if (v_vec) {
+            return *(reinterpret_cast<const device uint4*>(v + rb_v) + lane);
+        }
+        const long l0 = (long)(lane * 8u);
+        return uint4(
+            as_type<uint>(metal::vec<bfloat, 2>(v[rb_v + (l0 + 0l) * v_s3], v[rb_v + (l0 + 1l) * v_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(v[rb_v + (l0 + 2l) * v_s3], v[rb_v + (l0 + 3l) * v_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(v[rb_v + (l0 + 4l) * v_s3], v[rb_v + (l0 + 5l) * v_s3])),
+            as_type<uint>(metal::vec<bfloat, 2>(v[rb_v + (l0 + 6l) * v_s3], v[rb_v + (l0 + 7l) * v_s3])));
+    }
+#endif
+};
+
+struct QsaDecodePartialStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_pacc[(size_t)ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_partial(
+        QS_CONST_REF(Bindings) b,
+        long row_out,
+        ushort lane,
+        float4 acc_lo,
+        float4 acc_hi,
+        float m_acc,
+        float l_acc
+    ) {
+        device float* pacc = reinterpret_cast<device float*>(b.qs__op_pacc);
+        device float* pml = reinterpret_cast<device float*>(b.qs__op_pml);
+        device float* pa = pacc + row_out * 256l + (long)lane * 8l;
+        *reinterpret_cast<device float4*>(pa) = acc_lo;
+        *reinterpret_cast<device float4*>(pa + 4) = acc_hi;
+        if (lane == 0u) {
+            pml[row_out * 2l] = (l_acc > 0.0f) ? m_acc : -INFINITY;
+            pml[row_out * 2l + 1l] = l_acc;
+        }
+    }
+#endif
+};
+
+// ── 2. Hooks for `QsaDecodeMergeCore` (swappable NS=65 / NS=64) ──────────────
+
+#define QS_DEFINE_QSA_DECODE_MERGE_LOADER(NAME, NS_VAL) \
+struct NAME { \
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
+    QS_STATIC_CONSTEXPR int kNs = (NS_VAL); \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
+        return ctx.qs__op_pacc[(size_t)ctx.col_idx]; \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE float load_pml(QS_CONST_REF(Bindings) b, long idx) { \
+        return reinterpret_cast<const device float*>(b.qs__op_pml)[idx]; \
+    } \
+    template <typename Bindings> \
+    static QS_DEVICE QS_FORCEINLINE const device float* pacc_col_ptr( \
+        QS_CONST_REF(Bindings) b, int head, int d \
+    ) { \
+        return reinterpret_cast<const device float*>(b.qs__op_pacc) + (long)head * (long)kNs * 256l + (long)d; \
+    } \
+}
+
+QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs65Loader, TNX_QSA_DECODE_NS_65);
+QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs64Loader, TNX_QSA_DECODE_NS_64);
+#undef QS_DEFINE_QSA_DECODE_MERGE_LOADER
+
+struct QsaDecodeMergeBf16Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_out[(size_t)ctx.col_idx] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_elem(
+        QS_CONST_REF(Bindings) b, long idx, float val
+    ) {
+        reinterpret_cast<device bfloat*>(b.qs__op_out)[idx] = bfloat(val);
+    }
+#endif
+};
+
+} // namespace qs_hooks
+
+namespace qs_cores {
+
+// Grid: `(ns, hkv, 1)`, TG: `(256, 1, 1)` (8 SGs = GQA heads), `smem = 0`.
+struct QsaDecodePartsCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::in_t Loader;
+        typedef typename Binding::store_t Store;
+
+        constexpr int GQA = Loader::kGqa;
+        constexpr int CH = Loader::kCh;
+        constexpr int RATIO_DIV_CH = Loader::kRatioDivCh;
+
+        const int ratio_v = (int)p.qs__op_ratio;
+        const int kL = (int)p.qs__op_k_len;
+        const int KB = (int)p.qs__op_kb;
+        const float scale_log2e = p.qs__op_scale * 1.44269504088896340736f;
+        const int NS = (int)p.qs__op_ns;
+
+        const int split = (int)QS_BLOCK_IDX_X();
+        const int hk = (int)QS_BLOCK_IDX_Y();
+        const ushort lane = (ushort)QS_HW_LANE_ID();
+        const int head = hk * GQA + (int)QS_HW_WARP_ID();
+
+        const long bl_s2 = (long)p.qs__op_bl_s2;
+        int lo_b = 0;
+        int hi_b = KB;
+        while (lo_b < hi_b) {
+            const int mid_b = (lo_b + hi_b) >> 1;
+            if (Loader::load_block(b, (long)mid_b * bl_s2) != 0x7fffffff) {
+                lo_b = mid_b + 1;
+            } else {
+                hi_b = mid_b;
+            }
+        }
+        const int nsel = lo_b;
+        const int complete = (kL > 0) ? (kL / ratio_v) : 0;
+        const int sel_len = nsel * ratio_v;
+        const int tail_start = complete * ratio_v;
+        const int L = sel_len + (kL - tail_start);
+        const int j_lo = split * CH;
+        const int j_hi = metal::min(j_lo + CH, L);
+
+        const long q_s1 = (long)p.qs__op_q_s1;
+        const long q_s3 = (long)p.qs__op_q_s3;
+        const long k_s1 = (long)p.qs__op_k_s1;
+        const long k_s2 = (long)p.qs__op_k_s2;
+        const long k_s3 = (long)p.qs__op_k_s3;
+        const long v_s1 = (long)p.qs__op_v_s1;
+        const long v_s2 = (long)p.qs__op_v_s2;
+        const long v_s3 = (long)p.qs__op_v_s3;
+
+        const long q_base = (long)head * q_s1;
+        const long k_base = (long)hk * k_s1;
+        const long v_base = (long)hk * v_s1;
+        const bool q_vec = ((reinterpret_cast<ulong>(b.qs__op_q) & 15ul) == 0ul) && (q_s3 == 1l) && ((q_s1 & 7l) == 0l);
+        const bool k_vec = ((reinterpret_cast<ulong>(b.qs__op_k) & 15ul) == 0ul) && (k_s3 == 1l) && ((k_s1 & 7l) == 0l) && ((k_s2 & 7l) == 0l);
+        const bool v_vec = ((reinterpret_cast<ulong>(b.qs__op_v) & 15ul) == 0ul) && (v_s3 == 1l) && ((v_s1 & 7l) == 0l) && ((v_s2 & 7l) == 0l);
+
+        const ::qs_qsa_decode_detail::F32x8 q_raw = Loader::load_q_vec8(b, q_base, q_s3, q_vec, lane);
+        const float4 qf_lo = q_raw.lo * scale_log2e;
+        const float4 qf_hi = q_raw.hi * scale_log2e;
+
+        float m_acc = -3.0e38f;
+        float l_acc = 0.0f;
+        float4 acc_lo = float4(0.0f);
+        float4 acc_hi = float4(0.0f);
+
+        if (j_lo < j_hi) {
+            // Fast path for served `RATIO == 4` and 16B-aligned contiguous KV (`k_vec && v_vec`):
+            // eliminates 128 dead strided scalar loads and 64 runtime integer divisions per split
+            // while keeping 0-ULP bit-exact arithmetic with verbatim v1.
+            if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec) {
+                const int blk_base = j_lo >> 2;
+                int bp0 = ((blk_base + 0) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 0) * bl_s2) * 4) : 0;
+                int bp1 = ((blk_base + 1) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 1) * bl_s2) * 4) : 0;
+                int bp2 = ((blk_base + 2) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 2) * bl_s2) * 4) : 0;
+                int bp3 = ((blk_base + 3) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 3) * bl_s2) * 4) : 0;
+                int bp4 = ((blk_base + 4) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 4) * bl_s2) * 4) : 0;
+                int bp5 = ((blk_base + 5) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 5) * bl_s2) * 4) : 0;
+                int bp6 = ((blk_base + 6) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 6) * bl_s2) * 4) : 0;
+                int bp7 = ((blk_base + 7) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 7) * bl_s2) * 4) : 0;
+
+                for (int bi = 0; bi < CH / 8; ++bi) {
+                    const int jb = j_lo + bi * 8;
+                    if (jb >= j_hi) break;
+                    const int b_lo = (bi == 0) ? bp0 : (bi == 1) ? bp2 : (bi == 2) ? bp4 : bp6;
+                    const int b_hi = (bi == 0) ? bp1 : (bi == 1) ? bp3 : (bi == 2) ? bp5 : bp7;
+                    uint4 kr0 = uint4(0u), kr1 = uint4(0u), kr2 = uint4(0u), kr3 = uint4(0u);
+                    uint4 kr4 = uint4(0u), kr5 = uint4(0u), kr6 = uint4(0u), kr7 = uint4(0u);
+                    uint4 vr0 = uint4(0u), vr1 = uint4(0u), vr2 = uint4(0u), vr3 = uint4(0u);
+                    uint4 vr4 = uint4(0u), vr5 = uint4(0u), vr6 = uint4(0u), vr7 = uint4(0u);
+                    uint tok_mask = 0u;
+                    auto load_fast = [&](int i, int blk_off, thread uint4& k_out, thread uint4& v_out) __attribute__((always_inline)) {
+                        const int j = jb + i;
+                        if (j < j_hi) {
+                            const int pos_raw = (j < sel_len) ? (blk_off + (i & 3)) : (tail_start + (j - sel_len));
+                            if (pos_raw >= 0 && pos_raw < kL) tok_mask |= (1u << (uint)i);
+                            const int pos = (kL > 0) ? metal::clamp(pos_raw, 0, kL - 1) : 0;
+                            k_out = Loader::load_k_vec_fast(b, k_base, pos, k_s2, lane);
+                            v_out = Loader::load_v_vec_fast(b, v_base, pos, v_s2, lane);
+                        }
+                    };
+                    load_fast(0, b_lo, kr0, vr0); load_fast(1, b_lo, kr1, vr1);
+                    load_fast(2, b_lo, kr2, vr2); load_fast(3, b_lo, kr3, vr3);
+                    load_fast(4, b_hi, kr4, vr4); load_fast(5, b_hi, kr5, vr5);
+                    load_fast(6, b_hi, kr6, vr6); load_fast(7, b_hi, kr7, vr7);
+
+                    auto dot_k = [&](uint4 kr_v) __attribute__((always_inline)) -> float {
+                        const ::qs_qsa_decode_detail::F32x8 kf = ::qs_qsa_decode_detail::unpack8_f32(kr_v);
+                        float a0 = qf_lo.x * kf.lo.x, a1 = qf_lo.y * kf.lo.y;
+                        a0 = metal::fma(qf_lo.z, kf.lo.z, a0); a1 = metal::fma(qf_lo.w, kf.lo.w, a1);
+                        a0 = metal::fma(qf_hi.x, kf.hi.x, a0); a1 = metal::fma(qf_hi.y, kf.hi.y, a1);
+                        a0 = metal::fma(qf_hi.z, kf.hi.z, a0); a1 = metal::fma(qf_hi.w, kf.hi.w, a1);
+                        return a0 + a1;
+                    };
+                    const float4 part_lo = float4(dot_k(kr0), dot_k(kr1), dot_k(kr2), dot_k(kr3));
+                    const float4 part_hi = float4(dot_k(kr4), dot_k(kr5), dot_k(kr6), dot_k(kr7));
+                    const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    const uint slot_idx = (uint)(lane >> 2u);
+                    const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
+                    const float y = lane_valid ? total : -INFINITY;
+                    float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
+                    const float m_new = metal::max(m_acc, bm);
+                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
+                    lb += metal::simd_shuffle_xor(lb, ushort(8));
+                    lb += metal::simd_shuffle_xor(lb, ushort(16));
+                    l_acc = l_acc * factor + lb;
+                    m_acc = m_new;
+                    acc_lo *= factor;
+                    acc_hi *= factor;
+                    auto accum_v = [&](int i, uint4 vr_v) __attribute__((always_inline)) {
+                        const ::qs_qsa_decode_detail::F32x8 vf = ::qs_qsa_decode_detail::unpack8_f32(vr_v);
+                        const float pi = metal::simd_shuffle(p_wt, ushort(4 * i));
+                        acc_lo = metal::fma(float4(pi), vf.lo, acc_lo);
+                        acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
+                    };
+                    accum_v(0, vr0); accum_v(1, vr1); accum_v(2, vr2); accum_v(3, vr3);
+                    accum_v(4, vr4); accum_v(5, vr5); accum_v(6, vr6); accum_v(7, vr7);
+                }
+            } else {
+                // General strided / non-4-ratio fallback (0 stack allocas, compact loop).
+                for (int bi = 0; bi < CH / 8; ++bi) {
+                    const int jb = j_lo + bi * 8;
+                    if (jb >= j_hi) break;
+                    uint tok_mask = 0u;
+                    float4 part_lo = float4(0.0f);
+                    float4 part_hi = float4(0.0f);
+                    auto resolve_pos = [&](int i, thread bool& ok_out) __attribute__((always_inline)) -> int {
+                        const int j = jb + i;
+                        if (j >= j_hi) {
+                            ok_out = false;
+                            return -1;
+                        }
+                        int pos_raw = 0;
+                        if (j < sel_len) {
+                            const int blk_idx = j / ratio_v;
+                            pos_raw = Loader::load_block(b, (long)blk_idx * bl_s2) * ratio_v + (j - blk_idx * ratio_v);
+                        } else {
+                            pos_raw = tail_start + (j - sel_len);
+                        }
+                        ok_out = (pos_raw >= 0 && pos_raw < kL);
+                        return (kL > 0) ? metal::clamp(pos_raw, 0, kL - 1) : 0;
+                    };
+                    for (int i = 0; i < 8; ++i) {
+                        bool ok_i = false;
+                        const int pos = resolve_pos(i, ok_i);
+                        uint4 kr_v = uint4(0u);
+                        if (jb + i < j_hi) {
+                            if (ok_i) tok_mask |= (1u << (uint)i);
+                            kr_v = Loader::load_k_pack8(b, k_base, pos, k_s2, k_s3, k_vec, lane);
+                        }
+                        const ::qs_qsa_decode_detail::F32x8 kf = ::qs_qsa_decode_detail::unpack8_f32(kr_v);
+                        float a0 = qf_lo.x * kf.lo.x, a1 = qf_lo.y * kf.lo.y;
+                        a0 = metal::fma(qf_lo.z, kf.lo.z, a0); a1 = metal::fma(qf_lo.w, kf.lo.w, a1);
+                        a0 = metal::fma(qf_hi.x, kf.hi.x, a0); a1 = metal::fma(qf_hi.y, kf.hi.y, a1);
+                        a0 = metal::fma(qf_hi.z, kf.hi.z, a0); a1 = metal::fma(qf_hi.w, kf.hi.w, a1);
+                        const float d_val = a0 + a1;
+                        if (i < 4) part_lo[i] = d_val; else part_hi[i - 4] = d_val;
+                    }
+                    const float total = ::qs_qsa_decode_detail::reduce8(part_lo, part_hi, lane);
+                    const uint slot_idx = (uint)(lane >> 2u);
+                    const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
+                    const float y = lane_valid ? total : -INFINITY;
+                    float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
+                    bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
+                    const float m_new = metal::max(m_acc, bm);
+                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
+                    lb += metal::simd_shuffle_xor(lb, ushort(8));
+                    lb += metal::simd_shuffle_xor(lb, ushort(16));
+                    l_acc = l_acc * factor + lb;
+                    m_acc = m_new;
+                    acc_lo *= factor;
+                    acc_hi *= factor;
+                    for (int i = 0; i < 8; ++i) {
+                        bool ok_i = false;
+                        const int pos = resolve_pos(i, ok_i);
+                        const uint4 vr_v = (jb + i < j_hi) ? Loader::load_v_pack8(b, v_base, pos, v_s2, v_s3, v_vec, lane) : uint4(0u);
+                        const ::qs_qsa_decode_detail::F32x8 vf = ::qs_qsa_decode_detail::unpack8_f32(vr_v);
+                        const float pi = metal::simd_shuffle(p_wt, ushort(4 * i));
+                        acc_lo = metal::fma(float4(pi), vf.lo, acc_lo);
+                        acc_hi = metal::fma(float4(pi), vf.hi, acc_hi);
+                    }
+                }
+            }
+        }
+
+        const long row_out = (long)head * (long)NS + (long)split;
+        Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+// Grid: `(hq, 1, 1)`, TG: `(256, 1, 1)`, `smem = roundUp16((NS + 1) * 4)`.
+struct QsaDecodeMergeCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return (((qs_u32)Binding::in_t::kNs + 1u) * 4u + 15u) & ~15u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::in_t Loader;
+        typedef typename Binding::store_t Store;
+
+        constexpr int NS = Loader::kNs;
+        constexpr int SLOTS = (NS + 31) / 32;
+
+        const int head = (int)QS_BLOCK_IDX_X();
+        const int d = (int)(QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
+        const ushort lane = (ushort)QS_HW_LANE_ID();
+        if (head >= (int)p.qs__op_hq) return;
+
+        threadgroup float* wts = reinterpret_cast<threadgroup float*>(smem);
+        threadgroup float* zsum = wts + NS;
+
+        static_assert(SLOTS >= 1 && SLOTS <= 4, "QsaDecodeMergeCore supports NS <= 128");
+        if (QS_HW_WARP_ID() == 0u) {
+            float4 ms = float4(-3.0e38f);
+            float4 ls = float4(0.0f);
+            float M = -3.0e38f;
+#pragma clang loop unroll(full)
+            for (int s_i = 0; s_i < SLOTS; ++s_i) {
+                const int j = (int)lane + s_i * 32;
+                const long r_i = (long)head * (long)NS + (long)j;
+                const float mv = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
+                const float lv = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
+                ms[s_i] = mv;
+                ls[s_i] = lv;
+                if (lv > 0.0f) M = metal::max(M, mv);
+            }
+            M = metal::simd_max(M);
+            float Z = 0.0f;
+#pragma clang loop unroll(full)
+            for (int s_i = 0; s_i < SLOTS; ++s_i) {
+                const int j = (int)lane + s_i * 32;
+                const float lv = ls[s_i];
+                const float w = (lv > 0.0f) ? metal::exp2(ms[s_i] - M) : 0.0f;
+                if (j < NS) wts[j] = w;
+                Z += w * lv;
+            }
+            Z = metal::simd_sum(Z);
+            if (lane == 0u) zsum[0] = Z;
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        const device float* pa = Loader::pacc_col_ptr(b, head, d);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < NS; ++j) {
+            const float w = wts[j];
+            const float pv = pa[(long)j * 256l];
+            if ((j & 3) == 0) a0 = metal::fma(w, pv, a0);
+            else if ((j & 3) == 1) a1 = metal::fma(w, pv, a1);
+            else if ((j & 3) == 2) a2 = metal::fma(w, pv, a2);
+            else a3 = metal::fma(w, pv, a3);
+        }
+        const float denom = zsum[0];
+        const float out_val = (denom > 0.0f) ? (((a0 + a1) + (a2 + a3)) / denom) : 0.0f;
+        Store::store_elem(b, (long)head * 256l + (long)d, out_val);
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+} // namespace qs_cores
+
+#endif // QS_QSA_DECODE_CORE_QKH_HPP
