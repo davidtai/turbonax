@@ -405,7 +405,8 @@ pub fn build(b: *std.Build) void {
     });
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
-    const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
+    const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim served v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
+    const v1_draft_overlap_path_opt = b.option([]const u8, "v1-draft-overlap", "Path to verbatim served v1 draft_overlap.zig for PR #15 overlap_verdict GPU parity/gate (SHA-256 verified)");
 
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
@@ -832,6 +833,10 @@ pub fn build(b: *std.Build) void {
         .{ .cwd_relative = p }
     else
         v1_dflash2_wf.add("empty_dflash2.zig", "");
+    const v1_draft_overlap_lazy: std.Build.LazyPath = if (v1_draft_overlap_path_opt) |p|
+        .{ .cwd_relative = p }
+    else
+        v1_dflash2_wf.add("empty_draft_overlap.zig", "");
 
     const pr15_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pr15_dflash2_verify_gate.zig"),
@@ -851,6 +856,7 @@ pub fn build(b: *std.Build) void {
     pr15_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
     pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
     pr15_gate_mod.addAnonymousImport("v1_dflash2_zig", .{ .root_source_file = v1_dflash2_lazy });
+    pr15_gate_mod.addAnonymousImport("v1_draft_overlap_zig", .{ .root_source_file = v1_draft_overlap_lazy });
 
     const pr15_parity_test = b.addTest(.{
         .name = "turbonax-pr15-dflash2-verify-parity",
@@ -862,16 +868,16 @@ pub fn build(b: *std.Build) void {
         .root_module = pr15_gate_mod,
         .filters = &.{"gpu-pr15-dflash2-verify-abba:"},
     });
-    const gpu_pr15_compile_step = b.step("gpu-pr15-compile", "Compile PR #15 DFlash2 + M=4..8 verify + Q2 LM-head GPU parity and A/B/B/A gate");
+    const gpu_pr15_compile_step = b.step("gpu-pr15-compile", "Compile PR #15 DFlash2 + M=4..12 verify + Q2 LM-head GPU parity and A/B/B/A gate");
     gpu_pr15_compile_step.dependOn(&pr15_parity_test.step);
     gpu_pr15_compile_step.dependOn(&pr15_abba_test.step);
 
-    const gpu_pr15_parity_step = b.step("gpu-pr15-parity", "Run PR #15 GPU 0-ULP parity + f64 oracles + 18 GPU mutants (correctness only, no timing)");
+    const gpu_pr15_parity_step = b.step("gpu-pr15-parity", "Run PR #15 GPU 0-ULP parity + f64 oracles + 20 sentinel GPU mutants (correctness only, no timing)");
     const run_pr15_parity = b.addRunArtifact(pr15_parity_test);
     run_pr15_parity.has_side_effects = true;
     gpu_pr15_parity_step.dependOn(&run_pr15_parity.step);
 
-    const gpu_pr15_gate_step = b.step("gpu-pr15-gate", "Run PR #15 GPU gate (0-ULP + 1-process M5 Ultra A/B/B/A + f64 oracles + 18 GPU mutants)");
+    const gpu_pr15_gate_step = b.step("gpu-pr15-gate", "Run PR #15 GPU gate (0-ULP + 1-process M5 Ultra A/B/B/A + f64 oracles + 20 sentinel GPU mutants)");
     const run_pr15_gpu = b.addRunArtifact(pr15_abba_test);
     run_pr15_gpu.has_side_effects = true;
     gpu_pr15_gate_step.dependOn(&run_pr15_gpu.step);

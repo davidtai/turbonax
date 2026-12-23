@@ -182,6 +182,43 @@ struct Hint4lMoeGroupedS1Core {
         const uint m_sh0 = chunk32 * 8u;
         const uint m_sh1 = m_sh0 + 4u;
 
+        // 1-pair fast path (exact v1 moe.metal `if (p_lo + 1u == p_hi)`):
+        // Avoids 8-accumulator / p_cnt-branch overhead for single-pair active experts (~80% at M=4).
+        if (p_lo + 1u == p_hi) {
+            const uint id0 = SORTED_PAIR[p_lo];
+            const device bfloat* x_ptr0 = X_ROT + size_t(id0 / uint(K_TOP)) * size_t(K);
+            float a00 = 0.0f;
+            float a01 = 0.0f;
+            for (int g0 = 0; g0 < NB; g0 += 4) {
+                const size_t g_idx0 = ms_base0 + size_t(g0) + size_t(blk4);
+                const size_t g_idx1 = ms_base1 + size_t(g0) + size_t(blk4);
+                const uint4 pw0 = *reinterpret_cast<const device uint4*>(w_row0 + size_t(g0) * 128u + w_lane_off);
+                const uint4 pw1 = *reinterpret_cast<const device uint4*>(w_row1 + size_t(g0) * 128u + w_lane_off);
+                const ulong m64_0 = MS[g_idx0];
+                const ulong m64_1 = MS[g_idx1];
+                const float ws0 = WS[g_idx0];
+                const float ws1 = WS[g_idx1];
+                const device bfloat* xp = x_ptr0 + size_t(g0) * 256u + x_lane_off;
+                float4 x0, x1, x2, x3;
+                load_x16_bf16(xp, x0, x1, x2, x3);
+                const float d0_0 = dot16_const_f32_regs(pw0.xy, uint((m64_0 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+                const float d0_1 = dot16_const_f32_regs(pw1.xy, uint((m64_1 >> m_sh0) & 0xFul), x0, x1, x2, x3);
+                load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+                const float d1_0 = dot16_const_f32_regs(pw0.zw, uint((m64_0 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+                const float d1_1 = dot16_const_f32_regs(pw1.zw, uint((m64_1 >> m_sh1) & 0xFul), x0, x1, x2, x3);
+                a00 = fma(d0_0 + d1_0, ws0, a00);
+                a01 = fma(d0_1 + d1_1, ws1, a01);
+            }
+            const float t00 = simd_sum(a00);
+            const float t01 = simd_sum(a01);
+            if (lane == 0u) {
+                const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+                Y[y0] = bfloat(t00);
+                Y[y0 + 1u] = bfloat(t01);
+            }
+            return;
+        }
+
         uint p0 = p_lo;
 
         // 8-pair main loop (exact v1 H4_M17_8PAIR_N2_STEP)

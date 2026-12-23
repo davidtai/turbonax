@@ -219,22 +219,22 @@ struct Dflash2SwigluCore {
         QS_PARAM_REF(Params) p
         QS_METAL_MIN_ATTRS
     ) {
+        (void)p;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
-        constexpr int I = 6144;
+        constexpr uint I = 6144u;
+        // 2D grid `(24, B, 1)` x TG `(256, 1, 1)` covers `I = 6144 = 24 * 256` with zero Params & zero sdiv/srem.
         const uint tid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
-        const uint idx = uint(QS_BLOCK_IDX_X()) * 256u + tid;
-        if (idx >= p.qs__op_b_len * uint(I)) return;
-        const int t = int(idx) / I;
-        const int c = int(idx) % I;
+        const uint c = uint(QS_BLOCK_IDX_X()) * 256u + tid;
+        const uint t = uint(QS_BLOCK_IDX_Y());
+        const size_t idx = size_t(t) * size_t(I) + size_t(c);
         const device bfloat* gu = reinterpret_cast<const device bfloat*>(b.qs__op_gu);
         device bfloat* act = reinterpret_cast<device bfloat*>(b.qs__op_act);
-        const float g = float(gu[size_t(t) * size_t(2 * I) + size_t(c)]);
-        const float u = float(gu[size_t(t) * size_t(2 * I) + size_t(I + c)]);
+        const float g = float(gu[size_t(t) * size_t(2u * I) + size_t(c)]);
+        const float u = float(gu[size_t(t) * size_t(2u * I) + size_t(I + c)]);
         act[idx] = bfloat((g / (1.0f + exp(-g))) * u);
 #else
         (void)b;
-        (void)p;
 #endif
     }
 };

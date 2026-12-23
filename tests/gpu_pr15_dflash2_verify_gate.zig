@@ -1,34 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Served-Dispatch Verification & 1-Process M5 Ultra Speed Gate for PR #15
-//! (DFlash2 Drafter + M=4..8 MoE + GDN Linear TL=5..8 / Tree TL=3..8 + Q2 LM-Head & Rerank):
+//! (DFlash2 Drafter + Overlap Verdict + M=4..12 MoE + GDN Linear TL=5..8 / Tree TL=3..8 + Q2 LM-Head & Rerank):
 //!
-//!   Family A — HINT4L MoE M=4..8 (`groups/nax_int8/`, 38,000 calls):
-//!     - L9  `hint4l_moe_grouped_gemv_fast` (19,000 calls): M=4,5,8,12 + f64 oracle + GPU mutant
-//!     - L10 `hint4l_moe_s2_reuse2`         (19,000 calls): M=4,5,8,12 + f64 oracle + GPU mutant
+//!   Family A — HINT4L MoE M=4..12 (`groups/nax_int8/`, E=256, 38,000 calls, 18 timed rows):
+//!     - L9  `hint4l_moe_grouped_gemv_fast` (M=4..12 at exact counts, max_u=32..96) + f64 oracle + sentinel mutant
+//!     - L10 `hint4l_moe_s2_reuse2`         (M=4..12 at exact counts, max_u=32..96) + sentinel mutant
 //!
-//!   Family B — GDN Verify Linear TL=5..8 & Branching-Tree TL=3..8 (`groups/gdn/`, 7,670 calls):
-//!     - Linear: L70 (TL=5, 1832), L88 (TL=6, 962), L108 (TL=7, 602), L98 (TL=8, 752) + GPU mutant
+//!   Family B — GDN Verify Linear TL=5..8 & Branching-Tree TL=3..8 (`groups/gdn/`, 7,670 calls, 10 timed rows):
+//!     - Linear: L70 (TL=5, 1832), L88 (TL=6, 962), L108 (TL=7, 602), L98 (TL=8, 752) + sentinel mutant
 //!     - Tree:   L87 (TL=3, 992), L85 (TL=4, 1052), L94 (TL=5, 812), L114 (TL=6, 392),
-//!               L135 (TL=7, 212), L202 (TL=8, 62) + read-only live state + GPU mutant
+//!               L135 (TL=7, 212), L202 (TL=8, 62) + read-only live state + sentinel tree-parent mutant
 //!
-//!   Family C — DFlash2 Drafter & Selector (`groups/dflash2/`, 28,660 calls):
-//!     - L38/L39 `dyn_conv_v2` s0/s1 (4772 each), L24 `kv_norm_rope` (8977),
-//!       L65 `qkv_norm_rope` (2387), L66 `swiglu` (2387),
-//!       L64 `attn_part` (2389, + splits=1 SP & f64 SDPA oracle), L63 `attn_merge` (2389),
-//!       L117 `edges_probs` (369, + TRUE_MASS=1 & f64 oracle), L172 `scatter_probs` (112),
-//!       L174 `sampled_select` (110, + top_k/top_p/min_p/softcap/true_mass) + 10 GPU mutants
+//!   Family C — DFlash2 Drafter, Selector & Overlap Verdict (`groups/dflash2/`, 29,683 calls, 75 timed rows):
+//!     - L38/L39 `dyn_conv_v2` s0/s1 (L=2,3,4,8), L24 `kv_norm_rope` (all 16 served B values),
+//!       L65 `qkv_norm_rope` (Q=2,3,4,8), L66 `swiglu` (B=2,3,4,8),
+//!       L64 `attn_part` + L63 `attn_merge` (all 10 served (Q, splits) pairs incl. Q=2..4 & splits=44,45 window-mask)
+//!       + L371 `attn_sp` (splits=1 + f64 SDPA oracle),
+//!       L117 `edges_probs` (R=1,2,3,7 + TRUE_MASS=1), L172 `scatter_probs` (rows=1,2,3,7),
+//!       L174 `sampled_select` (EFF=1,2,3 + batch=2 per-row seeds + all filter flags),
+//!       `overlap_verdict` (all 11 served W=2..12 widths + stop/ok=0/window-drop branches) + 11 sentinel mutants
 //!
-//!   Family D — Q2-G64 LM-Head & HINT8 Top-32 Rerank (`groups/nax_int8/`, 1,810 calls):
-//!     - L750 `hint8_to_q2_g64` (2, + f64 oracle),
-//!       L116/L126 `q2_g64_nax_smallm_lse{1,0}` (371/263),
-//!       L173/L177 `q2_g64_gemv_top32_bm3_lse{0,1}` (111/94, + BM=1,2 parity),
-//!       L115/L124/L153/L155 `q2_top32_rerank_blk_{lse,nolse_k16}` (381/273/128/126) + 5 GPU mutants
+//!   Family D — Q2-G64 LM-Head & HINT8 Top-32 Rerank (`groups/nax_int8/`, full VOCAB=248320, 1,818 calls, 55 timed rows):
+//!     - L750 `hint8_to_q2_g64`,
+//!       L116/L292 `q2_g64_nax_smallm_lse1` (M=4..8, HAS_MASK=1/0),
+//!       L126/L291 `q2_g64_nax_smallm_lse0` (M=4..12, HAS_MASK=1/0),
+//!       L173/L177/L260/L261/L347/L348/L363/L754..L758 `q2_g64_gemv_top32` (all 12 (BM,HAS_MASK,LSE) rows),
+//!       L115/L124 `q2_top32_rerank_blk` (NUM_TGS=3880, M=4..12),
+//!       L153/L155 `q2_top32_rerank_blk` (NUM_TGS=1940, M=1..3) + 5 sentinel mutants
 //!
 //! Non-circular v1 provenance:
 //!   - Families A, B, D compile verbatim in-tree `src/hint4l/moe.metal`, `src/qwen4/epilogue.metal`,
 //!     and `src/w8a8/hint8_decode.metal`.
-//!   - Family C extracts verbatim Metal sources from `-Dv1-dflash2=<dflash2.zig>`, verifying its
-//!     SHA-256 against the pinned digest and failing closed if missing or altered.
+//!   - Family C extracts verbatim Metal sources from `-Dv1-dflash2=<dflash2.zig>` and
+//!     `-Dv1-draft-overlap=<draft_overlap.zig>` pinned to the served plugin revision (14487ec6),
+//!     verifying both SHA-256 digests and failing closed if missing or altered.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -44,60 +49,65 @@ const v1_epilogue_src = @embedFile("v1_epilogue_metal");
 const v1_hint8_decode_src = @embedFile("v1_hint8_decode_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 const v1_dflash2_zig = @embedFile("v1_dflash2_zig");
+const v1_draft_overlap_zig = @embedFile("v1_draft_overlap_zig");
 
-const PINNED_DFLASH2_SHA256 = "1d61e116974d281f7ac61a6995bdf590a13b739fddf3776f7f51b4e6a6983545";
+// Served plugin revision 14487ec6 digests (matches tests/data/qwen4-served-dispatches.tsv header)
+const PINNED_DFLASH2_SHA256 = "6fe27c1ab8af7634ec4c8b70482fa142bf90518e91cf01b32a8227e01d438265";
+const PINNED_DRAFT_OVERLAP_SHA256 = "02a2d4e5b1916add257debae567362bd7885c9bae395c4d202bdbad63acbda32";
+
+const EXPECTED_TIMED_ROWS: usize = 18 + 10 + 75 + 55; // 158 exact (row, shape) entries
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
 const medianUs = harness.medianUs;
 
-const GUARD_BYTES: usize = 4096;
-const GUARD_FILL: u8 = 0xA5;
+// ── Guarded Tensor Wrapper (owns qs.Buffer, interoperates natively with harness.runGpuMutantSuite) ──
 
-const OwnedGuardedTensor = struct {
+const OwnedGuarded = struct {
     buf: qs.Buffer,
+    gt: harness.GuardedTensor,
     t: qs.Tensor,
-    elems: usize,
-    data_bytes: usize,
-    total_bytes: usize,
 
-    fn slice(self: OwnedGuardedTensor, comptime T: type) []T {
-        return self.buf.sliceAs(T, self.elems).?;
+    fn slice(self: OwnedGuarded, comptime T: type) []T {
+        return self.buf.sliceAs(T, self.gt.elems).?;
     }
 
-    fn deinit(self: *OwnedGuardedTensor) void {
-        if (self.buf.sliceAs(u8, self.total_bytes)) |raw| {
-            for (raw[self.data_bytes..]) |b| {
-                if (b != GUARD_FILL) @panic("PR15 guard tail corrupted");
-            }
-        }
+    fn deinit(self: *OwnedGuarded) void {
         self.buf.deinit();
     }
 };
 
-fn allocGuardedTensor(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedGuardedTensor {
+fn allocGuarded(ctx: *qs.Context, shape: []const i32, dt: qs.DType, is_v2: bool) !OwnedGuarded {
     var elems: usize = 1;
     for (shape) |d| {
         if (d < 0) return error.InvalidShape;
         elems *= @intCast(d);
     }
-    const data_bytes = @max(@as(usize, 16), elems * dt.byteSize());
-    const total_bytes = data_bytes + GUARD_BYTES;
+    const total = elems + harness.GUARD_ELEMS;
+    const total_bytes = @max(@as(usize, 16), total * dt.byteSize());
     var buf = try ctx.allocBuffer(total_bytes);
     errdefer buf.deinit();
-    if (buf.sliceAs(u8, total_bytes)) |raw| {
-        @memset(raw[0..data_bytes], 0);
-        @memset(raw[data_bytes..], GUARD_FILL);
-    }
-    const t = try buf.asTensor(shape, dt);
-    return .{
-        .buf = buf,
-        .t = t,
+    const raw = try buf.asTensor(&.{@intCast(total)}, dt);
+    var view = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), shape, dt);
+    view.owner = raw.owner;
+    const gt: harness.GuardedTensor = .{
+        .raw = raw,
+        .view = view,
         .elems = elems,
-        .data_bytes = data_bytes,
-        .total_bytes = total_bytes,
+        .dtype = dt,
+        .is_v2 = is_v2,
     };
+    if (dt != .bool_ and dt != .uint64) {
+        try gt.resetSentinel();
+    } else if (buf.sliceAs(u8, total_bytes)) |b| {
+        @memset(b, 0);
+    }
+    return .{ .buf = buf, .gt = gt, .t = view };
+}
+
+fn allocInput(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedGuarded {
+    return allocGuarded(ctx, shape, dt, false);
 }
 
 fn recordGateRow(
@@ -119,7 +129,7 @@ const ABBA_ROUNDS = harness.ABBA_ROUNDS;
 const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
 const MIN_WARMUP_US: f64 = 60_000.0;
 
-// ── Shared helpers ──
+// ── Deterministic Data Generators ──
 
 fn fillBf16(dst: []u16, seed: u64, mag: f32) void {
     var s = seed;
@@ -241,16 +251,6 @@ fn runAbbaPair(
     return .{ .v1_us = medianUs(v1_samples[0..n1]), .v2_us = medianUs(v2_samples[0..n2]) };
 }
 
-fn checkExactBytes(name: []const u8, v1: []const u8, v2: []const u8) !void {
-    try std.testing.expectEqual(v1.len, v2.len);
-    for (v1, v2, 0..) |a, b, i| {
-        if (a != b) {
-            std.debug.print("[PR15 MISMATCH {s}] byte={d} v1=0x{x:0>2} v2=0x{x:0>2}\n", .{ name, i, a, b });
-            return error.BitMismatch;
-        }
-    }
-}
-
 fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
     try std.testing.expectEqual(v1.len, v2.len);
     for (v1, v2, 0..) |a, b, i| {
@@ -263,35 +263,34 @@ fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
     }
 }
 
-fn checkExactU32(name: []const u8, v1: []const u32, v2: []const u32) !void {
-    try std.testing.expectEqual(v1.len, v2.len);
-    for (v1, v2, 0..) |a, b, i| {
-        if (a != b) {
-            std.debug.print("[PR15 MISMATCH {s}] idx={d} v1=0x{x:0>8} ({d:.6}) v2=0x{x:0>8} ({d:.6})\n", .{
-                name, i, a, @as(f32, @bitCast(a)), b, @as(f32, @bitCast(b)),
-            });
-            return error.BitMismatch;
-        }
-    }
-}
+// ── Verbatim Served Source Provenance Verification (Plugin 14487ec6) ──
 
-// ── Verbatim Zig multiline string extractor (for `src/hint4l/moe.zig` and `dflash2.zig`) ──
-
-fn verifyDflash2Digest() !void {
+fn verifyServedPluginDigests() !void {
     if (v1_dflash2_zig.len == 0) {
-        std.debug.print("[PR15-GATE] FAIL: MissingV1Dflash2Source — pass -Dv1-dflash2=<path to dflash2.zig>\n", .{});
+        std.debug.print("[PR15-GATE] FAIL: MissingV1Dflash2Source — pass -Dv1-dflash2=<dflash2.zig>\n", .{});
         return error.MissingV1Dflash2Source;
     }
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(v1_dflash2_zig, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    if (!std.mem.eql(u8, &hex, PINNED_DFLASH2_SHA256)) {
-        std.debug.print("[PR15-GATE] FAIL: V1Dflash2DigestMismatch got={s} want={s}\n", .{ hex, PINNED_DFLASH2_SHA256 });
+    var d1: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(v1_dflash2_zig, &d1, .{});
+    const h1 = std.fmt.bytesToHex(d1, .lower);
+    if (!std.mem.eql(u8, &h1, PINNED_DFLASH2_SHA256)) {
+        std.debug.print("[PR15-GATE] FAIL: V1Dflash2DigestMismatch got={s} want={s}\n", .{ h1, PINNED_DFLASH2_SHA256 });
         return error.V1Dflash2DigestMismatch;
+    }
+
+    if (v1_draft_overlap_zig.len == 0) {
+        std.debug.print("[PR15-GATE] FAIL: MissingV1DraftOverlapSource — pass -Dv1-draft-overlap=<draft_overlap.zig>\n", .{});
+        return error.MissingV1DraftOverlapSource;
+    }
+    var d2: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(v1_draft_overlap_zig, &d2, .{});
+    const h2 = std.fmt.bytesToHex(d2, .lower);
+    if (!std.mem.eql(u8, &h2, PINNED_DRAFT_OVERLAP_SHA256)) {
+        std.debug.print("[PR15-GATE] FAIL: V1DraftOverlapDigestMismatch got={s} want={s}\n", .{ h2, PINNED_DRAFT_OVERLAP_SHA256 });
+        return error.V1DraftOverlapDigestMismatch;
     }
 }
 
-/// Extract the first contiguous Zig `\\...` multiline string literal appearing after `anchor` in `src`.
 fn extractZigMultilineAfter(allocator: std.mem.Allocator, src: []const u8, anchor: []const u8) ![]u8 {
     const pos = std.mem.indexOf(u8, src, anchor) orelse return error.MissingSourceAnchor;
     const rest = src[pos + anchor.len ..];
@@ -318,7 +317,7 @@ fn extractH4lFastHeader(allocator: std.mem.Allocator) ![]u8 {
     return extractZigMultilineAfter(allocator, v1_hint4l_moe_zig, "const H4L_FAST_HEADER");
 }
 
-fn compileV1Dflash2Custom(
+fn compileV1Custom(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     name: []const u8,
@@ -352,39 +351,8 @@ fn compileV1Dflash2Custom(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn replaceUniqueSource(
-    allocator: std.mem.Allocator,
-    src: []const u8,
-    needle: []const u8,
-    replacement: []const u8,
-) ![]u8 {
-    const first = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
-    if (std.mem.indexOfPos(u8, src, first + needle.len, needle) != null) return error.MutantNeedleAmbiguous;
-    var out = try allocator.alloc(u8, src.len - needle.len + replacement.len);
-    @memcpy(out[0..first], src[0..first]);
-    @memcpy(out[first .. first + replacement.len], replacement);
-    @memcpy(out[first + replacement.len ..], src[first + needle.len ..]);
-    return out;
-}
-
-fn compileMutantBundle(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    bundle: qs.KernelBundle,
-    needle: []const u8,
-    replacement: []const u8,
-) !qs.Pipeline {
-    const src = bundle.msl_source orelse return error.MissingBundleSource;
-    const mutated = try replaceUniqueSource(allocator, src, needle, replacement);
-    defer allocator.free(mutated);
-    return ctx.pipelines.getOrCompile(ctx.dev, mutated, bundle.fn_name_z, bundle.math_mode) catch |err| {
-        std.debug.print("[PR15-MUT-COMPILE-FAIL] fn={s} err={s}\n", .{ bundle.fn_name_z, @errorName(err) });
-        return err;
-    };
-}
-
 // =============================================================================
-// Family A: HINT4L MoE M=4..8 (`L9` S1, `L10` S2)
+// Family A: HINT4L MoE M=4..12 (`L9` S1, `L10` S2) — Full E=256, All 9 Served M Shapes
 // =============================================================================
 
 const H4_LUT_G16 = [256]f64{
@@ -418,8 +386,9 @@ fn buildGroupedRouting(
 ) !void {
     const k_top: u32 = 8;
     const total_pairs: usize = @as(usize, m) * k_top;
-    // Plant one heavy expert with >= 9 pairs (exercising 8-pair main loop + 4-pair tail),
-    // one expert with 3 pairs, and spread the remaining pairs deterministically.
+    // Production-like routing across E=256: expert 0 gets M pairs (exercises 8-pair loop when M>=8),
+    // expert 1 gets 3 pairs (exercises 2..4 pair branch), and remaining pairs spread across E-2 experts
+    // (creating mostly 1-pair experts plus realistic 2-pair collisions).
     var pair_exp = try allocator.alloc(u32, total_pairs);
     defer allocator.free(pair_exp);
     var s = seed;
@@ -427,9 +396,9 @@ fn buildGroupedRouting(
         for (0..k_top) |slot| {
             const p = tok * k_top + slot;
             if (slot == 0) {
-                pair_exp[p] = 0; // hot expert (count == m, >= 8 when m >= 8)
+                pair_exp[p] = 0;
             } else if (slot == 1 and tok < 3) {
-                pair_exp[p] = 1; // 3-pair expert
+                pair_exp[p] = 1;
             } else {
                 s = splitmix64(s +% 0x9E3779B97F4A7C15);
                 pair_exp[p] = @intCast((s % (e_cnt - 2)) + 2);
@@ -470,27 +439,27 @@ fn runFamilyA(
     const pso_s1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S1_BUNDLE);
     const pso_s2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S2_BUNDLE);
 
-    const e_cnt: u32 = 32; // compact expert pool covering active experts in 0..31 (max_u == 32 at M=4)
+    const e_cnt: u32 = 256; // Full served 256-expert pool (max_u = M * 8 = 32..96)
     const s1_k: u32 = 2048;
     const s1_n: u32 = 1024;
     const s2_k: u32 = 512;
     const s2_n: u32 = 2048;
 
-    var w1 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 2) }, .uint8);
+    var w1 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 2) }, .uint8);
     defer w1.deinit();
-    var ms1 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .uint64);
+    var ms1 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .uint64);
     defer ms1.deinit();
-    var ws1 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .float32);
+    var ws1 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .float32);
     defer ws1.deinit();
     fillU8(w1.slice(u8), 0xA101);
     fillU64(ms1.slice(u64), 0xA102);
     fillF32(ws1.slice(f32), 0xA103, 0.008);
 
-    var w2 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 2) }, .uint8);
+    var w2 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 2) }, .uint8);
     defer w2.deinit();
-    var ms2 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 256) }, .uint64);
+    var ms2 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 256) }, .uint64);
     defer ms2.deinit();
-    var ws2 = try allocGuardedTensor(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 256) }, .float32);
+    var ws2 = try allocInput(ctx, &.{ @intCast(e_cnt), @intCast(s2_n), @intCast(s2_k / 256) }, .float32);
     defer ws2.deinit();
     fillU8(w2.slice(u8), 0xA201);
     fillU64(ms2.slice(u64), 0xA202);
@@ -501,33 +470,47 @@ fn runFamilyA(
     const hdr_s2 = try std.fmt.allocPrint(allocator, "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n{s}\n", .{h4l_hdr});
     defer allocator.free(hdr_s2);
 
-    const test_ms = [_]u32{ 4, 5, 8, 12 };
-    for (test_ms) |m| {
+    // Every served M in 4..12 with its exact recorded call count (sum = 19,000 each)
+    const MoeCase = struct { m: u32, calls: u64, s1_tag: []const u8, s2_tag: []const u8 };
+    const moe_cases = [_]MoeCase{
+        .{ .m = 4, .calls = 8080, .s1_tag = "L9_grouped_s1_m4", .s2_tag = "L10_s2_reuse2_m4" },
+        .{ .m = 5, .calls = 3520, .s1_tag = "L9_grouped_s1_m5", .s2_tag = "L10_s2_reuse2_m5" },
+        .{ .m = 6, .calls = 1800, .s1_tag = "L9_grouped_s1_m6", .s2_tag = "L10_s2_reuse2_m6" },
+        .{ .m = 7, .calls = 1080, .s1_tag = "L9_grouped_s1_m7", .s2_tag = "L10_s2_reuse2_m7" },
+        .{ .m = 8, .calls = 1160, .s1_tag = "L9_grouped_s1_m8", .s2_tag = "L10_s2_reuse2_m8" },
+        .{ .m = 9, .calls = 440, .s1_tag = "L9_grouped_s1_m9", .s2_tag = "L10_s2_reuse2_m9" },
+        .{ .m = 10, .calls = 440, .s1_tag = "L9_grouped_s1_m10", .s2_tag = "L10_s2_reuse2_m10" },
+        .{ .m = 11, .calls = 400, .s1_tag = "L9_grouped_s1_m11", .s2_tag = "L10_s2_reuse2_m11" },
+        .{ .m = 12, .calls = 2080, .s1_tag = "L9_grouped_s1_m12", .s2_tag = "L10_s2_reuse2_m12" },
+    };
+
+    for (moe_cases) |mc| {
+        const m = mc.m;
         const tp: u32 = m * 8;
         const max_u: u32 = @min(tp, e_cnt);
-        var x1 = try allocGuardedTensor(ctx, &.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
+        var x1 = try allocInput(ctx, &.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
         defer x1.deinit();
-        var x2 = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s2_k) }, .bfloat16);
+        var x2 = try allocInput(ctx, &.{ @intCast(tp), @intCast(s2_k) }, .bfloat16);
         defer x2.deinit();
-        var active_exp = try allocGuardedTensor(ctx, &.{@intCast(max_u)}, .uint32);
+        var active_exp = try allocInput(ctx, &.{@intCast(max_u)}, .uint32);
         defer active_exp.deinit();
-        var exp_off = try allocGuardedTensor(ctx, &.{@intCast(max_u + 1)}, .uint32);
+        var exp_off = try allocInput(ctx, &.{@intCast(max_u + 1)}, .uint32);
         defer exp_off.deinit();
-        var num_active = try allocGuardedTensor(ctx, &.{1}, .uint32);
+        var num_active = try allocInput(ctx, &.{1}, .uint32);
         defer num_active.deinit();
-        var sorted_pair = try allocGuardedTensor(ctx, &.{@intCast(tp)}, .uint32);
+        var sorted_pair = try allocInput(ctx, &.{@intCast(tp)}, .uint32);
         defer sorted_pair.deinit();
-        var scores_f32 = try allocGuardedTensor(ctx, &.{1}, .float32);
+        var scores_f32 = try allocInput(ctx, &.{1}, .float32);
         defer scores_f32.deinit();
-        var scores_bf16 = try allocGuardedTensor(ctx, &.{@intCast(tp)}, .bfloat16);
+        var scores_bf16 = try allocInput(ctx, &.{@intCast(tp)}, .bfloat16);
         defer scores_bf16.deinit();
-        var y1_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s1_n) }, .bfloat16);
+        var y1_v1 = try allocGuarded(ctx, &.{ @intCast(tp), @intCast(s1_n) }, .bfloat16, false);
         defer y1_v1.deinit();
-        var y1_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s1_n) }, .bfloat16);
+        var y1_v2 = try allocGuarded(ctx, &.{ @intCast(tp), @intCast(s1_n) }, .bfloat16, true);
         defer y1_v2.deinit();
-        var y2_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s2_n) }, .bfloat16);
+        var y2_v1 = try allocGuarded(ctx, &.{ @intCast(tp), @intCast(s2_n) }, .bfloat16, false);
         defer y2_v1.deinit();
-        var y2_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s2_n) }, .bfloat16);
+        var y2_v2 = try allocGuarded(ctx, &.{ @intCast(tp), @intCast(s2_n) }, .bfloat16, true);
         defer y2_v2.deinit();
 
         fillBf16(x1.slice(u16), 0xA300 + m, 0.5);
@@ -536,11 +519,10 @@ fn runFamilyA(
         fillBf16(scores_bf16.slice(u16), 0xA500 + m, 0.4);
         try buildGroupedRouting(allocator, m, e_cnt, active_exp.slice(u32), exp_off.slice(u32), num_active.slice(u32), sorted_pair.slice(u32), 0xA600 + m);
 
-        // Compile & verify L9 (S1)
         const s1_ins = [_]qs.Tensor{ x1.t, w1.t, ms1.t, ws1.t, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, scores_f32.t };
         const s1_outs_v1 = [_]qs.Tensor{y1_v1.t};
         const s1_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" };
-        var v1_s1 = try compileV1Dflash2Custom(allocator, ctx, "hint4l_moe_grouped_gemv_fast", hdr_s1, v1_hint4l_moe_src, &s1_in_names, &.{"Y"}, &.{
+        var v1_s1 = try compileV1Custom(allocator, ctx, "hint4l_moe_grouped_gemv_fast", hdr_s1, v1_hint4l_moe_src, &s1_in_names, &.{"Y"}, &.{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "ST", .value = .{ .dtype = .float32 } },
@@ -557,9 +539,9 @@ fn runFamilyA(
             .x_rot = x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
             .active_exp = active_exp.t, .exp_off = exp_off.t, .num_active = num_active.t, .sorted_pair = sorted_pair.t, .y = y1_v2.t,
         };
-        const s1_grid_threads = [3]u32{ 32, 64 * 8, max_u };
-        const s1_tg = [3]u32{ 32, 8, 1 };
-        _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, s1_grid_threads, s1_tg, false);
+        const grid_th = [3]u32{ 32, 64 * 8, max_u };
+        const tg = [3]u32{ 32, 8, 1 };
+        _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -567,12 +549,11 @@ fn runFamilyA(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try checkExactU16("L9_grouped_s1", y1_v1.slice(u16), y1_v2.slice(u16));
+        try harness.verifyAllOutputsExact(&.{.{ .name = mc.s1_tag, .v1 = y1_v1.gt, .v2 = y1_v2.gt }}, mc.s1_tag);
 
-        // Compile & verify L10 (S2)
         const s2_ins = [_]qs.Tensor{ x2.t, w2.t, ms2.t, ws2.t, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, scores_bf16.t };
         const s2_outs_v1 = [_]qs.Tensor{y2_v1.t};
-        var v1_s2 = try compileV1Dflash2Custom(allocator, ctx, "hint4l_moe_s2_reuse2", hdr_s2, v1_hint4l_moe_src, &s1_in_names, &.{"Y"}, &.{
+        var v1_s2 = try compileV1Custom(allocator, ctx, "hint4l_moe_s2_reuse2", hdr_s2, v1_hint4l_moe_src, &s1_in_names, &.{"Y"}, &.{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
@@ -589,7 +570,7 @@ fn runFamilyA(
             .x_rot = x2.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
             .active_exp = active_exp.t, .exp_off = exp_off.t, .num_active = num_active.t, .sorted_pair = sorted_pair.t, .scores = scores_bf16.t, .y = y2_v2.t,
         };
-        _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, s1_grid_threads, s1_tg, false);
+        _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -597,10 +578,10 @@ fn runFamilyA(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try checkExactU16("L10_grouped_s2", y2_v1.slice(u16), y2_v2.slice(u16));
+        try harness.verifyAllOutputsExact(&.{.{ .name = mc.s2_tag, .v1 = y2_v1.gt, .v2 = y2_v2.gt }}, mc.s2_tag);
 
-        // f64 oracle spot-check at M=4 on active expert 0, pair 0, rows 0..3
         if (m == 4) {
+            // f64 oracle spot-check on active expert 0, pair 0, rows 0..3
             const p0 = sorted_pair.slice(u32)[0];
             const tok = p0 / 8;
             const ex = active_exp.slice(u32)[0];
@@ -626,62 +607,101 @@ fn runFamilyA(
                 try std.testing.expect(@abs(got - acc) <= @max(@as(f64, 0.05), @abs(acc) * 0.02));
             }
 
-            // GPU kernel mutants for L9 & L10
-            const mut_s1 = try compileMutantBundle(allocator, ctx, grp.GROUPED_S1_BUNDLE, "x0 = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));", "x0 = -float4(as_type<metal::vec<bfloat, 4>>(u0.xy));");
-            const mut_s2 = try compileMutantBundle(allocator, ctx, grp.GROUPED_S2_BUNDLE, "v_ *= float(SCORES[id_]);", "v_ *= float(SCORES[id_]) * 0.5f;");
-            var y1_m = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s1_n) }, .bfloat16);
-            defer y1_m.deinit();
-            var y2_m = try allocGuardedTensor(ctx, &.{ @intCast(tp), @intCast(s2_n) }, .bfloat16);
-            defer y2_m.deinit();
-            var s1_mspec = s1_spec; s1_mspec.y = y1_m.t;
-            var s2_mspec = s2_spec; s2_mspec.y = y2_m.t;
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, mut_s1, s1_mspec);
-                _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, mut_s2, s2_mspec);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try std.testing.expect(!std.mem.eql(u16, y1_v1.slice(u16), y1_m.slice(u16)));
-            try std.testing.expect(!std.mem.eql(u16, y2_v1.slice(u16), y2_m.slice(u16)));
-
-            // Modal M=4 timing (L9: 19,000 calls, L10: 19,000 calls)
-            if (do_timing) {
-                const V1Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                const V2S1Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS1Spec };
-                const V2S2Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS2Spec };
-                const r1 = try runAbbaPair(
-                    V1Ctx{ .ctx = ctx, .v1 = &v1_s1, .ins = &s1_ins, .outs = &s1_outs_v1, .g = s1_grid_threads, .tg = s1_tg },
-                    struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2S1Ctx{ .ctx = ctx, .pso = pso_s1, .spec = s1_spec },
-                    struct { fn f(c: V2S1Ctx, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
+            // Sentinel-filled GPU mutants via harness.runGpuMutantSuite (strict non-sentinel kills)
+            try harness.runGpuMutantSuite(
+                grp.Hint4lGroupedS1Spec,
+                allocator,
+                ctx,
+                "L9_grouped_s1",
+                grp.GROUPED_S1_BUNDLE.fn_name_z,
+                grp.GROUPED_S1_BUNDLE.msl_source.?,
+                grp.GROUPED_S1_BUNDLE.math_mode,
+                &.{.{ .name = "y1", .v1 = y1_v1.gt, .v2 = y1_v2.gt }},
+                &.{.{
+                    .patch = .{
+                        .name = "L9_sign_x0",
+                        .site_class = .sign_or_scale,
+                        .needle = "x0 = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));",
+                        .replacement = "x0 = -float4(as_type<metal::vec<bfloat, 4>>(u0.xy));",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                }},
+                s1_spec,
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, sp: grp.Hint4lGroupedS1Spec) !void {
+                        var cb = try c.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, c.pso, c.spec);
+                        _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, pso, sp);
                         enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
-                );
-                recordGateRow(tracker,9, "hint4l_moe_grouped_gemv_fast", "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 19000, r1.v1_us, r1.v2_us);
-
-                const r2 = try runAbbaPair(
-                    V1Ctx{ .ctx = ctx, .v1 = &v1_s2, .ins = &s2_ins, .outs = &s2_outs_v1, .g = s1_grid_threads, .tg = s1_tg },
-                    struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2S2Ctx{ .ctx = ctx, .pso = pso_s2, .spec = s2_spec },
-                    struct { fn f(c: V2S2Ctx, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
+                        _ = try cb.commitAndWait();
+                    }
+                }.run,
+            );
+            try harness.runGpuMutantSuite(
+                grp.Hint4lGroupedS2Spec,
+                allocator,
+                ctx,
+                "L10_s2_reuse2",
+                grp.GROUPED_S2_BUNDLE.fn_name_z,
+                grp.GROUPED_S2_BUNDLE.msl_source.?,
+                grp.GROUPED_S2_BUNDLE.math_mode,
+                &.{.{ .name = "y2", .v1 = y2_v1.gt, .v2 = y2_v2.gt }},
+                &.{.{
+                    .patch = .{
+                        .name = "L10_score_half",
+                        .site_class = .sign_or_scale,
+                        .needle = "v_ *= float(SCORES[id_]);",
+                        .replacement = "v_ *= float(SCORES[id_]) * 0.5f;",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                }},
+                s2_spec,
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, sp: grp.Hint4lGroupedS2Spec) !void {
+                        var cb = try c.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, c.pso, c.spec);
+                        _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, pso, sp);
                         enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
-                );
-                recordGateRow(tracker,10, "hint4l_moe_s2_reuse2", "nax_int8_hint4l_moe_s2_reuse2_bf16", 19000, r2.v1_us, r2.v2_us);
-            }
+                        _ = try cb.commitAndWait();
+                    }
+                }.run,
+            );
+        }
+
+        if (do_timing) {
+            const V1Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
+            const V2S1Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS1Spec };
+            const V2S2Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS2Spec };
+            const r1 = try runAbbaPair(
+                V1Ctx{ .ctx = ctx, .v1 = &v1_s1, .ins = &s1_ins, .outs = &s1_outs_v1, .g = grid_th, .tg = tg },
+                struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
+                V2S1Ctx{ .ctx = ctx, .pso = pso_s1, .spec = s1_spec },
+                struct { fn f(c: V2S1Ctx, t: bool) !f64 {
+                    var cb = try c.ctx.beginCommandBuffer(t);
+                    var enc = try cb.beginCompute();
+                    _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, c.pso, c.spec);
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                } }.f,
+            );
+            recordGateRow(tracker, 9, mc.s1_tag, grp.GROUPED_S1_BUNDLE.fn_name_z, mc.calls, r1.v1_us, r1.v2_us);
+
+            const r2 = try runAbbaPair(
+                V1Ctx{ .ctx = ctx, .v1 = &v1_s2, .ins = &s2_ins, .outs = &s2_outs_v1, .g = grid_th, .tg = tg },
+                struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
+                V2S2Ctx{ .ctx = ctx, .pso = pso_s2, .spec = s2_spec },
+                struct { fn f(c: V2S2Ctx, t: bool) !f64 {
+                    var cb = try c.ctx.beginCommandBuffer(t);
+                    var enc = try cb.beginCompute();
+                    _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, c.pso, c.spec);
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                } }.f,
+            );
+            recordGateRow(tracker, 10, mc.s2_tag, grp.GROUPED_S2_BUNDLE.fn_name_z, mc.calls, r2.v1_us, r2.v2_us);
         }
     }
-    std.debug.print("[PR15-A] PASS: L9/L10 M=4,5,8,12 0-ULP + f64 oracle + 2 GPU mutants\n", .{});
+    std.debug.print("[PR15-A] PASS: L9/L10 E=256 M=4..12 (18 shapes) 0-ULP + f64 oracle + 2 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -708,29 +728,29 @@ fn runOneGdnVerify(
     const eps: f32 = 1e-6;
     const eps_bits_i32: i32 = @bitCast(eps);
 
-    var qkv = try allocGuardedTensor(ctx, &.{ @intCast(tl), @intCast(qs_stride) }, .bfloat16);
+    var qkv = try allocInput(ctx, &.{ @intCast(tl), @intCast(qs_stride) }, .bfloat16);
     defer qkv.deinit();
-    var x_in = try allocGuardedTensor(ctx, &.{ @intCast(tl), @intCast(k_dim) }, .bfloat16);
+    var x_in = try allocInput(ctx, &.{ @intCast(tl), @intCast(k_dim) }, .bfloat16);
     defer x_in.deinit();
-    var w_ab = try allocGuardedTensor(ctx, &.{ @intCast(k_dim), 64 }, .bfloat16);
+    var w_ab = try allocInput(ctx, &.{ @intCast(k_dim), 64 }, .bfloat16);
     defer w_ab.deinit();
-    var conv_state = try allocGuardedTensor(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16);
+    var conv_state = try allocInput(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16);
     defer conv_state.deinit();
-    var state_in = try allocGuardedTensor(ctx, &.{ 1, 32, 128, 128 }, .bfloat16);
+    var state_in = try allocInput(ctx, &.{ 1, 32, 128, 128 }, .bfloat16);
     defer state_in.deinit();
-    var conv_w = try allocGuardedTensor(ctx, &.{ @intCast(c_dim), 4 }, .bfloat16);
+    var conv_w = try allocInput(ctx, &.{ @intCast(c_dim), 4 }, .bfloat16);
     defer conv_w.deinit();
-    var a_log = try allocGuardedTensor(ctx, &.{32}, .bfloat16);
+    var a_log = try allocInput(ctx, &.{32}, .bfloat16);
     defer a_log.deinit();
-    var dt_bias = try allocGuardedTensor(ctx, &.{32}, .bfloat16);
+    var dt_bias = try allocInput(ctx, &.{32}, .bfloat16);
     defer dt_bias.deinit();
-    var q_sc = try allocGuardedTensor(ctx, &.{1}, .bfloat16);
+    var q_sc = try allocInput(ctx, &.{1}, .bfloat16);
     defer q_sc.deinit();
-    var k_sc = try allocGuardedTensor(ctx, &.{1}, .bfloat16);
+    var k_sc = try allocInput(ctx, &.{1}, .bfloat16);
     defer k_sc.deinit();
-    var parents = try allocGuardedTensor(ctx, &.{@intCast(if (is_tree) 6 * tl else 1)}, .int32);
+    var parents = try allocInput(ctx, &.{@intCast(if (is_tree) 6 * tl else 1)}, .int32);
     defer parents.deinit();
-    var norm_w = try allocGuardedTensor(ctx, &.{128}, .bfloat16);
+    var norm_w = try allocInput(ctx, &.{128}, .bfloat16);
     defer norm_w.deinit();
 
     fillBf16(qkv.slice(u16), 0xB100 + tl, 0.3);
@@ -745,14 +765,11 @@ fn runOneGdnVerify(
     k_sc.slice(u16)[0] = f32ToBf16Bits(0.08838835);
     fillBf16(norm_w.slice(u16), 0xB900 + tl, 1.0);
 
-    // Build realistic branching tree for `parents[6 * TL]` (root 0, two branches from 0, deep chain, kept internal nodes).
     if (is_tree) {
         const ps = parents.slice(i32);
-        // [0..TL): parent indices (0 -> -1, 1 -> 0, 2 -> 0, 3 -> 1, 4 -> 2, 5 -> 3, 6 -> 4, 7 -> 5)
         for (0..tl) |t| {
             ps[t] = if (t == 0) -1 else if (t <= 2) 0 else @intCast(t - 2);
         }
-        // [TL..5*TL): 4 conv taps in [0 .. 3 + TL - 1] (0..2 = live conv_state, 3.. = new nodes)
         for (0..tl) |t| {
             var chain: [4]i32 = .{ 0, 1, 2, @intCast(3 + t) };
             var cur: i32 = ps[t];
@@ -768,7 +785,6 @@ fn runOneGdnVerify(
             }
             for (0..4) |k| ps[tl + t * 4 + k] = chain[k];
         }
-        // [5*TL..6*TL): keep flags (1 for any node that has children!)
         for (0..tl) |t| ps[5 * tl + t] = 0;
         for (1..tl) |t| {
             const par: usize = @intCast(ps[t]);
@@ -778,40 +794,39 @@ fn runOneGdnVerify(
         parents.slice(i32)[0] = -1;
     }
 
-    // Snapshot live state to prove verify never writes live state.
     const cs_snap = try allocator.dupe(u16, conv_state.slice(u16));
     defer allocator.free(cs_snap);
     const st_snap = try allocator.dupe(u16, state_in.slice(u16));
     defer allocator.free(st_snap);
 
-    var xrot_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 4096 }, .bfloat16);
+    var xrot_v1 = try allocGuarded(ctx, &.{ @intCast(tl), 4096 }, .bfloat16, false);
     defer xrot_v1.deinit();
-    var pk_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 16, 128 }, .float32);
+    var pk_v1 = try allocGuarded(ctx, &.{ @intCast(tl), 16, 128 }, .float32, false);
     defer pk_v1.deinit();
-    var pv_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 32, 128 }, .float32);
+    var pv_v1 = try allocGuarded(ctx, &.{ @intCast(tl), 32, 128 }, .float32, false);
     defer pv_v1.deinit();
-    var pg_v1 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 32, 2 }, .float32);
+    var pg_v1 = try allocGuarded(ctx, &.{ @intCast(tl), 32, 2 }, .float32, false);
     defer pg_v1.deinit();
-    var cin_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(3 + tl), @intCast(c_dim) }, .bfloat16);
+    var cin_v1 = try allocGuarded(ctx, &.{ 1, @intCast(3 + tl), @intCast(c_dim) }, .bfloat16, false);
     defer cin_v1.deinit();
-    var cout_v1 = try allocGuardedTensor(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16);
+    var cout_v1 = try allocGuarded(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
     defer cout_v1.deinit();
-    var sout_v1 = try allocGuardedTensor(ctx, &.{ 1, 32, 128, 128 }, .bfloat16);
+    var sout_v1 = try allocGuarded(ctx, &.{ 1, 32, 128, 128 }, .bfloat16, false);
     defer sout_v1.deinit();
 
-    var xrot_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 4096 }, .bfloat16);
+    var xrot_v2 = try allocGuarded(ctx, &.{ @intCast(tl), 4096 }, .bfloat16, true);
     defer xrot_v2.deinit();
-    var pk_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 16, 128 }, .float32);
+    var pk_v2 = try allocGuarded(ctx, &.{ @intCast(tl), 16, 128 }, .float32, true);
     defer pk_v2.deinit();
-    var pv_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 32, 128 }, .float32);
+    var pv_v2 = try allocGuarded(ctx, &.{ @intCast(tl), 32, 128 }, .float32, true);
     defer pv_v2.deinit();
-    var pg_v2 = try allocGuardedTensor(ctx, &.{ @intCast(tl), 32, 2 }, .float32);
+    var pg_v2 = try allocGuarded(ctx, &.{ @intCast(tl), 32, 2 }, .float32, true);
     defer pg_v2.deinit();
-    var cin_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(3 + tl), @intCast(c_dim) }, .bfloat16);
+    var cin_v2 = try allocGuarded(ctx, &.{ 1, @intCast(3 + tl), @intCast(c_dim) }, .bfloat16, true);
     defer cin_v2.deinit();
-    var cout_v2 = try allocGuardedTensor(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16);
+    var cout_v2 = try allocGuarded(ctx, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
     defer cout_v2.deinit();
-    var sout_v2 = try allocGuardedTensor(ctx, &.{ 1, 32, 128, 128 }, .bfloat16);
+    var sout_v2 = try allocGuarded(ctx, &.{ 1, 32, 128, 128 }, .bfloat16, true);
     defer sout_v2.deinit();
 
     const q_sc_s = try scalarView(q_sc.t);
@@ -825,7 +840,7 @@ fn runOneGdnVerify(
 
     const v1_hdr = try std.fmt.allocPrint(allocator, "{s}#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT {d}\n", .{ sign_lut.SIGN_LUT_HEADER, if (is_tree) @as(u32, 0) else @as(u32, 2) });
     defer allocator.free(v1_hdr);
-    var v1_k = try compileV1Dflash2Custom(
+    var v1_k = try compileV1Custom(
         allocator,
         ctx,
         if (is_tree) "tnx_gdn_verify_1disp_fused_ab" else "tnx_gdn_verify_1disp_fused_ab_final",
@@ -879,25 +894,48 @@ fn runOneGdnVerify(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try checkExactU32("gdn_tree_pk", pk_v1.slice(u32), pk_v2.slice(u32));
-        try checkExactU32("gdn_tree_pv", pv_v1.slice(u32), pv_v2.slice(u32));
-        try checkExactU32("gdn_tree_pg", pg_v1.slice(u32), pg_v2.slice(u32));
-        try checkExactU16("gdn_tree_cin", cin_v1.slice(u16), cin_v2.slice(u16));
-        try checkExactU16(row_name, xrot_v1.slice(u16), xrot_v2.slice(u16));
+        const tree_pairs = [_]harness.OutputPair{
+            .{ .name = "x_rot", .v1 = xrot_v1.gt, .v2 = xrot_v2.gt },
+            .{ .name = "pk", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+            .{ .name = "pv", .v1 = pv_v1.gt, .v2 = pv_v2.gt },
+            .{ .name = "pg", .v1 = pg_v1.gt, .v2 = pg_v2.gt },
+            .{ .name = "conv_in", .v1 = cin_v1.gt, .v2 = cin_v2.gt },
+        };
+        try harness.verifyAllOutputsExact(&tree_pairs, row_name);
         try checkExactU16("gdn_tree_live_cs", cs_snap, conv_state.slice(u16));
         try checkExactU16("gdn_tree_live_st", st_snap, state_in.slice(u16));
 
         if (do_mutant) {
-            const pso_m = try compileMutantBundle(allocator, ctx, bundle, "tap3 = load_tap(b.qs__op_parents[TL + t * 4 + 3]);", "tap3 = load_tap(0);");
-            var xrot_m = try allocGuardedTensor(ctx, &.{ @intCast(tl), 4096 }, .bfloat16);
-            defer xrot_m.deinit();
-            var mspec = spec; mspec.x_rot = xrot_m.t;
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(&enc, pso_m, mspec);
-            enc.end();
-            _ = try cb.commitAndWait();
-            try std.testing.expect(!std.mem.eql(u16, xrot_v1.slice(u16), xrot_m.slice(u16)));
+            try harness.runGpuMutantSuite(
+                gdn.verify_1disp.Verify1DispTreeSpec,
+                allocator,
+                ctx,
+                row_name,
+                bundle.fn_name_z,
+                bundle.msl_source.?,
+                bundle.math_mode,
+                &tree_pairs,
+                &.{.{
+                    .patch = .{
+                        .name = "gdn_tree_parent_zero",
+                        .site_class = .indexing,
+                        .needle = "const int p_idx = int((p_packed >> (uint(t) * 4u)) & 0xFu);",
+                        .replacement = "const int p_idx = 0;",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    .unchanged_outputs = &.{ 1, 2, 3, 4 },
+                }},
+                spec,
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, sp: gdn.verify_1disp.Verify1DispTreeSpec) !void {
+                        var cb = try c.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(&enc, pso, sp);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                }.run,
+            );
         }
 
         if (do_timing) {
@@ -915,7 +953,7 @@ fn runOneGdnVerify(
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 } }.f,
             );
-            recordGateRow(tracker,record_line, row_name, bundle.fn_name_z, calls, r.v1_us, r.v2_us);
+            recordGateRow(tracker, record_line, row_name, bundle.fn_name_z, calls, r.v1_us, r.v2_us);
         }
     } else {
         const spec: gdn.verify_1disp.Verify1DispSpec = .{
@@ -933,27 +971,49 @@ fn runOneGdnVerify(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try checkExactU16("gdn_lin_xrot", xrot_v1.slice(u16), xrot_v2.slice(u16));
-        try checkExactU32("gdn_lin_pk", pk_v1.slice(u32), pk_v2.slice(u32));
-        try checkExactU32("gdn_lin_pv", pv_v1.slice(u32), pv_v2.slice(u32));
-        try checkExactU32("gdn_lin_pg", pg_v1.slice(u32), pg_v2.slice(u32));
-        try checkExactU16("gdn_lin_cin", cin_v1.slice(u16), cin_v2.slice(u16));
-        try checkExactU16("gdn_lin_cout", cout_v1.slice(u16), cout_v2.slice(u16));
-        try checkExactU16("gdn_lin_sout", sout_v1.slice(u16), sout_v2.slice(u16));
+        const lin_pairs = [_]harness.OutputPair{
+            .{ .name = "x_rot", .v1 = xrot_v1.gt, .v2 = xrot_v2.gt },
+            .{ .name = "pk", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+            .{ .name = "pv", .v1 = pv_v1.gt, .v2 = pv_v2.gt },
+            .{ .name = "pg", .v1 = pg_v1.gt, .v2 = pg_v2.gt },
+            .{ .name = "conv_in", .v1 = cin_v1.gt, .v2 = cin_v2.gt },
+            .{ .name = "conv_out", .v1 = cout_v1.gt, .v2 = cout_v2.gt },
+            .{ .name = "state_out", .v1 = sout_v1.gt, .v2 = sout_v2.gt },
+        };
+        try harness.verifyAllOutputsExact(&lin_pairs, row_name);
         try checkExactU16("gdn_lin_live_cs", cs_snap, conv_state.slice(u16));
         try checkExactU16("gdn_lin_live_st", st_snap, state_in.slice(u16));
 
         if (do_mutant) {
-            const pso_m = try compileMutantBundle(allocator, ctx, bundle, "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);", "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f) * 0.5f;");
-            var xrot_m = try allocGuardedTensor(ctx, &.{ @intCast(tl), 4096 }, .bfloat16);
-            defer xrot_m.deinit();
-            var mspec = spec; mspec.x_rot = xrot_m.t;
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.verify_1disp.encodeVerify1DispWithPso(&enc, pso_m, mspec);
-            enc.end();
-            _ = try cb.commitAndWait();
-            try std.testing.expect(!std.mem.eql(u16, xrot_v1.slice(u16), xrot_m.slice(u16)));
+            try harness.runGpuMutantSuite(
+                gdn.verify_1disp.Verify1DispSpec,
+                allocator,
+                ctx,
+                row_name,
+                bundle.fn_name_z,
+                bundle.msl_source.?,
+                bundle.math_mode,
+                &lin_pairs,
+                &.{.{
+                    .patch = .{
+                        .name = "gdn_lin_qk_scale",
+                        .site_class = .sign_or_scale,
+                        .needle = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);",
+                        .replacement = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f) * 0.5f;",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
+                }},
+                spec,
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, sp: gdn.verify_1disp.Verify1DispSpec) !void {
+                        var cb = try c.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        _ = try gdn.verify_1disp.encodeVerify1DispWithPso(&enc, pso, sp);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                }.run,
+            );
         }
 
         if (do_timing) {
@@ -971,120 +1031,148 @@ fn runOneGdnVerify(
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 } }.f,
             );
-            recordGateRow(tracker,record_line, row_name, bundle.fn_name_z, calls, r.v1_us, r.v2_us);
+            recordGateRow(tracker, record_line, row_name, bundle.fn_name_z, calls, r.v1_us, r.v2_us);
         }
     }
 }
 
 fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
-    // Linear TL=5..8
     try runOneGdnVerify(allocator, ctx, 5, false, 70, "gdn_verify_lin_tl5", 1832, true, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 6, false, 88, "gdn_verify_lin_tl6", 962, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 7, false, 108, "gdn_verify_lin_tl7", 602, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 8, false, 98, "gdn_verify_lin_tl8", 752, false, do_timing, tracker);
-    // Branching-tree TL=3..8
     try runOneGdnVerify(allocator, ctx, 3, true, 87, "gdn_verify_tree_tl3", 992, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 4, true, 85, "gdn_verify_tree_tl4", 1052, true, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 5, true, 94, "gdn_verify_tree_tl5", 812, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 6, true, 114, "gdn_verify_tree_tl6", 392, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 7, true, 135, "gdn_verify_tree_tl7", 212, false, do_timing, tracker);
     try runOneGdnVerify(allocator, ctx, 8, true, 202, "gdn_verify_tree_tl8", 62, false, do_timing, tracker);
-    std.debug.print("[PR15-B] PASS: GDN linear TL=5..8 + tree TL=3..8 0-ULP + live-state RO + 2 GPU mutants\n", .{});
+    std.debug.print("[PR15-B] PASS: GDN linear TL=5..8 + tree TL=3..8 (10 rows) 0-ULP + live-state RO + 2 sentinel mutants\n", .{});
 }
 
 // =============================================================================
-// Family C: DFlash2 Drafter & Selector (L38, L39, L24, L65, L66, L64+SP, L63, L117, L172, L174)
+// Family C: DFlash2 Drafter, Selector & Overlap Verdict (Served 14487ec6, 75 Timed Rows)
 // =============================================================================
 
 fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
-    try verifyDflash2Digest();
+    try verifyServedPluginDigests();
 
     const attn_hdr = "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n";
     const simd_hdr = "#include <metal_simdgroup>\n";
 
-    // 1. DynConv V2 (L38 s0, L39 s1)
+    // 1. DynConv V2 (L38 stage=0, L39 stage=1): served L in {8, 4, 2, 3} + served templates (no L/LB template)
     {
         const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DYN_CONV_V2_SOURCE:");
         defer allocator.free(src);
-        const l_len: u32 = 8;
-        var x = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 2048 }, .bfloat16);
-        defer x.deinit();
-        var dyn = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 512 }, .bfloat16);
-        defer dyn.deinit();
-        var base = try allocGuardedTensor(ctx, &.{ 2, 2, 2048 }, .bfloat16);
+        const DynCase = struct { l: u32, calls: u64, s0_tag: []const u8, s1_tag: []const u8 };
+        const cases = [_]DynCase{
+            .{ .l = 8, .calls = 3612, .s0_tag = "L38_dyn_s0_l8", .s1_tag = "L39_dyn_s1_l8" },
+            .{ .l = 4, .calls = 920, .s0_tag = "L38_dyn_s0_l4", .s1_tag = "L39_dyn_s1_l4" },
+            .{ .l = 2, .calls = 120, .s0_tag = "L38_dyn_s0_l2", .s1_tag = "L39_dyn_s1_l2" },
+            .{ .l = 3, .calls = 120, .s0_tag = "L38_dyn_s0_l3", .s1_tag = "L39_dyn_s1_l3" },
+        };
+        var base = try allocInput(ctx, &.{ 2, 2, 2048 }, .bfloat16);
         defer base.deinit();
-        var res = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 2048 }, .bfloat16);
-        defer res.deinit();
-        var y_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 2048 }, .bfloat16);
-        defer y_v1.deinit();
-        var y_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 2048 }, .bfloat16);
-        defer y_v2.deinit();
-        fillBf16(x.slice(u16), 0xC101, 0.5);
-        fillBf16(dyn.slice(u16), 0xC102, 0.25);
         fillBf16(base.slice(u16), 0xC103, 0.25);
-        fillBf16(res.slice(u16), 0xC104, 0.5);
 
-        const ins = [_]qs.Tensor{ x.t, dyn.t, base.t, res.t };
-        const outs = [_]qs.Tensor{y_v1.t};
-        inline for (.{ 0, 1 }) |st| {
-            var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_dyn_conv_v2", "", src, &.{ "x", "dyn_flat", "base", "res" }, &.{"y"}, &.{
-                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                .{ .name = "L", .value = .{ .int = l_len } },
-                .{ .name = "LB", .value = .{ .int = l_len } },
-                .{ .name = "H", .value = .{ .int = 2048 } },
-                .{ .name = "KS", .value = .{ .int = 2 } },
-                .{ .name = "GS", .value = .{ .int = 16 } },
-                .{ .name = "STAGE", .value = .{ .int = st } },
-            }, &ins, &outs);
-            defer v1.deinit(allocator);
-            const bundle = if (st == 0) dflash2.dyn_conv_s0_bundle else dflash2.dyn_conv_s1_bundle;
-            const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
-            const spec: dflash2.DynConvSpec = .{ .l_len = l_len, .lb_len = l_len, .stage = st };
-            const res_opt: ?qs.Tensor = if (st == 1) res.t else null;
-            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ l_len * 2048, 1, 1 }, .{ 256, 1, 1 }, false);
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeDynConvWithPso(&enc, pso_v2, spec, x.t, dyn.t, base.t, res_opt, y_v2.t);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try checkExactU16(if (st == 0) "L38_dyn_conv_s0" else "L39_dyn_conv_s1", y_v1.slice(u16), y_v2.slice(u16));
+        for (cases) |cs| {
+            var x = try allocInput(ctx, &.{ 1, @intCast(cs.l), 2048 }, .bfloat16);
+            defer x.deinit();
+            var dyn = try allocInput(ctx, &.{ 1, @intCast(cs.l), 512 }, .bfloat16);
+            defer dyn.deinit();
+            var res = try allocInput(ctx, &.{ 1, @intCast(cs.l), 2048 }, .bfloat16);
+            defer res.deinit();
+            var y_v1 = try allocGuarded(ctx, &.{ 1, @intCast(cs.l), 2048 }, .bfloat16, false);
+            defer y_v1.deinit();
+            var y_v2 = try allocGuarded(ctx, &.{ 1, @intCast(cs.l), 2048 }, .bfloat16, true);
+            defer y_v2.deinit();
+            fillBf16(x.slice(u16), 0xC101 + cs.l, 0.5);
+            fillBf16(dyn.slice(u16), 0xC102 + cs.l, 0.25);
+            fillBf16(res.slice(u16), 0xC104 + cs.l, 0.5);
 
-            // Mutant
-            const pso_m = try compileMutantBundle(allocator, ctx, bundle, "acc += bv * v + dv * v;", "acc += bv * v - dv * v;");
-            var ym = try allocGuardedTensor(ctx, &.{ 1, @intCast(l_len), 2048 }, .bfloat16);
-            defer ym.deinit();
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeDynConvWithPso(&enc, pso_m, spec, x.t, dyn.t, base.t, res_opt, ym.t);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try std.testing.expect(!std.mem.eql(u16, y_v1.slice(u16), ym.slice(u16)));
+            const ins = [_]qs.Tensor{ x.t, dyn.t, base.t, res.t };
+            const outs = [_]qs.Tensor{y_v1.t};
+            inline for (.{ 0, 1 }) |st| {
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_dyn_conv_v2", "", src, &.{ "x", "dyn_flat", "base", "res" }, &.{"y"}, &.{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "H", .value = .{ .int = 2048 } },
+                    .{ .name = "KS", .value = .{ .int = 2 } },
+                    .{ .name = "GS", .value = .{ .int = 16 } },
+                    .{ .name = "STAGE", .value = .{ .int = st } },
+                }, &ins, &outs);
+                defer v1.deinit(allocator);
+                const bundle = if (st == 0) dflash2.dyn_conv_s0_bundle else dflash2.dyn_conv_s1_bundle;
+                const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+                const spec: dflash2.DynConvSpec = .{ .l_len = cs.l, .lb_len = cs.l, .stage = st };
+                const res_opt: ?qs.Tensor = if (st == 1) res.t else null;
+                const tag = if (st == 0) cs.s0_tag else cs.s1_tag;
+                try y_v1.gt.resetSentinel();
+                try y_v2.gt.resetSentinel();
+                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ cs.l * 2048, 1, 1 }, .{ 256, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeDynConvWithPso(&enc, pso_v2, spec, x.t, dyn.t, base.t, res_opt, y_v2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = tag, .v1 = y_v1.gt, .v2 = y_v2.gt }}, tag);
 
-            if (do_timing) {
-                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
-                const r = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 8 * 2048, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeDynConvWithPso(&enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
-                );
-                recordGateRow(tracker,if (st == 0) 38 else 39, if (st == 0) "dflash2_dyn_conv_s0" else "dflash2_dyn_conv_s1", bundle.fn_name_z, 4772, r.v1_us, r.v2_us);
+                if (cs.l == 8) {
+                    const MCtx = struct { spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
+                    try harness.runGpuMutantSuite(
+                        MCtx,
+                        allocator,
+                        ctx,
+                        tag,
+                        bundle.fn_name_z,
+                        bundle.msl_source.?,
+                        bundle.math_mode,
+                        &.{.{ .name = "y", .v1 = y_v1.gt, .v2 = y_v2.gt }},
+                        &.{.{
+                            .patch = .{
+                                .name = if (st == 0) "dyn_s0_sign" else "dyn_s1_sign",
+                                .site_class = .sign_or_scale,
+                                .needle = "acc += bv * v + dv * v;",
+                                .replacement = "acc += bv * v - dv * v;",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                        }},
+                        .{ .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
+                        struct {
+                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                var cb = try c.beginCommandBuffer(false);
+                                var enc = try cb.beginCompute();
+                                try dflash2.encodeDynConvWithPso(&enc, pso, m.spec, m.x, m.d, m.b, m.r, m.y);
+                                enc.end();
+                                _ = try cb.commitAndWait();
+                            }
+                        }.run,
+                    );
+                }
+
+                if (do_timing) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, l: u32 };
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
+                    const r = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .l = cs.l },
+                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
+                        struct { fn f(c: V2C, t: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(t);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeDynConvWithPso(&enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    recordGateRow(tracker, if (st == 0) 38 else 39, tag, bundle.fn_name_z, cs.calls, r.v1_us, r.v2_us);
+                }
             }
         }
     }
 
-    // 2. KV Norm+RoPE (L24)
+    // 2. KV Norm+RoPE (L24): ALL 16 served B values at exact counts (sum = 8,977)
     {
         const hdr_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const int B_len = pos_arr_shape[0];\n    else");
         defer allocator.free(hdr_part);
@@ -1099,34 +1187,55 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_bundle);
         const eps: f32 = 1e-6;
         const theta: f32 = 10_000_000.0;
-        for ([_]u32{ 1, 4, 8 }) |b_len| {
-            var kv = try allocGuardedTensor(ctx, &.{ 1, @intCast(b_len), 512 }, .bfloat16);
+        const KvCase = struct { b: u32, calls: u64, tag: []const u8 };
+        const kv_cases = [_]KvCase{
+            .{ .b = 1, .calls = 3300, .tag = "L24_kv_b1" },
+            .{ .b = 2, .calls = 1815, .tag = "L24_kv_b2" },
+            .{ .b = 3, .calls = 1630, .tag = "L24_kv_b3" },
+            .{ .b = 4, .calls = 1062, .tag = "L24_kv_b4" },
+            .{ .b = 5, .calls = 600, .tag = "L24_kv_b5" },
+            .{ .b = 6, .calls = 260, .tag = "L24_kv_b6" },
+            .{ .b = 7, .calls = 145, .tag = "L24_kv_b7" },
+            .{ .b = 8, .calls = 95, .tag = "L24_kv_b8" },
+            .{ .b = 9, .calls = 10, .tag = "L24_kv_b9" },
+            .{ .b = 10, .calls = 10, .tag = "L24_kv_b10" },
+            .{ .b = 11, .calls = 10, .tag = "L24_kv_b11" },
+            .{ .b = 12, .calls = 10, .tag = "L24_kv_b12" },
+            .{ .b = 32, .calls = 10, .tag = "L24_kv_b32" },
+            .{ .b = 49, .calls = 5, .tag = "L24_kv_b49" },
+            .{ .b = 1279, .calls = 10, .tag = "L24_kv_b1279" },
+            .{ .b = 2048, .calls = 5, .tag = "L24_kv_b2048" },
+        };
+        var kn = try allocInput(ctx, &.{128}, .bfloat16);
+        defer kn.deinit();
+        fillBf16(kn.slice(u16), 0xC210, 1.0);
+        var pos_arr = try allocInput(ctx, &.{2}, .int32);
+        defer pos_arr.deinit();
+        var fmeta = try allocInput(ctx, &.{2}, .float32);
+        defer fmeta.deinit();
+        fmeta.slice(f32)[0] = eps;
+        fmeta.slice(f32)[1] = @floatCast(@log(@as(f64, theta)));
+
+        for (kv_cases) |kc| {
+            const b_len = kc.b;
+            var kv = try allocInput(ctx, &.{ 1, @intCast(b_len), 512 }, .bfloat16);
             defer kv.deinit();
-            var kn = try allocGuardedTensor(ctx, &.{128}, .bfloat16);
-            defer kn.deinit();
-            var pos_arr = try allocGuardedTensor(ctx, &.{2}, .int32);
-            defer pos_arr.deinit();
-            var fmeta = try allocGuardedTensor(ctx, &.{2}, .float32);
-            defer fmeta.deinit();
-            var ko_v1 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16);
+            var ko_v1 = try allocGuarded(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16, false);
             defer ko_v1.deinit();
-            var vo_v1 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16);
+            var vo_v1 = try allocGuarded(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16, false);
             defer vo_v1.deinit();
-            var ko_v2 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16);
+            var ko_v2 = try allocGuarded(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16, true);
             defer ko_v2.deinit();
-            var vo_v2 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16);
+            var vo_v2 = try allocGuarded(ctx, &.{ 1, 2, @intCast(b_len), 128 }, .bfloat16, true);
             defer vo_v2.deinit();
 
             fillBf16(kv.slice(u16), 0xC200 + b_len, 0.5);
-            fillBf16(kn.slice(u16), 0xC210 + b_len, 1.0);
             pos_arr.slice(i32)[0] = 317;
             pos_arr.slice(i32)[1] = @intCast(b_len);
-            fmeta.slice(f32)[0] = eps;
-            fmeta.slice(f32)[1] = @floatCast(@log(@as(f64, theta)));
 
             const ins = [_]qs.Tensor{ kv.t, kn.t, pos_arr.t, fmeta.t };
             const outs = [_]qs.Tensor{ ko_v1.t, vo_v1.t };
-            var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_kv_norm_rope", simd_hdr, src, &.{ "kv", "k_norm", "pos_arr", "fmeta" }, &.{ "k_out", "v_out" }, &.{
+            var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_kv_norm_rope", simd_hdr, src, &.{ "kv", "k_norm", "pos_arr", "fmeta" }, &.{ "k_out", "v_out" }, &.{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "HKV", .value = .{ .int = 2 } },
                 .{ .name = "D", .value = .{ .int = 128 } },
@@ -1143,46 +1252,67 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try checkExactU16("L24_kv_k", ko_v1.slice(u16), ko_v2.slice(u16));
-            try checkExactU16("L24_kv_v", vo_v1.slice(u16), vo_v2.slice(u16));
+            const pairs = [_]harness.OutputPair{
+                .{ .name = "k_out", .v1 = ko_v1.gt, .v2 = ko_v2.gt },
+                .{ .name = "v_out", .v1 = vo_v1.gt, .v2 = vo_v2.gt },
+            };
+            try harness.verifyAllOutputsExact(&pairs, kc.tag);
 
             if (b_len == 1) {
-                const pso_m = try compileMutantBundle(allocator, ctx, dflash2.kv_norm_rope_bundle, "const int pos = b.qs__op_pos_arr[0] + t;", "const int pos = b.qs__op_pos_arr[0] + t + 7;");
-                var km = try allocGuardedTensor(ctx, &.{ 1, 2, 1, 128 }, .bfloat16);
-                defer km.deinit();
-                var vm = try allocGuardedTensor(ctx, &.{ 1, 2, 1, 128 }, .bfloat16);
-                defer vm.deinit();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try dflash2.encodeKvNormRopeWithPso(&enc, pso_m, spec, kv.t, kn.t, pos_arr.t, km.t, vm.t);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-                try std.testing.expect(!std.mem.eql(u16, ko_v1.slice(u16), km.slice(u16)));
-
-                if (do_timing) {
-                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
-                    const r = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 1, 4 }, .{ 32, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
-                        struct { fn f(c: V2C, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
+                const MCtx = struct { spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L24_kv_norm_rope",
+                    dflash2.kv_norm_rope_bundle.fn_name_z,
+                    dflash2.kv_norm_rope_bundle.msl_source.?,
+                    dflash2.kv_norm_rope_bundle.math_mode,
+                    &pairs,
+                    &.{.{
+                        .patch = .{
+                            .name = "kv_rope_pos_shift",
+                            .site_class = .indexing,
+                            .needle = "const int pos = b.qs__op_pos_arr[0] + t;",
+                            .replacement = "const int pos = b.qs__op_pos_arr[0] + t + 7;",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                        .unchanged_outputs = &.{1},
+                    }},
+                    .{ .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
                             var enc = try cb.beginCompute();
-                            try dflash2.encodeKvNormRopeWithPso(&enc, c.pso, c.spec, c.kv, c.kn, c.pa, c.ko, c.vo);
+                            try dflash2.encodeKvNormRopeWithPso(&enc, pso, m.spec, m.kv, m.kn, m.pa, m.ko, m.vo);
                             enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
-                    );
-                    recordGateRow(tracker,24, "dflash2_kv_norm_rope", dflash2.kv_norm_rope_bundle.fn_name_z, 8977, r.v1_us, r.v2_us);
-                }
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+            }
+
+            if (do_timing) {
+                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
+                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                const r = try runAbbaPair(
+                    V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
+                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.b, 4 }, .{ 32, 1, 1 }, t); } }.f,
+                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct { fn f(c: V2C, t: bool) !f64 {
+                        var cb = try c.ctx.beginCommandBuffer(t);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeKvNormRopeWithPso(&enc, c.pso, c.spec, c.kv, c.kn, c.pa, c.ko, c.vo);
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    } }.f,
+                );
+                recordGateRow(tracker, 24, kc.tag, dflash2.kv_norm_rope_bundle.fn_name_z, kc.calls, r.v1_us, r.v2_us);
             }
         }
     }
 
-    // 3. QKV Norm+RoPE (L65)
+    // 3. QKV Norm+RoPE (L65): served Q in {8, 4, 2, 3} with served templates (no B template)
     {
         const p_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const float pos = float(pos_arr[bi] + t);\n    else");
         defer allocator.free(p_part);
@@ -1192,171 +1322,229 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         defer allocator.free(src);
 
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.qkv_norm_rope_bundle);
-        const q_len: u32 = 8;
         const eps: f32 = 1e-6;
         const theta: f32 = 10_000_000.0;
-        var qkv = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2560 }, .bfloat16);
-        defer qkv.deinit();
-        var qn = try allocGuardedTensor(ctx, &.{128}, .bfloat16);
+        var qn = try allocInput(ctx, &.{128}, .bfloat16);
         defer qn.deinit();
-        var kn = try allocGuardedTensor(ctx, &.{128}, .bfloat16);
+        var kn = try allocInput(ctx, &.{128}, .bfloat16);
         defer kn.deinit();
-        var pos_arr = try allocGuardedTensor(ctx, &.{1}, .int32);
+        var pos_arr = try allocInput(ctx, &.{1}, .int32);
         defer pos_arr.deinit();
-        var fmeta = try allocGuardedTensor(ctx, &.{2}, .float32);
+        var fmeta = try allocInput(ctx, &.{2}, .float32);
         defer fmeta.deinit();
-        var qo_v1 = try allocGuardedTensor(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
-        defer qo_v1.deinit();
-        var ko_v1 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer ko_v1.deinit();
-        var vo_v1 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer vo_v1.deinit();
-        var qo_v2 = try allocGuardedTensor(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
-        defer qo_v2.deinit();
-        var ko_v2 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer ko_v2.deinit();
-        var vo_v2 = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer vo_v2.deinit();
-
-        fillBf16(qkv.slice(u16), 0xC301, 0.5);
         fillBf16(qn.slice(u16), 0xC302, 1.0);
         fillBf16(kn.slice(u16), 0xC303, 1.0);
         pos_arr.slice(i32)[0] = 512;
         fmeta.slice(f32)[0] = eps;
         fmeta.slice(f32)[1] = @floatCast(@log(@as(f64, theta)));
 
-        const ins = [_]qs.Tensor{ qkv.t, qn.t, kn.t, pos_arr.t, fmeta.t };
-        const outs = [_]qs.Tensor{ qo_v1.t, ko_v1.t, vo_v1.t };
-        var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_qkv_norm_rope", simd_hdr, src, &.{ "qkv", "q_norm", "k_norm", "pos_arr", "fmeta" }, &.{ "q_out", "k_out", "v_out" }, &.{
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-            .{ .name = "B", .value = .{ .int = q_len } },
-            .{ .name = "HQ", .value = .{ .int = 16 } },
-            .{ .name = "HKV", .value = .{ .int = 2 } },
-            .{ .name = "D", .value = .{ .int = 128 } },
-            .{ .name = "TRAD", .value = .{ .int = 0 } },
-        }, &ins, &outs);
-        defer v1.deinit(allocator);
+        const QkvCase = struct { q: u32, calls: u64, tag: []const u8 };
+        const qkv_cases = [_]QkvCase{
+            .{ .q = 8, .calls = 1807, .tag = "L65_qkv_q8" },
+            .{ .q = 4, .calls = 460, .tag = "L65_qkv_q4" },
+            .{ .q = 2, .calls = 60, .tag = "L65_qkv_q2" },
+            .{ .q = 3, .calls = 60, .tag = "L65_qkv_q3" },
+        };
+        for (qkv_cases) |qc| {
+            const q_len = qc.q;
+            var qkv = try allocInput(ctx, &.{ 1, @intCast(q_len), 2560 }, .bfloat16);
+            defer qkv.deinit();
+            fillBf16(qkv.slice(u16), 0xC301 + q_len, 0.5);
+            var qo_v1 = try allocGuarded(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16, false);
+            defer qo_v1.deinit();
+            var ko_v1 = try allocGuarded(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16, false);
+            defer ko_v1.deinit();
+            var vo_v1 = try allocGuarded(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16, false);
+            defer vo_v1.deinit();
+            var qo_v2 = try allocGuarded(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16, true);
+            defer qo_v2.deinit();
+            var ko_v2 = try allocGuarded(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16, true);
+            defer ko_v2.deinit();
+            var vo_v2 = try allocGuarded(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16, true);
+            defer vo_v2.deinit();
 
-        const spec: dflash2.QkvNormRopeSpec = .{ .q_len = q_len, .eps = eps, .rope_theta = theta };
-        _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, q_len, 20 }, .{ 32, 1, 1 }, false);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.encodeQkvNormRopeWithPso(&enc, pso_v2, spec, qkv.t, qn.t, kn.t, pos_arr.t, qo_v2.t, ko_v2.t, vo_v2.t);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try checkExactU16("L65_qkv_q", qo_v1.slice(u16), qo_v2.slice(u16));
-        try checkExactU16("L65_qkv_k", ko_v1.slice(u16), ko_v2.slice(u16));
-        try checkExactU16("L65_qkv_v", vo_v1.slice(u16), vo_v2.slice(u16));
+            const ins = [_]qs.Tensor{ qkv.t, qn.t, kn.t, pos_arr.t, fmeta.t };
+            const outs = [_]qs.Tensor{ qo_v1.t, ko_v1.t, vo_v1.t };
+            var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_qkv_norm_rope", simd_hdr, src, &.{ "qkv", "q_norm", "k_norm", "pos_arr", "fmeta" }, &.{ "q_out", "k_out", "v_out" }, &.{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "HQ", .value = .{ .int = 16 } },
+                .{ .name = "HKV", .value = .{ .int = 2 } },
+                .{ .name = "D", .value = .{ .int = 128 } },
+                .{ .name = "TRAD", .value = .{ .int = 0 } },
+            }, &ins, &outs);
+            defer v1.deinit(allocator);
 
-        const pso_m = try compileMutantBundle(allocator, ctx, dflash2.qkv_norm_rope_bundle, "const float pos = float(b.qs__op_pos_arr[0] + t);", "const float pos = float(b.qs__op_pos_arr[0] + t + 7);");
-        var qm = try allocGuardedTensor(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
-        defer qm.deinit();
-        var km = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer km.deinit();
-        var vm = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-        defer vm.deinit();
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.encodeQkvNormRopeWithPso(&enc, pso_m, spec, qkv.t, qn.t, kn.t, pos_arr.t, qm.t, km.t, vm.t);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expect(!std.mem.eql(u16, qo_v1.slice(u16), qm.slice(u16)));
+            const spec: dflash2.QkvNormRopeSpec = .{ .q_len = q_len, .eps = eps, .rope_theta = theta };
+            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, q_len, 20 }, .{ 32, 1, 1 }, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try dflash2.encodeQkvNormRopeWithPso(&enc, pso_v2, spec, qkv.t, qn.t, kn.t, pos_arr.t, qo_v2.t, ko_v2.t, vo_v2.t);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const pairs = [_]harness.OutputPair{
+                .{ .name = "q_out", .v1 = qo_v1.gt, .v2 = qo_v2.gt },
+                .{ .name = "k_out", .v1 = ko_v1.gt, .v2 = ko_v2.gt },
+                .{ .name = "v_out", .v1 = vo_v1.gt, .v2 = vo_v2.gt },
+            };
+            try harness.verifyAllOutputsExact(&pairs, qc.tag);
 
-        if (do_timing) {
-            const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
-            const r = try runAbbaPair(
-                V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 8, 20 }, .{ 32, 1, 1 }, t); } }.f,
-                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
-                struct { fn f(c: V2C, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    try dflash2.encodeQkvNormRopeWithPso(&enc, c.pso, c.spec, c.qkv, c.qn, c.kn, c.pa, c.qo, c.ko, c.vo);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
-            );
-            recordGateRow(tracker,65, "dflash2_qkv_norm_rope", dflash2.qkv_norm_rope_bundle.fn_name_z, 2387, r.v1_us, r.v2_us);
+            if (q_len == 8) {
+                const MCtx = struct { spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L65_qkv_norm_rope",
+                    dflash2.qkv_norm_rope_bundle.fn_name_z,
+                    dflash2.qkv_norm_rope_bundle.msl_source.?,
+                    dflash2.qkv_norm_rope_bundle.math_mode,
+                    &pairs,
+                    &.{.{
+                        .patch = .{
+                            .name = "qkv_rope_pos_shift",
+                            .site_class = .indexing,
+                            .needle = "const float pos = float(b.qs__op_pos_arr[0] + t);",
+                            .replacement = "const float pos = float(b.qs__op_pos_arr[0] + t + 7);",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
+                        .unchanged_outputs = &.{2},
+                    }},
+                    .{ .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeQkvNormRopeWithPso(&enc, pso, m.spec, m.qkv, m.qn, m.kn, m.pa, m.qo, m.ko, m.vo);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+            }
+
+            if (do_timing) {
+                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, q: u32 };
+                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                const r = try runAbbaPair(
+                    V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .q = q_len },
+                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.q, 20 }, .{ 32, 1, 1 }, t); } }.f,
+                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct { fn f(c: V2C, t: bool) !f64 {
+                        var cb = try c.ctx.beginCommandBuffer(t);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeQkvNormRopeWithPso(&enc, c.pso, c.spec, c.qkv, c.qn, c.kn, c.pa, c.qo, c.ko, c.vo);
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    } }.f,
+                );
+                recordGateRow(tracker, 65, qc.tag, dflash2.qkv_norm_rope_bundle.fn_name_z, qc.calls, r.v1_us, r.v2_us);
+            }
         }
     }
 
-    // 4. SwiGLU (L66)
+    // 4. SwiGLU (L66): served B in {8, 4, 2, 3} with served templates (no B template)
     {
         const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SWIGLU_SOURCE:");
         defer allocator.free(src);
-        const b_len: u32 = 8;
-        var gu = try allocGuardedTensor(ctx, &.{ 1, @intCast(b_len), 12288 }, .bfloat16);
-        defer gu.deinit();
-        var a_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(b_len), 6144 }, .bfloat16);
-        defer a_v1.deinit();
-        var a_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(b_len), 6144 }, .bfloat16);
-        defer a_v2.deinit();
-        fillBf16(gu.slice(u16), 0xC401, 1.5);
-        const ins = [_]qs.Tensor{gu.t};
-        const outs = [_]qs.Tensor{a_v1.t};
-        var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_swiglu", "", src, &.{"gu"}, &.{"act"}, &.{
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-            .{ .name = "B", .value = .{ .int = b_len } },
-            .{ .name = "I", .value = .{ .int = 6144 } },
-        }, &ins, &outs);
-        defer v1.deinit(allocator);
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.swiglu_bundle);
-        _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ b_len * 6144, 1, 1 }, .{ 256, 1, 1 }, false);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.encodeSwigluWithPso(&enc, pso_v2, b_len, gu.t, a_v2.t);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try checkExactU16("L66_swiglu", a_v1.slice(u16), a_v2.slice(u16));
+        const SwCase = struct { b: u32, calls: u64, tag: []const u8 };
+        const sw_cases = [_]SwCase{
+            .{ .b = 8, .calls = 1807, .tag = "L66_swiglu_b8" },
+            .{ .b = 4, .calls = 460, .tag = "L66_swiglu_b4" },
+            .{ .b = 2, .calls = 60, .tag = "L66_swiglu_b2" },
+            .{ .b = 3, .calls = 60, .tag = "L66_swiglu_b3" },
+        };
+        for (sw_cases) |sc| {
+            const b_len = sc.b;
+            var gu = try allocInput(ctx, &.{ 1, @intCast(b_len), 12288 }, .bfloat16);
+            defer gu.deinit();
+            var a_v1 = try allocGuarded(ctx, &.{ 1, @intCast(b_len), 6144 }, .bfloat16, false);
+            defer a_v1.deinit();
+            var a_v2 = try allocGuarded(ctx, &.{ 1, @intCast(b_len), 6144 }, .bfloat16, true);
+            defer a_v2.deinit();
+            fillBf16(gu.slice(u16), 0xC401 + b_len, 1.5);
+            const ins = [_]qs.Tensor{gu.t};
+            const outs = [_]qs.Tensor{a_v1.t};
+            var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_swiglu", "", src, &.{"gu"}, &.{"act"}, &.{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "I", .value = .{ .int = 6144 } },
+            }, &ins, &outs);
+            defer v1.deinit(allocator);
+            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ b_len * 6144, 1, 1 }, .{ 256, 1, 1 }, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try dflash2.encodeSwigluWithPso(&enc, pso_v2, b_len, gu.t, a_v2.t);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = a_v1.gt, .v2 = a_v2.gt }}, sc.tag);
 
-        const pso_m = try compileMutantBundle(allocator, ctx, dflash2.swiglu_bundle, "bfloat((g / (1.0f + exp(-g))) * u);", "bfloat((g / (1.0f + exp(g))) * u);");
-        var am = try allocGuardedTensor(ctx, &.{ 1, @intCast(b_len), 6144 }, .bfloat16);
-        defer am.deinit();
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try dflash2.encodeSwigluWithPso(&enc, pso_m, b_len, gu.t, am.t);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expect(!std.mem.eql(u16, a_v1.slice(u16), am.slice(u16)));
+            if (b_len == 8) {
+                const MCtx = struct { b: u32, gu: qs.Tensor, act: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L66_swiglu",
+                    dflash2.swiglu_bundle.fn_name_z,
+                    dflash2.swiglu_bundle.msl_source.?,
+                    dflash2.swiglu_bundle.math_mode,
+                    &.{.{ .name = "act", .v1 = a_v1.gt, .v2 = a_v2.gt }},
+                    &.{.{
+                        .patch = .{
+                            .name = "swiglu_exp_sign",
+                            .site_class = .sign_or_scale,
+                            .needle = "bfloat((g / (1.0f + exp(-g))) * u);",
+                            .replacement = "bfloat((g / (1.0f + exp(g))) * u);",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    }},
+                    .{ .b = b_len, .gu = gu.t, .act = a_v2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeSwigluWithPso(&enc, pso, m.b, m.gu, m.act);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+            }
 
-        if (do_timing) {
-            const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, gu: qs.Tensor, act: qs.Tensor };
-            const r = try runAbbaPair(
-                V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 8 * 6144, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                V2C{ .ctx = ctx, .pso = pso_v2, .gu = gu.t, .act = a_v2.t },
-                struct { fn f(c: V2C, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    try dflash2.encodeSwigluWithPso(&enc, c.pso, 8, c.gu, c.act);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
-            );
-            recordGateRow(tracker,66, "dflash2_swiglu", dflash2.swiglu_bundle.fn_name_z, 2387, r.v1_us, r.v2_us);
+            if (do_timing) {
+                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
+                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, b: u32, gu: qs.Tensor, act: qs.Tensor };
+                const r = try runAbbaPair(
+                    V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
+                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.b * 6144, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
+                    V2C{ .ctx = ctx, .pso = pso_v2, .b = b_len, .gu = gu.t, .act = a_v2.t },
+                    struct { fn f(c: V2C, t: bool) !f64 {
+                        var cb = try c.ctx.beginCommandBuffer(t);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeSwigluWithPso(&enc, c.pso, c.b, c.gu, c.act);
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    } }.f,
+                );
+                recordGateRow(tracker, 66, sc.tag, dflash2.swiglu_bundle.fn_name_z, sc.calls, r.v1_us, r.v2_us);
+            }
         }
     }
 
-    // 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63)
+    // 5. Split-K Attention Part (L64 + L371 SP) & Merge (L63): ALL 10 served (Q, splits) + splits=1 SP
     {
-        const p_pro = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const device T* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;\n    else");
+        const p_pro = try extractZigMultilineAfter(allocator, v1_dflash2_zig, ".single, .single_dep =>");
         defer allocator.free(p_pro);
-        const p_body = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const device T* v_own = vb + size_t(kvh) * Q_LEN * D;\n    ;\n\n    const body =");
+        const p_body = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const body =");
         defer allocator.free(p_body);
-        const p_epi_mp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "ml[at * 2 + 1] = row_sum;\n        \\\\  }\n        \\\\}\n    else");
-        defer allocator.free(p_epi_mp);
-        const p_epi_sp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "out[at * D + db * 8 + fn + 1] = T(has_s ? (o1 / row_sum) : 0.0f);\n        \\\\  }\n        \\\\}\n    else");
+        const p_epi_sp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const epilogue = if (single_pass) (if (is_batch)\n        \\\\\n        \\\\if (row_ok) {\n        \\\\  const size_t at = (size_t(bi) * Q_LEN + size_t(fm)) * HQ + head;\n        \\\\  const bool has_s = row_sum > 0.0f;\n        \\\\  for (int db = 0; db < D / 8; ++db) {\n        \\\\    const float o0 = acc[db].thread_elements()[0];\n        \\\\    const float o1 = acc[db].thread_elements()[1];\n        \\\\    out[at * D + db * 8 + fn] = T(has_s ? (o0 / row_sum) : 0.0f);\n        \\\\    out[at * D + db * 8 + fn + 1] = T(has_s ? (o1 / row_sum) : 0.0f);\n        \\\\  }\n        \\\\}\n    else");
         defer allocator.free(p_epi_sp);
+        const p_epi_mp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const size_t at = ((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(fm)) * HQ + head;\n        \\\\  for (int db = 0; db < D / 8; ++db) {\n        \\\\    part[at * D + db * 8 + fn] = acc[db].thread_elements()[0];\n        \\\\    part[at * D + db * 8 + fn + 1] = acc[db].thread_elements()[1];\n        \\\\  }\n        \\\\  if (fn == 0) {\n        \\\\    ml[at * 2] = row_max;\n        \\\\    ml[at * 2 + 1] = row_sum;\n        \\\\  }\n        \\\\}\n    else");
+        defer allocator.free(p_epi_mp);
         const src_mp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ p_pro, p_body, p_epi_mp });
         defer allocator.free(src_mp);
         const src_sp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ p_pro, p_body, p_epi_sp });
@@ -1368,7 +1556,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const pso_sp = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_sp_bundle);
         const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
 
-        // 5a. Small window single-pass (`splits == 1`, ctx_len=16, q_len=8, cap=32) + f64 SDPA oracle
+        // 5a. L371 Single-Pass (`splits == 1`, Q=8, ctx_len=16, cap=32) + f64 SDPA oracle + sentinel mutant
         {
             const q_len: u32 = 8;
             const ctx_len: u32 = 16;
@@ -1376,21 +1564,21 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const sk = try dflash2.planAttnSplits(ctx_len + q_len, 0);
             try std.testing.expectEqual(@as(u32, 1), sk.splits);
 
-            var q = try allocGuardedTensor(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
+            var q = try allocInput(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
             defer q.deinit();
-            var kb = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
+            var kb = try allocInput(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
             defer kb.deinit();
-            var vb = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
+            var vb = try allocInput(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
             defer vb.deinit();
-            var k_ctx = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
+            var k_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
             defer k_ctx.deinit();
-            var v_ctx = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
+            var v_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
             defer v_ctx.deinit();
-            var meta = try allocGuardedTensor(ctx, &.{5}, .int32);
+            var meta = try allocInput(ctx, &.{5}, .int32);
             defer meta.deinit();
-            var out_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16);
+            var out_v1 = try allocGuarded(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16, false);
             defer out_v1.deinit();
-            var out_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16);
+            var out_v2 = try allocGuarded(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16, true);
             defer out_v2.deinit();
 
             fillBf16(q.slice(u16), 0xC501, 0.3);
@@ -1398,7 +1586,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             fillBf16(vb.slice(u16), 0xC503, 0.3);
             fillBf16(k_ctx.slice(u16), 0xC504, 0.3);
             fillBf16(v_ctx.slice(u16), 0xC505, 0.3);
-            meta.slice(i32)[0] = 20; // wrapped ring start!
+            meta.slice(i32)[0] = 20;
             meta.slice(i32)[1] = @intCast(ctx_len);
             meta.slice(i32)[2] = @intCast(cap);
             meta.slice(i32)[3] = @intCast(sk.kps);
@@ -1406,12 +1594,11 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             const ins = [_]qs.Tensor{ q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t };
             const outs = [_]qs.Tensor{out_v1.t};
-            var v1_sp = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_attn_sp", attn_hdr, src_sp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{"out"}, &.{
+            var v1_sp = try compileV1Custom(allocator, ctx, "msv_q4dflash2_attn_sp", attn_hdr, src_sp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{"out"}, &.{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "D", .value = .{ .int = 128 } },
                 .{ .name = "HQ", .value = .{ .int = 16 } },
                 .{ .name = "HKV", .value = .{ .int = 2 } },
-                .{ .name = "B", .value = .{ .int = q_len } },
                 .{ .name = "IS_CAUSAL", .value = .{ .int = 1 } },
             }, &ins, &outs);
             defer v1_sp.deinit(allocator);
@@ -1425,7 +1612,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try checkExactU16("dflash2_attn_sp", out_v1.slice(u16), out_v2.slice(u16));
+            try harness.verifyAllOutputsExact(&.{.{ .name = "L371_attn_sp", .v1 = out_v1.gt, .v2 = out_v2.gt }}, "L371_attn_sp");
 
             // f64 SDPA oracle for head 0, row 0, dim 0
             var scores: [24]f64 = undefined;
@@ -1455,79 +1642,135 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     bf16BitsToF32(vb.slice(u16)[(key - ctx_len) * 128]);
                 acc_v += e * vv;
             }
-            const ref_val = acc_v / sum_e;
-            const got_val: f64 = bf16BitsToF32(out_v2.slice(u16)[0]);
-            try std.testing.expect(@abs(got_val - ref_val) <= 0.02);
+            try std.testing.expect(@abs(bf16BitsToF32(out_v2.slice(u16)[0]) - acc_v / sum_e) <= 0.02);
+
+            const MCtx = struct { spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
+            try harness.runGpuMutantSuite(
+                MCtx,
+                allocator,
+                ctx,
+                "L371_attn_sp",
+                dflash2.attn_part_sp_bundle.fn_name_z,
+                dflash2.attn_part_sp_bundle.msl_source.?,
+                dflash2.attn_part_sp_bundle.math_mode,
+                &.{.{ .name = "out", .v1 = out_v1.gt, .v2 = out_v2.gt }},
+                &.{.{
+                    .patch = .{
+                        .name = "attn_sp_qscale",
+                        .site_class = .sign_or_scale,
+                        .needle = "const float qscale = rsqrt(float(D)) * LOG2E;",
+                        .replacement = "const float qscale = rsqrt(float(D)) * LOG2E * 0.5f;",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                }},
+                .{ .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                        var cb = try c.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeAttnPartSpWithPso(&enc, pso, m.spec, m.q, m.kb, m.vb, m.kc, m.vc, m.m, m.o);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                }.run,
+            );
+
+            if (do_timing) {
+                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
+                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
+                const r = try runAbbaPair(
+                    V1C{ .ctx = ctx, .v1 = &v1_sp, .ins = &ins, .outs = &outs },
+                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }, t); } }.f,
+                    V2C{ .ctx = ctx, .pso = pso_sp, .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
+                    struct { fn f(c: V2C, t: bool) !f64 {
+                        var cb = try c.ctx.beginCommandBuffer(t);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeAttnPartSpWithPso(&enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.o);
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    } }.f,
+                );
+                recordGateRow(tracker, 371, "L371_attn_sp_q8", dflash2.attn_part_sp_bundle.fn_name_z, 2, r.v1_us, r.v2_us);
+            }
         }
 
-        // 5b. Served full-window split-K (`ctx_len=2048, q_len=8 -> splits=43, kps=48, cap=2048`)
-        {
-            const q_len: u32 = 8;
-            const ctx_len: u32 = 2048;
-            const cap: u32 = 2048;
-            const sk = try dflash2.planAttnSplits(ctx_len + q_len, 0);
-            try std.testing.expectEqual(@as(u32, 43), sk.splits);
-            try std.testing.expectEqual(@as(u32, 48), sk.kps);
-            const rows: u32 = q_len * 16; // 128
+        // 5b. ALL 10 served (Q, splits) pairs for L64 attn_part & L63 attn_merge (sum = 2,389 each)
+        // Includes Q=2,3,4 (row_ok=false lanes), splits=2..4 (start of req), and splits=44,45 (n>2048 window-mask + merge s_sp==0 skip!)
+        const AttnCase = struct { q: u32, ctx_len: u32, cap: u32, want_splits: u32, calls: u64, p_tag: []const u8, m_tag: []const u8 };
+        const attn_cases = [_]AttnCase{
+            .{ .q = 8, .ctx_len = 2048, .cap = 2048, .want_splits = 43, .calls = 1742, .p_tag = "L64_part_q8_s43", .m_tag = "L63_merge_q8_s43" },
+            .{ .q = 4, .ctx_len = 2080, .cap = 2112, .want_splits = 44, .calls = 250, .p_tag = "L64_part_q4_s44", .m_tag = "L63_merge_q4_s44" },
+            .{ .q = 4, .ctx_len = 2128, .cap = 2176, .want_splits = 45, .calls = 200, .p_tag = "L64_part_q4_s45", .m_tag = "L63_merge_q4_s45" },
+            .{ .q = 2, .ctx_len = 2048, .cap = 2048, .want_splits = 43, .calls = 60, .p_tag = "L64_part_q2_s43", .m_tag = "L63_merge_q2_s43" },
+            .{ .q = 3, .ctx_len = 2080, .cap = 2112, .want_splits = 44, .calls = 50, .p_tag = "L64_part_q3_s44", .m_tag = "L63_merge_q3_s44" },
+            .{ .q = 8, .ctx_len = 80, .cap = 2048, .want_splits = 3, .calls = 30, .p_tag = "L64_part_q8_s3", .m_tag = "L63_merge_q8_s3" },
+            .{ .q = 8, .ctx_len = 112, .cap = 2048, .want_splits = 4, .calls = 30, .p_tag = "L64_part_q8_s4", .m_tag = "L63_merge_q8_s4" },
+            .{ .q = 3, .ctx_len = 112, .cap = 2048, .want_splits = 4, .calls = 10, .p_tag = "L64_part_q3_s4", .m_tag = "L63_merge_q3_s4" },
+            .{ .q = 4, .ctx_len = 2048, .cap = 2048, .want_splits = 43, .calls = 10, .p_tag = "L64_part_q4_s43", .m_tag = "L63_merge_q4_s43" },
+            .{ .q = 8, .ctx_len = 40, .cap = 2048, .want_splits = 2, .calls = 7, .p_tag = "L64_part_q8_s2", .m_tag = "L63_merge_q8_s2" },
+        };
 
-            var q = try allocGuardedTensor(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
+        for (attn_cases, 0..) |ac, ci| {
+            const sk = try dflash2.planAttnSplits(ac.ctx_len + ac.q, 0);
+            try std.testing.expectEqual(ac.want_splits, sk.splits);
+            const rows: u32 = ac.q * 16;
+
+            var q = try allocInput(ctx, &.{ 1, 16, @intCast(ac.q), 128 }, .bfloat16);
             defer q.deinit();
-            var kb = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
+            var kb = try allocInput(ctx, &.{ 1, 2, @intCast(ac.q), 128 }, .bfloat16);
             defer kb.deinit();
-            var vb = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
+            var vb = try allocInput(ctx, &.{ 1, 2, @intCast(ac.q), 128 }, .bfloat16);
             defer vb.deinit();
-            var k_ctx = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
+            var k_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(ac.cap), 128 }, .bfloat16);
             defer k_ctx.deinit();
-            var v_ctx = try allocGuardedTensor(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
+            var v_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(ac.cap), 128 }, .bfloat16);
             defer v_ctx.deinit();
-            var meta = try allocGuardedTensor(ctx, &.{5}, .int32);
+            var meta = try allocInput(ctx, &.{5}, .int32);
             defer meta.deinit();
-            var part_v1 = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 128 }, .float32);
+            var part_v1 = try allocGuarded(ctx, &.{ @intCast(sk.splits), @intCast(rows), 128 }, .float32, false);
             defer part_v1.deinit();
-            var ml_v1 = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 2 }, .float32);
+            var ml_v1 = try allocGuarded(ctx, &.{ @intCast(sk.splits), @intCast(rows), 2 }, .float32, false);
             defer ml_v1.deinit();
-            var part_v2 = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 128 }, .float32);
+            var part_v2 = try allocGuarded(ctx, &.{ @intCast(sk.splits), @intCast(rows), 128 }, .float32, true);
             defer part_v2.deinit();
-            var ml_v2 = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 2 }, .float32);
+            var ml_v2 = try allocGuarded(ctx, &.{ @intCast(sk.splits), @intCast(rows), 2 }, .float32, true);
             defer ml_v2.deinit();
-            var out_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16);
+            var out_v1 = try allocGuarded(ctx, &.{ 1, @intCast(ac.q), 2048 }, .bfloat16, false);
             defer out_v1.deinit();
-            var out_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16);
+            var out_v2 = try allocGuarded(ctx, &.{ 1, @intCast(ac.q), 2048 }, .bfloat16, true);
             defer out_v2.deinit();
 
-            fillBf16(q.slice(u16), 0xC601, 0.25);
-            fillBf16(kb.slice(u16), 0xC602, 0.25);
-            fillBf16(vb.slice(u16), 0xC603, 0.25);
-            fillBf16(k_ctx.slice(u16), 0xC604, 0.25);
-            fillBf16(v_ctx.slice(u16), 0xC605, 0.25);
-            meta.slice(i32)[0] = 777;
-            meta.slice(i32)[1] = @intCast(ctx_len);
-            meta.slice(i32)[2] = @intCast(cap);
+            fillBf16(q.slice(u16), 0xC601 + ci, 0.25);
+            fillBf16(kb.slice(u16), 0xC602 + ci, 0.25);
+            fillBf16(vb.slice(u16), 0xC603 + ci, 0.25);
+            fillBf16(k_ctx.slice(u16), 0xC604 + ci, 0.25);
+            fillBf16(v_ctx.slice(u16), 0xC605 + ci, 0.25);
+            meta.slice(i32)[0] = @intCast((777 + ci * 13) % ac.cap);
+            meta.slice(i32)[1] = @intCast(ac.ctx_len);
+            meta.slice(i32)[2] = @intCast(ac.cap);
             meta.slice(i32)[3] = @intCast(sk.kps);
             meta.slice(i32)[4] = 2048;
 
             const p_ins = [_]qs.Tensor{ q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t };
             const p_outs = [_]qs.Tensor{ part_v1.t, ml_v1.t };
-            var v1_part = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_attn_part", attn_hdr, src_mp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{ "part", "ml" }, &.{
+            var v1_part = try compileV1Custom(allocator, ctx, "msv_q4dflash2_attn_part", attn_hdr, src_mp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{ "part", "ml" }, &.{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "D", .value = .{ .int = 128 } },
                 .{ .name = "HQ", .value = .{ .int = 16 } },
                 .{ .name = "HKV", .value = .{ .int = 2 } },
-                .{ .name = "B", .value = .{ .int = q_len } },
                 .{ .name = "IS_CAUSAL", .value = .{ .int = 1 } },
             }, &p_ins, &p_outs);
             defer v1_part.deinit(allocator);
 
             const m_ins = [_]qs.Tensor{ part_v1.t, ml_v1.t };
             const m_outs = [_]qs.Tensor{out_v1.t};
-            var v1_merge = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_attn_merge", "", src_merge, &.{ "part", "ml" }, &.{"out"}, &.{
+            var v1_merge = try compileV1Custom(allocator, ctx, "msv_q4dflash2_attn_merge", "", src_merge, &.{ "part", "ml" }, &.{"out"}, &.{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                .{ .name = "ROWS", .value = .{ .int = rows } },
                 .{ .name = "D", .value = .{ .int = 128 } },
             }, &m_ins, &m_outs);
             defer v1_merge.deinit(allocator);
 
-            const p_spec: dflash2.AttnPartSpec = .{ .q_len = q_len, .cap = cap, .splits = sk.splits, .is_causal = true };
+            const p_spec: dflash2.AttnPartSpec = .{ .q_len = ac.q, .cap = ac.cap, .splits = sk.splits, .is_causal = true };
             const m_spec: dflash2.AttnMergeSpec = .{ .splits = sk.splits, .rows = rows };
             _ = try dispatchV1Custom(ctx, &v1_part, &p_ins, &p_outs, .{ sk.splits * 256, 2, 1 }, .{ 256, 1, 1 }, false);
             _ = try dispatchV1Custom(ctx, &v1_merge, &m_ins, &m_outs, .{ 128, rows, 1 }, .{ 128, 1, 1 }, false);
@@ -1540,29 +1783,88 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try checkExactU32("L64_attn_part", part_v1.slice(u32), part_v2.slice(u32));
-            try checkExactU32("L64_attn_ml", ml_v1.slice(u32), ml_v2.slice(u32));
-            try checkExactU16("L63_attn_merge", out_v1.slice(u16), out_v2.slice(u16));
+            const p_pairs = [_]harness.OutputPair{
+                .{ .name = "part", .v1 = part_v1.gt, .v2 = part_v2.gt },
+                .{ .name = "ml", .v1 = ml_v1.gt, .v2 = ml_v2.gt },
+            };
+            try harness.verifyAllOutputsExact(&p_pairs, ac.p_tag);
+            try harness.verifyAllOutputsExact(&.{.{ .name = ac.m_tag, .v1 = out_v1.gt, .v2 = out_v2.gt }}, ac.m_tag);
 
-            // Mutants for L64 & L63
-            const pso_pm = try compileMutantBundle(allocator, ctx, dflash2.attn_part_bundle, "const float qscale = rsqrt(float(D)) * LOG2E;", "const float qscale = rsqrt(float(D)) * LOG2E * 0.5f;");
-            const pso_mm = try compileMutantBundle(allocator, ctx, dflash2.attn_merge_bundle, "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w;", "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w + 0.25f;");
-            var pm = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 128 }, .float32);
-            defer pm.deinit();
-            var mlm = try allocGuardedTensor(ctx, &.{ @intCast(sk.splits), @intCast(rows), 2 }, .float32);
-            defer mlm.deinit();
-            var om = try allocGuardedTensor(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16);
-            defer om.deinit();
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeAttnPartWithPso(&enc, pso_pm, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, pm.t, mlm.t);
-                try dflash2.encodeAttnMergeWithPso(&enc, pso_mm, m_spec, part_v1.t, ml_v1.t, om.t);
-                enc.end();
-                _ = try cb.commitAndWait();
+            // Confirm splits==45 genuinely exercised whole-split window masking (row_sum == 0 on split 0)
+            if (sk.splits == 45) {
+                try std.testing.expectEqual(@as(f32, 0.0), ml_v2.slice(f32)[1]);
             }
-            try std.testing.expect(!std.mem.eql(u32, part_v1.slice(u32), pm.slice(u32)));
-            try std.testing.expect(!std.mem.eql(u16, out_v1.slice(u16), om.slice(u16)));
+
+            if (ci == 0) {
+                const PMCtx = struct { spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, p: qs.Tensor, ml: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    PMCtx,
+                    allocator,
+                    ctx,
+                    "L64_attn_part",
+                    dflash2.attn_part_bundle.fn_name_z,
+                    dflash2.attn_part_bundle.msl_source.?,
+                    dflash2.attn_part_bundle.math_mode,
+                    &p_pairs,
+                    &.{.{
+                        .patch = .{
+                            .name = "attn_part_qscale",
+                            .site_class = .sign_or_scale,
+                            .needle = "const float qscale = rsqrt(float(D)) * LOG2E;",
+                            .replacement = "const float qscale = rsqrt(float(D)) * LOG2E * 0.5f;",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
+                    }},
+                    .{ .spec = p_spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .p = part_v2.t, .ml = ml_v2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: PMCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeAttnPartWithPso(&enc, pso, m.spec, m.q, m.kb, m.vb, m.kc, m.vc, m.m, m.p, m.ml);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+                // Re-populate part_v2/ml_v2 cleanly before running merge mutant
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeAttnPartWithPso(&enc, pso_part, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, part_v2.t, ml_v2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const MMCtx = struct { spec: dflash2.AttnMergeSpec, p: qs.Tensor, ml: qs.Tensor, o: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MMCtx,
+                    allocator,
+                    ctx,
+                    "L63_attn_merge",
+                    dflash2.attn_merge_bundle.fn_name_z,
+                    dflash2.attn_merge_bundle.msl_source.?,
+                    dflash2.attn_merge_bundle.math_mode,
+                    &.{.{ .name = "out", .v1 = out_v1.gt, .v2 = out_v2.gt }},
+                    &.{.{
+                        .patch = .{
+                            .name = "attn_merge_bias",
+                            .site_class = .reduction,
+                            .needle = "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w;",
+                            .replacement = "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w + 0.25f;",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    }},
+                    .{ .spec = m_spec, .p = part_v2.t, .ml = ml_v2.t, .o = out_v2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MMCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeAttnMergeWithPso(&enc, pso, m.spec, m.p, m.ml, m.o);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+            }
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
@@ -1580,7 +1882,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     } }.f,
                 );
-                recordGateRow(tracker,64, "dflash2_attn_part", dflash2.attn_part_bundle.fn_name_z, 2389, rp.v1_us, rp.v2_us);
+                recordGateRow(tracker, 64, ac.p_tag, dflash2.attn_part_bundle.fn_name_z, ac.calls, rp.v1_us, rp.v2_us);
 
                 const rm = try runAbbaPair(
                     V1C{ .ctx = ctx, .v1 = &v1_merge, .ins = &m_ins, .outs = &m_outs, .g = .{ 128, rows, 1 }, .tg = .{ 128, 1, 1 } },
@@ -1594,226 +1896,312 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     } }.f,
                 );
-                recordGateRow(tracker,63, "dflash2_attn_merge", dflash2.attn_merge_bundle.fn_name_z, 2389, rm.v1_us, rm.v2_us);
+                recordGateRow(tracker, 63, ac.m_tag, dflash2.attn_merge_bundle.fn_name_z, ac.calls, rm.v1_us, rm.v2_us);
             }
         }
     }
 
-    // 6. Selector: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174)
+    // 6. Selector: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174), Overlap Verdict
     {
-        const r_steps: u32 = 7;
         const k_sel: u32 = 16;
         const cb_vocab: u32 = 1024;
-        var cands = try allocGuardedTensor(ctx, &.{@intCast(r_steps * k_sel)}, .int32);
-        defer cands.deinit();
-        var unary = try allocGuardedTensor(ctx, &.{@intCast(r_steps * k_sel)}, .float32);
-        defer unary.deinit();
-        var hp = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps), 256 }, .bfloat16);
-        defer hp.deinit();
-        var pred = try allocGuardedTensor(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+        var pred = try allocInput(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
         defer pred.deinit();
-        var succ = try allocGuardedTensor(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+        var succ = try allocInput(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
         defer succ.deinit();
-        var anchor = try allocGuardedTensor(ctx, &.{1}, .int32);
-        defer anchor.deinit();
-
-        var s: u64 = 0xC701;
-        for (cands.slice(i32)) |*c_id| {
-            s = splitmix64(s +% 0x9E3779B97F4A7C15);
-            c_id.* = @intCast(s % cb_vocab);
-        }
-        fillF32(unary.slice(f32), 0xC702, 2.5);
-        for (unary.slice(f32)) |*u_v| u_v.* -= 3.5; // log-prob range
-        fillBf16(hp.slice(u16), 0xC703, 0.4);
         fillBf16(pred.slice(u16), 0xC704, 0.3);
         fillBf16(succ.slice(u16), 0xC705, 0.3);
-        anchor.slice(i32)[0] = 42;
 
-        // 6a. L117 edges_probs
+        // 6a. L117 edges_probs: ALL 4 served R values {7, 1, 2, 3} (sum = 369) + TRUE_MASS=1 parity
         {
             const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_EDGES_PROBS_SOURCE:");
             defer allocator.free(src);
-            var probs_v1 = try allocGuardedTensor(ctx, &.{ @intCast(r_steps), @intCast(k_sel), @intCast(k_sel) }, .float32);
-            defer probs_v1.deinit();
-            var probs_v2 = try allocGuardedTensor(ctx, &.{ @intCast(r_steps), @intCast(k_sel), @intCast(k_sel) }, .float32);
-            defer probs_v2.deinit();
-            const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t };
-            const outs = [_]qs.Tensor{probs_v1.t};
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
+            const EdgeCase = struct { r: u32, calls: u64, tag: []const u8 };
+            const edge_cases = [_]EdgeCase{
+                .{ .r = 7, .calls = 363, .tag = "L117_edges_r7" },
+                .{ .r = 1, .calls = 2, .tag = "L117_edges_r1" },
+                .{ .r = 2, .calls = 2, .tag = "L117_edges_r2" },
+                .{ .r = 3, .calls = 2, .tag = "L117_edges_r3" },
+            };
+            var anchor = try allocInput(ctx, &.{1}, .int32);
+            defer anchor.deinit();
+            anchor.slice(i32)[0] = 42;
 
-            inline for (.{ false, true }) |tm| {
-                var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_edges_probs", simd_hdr, src, &.{ "cands", "unary", "hp", "pred", "succ", "anchor" }, &.{"probs"}, &.{
-                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                    .{ .name = "R", .value = .{ .int = r_steps } },
-                    .{ .name = "K", .value = .{ .int = k_sel } },
-                    .{ .name = "RANK", .value = .{ .int = 256 } },
-                    .{ .name = "TRUE_MASS", .value = .{ .int = @intFromBool(tm) } },
-                }, &ins, &outs);
-                defer v1.deinit(allocator);
-                const spec: dflash2.EdgesProbsSpec = .{ .r = r_steps, .k_sel = k_sel, .vocab_size = cb_vocab, .true_mass = tm };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ k_sel * 32, r_steps, 1 }, .{ 32, 1, 1 }, false);
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try dflash2.encodeEdgesProbsWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, probs_v2.t);
-                    enc.end();
-                    _ = try cb.commitAndWait();
+            for (edge_cases) |ec| {
+                var cands = try allocInput(ctx, &.{@intCast(ec.r * k_sel)}, .int32);
+                defer cands.deinit();
+                var unary = try allocInput(ctx, &.{@intCast(ec.r * k_sel)}, .float32);
+                defer unary.deinit();
+                var hp = try allocInput(ctx, &.{ 1, @intCast(ec.r), 256 }, .bfloat16);
+                defer hp.deinit();
+                var probs_v1 = try allocGuarded(ctx, &.{ @intCast(ec.r), @intCast(k_sel), @intCast(k_sel) }, .float32, false);
+                defer probs_v1.deinit();
+                var probs_v2 = try allocGuarded(ctx, &.{ @intCast(ec.r), @intCast(k_sel), @intCast(k_sel) }, .float32, true);
+                defer probs_v2.deinit();
+
+                var s: u64 = 0xC701 + ec.r;
+                for (cands.slice(i32)) |*cid| {
+                    s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                    cid.* = @intCast(s % cb_vocab);
                 }
-                try checkExactU32(if (tm) "L117_edges_tm1" else "L117_edges_tm0", probs_v1.slice(u32), probs_v2.slice(u32));
+                fillF32(unary.slice(f32), 0xC702 + ec.r, 2.5);
+                for (unary.slice(f32)) |*uv| uv.* -= 3.5;
+                fillBf16(hp.slice(u16), 0xC703 + ec.r, 0.4);
 
-                if (!tm) {
-                    const pso_m = try compileMutantBundle(allocator, ctx, dflash2.edges_probs_bundle, "if (lane == 0) sc[j] = b.qs__op_unary[t * K + j] + edge;", "if (lane == 0) sc[j] = b.qs__op_unary[t * K + j] - edge;");
-                    var pm = try allocGuardedTensor(ctx, &.{ @intCast(r_steps), @intCast(k_sel), @intCast(k_sel) }, .float32);
-                    defer pm.deinit();
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeEdgesProbsWithPso(&enc, pso_m, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, pm.t);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    try std.testing.expect(!std.mem.eql(u32, probs_v1.slice(u32), pm.slice(u32)));
+                const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t };
+                const outs = [_]qs.Tensor{probs_v1.t};
 
-                    if (do_timing) {
-                        const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                        const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
-                        const r = try runAbbaPair(
-                            V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                            struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 16 * 32, 7, 1 }, .{ 32, 1, 1 }, t); } }.f,
-                            V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
-                            struct { fn f(c: V2C, t: bool) !f64 {
-                                var cb = try c.ctx.beginCommandBuffer(t);
-                                var enc = try cb.beginCompute();
-                                try dflash2.encodeEdgesProbsWithPso(&enc, c.pso, c.spec, c.c, c.u, c.hp, c.pr, c.su, c.an, c.out);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            } }.f,
-                        );
-                        recordGateRow(tracker,117, "dflash2_edges_probs", dflash2.edges_probs_bundle.fn_name_z, 369, r.v1_us, r.v2_us);
+                inline for (.{ false, true }) |tm| {
+                    if (!tm or ec.r == 7) {
+                        var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_edges_probs", simd_hdr, src, &.{ "cands", "unary", "hp", "pred", "succ", "anchor" }, &.{"probs"}, &.{
+                            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                            .{ .name = "K", .value = .{ .int = k_sel } },
+                            .{ .name = "RANK", .value = .{ .int = 256 } },
+                            .{ .name = "TRUE_MASS", .value = .{ .int = @intFromBool(tm) } },
+                        }, &ins, &outs);
+                        defer v1.deinit(allocator);
+                        const spec: dflash2.EdgesProbsSpec = .{ .r = ec.r, .k_sel = k_sel, .vocab_size = cb_vocab, .true_mass = tm };
+                        try probs_v1.gt.resetSentinel();
+                        try probs_v2.gt.resetSentinel();
+                        _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ k_sel * 32, ec.r, 1 }, .{ 32, 1, 1 }, false);
+                        {
+                            var cb = try ctx.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeEdgesProbsWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, probs_v2.t);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                        try harness.verifyAllOutputsExact(&.{.{ .name = ec.tag, .v1 = probs_v1.gt, .v2 = probs_v2.gt }}, ec.tag);
+
+                        if (!tm and ec.r == 7) {
+                            const MCtx = struct { spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
+                            try harness.runGpuMutantSuite(
+                                MCtx,
+                                allocator,
+                                ctx,
+                                "L117_edges_probs",
+                                dflash2.edges_probs_bundle.fn_name_z,
+                                dflash2.edges_probs_bundle.msl_source.?,
+                                dflash2.edges_probs_bundle.math_mode,
+                                &.{.{ .name = "probs", .v1 = probs_v1.gt, .v2 = probs_v2.gt }},
+                                &.{.{
+                                    .patch = .{
+                                        .name = "edges_sign",
+                                        .site_class = .sign_or_scale,
+                                        .needle = "if (lane == 0) sc[j] = b.qs__op_unary[t * K + j] + edge;",
+                                        .replacement = "if (lane == 0) sc[j] = b.qs__op_unary[t * K + j] - edge;",
+                                    },
+                                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                                }},
+                                .{ .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
+                                struct {
+                                    fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                        var cb = try c.beginCommandBuffer(false);
+                                        var enc = try cb.beginCompute();
+                                        try dflash2.encodeEdgesProbsWithPso(&enc, pso, m.spec, m.c, m.u, m.hp, m.pr, m.su, m.an, m.out);
+                                        enc.end();
+                                        _ = try cb.commitAndWait();
+                                    }
+                                }.run,
+                            );
+                        }
+
+                        if (!tm and do_timing) {
+                            const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, r: u32 };
+                            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
+                            const r = try runAbbaPair(
+                                V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .r = ec.r },
+                                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 16 * 32, c.r, 1 }, .{ 32, 1, 1 }, t); } }.f,
+                                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
+                                struct { fn f(c: V2C, t: bool) !f64 {
+                                    var cb = try c.ctx.beginCommandBuffer(t);
+                                    var enc = try cb.beginCompute();
+                                    try dflash2.encodeEdgesProbsWithPso(&enc, c.pso, c.spec, c.c, c.u, c.hp, c.pr, c.su, c.an, c.out);
+                                    enc.end();
+                                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                                } }.f,
+                            );
+                            recordGateRow(tracker, 117, ec.tag, dflash2.edges_probs_bundle.fn_name_z, ec.calls, r.v1_us, r.v2_us);
+                        }
                     }
                 }
             }
         }
 
-        // 6b. L172 scatter_probs (modal rows=3, K=16, V=248320)
+        // 6b. L172 scatter_probs: ALL 4 served row counts {3, 2, 1, 7} (sum = 112), V=248320
         {
             const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SCATTER_PROBS_SOURCE:");
             defer allocator.free(src);
-            const rows_s: u32 = 3;
             const vocab_s: u32 = 248320;
-            var sc_ids = try allocGuardedTensor(ctx, &.{ 1, @intCast(rows_s), @intCast(k_sel) }, .int32);
-            defer sc_ids.deinit();
-            var sc_pr = try allocGuardedTensor(ctx, &.{ 1, @intCast(rows_s), @intCast(k_sel) }, .float32);
-            defer sc_pr.deinit();
-            var sc_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(rows_s), @intCast(vocab_s) }, .float32);
-            defer sc_v1.deinit();
-            var sc_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(rows_s), @intCast(vocab_s) }, .float32);
-            defer sc_v2.deinit();
-            for (sc_ids.slice(i32), 0..) |*id, ii| id.* = @intCast((ii * 9973 + 17) % vocab_s);
-            for (sc_pr.slice(f32), 0..) |*pr, ii| pr.* = @as(f32, @floatFromInt(ii % k_sel + 1)) / 136.0;
-
-            const ins = [_]qs.Tensor{ sc_ids.t, sc_pr.t };
-            const outs = [_]qs.Tensor{sc_v1.t};
-            var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_scatter_probs", "", src, &.{ "ids", "probs" }, &.{"out"}, &.{
-                .{ .name = "K", .value = .{ .int = k_sel } },
-                .{ .name = "V", .value = .{ .int = vocab_s } },
-            }, &ins, &outs);
-            defer v1.deinit(allocator);
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.scatter_probs_bundle);
-            const spec: dflash2.ScatterProbsSpec = .{ .rows = rows_s, .k_sel = k_sel, .vocab_size = vocab_s };
-            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ vocab_s, rows_s, 1 }, .{ 256, 1, 1 }, false);
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeScatterProbsWithPso(&enc, pso_v2, spec, sc_ids.t, sc_pr.t, sc_v2.t);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try checkExactU32("L172_scatter_probs", sc_v1.slice(u32), sc_v2.slice(u32));
+            const ScCase = struct { rows: u32, calls: u64, tag: []const u8 };
+            const sc_cases = [_]ScCase{
+                .{ .rows = 3, .calls = 90, .tag = "L172_scatter_r3" },
+                .{ .rows = 2, .calls = 10, .tag = "L172_scatter_r2" },
+                .{ .rows = 1, .calls = 10, .tag = "L172_scatter_r1" },
+                .{ .rows = 7, .calls = 2, .tag = "L172_scatter_r7" },
+            };
+            for (sc_cases) |sc| {
+                var sc_ids = try allocInput(ctx, &.{ 1, @intCast(sc.rows), @intCast(k_sel) }, .int32);
+                defer sc_ids.deinit();
+                var sc_pr = try allocInput(ctx, &.{ 1, @intCast(sc.rows), @intCast(k_sel) }, .float32);
+                defer sc_pr.deinit();
+                var sc_v1 = try allocGuarded(ctx, &.{ 1, @intCast(sc.rows), @intCast(vocab_s) }, .float32, false);
+                defer sc_v1.deinit();
+                var sc_v2 = try allocGuarded(ctx, &.{ 1, @intCast(sc.rows), @intCast(vocab_s) }, .float32, true);
+                defer sc_v2.deinit();
+                for (sc_ids.slice(i32), 0..) |*id, ii| id.* = @intCast((ii * 9973 + 17) % vocab_s);
+                for (sc_pr.slice(f32), 0..) |*pr, ii| pr.* = @as(f32, @floatFromInt(ii % k_sel + 1)) / 136.0;
 
-            const pso_m = try compileMutantBundle(allocator, ctx, dflash2.scatter_probs_bundle, "pv = (sm.s_ids[j] == col) ? sm.s_probs[j] : pv;", "pv = (sm.s_ids[j] == col) ? (sm.s_probs[j] * 0.5f) : pv;");
-            var scm = try allocGuardedTensor(ctx, &.{ 1, @intCast(rows_s), @intCast(vocab_s) }, .float32);
-            defer scm.deinit();
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeScatterProbsWithPso(&enc, pso_m, spec, sc_ids.t, sc_pr.t, scm.t);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try std.testing.expect(!std.mem.eql(u32, sc_v1.slice(u32), scm.slice(u32)));
+                const ins = [_]qs.Tensor{ sc_ids.t, sc_pr.t };
+                const outs = [_]qs.Tensor{sc_v1.t};
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_scatter_probs", "", src, &.{ "ids", "probs" }, &.{"out"}, &.{
+                    .{ .name = "K", .value = .{ .int = k_sel } },
+                    .{ .name = "V", .value = .{ .int = vocab_s } },
+                }, &ins, &outs);
+                defer v1.deinit(allocator);
+                const spec: dflash2.ScatterProbsSpec = .{ .rows = sc.rows, .k_sel = k_sel, .vocab_size = vocab_s };
+                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ vocab_s, sc.rows, 1 }, .{ 256, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeScatterProbsWithPso(&enc, pso_v2, spec, sc_ids.t, sc_pr.t, sc_v2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = sc_v1.gt, .v2 = sc_v2.gt }}, sc.tag);
 
-            if (do_timing) {
-                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
-                const r = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 248320, 3, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeScatterProbsWithPso(&enc, c.pso, c.spec, c.ids, c.pr, c.out);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
-                );
-                recordGateRow(tracker,172, "dflash2_scatter_probs", dflash2.scatter_probs_bundle.fn_name_z, 112, r.v1_us, r.v2_us);
+                if (sc.rows == 3) {
+                    const MCtx = struct { spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
+                    try harness.runGpuMutantSuite(
+                        MCtx,
+                        allocator,
+                        ctx,
+                        "L172_scatter_probs",
+                        dflash2.scatter_probs_bundle.fn_name_z,
+                        dflash2.scatter_probs_bundle.msl_source.?,
+                        dflash2.scatter_probs_bundle.math_mode,
+                        &.{.{ .name = "out", .v1 = sc_v1.gt, .v2 = sc_v2.gt }},
+                        &.{.{
+                            .patch = .{
+                                .name = "scatter_prob_half",
+                                .site_class = .sign_or_scale,
+                                .needle = "pv = (sm.s_ids[j] == col) ? sm.s_probs[j] : pv;",
+                                .replacement = "pv = (sm.s_ids[j] == col) ? (sm.s_probs[j] * 0.5f) : pv;",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                        }},
+                        .{ .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
+                        struct {
+                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                var cb = try c.beginCommandBuffer(false);
+                                var enc = try cb.beginCompute();
+                                try dflash2.encodeScatterProbsWithPso(&enc, pso, m.spec, m.ids, m.pr, m.out);
+                                enc.end();
+                                _ = try cb.commitAndWait();
+                            }
+                        }.run,
+                    );
+                }
+
+                if (do_timing) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, rows: u32 };
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
+                    const r = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .rows = sc.rows },
+                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 248320, c.rows, 1 }, .{ 256, 1, 1 }, t); } }.f,
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
+                        struct { fn f(c: V2C, t: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(t);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeScatterProbsWithPso(&enc, c.pso, c.spec, c.ids, c.pr, c.out);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    recordGateRow(tracker, 172, sc.tag, dflash2.scatter_probs_bundle.fn_name_z, sc.calls, r.v1_us, r.v2_us);
+                }
             }
         }
 
-        // 6c. L174 sampled_select
+        // 6c. L174 sampled_select: ALL 3 served EFF values {3, 1, 2} (sum = 110) + batch=2 per-row seeds + all filters
         {
             const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SAMPLED_SELECT_SOURCE:");
             defer allocator.free(src);
-            var inv_t = try allocGuardedTensor(ctx, &.{1}, .float32);
-            defer inv_t.deinit();
-            var fmeta = try allocGuardedTensor(ctx, &.{4}, .float32);
-            defer fmeta.deinit();
-            var seeds = try allocGuardedTensor(ctx, &.{2}, .uint32);
-            defer seeds.deinit();
-            var pk_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .int32);
-            defer pk_v1.deinit();
-            var op_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps), @intCast(k_sel) }, .float32);
-            defer op_v1.deinit();
-            var cq_v1 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .float32);
-            defer cq_v1.deinit();
-            var pk_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .int32);
-            defer pk_v2.deinit();
-            var op_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps), @intCast(k_sel) }, .float32);
-            defer op_v2.deinit();
-            var cq_v2 = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .float32);
-            defer cq_v2.deinit();
-
-            inv_t.slice(f32)[0] = 1.25;
-            seeds.slice(u32)[0] = 0x12345678;
-            seeds.slice(u32)[1] = 0x9ABCDEF0;
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
 
-            const Case = struct { top_k: u32, top_p: f32, min_p: f32, softcap: f32, tm: bool };
-            const cases = [_]Case{
-                .{ .top_k = 0, .top_p = 1.0, .min_p = 0.0, .softcap = 0.0, .tm = false }, // served L174
-                .{ .top_k = 8, .top_p = 0.9, .min_p = 0.05, .softcap = 30.0, .tm = true }, // all filters active
+            const SelCase = struct { batch: u32, eff: u32, top_k: u32, top_p: f32, min_p: f32, softcap: f32, tm: bool, calls: u64, tag: []const u8 };
+            const sel_cases = [_]SelCase{
+                .{ .batch = 1, .eff = 3, .top_k = 0, .top_p = 1.0, .min_p = 0.0, .softcap = 0.0, .tm = false, .calls = 90, .tag = "L174_sampled_eff3" },
+                .{ .batch = 1, .eff = 1, .top_k = 0, .top_p = 1.0, .min_p = 0.0, .softcap = 0.0, .tm = false, .calls = 10, .tag = "L174_sampled_eff1" },
+                .{ .batch = 1, .eff = 2, .top_k = 0, .top_p = 1.0, .min_p = 0.0, .softcap = 0.0, .tm = false, .calls = 10, .tag = "L174_sampled_eff2" },
+                // Extra parity-only cases: batch=2 with distinct per-row seeds + all filters active
+                .{ .batch = 2, .eff = 3, .top_k = 8, .top_p = 0.9, .min_p = 0.05, .softcap = 30.0, .tm = true, .calls = 0, .tag = "L174_sampled_b2_filters" },
             };
-            const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t };
-            const outs = [_]qs.Tensor{ pk_v1.t, op_v1.t, cq_v1.t };
 
-            for (cases, 0..) |cs, ci| {
+            for (sel_cases, 0..) |cs, ci| {
+                const b = cs.batch;
+                const eff = cs.eff;
+                var cands = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .int32);
+                defer cands.deinit();
+                var unary = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .float32);
+                defer unary.deinit();
+                var hp = try allocInput(ctx, &.{ @intCast(b), @intCast(eff), 256 }, .bfloat16);
+                defer hp.deinit();
+                var anchor = try allocInput(ctx, &.{@intCast(b)}, .int32);
+                defer anchor.deinit();
+                var inv_t = try allocInput(ctx, &.{@intCast(b)}, .float32);
+                defer inv_t.deinit();
+                var fmeta = try allocInput(ctx, &.{4}, .float32);
+                defer fmeta.deinit();
+                var seeds = try allocInput(ctx, &.{@intCast(b * 2)}, .uint32);
+                defer seeds.deinit();
+                var pk_v1 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .int32, false);
+                defer pk_v1.deinit();
+                var op_v1 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .float32, false);
+                defer op_v1.deinit();
+                var cq_v1 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .float32, false);
+                defer cq_v1.deinit();
+                var pk_v2 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .int32, true);
+                defer pk_v2.deinit();
+                var op_v2 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff), @intCast(k_sel) }, .float32, true);
+                defer op_v2.deinit();
+                var cq_v2 = try allocGuarded(ctx, &.{ @intCast(b), @intCast(eff) }, .float32, true);
+                defer cq_v2.deinit();
+
+                var s: u64 = 0xC800 + ci * 17;
+                for (cands.slice(i32)) |*cid| {
+                    s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                    cid.* = @intCast(s % cb_vocab);
+                }
+                fillF32(unary.slice(f32), 0xC810 + ci, 2.5);
+                for (unary.slice(f32)) |*uv| uv.* -= 3.5;
+                fillBf16(hp.slice(u16), 0xC820 + ci, 0.4);
+                for (0..b) |bi| {
+                    anchor.slice(i32)[bi] = @intCast(42 + bi * 19);
+                    inv_t.slice(f32)[bi] = 1.25 + @as(f32, @floatFromInt(bi)) * 0.25;
+                    seeds.slice(u32)[bi * 2 + 0] = @intCast(0x12345678 +% bi * 0x55AA3311);
+                    seeds.slice(u32)[bi * 2 + 1] = @intCast(0x9ABCDEF0 +% bi * 0x13572468);
+                }
                 fmeta.slice(f32)[0] = cs.softcap;
                 fmeta.slice(f32)[1] = cs.top_p;
                 fmeta.slice(f32)[2] = cs.min_p;
                 fmeta.slice(f32)[3] = std.math.clamp(cs.top_p, 1e-6, 1.0);
-                var v1 = try compileV1Dflash2Custom(allocator, ctx, "msv_q4dflash2_sampled_select", simd_hdr, src, &.{ "cands", "unary", "hp", "pred", "succ", "anchor", "inv_temps", "fmeta", "seeds" }, &.{ "picks", "out_probs", "chosen_q" }, &.{
+
+                const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t };
+                const outs = [_]qs.Tensor{ pk_v1.t, op_v1.t, cq_v1.t };
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_sampled_select", simd_hdr, src, &.{ "cands", "unary", "hp", "pred", "succ", "anchor", "inv_temps", "fmeta", "seeds" }, &.{ "picks", "out_probs", "chosen_q" }, &.{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                    .{ .name = "EFF", .value = .{ .int = r_steps } },
                     .{ .name = "K", .value = .{ .int = k_sel } },
                     .{ .name = "RANK", .value = .{ .int = 256 } },
                     .{ .name = "TOP_K", .value = .{ .int = @intCast(cs.top_k) } },
                     .{ .name = "TRUE_MASS", .value = .{ .int = @intFromBool(cs.tm) } },
                 }, &ins, &outs);
                 defer v1.deinit(allocator);
-                const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = r_steps, .k_sel = k_sel, .top_k = cs.top_k, .vocab_size = cb_vocab, .true_mass = cs.tm };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, false);
+
+                const spec: dflash2.SampledSelectSpec = .{ .batch = b, .eff = eff, .k_sel = k_sel, .top_k = cs.top_k, .vocab_size = cb_vocab, .true_mass = cs.tm };
+                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 }, false);
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -1821,87 +2209,273 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                try checkExactU32("L174_picks", pk_v1.slice(u32), pk_v2.slice(u32));
-                try checkExactU32("L174_out_probs", op_v1.slice(u32), op_v2.slice(u32));
-                try checkExactU32("L174_chosen_q", cq_v1.slice(u32), cq_v2.slice(u32));
+                const pairs = [_]harness.OutputPair{
+                    .{ .name = "picks", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+                    .{ .name = "out_probs", .v1 = op_v1.gt, .v2 = op_v2.gt },
+                    .{ .name = "chosen_q", .v1 = cq_v1.gt, .v2 = cq_v2.gt },
+                };
+                try harness.verifyAllOutputsExact(&pairs, cs.tag);
 
                 if (ci == 0) {
-                    const pso_m = try compileMutantBundle(allocator, ctx, dflash2.sampled_select_bundle, "sm.tg_scores[j] = sc * inv_t;", "sm.tg_scores[j] = -sc * inv_t;");
-                    var opm = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps), @intCast(k_sel) }, .float32);
-                    defer opm.deinit();
-                    var pkm = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .int32);
-                    defer pkm.deinit();
-                    var cqm = try allocGuardedTensor(ctx, &.{ 1, @intCast(r_steps) }, .float32);
-                    defer cqm.deinit();
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeSampledSelectWithPso(&enc, pso_m, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t, pkm.t, opm.t, cqm.t);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    try std.testing.expect(!std.mem.eql(u32, op_v1.slice(u32), opm.slice(u32)));
-
-                    if (do_timing) {
-                        const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                        const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
-                        const r = try runAbbaPair(
-                            V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                            struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                            V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
-                            struct { fn f(c: V2C, t: bool) !f64 {
-                                var cb = try c.ctx.beginCommandBuffer(t);
+                    const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
+                    try harness.runGpuMutantSuite(
+                        MCtx,
+                        allocator,
+                        ctx,
+                        "L174_sampled_select",
+                        dflash2.sampled_select_bundle.fn_name_z,
+                        dflash2.sampled_select_bundle.msl_source.?,
+                        dflash2.sampled_select_bundle.math_mode,
+                        &pairs,
+                        &.{.{
+                            .patch = .{
+                                .name = "sampled_score_neg",
+                                .site_class = .sign_or_scale,
+                                .needle = "sm.tg_scores[j] = sc * inv_t;",
+                                .replacement = "sm.tg_scores[j] = -sc * inv_t;",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
+                        }},
+                        .{ .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
+                        struct {
+                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                var cb = try c.beginCommandBuffer(false);
                                 var enc = try cb.beginCompute();
-                                try dflash2.encodeSampledSelectWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.ins[3], c.ins[4], c.ins[5], c.ins[6], c.ins[7], c.ins[8], c.outs[0], c.outs[1], c.outs[2]);
+                                try dflash2.encodeSampledSelectWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.ins[3], m.ins[4], m.ins[5], m.ins[6], m.ins[7], m.ins[8], m.outs[0], m.outs[1], m.outs[2]);
                                 enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            } }.f,
-                        );
-                        recordGateRow(tracker,174, "dflash2_sampled_select", dflash2.sampled_select_bundle.fn_name_z, 110, r.v1_us, r.v2_us);
-                    }
+                                _ = try cb.commitAndWait();
+                            }
+                        }.run,
+                    );
+                }
+
+                if (do_timing and cs.calls > 0) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
+                    const r = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b },
+                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, c.b, 1 }, .{ 256, 1, 1 }, t); } }.f,
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
+                        struct { fn f(c: V2C, t: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(t);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeSampledSelectWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.ins[3], c.ins[4], c.ins[5], c.ins[6], c.ins[7], c.ins[8], c.outs[0], c.outs[1], c.outs[2]);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    recordGateRow(tracker, 174, cs.tag, dflash2.sampled_select_bundle.fn_name_z, cs.calls, r.v1_us, r.v2_us);
+                }
+            }
+        }
+
+        // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, 1,021 served calls across W=2..12)
+        {
+            const src = try extractZigMultilineAfter(allocator, v1_draft_overlap_zig, "const VERDICT_SOURCE:");
+            defer allocator.free(src);
+            const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.overlap_verdict_bundle);
+
+            // All 11 served W=2..12 widths with exact aggregate served counts (sum = 1,021)
+            // Exercises P=W, P<W, Q in {2,3,4,5,8}, stop token, out-of-range ok=0, and window drop!
+            const OvCase = struct { line: u32, w: u32, p: u32, q: u32, calls: u64, mode: u8, tag: []const u8 };
+            const ov_cases = [_]OvCase{
+                .{ .line = 195, .w = 3, .p = 3, .q = 8, .calls = 129, .mode = 0, .tag = "ov_verdict_w3" },
+                .{ .line = 200, .w = 4, .p = 4, .q = 8, .calls = 132, .mode = 0, .tag = "ov_verdict_w4" },
+                .{ .line = 204, .w = 5, .p = 4, .q = 8, .calls = 118, .mode = 1, .tag = "ov_verdict_w5_stop" },
+                .{ .line = 236, .w = 6, .p = 5, .q = 5, .calls = 85, .mode = 2, .tag = "ov_verdict_w6_lenp" },
+                .{ .line = 266, .w = 7, .p = 7, .q = 4, .calls = 77, .mode = 0, .tag = "ov_verdict_w7" },
+                .{ .line = 256, .w = 8, .p = 8, .q = 8, .calls = 86, .mode = 3, .tag = "ov_verdict_w8_badtok" },
+                .{ .line = 658, .w = 9, .p = 6, .q = 3, .calls = 81, .mode = 0, .tag = "ov_verdict_w9" },
+                .{ .line = 317, .w = 10, .p = 7, .q = 2, .calls = 91, .mode = 0, .tag = "ov_verdict_w10" },
+                .{ .line = 317, .w = 11, .p = 8, .q = 8, .calls = 100, .mode = 0, .tag = "ov_verdict_w11" },
+                .{ .line = 317, .w = 12, .p = 7, .q = 8, .calls = 112, .mode = 0, .tag = "ov_verdict_w12" },
+                .{ .line = 195, .w = 2, .p = 2, .q = 8, .calls = 10, .mode = 0, .tag = "ov_verdict_w2" },
+            };
+
+            for (ov_cases, 0..) |oc, oi| {
+                var want = try allocInput(ctx, &.{@intCast(oc.w)}, .int32);
+                defer want.deinit();
+                var tree = try allocInput(ctx, &.{@intCast(3 * oc.w)}, .int32);
+                defer tree.deinit();
+                var params = try allocInput(ctx, &.{12}, .int32);
+                defer params.deinit();
+
+                var path1 = try allocGuarded(ctx, &.{@intCast(oc.p)}, .int32, false);
+                defer path1.deinit();
+                var info1 = try allocGuarded(ctx, &.{4}, .int32, false);
+                defer info1.deinit();
+                var pos1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                defer pos1.deinit();
+                var meta1 = try allocGuarded(ctx, &.{5}, .int32, false);
+                defer meta1.deinit();
+                var ids1 = try allocGuarded(ctx, &.{@intCast(oc.q)}, .int32, false);
+                defer ids1.deinit();
+                var aid1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                defer aid1.deinit();
+                var vidx1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                defer vidx1.deinit();
+
+                var path2 = try allocGuarded(ctx, &.{@intCast(oc.p)}, .int32, true);
+                defer path2.deinit();
+                var info2 = try allocGuarded(ctx, &.{4}, .int32, true);
+                defer info2.deinit();
+                var pos2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                defer pos2.deinit();
+                var meta2 = try allocGuarded(ctx, &.{5}, .int32, true);
+                defer meta2.deinit();
+                var ids2 = try allocGuarded(ctx, &.{@intCast(oc.q)}, .int32, true);
+                defer ids2.deinit();
+                var aid2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                defer aid2.deinit();
+                var vidx2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                defer vidx2.deinit();
+
+                // Build deterministic branching tree where path 0 -> 1 -> 2 -> ... matches want[]
+                const ts = tree.slice(i32);
+                const ws = want.slice(i32);
+                for (0..oc.w) |i| {
+                    ts[i] = @intCast(100 + i * 7); // token
+                    ts[oc.w + i] = if (i == 0) -1 else @intCast(i - 1); // parent chain
+                    ts[2 * oc.w + i] = if (oc.mode == 1 and i == 2) 1 else 0; // stop flag
+                    ws[i] = if (i + 1 < oc.w) @intCast(100 + (i + 1) * 7) else 777;
+                }
+                if (oc.mode == 3) ws[1] = 999999; // triggers ok=0 out-of-range vocab check
+
+                const ps = params.slice(i32);
+                ps[0] = if (oc.mode == 2) @intCast(oc.w) else @intCast(oc.p - 1); // max_accept (mode 2 triggers len > P)
+                ps[1] = 248320; // vocab
+                ps[2] = 1000; // p0
+                ps[3] = 512; // head
+                ps[4] = 2048; // cap
+                ps[5] = 1; // skip
+                ps[6] = 2047; // eff_ctx_len
+                ps[7] = 48; // kps
+                ps[8] = 2048; // window
+                ps[9] = 248319; // mask_token
+                ps[10] = @intCast(oc.p); // n_chains
+                ps[11] = if ((oi & 1) == 0) 2048 else 64; // full window (drop>0) vs short ctx (drop==0)
+
+                const ins = [_]qs.Tensor{ want.t, tree.t, params.t };
+                const outs = [_]qs.Tensor{ path1.t, info1.t, pos1.t, meta1.t, ids1.t, aid1.t, vidx1.t };
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_overlap_verdict", "", src, &.{ "want", "tree", "params" }, &.{ "path", "info", "pos", "meta", "ids", "aid", "vidx" }, &.{
+                    .{ .name = "W", .value = .{ .int = @intCast(oc.w) } },
+                    .{ .name = "P", .value = .{ .int = @intCast(oc.p) } },
+                    .{ .name = "Q", .value = .{ .int = @intCast(oc.q) } },
+                }, &ins, &outs);
+                defer v1.deinit(allocator);
+
+                const spec: dflash2.OverlapVerdictSpec = .{ .w_len = oc.w, .p_len = oc.p, .q_len = oc.q };
+                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeOverlapVerdictWithPso(&enc, pso_v2, spec, want.t, tree.t, params.t, path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const pairs = [_]harness.OutputPair{
+                    .{ .name = "path", .v1 = path1.gt, .v2 = path2.gt },
+                    .{ .name = "info", .v1 = info1.gt, .v2 = info2.gt },
+                    .{ .name = "pos", .v1 = pos1.gt, .v2 = pos2.gt },
+                    .{ .name = "meta", .v1 = meta1.gt, .v2 = meta2.gt },
+                    .{ .name = "ids", .v1 = ids1.gt, .v2 = ids2.gt },
+                    .{ .name = "aid", .v1 = aid1.gt, .v2 = aid2.gt },
+                    .{ .name = "vidx", .v1 = vidx1.gt, .v2 = vidx2.gt },
+                };
+                try harness.verifyAllOutputsExact(&pairs, oc.tag);
+
+                if (oi == 0) {
+                    const MCtx = struct { spec: dflash2.OverlapVerdictSpec, ins: [3]qs.Tensor, outs: [7]qs.Tensor };
+                    try harness.runGpuMutantSuite(
+                        MCtx,
+                        allocator,
+                        ctx,
+                        "overlap_verdict",
+                        dflash2.overlap_verdict_bundle.fn_name_z,
+                        dflash2.overlap_verdict_bundle.msl_source.?,
+                        dflash2.overlap_verdict_bundle.math_mode,
+                        &pairs,
+                        &.{.{
+                            .patch = .{
+                                .name = "ov_verdict_no_match",
+                                .site_class = .bounds,
+                                .needle = "if (tree[W + c] == cur && tree[c] == nxt) {",
+                                .replacement = "if (false) {",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
+                        }},
+                        .{ .spec = spec, .ins = ins, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
+                        struct {
+                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                var cb = try c.beginCommandBuffer(false);
+                                var enc = try cb.beginCompute();
+                                try dflash2.encodeOverlapVerdictWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.outs[0], m.outs[1], m.outs[2], m.outs[3], m.outs[4], m.outs[5], m.outs[6]);
+                                enc.end();
+                                _ = try cb.commitAndWait();
+                            }
+                        }.run,
+                    );
+                }
+
+                if (do_timing) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [3]qs.Tensor, outs: [7]qs.Tensor };
+                    const r = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
+                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, t); } }.f,
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
+                        struct { fn f(c: V2C, t: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(t);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeOverlapVerdictWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.outs[0], c.outs[1], c.outs[2], c.outs[3], c.outs[4], c.outs[5], c.outs[6]);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    recordGateRow(tracker, oc.line, oc.tag, dflash2.overlap_verdict_bundle.fn_name_z, oc.calls, r.v1_us, r.v2_us);
                 }
             }
         }
     }
-    std.debug.print("[PR15-C] PASS: all 10 DFlash2 kernels 0-ULP + f64 SDPA oracle + 9 GPU mutants\n", .{});
+    std.debug.print("[PR15-C] PASS: all 11 DFlash2 kernels (75 served shapes, 14487ec6) 0-ULP + f64 SDPA oracle + 11 sentinel mutants\n", .{});
 }
 
 // =============================================================================
-// Family D: Q2-G64 LM-Head + HINT8 Top-32 Rerank (`L750`, `L115`..`L261`)
+// Family D: Q2-G64 LM-Head + HINT8 Top-32 Rerank (FULL VOCAB=248320, 55 Timed Rows)
 // =============================================================================
 
 fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
     const q2 = nax_int8.q2_lm_head;
-    const vocab: u32 = if (do_timing) 248320 else 2048; // full 248320 vocab on M5 Ultra gate; compact 2048 for fast parity!
+    const vocab: u32 = 248320; // Full served vocab in BOTH parity and timing!
     const k_dim: u32 = 2048;
     const ng64: u32 = k_dim / 64; // 32
     const nb: u32 = k_dim / 256; // 8
 
-    var wq = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+    var wq = try allocInput(ctx, &.{ @intCast(vocab), @intCast(k_dim) }, .int8);
     defer wq.deinit();
-    var ws = try allocGuardedTensor(ctx, &.{ @intCast(nb), @intCast(vocab) }, .float32);
+    var ws = try allocInput(ctx, &.{ @intCast(nb), @intCast(vocab) }, .float32);
     defer ws.deinit();
     fillI8(wq.slice(i8), 0xD101);
     fillF32(ws.slice(f32), 0xD102, 0.01);
 
-    var wq_q2_v1 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+    var wq_q2_v1 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8, false);
     defer wq_q2_v1.deinit();
-    var ws_q2_v1 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
+    var ws_q2_v1 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16, false);
     defer ws_q2_v1.deinit();
-    var wb_q2_v1 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
+    var wb_q2_v1 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16, false);
     defer wb_q2_v1.deinit();
-    var wq_q2_v2 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+    var wq_q2_v2 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8, true);
     defer wq_q2_v2.deinit();
-    var ws_q2_v2 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
+    var ws_q2_v2 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16, true);
     defer ws_q2_v2.deinit();
-    var wb_q2_v2 = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
+    var wb_q2_v2 = try allocGuarded(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16, true);
     defer wb_q2_v2.deinit();
 
-    // 1. L750 hint8_to_q2_g64
+    // 1. L750 hint8_to_q2_g64 (2 calls)
     {
         const q2_ins = [_]qs.Tensor{ wq.t, ws.t };
         const q2_outs = [_]qs.Tensor{ wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t };
-        var v1 = try compileV1Dflash2Custom(allocator, ctx, "tnx_hint8_to_q2_g64", "#define HINT8_STEP 14\n", v1_hint8_decode_src, &.{ "wq", "ws" }, &.{ "wq_q2", "ws_q2", "wb_q2" }, &.{}, &q2_ins, &q2_outs);
+        var v1 = try compileV1Custom(allocator, ctx, "tnx_hint8_to_q2_g64", "#define HINT8_STEP 14\n", v1_hint8_decode_src, &.{ "wq", "ws" }, &.{ "wq_q2", "ws_q2", "wb_q2" }, &.{}, &q2_ins, &q2_outs);
         defer v1.deinit(allocator);
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.hint8_to_q2_bundle);
         const spec: q2.Hint8ToQ2Spec = .{ .n_rows = vocab, .k_dim = k_dim };
@@ -1914,25 +2488,43 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try checkExactBytes("L750_wq_q2", wq_q2_v1.slice(u8), wq_q2_v2.slice(u8));
-        try checkExactU16("L750_ws_q2", ws_q2_v1.slice(u16), ws_q2_v2.slice(u16));
-        try checkExactU16("L750_wb_q2", wb_q2_v1.slice(u16), wb_q2_v2.slice(u16));
+        const pairs = [_]harness.OutputPair{
+            .{ .name = "wq_q2", .v1 = wq_q2_v1.gt, .v2 = wq_q2_v2.gt },
+            .{ .name = "ws_q2", .v1 = ws_q2_v1.gt, .v2 = ws_q2_v2.gt },
+            .{ .name = "wb_q2", .v1 = wb_q2_v1.gt, .v2 = wb_q2_v2.gt },
+        };
+        try harness.verifyAllOutputsExact(&pairs, "L750_hint8_to_q2");
 
-        const pso_m = try compileMutantBundle(allocator, ctx, q2.hint8_to_q2_bundle, "const half qs_h = half((span > 0.0f) ? (span / 3.0f) : 0.0f);", "const half qs_h = half((span > 0.0f) ? (span / 4.0f) : 0.0f);");
-        var wsm = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
-        defer wsm.deinit();
-        var wqm = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
-        defer wqm.deinit();
-        var wbm = try allocGuardedTensor(ctx, &.{ @intCast(vocab), @intCast(ng64) }, .float16);
-        defer wbm.deinit();
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try q2.encodeHint8ToQ2WithPso(&enc, pso_m, spec, wq.t, ws.t, wqm.t, wsm.t, wbm.t);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expect(!std.mem.eql(u16, ws_q2_v1.slice(u16), wsm.slice(u16)));
+        const MCtx = struct { spec: q2.Hint8ToQ2Spec, wq: qs.Tensor, ws: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor };
+        try harness.runGpuMutantSuite(
+            MCtx,
+            allocator,
+            ctx,
+            "L750_hint8_to_q2",
+            q2.hint8_to_q2_bundle.fn_name_z,
+            q2.hint8_to_q2_bundle.msl_source.?,
+            q2.hint8_to_q2_bundle.math_mode,
+            &pairs,
+            &.{.{
+                .patch = .{
+                    .name = "q2_span_div4",
+                    .site_class = .quantization,
+                    .needle = "const half qs_h = half((span > 0.0f) ? (span / 3.0f) : 0.0f);",
+                    .replacement = "const half qs_h = half((span > 0.0f) ? (span / 4.0f) : 0.0f);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
+            }},
+            .{ .spec = spec, .wq = wq.t, .ws = ws.t, .wqq = wq_q2_v2.t, .wsq = ws_q2_v2.t, .wbq = wb_q2_v2.t },
+            struct {
+                fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                    var cb = try c.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try q2.encodeHint8ToQ2WithPso(&enc, pso, m.spec, m.wq, m.ws, m.wqq, m.wsq, m.wbq);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+            }.run,
+        );
 
         if (do_timing) {
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: u32 };
@@ -1949,46 +2541,82 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                 } }.f,
             );
-            recordGateRow(tracker,750, "hint8_to_q2_g64", q2.hint8_to_q2_bundle.fn_name_z, 2, r.v1_us, r.v2_us);
+            recordGateRow(tracker, 750, "L750_hint8_to_q2_g64", q2.hint8_to_q2_bundle.fn_name_z, 2, r.v1_us, r.v2_us);
         }
     }
 
-    var mask = try allocGuardedTensor(ctx, &.{@intCast(vocab)}, .bool_);
+    var mask = try allocInput(ctx, &.{@intCast(vocab)}, .bool_);
     defer mask.deinit();
     for (mask.slice(u8), 0..) |*mv, ii| mv.* = if ((ii % 113) == 0) 1 else 0;
 
-    // 2. Q2 NAX SmallM (`L116` M=7 lse1, `L126` M=4 lse0) + Chained Rerank (`L115` lse, `L124` nolse_k16)
+    const pso_rr_lse = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_lse_bundle);
+    const pso_rr_k16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_nolse_k16_bundle);
+
+    // 2. Q2 NAX SmallM (`L116/L292` lse1 M=4..8, `L126/L291` lse0 M=4..12) + Chained Rerank (`L115/L124`, NUM_TGS=3880)
     {
-        const ntgs = q2.numTgsForNaxSmallM(vocab);
+        const ntgs = q2.numTgsForNaxSmallM(vocab); // 3880
         const pso_nax_lse1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_nax_smallm_lse1_bundle);
         const pso_nax_lse0 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_nax_smallm_lse0_bundle);
-        const pso_rr_lse = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_lse_bundle);
-        const pso_rr_k16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_nolse_k16_bundle);
 
-        const Case = struct { m: u32, lse: bool, p1_line: u32, p1_calls: u64, p2_line: u32, p2_calls: u64, topk: u32 };
-        const cases = [_]Case{
-            .{ .m = 7, .lse = true, .p1_line = 116, .p1_calls = 371, .p2_line = 115, .p2_calls = 381, .topk = 16 },
-            .{ .m = 4, .lse = false, .p1_line = 126, .p1_calls = 263, .p2_line = 124, .p2_calls = 273, .topk = 1 },
+        const NaxCase = struct {
+            m: u32, lse: bool, has_mask: bool,
+            p1_line: u32, p1_calls: u64, p1_tag: []const u8,
+            p2_line: u32, p2_calls: u64, p2_tag: []const u8,
         };
-        for (cases) |cs| {
-            var x_rot = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(k_dim) }, .float16);
+        // Exact served counts from detail TSV:
+        // L116 (lse1, mask=1): M=4(2),5(2),6(2),7(363),8(2) = 371
+        // L292 (lse1, mask=0): M=4(2),5(2),6(2),7(2),8(2)   = 10
+        // L115 (rr lse 3880):  M=4(4),5(4),6(4),7(365),8(4) = 381 (attached to mask=1 rows)
+        // L126 (lse0, mask=1): M=4(104),5(80),6(37),7(19),8(19),9(1),10(1),12(2) = 263 (plus M=11 parity-only)
+        // L291 (lse0, mask=0): M=4(2),5(2),6(2),7(2),8(2)   = 10
+        // L124 (rr k16 3880):  M=4(106),5(82),6(39),7(21),8(21),9(1),10(1),12(2) = 273 (attached to mask=1 rows)
+        const nax_cases = [_]NaxCase{
+            .{ .m = 4, .lse = true, .has_mask = true, .p1_line = 116, .p1_calls = 2, .p1_tag = "L116_nax_lse1_m4", .p2_line = 115, .p2_calls = 4, .p2_tag = "L115_rr_lse_m4" },
+            .{ .m = 5, .lse = true, .has_mask = true, .p1_line = 116, .p1_calls = 2, .p1_tag = "L116_nax_lse1_m5", .p2_line = 115, .p2_calls = 4, .p2_tag = "L115_rr_lse_m5" },
+            .{ .m = 6, .lse = true, .has_mask = true, .p1_line = 116, .p1_calls = 2, .p1_tag = "L116_nax_lse1_m6", .p2_line = 115, .p2_calls = 4, .p2_tag = "L115_rr_lse_m6" },
+            .{ .m = 7, .lse = true, .has_mask = true, .p1_line = 116, .p1_calls = 363, .p1_tag = "L116_nax_lse1_m7", .p2_line = 115, .p2_calls = 365, .p2_tag = "L115_rr_lse_m7" },
+            .{ .m = 8, .lse = true, .has_mask = true, .p1_line = 116, .p1_calls = 2, .p1_tag = "L116_nax_lse1_m8", .p2_line = 115, .p2_calls = 4, .p2_tag = "L115_rr_lse_m8" },
+            .{ .m = 4, .lse = true, .has_mask = false, .p1_line = 292, .p1_calls = 2, .p1_tag = "L292_nax_lse1_nm_m4", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 5, .lse = true, .has_mask = false, .p1_line = 292, .p1_calls = 2, .p1_tag = "L292_nax_lse1_nm_m5", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 6, .lse = true, .has_mask = false, .p1_line = 292, .p1_calls = 2, .p1_tag = "L292_nax_lse1_nm_m6", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 7, .lse = true, .has_mask = false, .p1_line = 292, .p1_calls = 2, .p1_tag = "L292_nax_lse1_nm_m7", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 8, .lse = true, .has_mask = false, .p1_line = 292, .p1_calls = 2, .p1_tag = "L292_nax_lse1_nm_m8", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+
+            .{ .m = 4, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 104, .p1_tag = "L126_nax_lse0_m4", .p2_line = 124, .p2_calls = 106, .p2_tag = "L124_rr_k16_m4" },
+            .{ .m = 5, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 80, .p1_tag = "L126_nax_lse0_m5", .p2_line = 124, .p2_calls = 82, .p2_tag = "L124_rr_k16_m5" },
+            .{ .m = 6, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 37, .p1_tag = "L126_nax_lse0_m6", .p2_line = 124, .p2_calls = 39, .p2_tag = "L124_rr_k16_m6" },
+            .{ .m = 7, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 19, .p1_tag = "L126_nax_lse0_m7", .p2_line = 124, .p2_calls = 21, .p2_tag = "L124_rr_k16_m7" },
+            .{ .m = 8, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 19, .p1_tag = "L126_nax_lse0_m8", .p2_line = 124, .p2_calls = 21, .p2_tag = "L124_rr_k16_m8" },
+            .{ .m = 9, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 1, .p1_tag = "L126_nax_lse0_m9", .p2_line = 124, .p2_calls = 1, .p2_tag = "L124_rr_k16_m9" },
+            .{ .m = 10, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 1, .p1_tag = "L126_nax_lse0_m10", .p2_line = 124, .p2_calls = 1, .p2_tag = "L124_rr_k16_m10" },
+            .{ .m = 11, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 0, .p1_tag = "L126_nax_lse0_m11", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 12, .lse = false, .has_mask = true, .p1_line = 126, .p1_calls = 2, .p1_tag = "L126_nax_lse0_m12", .p2_line = 124, .p2_calls = 2, .p2_tag = "L124_rr_k16_m12" },
+            .{ .m = 4, .lse = false, .has_mask = false, .p1_line = 291, .p1_calls = 2, .p1_tag = "L291_nax_lse0_nm_m4", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 5, .lse = false, .has_mask = false, .p1_line = 291, .p1_calls = 2, .p1_tag = "L291_nax_lse0_nm_m5", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 6, .lse = false, .has_mask = false, .p1_line = 291, .p1_calls = 2, .p1_tag = "L291_nax_lse0_nm_m6", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 7, .lse = false, .has_mask = false, .p1_line = 291, .p1_calls = 2, .p1_tag = "L291_nax_lse0_nm_m7", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .m = 8, .lse = false, .has_mask = false, .p1_line = 291, .p1_calls = 2, .p1_tag = "L291_nax_lse0_nm_m8", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+        };
+
+        for (nax_cases) |cs| {
+            var x_rot = try allocInput(ctx, &.{ @intCast(cs.m), @intCast(k_dim) }, .float16);
             defer x_rot.deinit();
-            fillF16(x_rot.slice(f16), 0xD200 + cs.m, 0.4);
-            var ov1 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32);
+            fillF16(x_rot.slice(f16), 0xD200 + @as(u64, cs.m) * 4 + @as(u64, @intFromBool(cs.lse)) * 2 + @as(u64, @intFromBool(cs.has_mask)), 0.4);
+            var ov1 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32, false);
             defer ov1.deinit();
-            var oi1 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32);
+            var oi1 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32, false);
             defer oi1.deinit();
-            var om1 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
+            var om1 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32, false);
             defer om1.deinit();
-            var os1 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
+            var os1 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32, false);
             defer os1.deinit();
-            var ov2 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32);
+            var ov2 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32, true);
             defer ov2.deinit();
-            var oi2 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32);
+            var oi2 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32, true);
             defer oi2.deinit();
-            var om2 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
+            var om2 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32, true);
             defer om2.deinit();
-            var os2 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
+            var os2 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32, true);
             defer os2.deinit();
 
             const p1_hdr = try std.fmt.allocPrint(allocator, "{s}\n#define HINT8_STEP 15\n#define Q2_WIDE_NAX_SMALLM 1\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 0\n", .{ v1_mpp_src, @intFromBool(cs.lse) });
@@ -1998,8 +2626,8 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const p1_outs_l0 = [_]qs.Tensor{ ov1.t, oi1.t };
             const p1_onames_l1 = [_][]const u8{ "out_v", "out_i", "out_max", "out_sum" };
             const p1_onames_l0 = [_][]const u8{ "out_v", "out_i" };
-            var v1_p1 = try compileV1Dflash2Custom(allocator, ctx, if (cs.lse) "tnx_q2_g64_nax_smallm_lse1_k10" else "tnx_q2_g64_nax_smallm_lse0_k10", p1_hdr, v1_hint8_decode_src, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (cs.lse) &p1_onames_l1 else &p1_onames_l0, &.{
-                .{ .name = "HAS_MASK", .value = .{ .int = 1 } },
+            var v1_p1 = try compileV1Custom(allocator, ctx, if (cs.lse) "tnx_q2_g64_nax_smallm_lse1_k10" else "tnx_q2_g64_nax_smallm_lse0_k10", p1_hdr, v1_hint8_decode_src, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (cs.lse) &p1_onames_l1 else &p1_onames_l0, &.{
+                .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(cs.has_mask) } },
                 .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
                 .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
                 .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
@@ -2010,7 +2638,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }, &p1_ins, if (cs.lse) &p1_outs_l1 else &p1_outs_l0);
             defer v1_p1.deinit(allocator);
 
-            const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = true, .need_lse = cs.lse };
+            const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = cs.has_mask, .need_lse = cs.lse };
             const pso_p1 = if (cs.lse) pso_nax_lse1 else pso_nax_lse0;
             _ = try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 128, 1, 1 }, .{ 128, 1, 1 }, false);
             {
@@ -2020,160 +2648,57 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try checkExactU32("q2_nax_out_v", ov1.slice(u32), ov2.slice(u32));
-            try checkExactU32("q2_nax_out_i", oi1.slice(u32), oi2.slice(u32));
-            if (cs.lse) {
-                try checkExactU32("q2_nax_out_max", om1.slice(u32), om2.slice(u32));
-                try checkExactU32("q2_nax_out_sum", os1.slice(u32), os2.slice(u32));
-            }
+            const p1_pairs_l1 = [_]harness.OutputPair{
+                .{ .name = "out_v", .v1 = ov1.gt, .v2 = ov2.gt },
+                .{ .name = "out_i", .v1 = oi1.gt, .v2 = oi2.gt },
+                .{ .name = "out_max", .v1 = om1.gt, .v2 = om2.gt },
+                .{ .name = "out_sum", .v1 = os1.gt, .v2 = os2.gt },
+            };
+            const p1_pairs_l0 = p1_pairs_l1[0..2];
+            try harness.verifyAllOutputsExact(if (cs.lse) &p1_pairs_l1 else p1_pairs_l0, cs.p1_tag);
 
-            // Also verify HAS_MASK=0 (`L291`/`L292`) 0-ULP parity on the same shape
-            {
-                var ov1_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32);
-                defer ov1_nm.deinit();
-                var oi1_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32);
-                defer oi1_nm.deinit();
-                var om1_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer om1_nm.deinit();
-                var os1_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer os1_nm.deinit();
-                var ov2_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32);
-                defer ov2_nm.deinit();
-                var oi2_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32);
-                defer oi2_nm.deinit();
-                var om2_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer om2_nm.deinit();
-                var os2_nm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer os2_nm.deinit();
-                const nm_outs_l1 = [_]qs.Tensor{ ov1_nm.t, oi1_nm.t, om1_nm.t, os1_nm.t };
-                const nm_outs_l0 = [_]qs.Tensor{ ov1_nm.t, oi1_nm.t };
-                var v1_nm = try compileV1Dflash2Custom(allocator, ctx, if (cs.lse) "tnx_q2_g64_nax_smallm_lse1_k10_nomask" else "tnx_q2_g64_nax_smallm_lse0_k10_nomask", p1_hdr, v1_hint8_decode_src, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (cs.lse) &p1_onames_l1 else &p1_onames_l0, &.{
-                    .{ .name = "HAS_MASK", .value = .{ .int = 0 } },
-                    .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
-                    .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
-                    .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
-                    .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
-                    .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
-                    .{ .name = "XT", .value = .{ .dtype = .float16 } },
-                    .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
-                }, &p1_ins, if (cs.lse) &nm_outs_l1 else &nm_outs_l0);
-                defer v1_nm.deinit(allocator);
-                _ = try dispatchV1Custom(ctx, &v1_nm, &p1_ins, if (cs.lse) &nm_outs_l1 else &nm_outs_l0, .{ ntgs * 128, 1, 1 }, .{ 128, 1, 1 }, false);
-                var nm_spec = p1_spec;
-                nm_spec.has_mask = false;
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2NaxSmallMWithPso(&enc, pso_p1, nm_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2_nm.t, oi2_nm.t, if (cs.lse) om2_nm.t else null, if (cs.lse) os2_nm.t else null);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-                try checkExactU32("q2_nax_nomask_out_v", ov1_nm.slice(u32), ov2_nm.slice(u32));
-                try checkExactU32("q2_nax_nomask_out_i", oi1_nm.slice(u32), oi2_nm.slice(u32));
-                if (cs.lse) {
-                    try checkExactU32("q2_nax_nomask_out_max", om1_nm.slice(u32), om2_nm.slice(u32));
-                    try checkExactU32("q2_nax_nomask_out_sum", os1_nm.slice(u32), os2_nm.slice(u32));
-                }
-            }
-
-            // Pass 2 rerank
-            var tid1 = try allocGuardedTensor(ctx, if (cs.lse) &.{ @intCast(cs.m), @intCast(cs.topk) } else &.{@intCast(cs.m)}, .int32);
-            defer tid1.deinit();
-            var tlp1 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(cs.topk) }, .float32);
-            defer tlp1.deinit();
-            var tid2 = try allocGuardedTensor(ctx, if (cs.lse) &.{ @intCast(cs.m), @intCast(cs.topk) } else &.{@intCast(cs.m)}, .int32);
-            defer tid2.deinit();
-            var tlp2 = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(cs.topk) }, .float32);
-            defer tlp2.deinit();
-
-            const p2_hdr = if (cs.lse)
-                "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n#define RETURN_TOPK 1\n#define RERANK_K 32\n"
-            else
-                "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 0\n#define RETURN_TOPK 0\n#define RERANK_K 16\n";
-            const p2_ins_l1 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t, om1.t, os1.t };
-            const p2_ins_l0 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t };
-            const p2_in_l1 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i", "out_max", "out_sum" };
-            const p2_in_l0 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i" };
-            const p2_outs_l1 = [_]qs.Tensor{ tid1.t, tlp1.t };
-            const p2_outs_l0 = [_]qs.Tensor{tid1.t};
-            const p2_on_l1 = [_][]const u8{ "top_ids", "top_lps" };
-            const p2_on_l0 = [_][]const u8{"top_ids"};
-            var v1_p2 = try compileV1Dflash2Custom(allocator, ctx, if (cs.lse) "tnx_q2_top32_rerank_blk_lse" else "tnx_q2_top32_rerank_blk_nolse_k16", p2_hdr, v1_hint8_decode_src, if (cs.lse) &p2_in_l1 else &p2_in_l0, if (cs.lse) &p2_on_l1 else &p2_on_l0, &.{
-                .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
-                .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
-                .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
-                .{ .name = "TOPK", .value = .{ .int = @intCast(cs.topk) } },
-                .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
-                .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
-                .{ .name = "XT", .value = .{ .dtype = .float16 } },
-                .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
-            }, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0);
-            defer v1_p2.deinit(allocator);
-
-            const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = cs.topk, .need_lse = cs.lse };
-            const pso_p2 = if (cs.lse) pso_rr_lse else pso_rr_k16;
-            _ = try dispatchV1Custom(ctx, &v1_p2, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, cs.m, 1 }, .{ 256, 1, 1 }, false);
-            {
+            if (cs.lse and cs.has_mask and cs.m == 7) {
+                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: qs.Tensor, os: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L116_nax_lse1",
+                    q2.q2_nax_smallm_lse1_bundle.fn_name_z,
+                    q2.q2_nax_smallm_lse1_bundle.msl_source.?,
+                    q2.q2_nax_smallm_lse1_bundle.math_mode,
+                    &p1_pairs_l1,
+                    &.{.{
+                        .patch = .{
+                            .name = "q2_nax_qs_half",
+                            .site_class = .sign_or_scale,
+                            .needle = "const half4 qs4 = half4(qs_cur);",
+                            .replacement = "const half4 qs4 = half4(qs_cur * 0.5h);",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    }},
+                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = om2.t, .os = os2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try q2.encodeQ2NaxSmallMWithPso(&enc, pso, m.spec, m.xr, m.wqq, m.wsq, m.wbq, m.m, m.ov, m.oi, m.om, m.os);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+                // Restore clean ov2/oi2/om2/os2 for chained rerank
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try q2.encodeQ2RerankBlkWithPso(&enc, pso_p2, p2_spec, x_rot.t, wq.t, ws.t, ov2.t, oi2.t, if (cs.lse) om2.t else null, if (cs.lse) os2.t else null, tid2.t, if (cs.lse) tlp2.t else null);
+                try q2.encodeQ2NaxSmallMWithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, om2.t, os2.t);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try checkExactU32("q2_rerank_ids", tid1.slice(u32), tid2.slice(u32));
-            if (cs.lse) try checkExactU32("q2_rerank_lps", tlp1.slice(u32), tlp2.slice(u32));
 
-            // Mutants for NAX SmallM & Rerank
-            if (cs.lse) {
-                const pm1 = try compileMutantBundle(allocator, ctx, q2.q2_nax_smallm_lse1_bundle, "const half4 qs4 = half4(qs_cur);", "const half4 qs4 = half4(qs_cur * 0.5h);");
-                var ovm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .float32);
-                defer ovm.deinit();
-                var oim = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs), 4 }, .int32);
-                defer oim.deinit();
-                var omm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer omm.deinit();
-                var osm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(ntgs) }, .float32);
-                defer osm.deinit();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2NaxSmallMWithPso(&enc, pm1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ovm.t, oim.t, omm.t, osm.t);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-                try std.testing.expect(!std.mem.eql(u32, ov1.slice(u32), ovm.slice(u32)));
-
-                const pm2 = try compileMutantBundle(allocator, ctx, q2.q2_rerank_blk_lse_bundle, "acc = fma(d, ws_cur, acc);", "acc = fma(-d, ws_cur, acc);");
-                var tidm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(cs.topk) }, .int32);
-                defer tidm.deinit();
-                var tlpm = try allocGuardedTensor(ctx, &.{ @intCast(cs.m), @intCast(cs.topk) }, .float32);
-                defer tlpm.deinit();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2RerankBlkWithPso(&enc, pm2, p2_spec, x_rot.t, wq.t, ws.t, ov2.t, oi2.t, om2.t, os2.t, tidm.t, tlpm.t);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-                try std.testing.expect(!std.mem.eql(u32, tlp1.slice(u32), tlpm.slice(u32)));
-            } else {
-                const pm2 = try compileMutantBundle(allocator, ctx, q2.q2_rerank_blk_nolse_k16_bundle, "acc = fma(d, ws_cur, acc);", "acc = fma(-d, ws_cur, acc);");
-                var tidm = try allocGuardedTensor(ctx, &.{@intCast(cs.m)}, .int32);
-                defer tidm.deinit();
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeQ2RerankBlkWithPso(&enc, pm2, p2_spec, x_rot.t, wq.t, ws.t, ov2.t, oi2.t, null, null, tidm.t, null);
-                    enc.end();
-                    _ = try cb.commitAndWait();
-                }
-                try std.testing.expect(!std.mem.eql(u32, tid1.slice(u32), tidm.slice(u32)));
-            }
-
-            if (do_timing) {
+            if (do_timing and cs.p1_calls > 0) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                 const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-                const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
                 const r1 = try runAbbaPair(
                     V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 128, 1, 1 }, .tg = .{ 128, 1, 1 } },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
@@ -2186,164 +2711,103 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                     } }.f,
                 );
-                recordGateRow(tracker,cs.p1_line, if (cs.lse) "q2_nax_smallm_lse1" else "q2_nax_smallm_lse0", if (cs.lse) q2.q2_nax_smallm_lse1_bundle.fn_name_z else q2.q2_nax_smallm_lse0_bundle.fn_name_z, cs.p1_calls, r1.v1_us, r1.v2_us);
-
-                const r2 = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (cs.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, cs.m, 1 }, .tg = .{ 256, 1, 1 } },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
-                    struct { fn f(c: V2P2, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try q2.encodeQ2RerankBlkWithPso(&enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
-                );
-                recordGateRow(tracker,cs.p2_line, if (cs.lse) "q2_rerank_lse_3880" else "q2_rerank_k16_3880", if (cs.lse) q2.q2_rerank_blk_lse_bundle.fn_name_z else q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, cs.p2_calls, r2.v1_us, r2.v2_us);
+                recordGateRow(tracker, cs.p1_line, cs.p1_tag, if (cs.lse) q2.q2_nax_smallm_lse1_bundle.fn_name_z else q2.q2_nax_smallm_lse0_bundle.fn_name_z, cs.p1_calls, r1.v1_us, r1.v2_us);
             }
-        }
-    }
 
-    // 3. Q2 GEMV Top-32 (`BM=1,2,3`, `L173`/`L177`/`L260`/`L261`) + Rerank (`L153`/`L155`)
-    {
-        const ntgs = q2.numTgsForGemv(vocab);
-        const pso_rr_lse = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_lse_bundle);
-        const pso_rr_k16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_nolse_k16_bundle);
+            // Chained Rerank (`L115` lse, `L124` nolse_k16) at NUM_TGS=3880 for every served M!
+            if (cs.p2_line != 0) {
+                const topk: u32 = if (cs.lse) 16 else 1;
+                var tid1 = try allocGuarded(ctx, if (cs.lse) &.{ @intCast(cs.m), @intCast(topk) } else &.{@intCast(cs.m)}, .int32, false);
+                defer tid1.deinit();
+                var tlp1 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(topk) }, .float32, false);
+                defer tlp1.deinit();
+                var tid2 = try allocGuarded(ctx, if (cs.lse) &.{ @intCast(cs.m), @intCast(topk) } else &.{@intCast(cs.m)}, .int32, true);
+                defer tid2.deinit();
+                var tlp2 = try allocGuarded(ctx, &.{ @intCast(cs.m), @intCast(topk) }, .float32, true);
+                defer tlp2.deinit();
 
-        for ([_]u32{ 1, 2, 3 }) |bm| {
-            for ([_]bool{ false, true }) |lse| {
-                var x_rot = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(k_dim) }, .float16);
-                defer x_rot.deinit();
-                fillF16(x_rot.slice(f16), 0xD400 + bm * 2 + @intFromBool(lse), 0.4);
-                var ov1 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .float32);
-                defer ov1.deinit();
-                var oi1 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .int32);
-                defer oi1.deinit();
-                var om1 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs) }, .float32);
-                defer om1.deinit();
-                var os1 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs) }, .float32);
-                defer os1.deinit();
-                var ov2 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .float32);
-                defer ov2.deinit();
-                var oi2 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .int32);
-                defer oi2.deinit();
-                var om2 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs) }, .float32);
-                defer om2.deinit();
-                var os2 = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs) }, .float32);
-                defer os2.deinit();
-
-                const p1_hdr = try std.fmt.allocPrint(allocator, "#define HINT8_STEP 15\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 0\n#define STAGE_X 1\n#define SUM64_TG 1\n", .{@intFromBool(lse)});
-                defer allocator.free(p1_hdr);
-                const p1_ins = [_]qs.Tensor{ x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t };
-                const p1_outs_l1 = [_]qs.Tensor{ ov1.t, oi1.t, om1.t, os1.t };
-                const p1_outs_l0 = [_]qs.Tensor{ ov1.t, oi1.t };
-                const p1_onames_l1 = [_][]const u8{ "out_v", "out_i", "out_max", "out_sum" };
-                const p1_onames_l0 = [_][]const u8{ "out_v", "out_i" };
-                var v1_p1 = try compileV1Dflash2Custom(allocator, ctx, if (lse) "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" else "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1", p1_hdr, v1_hint8_decode_src, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (lse) &p1_onames_l1 else &p1_onames_l0, &.{
-                    .{ .name = "BM", .value = .{ .int = @intCast(bm) } },
-                    .{ .name = "HAS_MASK", .value = .{ .int = 1 } },
+                const p2_hdr = if (cs.lse)
+                    "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n#define RETURN_TOPK 1\n#define RERANK_K 32\n"
+                else
+                    "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 0\n#define RETURN_TOPK 0\n#define RERANK_K 16\n";
+                const p2_ins_l1 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t, om1.t, os1.t };
+                const p2_ins_l0 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t };
+                const p2_in_l1 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i", "out_max", "out_sum" };
+                const p2_in_l0 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i" };
+                const p2_outs_l1 = [_]qs.Tensor{ tid1.t, tlp1.t };
+                const p2_outs_l0 = [_]qs.Tensor{tid1.t};
+                const p2_on_l1 = [_][]const u8{ "top_ids", "top_lps" };
+                const p2_on_l0 = [_][]const u8{"top_ids"};
+                var v1_p2 = try compileV1Custom(allocator, ctx, if (cs.lse) "tnx_q2_top32_rerank_blk_lse" else "tnx_q2_top32_rerank_blk_nolse_k16", p2_hdr, v1_hint8_decode_src, if (cs.lse) &p2_in_l1 else &p2_in_l0, if (cs.lse) &p2_on_l1 else &p2_on_l0, &.{
                     .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
                     .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
                     .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
+                    .{ .name = "TOPK", .value = .{ .int = @intCast(topk) } },
                     .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
                     .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
                     .{ .name = "XT", .value = .{ .dtype = .float16 } },
                     .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
-                }, &p1_ins, if (lse) &p1_outs_l1 else &p1_outs_l0);
-                defer v1_p1.deinit(allocator);
+                }, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0);
+                defer v1_p2.deinit(allocator);
 
-                const bundle = try q2.q2GemvBundleFor(bm, lse);
-                const pso_p1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
-                const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = true, .need_lse = lse };
-                _ = try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 256, 1, 1 }, .{ 256, 1, 1 }, false);
+                const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = topk, .need_lse = cs.lse };
+                const pso_p2 = if (cs.lse) pso_rr_lse else pso_rr_k16;
+                _ = try dispatchV1Custom(ctx, &v1_p2, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, cs.m, 1 }, .{ 256, 1, 1 }, false);
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    try q2.encodeQ2GemvTop32WithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, if (lse) om2.t else null, if (lse) os2.t else null);
+                    try q2.encodeQ2RerankBlkWithPso(&enc, pso_p2, p2_spec, x_rot.t, wq.t, ws.t, ov2.t, oi2.t, if (cs.lse) om2.t else null, if (cs.lse) os2.t else null, tid2.t, if (cs.lse) tlp2.t else null);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                try checkExactU32("q2_gemv_out_v", ov1.slice(u32), ov2.slice(u32));
-                try checkExactU32("q2_gemv_out_i", oi1.slice(u32), oi2.slice(u32));
-                if (lse) {
-                    try checkExactU32("q2_gemv_out_max", om1.slice(u32), om2.slice(u32));
-                    try checkExactU32("q2_gemv_out_sum", os1.slice(u32), os2.slice(u32));
-                }
+                const p2_pairs_l1 = [_]harness.OutputPair{
+                    .{ .name = "top_ids", .v1 = tid1.gt, .v2 = tid2.gt },
+                    .{ .name = "top_lps", .v1 = tlp1.gt, .v2 = tlp2.gt },
+                };
+                const p2_pairs_l0 = p2_pairs_l1[0..1];
+                try harness.verifyAllOutputsExact(if (cs.lse) &p2_pairs_l1 else p2_pairs_l0, cs.p2_tag);
 
-                if (bm == 3 and !lse) {
-                    const pm = try compileMutantBundle(allocator, ctx, bundle, "(ACC_) = fma(d_, qs_f, fma(sx_, qb_f, (ACC_)));", "(ACC_) = fma(d_, qs_f * 0.5f, fma(sx_, qb_f, (ACC_)));");
-                    var ovm = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .float32);
-                    defer ovm.deinit();
-                    var oim = try allocGuardedTensor(ctx, &.{ @intCast(bm), @intCast(ntgs), 4 }, .int32);
-                    defer oim.deinit();
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try q2.encodeQ2GemvTop32WithPso(&enc, pm, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ovm.t, oim.t, null, null);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    try std.testing.expect(!std.mem.eql(u32, ov1.slice(u32), ovm.slice(u32)));
-                }
-
-                if (do_timing and bm == 3) {
-                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                    const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-                    const r1 = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                        V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (lse) om2.t else null, .os = if (lse) os2.t else null },
-                        struct { fn f(c: V2P1, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try q2.encodeQ2GemvTop32WithPso(&enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                if ((cs.lse and cs.m == 7) or (!cs.lse and cs.m == 4)) {
+                    const bnd = if (cs.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle;
+                    const MCtx = struct { spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
+                    try harness.runGpuMutantSuite(
+                        MCtx,
+                        allocator,
+                        ctx,
+                        cs.p2_tag,
+                        bnd.fn_name_z,
+                        bnd.msl_source.?,
+                        bnd.math_mode,
+                        if (cs.lse) &p2_pairs_l1 else p2_pairs_l0,
+                        &.{.{
+                            .patch = .{
+                                .name = if (cs.lse) "rerank_lse_neg" else "rerank_k16_neg",
+                                .site_class = .sign_or_scale,
+                                .needle = "acc = fma(d, ws_cur, acc);",
+                                .replacement = "acc = fma(-d, ws_cur, acc);",
+                            },
+                            .killed_outputs = &.{.{ .output_idx = if (cs.lse) @as(usize, 1) else @as(usize, 0), .min_kills = 1 }},
+                        }},
+                        .{ .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
+                        struct {
+                            fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                                var cb = try c.beginCommandBuffer(false);
+                                var enc = try cb.beginCompute();
+                                try q2.encodeQ2RerankBlkWithPso(&enc, pso, m.spec, m.xr, m.wq, m.ws, m.ov, m.oi, m.om, m.os, m.tid, m.tlp);
+                                enc.end();
+                                _ = try cb.commitAndWait();
+                            }
+                        }.run,
                     );
-                    recordGateRow(tracker,if (lse) 177 else 173, if (lse) "q2_gemv_bm3_lse1" else "q2_gemv_bm3_lse0", bundle.fn_name_z, if (lse) 94 else 111, r1.v1_us, r1.v2_us);
+                }
 
-                    // Time L153 (lse, num_tgs=1940) & L155 (nolse_k16, num_tgs=1940)
-                    const topk: u32 = if (lse) 16 else 1;
-                    var tid1 = try allocGuardedTensor(ctx, if (lse) &.{ 3, 16 } else &.{3}, .int32);
-                    defer tid1.deinit();
-                    var tlp1 = try allocGuardedTensor(ctx, &.{ 3, 16 }, .float32);
-                    defer tlp1.deinit();
-                    var tid2 = try allocGuardedTensor(ctx, if (lse) &.{ 3, 16 } else &.{3}, .int32);
-                    defer tid2.deinit();
-                    var tlp2 = try allocGuardedTensor(ctx, &.{ 3, 16 }, .float32);
-                    defer tlp2.deinit();
-                    const p2_hdr = if (lse)
-                        "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n#define RETURN_TOPK 1\n#define RERANK_K 32\n"
-                    else
-                        "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 0\n#define RETURN_TOPK 0\n#define RERANK_K 16\n";
-                    const p2_ins_l1 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t, om1.t, os1.t };
-                    const p2_ins_l0 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t };
-                    const p2_in_l1 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i", "out_max", "out_sum" };
-                    const p2_in_l0 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i" };
-                    const p2_outs_l1 = [_]qs.Tensor{ tid1.t, tlp1.t };
-                    const p2_outs_l0 = [_]qs.Tensor{tid1.t};
-                    const p2_on_l1 = [_][]const u8{ "top_ids", "top_lps" };
-                    const p2_on_l0 = [_][]const u8{"top_ids"};
-                    var v1_p2 = try compileV1Dflash2Custom(allocator, ctx, if (lse) "tnx_q2_top32_rerank_blk_lse" else "tnx_q2_top32_rerank_blk_nolse_k16", p2_hdr, v1_hint8_decode_src, if (lse) &p2_in_l1 else &p2_in_l0, if (lse) &p2_on_l1 else &p2_on_l0, &.{
-                        .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
-                        .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
-                        .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
-                        .{ .name = "TOPK", .value = .{ .int = @intCast(topk) } },
-                        .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
-                        .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
-                        .{ .name = "XT", .value = .{ .dtype = .float16 } },
-                        .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
-                    }, if (lse) &p2_ins_l1 else &p2_ins_l0, if (lse) &p2_outs_l1 else &p2_outs_l0);
-                    defer v1_p2.deinit(allocator);
-                    const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = 3, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = topk, .need_lse = lse };
-                    const pso_p2 = if (lse) pso_rr_lse else pso_rr_k16;
+                if (do_timing and cs.p2_calls > 0) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                     const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
                     const r2 = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, 3, 1 }, .tg = .{ 256, 1, 1 } },
+                        V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (cs.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, cs.m, 1 }, .tg = .{ 256, 1, 1 } },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                        V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (lse) om2.t else null, .os = if (lse) os2.t else null, .tid = tid2.t, .tlp = if (lse) tlp2.t else null },
+                        V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
                         struct { fn f(c: V2P2, t: bool) !f64 {
                             var cb = try c.ctx.beginCommandBuffer(t);
                             var enc = try cb.beginCompute();
@@ -2352,12 +2816,228 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                         } }.f,
                     );
-                    recordGateRow(tracker,if (lse) 153 else 155, if (lse) "q2_rerank_lse_1940" else "q2_rerank_k16_1940", if (lse) q2.q2_rerank_blk_lse_bundle.fn_name_z else q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, if (lse) 128 else 126, r2.v1_us, r2.v2_us);
+                    recordGateRow(tracker, cs.p2_line, cs.p2_tag, if (cs.lse) q2.q2_rerank_blk_lse_bundle.fn_name_z else q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, cs.p2_calls, r2.v1_us, r2.v2_us);
                 }
             }
         }
     }
-    std.debug.print("[PR15-D] PASS: L750 + Q2 NAX SmallM + Q2 GEMV BM=1..3 + Rerank 0-ULP + 5 GPU mutants\n", .{});
+
+    // 3. Q2 GEMV Top-32 (ALL 12 served (BM, HAS_MASK, LSE) rows) + Chained Rerank (`L153/L155`, NUM_TGS=1940, M=1..3!)
+    {
+        const ntgs = q2.numTgsForGemv(vocab); // 1940
+        const GemvCase = struct {
+            bm: u32, lse: bool, has_mask: bool,
+            p1_line: u32, p1_calls: u64, p1_tag: []const u8,
+            p2_line: u32, p2_calls: u64, p2_tag: []const u8,
+        };
+        const gemv_cases = [_]GemvCase{
+            .{ .bm = 1, .lse = false, .has_mask = true, .p1_line = 363, .p1_calls = 3, .p1_tag = "L363_gemv_bm1_l0_m1", .p2_line = 155, .p2_calls = 7, .p2_tag = "L155_rr_k16_m1" },
+            .{ .bm = 2, .lse = false, .has_mask = true, .p1_line = 754, .p1_calls = 2, .p1_tag = "L754_gemv_bm2_l0_m1", .p2_line = 155, .p2_calls = 6, .p2_tag = "L155_rr_k16_m2" },
+            .{ .bm = 3, .lse = false, .has_mask = true, .p1_line = 173, .p1_calls = 111, .p1_tag = "L173_gemv_bm3_l0_m1", .p2_line = 155, .p2_calls = 113, .p2_tag = "L155_rr_k16_m3" },
+            .{ .bm = 1, .lse = false, .has_mask = false, .p1_line = 347, .p1_calls = 4, .p1_tag = "L347_gemv_bm1_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .bm = 2, .lse = false, .has_mask = false, .p1_line = 348, .p1_calls = 4, .p1_tag = "L348_gemv_bm2_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .bm = 3, .lse = false, .has_mask = false, .p1_line = 755, .p1_calls = 2, .p1_tag = "L755_gemv_bm3_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+
+            .{ .bm = 1, .lse = true, .has_mask = true, .p1_line = 260, .p1_calls = 14, .p1_tag = "L260_gemv_bm1_l1_m1", .p2_line = 153, .p2_calls = 16, .p2_tag = "L153_rr_lse_m1" },
+            .{ .bm = 2, .lse = true, .has_mask = true, .p1_line = 261, .p1_calls = 14, .p1_tag = "L261_gemv_bm2_l1_m1", .p2_line = 153, .p2_calls = 16, .p2_tag = "L153_rr_lse_m2" },
+            .{ .bm = 3, .lse = true, .has_mask = true, .p1_line = 177, .p1_calls = 94, .p1_tag = "L177_gemv_bm3_l1_m1", .p2_line = 153, .p2_calls = 96, .p2_tag = "L153_rr_lse_m3" },
+            .{ .bm = 1, .lse = true, .has_mask = false, .p1_line = 756, .p1_calls = 2, .p1_tag = "L756_gemv_bm1_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .bm = 2, .lse = true, .has_mask = false, .p1_line = 757, .p1_calls = 2, .p1_tag = "L757_gemv_bm2_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+            .{ .bm = 3, .lse = true, .has_mask = false, .p1_line = 758, .p1_calls = 2, .p1_tag = "L758_gemv_bm3_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
+        };
+
+        for (gemv_cases) |gc| {
+            var x_rot = try allocInput(ctx, &.{ @intCast(gc.bm), @intCast(k_dim) }, .float16);
+            defer x_rot.deinit();
+            fillF16(x_rot.slice(f16), 0xD400 + @as(u64, gc.bm) * 4 + @as(u64, @intFromBool(gc.lse)) * 2 + @as(u64, @intFromBool(gc.has_mask)), 0.4);
+            var ov1 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs), 4 }, .float32, false);
+            defer ov1.deinit();
+            var oi1 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs), 4 }, .int32, false);
+            defer oi1.deinit();
+            var om1 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs) }, .float32, false);
+            defer om1.deinit();
+            var os1 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs) }, .float32, false);
+            defer os1.deinit();
+            var ov2 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs), 4 }, .float32, true);
+            defer ov2.deinit();
+            var oi2 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs), 4 }, .int32, true);
+            defer oi2.deinit();
+            var om2 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs) }, .float32, true);
+            defer om2.deinit();
+            var os2 = try allocGuarded(ctx, &.{ @intCast(gc.bm), @intCast(ntgs) }, .float32, true);
+            defer os2.deinit();
+
+            const p1_hdr = try std.fmt.allocPrint(allocator, "#define HINT8_STEP 15\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 0\n#define STAGE_X 1\n#define SUM64_TG 1\n", .{@intFromBool(gc.lse)});
+            defer allocator.free(p1_hdr);
+            const p1_ins = [_]qs.Tensor{ x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t };
+            const p1_outs_l1 = [_]qs.Tensor{ ov1.t, oi1.t, om1.t, os1.t };
+            const p1_outs_l0 = [_]qs.Tensor{ ov1.t, oi1.t };
+            const p1_onames_l1 = [_][]const u8{ "out_v", "out_i", "out_max", "out_sum" };
+            const p1_onames_l0 = [_][]const u8{ "out_v", "out_i" };
+            var v1_p1 = try compileV1Custom(allocator, ctx, if (gc.lse) "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" else "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1", p1_hdr, v1_hint8_decode_src, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (gc.lse) &p1_onames_l1 else &p1_onames_l0, &.{
+                .{ .name = "BM", .value = .{ .int = @intCast(gc.bm) } },
+                .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(gc.has_mask) } },
+                .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
+                .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
+                .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
+                .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
+                .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
+                .{ .name = "XT", .value = .{ .dtype = .float16 } },
+                .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
+            }, &p1_ins, if (gc.lse) &p1_outs_l1 else &p1_outs_l0);
+            defer v1_p1.deinit(allocator);
+
+            const bundle = try q2.q2GemvBundleFor(gc.bm, gc.lse);
+            const pso_p1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+            const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = gc.bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = gc.has_mask, .need_lse = gc.lse };
+            _ = try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 256, 1, 1 }, .{ 256, 1, 1 }, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try q2.encodeQ2GemvTop32WithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, if (gc.lse) om2.t else null, if (gc.lse) os2.t else null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const p1_pairs_l1 = [_]harness.OutputPair{
+                .{ .name = "out_v", .v1 = ov1.gt, .v2 = ov2.gt },
+                .{ .name = "out_i", .v1 = oi1.gt, .v2 = oi2.gt },
+                .{ .name = "out_max", .v1 = om1.gt, .v2 = om2.gt },
+                .{ .name = "out_sum", .v1 = os1.gt, .v2 = os2.gt },
+            };
+            const p1_pairs_l0 = p1_pairs_l1[0..2];
+            try harness.verifyAllOutputsExact(if (gc.lse) &p1_pairs_l1 else p1_pairs_l0, gc.p1_tag);
+
+            if (gc.bm == 3 and !gc.lse and gc.has_mask) {
+                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L173_gemv_bm3_lse0",
+                    bundle.fn_name_z,
+                    bundle.msl_source.?,
+                    bundle.math_mode,
+                    p1_pairs_l0,
+                    &.{.{
+                        .patch = .{
+                            .name = "q2_gemv_qs_half",
+                            .site_class = .sign_or_scale,
+                            .needle = "(ACC_) = fma(d_, qs_f, fma(sx_, qb_f, (ACC_)));",
+                            .replacement = "(ACC_) = fma(d_, qs_f * 0.5f, fma(sx_, qb_f, (ACC_)));",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    }},
+                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try q2.encodeQ2GemvTop32WithPso(&enc, pso, m.spec, m.xr, m.wqq, m.wsq, m.wbq, m.m, m.ov, m.oi, null, null);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+                // Restore clean ov2/oi2 before chained rerank
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try q2.encodeQ2GemvTop32WithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, null, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            if (do_timing) {
+                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
+                const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
+                const r1 = try runAbbaPair(
+                    V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
+                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
+                    V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null },
+                    struct { fn f(c: V2P1, t: bool) !f64 {
+                        var cb = try c.ctx.beginCommandBuffer(t);
+                        var enc = try cb.beginCompute();
+                        try q2.encodeQ2GemvTop32WithPso(&enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os);
+                        enc.end();
+                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    } }.f,
+                );
+                recordGateRow(tracker, gc.p1_line, gc.p1_tag, bundle.fn_name_z, gc.p1_calls, r1.v1_us, r1.v2_us);
+            }
+
+            // Chained Rerank (`L153` lse, `L155` nolse_k16) at NUM_TGS=1940 for ALL M=1,2,3 (0-ULP compared + timed!)
+            if (gc.p2_line != 0) {
+                const topk: u32 = if (gc.lse) 16 else 1;
+                var tid1 = try allocGuarded(ctx, if (gc.lse) &.{ @intCast(gc.bm), 16 } else &.{@intCast(gc.bm)}, .int32, false);
+                defer tid1.deinit();
+                var tlp1 = try allocGuarded(ctx, &.{ @intCast(gc.bm), 16 }, .float32, false);
+                defer tlp1.deinit();
+                var tid2 = try allocGuarded(ctx, if (gc.lse) &.{ @intCast(gc.bm), 16 } else &.{@intCast(gc.bm)}, .int32, true);
+                defer tid2.deinit();
+                var tlp2 = try allocGuarded(ctx, &.{ @intCast(gc.bm), 16 }, .float32, true);
+                defer tlp2.deinit();
+
+                const p2_hdr = if (gc.lse)
+                    "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 1\n#define RETURN_TOPK 1\n#define RERANK_K 32\n"
+                else
+                    "#define HINT8_STEP 17\n#define IS_ROW_MODE 0\n#define NEED_LSE 0\n#define RETURN_TOPK 0\n#define RERANK_K 16\n";
+                const p2_ins_l1 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t, om1.t, os1.t };
+                const p2_ins_l0 = [_]qs.Tensor{ x_rot.t, wq.t, ws.t, ov1.t, oi1.t };
+                const p2_in_l1 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i", "out_max", "out_sum" };
+                const p2_in_l0 = [_][]const u8{ "x_rot", "wq", "ws", "out_v", "out_i" };
+                const p2_outs_l1 = [_]qs.Tensor{ tid1.t, tlp1.t };
+                const p2_outs_l0 = [_]qs.Tensor{tid1.t};
+                const p2_on_l1 = [_][]const u8{ "top_ids", "top_lps" };
+                const p2_on_l0 = [_][]const u8{"top_ids"};
+                var v1_p2 = try compileV1Custom(allocator, ctx, if (gc.lse) "tnx_q2_top32_rerank_blk_lse" else "tnx_q2_top32_rerank_blk_nolse_k16", p2_hdr, v1_hint8_decode_src, if (gc.lse) &p2_in_l1 else &p2_in_l0, if (gc.lse) &p2_on_l1 else &p2_on_l0, &.{
+                    .{ .name = "VOCAB", .value = .{ .int = @intCast(vocab) } },
+                    .{ .name = "NUM_TGS", .value = .{ .int = @intCast(ntgs) } },
+                    .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
+                    .{ .name = "TOPK", .value = .{ .int = @intCast(topk) } },
+                    .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
+                    .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
+                    .{ .name = "XT", .value = .{ .dtype = .float16 } },
+                    .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
+                }, if (gc.lse) &p2_ins_l1 else &p2_ins_l0, if (gc.lse) &p2_outs_l1 else &p2_outs_l0);
+                defer v1_p2.deinit(allocator);
+
+                const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = gc.bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = topk, .need_lse = gc.lse };
+                const pso_p2 = if (gc.lse) pso_rr_lse else pso_rr_k16;
+                _ = try dispatchV1Custom(ctx, &v1_p2, if (gc.lse) &p2_ins_l1 else &p2_ins_l0, if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, gc.bm, 1 }, .{ 256, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try q2.encodeQ2RerankBlkWithPso(&enc, pso_p2, p2_spec, x_rot.t, wq.t, ws.t, ov2.t, oi2.t, if (gc.lse) om2.t else null, if (gc.lse) os2.t else null, tid2.t, if (gc.lse) tlp2.t else null);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const p2_pairs_l1 = [_]harness.OutputPair{
+                    .{ .name = "top_ids", .v1 = tid1.gt, .v2 = tid2.gt },
+                    .{ .name = "top_lps", .v1 = tlp1.gt, .v2 = tlp2.gt },
+                };
+                const p2_pairs_l0 = p2_pairs_l1[0..1];
+                try harness.verifyAllOutputsExact(if (gc.lse) &p2_pairs_l1 else p2_pairs_l0, gc.p2_tag);
+
+                if (do_timing) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
+                    const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
+                    const r2 = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (gc.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, gc.bm, 1 }, .tg = .{ 256, 1, 1 } },
+                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
+                        V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null, .tid = tid2.t, .tlp = if (gc.lse) tlp2.t else null },
+                        struct { fn f(c: V2P2, t: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(t);
+                            var enc = try cb.beginCompute();
+                            try q2.encodeQ2RerankBlkWithPso(&enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    recordGateRow(tracker, gc.p2_line, gc.p2_tag, if (gc.lse) q2.q2_rerank_blk_lse_bundle.fn_name_z else q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, gc.p2_calls, r2.v1_us, r2.v2_us);
+                }
+            }
+        }
+    }
+    std.debug.print("[PR15-D] PASS: L750 + Q2 NAX SmallM + Q2 GEMV (all 12 rows) + Rerank 3880/1940 (VOCAB=248320, 55 rows) 0-ULP + 5 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -2365,7 +3045,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 // =============================================================================
 
 fn runAll(do_timing: bool) !void {
-    try verifyDflash2Digest();
+    try verifyServedPluginDigests();
 
     const allocator = std.heap.c_allocator;
     var ctx = try qs.Context.init(allocator);
@@ -2383,15 +3063,14 @@ fn runAll(do_timing: bool) !void {
     try runFamilyD(allocator, &ctx, do_timing, tr_opt);
 
     if (do_timing) {
-        // 2 (A) + 10 (B) + 10 (C) + 9 (D) = 31 served rows
-        try tracker.finish(31, "pr15_dflash2_verify");
+        try tracker.finish(EXPECTED_TIMED_ROWS, "pr15_dflash2_verify");
     }
 }
 
-test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 18 GPU mutants across all 4 families" {
+test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 20 sentinel GPU mutants across all 4 families" {
     try runAll(false);
 }
 
-test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 31 served rows" {
+test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 158 served (row, shape) entries" {
     try runAll(true);
 }

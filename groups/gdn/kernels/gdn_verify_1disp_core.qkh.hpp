@@ -369,7 +369,7 @@ struct GdnVerify1DispCore {
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#pragma clang loop unroll(full)
+#pragma clang loop unroll(disable)
             for (int t = 0; t < TL; ++t) {
                 const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
                 const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
@@ -426,90 +426,104 @@ struct GdnVerify1DispCore {
             store_st4(7u, st7);
         } else {
             // Branching-tree recurrence (LINEAR == 0, STATE_OUT == 0):
-            // 2-row tiled passes (4 passes x 2 rows) keep live KeptSlot2 state under ~36 regs
-            // even at TL=8 (0 LLVM AIR allocas, 0 register spills, bit-exact with v1 kept[TL][8]).
+            // 4-row tiled passes (2 passes x 4 rows) with rolled `t` loop and register-cached
+            // `parents`/`keep_mask` (0 LLVM AIR allocas, 0 DRAM reloads of parents inside loop,
+            // ~5x smaller code size and 2x fewer SMEM reloads vs unrolled 2-row tiling).
             const float4 init0 = load_st4(0u);
             const float4 init1 = load_st4(1u);
+            const float4 init2 = load_st4(2u);
+            const float4 init3 = load_st4(3u);
+
+            const device int* parents = b.qs__op_parents;
+            uint p_packed = 0u;
+            uint keep_mask = 0u;
+#pragma clang loop unroll(full)
+            for (int t = 0; t < TL; ++t) {
+                if (t > 0) {
+                    p_packed |= (uint(parents[t]) & 0xFu) << (uint(t) * 4u);
+                }
+                if (t < TL - 1 && parents[5 * TL + t] != 0) {
+                    keep_mask |= (1u << uint(t));
+                }
+            }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            struct KeptSlot2 {
-                vec<bfloat, 4> r0, r1;
+            struct KeptSlot4 {
+                vec<bfloat, 4> r0, r1, r2, r3;
             };
-            const device int* parents = b.qs__op_parents;
 
-            for (int rb = 0; rb < 8; rb += 2) {
-                float4 rs0 = (rb == 0) ? init0 : load_st4(uint(rb));
-                float4 rs1 = (rb == 0) ? init1 : load_st4(uint(rb + 1));
-                KeptSlot2 ks0 = {}, ks1 = {}, ks2 = {}, ks3 = {}, ks4 = {}, ks5 = {}, ks6 = {};
+#pragma clang loop unroll(disable)
+            for (int rb = 0; rb < 8; rb += 4) {
+                float4 rs0 = (rb == 0) ? init0 : load_st4(4u);
+                float4 rs1 = (rb == 0) ? init1 : load_st4(5u);
+                float4 rs2 = (rb == 0) ? init2 : load_st4(6u);
+                float4 rs3 = (rb == 0) ? init3 : load_st4(7u);
+                KeptSlot4 ks0 = {}, ks1 = {}, ks2 = {}, ks3 = {}, ks4 = {}, ks5 = {}, ks6 = {};
 
-#define TNX_GDN_TREE_ROW(ST_, VT_, R_OFF_, OUT_SR_)                                                 \
-                do {                                                                                \
-                    float kv_mem_ = 0.0f;                                                           \
-                    (ST_).x = (ST_).x * g_; kv_mem_ += (ST_).x * kk_.x;                             \
-                    (ST_).y = (ST_).y * g_; kv_mem_ += (ST_).y * kk_.y;                             \
-                    (ST_).z = (ST_).z * g_; kv_mem_ += (ST_).z * kk_.z;                             \
-                    (ST_).w = (ST_).w * g_; kv_mem_ += (ST_).w * kk_.w;                             \
-                    kv_mem_ = simd_sum(kv_mem_);                                                    \
-                    const float delta_ = ((VT_) - kv_mem_) * beta_;                                 \
-                    float out_ = 0.0f;                                                              \
-                    (ST_).x = (ST_).x + kk_.x * delta_; out_ += (ST_).x * qq_.x;                    \
-                    (ST_).y = (ST_).y + kk_.y * delta_; out_ += (ST_).y * qq_.y;                    \
-                    (ST_).z = (ST_).z + kk_.z * delta_; out_ += (ST_).z * qq_.z;                    \
-                    (ST_).w = (ST_).w + kk_.w * delta_; out_ += (ST_).w * qq_.w;                    \
-                    out_ = simd_sum(out_);                                                          \
-                    if (lane == 0u) smem.v_smem[t_s_][h_local * 128u + dv_base + (R_OFF_)] = bfloat(out_); \
-                    const vec<bfloat, 4> sr_ = vec<bfloat, 4>(bfloat((ST_).x), bfloat((ST_).y), bfloat((ST_).z), bfloat((ST_).w)); \
-                    (ST_) = float4(float(sr_[0]), float(sr_[1]), float(sr_[2]), float(sr_[3]));     \
-                    (OUT_SR_) = sr_;                                                                \
-                } while (0)
+#pragma clang loop unroll(disable)
+                for (int t = 0; t < TL; ++t) {
+                    const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
+                    const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
+                    const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+                    const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+                    const float g = smem.g_smem[t][h_local];
+                    const float beta = smem.b_smem[t][h_local];
+                    const vec<bfloat, 4> vn = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + uint(rb));
 
-#define TNX_GDN_TREE_STEP(T_IDX_, DO_SAVE_, SAVE_KS_)                                               \
-                do {                                                                                \
-                    constexpr int t_s_ = (T_IDX_);                                                  \
-                    const vec<bfloat, 4> kt_ = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t_s_] + lane * 4u); \
-                    const vec<bfloat, 4> qt_ = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t_s_] + lane * 4u); \
-                    const float4 kk_ = float4(float(kt_[0]), float(kt_[1]), float(kt_[2]), float(kt_[3])); \
-                    const float4 qq_ = float4(float(qt_[0]), float(qt_[1]), float(qt_[2]), float(qt_[3])); \
-                    const float g_ = smem.g_smem[t_s_][h_local];                                    \
-                    const float beta_ = smem.b_smem[t_s_][h_local];                                 \
-                    const float vt0_ = float(smem.v_smem[t_s_][h_local * 128u + dv_base + uint(rb)]); \
-                    const float vt1_ = float(smem.v_smem[t_s_][h_local * 128u + dv_base + uint(rb + 1)]); \
-                    if constexpr (t_s_ > 0) {                                                       \
-                        const int p_idx_ = parents[t_s_];                                           \
-                        if (p_idx_ != t_s_ - 1) {                                                   \
-                            KeptSlot2 kp_ = ks0;                                                    \
-                            if constexpr (t_s_ > 2) { if (p_idx_ == 1) kp_ = ks1; }                 \
-                            if constexpr (t_s_ > 3) { if (p_idx_ == 2) kp_ = ks2; }                 \
-                            if constexpr (t_s_ > 4) { if (p_idx_ == 3) kp_ = ks3; }                 \
-                            if constexpr (t_s_ > 5) { if (p_idx_ == 4) kp_ = ks4; }                 \
-                            if constexpr (t_s_ > 6) { if (p_idx_ == 5) kp_ = ks5; }                 \
-                            if constexpr (t_s_ > 7) { if (p_idx_ == 6) kp_ = ks6; }                 \
-                            rs0 = float4(float(kp_.r0[0]), float(kp_.r0[1]), float(kp_.r0[2]), float(kp_.r0[3])); \
-                            rs1 = float4(float(kp_.r1[0]), float(kp_.r1[1]), float(kp_.r1[2]), float(kp_.r1[3])); \
-                        }                                                                           \
-                    }                                                                               \
-                    vec<bfloat, 4> sr0_, sr1_;                                                      \
-                    TNX_GDN_TREE_ROW(rs0, vt0_, uint(rb), sr0_);                                    \
-                    TNX_GDN_TREE_ROW(rs1, vt1_, uint(rb + 1), sr1_);                                \
-                    if constexpr (DO_SAVE_) {                                                       \
-                        if (parents[5 * TL + t_s_] != 0) {                                          \
-                            (SAVE_KS_).r0 = sr0_;                                                   \
-                            (SAVE_KS_).r1 = sr1_;                                                   \
-                        }                                                                           \
-                    }                                                                               \
-                } while (0)
+                    if (t > 0) {
+                        const int p_idx = int((p_packed >> (uint(t) * 4u)) & 0xFu);
+                        if (p_idx != t - 1) {
+                            KeptSlot4 kp = ks0;
+                            if (p_idx == 1) kp = ks1;
+                            if constexpr (TL > 3) { if (p_idx == 2) kp = ks2; }
+                            if constexpr (TL > 4) { if (p_idx == 3) kp = ks3; }
+                            if constexpr (TL > 5) { if (p_idx == 4) kp = ks4; }
+                            if constexpr (TL > 6) { if (p_idx == 5) kp = ks5; }
+                            if constexpr (TL > 7) { if (p_idx == 6) kp = ks6; }
+                            rs0 = float4(float(kp.r0[0]), float(kp.r0[1]), float(kp.r0[2]), float(kp.r0[3]));
+                            rs1 = float4(float(kp.r1[0]), float(kp.r1[1]), float(kp.r1[2]), float(kp.r1[3]));
+                            rs2 = float4(float(kp.r2[0]), float(kp.r2[1]), float(kp.r2[2]), float(kp.r2[3]));
+                            rs3 = float4(float(kp.r3[0]), float(kp.r3[1]), float(kp.r3[2]), float(kp.r3[3]));
+                        }
+                    }
 
-                TNX_GDN_TREE_STEP(0, true, ks0);
-                TNX_GDN_TREE_STEP(1, true, ks1);
-                TNX_GDN_TREE_STEP(2, (TL > 3), ks2);
-                if constexpr (TL > 3) { TNX_GDN_TREE_STEP(3, (TL > 4), ks3); }
-                if constexpr (TL > 4) { TNX_GDN_TREE_STEP(4, (TL > 5), ks4); }
-                if constexpr (TL > 5) { TNX_GDN_TREE_STEP(5, (TL > 6), ks5); }
-                if constexpr (TL > 6) { TNX_GDN_TREE_STEP(6, (TL > 7), ks6); }
-                if constexpr (TL > 7) { TNX_GDN_TREE_STEP(7, false, ks6); }
-#undef TNX_GDN_TREE_STEP
-#undef TNX_GDN_TREE_ROW
+                    auto step_tree_row = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) -> vec<bfloat, 4> {
+                        float kv_mem = 0.0f;
+                        st.x = st.x * g; kv_mem += st.x * kk.x;
+                        st.y = st.y * g; kv_mem += st.y * kk.y;
+                        st.z = st.z * g; kv_mem += st.z * kk.z;
+                        st.w = st.w * g; kv_mem += st.w * kk.w;
+                        kv_mem = simd_sum(kv_mem);
+                        const float delta = (vt_r - kv_mem) * beta;
+                        float out = 0.0f;
+                        st.x = st.x + kk.x * delta; out += st.x * qq.x;
+                        st.y = st.y + kk.y * delta; out += st.y * qq.y;
+                        st.z = st.z + kk.z * delta; out += st.z * qq.z;
+                        st.w = st.w + kk.w * delta; out += st.w * qq.w;
+                        out = simd_sum(out);
+                        if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + r_off] = bfloat(out);
+                        const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+                        st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
+                        return sr;
+                    };
+
+                    const vec<bfloat, 4> sr0 = step_tree_row(rs0, float(vn[0]), uint(rb + 0));
+                    const vec<bfloat, 4> sr1 = step_tree_row(rs1, float(vn[1]), uint(rb + 1));
+                    const vec<bfloat, 4> sr2 = step_tree_row(rs2, float(vn[2]), uint(rb + 2));
+                    const vec<bfloat, 4> sr3 = step_tree_row(rs3, float(vn[3]), uint(rb + 3));
+
+                    if ((keep_mask & (1u << uint(t))) != 0u) {
+                        const KeptSlot4 cur = { sr0, sr1, sr2, sr3 };
+                        if (t == 0) ks0 = cur;
+                        else if (t == 1) ks1 = cur;
+                        else if (TL > 3 && t == 2) ks2 = cur;
+                        else if (TL > 4 && t == 3) ks3 = cur;
+                        else if (TL > 5 && t == 4) ks4 = cur;
+                        else if (TL > 6 && t == 5) ks5 = cur;
+                        else if (TL > 7 && t == 6) ks6 = cur;
+                    }
+                }
             }
         }
 

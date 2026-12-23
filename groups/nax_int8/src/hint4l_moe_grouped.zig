@@ -32,7 +32,7 @@ pub const S2_N_BLOCKS: u32 = (S2_N + S2_SGS * (2 * S2_ITERS) - 1) / (S2_SGS * (2
 pub const GROUPED_MAX_M: u32 = graphs.MAX_COMPILED_BM; // 12 (covers all served M=4..12, max_u=32..96)
 
 pub const Hint4lGroupedS1Domain = struct {
-    min_m: u32 = 1,
+    min_m: u32 = 4,
     max_m: u32 = GROUPED_MAX_M,
     k_dim: u32 = S1_K,
     n_dim: u32 = S1_N,
@@ -47,7 +47,7 @@ pub const Hint4lGroupedS1Domain = struct {
 pub const HINT4L_GROUPED_S1_DOMAIN: Hint4lGroupedS1Domain = .{};
 
 pub const Hint4lGroupedS2Domain = struct {
-    min_m: u32 = 1,
+    min_m: u32 = 4,
     max_m: u32 = GROUPED_MAX_M,
     k_dim: u32 = S2_K,
     n_dim: u32 = S2_N,
@@ -512,13 +512,14 @@ test "nax_int8/hint4l_moe_grouped: S1 (L9) and S2 (L10) contracts, boundaries, a
         }
     }.f;
 
-    for ([_]i32{ 1, 4, 8, 12 }) |m| {
+    for ([_]i32{ 4, 8, 12 }) |m| {
         const v = try op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &mkS1(m, 256), {});
         try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m_tok);
         try std.testing.expectEqual(@as(u32, @intCast(m * 8)), v.dims.max_u);
     }
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &mkS1(0, 256), {}));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &mkS1(GROUPED_MAX_M + 1, 256), {}));
+    for ([_]i32{ 0, 1, 2, 3, GROUPED_MAX_M + 1 }) |bad_m| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S1_CONTRACT, .metal, &mkS1(bad_m, 256), {}));
+    }
 
     var bad_s1_align = mkS1(4, 256);
     bad_s1_align.set(.x_rot, fakeFacts(&.{ 4, S1_K }, .bfloat16, 1, 8));
@@ -547,11 +548,13 @@ test "nax_int8/hint4l_moe_grouped: S1 (L9) and S2 (L10) contracts, boundaries, a
         }
     }.f;
 
-    for ([_]i32{ 1, 4, 8, 12 }) |m| {
+    for ([_]i32{ 4, 8, 12 }) |m| {
         const v = try op_contract.validate(&HINT4L_GROUPED_S2_CONTRACT, .metal, &mkS2(m, 256), {});
         try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m_tok);
     }
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S2_CONTRACT, .metal, &mkS2(GROUPED_MAX_M + 1, 256), {}));
+    for ([_]i32{ 0, 1, 2, 3, GROUPED_MAX_M + 1 }) |bad_m| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S2_CONTRACT, .metal, &mkS2(bad_m, 256), {}));
+    }
     var bad_s2_alias = mkS2(4, 256);
     bad_s2_alias.set(.y, fakeFacts(&.{ 32, S2_N }, .bfloat16, 9, 0));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_GROUPED_S2_CONTRACT, .metal, &bad_s2_alias, {}));

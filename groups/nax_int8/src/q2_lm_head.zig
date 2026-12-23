@@ -237,6 +237,7 @@ pub const Q2Pass1Spec = struct {
     need_lse: bool,
 };
 
+pub const MIN_NUM_TGS: u32 = 8; // v1 `hint8_decode.zig:1887-1897` uses TOP_K_P1=4 strictly when NUM_TGS >= 8
 pub fn numTgsForNaxSmallM(vocab: u32) u32 { return (vocab + 63) / 64; }
 pub fn numTgsForGemv(vocab: u32) u32 { return (vocab + 127) / 128; }
 
@@ -283,7 +284,7 @@ fn validateQ2Pass1Common(
 ) Error!void {
     if (spec.m_rows == 0 or spec.m_rows > max_m) return error.InvalidShape;
     if (spec.k_dim < 256 or spec.k_dim > max_k or spec.k_dim % 256 != 0) return error.InvalidShape;
-    if (spec.vocab == 0 or spec.vocab > spec.n_tot or num_tgs == 0) return error.InvalidShape;
+    if (spec.vocab == 0 or spec.vocab > spec.n_tot or num_tgs < MIN_NUM_TGS) return error.InvalidShape;
     const m: usize = spec.m_rows;
     const k: usize = spec.k_dim;
     const n_tot: usize = spec.n_tot;
@@ -444,7 +445,7 @@ pub fn validateQ2RerankBlk(
     out_max_opt: ?Tensor, out_sum_opt: ?Tensor, top_ids: Tensor, top_lps_opt: ?Tensor,
 ) Error!void {
     if (spec.m_rows == 0 or spec.k_dim < 256 or spec.k_dim % 256 != 0) return error.InvalidShape;
-    if (spec.vocab == 0 or spec.vocab > spec.n_tot or spec.num_tgs == 0) return error.InvalidShape;
+    if (spec.vocab == 0 or spec.vocab > spec.n_tot or spec.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
     if (spec.need_lse) {
         if (spec.topk == 0 or spec.topk > 32 or spec.topk > spec.vocab) return error.InvalidShape;
     } else {
@@ -549,12 +550,17 @@ test "q2_lm_head: fail-closed domain, alignment, and alias checks" {
     const out_m = dummyTensor(14, 0, 7 * 8, .float32);
     const out_s = dummyTensor(15, 0, 7 * 8, .float32);
     try validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = true }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_m, out_s);
+    // Refuse NUM_TGS < 8 (v1 switches TOP_K_P1 from 4 to 32 below 8 TGs)
+    try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 448, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
+    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 896, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
+    try validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null);
     try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 17, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
-    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 4, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = false, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
+    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 4, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
 
     const top_ids = dummyTensor(20, 0, 7 * 16, .int32);
     const top_lps = dummyTensor(21, 0, 7 * 16, .float32);
     try validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = true }, x_rot, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps);
+    try std.testing.expectError(error.InvalidShape, validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 7, .topk = 16, .need_lse = true }, x_rot, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps));
     try validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 1, .need_lse = false }, x_rot, wq, ws, out_v, out_i, null, null, top_ids, null);
     try std.testing.expectError(error.InvalidShape, validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 33, .need_lse = true }, x_rot, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps));
     try std.testing.expectError(error.InvalidShape, validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = false }, x_rot, wq, ws, out_v, out_i, null, null, top_ids, null));

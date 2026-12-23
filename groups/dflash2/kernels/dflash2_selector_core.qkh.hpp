@@ -72,6 +72,25 @@ struct Dflash2SampledSelectStore {
     }
 };
 
+struct Dflash2OverlapVerdictLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_want[(size_t)ctx.col_idx];
+    }
+};
+
+struct Dflash2OverlapVerdictStore {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_path[(size_t)ctx.col_idx] = v;
+        return v;
+    }
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -110,14 +129,29 @@ struct Dflash2EdgesProbsCore {
         const device bfloat* succ = reinterpret_cast<const device bfloat*>(b.qs__op_succ);
         threadgroup float* sc = reinterpret_cast<threadgroup float*>(smem_raw);
 
+        // Hoist j-invariant `ph = float(bfloat(float(p_row[r]) * float(h_row[r])))` once for all 8 elements per lane
+        // (cuts DRAM loads 3x while preserving exact lane-wise accumulation order and 0-ULP parity).
+        const float ph0 = float(bfloat(float(p_row[lane + 0]) * float(h_row[lane + 0])));
+        const float ph1 = float(bfloat(float(p_row[lane + 32]) * float(h_row[lane + 32])));
+        const float ph2 = float(bfloat(float(p_row[lane + 64]) * float(h_row[lane + 64])));
+        const float ph3 = float(bfloat(float(p_row[lane + 96]) * float(h_row[lane + 96])));
+        const float ph4 = float(bfloat(float(p_row[lane + 128]) * float(h_row[lane + 128])));
+        const float ph5 = float(bfloat(float(p_row[lane + 160]) * float(h_row[lane + 160])));
+        const float ph6 = float(bfloat(float(p_row[lane + 192]) * float(h_row[lane + 192])));
+        const float ph7 = float(bfloat(float(p_row[lane + 224]) * float(h_row[lane + 224])));
+
         for (int j = 0; j < K; ++j) {
             const int cand_tok = b.qs__op_cands[t * K + j];
             const device bfloat* s_row = succ + size_t(cand_tok) * size_t(RANK);
             float acc = 0.0f;
-            for (int r = lane; r < RANK; r += 32) {
-                const float ph = float(bfloat(float(p_row[r]) * float(h_row[r])));
-                acc += ph * float(s_row[r]);
-            }
+            acc += ph0 * float(s_row[lane + 0]);
+            acc += ph1 * float(s_row[lane + 32]);
+            acc += ph2 * float(s_row[lane + 64]);
+            acc += ph3 * float(s_row[lane + 96]);
+            acc += ph4 * float(s_row[lane + 128]);
+            acc += ph5 * float(s_row[lane + 160]);
+            acc += ph6 * float(s_row[lane + 192]);
+            acc += ph7 * float(s_row[lane + 224]);
             const float edge = simd_sum(acc);
             if (lane == 0) sc[j] = b.qs__op_unary[t * K + j] + edge;
         }
@@ -159,7 +193,7 @@ struct Dflash2EdgesProbsCore {
 };
 
 struct Dflash2ScatterProbsCore {
-    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 512u; // int s_ids[64] + float s_probs[64]
+    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 528u; // int s_ids[64] + float s_probs[64] + uint hit_w[4]
 
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() { return kSmemBytes; }
@@ -175,27 +209,42 @@ struct Dflash2ScatterProbsCore {
         using namespace metal;
         const int K = int(p.qs__op_k_sel);
         const int V = int(p.qs__op_vocab_size);
-        const uint lid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
-        const int col = int(QS_BLOCK_IDX_X()) * 256 + int(lid);
+        const uint sg = uint(QS_HW_WARP_ID());
+        const uint lane = uint(QS_HW_LANE_ID());
+        const uint lid = sg * 32u + lane;
+        const int tg_base = int(QS_BLOCK_IDX_X()) * 256;
+        const int col = tg_base + int(lid);
         const int row = int(QS_BLOCK_IDX_Y());
 
         struct ScatterSmem {
             int s_ids[64];
             float s_probs[64];
+            uint hit_w[4];
         };
         static_assert(sizeof(ScatterSmem) == kSmemBytes, "ScatterSmem mismatch");
         threadgroup ScatterSmem& sm = *reinterpret_cast<threadgroup ScatterSmem*>(smem_raw);
 
-        if (lid < uint(K)) {
-            const size_t idx = size_t(row) * size_t(K) + size_t(lid);
-            sm.s_ids[lid] = b.qs__op_ids[idx];
-            sm.s_probs[lid] = b.qs__op_probs[idx];
+        // K <= 64 lives in warps 0 and 1; record whether any id falls in [tg_base, tg_base + 256)
+        // so the ~98.4% of threadgroups with zero hits skip the K-scan completely (0-ULP bit-exact).
+        if (sg < 2u) {
+            uint has_hit = 0u;
+            if (lid < uint(K)) {
+                const size_t idx = size_t(row) * size_t(K) + size_t(lid);
+                const int id = b.qs__op_ids[idx];
+                sm.s_ids[lid] = id;
+                sm.s_probs[lid] = b.qs__op_probs[idx];
+                has_hit = (id >= tg_base && id < tg_base + 256) ? 1u : 0u;
+            }
+            const uint w_hit = simd_or(has_hit);
+            if (lane == 0u) sm.hit_w[sg] = w_hit;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (col >= V) return;
         float pv = 0.0f;
-        for (int j = 0; j < K; ++j) {
-            pv = (sm.s_ids[j] == col) ? sm.s_probs[j] : pv;
+        if ((sm.hit_w[0] | sm.hit_w[1]) != 0u) {
+            for (int j = 0; j < K; ++j) {
+                pv = (sm.s_ids[j] == col) ? sm.s_probs[j] : pv;
+            }
         }
         b.qs__op_out[size_t(row) * size_t(V) + size_t(col)] = pv;
 #else
@@ -238,7 +287,7 @@ struct Dflash2SampledSelectCore {
         const float top_p = b.qs__op_fmeta[1];
         const float min_p = b.qs__op_fmeta[2];
         const float eff_tp = b.qs__op_fmeta[3];
-        const ulong base_seed = (ulong(b.qs__op_seeds[1]) << 32) | ulong(b.qs__op_seeds[0]);
+        const ulong base_seed = (ulong(b.qs__op_seeds[size_t(bi) * 2u + 1u]) << 32) | ulong(b.qs__op_seeds[size_t(bi) * 2u + 0u]);
 
         struct SampledSelSmem {
             float tg_scores[64];
@@ -395,6 +444,82 @@ struct Dflash2SampledSelectCore {
         (void)b;
         (void)p;
         (void)smem_raw;
+#endif
+    }
+};
+
+struct Dflash2OverlapVerdictCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() { return 0u; }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        if (QS_HW_LANE_ID() != 0u) return;
+        const int W = int(p.qs__op_w_len);
+        const int P = int(p.qs__op_p_len);
+        const int Q = int(p.qs__op_q_len);
+
+        const device int* want = b.qs__op_want;
+        const device int* tree = b.qs__op_tree;
+        const device int* params = b.qs__op_params;
+
+        const int max_accept = params[0];
+        const int vocab = params[1];
+        int cur = 0;
+        int len = 1;
+        int ok = 1;
+        int nxt = want[0];
+        if (nxt < 0 || nxt >= vocab) ok = 0;
+        b.qs__op_path[0] = 0;
+        while (ok != 0 && len - 1 < max_accept) {
+            int found = -1;
+            for (int c = cur + 1; c < W; ++c) {
+                if (tree[W + c] == cur && tree[c] == nxt) {
+                    found = c;
+                    break;
+                }
+            }
+            if (found < 0) break;
+            if (tree[2 * W + found] != 0) break;
+            if (len < P) b.qs__op_path[len] = found;
+            len += 1;
+            cur = found;
+            nxt = want[cur];
+            if (nxt < 0 || nxt >= vocab) ok = 0;
+        }
+        if (len > P) ok = 0;
+        for (int i = len; i < P; ++i) b.qs__op_path[i] = cur;
+        const int lc = (len < P) ? len : P;
+        b.qs__op_info[0] = len;
+        b.qs__op_info[1] = cur;
+        b.qs__op_info[2] = nxt;
+        b.qs__op_info[3] = ok;
+        const int window = params[8];
+        const int cur_ctx_len = params[11];
+        const int total_len = cur_ctx_len + lc;
+        const int drop = (total_len > window) ? (total_len - window) : 0;
+        const int next_ctx_len = (total_len < window) ? total_len : window;
+        const int next_skip = (next_ctx_len >= window) ? 1 : 0;
+        const int next_eff = next_ctx_len - next_skip;
+        b.qs__op_pos[0] = params[2] + len;
+        b.qs__op_meta[0] = (params[3] + drop + next_skip) % params[4];
+        b.qs__op_meta[1] = next_eff;
+        b.qs__op_meta[2] = params[4];
+        b.qs__op_meta[3] = params[7];
+        b.qs__op_meta[4] = window;
+        const int safe_nxt = (ok != 0) ? nxt : 0;
+        b.qs__op_ids[0] = safe_nxt;
+        for (int i = 1; i < Q; ++i) b.qs__op_ids[i] = params[9];
+        b.qs__op_aid[0] = safe_nxt;
+        b.qs__op_vidx[0] = ((lc < params[10]) ? lc : params[10]) - 1;
+#else
+        (void)b;
+        (void)p;
 #endif
     }
 };

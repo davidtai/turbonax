@@ -19,6 +19,7 @@ pub const attn_merge_bundle = dispatch.attn_merge_bundle;
 pub const edges_probs_bundle = dispatch.edges_probs_bundle;
 pub const scatter_probs_bundle = dispatch.scatter_probs_bundle;
 pub const sampled_select_bundle = dispatch.sampled_select_bundle;
+pub const overlap_verdict_bundle = dispatch.overlap_verdict_bundle;
 
 pub const DynConvSpec = dispatch.DynConvSpec;
 pub const KvNormRopeSpec = dispatch.KvNormRopeSpec;
@@ -28,6 +29,7 @@ pub const AttnMergeSpec = dispatch.AttnMergeSpec;
 pub const EdgesProbsSpec = dispatch.EdgesProbsSpec;
 pub const ScatterProbsSpec = dispatch.ScatterProbsSpec;
 pub const SampledSelectSpec = dispatch.SampledSelectSpec;
+pub const OverlapVerdictSpec = dispatch.OverlapVerdictSpec;
 
 pub const validateDynConv = dispatch.validateDynConv;
 pub const encodeDynConvWithPso = dispatch.encodeDynConvWithPso;
@@ -49,6 +51,8 @@ pub const validateScatterProbs = dispatch.validateScatterProbs;
 pub const encodeScatterProbsWithPso = dispatch.encodeScatterProbsWithPso;
 pub const validateSampledSelect = dispatch.validateSampledSelect;
 pub const encodeSampledSelectWithPso = dispatch.encodeSampledSelectWithPso;
+pub const validateOverlapVerdict = dispatch.validateOverlapVerdict;
+pub const encodeOverlapVerdictWithPso = dispatch.encodeOverlapVerdictWithPso;
 
 test {
     _ = graphs;

@@ -67,16 +67,18 @@ struct Dflash2DynConvV2Core {
         constexpr int GS = InLoader::kGs; // 16
         constexpr int G = H / GS; // 128
 
+        // 2D grid `(8, L, 1)` x TG `(256, 1, 1)` covers `H = 2048 = 8 * 256` exactly with zero sdiv/srem.
         const uint tid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
-        const uint i = uint(QS_BLOCK_IDX_X()) * 256u + tid;
-        const uint total = p.qs__op_l_len * uint(H);
-        if (i >= total) return;
+        const uint c = uint(QS_BLOCK_IDX_X()) * 256u + tid;
+        const uint t = uint(QS_BLOCK_IDX_Y());
+        const size_t i = size_t(t) * size_t(H) + size_t(c);
 
-        const int t = int(i) / H;
-        const int c = int(i) % H;
-        const int lb = int(p.qs__op_lb_len);
-        const int pos = t % lb;
-        const int g = c / GS;
+        const uint lb = p.qs__op_lb_len;
+        uint pos = t;
+        if (t >= lb) {
+            pos = ((lb & (lb - 1u)) == 0u) ? (t & (lb - 1u)) : (t % lb);
+        }
+        const uint g = c >> 4;
 
         const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x);
         const device bfloat* dyn_flat = reinterpret_cast<const device bfloat*>(b.qs__op_dyn_flat);
@@ -90,9 +92,9 @@ struct Dflash2DynConvV2Core {
         }
 #pragma clang loop unroll(full)
         for (int tap = 0; tap < KS; ++tap) {
-            const float v = (pos >= tap) ? float(x[size_t(t - tap) * size_t(H) + size_t(c)]) : 0.0f;
+            const float v = (int(pos) >= tap) ? float(x[size_t(int(t) - tap) * size_t(H) + size_t(c)]) : 0.0f;
             const float bv = float(base[size_t(STAGE * KS + tap) * size_t(H) + size_t(c)]);
-            const float dv = float(dyn_flat[size_t((t * 2 + STAGE) * KS + tap) * size_t(G) + size_t(g)]);
+            const float dv = float(dyn_flat[size_t((int(t) * 2 + STAGE) * KS + tap) * size_t(G) + size_t(g)]);
             acc += bv * v + dv * v;
         }
         y[i] = bfloat(acc);

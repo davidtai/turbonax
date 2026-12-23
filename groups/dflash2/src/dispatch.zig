@@ -31,15 +31,15 @@ pub const Error = error{
     UnvalidatedDispatch,
 } || op_contract.Error || qs.Error;
 
-pub const DynConvParams = extern struct { l_len: u32, lb_len: u32 };
+pub const DynConvParams = extern struct { lb_len: u32 };
 pub const KvNormRopeParams = extern struct { eps_bits: u32, log_theta_bits: u32 };
 pub const QkvNormRopeParams = extern struct { q_len: u32, eps_bits: u32, log_theta_bits: u32 };
-pub const SwigluParams = extern struct { b_len: u32 };
 pub const AttnPartParams = extern struct { q_len: u32, is_causal: u32 };
 pub const AttnMergeParams = extern struct { splits: u32, rows: u32 };
 pub const EdgesProbsParams = extern struct { k_sel: u32, true_mass: u32 };
 pub const ScatterProbsParams = extern struct { k_sel: u32, vocab_size: u32 };
 pub const SampledSelectParams = extern struct { eff: u32, k_sel: u32, top_k: u32, true_mass: u32 };
+pub const OverlapVerdictParams = extern struct { w_len: u32, p_len: u32, q_len: u32 };
 
 pub const AttnSplitPlan = struct {
     kps: u32,
@@ -116,6 +116,11 @@ pub const sampled_select_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_sampled_select_bf16_metal_fn,
     .msl_source = gen.dflash2_sampled_select_bf16_metal_msl,
     .math_mode = gen.dflash2_sampled_select_bf16_metal_math_mode,
+};
+pub const overlap_verdict_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_overlap_verdict_i32_metal_fn,
+    .msl_source = gen.dflash2_overlap_verdict_i32_metal_msl,
+    .math_mode = gen.dflash2_overlap_verdict_i32_metal_math_mode,
 };
 
 fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
@@ -241,8 +246,8 @@ pub fn validateDynConv(spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Ten
 
 pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
     try validateDynConv(spec, x, dyn_flat, base, res_opt, y);
-    const p: DynConvParams = .{ .l_len = spec.l_len, .lb_len = spec.lb_len };
-    const gx: u32 = (spec.l_len * graphs.SUPPORTED_HIDDEN + 255) / 256;
+    const p: DynConvParams = .{ .lb_len = spec.lb_len };
+    const gx: u32 = graphs.SUPPORTED_HIDDEN / 256; // 8 (exact for H=2048)
     if (spec.stage == 0) {
         try checkPso(pso, dyn_conv_s0_bundle, 256);
         const facts: op_contract.Facts(DynConvS0Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .y = y.facts() });
@@ -254,7 +259,7 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
         try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
         try enc.setTensor(y, comptime bufSlot(root, "y"));
         try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
     } else {
         try checkPso(pso, dyn_conv_s1_bundle, 256);
         const res = res_opt.?;
@@ -268,7 +273,7 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
         try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
         try enc.setTensor(y, comptime bufSlot(root, "y"));
         try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
-        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -381,14 +386,17 @@ pub fn encodeSwigluWithPso(enc: *qs.Encoder, pso: qs.Pipeline, b_len: u32, gu: T
     try checkPso(pso, swiglu_bundle, 256);
     const facts: op_contract.Facts(SwigluArg) = .init(.{ .gu = gu.facts(), .act = act.facts() });
     const v = try op_contract.validate(&SWIGLU_CONTRACT, .metal, &facts, {});
-    const p: SwigluParams = .{ .b_len = b_len };
-    const gx: u32 = (b_len * graphs.SUPPORTED_INTER + 255) / 256;
+    const gx: u32 = graphs.SUPPORTED_INTER / 256; // 24 (exact for I=6144)
     const root = graphs.graph_dflash2_swiglu_bf16.single;
+    comptime {
+        @setEvalBranchQuota(200_000);
+        if (fusion.params.deriveRootAbiLayout(root, .metal).hasParamsBinding())
+            @compileError("dflash2_swiglu_bf16 must have zero scalar params");
+    }
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(gu, comptime bufSlot(root, "gu"));
     try enc.setTensor(act, comptime bufSlot(root, "act"));
-    try enc.setValue(SwigluParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(v.ticket(), .{ gx, b_len, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
@@ -411,8 +419,8 @@ const ATTN_MERGE_CONTRACT = makeDummyContract(AttnMergeArg, gen.dflash2_attn_mer
 }));
 
 pub fn validateAttnPart(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, part: Tensor, ml: Tensor) Error!void {
-    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0) return error.InvalidShape;
-    if (spec.splits == 0) return error.InvalidSplits;
+    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0 or !spec.is_causal) return error.InvalidShape;
+    if (spec.splits < 2) return error.InvalidSplits;
     const hq: usize = graphs.SUPPORTED_HQ;
     const hkv: usize = graphs.SUPPORTED_HKV;
     const d: usize = graphs.SUPPORTED_HEAD_DIM;
@@ -453,7 +461,7 @@ pub fn encodeAttnPartWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPartS
 }
 
 pub fn validateAttnPartSp(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, out: Tensor) Error!void {
-    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0) return error.InvalidShape;
+    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0 or !spec.is_causal) return error.InvalidShape;
     if (spec.splits != 1) return error.InvalidSplits;
     const hq: usize = graphs.SUPPORTED_HQ;
     const hkv: usize = graphs.SUPPORTED_HKV;
@@ -492,7 +500,7 @@ pub fn encodeAttnPartSpWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPar
 pub const AttnMergeSpec = struct { splits: u32, rows: u32 };
 
 pub fn validateAttnMerge(spec: AttnMergeSpec, part: Tensor, ml: Tensor, out: Tensor) Error!void {
-    if (spec.splits == 0) return error.InvalidSplits;
+    if (spec.splits < 2) return error.InvalidSplits;
     if (spec.rows == 0) return error.InvalidShape;
     const d: usize = graphs.SUPPORTED_HEAD_DIM;
     const out_bytes = @as(usize, spec.rows) * d * 2;
@@ -625,7 +633,7 @@ pub fn validateSampledSelect(
     try checkBuf(anchor, .int32, b * 4, 4);
     try checkBuf(inv_temps, .float32, b * 4, 4);
     try checkBuf(fmeta, .float32, 4 * 4, 4);
-    try checkBuf(seeds, .uint32, 2 * 4, 4);
+    try checkBuf(seeds, .uint32, b * 2 * 4, 4);
     try checkBuf(picks, .int32, be * 4, 4);
     try checkBuf(out_probs, .float32, bek * 4, 4);
     try checkBuf(chosen_q, .float32, be * 4, 4);
@@ -672,6 +680,85 @@ pub fn encodeSampledSelectWithPso(
     try enc.launchThreadgroups(v.ticket(), .{ 1, spec.batch, 1 }, .{ 256, 1, 1 });
 }
 
+// ── 7. Overlap Greedy Verdict (`msv_q4dflash2_overlap_verdict`, 1,021 served calls) ──
+
+pub const OverlapVerdictSpec = struct { w_len: u32, p_len: u32, q_len: u32 };
+const OverlapVerdictArg = enum { want, tree, params, path, info, pos, meta, ids, aid, vidx };
+const OVERLAP_VERDICT_CONTRACT = makeDummyContract(OverlapVerdictArg, gen.dflash2_overlap_verdict_i32_metal_fn, .init(.{
+    .want = roArg(.int32), .tree = roArg(.int32), .params = roArg(.int32),
+    .path = woArg(.int32), .info = woArg(.int32), .pos = woArg(.int32),
+    .meta = woArg(.int32), .ids = woArg(.int32), .aid = woArg(.int32), .vidx = woArg(.int32),
+}));
+
+pub fn validateOverlapVerdict(
+    spec: OverlapVerdictSpec,
+    want: Tensor, tree: Tensor, params: Tensor,
+    path: Tensor, info: Tensor, pos: Tensor, meta: Tensor, ids: Tensor, aid: Tensor, vidx: Tensor,
+) Error!void {
+    const max_r = graphs.SUPPORTED_OVERLAP_MAX_ROWS;
+    if (spec.w_len == 0 or spec.w_len > max_r or spec.p_len == 0 or spec.p_len > max_r or spec.q_len == 0 or spec.q_len > max_r)
+        return error.InvalidShape;
+    const w_b = @as(usize, spec.w_len) * 4;
+    const p_b = @as(usize, spec.p_len) * 4;
+    const q_b = @as(usize, spec.q_len) * 4;
+    try checkBuf(want, .int32, w_b, 4);
+    try checkBuf(tree, .int32, 3 * w_b, 4);
+    try checkBuf(params, .int32, 12 * 4, 4);
+    try checkBuf(path, .int32, p_b, 4);
+    try checkBuf(info, .int32, 4 * 4, 4);
+    try checkBuf(pos, .int32, 4, 4);
+    try checkBuf(meta, .int32, 5 * 4, 4);
+    try checkBuf(ids, .int32, q_b, 4);
+    try checkBuf(aid, .int32, 4, 4);
+    try checkBuf(vidx, .int32, 4, 4);
+    const ins = [_]Tensor{ want, tree, params };
+    const outs = [_]struct { t: Tensor, bytes: usize }{
+        .{ .t = path, .bytes = p_b },
+        .{ .t = info, .bytes = 16 },
+        .{ .t = pos, .bytes = 4 },
+        .{ .t = meta, .bytes = 20 },
+        .{ .t = ids, .bytes = q_b },
+        .{ .t = aid, .bytes = 4 },
+        .{ .t = vidx, .bytes = 4 },
+    };
+    for (outs, 0..) |o, oi| {
+        try checkNoAlias(o.t, o.bytes, &ins);
+        for (outs, 0..) |o2, o2i| {
+            if (oi != o2i) try checkNoAlias(o.t, o.bytes, &.{o2.t});
+        }
+    }
+}
+
+pub fn encodeOverlapVerdictWithPso(
+    enc: *qs.Encoder, pso: qs.Pipeline, spec: OverlapVerdictSpec,
+    want: Tensor, tree: Tensor, params: Tensor,
+    path: Tensor, info: Tensor, pos: Tensor, meta: Tensor, ids: Tensor, aid: Tensor, vidx: Tensor,
+) Error!void {
+    try validateOverlapVerdict(spec, want, tree, params, path, info, pos, meta, ids, aid, vidx);
+    try checkPso(pso, overlap_verdict_bundle, 32);
+    const facts: op_contract.Facts(OverlapVerdictArg) = .init(.{
+        .want = want.facts(), .tree = tree.facts(), .params = params.facts(),
+        .path = path.facts(), .info = info.facts(), .pos = pos.facts(),
+        .meta = meta.facts(), .ids = ids.facts(), .aid = aid.facts(), .vidx = vidx.facts(),
+    });
+    const v = try op_contract.validate(&OVERLAP_VERDICT_CONTRACT, .metal, &facts, {});
+    const p: OverlapVerdictParams = .{ .w_len = spec.w_len, .p_len = spec.p_len, .q_len = spec.q_len };
+    const root = graphs.graph_dflash2_overlap_verdict_i32.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(want, comptime bufSlot(root, "want"));
+    try enc.setTensorReadOnly(tree, comptime bufSlot(root, "tree"));
+    try enc.setTensorReadOnly(params, comptime bufSlot(root, "params"));
+    try enc.setTensor(path, comptime bufSlot(root, "path"));
+    try enc.setTensor(info, comptime bufSlot(root, "info"));
+    try enc.setTensor(pos, comptime bufSlot(root, "pos"));
+    try enc.setTensor(meta, comptime bufSlot(root, "meta"));
+    try enc.setTensor(ids, comptime bufSlot(root, "ids"));
+    try enc.setTensor(aid, comptime bufSlot(root, "aid"));
+    try enc.setTensor(vidx, comptime bufSlot(root, "vidx"));
+    try enc.setValue(OverlapVerdictParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
+}
+
 // ── Host Unit Tests ──
 
 fn dummyTensor(buf_id: usize, byte_offset: usize, elems: usize, dtype: qs.DType) Tensor {
@@ -709,24 +796,58 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     const meta = dummyTensor(15, 0, 5, .int32);
     const part = dummyTensor(16, 0, 2 * 128 * 128, .float32);
     const ml = dummyTensor(17, 0, 2 * 128 * 2, .float32);
-    try validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
-    try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 9, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
-    try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 0, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
-    try std.testing.expectError(error.UnalignedBuffer, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, dummyTensor(13, 4, 2 * 64 * 128, .bfloat16), v_ctx, meta, part, ml));
+    try validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
+    try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 9, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 0, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.InvalidSplits, validateAttnMerge(.{ .splits = 1, .rows = 128 }, part, ml, y));
+    try std.testing.expectError(error.InvalidShape, validateAttnPartSp(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, y));
+    try std.testing.expectError(error.UnalignedBuffer, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, dummyTensor(13, 4, 2 * 64 * 128, .bfloat16), v_ctx, meta, part, ml));
 
-    const cands = dummyTensor(20, 0, 7 * 16, .int32);
-    const unary = dummyTensor(21, 0, 7 * 16, .float32);
-    const hp = dummyTensor(22, 0, 7 * 256, .bfloat16);
+    const cands = dummyTensor(20, 0, 2 * 7 * 16, .int32);
+    const unary = dummyTensor(21, 0, 2 * 7 * 16, .float32);
+    const hp = dummyTensor(22, 0, 2 * 7 * 256, .bfloat16);
     const cb = dummyTensor(23, 0, 128 * 256, .bfloat16);
-    const anc = dummyTensor(24, 0, 1, .int32);
+    const anc = dummyTensor(24, 0, 2, .int32);
     const probs = dummyTensor(25, 0, 7 * 16 * 16, .float32);
     try validateEdgesProbs(.{ .r = 7, .k_sel = 16, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs);
     try std.testing.expectError(error.InvalidSelectorTopK, validateEdgesProbs(.{ .r = 7, .k_sel = 65, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs));
     try std.testing.expectError(error.InvalidSelectorTopK, validateScatterProbs(.{ .rows = 7, .k_sel = 0, .vocab_size = 128 }, cands, unary, probs));
+    // Sampled select requires per-row seeds (`batch * 2` u32)
+    try validateSampledSelect(
+        .{ .batch = 2, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 128, .true_mass = false },
+        cands, unary, hp, cb, cb, anc,
+        dummyTensor(26, 0, 2, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 4, .uint32),
+        dummyTensor(29, 0, 2 * 7, .int32), dummyTensor(30, 0, 2 * 7 * 16, .float32), dummyTensor(31, 0, 2 * 7, .float32),
+    );
+    try std.testing.expectError(error.BufferTooSmall, validateSampledSelect(
+        .{ .batch = 2, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 128, .true_mass = false },
+        cands, unary, hp, cb, cb, anc,
+        dummyTensor(26, 0, 2, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 2, .uint32),
+        dummyTensor(29, 0, 2 * 7, .int32), dummyTensor(30, 0, 2 * 7 * 16, .float32), dummyTensor(31, 0, 2 * 7, .float32),
+    ));
     try std.testing.expectError(error.InvalidSelectorTopK, validateSampledSelect(
         .{ .batch = 17, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 128, .true_mass = false },
         cands, unary, hp, cb, cb, anc,
-        dummyTensor(26, 0, 17, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 2, .uint32),
+        dummyTensor(26, 0, 17, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 34, .uint32),
         dummyTensor(29, 0, 17 * 7, .int32), dummyTensor(30, 0, 17 * 7 * 16, .float32), dummyTensor(31, 0, 17 * 7, .float32),
     ));
+
+    // Overlap verdict domain & aliasing checks
+    const ov_want = dummyTensor(40, 0, 8, .int32);
+    const ov_tree = dummyTensor(41, 0, 24, .int32);
+    const ov_prm = dummyTensor(42, 0, 12, .int32);
+    const ov_path = dummyTensor(43, 0, 8, .int32);
+    const ov_info = dummyTensor(44, 0, 4, .int32);
+    const ov_pos = dummyTensor(45, 0, 1, .int32);
+    const ov_meta = dummyTensor(46, 0, 5, .int32);
+    const ov_ids = dummyTensor(47, 0, 8, .int32);
+    const ov_aid = dummyTensor(48, 0, 1, .int32);
+    const ov_vidx = dummyTensor(49, 0, 1, .int32);
+    try validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx);
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(.{ .w_len = 0, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(.{ .w_len = 33, .p_len = 8, .q_len = 8 }, dummyTensor(40, 0, 33, .int32), dummyTensor(41, 0, 99, .int32), ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_want, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_aid, ov_meta, ov_ids, ov_aid, ov_vidx));
 }

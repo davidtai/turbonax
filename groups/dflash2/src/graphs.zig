@@ -31,11 +31,12 @@ pub const SUPPORTED_SELECTOR_RANK: u32 = 256;
 pub const SUPPORTED_SELECTOR_MAX_K: u32 = 64;
 pub const SUPPORTED_ATTN_MAX_Q_LEN: u32 = 8;
 pub const SUPPORTED_SAMPLED_MAX_BATCH: u32 = 16;
+pub const SUPPORTED_OVERLAP_MAX_ROWS: u32 = 32;
 pub const SUPPORTED_WINDOW: u32 = 2048;
 
 pub const ATTN_PART_SMEM_BYTES: u32 = 10496;
 pub const EDGES_PROBS_SMEM_BYTES: u32 = 256;
-pub const SCATTER_PROBS_SMEM_BYTES: u32 = 512;
+pub const SCATTER_PROBS_SMEM_BYTES: u32 = 528;
 pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 2064;
 
 pub const GraphEntry = struct {
@@ -269,7 +270,7 @@ pub const graph_dflash2_dyn_conv_v2_s0_bf16 = makeSimpleMapGraph(
     "Dflash2DynConvV2Core",
     &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16) },
     &.{woBuf("y", VT_BF16)},
-    &.{ scalarU32("l_len"), scalarU32("lb_len") },
+    &.{scalarU32("lb_len")},
     0,
     SUPPORTED_HIDDEN,
     SUPPORTED_HIDDEN,
@@ -285,7 +286,7 @@ pub const graph_dflash2_dyn_conv_v2_s1_bf16 = makeSimpleMapGraph(
     "Dflash2DynConvV2Core",
     &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16), roBuf("res", VT_BF16) },
     &.{woBuf("y", VT_BF16)},
-    &.{ scalarU32("l_len"), scalarU32("lb_len") },
+    &.{scalarU32("lb_len")},
     0,
     SUPPORTED_HIDDEN,
     SUPPORTED_HIDDEN,
@@ -336,7 +337,7 @@ pub const graph_dflash2_swiglu_bf16 = makeSimpleMapGraph(
     "Dflash2SwigluCore",
     &.{roBuf("gu", VT_BF16)},
     &.{woBuf("act", VT_BF16)},
-    &.{scalarU32("b_len")},
+    &.{},
     0,
     SUPPORTED_INTER,
     2 * SUPPORTED_INTER,
@@ -452,6 +453,22 @@ pub const graph_dflash2_sampled_select_bf16 = makeSimpleMapGraph(
     VT_F32,
 );
 
+pub const graph_dflash2_overlap_verdict_i32 = makeSimpleMapGraph(
+    "dflash2_overlap_verdict_i32",
+    "dflash2/dflash2_selector_core.qkh.hpp",
+    "Dflash2OverlapVerdictLoader",
+    "Dflash2OverlapVerdictStore",
+    "Dflash2OverlapVerdictCore",
+    &.{ roBuf("want", VT_I32), roBuf("tree", VT_I32), roBuf("params", VT_I32) },
+    &.{ woBuf("path", VT_I32), woBuf("info", VT_I32), woBuf("pos", VT_I32), woBuf("meta", VT_I32), woBuf("ids", VT_I32), woBuf("aid", VT_I32), woBuf("vidx", VT_I32) },
+    &.{ scalarU32("w_len"), scalarU32("p_len"), scalarU32("q_len") },
+    0,
+    SUPPORTED_OVERLAP_MAX_ROWS,
+    SUPPORTED_OVERLAP_MAX_ROWS,
+    VT_I32,
+    VT_I32,
+);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s0_bf16 },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_bf16 },
@@ -464,6 +481,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_edges_probs_bf16 },
     .{ .graph = graph_dflash2_scatter_probs_f32 },
     .{ .graph = graph_dflash2_sampled_select_bf16 },
+    .{ .graph = graph_dflash2_overlap_verdict_i32 },
 };
 
 comptime {
