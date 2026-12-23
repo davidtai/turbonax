@@ -4,8 +4,9 @@
 //!
 //! Single-owner domain bounds live in `graphs.zig` and are re-exported here:
 //!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..12`)
-//!   - `MIN_GEMV_N .. MAX_GEMV_N` (`1..1_048_576`, covers `lm_head` `N=248320`)
-//!   - `MIN_GEMV_K .. MAX_GEMV_K` (`256..65536`, multiples of `ALIGN_GEMV_K = 256`)
+//!   - Small/medium-N BF16: `MIN_GEMV_N .. MAX_SERVED_NSG4_N` (`1..65535`), `K in 256..4096` (`% 256 == 0`)
+//!   - Large-N LM-head (`LM_HEAD_SHAPES`, `N=248320, K=2048`): exact 13 served `(M, y_dtype)` pairs
+//!     (`(M=1, bf16)` + `(M=1..12, f32)`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -38,6 +39,17 @@ pub fn isServedLmHeadShape(n: u32, k: u32) bool {
         if (sh.n == n and sh.k == k) return true;
     }
     return false;
+}
+
+/// Returns true iff `(m, n, k, y_dtype)` matches one of the 13 served large-N `lm_head` rows:
+/// `(M=1, bfloat16)` (`L219`) or `(M=1..12, float32)` (`L299, L246, L247, L176, L284..L290, L207`).
+pub fn isServedLmHeadPair(m: u32, n: u32, k: u32, y_dtype: op_contract.DType) bool {
+    if (!isServedLmHeadShape(n, k)) return false;
+    return switch (y_dtype) {
+        .bfloat16 => m == 1,
+        .float32 => m >= MIN_GEMV_M and m <= MAX_COMPILED_BM,
+        else => false,
+    };
 }
 
 pub const PsoMetrics = struct {
@@ -112,10 +124,20 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
 
     if (m < MIN_GEMV_M or m > MAX_COMPILED_BM) return error.InvalidShape;
     if (yf.dtype == .float32 or n >= LARGE_N_FAST1_THRESHOLD) {
-        if (!isServedLmHeadShape(n, k)) return error.InvalidShape;
+        if (!isServedLmHeadPair(m, n, k, yf.dtype)) return error.InvalidShape;
     } else {
         if (n < MIN_GEMV_N or n > MAX_SERVED_NSG4_N) return error.InvalidShape;
         if (k < MIN_GEMV_K or k > MAX_GEMV_K or (k % ALIGN_GEMV_K) != 0) return error.InvalidShape;
+    }
+
+    // 16-byte `uint4` loads on `x_in` and `w_q`, 4-byte `float` on `w_s`, element width on `y_out`.
+    const y_align: usize = if (yf.dtype == .float32) 4 else 2;
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(sf, 4) or
+        !op_contract.isByteOffsetAligned(yf, y_align))
+    {
+        return error.InvalidShape;
     }
 
     const nb = k / ALIGN_GEMV_K;
@@ -134,7 +156,7 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
-const TOTAL_GEMV_KERNELS: usize = MAX_COMPILED_BM + FAST1_MAX_BM + FAST1_MAX_BM + (MAX_COMPILED_BM - FAST1_MAX_BM);
+const TOTAL_GEMV_KERNELS: usize = MAX_COMPILED_BM + 1 + FAST1_MAX_BM + (MAX_COMPILED_BM - FAST1_MAX_BM);
 
 const GEMV_METAL_KERNELS: [TOTAL_GEMV_KERNELS][:0]const u8 = blk: {
     var fns: [TOTAL_GEMV_KERNELS][:0]const u8 = undefined;
@@ -168,16 +190,7 @@ const GEMV_NSG4_BF16_BUNDLES: [MAX_COMPILED_BM]qs.KernelBundle = blk: {
     break :blk bundles;
 };
 
-const GEMV_FAST1_BF16_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
-    var bundles: [FAST1_MAX_BM]qs.KernelBundle = undefined;
-    for (graphs.GRAPHS) |entry| {
-        const tile = entry.gemv_tile orelse continue;
-        if (tile.rpt == 2 and !tile.out_f32) {
-            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
-        }
-    }
-    break :blk bundles;
-};
+const GEMV_FAST1_M1_BF16_BUNDLE: qs.KernelBundle = makeBundle("nax_int8_gemv_i8_b256f_fast1_m1_bf16");
 
 const GEMV_FAST1_F32_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
     var bundles: [FAST1_MAX_BM]qs.KernelBundle = undefined;
@@ -229,8 +242,9 @@ fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
         }
         return .{ .bundle = GEMV_NSG4_F32_BUNDLES[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN };
     }
-    if (n >= LARGE_N_FAST1_THRESHOLD and bm <= FAST1_MAX_BM) {
-        return .{ .bundle = GEMV_FAST1_BF16_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN };
+    if (n >= LARGE_N_FAST1_THRESHOLD) {
+        std.debug.assert(bm == 1);
+        return .{ .bundle = GEMV_FAST1_M1_BF16_BUNDLE, .bn = GEMV_FAST1_BN };
     }
     return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
 }
@@ -336,23 +350,65 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             }
         }
     }
-    // (b) served LM-head shapes (`LM_HEAD_SHAPES`) across all BM=1..12 and both bf16/f32 outputs
+    // (b) exact 13 served LM-head pairs: (M=1, bf16) and (M=1..12, f32); unserved (M=2..12, bf16) MUST fail closed
     for (LM_HEAD_SHAPES) |sh| {
-        for ([_]op_contract.DType{ .bfloat16, .float32 }) |y_dt| {
-            for ([_]usize{ MIN_GEMV_M, FAST1_MAX_BM, FAST1_MAX_BM + 1, MAX_COMPILED_BM }) |m| {
-                const facts: op_contract.Facts(GemvArg) = .init(.{
-                    .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
-                    .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
-                    .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
-                    .y_out = makeFakeFacts(&.{ m, sh.n }, y_dt, 4),
-                });
-                const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
-                try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m);
-                try std.testing.expectEqual(sh.n, v.dims.n);
-                try std.testing.expectEqual(sh.k, v.dims.k);
-                try std.testing.expectEqual(y_dt, v.dims.y_dtype);
-            }
+        {
+            const facts: op_contract.Facts(GemvArg) = .init(.{
+                .x_in = makeFakeFacts(&.{ 1, sh.k }, .bfloat16, 1),
+                .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
+                .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
+                .y_out = makeFakeFacts(&.{ 1, sh.n }, .bfloat16, 4),
+            });
+            const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
+            try std.testing.expectEqual(@as(u32, 1), v.dims.m);
+            try std.testing.expectEqual(op_contract.DType.bfloat16, v.dims.y_dtype);
         }
+        for (2..MAX_COMPILED_BM + 1) |m| {
+            const bad_bf16: op_contract.Facts(GemvArg) = .init(.{
+                .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
+                .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
+                .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
+                .y_out = makeFakeFacts(&.{ m, sh.n }, .bfloat16, 4),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &bad_bf16, {}));
+        }
+        for (MIN_GEMV_M..MAX_COMPILED_BM + 1) |m| {
+            const facts: op_contract.Facts(GemvArg) = .init(.{
+                .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
+                .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
+                .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
+                .y_out = makeFakeFacts(&.{ m, sh.n }, .float32, 4),
+            });
+            const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
+            try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m);
+            try std.testing.expectEqual(sh.n, v.dims.n);
+            try std.testing.expectEqual(sh.k, v.dims.k);
+            try std.testing.expectEqual(op_contract.DType.float32, v.dims.y_dtype);
+        }
+    }
+
+    // Fail-closed: misaligned 16-byte `x_in` / `w_q` byte_offset MUST be refused.
+    {
+        var bad_x = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1);
+        bad_x.byte_offset = 2;
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = bad_x,
+            .w_q = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2),
+            .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
+    }
+    {
+        var bad_w = makeFakeFacts(&.{ 2048, 2048 }, .int8, 2);
+        bad_w.byte_offset = 4;
+        const facts: op_contract.Facts(GemvArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 1),
+            .w_q = bad_w,
+            .w_s = makeFakeFacts(&.{ 8, 2048 }, .float32, 3),
+            .y_out = makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
     // Kernel selection sanity (fast1 BN=16 for large-N M<=6 bf16 & all M<=6 f32; nsg4 BN=8 for M>=7 or small-N bf16).

@@ -88,6 +88,14 @@ fn validateDenseFoldDims(
     if (wsf.shape[0] != @as(i32, @intCast(nb)) or wsf.shape[1] != wf.shape[0]) return error.InvalidShape;
     if (yf.shape[0] != xf.shape[0] or yf.shape[1] != wf.shape[0]) return error.InvalidShape;
 
+    // Element alignment for `xs`/`ws` (4-byte f32) and `y` (2-byte bf16).
+    if (!op_contract.isByteOffsetAligned(xsf, 4) or
+        !op_contract.isByteOffsetAligned(wsf, 4) or
+        !op_contract.isByteOffsetAligned(yf, 2))
+    {
+        return error.InvalidShape;
+    }
+
     const x_elems = try op_contract.checkedMulU64(m, k);
     const w_elems = try op_contract.checkedMulU64(n, k);
     const xs_elems = try op_contract.checkedMulU64(nb, m);
@@ -133,6 +141,7 @@ pub const DENSE_FOLD_CONTRACT: op_contract.OpContract(DenseFoldArg, common.Route
 };
 
 pub fn resolveAutoSchedule(m: u32, n: u32, k: u32) DenseFoldSchedule {
+    if (k == 1024) return if (m >= 2048) .m2_64x128_sg8_s3_2d else .m2_64x128_sg8_s0;
     if (m >= 2048) {
         if (n == 12288 and k == 2048) return .m2_64x128_sg8_s4_2d;
         if ((n == 2048 and k == 4096) or (n == 2048 and k == 512) or (n == 9856 and k == 2048)) {
@@ -140,7 +149,7 @@ pub fn resolveAutoSchedule(m: u32, n: u32, k: u32) DenseFoldSchedule {
         }
         return .m2_128x64_sg8_s3;
     }
-    if ((n == 10240 and k == 2048) or (n == 10240 and k == 1024) or (n == 1664 and k == 2048)) {
+    if ((n == 10240 and k == 2048) or (n == 1664 and k == 2048) or (n == 2048 and k == 2048)) {
         return .m2_64x128_sg8_s0;
     }
     return .m2_128x64_sg8_s3;

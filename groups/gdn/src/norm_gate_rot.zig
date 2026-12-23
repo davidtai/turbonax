@@ -117,6 +117,15 @@ fn validateNormGateRotDims(
     if (nf.shape[0] != SUPPORTED_DV) return error.InvalidShape;
     if (xf.shape[0] != m_i or xf.shape[1] != SUPPORTED_ROW_DIM) return error.InvalidShape;
 
+    // 8-byte alignment for `vec<bfloat, 4>` vector loads & stores.
+    if (!op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(zf, 8) or
+        !op_contract.isByteOffsetAligned(nf, 8) or
+        !op_contract.isByteOffsetAligned(xf, 8))
+    {
+        return error.InvalidShape;
+    }
+
     return .{
         .dims = .{
             .m_rows = m,
@@ -251,6 +260,17 @@ test "gdn/norm_gate_rot: comptime ABI slots and fail-closed contract" {
         .x_rot = common.makeFakeFacts(&.{ MIN_M, SUPPORTED_ROW_DIM }, .bfloat16, 4),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_ROT_CONTRACT, .metal, &bad_z, .{ .z_off = 0 }));
+
+    // Misaligned 8-byte vector operand refusal.
+    var bad_align_y = common.makeFakeFacts(&.{ MIN_M, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 1);
+    bad_align_y.byte_offset = 2;
+    const bad_align: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = bad_align_y,
+        .z_buf = common.makeFakeFacts(&.{ MIN_M, SUPPORTED_ROW_DIM }, .bfloat16, 2),
+        .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 3),
+        .x_rot = common.makeFakeFacts(&.{ MIN_M, SUPPORTED_ROW_DIM }, .bfloat16, 4),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_ROT_CONTRACT, .metal, &bad_align, .{}));
 
     // Aliasing output with input refusal.
     const bad_alias: op_contract.Facts(NormGateRotArg) = .init(.{

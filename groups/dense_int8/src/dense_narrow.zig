@@ -82,6 +82,15 @@ fn validateDenseNarrowDims(
     if (wsf.shape[0] != @as(i32, @intCast(nb)) or wsf.shape[1] != wqf.shape[0]) return error.InvalidShape;
     if (yf.shape[0] != xqf.shape[0] or yf.shape[1] != wqf.shape[0]) return error.InvalidShape;
 
+    // 4-byte `uint` vector loads on `xq`, 4-byte `float` on `xs`/`ws`, 2-byte `bfloat` on `y`.
+    if (!op_contract.isByteOffsetAligned(xqf, 4) or
+        !op_contract.isByteOffsetAligned(xsf, 4) or
+        !op_contract.isByteOffsetAligned(wsf, 4) or
+        !op_contract.isByteOffsetAligned(yf, 2))
+    {
+        return error.InvalidShape;
+    }
+
     const x_elems = try op_contract.checkedMulU64(m, k);
     const w_elems = try op_contract.checkedMulU64(n, k);
     const xs_elems = try op_contract.checkedMulU64(nb, m);
@@ -266,6 +275,13 @@ test "dense_int8/narrow: contract validates row-major & block-major xs and refus
         .y = common.makeFakeFacts(&.{ MIN_M, sh0.n + BN }, .bfloat16, 5),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NARROW_CONTRACT, .metal, &unserved_n, false));
+
+    // Refuse misaligned 4-byte `xq` view
+    var bad_align = ok_row;
+    var bad_xq = common.makeFakeFacts(&.{ 32, 2048 }, .int8, 1);
+    bad_xq.byte_offset = 1;
+    bad_align.set(.xq, bad_xq);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NARROW_CONTRACT, .metal, &bad_align, false));
 
     // Refuse alias
     var alias = ok_row;

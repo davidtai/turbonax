@@ -153,8 +153,6 @@ pub const Decode1DispDims = struct {
     z_off: u32,
     z_stride: u32,
     eps_bits: u32,
-    state_f32: bool,
-    a_log_f32: bool,
 };
 
 fn extract2dOr3d(f: op_contract.ArgFacts) op_contract.Error!struct { rows: i32, cols: i32 } {
@@ -213,12 +211,26 @@ fn validateDecode1DispDims(
 
     if (si.shape[1] != SUPPORTED_HV or si.shape[2] != SUPPORTED_DV or si.shape[3] != SUPPORTED_DK) return error.InvalidShape;
     if (so.shape[0] != si.shape[0] or so.shape[1] != SUPPORTED_HV or so.shape[2] != SUPPORTED_DV or so.shape[3] != SUPPORTED_DK) return error.InvalidShape;
-    if (si.dtype != so.dtype) return error.InvalidDType;
 
-    const state_f32 = si.dtype == .float32;
-    const a_log_f32 = al.dtype == .float32;
-    // Supported graphs: (bf16, bf16), (bf16, f32), (f32, f32).
-    if (state_f32 and !a_log_f32) return error.InvalidDType;
+    // Alignment for 8-byte `vec<bfloat, 4>` vector loads/stores and 2-byte `bfloat` scalar accesses.
+    if (!op_contract.isByteOffsetAligned(qkv, 8) or
+        !op_contract.isByteOffsetAligned(cs, 8) or
+        !op_contract.isByteOffsetAligned(si, 8) or
+        !op_contract.isByteOffsetAligned(cw, 8) or
+        !op_contract.isByteOffsetAligned(zb, 8) or
+        !op_contract.isByteOffsetAligned(nw, 8) or
+        !op_contract.isByteOffsetAligned(xr, 8) or
+        !op_contract.isByteOffsetAligned(co, 8) or
+        !op_contract.isByteOffsetAligned(so, 8) or
+        !op_contract.isByteOffsetAligned(ai, 2) or
+        !op_contract.isByteOffsetAligned(bi, 2) or
+        !op_contract.isByteOffsetAligned(al, 2) or
+        !op_contract.isByteOffsetAligned(dtb, 2) or
+        !op_contract.isByteOffsetAligned(qsc, 2) or
+        !op_contract.isByteOffsetAligned(ksc, 2))
+    {
+        return error.InvalidShape;
+    }
 
     if (cw.shape[0] != SUPPORTED_CONV_DIM or cw.shape[1] != SUPPORTED_CONV_TAPS) return error.InvalidShape;
     if (al.shape[0] != SUPPORTED_HV or dtb.shape[0] != SUPPORTED_HV) return error.InvalidShape;
@@ -240,8 +252,6 @@ fn validateDecode1DispDims(
             .z_off = cfg.z_off,
             .z_stride = z_stride,
             .eps_bits = @bitCast(cfg.eps),
-            .state_f32 = state_f32,
-            .a_log_f32 = a_log_f32,
         },
         .elems = .init(.{
             .qkv = try op_contract.checkedMulU64(tl, qs_stride),
@@ -290,20 +300,19 @@ fn woArg(comptime rank: op_contract.Rank, comptime dts: op_contract.DTypeSet) op
 }
 
 const DT_BF16: op_contract.DTypeSet = op_contract.DTypeSet.only(.bfloat16);
-const DT_BF16_OR_F32: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
-/// Fail-closed contract for `gdn_decode_1disp_strided_{bf16,bf16_f32_alog,f32}`.
-/// Domain bounds: `MIN_T <= T <= MAX_T`, `B <= MAX_BATCH`, `QS >= SUPPORTED_CONV_DIM` (`% QS_ALIGN == 0`),
-/// `z_off % Z_ALIGN == 0`, `z_stride % Z_ALIGN == 0`.
+/// Fail-closed contract for served `gdn_decode_1disp_strided_bf16` (bf16 state, bf16 A_log).
+/// Domain bounds: `MIN_T <= T <= MAX_T`, `B <= MAX_BATCH`, `QS` in `SERVED_QS_STRIDES`,
+/// `(ab_stride, a_off, b_off)` in `SERVED_AB_LAYOUTS`, `(z_stride, z_off)` in `SERVED_Z_LAYOUTS`.
 pub const DECODE_1DISP_CONTRACT: op_contract.OpContract(Decode1DispArg, common.Route, Decode1DispConfig, Decode1DispDims) = .{
     .args = .init(.{
         .qkv = roArg(op_contract.Rank.range(2, 3), DT_BF16),
         .a_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
         .b_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
         .conv_state = roArg(op_contract.Rank.range(2, 3), DT_BF16),
-        .state_in = roArg(op_contract.Rank.exact(4), DT_BF16_OR_F32),
+        .state_in = roArg(op_contract.Rank.exact(4), DT_BF16),
         .conv_w = roArg(op_contract.Rank.exact(2), DT_BF16),
-        .a_log = roArg(op_contract.Rank.exact(1), DT_BF16_OR_F32),
+        .a_log = roArg(op_contract.Rank.exact(1), DT_BF16),
         .dt_bias = roArg(op_contract.Rank.exact(1), DT_BF16),
         .q_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
         .k_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
@@ -311,13 +320,11 @@ pub const DECODE_1DISP_CONTRACT: op_contract.OpContract(Decode1DispArg, common.R
         .norm_w = roArg(op_contract.Rank.exact(1), DT_BF16),
         .x_rot = woArg(op_contract.Rank.exact(2), DT_BF16),
         .conv_out = woArg(op_contract.Rank.range(2, 3), DT_BF16),
-        .state_out = woArg(op_contract.Rank.exact(4), DT_BF16_OR_F32),
+        .state_out = woArg(op_contract.Rank.exact(4), DT_BF16),
     }),
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.gdn_decode_1disp_strided_bf16_metal_fn,
-            fusion_gen.gdn_decode_1disp_strided_bf16_f32_alog_metal_fn,
-            fusion_gen.gdn_decode_1disp_strided_f32_metal_fn,
         },
     }),
     .dims = validateDecode1DispDims,
@@ -353,15 +360,7 @@ pub fn encodeDecode1DispStrided(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const bundle: qs.KernelBundle = if (v.dims.state_f32) .{
-        .fn_name_z = fusion_gen.gdn_decode_1disp_strided_f32_metal_fn,
-        .msl_source = fusion_gen.gdn_decode_1disp_strided_f32_metal_msl,
-        .math_mode = fusion_gen.gdn_decode_1disp_strided_f32_metal_math_mode,
-    } else if (v.dims.a_log_f32) .{
-        .fn_name_z = fusion_gen.gdn_decode_1disp_strided_bf16_f32_alog_metal_fn,
-        .msl_source = fusion_gen.gdn_decode_1disp_strided_bf16_f32_alog_metal_msl,
-        .math_mode = fusion_gen.gdn_decode_1disp_strided_bf16_f32_alog_metal_math_mode,
-    } else .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.gdn_decode_1disp_strided_bf16_metal_fn,
         .msl_source = fusion_gen.gdn_decode_1disp_strided_bf16_metal_msl,
         .math_mode = fusion_gen.gdn_decode_1disp_strided_bf16_metal_math_mode,
@@ -411,17 +410,13 @@ pub fn encodeDecode1DispStrided(
 }
 
 test "gdn/decode_1disp: comptime ABI slots and fail-closed contract" {
-    const r0 = graphs.graph_gdn_decode_1disp_strided_bf16.single;
-    const r1 = graphs.graph_gdn_decode_1disp_strided_bf16_f32_alog.single;
-    const r2 = graphs.graph_gdn_decode_1disp_strided_f32.single;
-    inline for (.{ r0, r1, r2 }) |root| {
-        try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
-        try std.testing.expectEqual(@as(u32, 11), comptime common.bufSlot(root, "norm_w"));
-        try std.testing.expectEqual(@as(u32, 12), comptime common.bufSlot(root, "x_rot"));
-        try std.testing.expectEqual(@as(u32, 13), comptime common.bufSlot(root, "conv_out"));
-        try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(root, "state_out"));
-        try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(root));
-    }
+    const root = graphs.graph_gdn_decode_1disp_strided_bf16.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
+    try std.testing.expectEqual(@as(u32, 11), comptime common.bufSlot(root, "norm_w"));
+    try std.testing.expectEqual(@as(u32, 12), comptime common.bufSlot(root, "x_rot"));
+    try std.testing.expectEqual(@as(u32, 13), comptime common.bufSlot(root, "conv_out"));
+    try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(root, "state_out"));
+    try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(root));
 
     const mk = struct {
         fn facts(t: usize, st_dt: qs.op_contract.DType, alog_dt: qs.op_contract.DType) op_contract.Facts(Decode1DispArg) {
@@ -445,14 +440,22 @@ test "gdn/decode_1disp: comptime ABI slots and fail-closed contract" {
         }
     }.facts;
 
-    // Exact MIN_T and MAX_T boundaries across all 3 dtype variants.
+    // Exact MIN_T and MAX_T boundaries for the served (bf16 state, bf16 A_log) pair.
     const cfg_joined: Decode1DispConfig = .{ .z_off = graphs.SUPPORTED_Z_OFF };
     const v_min = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MIN_T, .bfloat16, .bfloat16), cfg_joined);
     try std.testing.expectEqual(MIN_T, v_min.dims.tl);
-    const v_max = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MAX_T, .bfloat16, .float32), cfg_joined);
+    const v_max = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MAX_T, .bfloat16, .bfloat16), cfg_joined);
     try std.testing.expectEqual(MAX_T, v_max.dims.tl);
-    const v_f32 = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MAX_T, .float32, .float32), cfg_joined);
-    try std.testing.expect(v_f32.dims.state_f32 and v_f32.dims.a_log_f32);
+
+    // Unserved F32 state / F32 A_log combinations MUST fail closed (v1 refuses mismatched A_log).
+    try std.testing.expectError(
+        error.InvalidDType,
+        op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MIN_T, .bfloat16, .float32), cfg_joined),
+    );
+    try std.testing.expectError(
+        error.InvalidDType,
+        op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MIN_T, .float32, .float32), cfg_joined),
+    );
 
     // One-past-MAX_T refusal.
     try std.testing.expectError(
@@ -468,11 +471,12 @@ test "gdn/decode_1disp: comptime ABI slots and fail-closed contract" {
     // Non-served z_off refusal.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MIN_T, .bfloat16, .bfloat16), .{ .z_off = 0 }));
 
-    // Unsupported (f32 state, bf16 a_log) fails closed.
-    try std.testing.expectError(
-        error.InvalidDType,
-        op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(MIN_T, .float32, .bfloat16), cfg_joined),
-    );
+    // Misaligned 8-byte vector operand refusal.
+    var bad_align = mk(MIN_T, .bfloat16, .bfloat16);
+    var qkv_unaligned = common.makeFakeFacts(&.{ 1, MIN_T, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1);
+    qkv_unaligned.byte_offset = 2;
+    bad_align.set(.qkv, qkv_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &bad_align, cfg_joined));
 
     // Aliasing output with state_in fails closed.
     var bad_alias = mk(MIN_T, .bfloat16, .bfloat16);

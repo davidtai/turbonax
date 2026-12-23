@@ -11,7 +11,6 @@
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
-const nax_bf16_graphs = @import("nax_bf16_graphs");
 const qsa_graphs = @import("qsa_graphs");
 const gdn_graphs = @import("gdn_graphs");
 const hc_graphs = @import("hc_graphs");
@@ -425,9 +424,6 @@ pub fn main(init: std.process.Init) !void {
     );
 
     inline for (nax_int8_graphs.GRAPHS) |entry| {
-        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
-    }
-    inline for (nax_bf16_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (qsa_graphs.GRAPHS) |entry| {

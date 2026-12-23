@@ -2608,7 +2608,8 @@ pub const graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17 =
     makeRouteParGraph("nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17", &node_route_par_pass2_loader, 1152);
 
 const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
-const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_MAX_BM + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 6 + 6 + 6 = 30
+const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
+const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
 
 pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = blk: {
     var entries: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = undefined;
@@ -2624,17 +2625,13 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 20]GraphEntry = blk: {
         };
         idx += 1;
     }
-    // 1..6: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`)
-    for (0..FAST1_MAX_BM) |i| {
-        const bm: u32 = @intCast(i + 1);
-        const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_fast1_m{d}_bf16", .{bm});
-        entries[idx] = .{
-            .graph = makeGemvGraph(name, bm, 16, &node_nax_store_bf16),
-            .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
-            .math_mode = "mlx_safe",
-        };
-        idx += 1;
-    }
+    // 1: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`, served row L219 only)
+    entries[idx] = .{
+        .graph = makeGemvGraph("nax_int8_gemv_i8_b256f_fast1_m1_bf16", 1, 16, &node_nax_store_bf16),
+        .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
+        .math_mode = "mlx_safe",
+    };
+    idx += 1;
     // 1..6: large-N `fast1` F32 (`RPT=2, BN=16, PAIR=false`, `NaxStoreF32`)
     for (0..FAST1_MAX_BM) |i| {
         const bm: u32 = @intCast(i + 1);

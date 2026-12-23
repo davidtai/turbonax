@@ -3603,8 +3603,6 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     const z_joined = gdn.decode_1disp.SERVED_Z_LAYOUTS[1];
     try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, gdn.decode_1disp.MAX_T, qs_joined, ab_sep.ab_stride, ab_sep.a_off, ab_sep.b_off, z_joined.z_off, z_joined.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, "gdn_decode_1disp_strided_bf16", false, false, 0, 0.0, &new_speed_gate);
     try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, 4, qs_standalone, ab_joined.ab_stride, ab_joined.a_off, ab_joined.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, "gdn_decode_1disp_strided_bf16", false, false, 0, 0.0, &new_speed_gate);
-    try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .float32, 4, qs_standalone, ab_sep.ab_stride, ab_sep.a_off, ab_sep.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, "gdn_decode_1disp_strided_bf16_f32_alog", false, false, 0, 0.0, &new_speed_gate);
-    try verifyDecode1DispCase(allocator, &ctx, .float32, .float32, 4, qs_standalone, ab_sep.ab_stride, ab_sep.a_off, ab_sep.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, "gdn_decode_1disp_strided_f32", false, false, 0, 0.0, &new_speed_gate);
 
     // All 4 BF16 `wy_state_out` variants + `wy_prep_v6_bf16_init`.
     try verifyAllBf16WyStateOutAndPrepInit(allocator, &ctx);

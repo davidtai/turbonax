@@ -1051,11 +1051,8 @@ fn makeDecode1DispStore(
 }
 
 pub const node_gdn_d1d_bf16_loader = makeDecode1DispLoader("gdn_d1d_bf16_loader", "GdnDecode1DispBf16Loader", VT_BF16, VT_BF16);
-pub const node_gdn_d1d_bf16_f32_alog_loader = makeDecode1DispLoader("gdn_d1d_bf16_f32_alog_loader", "GdnDecode1DispBf16F32ALogLoader", VT_BF16, VT_F32);
-pub const node_gdn_d1d_f32_loader = makeDecode1DispLoader("gdn_d1d_f32_loader", "GdnDecode1DispF32Loader", VT_F32, VT_F32);
 
 pub const node_gdn_d1d_bf16_store = makeDecode1DispStore("gdn_d1d_bf16_store", "GdnDecode1DispBf16Store", VT_BF16);
-pub const node_gdn_d1d_f32_store = makeDecode1DispStore("gdn_d1d_f32_store", "GdnDecode1DispF32Store", VT_F32);
 
 fn makeDecode1DispGraph(
     comptime id: []const u8,
@@ -1111,16 +1108,6 @@ pub const graph_gdn_decode_1disp_strided_bf16 = makeDecode1DispGraph(
     &node_gdn_d1d_bf16_loader,
     &node_gdn_d1d_bf16_store,
 );
-pub const graph_gdn_decode_1disp_strided_bf16_f32_alog = makeDecode1DispGraph(
-    "gdn_decode_1disp_strided_bf16_f32_alog",
-    &node_gdn_d1d_bf16_f32_alog_loader,
-    &node_gdn_d1d_bf16_store,
-);
-pub const graph_gdn_decode_1disp_strided_f32 = makeDecode1DispGraph(
-    "gdn_decode_1disp_strided_f32",
-    &node_gdn_d1d_f32_loader,
-    &node_gdn_d1d_f32_store,
-);
 
 // ============================================================================
 // Registered GDN graph table + ABI params structs
@@ -1145,8 +1132,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail_init, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_rot_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_decode_1disp_strided_bf16, .math_mode = "mlx_safe" },
-    .{ .graph = graph_gdn_decode_1disp_strided_bf16_f32_alog, .math_mode = "mlx_safe" },
-    .{ .graph = graph_gdn_decode_1disp_strided_f32, .math_mode = "mlx_safe" },
 };
 
 pub const RotAndAbParams = extern struct {
