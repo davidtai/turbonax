@@ -75,6 +75,12 @@ HC_PREFILL_DOWN_BASES = (
 )
 HC_SILU_QUANT_RF_PART_BASE = "tnx_hc_silu_quant_rf_part_inj_f16"
 HC_UP_MIX_PREFILL_FROM_H_BASE = "tnx_hc_up_mix_prefill_from_h"
+DENSE_FOLD_BASE_RE = re.compile(
+    r"^turbonax_gemm_fold_m2_(\d+)x(\d+)_sg(\d+)_s(\d+)(_2d)?_k(\d+)_b(\d+)$"
+)
+DENSE_NARROW_BASE_RE = re.compile(
+    r"^tnx_gemm_i8_narrow_b256f_(bmaj|xsmaj)_bn(\d+)_sg(\d+)$"
+)
 C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
 C1_SHAPE2_RE = re.compile(r"c1:8=\[(\d+),(\d+)\]")
 C1_SHAPE3_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
@@ -133,6 +139,7 @@ class RecordedShape:
     count: int
     n_dim: int
     k_dim: int
+    m_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -378,6 +385,33 @@ class HcUpMixPrefillFromHSpec:
 
 
 @dataclass(frozen=True)
+class DenseFoldSpec:
+    bm: int
+    bn: int
+    nsg: int
+    swz: int
+    order2d: bool
+    split: int
+    fb: int
+    n_dim: int
+    k_dim: int
+    out_t: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class DenseNarrowSpec:
+    bm: int
+    bn: int
+    nsg: int
+    xs_blk_major: bool
+    out_t: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class DispatchRow:
     record_line: int
     pipeline: str
@@ -405,6 +439,8 @@ class DispatchRow:
     hc_prefill_down: HcPrefillDownSpec | None
     hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None
     hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None
+    dense_i8_fold: DenseFoldSpec | None
+    dense_i8_narrow: DenseNarrowSpec | None
     shapes: tuple[RecordedShape, ...]
     shape_count_remainder: int
     v2_graph: str | None
@@ -996,6 +1032,57 @@ def derive_hc_up_mix_prefill_from_h_spec(tmpl: dict[str, str]) -> HcUpMixPrefill
     )
 
 
+def derive_dense_fold_spec(base: str, tmpl: dict[str, str]) -> DenseFoldSpec:
+    m = DENSE_FOLD_BASE_RE.match(base)
+    if not m:
+        raise ValueError(f"Unknown dense_i8_fold base_name: {base}")
+    bm, bn, nsg, swz = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    order2d = m.group(5) is not None
+    split, fb = int(m.group(6)), int(m.group(7))
+    v1_defs = (
+        f"#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n"
+        f"#define BM {bm}\n#define BN {bn}\n#define NSG {nsg}\n#define BK 64\n"
+        f"#define SWZ {swz}\n#define ORDER2D {1 if order2d else 0}\n#define SPLIT {split}\n"
+        f"#define FB {fb}\n#define WROW 0\n#define MODE2_PIPE 0\n#define NO_DEAD_TG 0\n"
+    )
+    return DenseFoldSpec(
+        bm=bm,
+        bn=bn,
+        nsg=nsg,
+        swz=swz,
+        order2d=order2d,
+        split=split,
+        fb=fb,
+        n_dim=int(tmpl["N"]),
+        k_dim=int(tmpl["K"]),
+        out_t=tmpl["T"],
+        v1_source="src/kernels/gemm.metal",
+        v1_defines=v1_defs,
+    )
+
+
+def derive_dense_narrow_spec(base: str, tmpl: dict[str, str]) -> DenseNarrowSpec:
+    m = DENSE_NARROW_BASE_RE.match(base)
+    if not m:
+        raise ValueError(f"Unknown dense_i8_narrow base_name: {base}")
+    xs_blk_major = m.group(1) == "xsmaj"
+    bn, nsg = int(m.group(2)), int(m.group(3))
+    xs_def = "#define XS_BLK_MAJOR 1\n" if xs_blk_major else ""
+    v1_defs = (
+        f"#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n"
+        f"{xs_def}#define BN {bn}\n#define NSG {nsg}\n"
+    )
+    return DenseNarrowSpec(
+        bm=16,
+        bn=bn,
+        nsg=nsg,
+        xs_blk_major=xs_blk_major,
+        out_t=tmpl["T"],
+        v1_source="src/w8a8/hint8_decode_narrow.metal",
+        v1_defines=v1_defs,
+    )
+
+
 @dataclass(frozen=True)
 class V2SupportedSizes:
     max_compiled_bm: int
@@ -1154,6 +1241,8 @@ def map_v2_graph(
     hc_prefill_down: HcPrefillDownSpec | None = None,
     hc_silu_quant_rf_part: HcSiluQuantRfPartSpec | None = None,
     hc_up_mix_prefill_from_h: HcUpMixPrefillFromHSpec | None = None,
+    dense_i8_fold: DenseFoldSpec | None = None,
+    dense_i8_narrow: DenseNarrowSpec | None = None,
     sizes: V2SupportedSizes | None = None,
 ) -> str | None:
     """Maps covered served rows to their single-owner v2 KGDAG graph ids using ONLY the
@@ -1352,6 +1441,40 @@ def map_v2_graph(
                 return "hc_up_mix_prefill_from_h_bn128_swz1"
             if hc_up_mix_prefill_from_h.bn == 32 and hc_up_mix_prefill_from_h.hc6_swz == 0:
                 return "hc_up_mix_prefill_from_h_bn32_swz0"
+        return None
+    if dense_i8_fold is not None:
+        if (
+            dense_i8_fold.out_t == "bfloat16"
+            and dense_i8_fold.nsg == 8
+            and dense_i8_fold.split == 1
+            and dense_i8_fold.fb == 256
+        ):
+            key = (dense_i8_fold.bm, dense_i8_fold.bn, dense_i8_fold.swz, dense_i8_fold.order2d, dense_i8_fold.k_dim)
+            return {
+                (128, 64, 3, False, 512): "dense_i8_fold_128x64_sg8_s3_k512_bf16",
+                (128, 64, 3, False, 2048): "dense_i8_fold_128x64_sg8_s3_k2048_bf16",
+                (128, 64, 3, False, 4096): "dense_i8_fold_128x64_sg8_s3_k4096_bf16",
+                (64, 128, 3, True, 512): "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16",
+                (64, 128, 3, True, 1024): "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16",
+                (64, 128, 3, True, 2048): "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16",
+                (64, 128, 3, True, 4096): "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16",
+                (64, 128, 4, True, 2048): "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16",
+                (64, 128, 0, False, 1024): "dense_i8_fold_64x128_sg8_s0_k1024_bf16",
+                (64, 128, 0, False, 2048): "dense_i8_fold_64x128_sg8_s0_k2048_bf16",
+            }.get(key)
+        return None
+    if dense_i8_narrow is not None:
+        if (
+            dense_i8_narrow.out_t == "bfloat16"
+            and dense_i8_narrow.bm == 16
+            and dense_i8_narrow.bn == 64
+            and dense_i8_narrow.nsg == 4
+        ):
+            return (
+                "dense_i8_narrow_16x64_sg4_xsbm_bf16"
+                if dense_i8_narrow.xs_blk_major
+                else "dense_i8_narrow_16x64_sg4_bf16"
+            )
         return None
     if swiglu_rot is not None:
         if (
@@ -1552,6 +1675,8 @@ def parse_recording_texts(
         is_hc_prefill_down = base in HC_PREFILL_DOWN_BASES
         is_hc_silu_quant = base == HC_SILU_QUANT_RF_PART_BASE
         is_hc_up_mix = base == HC_UP_MIX_PREFILL_FROM_H_BASE
+        is_dense_fold = DENSE_FOLD_BASE_RE.match(base) is not None
+        is_dense_narrow = DENSE_NARROW_BASE_RE.match(base) is not None
         family = (
             qsa_family
             if qsa_family is not None
@@ -1589,6 +1714,10 @@ def parse_recording_texts(
             if is_hc_silu_quant
             else "hc_up_mix_prefill_from_h"
             if is_hc_up_mix
+            else "dense_i8_fold"
+            if is_dense_fold
+            else "dense_i8_narrow"
+            if is_dense_narrow
             else ("builtin" if base == "<builtin>" else "other")
         )
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
@@ -1609,10 +1738,12 @@ def parse_recording_texts(
         hc_pd = derive_hc_prefill_down_spec(base, tmpl) if is_hc_prefill_down else None
         hc_sq = derive_hc_silu_quant_rf_part_spec(base) if is_hc_silu_quant else None
         hc_um = derive_hc_up_mix_prefill_from_h_spec(tmpl) if is_hc_up_mix else None
+        dense_fold = derive_dense_fold_spec(base, tmpl) if is_dense_fold else None
+        dense_narrow = derive_dense_narrow_spec(base, tmpl) if is_dense_narrow else None
 
-        # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)
+        # Aggregate detail entries by (kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)
         # (merges identical mathematical shapes whose weights live in different arena pool sizes)
-        agg: dict[tuple[str, int, int, int, int, int, int, int, int], list[int]] = collections.defaultdict(
+        agg: dict[tuple[str, int, int, int, int, int, int, int, int, int], list[int]] = collections.defaultdict(
             lambda: [0, 0]
         )
         pipe_p01 = 0
@@ -1623,6 +1754,7 @@ def parse_recording_texts(
             pipe_p01 += pc
             pipe_short += sc
             pipe_mms.add(mm)
+            m_dim = 0
             n_dim = 0
             k_dim = 0
             if gemv is not None:
@@ -2310,8 +2442,52 @@ def parse_recording_texts(
                     )
                 n_dim = rec_m
                 k_dim = hc_um.bn
-            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][0] += pc
-            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim)][1] += sc
+            elif dense_fold is not None:
+                mc = C1_SHAPE2_RE.search(cbytes)
+                if not mc:
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8=[M,K] in '{cbytes}'")
+                rec_m, rec_k = int(mc.group(1)), int(mc.group(2))
+                if rec_m <= 0 or rec_k != dense_fold.k_dim:
+                    raise ValueError(f"Detail line {dline_no} ({p}): c1:8=[{rec_m},{rec_k}] != K={dense_fold.k_dim}")
+                tm = (rec_m + dense_fold.bm - 1) // dense_fold.bm
+                tn = (dense_fold.n_dim + dense_fold.bn - 1) // dense_fold.bn
+                swz_w = 1 << dense_fold.swz
+                grp = min(swz_w, tm)
+                m_groups = ((tm + grp - 1) // grp) * grp
+                if dense_fold.order2d:
+                    gc = min(swz_w, tn)
+                    exp_tgs = m_groups * ((tn + gc - 1) // gc) * gc
+                else:
+                    exp_tgs = m_groups * tn
+                exp_tx = dense_fold.nsg * 32
+                exp_gx = exp_tgs * dense_fold.split * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): dense_i8_fold grid/tg {kind}({gx}/{tx}) != ({exp_gx}/{exp_tx}) for M={rec_m}"
+                    )
+                m_dim = rec_m
+                n_dim = dense_fold.n_dim
+                k_dim = rec_k
+            elif dense_narrow is not None:
+                mc1 = C1_SHAPE2_RE.search(cbytes)
+                mc3 = C3_SHAPE_RE.search(cbytes)
+                if not (mc1 and mc3):
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing c1:8 or c3:8 in '{cbytes}'")
+                rec_m, rec_k = int(mc1.group(1)), int(mc1.group(2))
+                rec_n, rec_k2 = int(mc3.group(1)), int(mc3.group(2))
+                if rec_m <= 0 or rec_n <= 0 or rec_k != rec_k2 or (rec_n % dense_narrow.bn) != 0:
+                    raise ValueError(f"Detail line {dline_no} ({p}): bad dense_i8_narrow shapes [{rec_m},{rec_k}] [{rec_n},{rec_k2}]")
+                exp_tx = dense_narrow.nsg * 32
+                exp_gx = ((rec_m + 15) // 16) * (rec_n // dense_narrow.bn) * exp_tx
+                if kind != "th" or gx != exp_gx or gy != 1 or gz != 1 or tx != exp_tx or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): dense_i8_narrow grid/tg {kind}({gx}/{tx}) != ({exp_gx}/{exp_tx})"
+                    )
+                m_dim = rec_m
+                n_dim = rec_n
+                k_dim = rec_k
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][0] += pc
+            agg[(kind, gx, gy, gz, tx, ty, tz, n_dim, k_dim, m_dim)][1] += sc
 
         if pipe_p01 != sum_p01 or pipe_short != sum_short:
             raise ValueError(
@@ -2338,6 +2514,7 @@ def parse_recording_texts(
                 count=cnts[0] + cnts[1],
                 n_dim=k[7],
                 k_dim=k[8],
+                m_dim=k[9],
             )
             for k, cnts in shapes_sorted
         )
@@ -2374,6 +2551,8 @@ def parse_recording_texts(
                 hc_prefill_down=hc_pd,
                 hc_silu_quant_rf_part=hc_sq,
                 hc_up_mix_prefill_from_h=hc_um,
+                dense_i8_fold=dense_fold,
+                dense_i8_narrow=dense_narrow,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -2396,6 +2575,8 @@ def parse_recording_texts(
                     hc_pd,
                     hc_sq,
                     hc_um,
+                    dense_fold,
+                    dense_narrow,
                     sizes,
                 ),
             )
@@ -2979,6 +3160,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
+        "dense_i8_fold, dense_i8_narrow, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -2990,6 +3172,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    p01_cnt: u32,")
     out.append("    short_cnt: u32,")
     out.append("    count: u32,")
+    out.append("    m_dim: u32 = 0,")
     out.append("    n_dim: u32,")
     out.append("    k_dim: u32,")
     out.append("};")
@@ -3218,6 +3401,31 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const DenseFoldSpec = struct {")
+    out.append("    bm: u32,")
+    out.append("    bn: u32,")
+    out.append("    nsg: u32,")
+    out.append("    swz: u32,")
+    out.append("    order2d: bool,")
+    out.append("    split: u32,")
+    out.append("    fb: u32,")
+    out.append("    n_dim: u32,")
+    out.append("    k_dim: u32,")
+    out.append("    out_t: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const DenseNarrowSpec = struct {")
+    out.append("    bm: u32,")
+    out.append("    bn: u32,")
+    out.append("    nsg: u32,")
+    out.append("    xs_blk_major: bool,")
+    out.append("    out_t: []const u8,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -3245,6 +3453,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    hc_prefill_down: ?HcPrefillDownSpec,")
     out.append("    hc_silu_quant_rf_part: ?HcSiluQuantRfPartSpec,")
     out.append("    hc_up_mix_prefill_from_h: ?HcUpMixPrefillFromHSpec,")
+    out.append("    dense_i8_fold: ?DenseFoldSpec = null,")
+    out.append("    dense_i8_narrow: ?DenseNarrowSpec = null,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -3540,13 +3750,41 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f'            .v1_source = "{zig_escape(hu.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(hu.v1_defines)}",')
             out.append("        },")
+        if r.dense_i8_fold is not None:
+            df = r.dense_i8_fold
+            out.append("        .dense_i8_fold = .{")
+            out.append(f"            .bm = {df.bm},")
+            out.append(f"            .bn = {df.bn},")
+            out.append(f"            .nsg = {df.nsg},")
+            out.append(f"            .swz = {df.swz},")
+            out.append(f"            .order2d = {'true' if df.order2d else 'false'},")
+            out.append(f"            .split = {df.split},")
+            out.append(f"            .fb = {df.fb},")
+            out.append(f"            .n_dim = {df.n_dim},")
+            out.append(f"            .k_dim = {df.k_dim},")
+            out.append(f'            .out_t = "{zig_escape(df.out_t)}",')
+            out.append(f'            .v1_source = "{zig_escape(df.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(df.v1_defines)}",')
+            out.append("        },")
+        if r.dense_i8_narrow is not None:
+            dn = r.dense_i8_narrow
+            out.append("        .dense_i8_narrow = .{")
+            out.append(f"            .bm = {dn.bm},")
+            out.append(f"            .bn = {dn.bn},")
+            out.append(f"            .nsg = {dn.nsg},")
+            out.append(f"            .xs_blk_major = {'true' if dn.xs_blk_major else 'false'},")
+            out.append(f'            .out_t = "{zig_escape(dn.out_t)}",')
+            out.append(f'            .v1_source = "{zig_escape(dn.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(dn.v1_defines)}",')
+            out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:
+            m_part = f".m_dim = {s.m_dim}, " if s.m_dim != 0 else ""
             out.append(
                 f"            .{{ .kind = .{s.kind}, .grid = .{{ {s.gx}, {s.gy}, {s.gz} }}, "
                 f".tg = .{{ {s.tx}, {s.ty}, {s.tz} }}, .p01_cnt = {s.p01_cnt}, "
                 f".short_cnt = {s.short_cnt}, .count = {s.count}, "
-                f".n_dim = {s.n_dim}, .k_dim = {s.k_dim} }},"
+                f"{m_part}.n_dim = {s.n_dim}, .k_dim = {s.k_dim} }},"
             )
         out.append("        },")
         out.append(f"        .shape_count_remainder = {r.shape_count_remainder},")
@@ -3650,6 +3888,8 @@ def run_negative_self_tests(
                     hc_prefill_down=r.hc_prefill_down,
                     hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
                     hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
+                    dense_i8_fold=r.dense_i8_fold,
+                    dense_i8_narrow=r.dense_i8_narrow,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,
@@ -3714,6 +3954,8 @@ def run_negative_self_tests(
                     hc_prefill_down=r.hc_prefill_down,
                     hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
                     hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
+                    dense_i8_fold=r.dense_i8_fold,
+                    dense_i8_narrow=r.dense_i8_narrow,
                     shapes=r.shapes,
                     shape_count_remainder=r.shape_count_remainder,
                     v2_graph=r.v2_graph,

@@ -14,6 +14,7 @@ const nax_int8_graphs = @import("nax_int8_graphs");
 const qsa_graphs = @import("qsa_graphs");
 const gdn_graphs = @import("gdn_graphs");
 const hc_graphs = @import("hc_graphs");
+const dense_int8_graphs = @import("dense_int8_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -403,6 +404,9 @@ pub fn main(init: std.process.Init) !void {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (hc_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (dense_int8_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 
