@@ -170,6 +170,177 @@ fn fillDeterministicScales(dst: []f32, seed: u64) void {
     }
 }
 
+fn fillDeterministicInvPair(dst: []u32, m_tokens: u32, topk: u32, seed: u64) void {
+    const total: usize = @as(usize, m_tokens) * @as(usize, topk);
+    for (0..total) |i| dst[i] = @intCast(i);
+    // Deterministic Fisher-Yates permutation so inv_pair exercises non-contiguous gathers.
+    var st = seed +% 0xD1B54A32D192ED03;
+    var i: usize = total;
+    while (i > 1) {
+        i -= 1;
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        const j: usize = @intCast((st *% 0x2545F4914F6CDD1D) % (i + 1));
+        const tmp = dst[i];
+        dst[i] = dst[j];
+        dst[j] = tmp;
+    }
+}
+
+fn compileVerbatimV1SumTopkViaCustomKernel(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    row: table.DispatchRow,
+    y_pairs: qs.Tensor,
+    inv_pair: ?qs.Tensor,
+    shared: qs.Tensor,
+    gate: qs.Tensor,
+    dep: ?qs.Tensor,
+    out_v1: qs.Tensor,
+) !V1CompiledRow {
+    const st = row.sum_topk orelse return error.MissingSumTopkSpec;
+    const in_dt = try parseDType(st.in_t);
+    const sh_dt = try parseDType(st.sh_t);
+    const gt_dt = try parseDType(st.gt_t);
+    const out_dt = try parseDType(st.out_t);
+
+    const in_names_contig = [_][]const u8{ "Y_PAIRS", "SHARED", "GATE" };
+    const in_names_inv = [_][]const u8{ "Y_PAIRS", "INV_PAIR", "SHARED", "GATE" };
+    const in_names_inv_dep = [_][]const u8{ "Y_PAIRS", "INV_PAIR", "SHARED", "GATE", "DEP" };
+    const out_names = [_][]const u8{"OUT"};
+
+    const in_names: []const []const u8 = if (!st.use_inv_pair)
+        &in_names_contig
+    else if (st.has_dep)
+        &in_names_inv_dep
+    else
+        &in_names_inv;
+
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = row.base_name,
+        .input_names = in_names,
+        .output_names = &out_names,
+        .source = v1_hint8_moe_fused_src,
+        .header = st.v1_defines,
+        .atomic_outputs = false,
+        .math_mode = toQsMathMode(row.math_mode),
+    };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = out_dt } },
+        .{ .name = "IN_T", .value = .{ .dtype = in_dt } },
+        .{ .name = "SH_T", .value = .{ .dtype = sh_dt } },
+        .{ .name = "GT_T", .value = .{ .dtype = gt_dt } },
+        .{ .name = "K_OUT", .value = .{ .int = @intCast(st.k_out) } },
+        .{ .name = "TOPK", .value = .{ .int = @intCast(st.topk) } },
+    };
+    var in_buf: [5]qs.Tensor = undefined;
+    const inputs: []const qs.Tensor = if (!st.use_inv_pair) blk: {
+        in_buf[0] = y_pairs;
+        in_buf[1] = shared;
+        in_buf[2] = gate;
+        break :blk in_buf[0..3];
+    } else if (st.has_dep) blk: {
+        in_buf[0] = y_pairs;
+        in_buf[1] = inv_pair.?;
+        in_buf[2] = shared;
+        in_buf[3] = gate;
+        in_buf[4] = dep.?;
+        break :blk in_buf[0..5];
+    } else blk: {
+        in_buf[0] = y_pairs;
+        in_buf[1] = inv_pair.?;
+        in_buf[2] = shared;
+        in_buf[3] = gate;
+        break :blk in_buf[0..4];
+    };
+    const outputs = [_]qs.Tensor{out_v1};
+
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
+    errdefer gen.deinit(allocator);
+
+    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = desc.math_mode,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn runOneSumTopkTimedUs(
+    ctx: *qs.Context,
+    comptime is_v2: bool,
+    v1: *const V1CompiledRow,
+    use_inv: bool,
+    y_pairs: qs.Tensor,
+    inv_pair: ?qs.Tensor,
+    shared: qs.Tensor,
+    gate: qs.Tensor,
+    dep: ?qs.Tensor,
+    out_buf: qs.Tensor,
+    v1_grid_threads: [3]u32,
+    v1_tg_threads: [3]u32,
+) !f64 {
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    if (is_v2) {
+        if (use_inv) {
+            _ = try nax_int8.encodeSumTopkSharedInv(ctx.dev, &ctx.pipelines, &enc, .{
+                .y_pairs = y_pairs,
+                .inv_pair = inv_pair.?,
+                .shared = shared,
+                .gate = gate,
+                .out = out_buf,
+            });
+        } else {
+            _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .y_pairs = y_pairs,
+                .shared = shared,
+                .gate = gate,
+                .out = out_buf,
+            });
+        }
+    } else {
+        var in_buf: [5]qs.Tensor = undefined;
+        const inputs: []const qs.Tensor = if (!use_inv) blk: {
+            in_buf[0] = y_pairs;
+            in_buf[1] = shared;
+            in_buf[2] = gate;
+            break :blk in_buf[0..3];
+        } else if (dep != null) blk: {
+            in_buf[0] = y_pairs;
+            in_buf[1] = inv_pair.?;
+            in_buf[2] = shared;
+            in_buf[3] = gate;
+            in_buf[4] = dep.?;
+            break :blk in_buf[0..5];
+        } else blk: {
+            in_buf[0] = y_pairs;
+            in_buf[1] = inv_pair.?;
+            in_buf[2] = shared;
+            in_buf[3] = gate;
+            break :blk in_buf[0..4];
+        };
+        const outputs = [_]qs.Tensor{out_buf};
+        try qs.custom_kernel.dispatchPsoRw(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            v1.pso,
+            v1.gen.shape_infos,
+            inputs,
+            &outputs,
+            v1_grid_threads,
+            v1_tg_threads,
+            null,
+        );
+    }
+    enc.end();
+    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+}
+
 const V1CompiledRow = struct {
     gen: qs.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
@@ -422,6 +593,8 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     var covered_gemv_rows: usize = 0;
     var swrot_rows: usize = 0;
     var covered_swrot_rows: usize = 0;
+    var sum_topk_rows: usize = 0;
+    var covered_sum_topk_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -442,7 +615,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             }
             if (row.v2_graph != null) {
                 covered_gemv_rows += 1;
-                try std.testing.expect(g.bm >= 1 and g.bm <= 12);
+                try std.testing.expect(g.bm >= 1 and g.bm <= table.MAX_COMPILED_BM);
                 try std.testing.expectEqualStrings("bfloat16", g.xt);
                 try std.testing.expectEqualStrings("bfloat16", g.ty);
             }
@@ -454,12 +627,28 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
             try std.testing.expect(row.shapes.len > 0);
             if (row.v2_graph != null) {
                 covered_swrot_rows += 1;
-                try std.testing.expectEqual(@as(u32, 512), sr.inter);
+                try std.testing.expectEqual(table.SUPPORTED_INTER, sr.inter);
                 try std.testing.expectEqualStrings("bfloat16", sr.in_t);
                 try std.testing.expectEqualStrings("bfloat16", sr.ot);
             }
+        } else if (row.family == .moe_sum_topk_shared) {
+            sum_topk_rows += 1;
+            const st = row.sum_topk orelse return error.MissingSumTopkSpec;
+            try std.testing.expectEqualStrings("src/w8a8/hint8_moe_fused.metal", st.v1_source);
+            try std.testing.expectEqual(table.MathMode.mlx_safe, row.math_mode);
+            try std.testing.expect(row.shapes.len > 0);
+            if (row.v2_graph != null) {
+                covered_sum_topk_rows += 1;
+                try std.testing.expectEqual(table.SUPPORTED_K_OUT, st.k_out);
+                try std.testing.expectEqual(@as(u32, 8), st.topk);
+            }
         }
     }
+
+    // Single-owner constant agreement between generated table and Zig contracts.
+    try std.testing.expectEqual(table.MAX_COMPILED_BM, nax_int8.graphs.MAX_COMPILED_BM);
+    try std.testing.expectEqual(table.SUPPORTED_INTER, nax_int8.swiglu_rot.SUPPORTED_INTER);
+    try std.testing.expectEqual(table.SUPPORTED_K_OUT, nax_int8.sum_topk_shared.SUPPORTED_K_OUT);
 
     // Assert exact recorded row count as a literal once AND equal to generated header constant.
     try std.testing.expectEqual(@as(usize, 791), total_rows);
@@ -468,7 +657,76 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 12), covered_gemv_rows);
     try std.testing.expectEqual(@as(usize, 2), swrot_rows);
     try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
-    try std.testing.expectEqual(covered_rows, covered_gemv_rows + covered_swrot_rows);
+    try std.testing.expectEqual(@as(usize, 4), sum_topk_rows);
+    try std.testing.expectEqual(@as(usize, 4), covered_sum_topk_rows);
+    try std.testing.expectEqual(covered_rows, covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows);
+}
+
+test "host: SUM_TOPK_CONTRACT accepts every covered moe_sum_topk_shared row and refuses uncovered widths/dtypes" {
+    const dispatch = nax_int8.dispatch;
+    const sum_topk = nax_int8.sum_topk_shared;
+    var covered_shapes: usize = 0;
+    var refused_shapes: usize = 0;
+
+    for (table.ROWS) |row| {
+        if (row.family != .moe_sum_topk_shared) continue;
+        const st = row.sum_topk orelse return error.MissingSumTopkSpec;
+        const in_dt = try parseDType(st.in_t);
+        const sh_dt = try parseDType(st.sh_t);
+        const gt_dt = try parseDType(st.gt_t);
+        const out_dt = try parseDType(st.out_t);
+        for (row.shapes) |sh| {
+            const m = sh.n_dim;
+            const k_out = sh.k_dim;
+            const pairs = m * st.topk;
+            if (st.use_inv_pair) {
+                const facts: qs.op_contract.Facts(sum_topk.SumTopkInvArg) = .init(.{
+                    .y_pairs = dispatch.makeFakeFacts(&.{ pairs, k_out }, in_dt, 1),
+                    .inv_pair = dispatch.makeFakeFacts(&.{pairs}, .uint32, 2),
+                    .shared = dispatch.makeFakeFacts(&.{ m, k_out }, sh_dt, 3),
+                    .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 4),
+                    .out = dispatch.makeFakeFacts(&.{ m, k_out }, out_dt, 5),
+                });
+                if (row.v2_graph != null) {
+                    const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_INV_CONTRACT, .metal, &facts, {});
+                    try std.testing.expectEqual(m, v.dims.m_tokens);
+                    try std.testing.expectEqual(k_out, v.dims.k_out);
+                    covered_shapes += 1;
+                } else {
+                    try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_INV_CONTRACT, .metal, &facts, {}));
+                    refused_shapes += 1;
+                }
+            } else {
+                const facts: qs.op_contract.Facts(sum_topk.SumTopkArg) = .init(.{
+                    .y_pairs = dispatch.makeFakeFacts(&.{ pairs, k_out }, in_dt, 1),
+                    .shared = dispatch.makeFakeFacts(&.{ m, k_out }, sh_dt, 2),
+                    .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 3),
+                    .out = dispatch.makeFakeFacts(&.{ m, k_out }, out_dt, 4),
+                });
+                if (row.v2_graph != null) {
+                    const v = try qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &facts, {});
+                    try std.testing.expectEqual(m, v.dims.m_tokens);
+                    try std.testing.expectEqual(k_out, v.dims.k_out);
+                    covered_shapes += 1;
+                } else {
+                    try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &facts, {}));
+                    refused_shapes += 1;
+                }
+            }
+            // Negative check on every recorded shape: refuse any non-SUPPORTED_K_OUT width.
+            const bad_k: usize = table.SUPPORTED_K_OUT + 8;
+            const f_bad: qs.op_contract.Facts(sum_topk.SumTopkArg) = .init(.{
+                .y_pairs = dispatch.makeFakeFacts(&.{ pairs, bad_k }, in_dt, 1),
+                .shared = dispatch.makeFakeFacts(&.{ m, bad_k }, sh_dt, 2),
+                .gate = dispatch.makeFakeFacts(&.{m}, gt_dt, 3),
+                .out = dispatch.makeFakeFacts(&.{ m, bad_k }, out_dt, 4),
+            });
+            try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&sum_topk.SUM_TOPK_CONTRACT, .metal, &f_bad, {}));
+            refused_shapes += 1;
+        }
+    }
+    try std.testing.expect(covered_shapes > 0);
+    try std.testing.expect(refused_shapes > 0);
 }
 
 test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and refuse every uncovered row in table.ROWS" {
@@ -561,6 +819,8 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var covered_rows: usize = 0;
     var gemv_rows: usize = 0;
     var covered_gemv_rows: usize = 0;
+    var sum_topk_rows: usize = 0;
+    var covered_sum_topk_rows: usize = 0;
     var overall_weighted_v1: f64 = 0.0;
     var overall_weighted_v2: f64 = 0.0;
     var overall_weight_sum: f64 = 0.0;
@@ -569,9 +829,11 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     for (table.ROWS) |row| {
         total_rows += 1;
         if (row.family == .hint8_gemv) gemv_rows += 1;
+        if (row.family == .moe_sum_topk_shared) sum_topk_rows += 1;
         const v2_id = row.v2_graph orelse continue;
         covered_rows += 1;
         if (row.family == .hint8_gemv) covered_gemv_rows += 1;
+        if (row.family == .moe_sum_topk_shared) covered_sum_topk_rows += 1;
 
         var row_weighted_v1: f64 = 0.0;
         var row_weighted_v2: f64 = 0.0;
@@ -697,6 +959,220 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 overall_weighted_v2 += row_weighted_v2;
                 overall_weight_sum += row_weight_sum;
 
+                const row_ok = (row_ratio >= 0.95);
+                if (!row_ok) failed_rows += 1;
+                std.debug.print(
+                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
+                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
+                );
+            }
+            continue;
+        }
+
+        if (row.family == .moe_sum_topk_shared) {
+            const st = row.sum_topk orelse return error.MissingSumTopkSpec;
+            for (row.shapes) |shape| {
+                const m_tokens = shape.n_dim;
+                const k_out = shape.k_dim;
+                const pairs = m_tokens * st.topk;
+                const shape_weight: f64 = @floatFromInt(shape.count);
+                const v2_expected_grid: [3]u32 = .{ (k_out / 8 + 255) / 256, m_tokens, 1 };
+                const v2_expected_tg: [3]u32 = .{ 32, 8, 1 };
+
+                try arena.reset();
+                const y_pairs = try arena.allocTensor(&.{ @intCast(pairs), @intCast(k_out) }, .bfloat16);
+                const inv_pair: ?qs.Tensor = if (st.use_inv_pair)
+                    try arena.allocTensor(&.{@intCast(pairs)}, .uint32)
+                else
+                    null;
+                const shared = try arena.allocTensor(&.{ @intCast(m_tokens), @intCast(k_out) }, .bfloat16);
+                const gate = try arena.allocTensor(&.{@intCast(m_tokens)}, .bfloat16);
+                const dep: ?qs.Tensor = if (st.has_dep)
+                    try arena.allocTensor(&.{1}, .uint32)
+                else
+                    null;
+                const o1 = try allocGuardedBf16Output(&arena, @intCast(m_tokens), @intCast(k_out), SENTINEL_V1);
+                const o2 = try allocGuardedBf16Output(&arena, @intCast(m_tokens), @intCast(k_out), SENTINEL_V2);
+
+                fillDeterministicBf16(y_pairs.hostSlice(u16).?, @as(u64, row.record_line) * 1009 + m_tokens + k_out);
+                fillDeterministicBf16(shared.hostSlice(u16).?, @as(u64, row.record_line) * 2017 + m_tokens * 3 + k_out);
+                fillDeterministicBf16(gate.hostSlice(u16).?, @as(u64, row.record_line) * 4099 + m_tokens * 7);
+                if (inv_pair) |ip| fillDeterministicInvPair(ip.hostSlice(u32).?, m_tokens, st.topk, @as(u64, row.record_line) * 8191 + m_tokens);
+                if (dep) |d| d.hostSlice(u32).?[0] = 1;
+
+                var v1 = try compileVerbatimV1SumTopkViaCustomKernel(allocator, &ctx, row, y_pairs, inv_pair, shared, gate, dep, o1.view);
+                defer v1.deinit(allocator);
+
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    var in_buf: [5]qs.Tensor = undefined;
+                    const inputs: []const qs.Tensor = if (!st.use_inv_pair) blk: {
+                        in_buf[0] = y_pairs;
+                        in_buf[1] = shared;
+                        in_buf[2] = gate;
+                        break :blk in_buf[0..3];
+                    } else if (st.has_dep) blk: {
+                        in_buf[0] = y_pairs;
+                        in_buf[1] = inv_pair.?;
+                        in_buf[2] = shared;
+                        in_buf[3] = gate;
+                        in_buf[4] = dep.?;
+                        break :blk in_buf[0..5];
+                    } else blk: {
+                        in_buf[0] = y_pairs;
+                        in_buf[1] = inv_pair.?;
+                        in_buf[2] = shared;
+                        in_buf[3] = gate;
+                        break :blk in_buf[0..4];
+                    };
+                    const outputs = [_]qs.Tensor{o1.view};
+                    try qs.custom_kernel.dispatchPsoRw(
+                        ctx.dev,
+                        &ctx.pipelines,
+                        &enc,
+                        v1.pso,
+                        v1.gen.shape_infos,
+                        inputs,
+                        &outputs,
+                        shape.grid,
+                        shape.tg,
+                        null,
+                    );
+                    const res = if (st.use_inv_pair)
+                        try nax_int8.encodeSumTopkSharedInv(ctx.dev, &ctx.pipelines, &enc, .{
+                            .y_pairs = y_pairs,
+                            .inv_pair = inv_pair.?,
+                            .shared = shared,
+                            .gate = gate,
+                            .out = o2.view,
+                        })
+                    else
+                        try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
+                            .y_pairs = y_pairs,
+                            .shared = shared,
+                            .gate = gate,
+                            .out = o2.view,
+                        });
+                    try std.testing.expectEqualStrings(v2_id, res.graph_name);
+                    try std.testing.expectEqual(v2_expected_grid, res.grid);
+                    try std.testing.expectEqual(v2_expected_tg, res.tg);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+
+                const out_elems = @as(usize, m_tokens) * @as(usize, k_out);
+                const out_v1 = o1.view.hostSlice(u16).?;
+                const out_v2 = o2.view.hostSlice(u16).?;
+                var mismatches: usize = 0;
+                for (out_v1, out_v2) |a, b| {
+                    if (a != b) mismatches += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 0), mismatches);
+                try assertGuardUntouched(o1.raw, out_elems, SENTINEL_V1);
+                try assertGuardUntouched(o2.raw, out_elems, SENTINEL_V2);
+
+                // Independent f64 oracle + GPU zeroed-shared mutant check on small shapes.
+                if (m_tokens <= 32) {
+                    const yp_s = y_pairs.hostSlice(u16).?;
+                    const sh_s = shared.hostSlice(u16).?;
+                    const gt_s = gate.hostSlice(u16).?;
+                    const ip_s = if (inv_pair) |ip| ip.hostSlice(u32).? else null;
+                    for (0..m_tokens) |tok| {
+                        const gv: f64 = @floatCast(bf16BitsToF32(gt_s[tok]));
+                        const sg: f64 = 1.0 / (1.0 + @exp(-gv));
+                        for (0..k_out) |col| {
+                            var acc: f64 = 0.0;
+                            var abs_acc: f64 = 0.0;
+                            for (0..st.topk) |k| {
+                                const r_idx: usize = if (ip_s) |ips| ips[tok * st.topk + k] else (tok * st.topk + k);
+                                const yv: f64 = @floatCast(bf16BitsToF32(yp_s[r_idx * k_out + col]));
+                                acc += yv;
+                                abs_acc += @abs(yv);
+                            }
+                            const shv: f64 = @floatCast(bf16BitsToF32(sh_s[tok * k_out + col]));
+                            const want = acc + shv * sg;
+                            abs_acc += @abs(shv * sg);
+                            const got: f64 = @floatCast(bf16BitsToF32(out_v2[tok * k_out + col]));
+                            const f32_u: f64 = std.math.ldexp(@as(f64, 1.0), -24);
+                            const bound = 0.5 * @max(bf16Ulp(want), bf16Ulp(got)) + 16.0 * f32_u * @max(abs_acc, 1.0);
+                            try std.testing.expect(@abs(got - want) <= bound);
+                        }
+                    }
+                    // GPU mutant: zero `shared` buffer and re-run v2; must diverge from clean output.
+                    @memset(shared.hostSlice(u16).?, 0);
+                    @memset(o2.raw.hostSlice(u16).?, SENTINEL_V2);
+                    var cb_m = try ctx.beginCommandBuffer(false);
+                    var enc_m = try cb_m.beginCompute();
+                    if (st.use_inv_pair) {
+                        _ = try nax_int8.encodeSumTopkSharedInv(ctx.dev, &ctx.pipelines, &enc_m, .{
+                            .y_pairs = y_pairs,
+                            .inv_pair = inv_pair.?,
+                            .shared = shared,
+                            .gate = gate,
+                            .out = o2.view,
+                        });
+                    } else {
+                        _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc_m, .{
+                            .y_pairs = y_pairs,
+                            .shared = shared,
+                            .gate = gate,
+                            .out = o2.view,
+                        });
+                    }
+                    enc_m.end();
+                    _ = try cb_m.commitAndWait();
+                    var mut_diffs: usize = 0;
+                    for (out_v1, o2.view.hostSlice(u16).?) |a, b| {
+                        if (a != b) mut_diffs += 1;
+                    }
+                    try std.testing.expect(mut_diffs > 0);
+                    // Restore shared for timing.
+                    fillDeterministicBf16(shared.hostSlice(u16).?, @as(u64, row.record_line) * 2017 + m_tokens * 3 + k_out);
+                }
+
+                if (run_timing) {
+                    for (0..ABBA_WARMUP) |_| {
+                        _ = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
+                        _ = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
+                    }
+                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
+                    var si: usize = 0;
+                    for (0..ABBA_ROUNDS) |_| {
+                        for (0..ABBA_ITERS_PER_ROUND) |_| {
+                            s_v1[si] = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
+                            s_v2[si] = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
+                            s_v2[si + 1] = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
+                            s_v1[si + 1] = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
+                            si += 2;
+                        }
+                    }
+                    const v1_us = medianUs(&s_v1);
+                    const v2_us = medianUs(&s_v2);
+                    const ratio = v1_us / v2_us;
+                    row_weighted_v1 += v1_us * shape_weight;
+                    row_weighted_v2 += v2_us * shape_weight;
+                    row_weight_sum += shape_weight;
+                    std.debug.print(
+                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
+                        .{ row.record_line, row.base_name, m_tokens, k_out, st.topk, shape_weight, v1_us, v2_us, ratio, mismatches },
+                    );
+                } else {
+                    std.debug.print(
+                        "  [0-ULP] L{d:<4} {s:<38} M={d:<4} K_OUT={d:<5} cnt={d:<6} elems={d:<7} guard=OK mismatches=0 PASS\n",
+                        .{ row.record_line, row.base_name, m_tokens, k_out, shape.count, out_v1.len },
+                    );
+                }
+            }
+
+            if (run_timing) {
+                const row_v1_avg = row_weighted_v1 / row_weight_sum;
+                const row_v2_avg = row_weighted_v2 / row_weight_sum;
+                const row_ratio = row_v1_avg / row_v2_avg;
+                overall_weighted_v1 += row_weighted_v1;
+                overall_weighted_v2 += row_weighted_v2;
+                overall_weight_sum += row_weight_sum;
                 const row_ok = (row_ratio >= 0.95);
                 if (!row_ok) failed_rows += 1;
                 std.debug.print(
@@ -1121,8 +1597,8 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
 
     // Complete per-row coverage accounting directly from table.ROWS.
     std.debug.print(
-        "\n[COVERAGE] total_recorded_rows={d} covered={d} uncovered={d} | hint8_gemv_rows={d} covered={d} uncovered={d}\n",
-        .{ total_rows, covered_rows, total_rows - covered_rows, gemv_rows, covered_gemv_rows, gemv_rows - covered_gemv_rows },
+        "\n[COVERAGE] total_recorded_rows={d} covered={d} uncovered={d} | hint8_gemv_rows={d} covered={d} | moe_sum_topk_shared_rows={d} covered={d}\n",
+        .{ total_rows, covered_rows, total_rows - covered_rows, gemv_rows, covered_gemv_rows, sum_topk_rows, covered_sum_topk_rows },
     );
     std.debug.print("[UNCOVERED hint8_gemv rows ({d})]:\n", .{gemv_rows - covered_gemv_rows});
     for (table.ROWS) |row| {

@@ -12,6 +12,7 @@ const std = @import("std");
 const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
     "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp",
+    "groups/nax_int8/kernels/moe_sum_topk_shared_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {

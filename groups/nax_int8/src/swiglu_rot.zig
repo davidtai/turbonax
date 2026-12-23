@@ -27,8 +27,8 @@ const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const FWHT_BLOCK: u32 = 256;
-/// Single-owner supported `INTER` matching the compiled served graph `nax_int8_moe_swiglu_rot_512_bf16`.
-pub const SUPPORTED_INTER: u32 = 512;
+/// Single-owner supported `INTER` re-exported from `graphs.SUPPORTED_INTER`.
+pub const SUPPORTED_INTER: u32 = graphs.SUPPORTED_INTER;
 
 pub const SwigluRotSpec = struct {
     /// Gate+Up input `[M, 2 * INTER]`, BF16, row-contiguous.
@@ -135,7 +135,6 @@ pub fn encodeSwigluRot(
     const root = graphs.graph_nax_int8_moe_swiglu_rot_512_bf16.single;
     const p: graphs.SwigluRotParams = .{
         .m_rows = v.dims.m_rows,
-        .inter = v.dims.inter,
     };
     const grid: [3]u32 = .{ v.dims.inter / FWHT_BLOCK, v.dims.m_rows, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, 1, 1 };
