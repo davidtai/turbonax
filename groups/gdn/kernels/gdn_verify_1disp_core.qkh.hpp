@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Apple Metal 4.0 Single-Dispatch Read-Only Linear GDN Verify Core (`GdnVerify1DispCore`).
+// Composable Apple Metal 4.0 Single-Dispatch Read-Only GDN Verify Core (`GdnVerify1DispCore`).
 //
-// Exact 0-ULP port of `tnx_gdn_verify_1disp_fused_ab_final` (`EPI_MODE == 11`, `FUSE_AB == 1`,
-// `STATE_OUT == 2`, `OUT_I8 == 0`, `LINEAR == 1`, `LAZY_COMMIT == 0`) for `L107` (`TL=2`), `L59` (`TL=3`), & `L37` (`TL=4`):
+// Exact 0-ULP port of:
+//   - Linear (`LINEAR == 1, STATE_OUT == 2`, `tnx_gdn_verify_1disp_fused_ab_final`):
+//     `TL in {2..8}` (`L107`, `L59`, `L37`, `L70`, `L88`, `L108`, `L98`).
+//   - Branching-tree (`LINEAR == 0, STATE_OUT == 0`, `tnx_gdn_verify_1disp_fused_ab`):
+//     `TL in {3..8}` (`L87`, `L85`, `L94`, `L114`, `L135`, `L202`), reading `parents[6 * TL]`.
+// Both modes use `EPI_MODE == 11`, `FUSE_AB == 1`, `OUT_I8 == 0`, `LAZY_COMMIT == 0`, `N_K_SG = (TL<=4 ? 8 : 4)`:
 //   fused a/b dot-product from (x_in, w_ab) + conv1d(k=4) + SiLU + Q/K L2-RMSNorm
-//   + a/b softplus/exp/sigmoid + linear state recurrence
+//   + a/b softplus/exp/sigmoid + state recurrence
 //   + per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 + H=256 FWHT -> x_rot [TL, 4096],
-//   read-only replay prework (pk [TL, 16, 128], pv [TL, 32, 128], pg [TL, 32, 2], conv_in [1, 3+TL, 8192]),
-//   and final full-accept state (conv_out [1, 3, 8192], state_out [1, 32, 128, 128]).
+//   read-only replay prework (pk, pv, pg, conv_in), and (linear only) full-accept (conv_out, state_out).
 //
 // Live `conv_state` and `state_in` are strictly read-only. Zero user stack allocas.
 // Grid: `(1, HV / 2, B)` = `(1, 16, B)` threadgroups, Threadgroup: `(32, 32, 1)` (32 SGs/TG).
@@ -30,16 +33,18 @@ static_assert(TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES == 1040u && TNX_GDN_VERIFY_AB_
 
 namespace qs_hooks {
 
-template <int kTlVal>
+template <int kTlVal, bool kIsTreeVal = false>
 struct GdnVerify1DispLoader {
-    static_assert(kTlVal >= 2 && kTlVal <= 4, "GdnVerify1DispLoader currently specializes kTl in 2..4 (N_K_SG=8)");
+    static_assert(kTlVal >= 2 && kTlVal <= 8, "GdnVerify1DispLoader specializes kTl in 2..8");
+    static_assert(!kIsTreeVal || kTlVal >= 3, "GdnVerify1DispLoader tree mode requires kTl in 3..8");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
     QS_STATIC_CONSTEXPR int kConvDim = TNX_GDN_CONV_DIM;
     QS_STATIC_CONSTEXPR int kTl = kTlVal;
-    QS_STATIC_CONSTEXPR int kNKSg = 8;
+    QS_STATIC_CONSTEXPR bool kIsTree = kIsTreeVal;
+    QS_STATIC_CONSTEXPR int kNKSg = (kTlVal <= 4) ? 8 : 4;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -47,23 +52,20 @@ struct GdnVerify1DispLoader {
     }
 };
 
-struct GdnVerify1DispBf16Tl2Loader {
-    typedef GdnVerify1DispLoader<2> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
-};
+struct GdnVerify1DispBf16Tl2Loader { typedef GdnVerify1DispLoader<2, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl3Loader { typedef GdnVerify1DispLoader<3, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl4Loader { typedef GdnVerify1DispLoader<4, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl5Loader { typedef GdnVerify1DispLoader<5, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl6Loader { typedef GdnVerify1DispLoader<6, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl7Loader { typedef GdnVerify1DispLoader<7, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispBf16Tl8Loader { typedef GdnVerify1DispLoader<8, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
-struct GdnVerify1DispBf16Tl3Loader {
-    typedef GdnVerify1DispLoader<3> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
-};
-
-struct GdnVerify1DispBf16Tl4Loader {
-    typedef GdnVerify1DispLoader<4> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
-};
+struct GdnVerify1DispTreeBf16Tl3Loader { typedef GdnVerify1DispLoader<3, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispTreeBf16Tl4Loader { typedef GdnVerify1DispLoader<4, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispTreeBf16Tl5Loader { typedef GdnVerify1DispLoader<5, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispTreeBf16Tl6Loader { typedef GdnVerify1DispLoader<6, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispTreeBf16Tl7Loader { typedef GdnVerify1DispLoader<7, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispTreeBf16Tl8Loader { typedef GdnVerify1DispLoader<8, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
 struct GdnVerify1DispBf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -102,8 +104,9 @@ struct GdnVerify1DispCore {
         constexpr int HK = InLoader::kHk; // 16
         constexpr int HV = InLoader::kHv; // 32
         constexpr int GRP = HV / HK; // 2
-        constexpr int TL = InLoader::kTl; // 2 or 3
-        constexpr int N_K_SG = InLoader::kNKSg; // 8 (for TL <= 4)
+        constexpr int TL = InLoader::kTl; // 2..8
+        constexpr bool IS_TREE = InLoader::kIsTree;
+        constexpr int N_K_SG = InLoader::kNKSg; // 8 (TL<=4) or 4 (TL=5..8)
         constexpr int JOBS_PER_T = 4;
         constexpr uint C_DIM = TNX_GDN_CONV_DIM; // 8192
 
@@ -162,10 +165,6 @@ struct GdnVerify1DispCore {
         device float* pg_b = b.qs__op_pg + size_t(b_idx) * size_t(TL) * size_t(HV * 2);
         device bfloat* conv_in_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_in) +
             size_t(b_idx) * size_t(3 + TL) * size_t(C_DIM);
-        device bfloat* conv_out_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_out) +
-            size_t(b_idx) * size_t(3) * size_t(C_DIM);
-        device bfloat* state_out_b = reinterpret_cast<device bfloat*>(b.qs__op_state_out) +
-            size_t(b_idx) * size_t(HV) * 128u * 128u;
 
         // Stage 0: Fused A/B dot product from (x_in, w_ab) across TL * 8 SGs (matches EPI_MODE 11 FUSE_AB=1).
         if (sgid < uint(TL * N_K_SG)) {
@@ -235,17 +234,29 @@ struct GdnVerify1DispCore {
                     ? *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(C_DIM) + ch_base)
                     : *reinterpret_cast<const device vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
             };
-            const vec<bfloat, 4> tap0 = load_tap(t + 0);
-            const vec<bfloat, 4> tap1 = load_tap(t + 1);
-            const vec<bfloat, 4> tap2 = load_tap(t + 2);
-            const vec<bfloat, 4> tap3 = load_tap(t + 3);
+            vec<bfloat, 4> tap0, tap1, tap2, tap3;
+            if constexpr (IS_TREE) {
+                tap0 = load_tap(b.qs__op_parents[TL + t * 4 + 0]);
+                tap1 = load_tap(b.qs__op_parents[TL + t * 4 + 1]);
+                tap2 = load_tap(b.qs__op_parents[TL + t * 4 + 2]);
+                tap3 = load_tap(b.qs__op_parents[TL + t * 4 + 3]);
+            } else {
+                tap0 = load_tap(t + 0);
+                tap1 = load_tap(t + 1);
+                tap2 = load_tap(t + 2);
+                tap3 = load_tap(t + 3);
+            }
             const vec<bfloat, 4> cur_qkv = *reinterpret_cast<const device vec<bfloat, 4>*>(
                 qkv_b + size_t(t) * size_t(qs_stride) + ch_base);
 
-            if (t == 0 && (comp == 2 || write_hk)) {
-                *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
-                *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
-                *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+            if constexpr (!IS_TREE) {
+                device bfloat* conv_out_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_out) +
+                    size_t(b_idx) * size_t(3) * size_t(C_DIM);
+                if (t == 0 && (comp == 2 || write_hk)) {
+                    *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
+                    *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
+                    *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+                }
             }
             if (comp == 2 || write_hk) {
                 *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(3 + t) * size_t(C_DIM) + ch_base) = cur_qkv;
@@ -339,76 +350,168 @@ struct GdnVerify1DispCore {
             pg_b[(size_t(t_ab) * size_t(HV) + h_ab) * 2u + 1u] = bf;
         }
 
-        // Stage 3: Prefetch 8 state rows into SSA float4 registers, barrier, linear recurrence, store state_out.
+        // Stage 3: Prefetch state rows into SSA float4 registers, barrier, linear or branching-tree recurrence.
         auto load_st4 = [&](uint r_off) __attribute__((always_inline)) -> float4 {
             const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
             const vec<bfloat, 4> s4 = *reinterpret_cast<const device vec<bfloat, 4>*>(state_in_b + base);
             return float4(float(s4[0]), float(s4[1]), float(s4[2]), float(s4[3]));
         };
-        float4 st0 = load_st4(0u);
-        float4 st1 = load_st4(1u);
-        float4 st2 = load_st4(2u);
-        float4 st3 = load_st4(3u);
-        float4 st4 = load_st4(4u);
-        float4 st5 = load_st4(5u);
-        float4 st6 = load_st4(6u);
-        float4 st7 = load_st4(7u);
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (!IS_TREE) {
+            float4 st0 = load_st4(0u);
+            float4 st1 = load_st4(1u);
+            float4 st2 = load_st4(2u);
+            float4 st3 = load_st4(3u);
+            float4 st4 = load_st4(4u);
+            float4 st5 = load_st4(5u);
+            float4 st6 = load_st4(6u);
+            float4 st7 = load_st4(7u);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(full)
-        for (int t = 0; t < TL; ++t) {
-            const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
-            const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
-            const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
-            const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
-            const float g = smem.g_smem[t][h_local];
-            const float beta = smem.b_smem[t][h_local];
-            const vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base);
-            const vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + 4u);
+            for (int t = 0; t < TL; ++t) {
+                const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
+                const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
+                const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+                const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+                const float g = smem.g_smem[t][h_local];
+                const float beta = smem.b_smem[t][h_local];
+                const vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base);
+                const vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + 4u);
 
-            auto step_row = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
-                float kv_mem = 0.0f;
-                st.x = st.x * g; kv_mem += st.x * kk.x;
-                st.y = st.y * g; kv_mem += st.y * kk.y;
-                st.z = st.z * g; kv_mem += st.z * kk.z;
-                st.w = st.w * g; kv_mem += st.w * kk.w;
-                kv_mem = simd_sum(kv_mem);
-                const float delta = (vt_r - kv_mem) * beta;
-                float out = 0.0f;
-                st.x = st.x + kk.x * delta; out += st.x * qq.x;
-                st.y = st.y + kk.y * delta; out += st.y * qq.y;
-                st.z = st.z + kk.z * delta; out += st.z * qq.z;
-                st.w = st.w + kk.w * delta; out += st.w * qq.w;
-                out = simd_sum(out);
-                if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + r_off] = bfloat(out);
-                const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
-                st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
+                auto step_row = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
+                    float kv_mem = 0.0f;
+                    st.x = st.x * g; kv_mem += st.x * kk.x;
+                    st.y = st.y * g; kv_mem += st.y * kk.y;
+                    st.z = st.z * g; kv_mem += st.z * kk.z;
+                    st.w = st.w * g; kv_mem += st.w * kk.w;
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta = (vt_r - kv_mem) * beta;
+                    float out = 0.0f;
+                    st.x = st.x + kk.x * delta; out += st.x * qq.x;
+                    st.y = st.y + kk.y * delta; out += st.y * qq.y;
+                    st.z = st.z + kk.z * delta; out += st.z * qq.z;
+                    st.w = st.w + kk.w * delta; out += st.w * qq.w;
+                    out = simd_sum(out);
+                    if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + r_off] = bfloat(out);
+                    const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+                    st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
+                };
+
+                step_row(st0, float(vn0[0]), 0u);
+                step_row(st1, float(vn0[1]), 1u);
+                step_row(st2, float(vn0[2]), 2u);
+                step_row(st3, float(vn0[3]), 3u);
+                step_row(st4, float(vn1[0]), 4u);
+                step_row(st5, float(vn1[1]), 5u);
+                step_row(st6, float(vn1[2]), 6u);
+                step_row(st7, float(vn1[3]), 7u);
+            }
+
+            device bfloat* state_out_b = reinterpret_cast<device bfloat*>(b.qs__op_state_out) +
+                size_t(b_idx) * size_t(HV) * 128u * 128u;
+            auto store_st4 = [&](uint r_off, float4 st) __attribute__((always_inline)) {
+                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
+                *reinterpret_cast<device vec<bfloat, 4>*>(state_out_b + base) =
+                    vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
             };
+            store_st4(0u, st0);
+            store_st4(1u, st1);
+            store_st4(2u, st2);
+            store_st4(3u, st3);
+            store_st4(4u, st4);
+            store_st4(5u, st5);
+            store_st4(6u, st6);
+            store_st4(7u, st7);
+        } else {
+            // Branching-tree recurrence (LINEAR == 0, STATE_OUT == 0):
+            // 2-row tiled passes (4 passes x 2 rows) keep live KeptSlot2 state under ~36 regs
+            // even at TL=8 (0 LLVM AIR allocas, 0 register spills, bit-exact with v1 kept[TL][8]).
+            const float4 init0 = load_st4(0u);
+            const float4 init1 = load_st4(1u);
 
-            step_row(st0, float(vn0[0]), 0u);
-            step_row(st1, float(vn0[1]), 1u);
-            step_row(st2, float(vn0[2]), 2u);
-            step_row(st3, float(vn0[3]), 3u);
-            step_row(st4, float(vn1[0]), 4u);
-            step_row(st5, float(vn1[1]), 5u);
-            step_row(st6, float(vn1[2]), 6u);
-            step_row(st7, float(vn1[3]), 7u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            struct KeptSlot2 {
+                vec<bfloat, 4> r0, r1;
+            };
+            const device int* parents = b.qs__op_parents;
+
+            for (int rb = 0; rb < 8; rb += 2) {
+                float4 rs0 = (rb == 0) ? init0 : load_st4(uint(rb));
+                float4 rs1 = (rb == 0) ? init1 : load_st4(uint(rb + 1));
+                KeptSlot2 ks0 = {}, ks1 = {}, ks2 = {}, ks3 = {}, ks4 = {}, ks5 = {}, ks6 = {};
+
+#define TNX_GDN_TREE_ROW(ST_, VT_, R_OFF_, OUT_SR_)                                                 \
+                do {                                                                                \
+                    float kv_mem_ = 0.0f;                                                           \
+                    (ST_).x = (ST_).x * g_; kv_mem_ += (ST_).x * kk_.x;                             \
+                    (ST_).y = (ST_).y * g_; kv_mem_ += (ST_).y * kk_.y;                             \
+                    (ST_).z = (ST_).z * g_; kv_mem_ += (ST_).z * kk_.z;                             \
+                    (ST_).w = (ST_).w * g_; kv_mem_ += (ST_).w * kk_.w;                             \
+                    kv_mem_ = simd_sum(kv_mem_);                                                    \
+                    const float delta_ = ((VT_) - kv_mem_) * beta_;                                 \
+                    float out_ = 0.0f;                                                              \
+                    (ST_).x = (ST_).x + kk_.x * delta_; out_ += (ST_).x * qq_.x;                    \
+                    (ST_).y = (ST_).y + kk_.y * delta_; out_ += (ST_).y * qq_.y;                    \
+                    (ST_).z = (ST_).z + kk_.z * delta_; out_ += (ST_).z * qq_.z;                    \
+                    (ST_).w = (ST_).w + kk_.w * delta_; out_ += (ST_).w * qq_.w;                    \
+                    out_ = simd_sum(out_);                                                          \
+                    if (lane == 0u) smem.v_smem[t_s_][h_local * 128u + dv_base + (R_OFF_)] = bfloat(out_); \
+                    const vec<bfloat, 4> sr_ = vec<bfloat, 4>(bfloat((ST_).x), bfloat((ST_).y), bfloat((ST_).z), bfloat((ST_).w)); \
+                    (ST_) = float4(float(sr_[0]), float(sr_[1]), float(sr_[2]), float(sr_[3]));     \
+                    (OUT_SR_) = sr_;                                                                \
+                } while (0)
+
+#define TNX_GDN_TREE_STEP(T_IDX_, DO_SAVE_, SAVE_KS_)                                               \
+                do {                                                                                \
+                    constexpr int t_s_ = (T_IDX_);                                                  \
+                    const vec<bfloat, 4> kt_ = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t_s_] + lane * 4u); \
+                    const vec<bfloat, 4> qt_ = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t_s_] + lane * 4u); \
+                    const float4 kk_ = float4(float(kt_[0]), float(kt_[1]), float(kt_[2]), float(kt_[3])); \
+                    const float4 qq_ = float4(float(qt_[0]), float(qt_[1]), float(qt_[2]), float(qt_[3])); \
+                    const float g_ = smem.g_smem[t_s_][h_local];                                    \
+                    const float beta_ = smem.b_smem[t_s_][h_local];                                 \
+                    const float vt0_ = float(smem.v_smem[t_s_][h_local * 128u + dv_base + uint(rb)]); \
+                    const float vt1_ = float(smem.v_smem[t_s_][h_local * 128u + dv_base + uint(rb + 1)]); \
+                    if constexpr (t_s_ > 0) {                                                       \
+                        const int p_idx_ = parents[t_s_];                                           \
+                        if (p_idx_ != t_s_ - 1) {                                                   \
+                            KeptSlot2 kp_ = ks0;                                                    \
+                            if constexpr (t_s_ > 2) { if (p_idx_ == 1) kp_ = ks1; }                 \
+                            if constexpr (t_s_ > 3) { if (p_idx_ == 2) kp_ = ks2; }                 \
+                            if constexpr (t_s_ > 4) { if (p_idx_ == 3) kp_ = ks3; }                 \
+                            if constexpr (t_s_ > 5) { if (p_idx_ == 4) kp_ = ks4; }                 \
+                            if constexpr (t_s_ > 6) { if (p_idx_ == 5) kp_ = ks5; }                 \
+                            if constexpr (t_s_ > 7) { if (p_idx_ == 6) kp_ = ks6; }                 \
+                            rs0 = float4(float(kp_.r0[0]), float(kp_.r0[1]), float(kp_.r0[2]), float(kp_.r0[3])); \
+                            rs1 = float4(float(kp_.r1[0]), float(kp_.r1[1]), float(kp_.r1[2]), float(kp_.r1[3])); \
+                        }                                                                           \
+                    }                                                                               \
+                    vec<bfloat, 4> sr0_, sr1_;                                                      \
+                    TNX_GDN_TREE_ROW(rs0, vt0_, uint(rb), sr0_);                                    \
+                    TNX_GDN_TREE_ROW(rs1, vt1_, uint(rb + 1), sr1_);                                \
+                    if constexpr (DO_SAVE_) {                                                       \
+                        if (parents[5 * TL + t_s_] != 0) {                                          \
+                            (SAVE_KS_).r0 = sr0_;                                                   \
+                            (SAVE_KS_).r1 = sr1_;                                                   \
+                        }                                                                           \
+                    }                                                                               \
+                } while (0)
+
+                TNX_GDN_TREE_STEP(0, true, ks0);
+                TNX_GDN_TREE_STEP(1, true, ks1);
+                TNX_GDN_TREE_STEP(2, (TL > 3), ks2);
+                if constexpr (TL > 3) { TNX_GDN_TREE_STEP(3, (TL > 4), ks3); }
+                if constexpr (TL > 4) { TNX_GDN_TREE_STEP(4, (TL > 5), ks4); }
+                if constexpr (TL > 5) { TNX_GDN_TREE_STEP(5, (TL > 6), ks5); }
+                if constexpr (TL > 6) { TNX_GDN_TREE_STEP(6, (TL > 7), ks6); }
+                if constexpr (TL > 7) { TNX_GDN_TREE_STEP(7, false, ks6); }
+#undef TNX_GDN_TREE_STEP
+#undef TNX_GDN_TREE_ROW
+            }
         }
-
-        auto store_st4 = [&](uint r_off, float4 st) __attribute__((always_inline)) {
-            const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
-            *reinterpret_cast<device vec<bfloat, 4>*>(state_out_b + base) =
-                vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
-        };
-        store_st4(0u, st0);
-        store_st4(1u, st1);
-        store_st4(2u, st2);
-        store_st4(3u, st3);
-        store_st4(4u, st4);
-        store_st4(5u, st5);
-        store_st4(6u, st6);
-        store_st4(7u, st7);
 
         // Stage 4: Barrier + fused per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 + FWHT256 -> x_rot.
         threadgroup_barrier(mem_flags::mem_threadgroup);

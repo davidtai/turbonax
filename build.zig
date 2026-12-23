@@ -27,7 +27,10 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_decode_s1_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_decode_s2_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_grouped_s2_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp",
+    "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
@@ -62,6 +65,10 @@ const v2_kernel_units = [_][]const u8{
     "groups/quant/kernels/quant_h256_hooks.qkh.hpp",
     "groups/quant/kernels/hint8_rot_core.qkh.hpp",
     "groups/quant/kernels/quant_b256_core.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_dyn_conv_v2_core.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_norm_rope_swiglu_core.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -141,6 +148,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const dflash2_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/dflash2/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -162,6 +175,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "hc_graphs", .module = hc_host_graphs },
                 .{ .name = "dense_int8_graphs", .module = dense_int8_host_graphs },
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
+                .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
             },
         }),
@@ -241,6 +255,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const dflash2_mod = b.addModule("turbonax_dflash2", .{
+        .root_source_file = b.path("groups/dflash2/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
@@ -296,6 +320,15 @@ pub fn build(b: *std.Build) void {
     const run_dense_int8_unit = b.addRunArtifact(dense_int8_unit_test);
     v2_step.dependOn(&run_dense_int8_unit.step);
     step.dependOn(&run_dense_int8_unit.step);
+
+    const dflash2_unit_test = b.addTest(.{
+        .name = "turbonax-dflash2-test",
+        .root_module = dflash2_mod,
+        .filters = v2_filters,
+    });
+    const run_dflash2_unit = b.addRunArtifact(dflash2_unit_test);
+    v2_step.dependOn(&run_dflash2_unit.step);
+    step.dependOn(&run_dflash2_unit.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -372,6 +405,7 @@ pub fn build(b: *std.Build) void {
     });
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
+    const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
 
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
@@ -791,6 +825,56 @@ pub fn build(b: *std.Build) void {
     const run_pr14_gpu = b.addRunArtifact(pr14_abba_test);
     run_pr14_gpu.has_side_effects = true;
     gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
+
+    // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
+    const v1_dflash2_wf = b.addWriteFiles();
+    const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|
+        .{ .cwd_relative = p }
+    else
+        v1_dflash2_wf.add("empty_dflash2.zig", "");
+
+    const pr15_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pr15_dflash2_verify_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
+        },
+    });
+    pr15_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    pr15_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
+    pr15_gate_mod.addAnonymousImport("v1_epilogue_metal", .{ .root_source_file = b.path("src/qwen4/epilogue.metal") });
+    pr15_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
+    pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pr15_gate_mod.addAnonymousImport("v1_dflash2_zig", .{ .root_source_file = v1_dflash2_lazy });
+
+    const pr15_parity_test = b.addTest(.{
+        .name = "turbonax-pr15-dflash2-verify-parity",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-pr15-dflash2-verify-parity:"},
+    });
+    const pr15_abba_test = b.addTest(.{
+        .name = "turbonax-pr15-dflash2-verify-gate",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-pr15-dflash2-verify-abba:"},
+    });
+    const gpu_pr15_compile_step = b.step("gpu-pr15-compile", "Compile PR #15 DFlash2 + M=4..8 verify + Q2 LM-head GPU parity and A/B/B/A gate");
+    gpu_pr15_compile_step.dependOn(&pr15_parity_test.step);
+    gpu_pr15_compile_step.dependOn(&pr15_abba_test.step);
+
+    const gpu_pr15_parity_step = b.step("gpu-pr15-parity", "Run PR #15 GPU 0-ULP parity + f64 oracles + 18 GPU mutants (correctness only, no timing)");
+    const run_pr15_parity = b.addRunArtifact(pr15_parity_test);
+    run_pr15_parity.has_side_effects = true;
+    gpu_pr15_parity_step.dependOn(&run_pr15_parity.step);
+
+    const gpu_pr15_gate_step = b.step("gpu-pr15-gate", "Run PR #15 GPU gate (0-ULP + 1-process M5 Ultra A/B/B/A + f64 oracles + 18 GPU mutants)");
+    const run_pr15_gpu = b.addRunArtifact(pr15_abba_test);
+    run_pr15_gpu.has_side_effects = true;
+    gpu_pr15_gate_step.dependOn(&run_pr15_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

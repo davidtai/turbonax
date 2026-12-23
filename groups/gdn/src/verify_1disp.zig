@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_verify_1disp_fused_ab_final`
-//! (`GdnVerify1DispCore`, compile-time `TL`-specialized graphs:
-//!   - `L107` (`TL=2`) -> `gdn_verify_1disp_fused_ab_final_tl2_bf16` (`2,592 B` SMEM)
-//!   - `L59`  (`TL=3`) -> `gdn_verify_1disp_fused_ab_final_tl3_bf16` (`3,632 B` SMEM)
-//!   - `L37`  (`TL=4`) -> `gdn_verify_1disp_fused_ab_final_tl4_bf16` (`4,672 B` SMEM))
+//! Fail-closed Quicksilver CBC runtime dispatch for `tnx_gdn_verify_1disp_fused_ab[_final]`
+//! (`GdnVerify1DispCore`, compile-time `TL`-specialized graphs):
+//!   - Linear (`FINAL=1, LINEAR=1`, `TL in {2..8}`): `L107`, `L59`, `L37`, `L70`, `L88`, `L108`, `L98`
+//!   - Branching-tree (`FINAL=0, LINEAR=0`, `TL in {3..8}`): `L87`, `L85`, `L94`, `L114`, `L135`, `L202`
+//!   - Explicitly refuses unserved `TL=0, 1, 9..12` (and `TL=2` on tree).
 //!
 //! Read-only speculative verify pass: live `conv_state` and `state_in` are strictly read-only
 //! (aliasing any output with `conv_state` or `state_in` fails closed in `op_contract`). Emits
@@ -27,7 +27,8 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 1024; // (32, 32, 1)
 
 // ── Single-owner served domain tables (read by both validator and GPU/unit gates) ──
-pub const SERVED_TLS = graphs.SUPPORTED_VERIFY_1DISP_TLS; // { 2, 3, 4 }
+pub const SERVED_TLS = graphs.SUPPORTED_VERIFY_1DISP_TLS; // { 2, 3, 4, 5, 6, 7, 8 }
+pub const SERVED_TREE_TLS = graphs.SUPPORTED_VERIFY_1DISP_TREE_TLS; // { 3, 4, 5, 6, 7, 8 }
 pub const MAX_BATCH: u32 = graphs.SUPPORTED_VERIFY_1DISP_MAX_BATCH; // 1
 pub const SUPPORTED_HK: u32 = graphs.SUPPORTED_HK; // 16
 pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
@@ -55,6 +56,11 @@ pub const SERVED_Z_LAYOUTS = [_]ZLayout{
 
 pub fn isServedTl(tl: u32) bool {
     inline for (SERVED_TLS) |s| if (s == tl) return true;
+    return false;
+}
+
+pub fn isServedTreeTl(tl: u32) bool {
+    inline for (SERVED_TREE_TLS) |s| if (s == tl) return true;
     return false;
 }
 
@@ -87,6 +93,62 @@ pub fn bundleForTl(tl: u32) op_contract.Error!qs.KernelBundle {
             .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_msl,
             .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_math_mode,
         },
+        5 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_final_tl5_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl5_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl5_bf16_metal_math_mode,
+        },
+        6 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_final_tl6_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl6_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl6_bf16_metal_math_mode,
+        },
+        7 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_final_tl7_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl7_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl7_bf16_metal_math_mode,
+        },
+        8 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_final_tl8_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_final_tl8_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_final_tl8_bf16_metal_math_mode,
+        },
+        else => error.InvalidShape,
+    };
+}
+
+pub fn treeBundleForTl(tl: u32) op_contract.Error!qs.KernelBundle {
+    return switch (tl) {
+        3 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl3_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl3_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl3_bf16_metal_math_mode,
+        },
+        4 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl4_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl4_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl4_bf16_metal_math_mode,
+        },
+        5 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl5_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl5_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl5_bf16_metal_math_mode,
+        },
+        6 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl6_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl6_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl6_bf16_metal_math_mode,
+        },
+        7 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl7_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl7_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl7_bf16_metal_math_mode,
+        },
+        8 => .{
+            .fn_name_z = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl8_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl8_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_verify_1disp_fused_ab_tree_tl8_bf16_metal_math_mode,
+        },
         else => error.InvalidShape,
     };
 }
@@ -96,6 +158,10 @@ pub fn smemBytesForTl(tl: u32) op_contract.Error!u32 {
         2 => graphs.VERIFY_1DISP_TL2_SMEM_BYTES,
         3 => graphs.VERIFY_1DISP_TL3_SMEM_BYTES,
         4 => graphs.VERIFY_1DISP_TL4_SMEM_BYTES,
+        5 => graphs.VERIFY_1DISP_TL5_SMEM_BYTES,
+        6 => graphs.VERIFY_1DISP_TL6_SMEM_BYTES,
+        7 => graphs.VERIFY_1DISP_TL7_SMEM_BYTES,
+        8 => graphs.VERIFY_1DISP_TL8_SMEM_BYTES,
         else => error.InvalidShape,
     };
 }
@@ -382,6 +448,10 @@ pub const VERIFY_1DISP_CONTRACT: op_contract.OpContract(Verify1DispArg, common.R
             fusion_gen.gdn_verify_1disp_fused_ab_final_tl2_bf16_metal_fn,
             fusion_gen.gdn_verify_1disp_fused_ab_final_tl3_bf16_metal_fn,
             fusion_gen.gdn_verify_1disp_fused_ab_final_tl4_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_final_tl5_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_final_tl6_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_final_tl7_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_final_tl8_bf16_metal_fn,
         },
     }),
     .dims = validateVerify1DispDims,
@@ -393,19 +463,32 @@ pub fn encodeVerify1DispWithPso(
     spec: Verify1DispSpec,
 ) common.DispatchError!common.DispatchResult {
     comptime {
-        const r2 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single;
-        const r3 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl3_bf16.single;
-        const r4 = graphs.graph_gdn_verify_1disp_fused_ab_final_tl4_bf16.single;
+        @setEvalBranchQuota(400_000);
+        const RootT = @TypeOf(graphs.graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single);
+        const roots = [_]RootT{
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl3_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl4_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl5_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl6_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl7_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_final_tl8_bf16.single,
+        };
+        const r0 = roots[0];
         for ([_][]const u8{
             "qkv", "x_in", "w_ab", "conv_state", "state_in", "conv_w",
             "a_log", "dt_bias", "q_scale", "k_scale", "z_buf", "norm_w",
             "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out",
         }) |nm| {
-            if (common.bufSlot(r2, nm) != common.bufSlot(r3, nm) or common.bufSlot(r2, nm) != common.bufSlot(r4, nm))
-                @compileError("verify_1disp tl2/tl3/tl4 buffer slot mismatch: " ++ nm);
+            for (roots[1..]) |ri| {
+                if (common.bufSlot(r0, nm) != common.bufSlot(ri, nm))
+                    @compileError("verify_1disp linear buffer slot mismatch: " ++ nm);
+            }
         }
-        if (common.paramsSlot(r2) != common.paramsSlot(r3) or common.paramsSlot(r2) != common.paramsSlot(r4))
-            @compileError("verify_1disp tl2/tl3/tl4 params slot mismatch");
+        for (roots[1..]) |ri| {
+            if (common.paramsSlot(r0) != common.paramsSlot(ri))
+                @compileError("verify_1disp linear params slot mismatch");
+        }
     }
     const facts: op_contract.Facts(Verify1DispArg) = .init(.{
         .qkv = spec.qkv.facts(),
@@ -492,6 +575,330 @@ pub fn encodeVerify1Disp(
     return encodeVerify1DispWithPso(enc, pso, spec);
 }
 
+// ── Branching-Tree Verify (`LINEAR=0, STATE_OUT=0`, `TL in {3..8}`) ──────────
+
+pub const Verify1DispTreeSpec = struct {
+    qkv: qs.Tensor,
+    x_in: qs.Tensor,
+    w_ab: qs.Tensor,
+    conv_state: qs.Tensor,
+    state_in: qs.Tensor,
+    conv_w: qs.Tensor,
+    a_log: qs.Tensor,
+    dt_bias: qs.Tensor,
+    q_scale: qs.Tensor,
+    k_scale: qs.Tensor,
+    /// Packed `[6 * TL]` i32: `[0..TL)` parent indices, `[TL..5*TL)` conv1d tap rows, `[5*TL..6*TL)` keep flags.
+    parents: qs.Tensor,
+    z_buf: qs.Tensor,
+    norm_w: qs.Tensor,
+    x_rot: qs.Tensor,
+    pk: qs.Tensor,
+    pv: qs.Tensor,
+    pg: qs.Tensor,
+    conv_in: qs.Tensor,
+    z_off: u32 = graphs.SUPPORTED_Z_OFF,
+    eps: f32 = 1e-6,
+};
+
+pub const Verify1DispTreeArg = enum(u8) {
+    qkv,
+    x_in,
+    w_ab,
+    conv_state,
+    state_in,
+    conv_w,
+    a_log,
+    dt_bias,
+    q_scale,
+    k_scale,
+    parents,
+    z_buf,
+    norm_w,
+    x_rot,
+    pk,
+    pv,
+    pg,
+    conv_in,
+};
+
+const DT_I32: op_contract.DTypeSet = op_contract.DTypeSet.only(.int32);
+
+fn validateVerify1DispTreeDims(
+    facts: *const op_contract.Facts(Verify1DispTreeArg),
+    cfg: Verify1DispConfig,
+) op_contract.Error!op_contract.Need(Verify1DispTreeArg, Verify1DispDims) {
+    if (!std.math.isFinite(cfg.eps) or cfg.eps <= 0.0) return error.InvalidShape;
+
+    const qkv = facts.get(.qkv) orelse return error.InvalidShape;
+    const xi = facts.get(.x_in) orelse return error.InvalidShape;
+    const wab = facts.get(.w_ab) orelse return error.InvalidShape;
+    const cs = facts.get(.conv_state) orelse return error.InvalidShape;
+    const si = facts.get(.state_in) orelse return error.InvalidShape;
+    const cw = facts.get(.conv_w) orelse return error.InvalidShape;
+    const al = facts.get(.a_log) orelse return error.InvalidShape;
+    const dtb = facts.get(.dt_bias) orelse return error.InvalidShape;
+    const qsc = facts.get(.q_scale) orelse return error.InvalidShape;
+    const ksc = facts.get(.k_scale) orelse return error.InvalidShape;
+    const par = facts.get(.parents) orelse return error.InvalidShape;
+    const zb = facts.get(.z_buf) orelse return error.InvalidShape;
+    const nw = facts.get(.norm_w) orelse return error.InvalidShape;
+    const xr = facts.get(.x_rot) orelse return error.InvalidShape;
+    const pk = facts.get(.pk) orelse return error.InvalidShape;
+    const pv = facts.get(.pv) orelse return error.InvalidShape;
+    const pg = facts.get(.pg) orelse return error.InvalidShape;
+    const ci = facts.get(.conv_in) orelse return error.InvalidShape;
+
+    const batch = try op_contract.checkedPosDimU32(si.shape[0]);
+    if (batch > MAX_BATCH) return error.InvalidShape;
+
+    const qkv_rc = try extract2dOr3d(qkv);
+    const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
+    if (!isServedTreeTl(tl)) return error.InvalidShape;
+    const qs_stride = try op_contract.checkedPosDimU32(qkv_rc.cols);
+    if (!isServedQsStride(qs_stride)) return error.InvalidShape;
+
+    const x_rc = try extract2dOr3d(xi);
+    if (x_rc.rows != qkv_rc.rows) return error.InvalidShape;
+    const k_dim = try op_contract.checkedPosDimU32(x_rc.cols);
+    if (k_dim != SUPPORTED_K_DIM) return error.InvalidShape;
+    if (wab.shape[0] != @as(i32, @intCast(k_dim)) or wab.shape[1] != @as(i32, @intCast(2 * SUPPORTED_HV))) {
+        return error.InvalidShape;
+    }
+
+    if (par.shape[0] != @as(i32, @intCast(6 * tl))) return error.InvalidShape;
+
+    const z_rc = try extract2dOr3d(zb);
+    if (z_rc.rows != qkv_rc.rows) return error.InvalidShape;
+    const z_stride = try op_contract.checkedPosDimU32(z_rc.cols);
+    if (!isServedZLayout(z_stride, cfg.z_off)) return error.InvalidShape;
+
+    const cs_rc = try extract2dOr3d(cs);
+    const ci_rc = try extract2dOr3d(ci);
+    if (cs_rc.rows != SUPPORTED_CONV_STATE_ROWS or cs_rc.cols != SUPPORTED_CONV_DIM) return error.InvalidShape;
+    if (ci_rc.rows != @as(i32, @intCast(SUPPORTED_CONV_STATE_ROWS + tl)) or ci_rc.cols != SUPPORTED_CONV_DIM) return error.InvalidShape;
+
+    if (si.shape[1] != SUPPORTED_HV or si.shape[2] != SUPPORTED_DV or si.shape[3] != SUPPORTED_DK) return error.InvalidShape;
+
+    const pk_d = try extract3dOr4d(pk);
+    const pv_d = try extract3dOr4d(pv);
+    const pg_d = try extract3dOr4d(pg);
+    if (pk_d.d0 != qkv_rc.rows or pk_d.d1 != SUPPORTED_HK or pk_d.d2 != SUPPORTED_DK) return error.InvalidShape;
+    if (pv_d.d0 != qkv_rc.rows or pv_d.d1 != SUPPORTED_HV or pv_d.d2 != SUPPORTED_DV) return error.InvalidShape;
+    if (pg_d.d0 != qkv_rc.rows or pg_d.d1 != SUPPORTED_HV or pg_d.d2 != 2) return error.InvalidShape;
+
+    if (cw.shape[0] != SUPPORTED_CONV_DIM or cw.shape[1] != SUPPORTED_CONV_TAPS) return error.InvalidShape;
+    if (al.shape[0] != SUPPORTED_HV or dtb.shape[0] != SUPPORTED_HV) return error.InvalidShape;
+    if (qsc.ndim == 1 and qsc.shape[0] != 1) return error.InvalidShape;
+    if (ksc.ndim == 1 and ksc.shape[0] != 1) return error.InvalidShape;
+    if (nw.shape[0] != SUPPORTED_DV) return error.InvalidShape;
+    if (xr.shape[0] != qkv_rc.rows or xr.shape[1] != SUPPORTED_ROW_DIM) return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xi, 16) or
+        !op_contract.isByteOffsetAligned(pk, 16) or
+        !op_contract.isByteOffsetAligned(pv, 16) or
+        !op_contract.isByteOffsetAligned(qkv, 8) or
+        !op_contract.isByteOffsetAligned(cs, 8) or
+        !op_contract.isByteOffsetAligned(si, 8) or
+        !op_contract.isByteOffsetAligned(cw, 8) or
+        !op_contract.isByteOffsetAligned(zb, 8) or
+        !op_contract.isByteOffsetAligned(nw, 8) or
+        !op_contract.isByteOffsetAligned(xr, 8) or
+        !op_contract.isByteOffsetAligned(ci, 8) or
+        !op_contract.isByteOffsetAligned(wab, 4) or
+        !op_contract.isByteOffsetAligned(par, 4) or
+        !op_contract.isByteOffsetAligned(pg, 4) or
+        !op_contract.isByteOffsetAligned(al, 2) or
+        !op_contract.isByteOffsetAligned(dtb, 2) or
+        !op_contract.isByteOffsetAligned(qsc, 2) or
+        !op_contract.isByteOffsetAligned(ksc, 2))
+    {
+        return error.InvalidShape;
+    }
+
+    const st_elems: u64 = @as(u64, SUPPORTED_HV) * SUPPORTED_DV * SUPPORTED_DK;
+    const conv_elems: u64 = @as(u64, SUPPORTED_CONV_STATE_ROWS) * SUPPORTED_CONV_DIM;
+    return .{
+        .dims = .{
+            .batch = batch,
+            .tl = tl,
+            .qs_stride = qs_stride,
+            .k_dim = k_dim,
+            .z_off = cfg.z_off,
+            .z_stride = z_stride,
+            .eps_bits = @bitCast(cfg.eps),
+        },
+        .elems = .init(.{
+            .qkv = try op_contract.checkedMulU64(tl, qs_stride),
+            .x_in = try op_contract.checkedMulU64(tl, k_dim),
+            .w_ab = try op_contract.checkedMulU64(k_dim, 2 * SUPPORTED_HV),
+            .conv_state = conv_elems,
+            .state_in = st_elems,
+            .conv_w = @as(u64, SUPPORTED_CONV_DIM) * SUPPORTED_CONV_TAPS,
+            .a_log = SUPPORTED_HV,
+            .dt_bias = SUPPORTED_HV,
+            .q_scale = 1,
+            .k_scale = 1,
+            .parents = @as(u64, 6) * tl,
+            .z_buf = try op_contract.checkedMulU64(tl, z_stride),
+            .norm_w = SUPPORTED_DV,
+            .x_rot = try op_contract.checkedMulU64(tl, SUPPORTED_ROW_DIM),
+            .pk = try op_contract.checkedMulU64(tl, SUPPORTED_HK * SUPPORTED_DK),
+            .pv = try op_contract.checkedMulU64(tl, SUPPORTED_HV * SUPPORTED_DV),
+            .pg = try op_contract.checkedMulU64(tl, SUPPORTED_HV * 2),
+            .conv_in = try op_contract.checkedMulU64(SUPPORTED_CONV_STATE_ROWS + tl, SUPPORTED_CONV_DIM),
+        }),
+    };
+}
+
+pub const VERIFY_1DISP_TREE_CONTRACT: op_contract.OpContract(Verify1DispTreeArg, common.Route, Verify1DispConfig, Verify1DispDims) = .{
+    .args = .init(.{
+        .qkv = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .x_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .w_ab = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .conv_state = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .state_in = roArg(op_contract.Rank.exact(4), DT_BF16),
+        .conv_w = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .a_log = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .dt_bias = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .q_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
+        .k_scale = roArg(op_contract.Rank.range(0, 1), DT_BF16),
+        .parents = roArg(op_contract.Rank.exact(1), DT_I32),
+        .z_buf = roArg(op_contract.Rank.range(2, 3), DT_BF16),
+        .norm_w = roArg(op_contract.Rank.exact(1), DT_BF16),
+        .x_rot = woArg(op_contract.Rank.exact(2), DT_BF16),
+        .pk = woArg(op_contract.Rank.range(3, 4), DT_F32),
+        .pv = woArg(op_contract.Rank.range(3, 4), DT_F32),
+        .pg = woArg(op_contract.Rank.range(3, 4), DT_F32),
+        .conv_in = woArg(op_contract.Rank.range(2, 3), DT_BF16),
+    }),
+    .kernels = .init(.{
+        .metal = &.{
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl3_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl4_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl5_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl6_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl7_bf16_metal_fn,
+            fusion_gen.gdn_verify_1disp_fused_ab_tree_tl8_bf16_metal_fn,
+        },
+    }),
+    .dims = validateVerify1DispTreeDims,
+};
+
+pub fn encodeVerify1DispTreeWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Verify1DispTreeSpec,
+) common.DispatchError!common.DispatchResult {
+    comptime {
+        @setEvalBranchQuota(400_000);
+        const RootT = @TypeOf(graphs.graph_gdn_verify_1disp_fused_ab_tree_tl3_bf16.single);
+        const roots = [_]RootT{
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl3_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl4_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl5_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl6_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl7_bf16.single,
+            graphs.graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16.single,
+        };
+        const r0 = roots[0];
+        for ([_][]const u8{
+            "qkv", "x_in", "w_ab", "conv_state", "state_in", "conv_w",
+            "a_log", "dt_bias", "q_scale", "k_scale", "parents", "z_buf", "norm_w",
+            "x_rot", "pk", "pv", "pg", "conv_in",
+        }) |nm| {
+            for (roots[1..]) |ri| {
+                if (common.bufSlot(r0, nm) != common.bufSlot(ri, nm))
+                    @compileError("verify_1disp tree buffer slot mismatch: " ++ nm);
+            }
+        }
+        for (roots[1..]) |ri| {
+            if (common.paramsSlot(r0) != common.paramsSlot(ri))
+                @compileError("verify_1disp tree params slot mismatch");
+        }
+    }
+    const facts: op_contract.Facts(Verify1DispTreeArg) = .init(.{
+        .qkv = spec.qkv.facts(),
+        .x_in = spec.x_in.facts(),
+        .w_ab = spec.w_ab.facts(),
+        .conv_state = spec.conv_state.facts(),
+        .state_in = spec.state_in.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .a_log = spec.a_log.facts(),
+        .dt_bias = spec.dt_bias.facts(),
+        .q_scale = spec.q_scale.facts(),
+        .k_scale = spec.k_scale.facts(),
+        .parents = spec.parents.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot.facts(),
+        .pk = spec.pk.facts(),
+        .pv = spec.pv.facts(),
+        .pg = spec.pg.facts(),
+        .conv_in = spec.conv_in.facts(),
+    });
+    const v = try op_contract.validate(&VERIFY_1DISP_TREE_CONTRACT, .metal, &facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const bundle = try treeBundleForTl(v.dims.tl);
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = try smemBytesForTl(v.dims.tl),
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_gdn_verify_1disp_fused_ab_tree_tl3_bf16.single;
+    const p: graphs.Verify1DispParams = .{
+        .qs_stride = v.dims.qs_stride,
+        .k_dim = v.dims.k_dim,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    };
+    const grid: [3]u32 = .{ 1, SUPPORTED_HV / 2, v.dims.batch };
+    const tg: [3]u32 = .{ SIMD_WIDTH, 32, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.qkv, comptime common.bufSlot(root, "qkv"));
+    try enc.setTensorReadOnly(spec.x_in, comptime common.bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(spec.w_ab, comptime common.bufSlot(root, "w_ab"));
+    try enc.setTensorReadOnly(spec.conv_state, comptime common.bufSlot(root, "conv_state"));
+    try enc.setTensorReadOnly(spec.state_in, comptime common.bufSlot(root, "state_in"));
+    try enc.setTensorReadOnly(spec.conv_w, comptime common.bufSlot(root, "conv_w"));
+    try enc.setTensorReadOnly(spec.a_log, comptime common.bufSlot(root, "a_log"));
+    try enc.setTensorReadOnly(spec.dt_bias, comptime common.bufSlot(root, "dt_bias"));
+    try enc.setTensorReadOnly(spec.q_scale, comptime common.bufSlot(root, "q_scale"));
+    try enc.setTensorReadOnly(spec.k_scale, comptime common.bufSlot(root, "k_scale"));
+    try enc.setTensorReadOnly(spec.parents, comptime common.bufSlot(root, "parents"));
+    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
+    try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
+    try enc.setTensor(spec.pk, comptime common.bufSlot(root, "pk"));
+    try enc.setTensor(spec.pv, comptime common.bufSlot(root, "pv"));
+    try enc.setTensor(spec.pg, comptime common.bufSlot(root, "pg"));
+    try enc.setTensor(spec.conv_in, comptime common.bufSlot(root, "conv_in"));
+    try enc.setValue(graphs.Verify1DispParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+pub fn encodeVerify1DispTree(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Verify1DispTreeSpec,
+) common.DispatchError!common.DispatchResult {
+    const qkv_rc = try extract2dOr3d(spec.qkv.facts());
+    const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
+    const bundle = try treeBundleForTl(tl);
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    return encodeVerify1DispTreeWithPso(enc, pso, spec);
+}
+
 fn makeDummyTensor(shape: []const i32, dtype: qs.DType, buf_id: usize) qs.Tensor {
     return qs.Tensor.initContiguous(
         @ptrFromInt(buf_id * 4096),
@@ -544,11 +951,49 @@ test "gdn/verify_1disp: comptime ABI slots, TL={2,3,4} domain, read-only aliasin
         _ = try smemBytesForTl(tl);
     }
 
-    // Unserved TL boundaries (0, 1, 5, 8) fail closed.
-    for ([_]usize{ 0, 1, 5, 8 }) |bad_t| {
+    // Unserved TL boundaries (0, 1, 9, 10, 11, 12) fail closed.
+    for ([_]usize{ 0, 1, 9, 10, 11, 12 }) |bad_t| {
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_CONTRACT, .metal, &mk(bad_t), cfg_joined));
         try std.testing.expectError(error.InvalidShape, bundleForTl(@intCast(bad_t)));
     }
+
+    // Branching-tree contract: TL in {3..8} accepted; {0, 1, 2, 9, 10, 11, 12} refused; aliasing refused.
+    const mkTree = struct {
+        fn facts(t: usize) op_contract.Facts(Verify1DispTreeArg) {
+            return .init(.{
+                .qkv = common.makeFakeFacts(&.{ 1, t, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1),
+                .x_in = common.makeFakeFacts(&.{ 1, t, SUPPORTED_K_DIM }, .bfloat16, 2),
+                .w_ab = common.makeFakeFacts(&.{ SUPPORTED_K_DIM, 2 * SUPPORTED_HV }, .bfloat16, 3),
+                .conv_state = common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 4),
+                .state_in = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 5),
+                .conv_w = common.makeFakeFacts(&.{ SUPPORTED_CONV_DIM, SUPPORTED_CONV_TAPS }, .bfloat16, 6),
+                .a_log = common.makeFakeFacts(&.{SUPPORTED_HV}, .bfloat16, 7),
+                .dt_bias = common.makeFakeFacts(&.{SUPPORTED_HV}, .bfloat16, 8),
+                .q_scale = common.makeFakeFacts(&.{1}, .bfloat16, 9),
+                .k_scale = common.makeFakeFacts(&.{1}, .bfloat16, 10),
+                .parents = common.makeFakeFacts(&.{6 * t}, .int32, 11),
+                .z_buf = common.makeFakeFacts(&.{ 1, t, graphs.SUPPORTED_Z_STRIDE }, .bfloat16, 1),
+                .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 12),
+                .x_rot = common.makeFakeFacts(&.{ t, SUPPORTED_ROW_DIM }, .bfloat16, 13),
+                .pk = common.makeFakeFacts(&.{ 1, t, SUPPORTED_HK, SUPPORTED_DK }, .float32, 14),
+                .pv = common.makeFakeFacts(&.{ 1, t, SUPPORTED_HV, SUPPORTED_DV }, .float32, 15),
+                .pg = common.makeFakeFacts(&.{ 1, t, SUPPORTED_HV, 2 }, .float32, 16),
+                .conv_in = common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS + t, SUPPORTED_CONV_DIM }, .bfloat16, 17),
+            });
+        }
+    }.facts;
+    inline for (SERVED_TREE_TLS) |tl| {
+        const vt = try op_contract.validate(&VERIFY_1DISP_TREE_CONTRACT, .metal, &mkTree(tl), cfg_joined);
+        try std.testing.expectEqual(tl, vt.dims.tl);
+        _ = try treeBundleForTl(tl);
+    }
+    for ([_]usize{ 0, 1, 2, 9, 10, 11, 12 }) |bad_t| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_TREE_CONTRACT, .metal, &mkTree(bad_t), cfg_joined));
+        try std.testing.expectError(error.InvalidShape, treeBundleForTl(@intCast(bad_t)));
+    }
+    var bad_tree_alias = mkTree(4);
+    bad_tree_alias.set(.conv_in, common.makeFakeFacts(&.{ 1, SUPPORTED_CONV_STATE_ROWS + 4, SUPPORTED_CONV_DIM }, .bfloat16, 4));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VERIFY_1DISP_TREE_CONTRACT, .metal, &bad_tree_alias, cfg_joined));
 
     // Aliasing live state_in or conv_state with outputs MUST fail closed.
     var bad_st_alias = mk(3);

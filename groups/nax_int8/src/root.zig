@@ -11,7 +11,9 @@ pub const prefill_route_sort = @import("prefill_route_sort.zig");
 pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 pub const moe_coop_b256 = @import("moe_coop_b256.zig");
 pub const hint4l_moe_decode = @import("hint4l_moe_decode.zig");
+pub const hint4l_moe_grouped = @import("hint4l_moe_grouped.zig");
 pub const moe_dense_stage1 = @import("moe_dense_stage1.zig");
+pub const q2_lm_head = @import("q2_lm_head.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -36,6 +38,12 @@ pub const encodeHint4lMoeDecodeS1SharedFast = hint4l_moe_decode.encodeHint4lMoeD
 pub const encodeHint4lMoeDecodeS2WsumInlineShared = hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared;
 pub const Hint4lDecodeS1Spec = hint4l_moe_decode.Hint4lDecodeS1Spec;
 pub const Hint4lDecodeS2Spec = hint4l_moe_decode.Hint4lDecodeS2Spec;
+pub const encodeHint4lMoeGroupedS1 = hint4l_moe_grouped.encodeHint4lMoeGroupedS1;
+pub const encodeHint4lMoeGroupedS1WithPso = hint4l_moe_grouped.encodeHint4lMoeGroupedS1WithPso;
+pub const encodeHint4lMoeGroupedS2 = hint4l_moe_grouped.encodeHint4lMoeGroupedS2;
+pub const encodeHint4lMoeGroupedS2WithPso = hint4l_moe_grouped.encodeHint4lMoeGroupedS2WithPso;
+pub const Hint4lGroupedS1Spec = hint4l_moe_grouped.Hint4lGroupedS1Spec;
+pub const Hint4lGroupedS2Spec = hint4l_moe_grouped.Hint4lGroupedS2Spec;
 pub const GroupSmallMSpec = moe_route_gate.GroupSmallMSpec;
 pub const GroupSmallMHybridSpec = moe_route_gate.GroupSmallMHybridSpec;
 pub const RotRouterGateSpec = moe_route_gate.RotRouterGateSpec;
@@ -83,5 +91,7 @@ test {
     _ = moe_det5_finalize;
     _ = moe_coop_b256;
     _ = hint4l_moe_decode;
+    _ = hint4l_moe_grouped;
     _ = moe_dense_stage1;
+    _ = q2_lm_head;
 }

@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fail-closed Quicksilver Metal 4.0 OpContract dispatchers for all 11 DFlash2 graphs (`groups/dflash2/`).
+//!
+//! Mirrors every host refusal and split-K planning rule in v1 `dflash2.zig`:
+//!   - `planAttnSplits(total_keys, splits_cfg)` matches `computeSplitsAndKps` line-for-line
+//!   - Ticketed `op_contract` validation (shape, dtype, alignment, non-aliasing, `kernel_id`, SIMD=32, TG cap)
+//!   - Zero `MLX_SERVE` runtime dependencies.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const gen = @import("turbonax_fusion_generated");
+const graphs = @import("graphs.zig");
+
+const op_contract = qs.op_contract;
+const Tensor = qs.Tensor;
+
+pub const Route = enum { metal };
+
+pub const Error = error{
+    UnsupportedDtype,
+    InvalidShape,
+    BufferTooSmall,
+    UnalignedBuffer,
+    AliasedOutput,
+    InvalidKernelId,
+    InvalidSplits,
+    InvalidSelectorTopK,
+    UnsupportedSimdWidth,
+    ThreadgroupTooLarge,
+    UnvalidatedDispatch,
+} || op_contract.Error || qs.Error;
+
+pub const DynConvParams = extern struct { l_len: u32, lb_len: u32 };
+pub const KvNormRopeParams = extern struct { eps_bits: u32, log_theta_bits: u32 };
+pub const QkvNormRopeParams = extern struct { q_len: u32, eps_bits: u32, log_theta_bits: u32 };
+pub const SwigluParams = extern struct { b_len: u32 };
+pub const AttnPartParams = extern struct { q_len: u32, is_causal: u32 };
+pub const AttnMergeParams = extern struct { splits: u32, rows: u32 };
+pub const EdgesProbsParams = extern struct { k_sel: u32, true_mass: u32 };
+pub const ScatterProbsParams = extern struct { k_sel: u32, vocab_size: u32 };
+pub const SampledSelectParams = extern struct { eff: u32, k_sel: u32, top_k: u32, true_mass: u32 };
+
+pub const AttnSplitPlan = struct {
+    kps: u32,
+    splits: u32,
+};
+
+/// Single-owner port of v1 `computeSplitsAndKps` (`dflash2.zig:6040-6050`) for `HKV = 2`.
+pub fn planAttnSplits(total_keys: u32, splits_cfg: u32) Error!AttnSplitPlan {
+    if (total_keys == 0) return error.InvalidShape;
+    const hkv: u32 = graphs.SUPPORTED_HKV;
+    const want: u32 = if (splits_cfg > 0)
+        @min(splits_cfg, @max(@as(u32, 1), (total_keys + 31) / 32))
+    else
+        (128 + hkv - 1) / hkv;
+    const per_want = (total_keys + want - 1) / want;
+    const kps: u32 = @max(@as(u32, 32), ((per_want + 15) / 16) * 16);
+    const splits: u32 = @max(@as(u32, 1), (total_keys + kps - 1) / kps);
+    return .{ .kps = kps, .splits = splits };
+}
+
+// ── Kernel Bundles ──
+
+pub const dyn_conv_s0_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s0_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s0_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s0_bf16_metal_math_mode,
+};
+pub const dyn_conv_s1_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s1_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s1_bf16_metal_math_mode,
+};
+pub const kv_norm_rope_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_kv_norm_rope_bf16_metal_fn,
+    .msl_source = gen.dflash2_kv_norm_rope_bf16_metal_msl,
+    .math_mode = gen.dflash2_kv_norm_rope_bf16_metal_math_mode,
+};
+pub const qkv_norm_rope_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_qkv_norm_rope_bf16_metal_fn,
+    .msl_source = gen.dflash2_qkv_norm_rope_bf16_metal_msl,
+    .math_mode = gen.dflash2_qkv_norm_rope_bf16_metal_math_mode,
+};
+pub const swiglu_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_swiglu_bf16_metal_fn,
+    .msl_source = gen.dflash2_swiglu_bf16_metal_msl,
+    .math_mode = gen.dflash2_swiglu_bf16_metal_math_mode,
+};
+pub const attn_part_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_attn_part_bf16_metal_fn,
+    .msl_source = gen.dflash2_attn_part_bf16_metal_msl,
+    .math_mode = gen.dflash2_attn_part_bf16_metal_math_mode,
+};
+pub const attn_part_sp_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_attn_part_sp_bf16_metal_fn,
+    .msl_source = gen.dflash2_attn_part_sp_bf16_metal_msl,
+    .math_mode = gen.dflash2_attn_part_sp_bf16_metal_math_mode,
+};
+pub const attn_merge_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_attn_merge_bf16_metal_fn,
+    .msl_source = gen.dflash2_attn_merge_bf16_metal_msl,
+    .math_mode = gen.dflash2_attn_merge_bf16_metal_math_mode,
+};
+pub const edges_probs_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_edges_probs_bf16_metal_fn,
+    .msl_source = gen.dflash2_edges_probs_bf16_metal_msl,
+    .math_mode = gen.dflash2_edges_probs_bf16_metal_math_mode,
+};
+pub const scatter_probs_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_scatter_probs_f32_metal_fn,
+    .msl_source = gen.dflash2_scatter_probs_f32_metal_msl,
+    .math_mode = gen.dflash2_scatter_probs_f32_metal_math_mode,
+};
+pub const sampled_select_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_sampled_select_bf16_metal_fn,
+    .msl_source = gen.dflash2_sampled_select_bf16_metal_msl,
+    .math_mode = gen.dflash2_sampled_select_bf16_metal_math_mode,
+};
+
+fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
+    const abi = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        break :blk fusion.params.deriveRootAbiLayout(root, .metal);
+    };
+    inline for (abi.buffers) |b| {
+        if (std.mem.eql(u8, b.name, name)) return b.index;
+    }
+    @compileError("missing buffer slot: " ++ name);
+}
+
+fn paramsSlot(comptime root: fusion.tree.Root) u32 {
+    const abi = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        break :blk fusion.params.deriveRootAbiLayout(root, .metal);
+    };
+    return abi.params_buffer_index;
+}
+
+fn roArg(comptime dt: op_contract.DType) op_contract.ArgContract(Route) {
+    return .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = op_contract.Rank.range(1, 4),
+        .dtypes = op_contract.DTypeSet.only(dt),
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+}
+
+fn woArg(comptime dt: op_contract.DType) op_contract.ArgContract(Route) {
+    return .{
+        .role = .buffer_wo,
+        .required = true,
+        .rank = op_contract.Rank.range(1, 4),
+        .dtypes = op_contract.DTypeSet.only(dt),
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+}
+
+fn checkPso(pso: qs.Pipeline, bundle: qs.KernelBundle, tg_x: u32) Error!void {
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidKernelId;
+    if (pso.simd_width != 32) return error.UnsupportedSimdWidth;
+    if (pso.max_tg_threads < tg_x) return error.ThreadgroupTooLarge;
+}
+
+fn checkBuf(t: Tensor, dtype: qs.DType, min_bytes: usize, align_bytes: usize) Error!void {
+    if (t.dtype != dtype) return error.UnsupportedDtype;
+    if (t.byteOffset() % align_bytes != 0) return error.UnalignedBuffer;
+    if (t.nbytes() < min_bytes) return error.BufferTooSmall;
+}
+
+fn checkNoAlias(out_t: Tensor, out_bytes: usize, inputs: []const Tensor) Error!void {
+    const o_lo = out_t.byteOffset();
+    const o_hi = o_lo + out_bytes;
+    for (inputs) |inp| {
+        if (inp.mtlBuf() == out_t.mtlBuf()) {
+            const i_lo = inp.byteOffset();
+            const i_hi = i_lo + inp.nbytes();
+            if (o_lo < i_hi and i_lo < o_hi) return error.AliasedOutput;
+        }
+    }
+}
+
+fn makeDummyContract(comptime Arg: type, comptime fn_name: [:0]const u8, comptime args: std.EnumArray(Arg, op_contract.ArgContract(Route))) op_contract.OpContract(Arg, Route, void, void) {
+    const Validate = struct {
+        fn run(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error!op_contract.Need(Arg, void) {
+            var elems: std.EnumArray(Arg, u64) = std.EnumArray(Arg, u64).initFill(0);
+            inline for (std.enums.values(Arg)) |tag| {
+                const af = facts.get(tag) orelse return error.InvalidShape;
+                var n: u64 = 1;
+                for (0..af.ndim) |di| n = try op_contract.checkedMulU64(n, try op_contract.checkedPosDimU32(af.shape[di]));
+                elems.set(tag, n);
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    };
+    return .{
+        .args = args,
+        .kernels = .init(.{ .metal = &.{fn_name} }),
+        .dims = Validate.run,
+    };
+}
+
+// ── 1. DynConv V2 (L38 stage=0, L39 stage=1) ──
+
+pub const DynConvSpec = struct { l_len: u32, lb_len: u32, stage: u32 };
+const DynConvS0Arg = enum { x, dyn_flat, base, y };
+const DynConvS1Arg = enum { x, dyn_flat, base, res, y };
+const DYN_CONV_S0_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_conv_v2_s0_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S1_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+
+pub fn validateDynConv(spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
+    if (spec.stage > 1 or spec.l_len == 0 or spec.lb_len == 0 or spec.l_len % spec.lb_len != 0) return error.InvalidShape;
+    const h: usize = graphs.SUPPORTED_HIDDEN;
+    const ks: usize = graphs.SUPPORTED_CONV_KS;
+    const g: usize = graphs.SUPPORTED_CONV_GROUPS;
+    const l: usize = spec.l_len;
+    const x_bytes = l * h * 2;
+    try checkBuf(x, .bfloat16, x_bytes, 2);
+    try checkBuf(dyn_flat, .bfloat16, l * 2 * ks * g * 2, 2);
+    try checkBuf(base, .bfloat16, 2 * ks * h * 2, 2);
+    try checkBuf(y, .bfloat16, x_bytes, 2);
+    if (spec.stage == 1) {
+        const res = res_opt orelse return error.InvalidShape;
+        try checkBuf(res, .bfloat16, x_bytes, 2);
+        try checkNoAlias(y, x_bytes, &.{ x, dyn_flat, base, res });
+    } else {
+        try checkNoAlias(y, x_bytes, &.{ x, dyn_flat, base });
+    }
+}
+
+pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
+    try validateDynConv(spec, x, dyn_flat, base, res_opt, y);
+    const p: DynConvParams = .{ .l_len = spec.l_len, .lb_len = spec.lb_len };
+    const gx: u32 = (spec.l_len * graphs.SUPPORTED_HIDDEN + 255) / 256;
+    if (spec.stage == 0) {
+        try checkPso(pso, dyn_conv_s0_bundle, 256);
+        const facts: op_contract.Facts(DynConvS0Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .y = y.facts() });
+        const v = try op_contract.validate(&DYN_CONV_S0_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_dflash2_dyn_conv_v2_s0_bf16.single;
+        try enc.bindPipeline(v.ticket(), pso);
+        try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
+        try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
+        try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
+        try enc.setTensor(y, comptime bufSlot(root, "y"));
+        try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+    } else {
+        try checkPso(pso, dyn_conv_s1_bundle, 256);
+        const res = res_opt.?;
+        const facts: op_contract.Facts(DynConvS1Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .res = res.facts(), .y = y.facts() });
+        const v = try op_contract.validate(&DYN_CONV_S1_CONTRACT, .metal, &facts, {});
+        const root = graphs.graph_dflash2_dyn_conv_v2_s1_bf16.single;
+        try enc.bindPipeline(v.ticket(), pso);
+        try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
+        try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
+        try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
+        try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
+        try enc.setTensor(y, comptime bufSlot(root, "y"));
+        try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+    }
+}
+
+// ── 2. KV Norm+RoPE (L24) ──
+
+pub const KvNormRopeSpec = struct { b_len: u32, eps: f32, rope_theta: f32 };
+const KvNormRopeArg = enum { kv, k_norm, pos_arr, k_out, v_out };
+const KV_NORM_ROPE_CONTRACT = makeDummyContract(KvNormRopeArg, gen.dflash2_kv_norm_rope_bf16_metal_fn, .init(.{
+    .kv = roArg(.bfloat16), .k_norm = roArg(.bfloat16), .pos_arr = roArg(.int32), .k_out = woArg(.bfloat16), .v_out = woArg(.bfloat16),
+}));
+
+pub fn validateKvNormRope(spec: KvNormRopeSpec, kv: Tensor, k_norm: Tensor, pos_arr: Tensor, k_out: Tensor, v_out: Tensor) Error!void {
+    if (spec.b_len == 0 or !std.math.isFinite(spec.eps) or spec.eps < 0.0 or !std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0) return error.InvalidShape;
+    const b: usize = spec.b_len;
+    const hkv: usize = graphs.SUPPORTED_HKV;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const out_bytes = hkv * b * d * 2;
+    try checkBuf(kv, .bfloat16, b * 2 * hkv * d * 2, 2);
+    try checkBuf(k_norm, .bfloat16, d * 2, 2);
+    try checkBuf(pos_arr, .int32, 2 * 4, 4);
+    try checkBuf(k_out, .bfloat16, out_bytes, 2);
+    try checkBuf(v_out, .bfloat16, out_bytes, 2);
+    try checkNoAlias(k_out, out_bytes, &.{ kv, k_norm, pos_arr, v_out });
+    try checkNoAlias(v_out, out_bytes, &.{ kv, k_norm, pos_arr, k_out });
+}
+
+pub fn encodeKvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormRopeSpec, kv: Tensor, k_norm: Tensor, pos_arr: Tensor, k_out: Tensor, v_out: Tensor) Error!void {
+    try validateKvNormRope(spec, kv, k_norm, pos_arr, k_out, v_out);
+    try checkPso(pso, kv_norm_rope_bundle, 32);
+    const facts: op_contract.Facts(KvNormRopeArg) = .init(.{ .kv = kv.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
+    const v = try op_contract.validate(&KV_NORM_ROPE_CONTRACT, .metal, &facts, {});
+    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const p: KvNormRopeParams = .{ .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
+    const root = graphs.graph_dflash2_kv_norm_rope_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
+    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
+    try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
+    try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
+    try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
+    try enc.setValue(KvNormRopeParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.b_len, 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
+}
+
+// ── 3. QKV Norm+RoPE (L65) ──
+
+pub const QkvNormRopeSpec = struct { q_len: u32, eps: f32, rope_theta: f32 };
+const QkvNormRopeArg = enum { qkv, q_norm, k_norm, pos_arr, q_out, k_out, v_out };
+const QKV_NORM_ROPE_CONTRACT = makeDummyContract(QkvNormRopeArg, gen.dflash2_qkv_norm_rope_bf16_metal_fn, .init(.{
+    .qkv = roArg(.bfloat16), .q_norm = roArg(.bfloat16), .k_norm = roArg(.bfloat16), .pos_arr = roArg(.int32),
+    .q_out = woArg(.bfloat16), .k_out = woArg(.bfloat16), .v_out = woArg(.bfloat16),
+}));
+
+pub fn validateQkvNormRope(spec: QkvNormRopeSpec, qkv: Tensor, q_norm: Tensor, k_norm: Tensor, pos_arr: Tensor, q_out: Tensor, k_out: Tensor, v_out: Tensor) Error!void {
+    if (spec.q_len == 0 or !std.math.isFinite(spec.eps) or spec.eps < 0.0 or !std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0) return error.InvalidShape;
+    const ql: usize = spec.q_len;
+    const hq: usize = graphs.SUPPORTED_HQ;
+    const hkv: usize = graphs.SUPPORTED_HKV;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const q_bytes = hq * ql * d * 2;
+    const kv_bytes = hkv * ql * d * 2;
+    try checkBuf(qkv, .bfloat16, ql * (hq + 2 * hkv) * d * 2, 2);
+    try checkBuf(q_norm, .bfloat16, d * 2, 2);
+    try checkBuf(k_norm, .bfloat16, d * 2, 2);
+    try checkBuf(pos_arr, .int32, 4, 4);
+    try checkBuf(q_out, .bfloat16, q_bytes, 2);
+    try checkBuf(k_out, .bfloat16, kv_bytes, 2);
+    try checkBuf(v_out, .bfloat16, kv_bytes, 2);
+    try checkNoAlias(q_out, q_bytes, &.{ qkv, q_norm, k_norm, pos_arr, k_out, v_out });
+    try checkNoAlias(k_out, kv_bytes, &.{ qkv, q_norm, k_norm, pos_arr, q_out, v_out });
+    try checkNoAlias(v_out, kv_bytes, &.{ qkv, q_norm, k_norm, pos_arr, q_out, k_out });
+}
+
+pub fn encodeQkvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: QkvNormRopeSpec, qkv: Tensor, q_norm: Tensor, k_norm: Tensor, pos_arr: Tensor, q_out: Tensor, k_out: Tensor, v_out: Tensor) Error!void {
+    try validateQkvNormRope(spec, qkv, q_norm, k_norm, pos_arr, q_out, k_out, v_out);
+    try checkPso(pso, qkv_norm_rope_bundle, 32);
+    const facts: op_contract.Facts(QkvNormRopeArg) = .init(.{ .qkv = qkv.facts(), .q_norm = q_norm.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .q_out = q_out.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
+    const v = try op_contract.validate(&QKV_NORM_ROPE_CONTRACT, .metal, &facts, {});
+    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const p: QkvNormRopeParams = .{ .q_len = spec.q_len, .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
+    const root = graphs.graph_dflash2_qkv_norm_rope_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(qkv, comptime bufSlot(root, "qkv"));
+    try enc.setTensorReadOnly(q_norm, comptime bufSlot(root, "q_norm"));
+    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
+    try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
+    try enc.setTensor(q_out, comptime bufSlot(root, "q_out"));
+    try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
+    try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
+    try enc.setValue(QkvNormRopeParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.q_len, graphs.SUPPORTED_HQ + 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
+}
+
+// ── 4. Fused SwiGLU (L66) ──
+
+const SwigluArg = enum { gu, act };
+const SWIGLU_CONTRACT = makeDummyContract(SwigluArg, gen.dflash2_swiglu_bf16_metal_fn, .init(.{ .gu = roArg(.bfloat16), .act = woArg(.bfloat16) }));
+
+pub fn validateSwiglu(b_len: u32, gu: Tensor, act: Tensor) Error!void {
+    if (b_len == 0) return error.InvalidShape;
+    const inter: usize = graphs.SUPPORTED_INTER;
+    const act_bytes = @as(usize, b_len) * inter * 2;
+    try checkBuf(gu, .bfloat16, @as(usize, b_len) * 2 * inter * 2, 2);
+    try checkBuf(act, .bfloat16, act_bytes, 2);
+    try checkNoAlias(act, act_bytes, &.{gu});
+}
+
+pub fn encodeSwigluWithPso(enc: *qs.Encoder, pso: qs.Pipeline, b_len: u32, gu: Tensor, act: Tensor) Error!void {
+    try validateSwiglu(b_len, gu, act);
+    try checkPso(pso, swiglu_bundle, 256);
+    const facts: op_contract.Facts(SwigluArg) = .init(.{ .gu = gu.facts(), .act = act.facts() });
+    const v = try op_contract.validate(&SWIGLU_CONTRACT, .metal, &facts, {});
+    const p: SwigluParams = .{ .b_len = b_len };
+    const gx: u32 = (b_len * graphs.SUPPORTED_INTER + 255) / 256;
+    const root = graphs.graph_dflash2_swiglu_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(gu, comptime bufSlot(root, "gu"));
+    try enc.setTensor(act, comptime bufSlot(root, "act"));
+    try enc.setValue(SwigluParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
+}
+
+// ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
+
+pub const AttnPartSpec = struct { q_len: u32, cap: u32, splits: u32, is_causal: bool };
+const AttnPartArg = enum { q, kb, vb, k_ctx, v_ctx, meta, part, ml };
+const AttnPartSpArg = enum { q, kb, vb, k_ctx, v_ctx, meta, out };
+const AttnMergeArg = enum { part, ml, out };
+
+const ATTN_PART_CONTRACT = makeDummyContract(AttnPartArg, gen.dflash2_attn_part_bf16_metal_fn, .init(.{
+    .q = roArg(.bfloat16), .kb = roArg(.bfloat16), .vb = roArg(.bfloat16), .k_ctx = roArg(.bfloat16),
+    .v_ctx = roArg(.bfloat16), .meta = roArg(.int32), .part = woArg(.float32), .ml = woArg(.float32),
+}));
+const ATTN_PART_SP_CONTRACT = makeDummyContract(AttnPartSpArg, gen.dflash2_attn_part_sp_bf16_metal_fn, .init(.{
+    .q = roArg(.bfloat16), .kb = roArg(.bfloat16), .vb = roArg(.bfloat16), .k_ctx = roArg(.bfloat16),
+    .v_ctx = roArg(.bfloat16), .meta = roArg(.int32), .out = woArg(.bfloat16),
+}));
+const ATTN_MERGE_CONTRACT = makeDummyContract(AttnMergeArg, gen.dflash2_attn_merge_bf16_metal_fn, .init(.{
+    .part = roArg(.float32), .ml = roArg(.float32), .out = woArg(.bfloat16),
+}));
+
+pub fn validateAttnPart(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, part: Tensor, ml: Tensor) Error!void {
+    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0) return error.InvalidShape;
+    if (spec.splits == 0) return error.InvalidSplits;
+    const hq: usize = graphs.SUPPORTED_HQ;
+    const hkv: usize = graphs.SUPPORTED_HKV;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const ql: usize = spec.q_len;
+    const rows = ql * hq;
+    const part_bytes = @as(usize, spec.splits) * rows * d * 4;
+    const ml_bytes = @as(usize, spec.splits) * rows * 2 * 4;
+    try checkBuf(q, .bfloat16, hq * ql * d * 2, 2);
+    try checkBuf(kb, .bfloat16, hkv * ql * d * 2, 8);
+    try checkBuf(vb, .bfloat16, hkv * ql * d * 2, 8);
+    try checkBuf(k_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
+    try checkBuf(v_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
+    try checkBuf(meta, .int32, 5 * 4, 4);
+    try checkBuf(part, .float32, part_bytes, 4);
+    try checkBuf(ml, .float32, ml_bytes, 4);
+    try checkNoAlias(part, part_bytes, &.{ q, kb, vb, k_ctx, v_ctx, meta, ml });
+    try checkNoAlias(ml, ml_bytes, &.{ q, kb, vb, k_ctx, v_ctx, meta, part });
+}
+
+pub fn encodeAttnPartWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, part: Tensor, ml: Tensor) Error!void {
+    try validateAttnPart(spec, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
+    try checkPso(pso, attn_part_bundle, 256);
+    const facts: op_contract.Facts(AttnPartArg) = .init(.{ .q = q.facts(), .kb = kb.facts(), .vb = vb.facts(), .k_ctx = k_ctx.facts(), .v_ctx = v_ctx.facts(), .meta = meta.facts(), .part = part.facts(), .ml = ml.facts() });
+    const v = try op_contract.validate(&ATTN_PART_CONTRACT, .metal, &facts, {});
+    const p: AttnPartParams = .{ .q_len = spec.q_len, .is_causal = @intFromBool(spec.is_causal) };
+    const root = graphs.graph_dflash2_attn_part_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(q, comptime bufSlot(root, "q"));
+    try enc.setTensorReadOnly(kb, comptime bufSlot(root, "kb"));
+    try enc.setTensorReadOnly(vb, comptime bufSlot(root, "vb"));
+    try enc.setTensorReadOnly(k_ctx, comptime bufSlot(root, "k_ctx"));
+    try enc.setTensorReadOnly(v_ctx, comptime bufSlot(root, "v_ctx"));
+    try enc.setTensorReadOnly(meta, comptime bufSlot(root, "meta"));
+    try enc.setTensor(part, comptime bufSlot(root, "part"));
+    try enc.setTensor(ml, comptime bufSlot(root, "ml"));
+    try enc.setValue(AttnPartParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ spec.splits, graphs.SUPPORTED_HKV, 1 }, .{ 256, 1, 1 });
+}
+
+pub fn validateAttnPartSp(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, out: Tensor) Error!void {
+    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0) return error.InvalidShape;
+    if (spec.splits != 1) return error.InvalidSplits;
+    const hq: usize = graphs.SUPPORTED_HQ;
+    const hkv: usize = graphs.SUPPORTED_HKV;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const ql: usize = spec.q_len;
+    const out_bytes = ql * hq * d * 2;
+    try checkBuf(q, .bfloat16, hq * ql * d * 2, 2);
+    try checkBuf(kb, .bfloat16, hkv * ql * d * 2, 8);
+    try checkBuf(vb, .bfloat16, hkv * ql * d * 2, 8);
+    try checkBuf(k_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
+    try checkBuf(v_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
+    try checkBuf(meta, .int32, 5 * 4, 4);
+    try checkBuf(out, .bfloat16, out_bytes, 2);
+    try checkNoAlias(out, out_bytes, &.{ q, kb, vb, k_ctx, v_ctx, meta });
+}
+
+pub fn encodeAttnPartSpWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, out: Tensor) Error!void {
+    try validateAttnPartSp(spec, q, kb, vb, k_ctx, v_ctx, meta, out);
+    try checkPso(pso, attn_part_sp_bundle, 256);
+    const facts: op_contract.Facts(AttnPartSpArg) = .init(.{ .q = q.facts(), .kb = kb.facts(), .vb = vb.facts(), .k_ctx = k_ctx.facts(), .v_ctx = v_ctx.facts(), .meta = meta.facts(), .out = out.facts() });
+    const v = try op_contract.validate(&ATTN_PART_SP_CONTRACT, .metal, &facts, {});
+    const p: AttnPartParams = .{ .q_len = spec.q_len, .is_causal = @intFromBool(spec.is_causal) };
+    const root = graphs.graph_dflash2_attn_part_sp_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(q, comptime bufSlot(root, "q"));
+    try enc.setTensorReadOnly(kb, comptime bufSlot(root, "kb"));
+    try enc.setTensorReadOnly(vb, comptime bufSlot(root, "vb"));
+    try enc.setTensorReadOnly(k_ctx, comptime bufSlot(root, "k_ctx"));
+    try enc.setTensorReadOnly(v_ctx, comptime bufSlot(root, "v_ctx"));
+    try enc.setTensorReadOnly(meta, comptime bufSlot(root, "meta"));
+    try enc.setTensor(out, comptime bufSlot(root, "out"));
+    try enc.setValue(AttnPartParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, graphs.SUPPORTED_HKV, 1 }, .{ 256, 1, 1 });
+}
+
+pub const AttnMergeSpec = struct { splits: u32, rows: u32 };
+
+pub fn validateAttnMerge(spec: AttnMergeSpec, part: Tensor, ml: Tensor, out: Tensor) Error!void {
+    if (spec.splits == 0) return error.InvalidSplits;
+    if (spec.rows == 0) return error.InvalidShape;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const out_bytes = @as(usize, spec.rows) * d * 2;
+    try checkBuf(part, .float32, @as(usize, spec.splits) * @as(usize, spec.rows) * d * 4, 4);
+    try checkBuf(ml, .float32, @as(usize, spec.splits) * @as(usize, spec.rows) * 2 * 4, 4);
+    try checkBuf(out, .bfloat16, out_bytes, 2);
+    try checkNoAlias(out, out_bytes, &.{ part, ml });
+}
+
+pub fn encodeAttnMergeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnMergeSpec, part: Tensor, ml: Tensor, out: Tensor) Error!void {
+    try validateAttnMerge(spec, part, ml, out);
+    try checkPso(pso, attn_merge_bundle, 128);
+    const facts: op_contract.Facts(AttnMergeArg) = .init(.{ .part = part.facts(), .ml = ml.facts(), .out = out.facts() });
+    const v = try op_contract.validate(&ATTN_MERGE_CONTRACT, .metal, &facts, {});
+    const p: AttnMergeParams = .{ .splits = spec.splits, .rows = spec.rows };
+    const root = graphs.graph_dflash2_attn_merge_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(part, comptime bufSlot(root, "part"));
+    try enc.setTensorReadOnly(ml, comptime bufSlot(root, "ml"));
+    try enc.setTensor(out, comptime bufSlot(root, "out"));
+    try enc.setValue(AttnMergeParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.rows, 1 }, .{ 128, 1, 1 });
+}
+
+// ── 6. Selector: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174) ──
+
+pub const EdgesProbsSpec = struct { r: u32, k_sel: u32, vocab_size: u32, true_mass: bool };
+const EdgesProbsArg = enum { cands, unary, hp, pred, succ, anchor, probs };
+const EDGES_PROBS_CONTRACT = makeDummyContract(EdgesProbsArg, gen.dflash2_edges_probs_bf16_metal_fn, .init(.{
+    .cands = roArg(.int32), .unary = roArg(.float32), .hp = roArg(.bfloat16), .pred = roArg(.bfloat16),
+    .succ = roArg(.bfloat16), .anchor = roArg(.int32), .probs = woArg(.float32),
+}));
+
+pub fn validateEdgesProbs(spec: EdgesProbsSpec, cands: Tensor, unary: Tensor, hp: Tensor, pred: Tensor, succ: Tensor, anchor: Tensor, probs: Tensor) Error!void {
+    if (spec.r == 0 or spec.k_sel == 0 or spec.k_sel > graphs.SUPPORTED_SELECTOR_MAX_K) return error.InvalidSelectorTopK;
+    if (spec.vocab_size == 0) return error.InvalidShape;
+    const rank: usize = graphs.SUPPORTED_SELECTOR_RANK;
+    const rk = @as(usize, spec.r) * @as(usize, spec.k_sel);
+    const cb_bytes = @as(usize, spec.vocab_size) * rank * 2;
+    const probs_bytes = rk * @as(usize, spec.k_sel) * 4;
+    try checkBuf(cands, .int32, rk * 4, 4);
+    try checkBuf(unary, .float32, rk * 4, 4);
+    try checkBuf(hp, .bfloat16, @as(usize, spec.r) * rank * 2, 2);
+    try checkBuf(pred, .bfloat16, cb_bytes, 2);
+    try checkBuf(succ, .bfloat16, cb_bytes, 2);
+    try checkBuf(anchor, .int32, 4, 4);
+    try checkBuf(probs, .float32, probs_bytes, 4);
+    try checkNoAlias(probs, probs_bytes, &.{ cands, unary, hp, pred, succ, anchor });
+}
+
+pub fn encodeEdgesProbsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: EdgesProbsSpec, cands: Tensor, unary: Tensor, hp: Tensor, pred: Tensor, succ: Tensor, anchor: Tensor, probs: Tensor) Error!void {
+    try validateEdgesProbs(spec, cands, unary, hp, pred, succ, anchor, probs);
+    try checkPso(pso, edges_probs_bundle, 32);
+    const facts: op_contract.Facts(EdgesProbsArg) = .init(.{ .cands = cands.facts(), .unary = unary.facts(), .hp = hp.facts(), .pred = pred.facts(), .succ = succ.facts(), .anchor = anchor.facts(), .probs = probs.facts() });
+    const v = try op_contract.validate(&EDGES_PROBS_CONTRACT, .metal, &facts, {});
+    const p: EdgesProbsParams = .{ .k_sel = spec.k_sel, .true_mass = @intFromBool(spec.true_mass) };
+    const root = graphs.graph_dflash2_edges_probs_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(cands, comptime bufSlot(root, "cands"));
+    try enc.setTensorReadOnly(unary, comptime bufSlot(root, "unary"));
+    try enc.setTensorReadOnly(hp, comptime bufSlot(root, "hp"));
+    try enc.setTensorReadOnly(pred, comptime bufSlot(root, "pred"));
+    try enc.setTensorReadOnly(succ, comptime bufSlot(root, "succ"));
+    try enc.setTensorReadOnly(anchor, comptime bufSlot(root, "anchor"));
+    try enc.setTensor(probs, comptime bufSlot(root, "probs"));
+    try enc.setValue(EdgesProbsParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ spec.k_sel, spec.r, 1 }, .{ 32, 1, 1 });
+}
+
+pub const ScatterProbsSpec = struct { rows: u32, k_sel: u32, vocab_size: u32 };
+const ScatterProbsArg = enum { ids, probs, out };
+const SCATTER_PROBS_CONTRACT = makeDummyContract(ScatterProbsArg, gen.dflash2_scatter_probs_f32_metal_fn, .init(.{
+    .ids = roArg(.int32), .probs = roArg(.float32), .out = woArg(.float32),
+}));
+
+pub fn validateScatterProbs(spec: ScatterProbsSpec, ids: Tensor, probs: Tensor, out: Tensor) Error!void {
+    if (spec.k_sel == 0 or spec.k_sel > graphs.SUPPORTED_SELECTOR_MAX_K or spec.vocab_size == 0) return error.InvalidSelectorTopK;
+    if (spec.rows == 0) return error.InvalidShape;
+    const rk = @as(usize, spec.rows) * @as(usize, spec.k_sel);
+    const out_bytes = @as(usize, spec.rows) * @as(usize, spec.vocab_size) * 4;
+    try checkBuf(ids, .int32, rk * 4, 4);
+    try checkBuf(probs, .float32, rk * 4, 4);
+    try checkBuf(out, .float32, out_bytes, 4);
+    try checkNoAlias(out, out_bytes, &.{ ids, probs });
+}
+
+pub fn encodeScatterProbsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: ScatterProbsSpec, ids: Tensor, probs: Tensor, out: Tensor) Error!void {
+    try validateScatterProbs(spec, ids, probs, out);
+    try checkPso(pso, scatter_probs_bundle, 256);
+    const facts: op_contract.Facts(ScatterProbsArg) = .init(.{ .ids = ids.facts(), .probs = probs.facts(), .out = out.facts() });
+    const v = try op_contract.validate(&SCATTER_PROBS_CONTRACT, .metal, &facts, {});
+    const p: ScatterProbsParams = .{ .k_sel = spec.k_sel, .vocab_size = spec.vocab_size };
+    const gx: u32 = (spec.vocab_size + 255) / 256;
+    const root = graphs.graph_dflash2_scatter_probs_f32.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(ids, comptime bufSlot(root, "ids"));
+    try enc.setTensorReadOnly(probs, comptime bufSlot(root, "probs"));
+    try enc.setTensor(out, comptime bufSlot(root, "out"));
+    try enc.setValue(ScatterProbsParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ gx, spec.rows, 1 }, .{ 256, 1, 1 });
+}
+
+pub const SampledSelectSpec = struct { batch: u32, eff: u32, k_sel: u32, top_k: u32, vocab_size: u32, true_mass: bool };
+const SampledSelectArg = enum { cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q };
+const SAMPLED_SELECT_CONTRACT = makeDummyContract(SampledSelectArg, gen.dflash2_sampled_select_bf16_metal_fn, .init(.{
+    .cands = roArg(.int32), .unary = roArg(.float32), .hp = roArg(.bfloat16), .pred = roArg(.bfloat16),
+    .succ = roArg(.bfloat16), .anchor = roArg(.int32), .inv_temps = roArg(.float32), .fmeta = roArg(.float32),
+    .seeds = roArg(.uint32), .picks = woArg(.int32), .out_probs = woArg(.float32), .chosen_q = woArg(.float32),
+}));
+
+pub fn validateSampledSelect(
+    spec: SampledSelectSpec,
+    cands: Tensor, unary: Tensor, hp: Tensor, pred: Tensor, succ: Tensor,
+    anchor: Tensor, inv_temps: Tensor, fmeta: Tensor, seeds: Tensor,
+    picks: Tensor, out_probs: Tensor, chosen_q: Tensor,
+) Error!void {
+    if (spec.batch == 0 or spec.batch > graphs.SUPPORTED_SAMPLED_MAX_BATCH or
+        spec.eff == 0 or spec.k_sel == 0 or spec.k_sel > graphs.SUPPORTED_SELECTOR_MAX_K) return error.InvalidSelectorTopK;
+    if (spec.vocab_size == 0) return error.InvalidShape;
+    const rank: usize = graphs.SUPPORTED_SELECTOR_RANK;
+    const b: usize = spec.batch;
+    const be = b * @as(usize, spec.eff);
+    const bek = be * @as(usize, spec.k_sel);
+    const cb_bytes = @as(usize, spec.vocab_size) * rank * 2;
+    try checkBuf(cands, .int32, bek * 4, 4);
+    try checkBuf(unary, .float32, bek * 4, 4);
+    try checkBuf(hp, .bfloat16, be * rank * 2, 2);
+    try checkBuf(pred, .bfloat16, cb_bytes, 2);
+    try checkBuf(succ, .bfloat16, cb_bytes, 2);
+    try checkBuf(anchor, .int32, b * 4, 4);
+    try checkBuf(inv_temps, .float32, b * 4, 4);
+    try checkBuf(fmeta, .float32, 4 * 4, 4);
+    try checkBuf(seeds, .uint32, 2 * 4, 4);
+    try checkBuf(picks, .int32, be * 4, 4);
+    try checkBuf(out_probs, .float32, bek * 4, 4);
+    try checkBuf(chosen_q, .float32, be * 4, 4);
+    const ins = [_]Tensor{ cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds };
+    try checkNoAlias(picks, be * 4, &ins);
+    try checkNoAlias(picks, be * 4, &.{ out_probs, chosen_q });
+    try checkNoAlias(out_probs, bek * 4, &ins);
+    try checkNoAlias(out_probs, bek * 4, &.{ picks, chosen_q });
+    try checkNoAlias(chosen_q, be * 4, &ins);
+    try checkNoAlias(chosen_q, be * 4, &.{ picks, out_probs });
+}
+
+pub fn encodeSampledSelectWithPso(
+    enc: *qs.Encoder, pso: qs.Pipeline, spec: SampledSelectSpec,
+    cands: Tensor, unary: Tensor, hp: Tensor, pred: Tensor, succ: Tensor,
+    anchor: Tensor, inv_temps: Tensor, fmeta: Tensor, seeds: Tensor,
+    picks: Tensor, out_probs: Tensor, chosen_q: Tensor,
+) Error!void {
+    try validateSampledSelect(spec, cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q);
+    try checkPso(pso, sampled_select_bundle, 256);
+    const facts: op_contract.Facts(SampledSelectArg) = .init(.{
+        .cands = cands.facts(), .unary = unary.facts(), .hp = hp.facts(), .pred = pred.facts(),
+        .succ = succ.facts(), .anchor = anchor.facts(), .inv_temps = inv_temps.facts(), .fmeta = fmeta.facts(),
+        .seeds = seeds.facts(), .picks = picks.facts(), .out_probs = out_probs.facts(), .chosen_q = chosen_q.facts(),
+    });
+    const v = try op_contract.validate(&SAMPLED_SELECT_CONTRACT, .metal, &facts, {});
+    const eff_top_k: u32 = if (spec.top_k > 0 and spec.top_k < spec.k_sel) spec.top_k else 0;
+    const p: SampledSelectParams = .{ .eff = spec.eff, .k_sel = spec.k_sel, .top_k = eff_top_k, .true_mass = @intFromBool(spec.true_mass) };
+    const root = graphs.graph_dflash2_sampled_select_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(cands, comptime bufSlot(root, "cands"));
+    try enc.setTensorReadOnly(unary, comptime bufSlot(root, "unary"));
+    try enc.setTensorReadOnly(hp, comptime bufSlot(root, "hp"));
+    try enc.setTensorReadOnly(pred, comptime bufSlot(root, "pred"));
+    try enc.setTensorReadOnly(succ, comptime bufSlot(root, "succ"));
+    try enc.setTensorReadOnly(anchor, comptime bufSlot(root, "anchor"));
+    try enc.setTensorReadOnly(inv_temps, comptime bufSlot(root, "inv_temps"));
+    try enc.setTensorReadOnly(fmeta, comptime bufSlot(root, "fmeta"));
+    try enc.setTensorReadOnly(seeds, comptime bufSlot(root, "seeds"));
+    try enc.setTensor(picks, comptime bufSlot(root, "picks"));
+    try enc.setTensor(out_probs, comptime bufSlot(root, "out_probs"));
+    try enc.setTensor(chosen_q, comptime bufSlot(root, "chosen_q"));
+    try enc.setValue(SampledSelectParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.batch, 1 }, .{ 256, 1, 1 });
+}
+
+// ── Host Unit Tests ──
+
+fn dummyTensor(buf_id: usize, byte_offset: usize, elems: usize, dtype: qs.DType) Tensor {
+    const shape = [_]i32{@intCast(elems)};
+    return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, &shape, dtype) catch unreachable;
+}
+
+test "dflash2: planAttnSplits matches v1 computeSplitsAndKps across small and full windows" {
+    try std.testing.expectEqual(AttnSplitPlan{ .kps = 32, .splits = 1 }, try planAttnSplits(8, 0));
+    try std.testing.expectEqual(AttnSplitPlan{ .kps = 32, .splits = 1 }, try planAttnSplits(32, 0));
+    try std.testing.expectEqual(AttnSplitPlan{ .kps = 32, .splits = 2 }, try planAttnSplits(33, 0));
+    try std.testing.expectEqual(AttnSplitPlan{ .kps = 48, .splits = 43 }, try planAttnSplits(2056, 0));
+    try std.testing.expectEqual(AttnSplitPlan{ .kps = 32, .splits = 64 }, try planAttnSplits(2048, 0));
+    try std.testing.expectError(error.InvalidShape, planAttnSplits(0, 0));
+}
+
+test "dflash2: fail-closed domain, alignment, and alias checks" {
+    const x = dummyTensor(1, 0, 8 * 2048, .bfloat16);
+    const dyn = dummyTensor(2, 0, 8 * 512, .bfloat16);
+    const base = dummyTensor(3, 0, 4 * 2048, .bfloat16);
+    const res = dummyTensor(4, 0, 8 * 2048, .bfloat16);
+    const y = dummyTensor(5, 0, 8 * 2048, .bfloat16);
+    try validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 0 }, x, dyn, base, null, y);
+    try validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 1 }, x, dyn, base, res, y);
+    try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 2 }, x, dyn, base, res, y));
+    try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 7, .lb_len = 4, .stage = 0 }, x, dyn, base, null, y));
+    try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 1 }, x, dyn, base, null, y));
+    try std.testing.expectError(error.AliasedOutput, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 0 }, x, dyn, base, null, x));
+
+    const q = dummyTensor(10, 0, 16 * 8 * 128, .bfloat16);
+    const kb = dummyTensor(11, 0, 2 * 8 * 128, .bfloat16);
+    const vb = dummyTensor(12, 0, 2 * 8 * 128, .bfloat16);
+    const k_ctx = dummyTensor(13, 0, 2 * 64 * 128, .bfloat16);
+    const v_ctx = dummyTensor(14, 0, 2 * 64 * 128, .bfloat16);
+    const meta = dummyTensor(15, 0, 5, .int32);
+    const part = dummyTensor(16, 0, 2 * 128 * 128, .float32);
+    const ml = dummyTensor(17, 0, 2 * 128 * 2, .float32);
+    try validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
+    try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 9, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 0, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
+    try std.testing.expectError(error.UnalignedBuffer, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, dummyTensor(13, 4, 2 * 64 * 128, .bfloat16), v_ctx, meta, part, ml));
+
+    const cands = dummyTensor(20, 0, 7 * 16, .int32);
+    const unary = dummyTensor(21, 0, 7 * 16, .float32);
+    const hp = dummyTensor(22, 0, 7 * 256, .bfloat16);
+    const cb = dummyTensor(23, 0, 128 * 256, .bfloat16);
+    const anc = dummyTensor(24, 0, 1, .int32);
+    const probs = dummyTensor(25, 0, 7 * 16 * 16, .float32);
+    try validateEdgesProbs(.{ .r = 7, .k_sel = 16, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs);
+    try std.testing.expectError(error.InvalidSelectorTopK, validateEdgesProbs(.{ .r = 7, .k_sel = 65, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs));
+    try std.testing.expectError(error.InvalidSelectorTopK, validateScatterProbs(.{ .rows = 7, .k_sel = 0, .vocab_size = 128 }, cands, unary, probs));
+    try std.testing.expectError(error.InvalidSelectorTopK, validateSampledSelect(
+        .{ .batch = 17, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 128, .true_mass = false },
+        cands, unary, hp, cb, cb, anc,
+        dummyTensor(26, 0, 17, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 2, .uint32),
+        dummyTensor(29, 0, 17 * 7, .int32), dummyTensor(30, 0, 17 * 7 * 16, .float32), dummyTensor(31, 0, 17 * 7, .float32),
+    ));
+}
