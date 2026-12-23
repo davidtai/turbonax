@@ -332,6 +332,21 @@ pub fn build(b: *std.Build) void {
         .root_source_file = v1_kit_digests_path,
     });
 
+    // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker).
+    const gate_harness_test = b.addTest(.{
+        .name = "turbonax-gate-harness-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_gate_harness.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        }),
+        .filters = &.{"host:"},
+    });
+    const run_gate_harness_test = b.addRunArtifact(gate_harness_test);
+    v2_step.dependOn(&run_gate_harness_test.step);
+    step.dependOn(&run_gate_harness_test.step);
+
     // Host-only invariant test inside gpu_served_dispatch_gate.zig
     const pr1_host_test = b.addTest(.{
         .name = "turbonax-pr1-table-host-test",

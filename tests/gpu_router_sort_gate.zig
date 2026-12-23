@@ -27,6 +27,20 @@ const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
+const harness = @import("gpu_gate_harness.zig");
+
+const GuardedTensor = harness.GuardedTensor;
+const allocGuardedTensor = harness.allocGuardedTensor;
+const assertGuardedEqualAndUntouched = harness.assertGuardedEqualAndUntouched;
+const f32ToBf16Bits = harness.f32ToBf16Bits;
+const bf16BitsToF32 = harness.bf16BitsToF32;
+const fillDeterministicBf16 = harness.fillDeterministicBf16;
+const medianUs = harness.medianUs;
+
+const ABBA_WARMUP = harness.ABBA_WARMUP;
+const ABBA_ROUNDS = harness.ABBA_ROUNDS;
+const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
+const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_router_fmt_src = @embedFile("v1_router_fmt_metal");
@@ -46,49 +60,12 @@ const PINNED_ROUTER_GATE_STORE_SHA256 = "5d1c1c10ff9e63ef82866b1f12eb822668cee24
 const PINNED_ROUTER_ASSEMBLED_PLAIN_SHA256 = "c86a3799253495a62c66a461de6e4bd81d7cc02186ee749cb1fdf0771cc886dd";
 const PINNED_ROUTER_ASSEMBLED_GATE_SHA256 = "da38303a3ff7409008e43fa6915e7ce30bf977c1396a98361483112467830d27";
 
-const GUARD_ELEMS: usize = 256;
-const SENTINEL_BF16_V1: u16 = 0x5A5A;
-const SENTINEL_BF16_V2: u16 = 0xA5A5;
-const SENTINEL_U32_V1: u32 = 0x5A5A5A5A;
-const SENTINEL_U32_V2: u32 = 0xA5A5A5A5;
-
-const ABBA_WARMUP: usize = 2;
-const ABBA_ROUNDS: usize = 3;
-const ABBA_ITERS_PER_ROUND: usize = 7;
-const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 calls/arm
-
-fn f32ToBf16Bits(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb: u32 = (bits >> 16) & 1;
-    const rounded: u32 = bits +% 0x7fff +% lsb;
-    return @intCast(rounded >> 16);
-}
-
-fn bf16BitsToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
 fn bf16Ulp(x: f64) f64 {
     const ax = @abs(x);
     const min_subnormal = std.math.ldexp(@as(f64, 1.0), -133);
     if (ax <= std.math.ldexp(@as(f64, 1.0), -126)) return min_subnormal;
     const exp: i32 = @intFromFloat(@floor(@log2(ax)));
     return std.math.ldexp(@as(f64, 1.0), exp - 7);
-}
-
-fn splitmix64(x: u64) u64 {
-    var z = x +% 0x9e3779b97f4a7c15;
-    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
-    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
-    return z ^ (z >> 31);
-}
-
-fn fillDeterministicBf16(dst: []u16, seed: u64, scale: f32) void {
-    for (dst, 0..) |*slot, i| {
-        const r = splitmix64(seed +% @as(u64, @intCast(i)));
-        const u: f32 = @as(f32, @floatFromInt(r & 0xFFFF)) / 32768.0 - 1.0;
-        slot.* = f32ToBf16Bits(u * scale);
-    }
 }
 
 fn toQsMathMode(m: table.MathMode) qs.MathMode {
@@ -186,135 +163,6 @@ fn formatV1RouterSource(allocator: std.mem.Allocator, has_gate: bool) ![]u8 {
     const expected_hex: []const u8 = if (has_gate) PINNED_ROUTER_ASSEMBLED_GATE_SHA256 else PINNED_ROUTER_ASSEMBLED_PLAIN_SHA256;
     if (!std.mem.eql(u8, &actual_hex, expected_hex)) return error.RouterAssembledDigestMismatch;
     return assembled;
-}
-
-const GuardedTensor = struct {
-    raw: qs.Tensor,
-    view: qs.Tensor,
-    elems: usize,
-};
-
-fn allocGuardedTensor(
-    arena: *qs.Arena,
-    logical_shape: []const i32,
-    dtype: qs.DType,
-    is_v2: bool,
-) !GuardedTensor {
-    var elems: usize = 1;
-    for (logical_shape) |d| elems *= @intCast(d);
-    const total = elems + GUARD_ELEMS;
-    const raw = try arena.allocTensor(&.{@intCast(total)}, dtype);
-    switch (dtype) {
-        .bfloat16 => @memset(raw.hostSlice(u16).?, if (is_v2) SENTINEL_BF16_V2 else SENTINEL_BF16_V1),
-        .uint32 => @memset(raw.hostSlice(u32).?, if (is_v2) SENTINEL_U32_V2 else SENTINEL_U32_V1),
-        else => return error.UnsupportedDType,
-    }
-    var view = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), logical_shape, dtype);
-    view.owner = raw.owner;
-    return .{ .raw = raw, .view = view, .elems = elems };
-}
-
-fn assertGuardedEqualAndUntouched(
-    a: GuardedTensor,
-    b: GuardedTensor,
-    dtype: qs.DType,
-    label: []const u8,
-) !usize {
-    try std.testing.expectEqual(a.elems, b.elems);
-    var mis: usize = 0;
-    switch (dtype) {
-        .bfloat16 => {
-            const sa = a.view.hostSlice(u16).?;
-            const sb = b.view.hostSlice(u16).?;
-            for (sa, sb, 0..) |va, vb, idx| {
-                if (va != vb) {
-                    if (mis < 3) {
-                        std.debug.print("  [MISMATCH {s}] idx={d} v1=0x{x:0>4} v2=0x{x:0>4}\n", .{ label, idx, va, vb });
-                    }
-                    mis += 1;
-                }
-            }
-            for (a.raw.hostSlice(u16).?[a.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V1, v);
-            for (b.raw.hostSlice(u16).?[b.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
-        },
-        .uint32 => {
-            const sa = a.view.hostSlice(u32).?;
-            const sb = b.view.hostSlice(u32).?;
-            for (sa, sb, 0..) |va, vb, idx| {
-                if (va != vb) {
-                    if (mis < 3) {
-                        std.debug.print("  [MISMATCH {s}] idx={d} v1={d} (0x{x:0>8}) v2={d} (0x{x:0>8})\n", .{ label, idx, va, va, vb, vb });
-                    }
-                    mis += 1;
-                }
-            }
-            for (a.raw.hostSlice(u32).?[a.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V1, v);
-            for (b.raw.hostSlice(u32).?[b.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V2, v);
-        },
-        else => return error.UnsupportedDType,
-    }
-    return mis;
-}
-
-/// Counts kills strictly on cells written by v1 (ignoring V1 sentinel) where the mutant wrote
-/// a distinct non-sentinel value (never counting unwritten V2 sentinel bytes as kills), while
-/// still verifying guard tails remain untouched.
-fn countNonSentinelMutantKills(
-    v1_out: GuardedTensor,
-    mut_out: GuardedTensor,
-    dtype: qs.DType,
-) !usize {
-    try std.testing.expectEqual(v1_out.elems, mut_out.elems);
-    var kills: usize = 0;
-    switch (dtype) {
-        .bfloat16 => {
-            const sa = v1_out.view.hostSlice(u16).?;
-            const sb = mut_out.view.hostSlice(u16).?;
-            for (sa, sb) |va, vb| {
-                if (va != SENTINEL_BF16_V1 and vb != SENTINEL_BF16_V2 and va != vb) kills += 1;
-            }
-            for (v1_out.raw.hostSlice(u16).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V1, v);
-            for (mut_out.raw.hostSlice(u16).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
-        },
-        .uint32 => {
-            const sa = v1_out.view.hostSlice(u32).?;
-            const sb = mut_out.view.hostSlice(u32).?;
-            for (sa, sb) |va, vb| {
-                if (va != SENTINEL_U32_V1 and vb != SENTINEL_U32_V2 and va != vb) kills += 1;
-            }
-            for (v1_out.raw.hostSlice(u32).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V1, v);
-            for (mut_out.raw.hostSlice(u32).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V2, v);
-        },
-        else => return error.UnsupportedDType,
-    }
-    return kills;
-}
-
-fn compileMutatedV2Pso(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    fn_name_z: [:0]const u8,
-    msl_source: []const u8,
-    math_mode: qs.MathMode,
-    needle: []const u8,
-    replacement: []const u8,
-) !qs.Pipeline {
-    const hits = std.mem.count(u8, msl_source, needle);
-    if (hits == 0) return error.MutantNeedleNotFound;
-    if (hits != 1) return error.MutantNeedleAmbiguous;
-    const pos = std.mem.indexOf(u8, msl_source, needle).?;
-    const mut_src = try allocator.alloc(u8, msl_source.len - needle.len + replacement.len);
-    defer allocator.free(mut_src);
-    @memcpy(mut_src[0..pos], msl_source[0..pos]);
-    @memcpy(mut_src[pos .. pos + replacement.len], replacement);
-    @memcpy(mut_src[pos + replacement.len ..], msl_source[pos + needle.len ..]);
-    return ctx.pipelines.getOrCompile(ctx.dev, mut_src, fn_name_z, math_mode);
-}
-
-fn medianUs(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const n = samples.len;
-    return if ((n & 1) == 1) samples[n / 2] else 0.5 * (samples[n / 2 - 1] + samples[n / 2]);
 }
 
 const V1Compiled = struct {
@@ -637,6 +485,20 @@ fn dispatchMutatedRouterSoftmax(
     _ = try cb.commitAndWait();
 }
 
+const RouterMutantCtx = struct {
+    has_gate: bool,
+    logits: qs.Tensor,
+    gx: ?qs.Tensor,
+    gw: ?qs.Tensor,
+    inds: qs.Tensor,
+    scores: qs.Tensor,
+    glogit: ?qs.Tensor,
+};
+
+fn dispatchRouterMutantCtx(ctx: *qs.Context, pso: qs.Pipeline, u: RouterMutantCtx) !void {
+    try dispatchMutatedRouterSoftmax(ctx, pso, u.has_gate, u.logits, u.gx, u.gw, u.inds, u.scores, u.glogit);
+}
+
 fn verifyRouterSoftmaxRow(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -655,6 +517,7 @@ fn verifyRouterSoftmaxRow(
     var row_w_v2: f64 = 0.0;
     var row_w_sum: f64 = 0.0;
     var mut_done = false;
+    var router_branches: harness.BranchTracker(harness.RouterLogitBranch) = .{};
 
     for (row.shapes) |shape| {
         const m_rows: usize = shape.n_dim;
@@ -673,14 +536,7 @@ fn verifyRouterSoftmaxRow(
         const glogit2: ?GuardedTensor = if (sp.has_gate) try allocGuardedTensor(&arena, &.{@intCast(m_rows)}, .bfloat16, true) else null;
 
         const seed = @as(u64, row.record_line) * 131 + m_rows * 17;
-        fillDeterministicBf16(logits.hostSlice(u16).?, seed + 1, 4.0);
-        // Inject exact duplicate top logits on row 0 to stress lowest-index tie-breaking!
-        const l_s = logits.hostSlice(u16).?;
-        const tie_val = f32ToBf16Bits(7.5);
-        l_s[7] = tie_val;
-        l_s[39] = tie_val;
-        l_s[103] = tie_val;
-        l_s[200] = tie_val;
+        harness.fillRouterLogitsBf16(logits.hostSlice(u16).?, m_rows, sp.ne, sp.nk, seed + 1, .recorded_with_ties, &router_branches);
         if (gx) |gxt| fillDeterministicBf16(gxt.hostSlice(u16).?, seed + 2, 0.5);
         if (gw) |gwt| fillDeterministicBf16(gwt.hostSlice(u16).?, seed + 3, 0.5);
 
@@ -720,10 +576,10 @@ fn verifyRouterSoftmaxRow(
             _ = try cb.commitAndWait();
         }
 
-        var mis = (try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.inds")) +
-            (try assertGuardedEqualAndUntouched(scores1, scores2, .bfloat16, "router.scores"));
+        var mis = (try assertGuardedEqualAndUntouched(inds1, inds2, "router.inds")) +
+            (try assertGuardedEqualAndUntouched(scores1, scores2, "router.scores"));
         if (sp.has_gate) {
-            mis += try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, .bfloat16, "router.glogit");
+            mis += try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, "router.glogit");
         }
         try std.testing.expectEqual(@as(usize, 0), mis);
 
@@ -755,106 +611,97 @@ fn verifyRouterSoftmaxRow(
             else
                 fusion_gen.nax_int8_moe_router_softmax_e256_k8_bf16_metal_math_mode;
 
-            // 1. Positive control: unmutated v2 PSO through mutant dispatcher -> 0 mismatches on all outputs.
-            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, fn_z, mm);
-            @memset(inds2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-            @memset(scores2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            if (glogit2) |gl2| @memset(gl2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRouterSoftmax(
-                ctx,
-                ctrl_pso,
-                sp.has_gate,
-                logits,
-                gx,
-                gw,
-                inds2.view,
-                scores2.view,
-                if (glogit2) |gl2| gl2.view else null,
-            );
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.ctrl.inds"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(scores1, scores2, .bfloat16, "router.ctrl.scores"));
-            if (sp.has_gate) {
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, .bfloat16, "router.ctrl.glogit"));
-            }
+            const mut_ctx: RouterMutantCtx = .{
+                .has_gate = sp.has_gate,
+                .logits = logits,
+                .gx = gx,
+                .gw = gw,
+                .inds = inds2.view,
+                .scores = scores2.view,
+                .glogit = if (glogit2) |gl2| gl2.view else null,
+            };
+            const gate_outputs = if (sp.has_gate) [_]harness.OutputPair{
+                .{ .name = "router.inds", .v1 = inds1, .v2 = inds2 },
+                .{ .name = "router.scores", .v1 = scores1, .v2 = scores2 },
+                .{ .name = "router.glogit", .v1 = glogit1.?, .v2 = glogit2.? },
+            } else undefined;
+            const plain_outputs = [_]harness.OutputPair{
+                .{ .name = "router.inds", .v1 = inds1, .v2 = inds2 },
+                .{ .name = "router.scores", .v1 = scores1, .v2 = scores2 },
+            };
+            const outputs: []const harness.OutputPair = if (sp.has_gate) &gate_outputs else &plain_outputs;
 
-            // 2. Real compiled core-math GPU kernel mutants (each needle asserted unique: count == 1):
-            //   (a) Top-K tie-break comparator (`simd_min` -> `simd_max` over tied candidates): MUST kill `inds` on row 0's 4-way tie!
-            const mut_tie_pso = try compileMutatedV2Pso(
+            const gate_mutants = [_]harness.MutantExpectation{
+                .{
+                    .patch = .{
+                        .name = "router_tie_break",
+                        .site_class = .tie_break,
+                        .needle = "const uint gidx = metal::min(metal::simd_min(cand), NE - 1u);",
+                        .replacement = "const uint gidx = metal::min(metal::simd_max((best == gmax) ? bidx : 0u), NE - 1u);",
+                    },
+                    .killed_outputs = &.{0},
+                    .unchanged_outputs = &.{2},
+                },
+                .{
+                    .patch = .{
+                        .name = "router_softmax_reduction",
+                        .site_class = .reduction,
+                        .needle = "const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);",
+                        .replacement = "const float lane_sum = (lane == 0u) ? pg0 : 0.0f;",
+                    },
+                    .killed_outputs = &.{1},
+                    .unchanged_outputs = &.{ 0, 2 },
+                },
+                .{
+                    .patch = .{
+                        .name = "router_bf16_round_sum",
+                        .site_class = .rounding,
+                        .needle = "tot = float(static_cast<bfloat>(metal::simd_shuffle(w, ushort(j)) + tot));",
+                        .replacement = "tot = metal::simd_shuffle(w, ushort(j)) + tot;",
+                    },
+                    .killed_outputs = &.{1},
+                    .unchanged_outputs = &.{ 0, 2 },
+                },
+                .{
+                    .patch = .{
+                        .name = "router_gate_dot_stride",
+                        .site_class = .stride,
+                        .needle = "for (uint k = tid - 32u; k < GK; k += (TG - 32u)) {",
+                        .replacement = "for (uint k = tid - 32u; k < GK; k += (TG - 32u) * 2u) {",
+                    },
+                    .killed_outputs = &.{2},
+                    .unchanged_outputs = &.{ 0, 1 },
+                },
+            };
+            const plain_mutants = [_]harness.MutantExpectation{
+                .{
+                    .patch = gate_mutants[0].patch,
+                    .killed_outputs = &.{0},
+                },
+                .{
+                    .patch = gate_mutants[1].patch,
+                    .killed_outputs = &.{1},
+                    .unchanged_outputs = &.{0},
+                },
+                .{
+                    .patch = gate_mutants[2].patch,
+                    .killed_outputs = &.{1},
+                    .unchanged_outputs = &.{0},
+                },
+            };
+            try harness.runGpuMutantSuite(
+                RouterMutantCtx,
                 allocator,
                 ctx,
+                if (sp.has_gate) "L12.router_softmax_gate" else "L29.router_softmax",
                 fn_z,
                 msl,
                 mm,
-                "const uint gidx = metal::min(metal::simd_min(cand), NE - 1u);",
-                "const uint gidx = metal::min(metal::simd_max((best == gmax) ? bidx : 0u), NE - 1u);",
+                outputs,
+                if (sp.has_gate) &gate_mutants else &plain_mutants,
+                mut_ctx,
+                dispatchRouterMutantCtx,
             );
-            @memset(inds2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-            @memset(scores2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            if (glogit2) |gl2| @memset(gl2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRouterSoftmax(ctx, mut_tie_pso, sp.has_gate, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |gl2| gl2.view else null);
-            const tie_ind_kills = try countNonSentinelMutantKills(inds1, inds2, .uint32);
-            try std.testing.expect(tie_ind_kills > 0);
-            if (glogit2) |gl2| {
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(glogit1.?, gl2, .bfloat16, "router.mut_tie.glogit"));
-            }
-
-            //   (b) Softmax reduction tree (drop second half `pg1` from `lane_sum`): MUST kill `scores` while leaving `inds` untouched!
-            const mut_red_pso = try compileMutatedV2Pso(
-                allocator,
-                ctx,
-                fn_z,
-                msl,
-                mm,
-                "const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);",
-                "const float lane_sum = (lane == 0u) ? pg0 : 0.0f;",
-            );
-            @memset(inds2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-            @memset(scores2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            if (glogit2) |gl2| @memset(gl2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRouterSoftmax(ctx, mut_red_pso, sp.has_gate, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |gl2| gl2.view else null);
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.mut_red.inds"));
-            const red_kills = try countNonSentinelMutantKills(scores1, scores2, .bfloat16);
-            try std.testing.expect(red_kills > 0);
-
-            //   (c) Ascending bf16-rounded sum (drop per-step bf16 rounding in `tot`): MUST kill `scores`!
-            const mut_bfsum_pso = try compileMutatedV2Pso(
-                allocator,
-                ctx,
-                fn_z,
-                msl,
-                mm,
-                "tot = float(static_cast<bfloat>(metal::simd_shuffle(w, ushort(j)) + tot));",
-                "tot = metal::simd_shuffle(w, ushort(j)) + tot;",
-            );
-            @memset(inds2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-            @memset(scores2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            if (glogit2) |gl2| @memset(gl2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRouterSoftmax(ctx, mut_bfsum_pso, sp.has_gate, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |gl2| gl2.view else null);
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.mut_bfsum.inds"));
-            const bfsum_kills = try countNonSentinelMutantKills(scores1, scores2, .bfloat16);
-            try std.testing.expect(bfsum_kills > 0);
-
-            //   (d) L12 gate-dot loop core (double k-stride, skipping half the dot product): MUST kill `glogit`!
-            if (sp.has_gate) {
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, .bfloat16, "router.mut_bfsum.glogit"));
-                const mut_g_pso = try compileMutatedV2Pso(
-                    allocator,
-                    ctx,
-                    fn_z,
-                    msl,
-                    mm,
-                    "for (uint k = tid - 32u; k < GK; k += (TG - 32u)) {",
-                    "for (uint k = tid - 32u; k < GK; k += (TG - 32u) * 2u) {",
-                );
-                @memset(inds2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-                @memset(scores2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                @memset(glogit2.?.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                try dispatchMutatedRouterSoftmax(ctx, mut_g_pso, true, logits, gx, gw, inds2.view, scores2.view, glogit2.?.view);
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.mut_g.inds"));
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(scores1, scores2, .bfloat16, "router.mut_g.scores"));
-                const g_kills = try countNonSentinelMutantKills(glogit1.?, glogit2.?, .bfloat16);
-                try std.testing.expect(g_kills > 0);
-            }
         }
 
         if (run_timing) {
@@ -911,26 +758,7 @@ fn verifyRouterSoftmaxRow(
         const scores2 = try allocGuardedTensor(&arena, &.{ @intCast(sm), @intCast(sp.nk) }, .bfloat16, true);
         const glogit2: ?GuardedTensor = if (sp.has_gate) try allocGuardedTensor(&arena, &.{ @intCast(sm), 1 }, .bfloat16, true) else null;
 
-        const l_syn = logits.hostSlice(u16).?;
-        fillDeterministicBf16(l_syn, 77700 + sm, 3.0);
-        // Row 0: all equal -50.0 (extreme negative, 256-way tie -> lowest IDs 0..7 must win!).
-        @memset(l_syn[0..sp.ne], f32ToBf16Bits(-50.0));
-        // Row 1 (when M >= 2): 250 -inf + 6 finite experts -> drives bslot sentinel & NE-1 (255) clamp!
-        if (sm >= 2) {
-            const neg_inf_bf16: u16 = 0xFF80;
-            @memset(l_syn[sp.ne .. 2 * sp.ne], neg_inf_bf16);
-            l_syn[sp.ne + 5] = f32ToBf16Bits(1.0);
-            l_syn[sp.ne + 40] = f32ToBf16Bits(2.0);
-            l_syn[sp.ne + 100] = f32ToBf16Bits(3.0);
-            l_syn[sp.ne + 150] = f32ToBf16Bits(4.0);
-            l_syn[sp.ne + 200] = f32ToBf16Bits(5.0);
-            l_syn[sp.ne + 254] = f32ToBf16Bits(6.0);
-        }
-        // Row 2 (when M >= 3): all NaN (0x7FC0) -> drives NaN selection clamp to 255!
-        if (sm >= 3) {
-            const qnan_bf16: u16 = 0x7FC0;
-            @memset(l_syn[2 * sp.ne .. 3 * sp.ne], qnan_bf16);
-        }
+        harness.fillRouterLogitsBf16(logits.hostSlice(u16).?, sm, sp.ne, sp.nk, 77700 + sm, .adversarial_all_edges, &router_branches);
         if (gx) |gxt| fillDeterministicBf16(gxt.hostSlice(u16).?, 77800 + sm, 0.5);
         if (gw) |gwt| fillDeterministicBf16(gwt.hostSlice(u16).?, 77900 + sm, 0.5);
 
@@ -966,10 +794,10 @@ fn verifyRouterSoftmaxRow(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, .uint32, "router.synth.inds"));
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(scores1, scores2, .bfloat16, "router.synth.scores"));
+        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(inds1, inds2, "router.synth.inds"));
+        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(scores1, scores2, "router.synth.scores"));
         if (sp.has_gate) {
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, .bfloat16, "router.synth.glogit"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(glogit1.?, glogit2.?, "router.synth.glogit"));
         }
         // Row 0 all-equal tie must select exact expert IDs 0..7.
         for (0..sp.nk) |k| {
@@ -989,15 +817,16 @@ fn verifyRouterSoftmaxRow(
             }
         }
     }
+    try router_branches.assertAllReached(if (sp.has_gate) "L12.router_softmax_gate" else "L29.router_softmax");
 
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
         const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
+        switch (harness.classifySpeedRatio(ratio)) {
+            .fail_under_095 => failed_rows.* += 1,
+            .warn_under_098 => warn_rows.* += 1,
+            .pass => {},
         }
         std.debug.print(
             "  [RS-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
@@ -1170,6 +999,10 @@ fn dispatchMutatedGroupHybrid(
     _ = try cb.commitAndWait();
 }
 
+fn dispatchGroupHybridMutantCtx(ctx: *qs.Context, pso: qs.Pipeline, spec: nax_int8.GroupSmallMHybridSpec) !void {
+    try dispatchMutatedGroupHybrid(ctx, pso, spec);
+}
+
 fn verifyGroupSmallMHybridCase(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -1183,6 +1016,7 @@ fn verifyGroupSmallMHybridCase(
     row_w_v2: *f64,
     row_w_sum: *f64,
     label: []const u8,
+    route_branches: *harness.BranchTracker(harness.RouteIndsBranch),
 ) !void {
     const sp = row.group_small_m_hybrid orelse return error.MissingGroupSmallMHybridSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -1209,94 +1043,12 @@ fn verifyGroupSmallMHybridCase(
     const hm2 = try allocGuardedTensor(arena, &.{2}, .uint32, true);
 
     const ind_s = inds.hostSlice(u32).?;
-    // Full-range realistic + adversarial expert distribution across 0..255:
-    //   - Covers full 0..255 valid ID range (never omitting 0..31 or 232..255)
-    //   - Plants expert 255 hot (upper valid boundary)
-    //   - Plants exact T_HOT = 4 (hot) vs T_HOT - 1 = 3 (cold) and exact count ties
-    //   - Plants OOB IDs (256, 9999) at both small P (< 100) and large P
-    //   - At P >= 512: covers ALL 256 active experts (`tot_u == 256`), plus 1-tile (c=64),
-    //     2-tile (c=65), and at P >= 1024 a 3-tile hot expert (c=135 -> 64+64+7)!
-    if (total_pairs == 1) {
-        ind_s[0] = 255; // single valid pair at upper boundary E - 1
-    } else if (total_pairs == 2) {
-        ind_s[0] = 255; // valid upper boundary
-        ind_s[1] = 256; // OOB lower boundary
-    } else if (total_pairs < 256) {
-        // Small-P (< 256, max_u = P < E): hot expert 255 (c=5), exact T_HOT=4 (expert 11),
-        // cold (c=3, expert 13), count tie (c=2 each on experts 0 & 254), OOB (256, 9999),
-        // and random fills across full 0..255 (excluding planted IDs so boundary counts stay exact).
-        for (ind_s, 0..) |*slot, i| {
-            var cand: u32 = @intCast(splitmix64(@as(u64, total_pairs) * 101 +% @as(u64, @intCast(i))) % 256);
-            while (cand == 0 or cand == 11 or cand == 13 or cand == 254 or cand == 255) {
-                cand = (cand + 1) % 256;
-            }
-            slot.* = cand;
-        }
-        if (total_pairs >= 20) {
-            for (0..5) |i| ind_s[i] = 255; // hot expert 255
-            for (5..9) |i| ind_s[i] = 11; // exact T_HOT = 4
-            for (9..12) |i| ind_s[i] = 13; // exact T_HOT - 1 = 3
-            ind_s[12] = 254;
-            ind_s[13] = 254;
-            ind_s[14] = 0;
-            ind_s[15] = 0;
-            ind_s[total_pairs - 2] = 9999; // OOB
-            ind_s[total_pairs - 1] = 256; // OOB
-        }
-    } else if (total_pairs < 512) {
-        // Recorded P=256 and P=392: exact planted boundary experts so every mutant is guaranteed killed!
-        //   - expert 255: c = 65 (2 tiles: 64 + 1, upper valid boundary!)
-        //   - expert 11:  c = 4  (exact T_HOT = 4 boundary: hot)
-        //   - expert 13:  c = 3  (exact T_HOT - 1 = 3: cold)
-        //   - experts 20 & 25: c = 6 each (exact count tie -> ascending expert ID)
-        //   - 2 OOB IDs (256, 9999)
-        //   - Remaining slots draw across full 0..255 (excluding planted 11, 13, 20, 25, 255).
-        for (ind_s, 0..) |*slot, i| {
-            var cand: u32 = @intCast(splitmix64(@as(u64, total_pairs) * 97 +% @as(u64, @intCast(i))) % 256);
-            while (cand == 11 or cand == 13 or cand == 20 or cand == 25 or cand == 255) {
-                cand = (cand + 1) % 256;
-            }
-            slot.* = cand;
-        }
-        for (0..65) |i| ind_s[i] = 255;
-        for (65..69) |i| ind_s[i] = 11;
-        for (69..72) |i| ind_s[i] = 13;
-        for (72..78) |i| ind_s[i] = 25;
-        for (78..84) |i| ind_s[i] = 20;
-        ind_s[total_pairs - 2] = 9999;
-        ind_s[total_pairs - 1] = 256;
-    } else {
-        // Large P (512, 513, 1024, 8192): EVERY expert 0..255 active (tot_u == 256 == max_u)!
-        // First 256 slots seed 0..255 once each; then plant multi-tile hot experts:
-        //   - expert 255: +134 => c = 135 (3 tiles: 64 + 64 + 7) when P >= 1024, else +64 => c = 65 (2 tiles)
-        //   - expert 7:   +63  => c = 64  (exact 1 full tile)
-        //   - expert 0:   +64  => c = 65  (2 tiles: 64 + 1)
-        //   - 2 OOB IDs (256, 9999)
-        for (0..256) |e| ind_s[e] = @intCast(e);
-        var pos: usize = 256;
-        const e255_extra: usize = if (total_pairs >= 1024) 134 else 64;
-        for (0..e255_extra) |_| {
-            ind_s[pos] = 255;
-            pos += 1;
-        }
-        for (0..63) |_| {
-            ind_s[pos] = 7;
-            pos += 1;
-        }
-        for (0..64) |_| {
-            ind_s[pos] = 0;
-            pos += 1;
-        }
-        while (pos + 2 < total_pairs) : (pos += 1) {
-            var cand: u32 = @intCast(splitmix64(@as(u64, total_pairs) * 131 +% @as(u64, @intCast(pos))) % 256);
-            while (cand == 0 or cand == 7 or cand == 255) {
-                cand = (cand + 1) % 256;
-            }
-            ind_s[pos] = cand;
-        }
-        ind_s[total_pairs - 2] = 9999;
-        ind_s[total_pairs - 1] = 256;
-    }
+    harness.fillRouteInds(ind_s, .{
+        .e_cnt = sp.e_cnt,
+        .hot_thresh = sp.t_hot,
+        .tile_bm = 64,
+        .seed = @as(u64, row.record_line) * 193 +% @as(u64, total_pairs),
+    }, route_branches);
 
     const v1_ins = [_]qs.Tensor{inds};
     const v1_outs = [_]qs.Tensor{ ae1.view, eo1.view, na1.view, sp1.view, ip1.view, ht1.view, hm1.view };
@@ -1328,8 +1080,8 @@ fn verifyGroupSmallMHybridCase(
         _ = try cb.commitAndWait();
     }
 
-    // Compare scalar totals FIRST before indexing, then compare written prefixes AND verify
-    // every unwritten logical slot stays untouched at its distinct sentinel (plus guard tails).
+    // Compare scalar totals FIRST before indexing, then verify EVERY written prefix,
+    // EVERY unwritten logical slot (distinct sentinel), and EVERY guard tail on all 7 outputs.
     const tot_u = na1.view.hostSlice(u32).?[0];
     try std.testing.expectEqual(tot_u, na2.view.hostSlice(u32).?[0]);
     try std.testing.expect(tot_u <= max_u);
@@ -1343,36 +1095,16 @@ fn verifyGroupSmallMHybridCase(
     try std.testing.expectEqual(tot_p, eo2.view.hostSlice(u32).?[tot_u]);
     try std.testing.expect(tot_p <= total_pairs);
 
-    for (0..tot_u) |u| {
-        try std.testing.expectEqual(ae1.view.hostSlice(u32).?[u], ae2.view.hostSlice(u32).?[u]);
-        try std.testing.expectEqual(eo1.view.hostSlice(u32).?[u], eo2.view.hostSlice(u32).?[u]);
-    }
-    for (tot_u..max_u) |u| {
-        try std.testing.expectEqual(SENTINEL_U32_V1, ae1.view.hostSlice(u32).?[u]);
-        try std.testing.expectEqual(SENTINEL_U32_V2, ae2.view.hostSlice(u32).?[u]);
-    }
-    for (tot_u + 1..max_u + 1) |u| {
-        try std.testing.expectEqual(SENTINEL_U32_V1, eo1.view.hostSlice(u32).?[u]);
-        try std.testing.expectEqual(SENTINEL_U32_V2, eo2.view.hostSlice(u32).?[u]);
-    }
-    for (0..tot_p) |p| try std.testing.expectEqual(sp1.view.hostSlice(u32).?[p], sp2.view.hostSlice(u32).?[p]);
-    for (tot_p..total_pairs) |p| {
-        try std.testing.expectEqual(SENTINEL_U32_V1, sp1.view.hostSlice(u32).?[p]);
-        try std.testing.expectEqual(SENTINEL_U32_V2, sp2.view.hostSlice(u32).?[p]);
-    }
-    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .uint32, "hybrid.inv_pair"));
-    for (0..tot_ht * 4) |k| try std.testing.expectEqual(ht1.view.hostSlice(u32).?[k], ht2.view.hostSlice(u32).?[k]);
-    for (tot_ht * 4..max_ht * 4) |k| {
-        try std.testing.expectEqual(SENTINEL_U32_V1, ht1.view.hostSlice(u32).?[k]);
-        try std.testing.expectEqual(SENTINEL_U32_V2, ht2.view.hostSlice(u32).?[k]);
-    }
-    // Verify guard tails on ALL 7 outputs (both v1 and v2).
-    inline for (.{ ae1, eo1, na1, sp1, ip1, ht1, hm1 }) |g1| {
-        for (g1.raw.hostSlice(u32).?[g1.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V1, v);
-    }
-    inline for (.{ ae2, eo2, na2, sp2, ip2, ht2, hm2 }) |g2| {
-        for (g2.raw.hostSlice(u32).?[g2.elems..]) |v| try std.testing.expectEqual(SENTINEL_U32_V2, v);
-    }
+    const all_outputs = [_]harness.OutputPair{
+        .{ .name = "hybrid.active_exp", .v1 = ae1, .v2 = ae2, .written_elems = tot_u },
+        .{ .name = "hybrid.exp_off", .v1 = eo1, .v2 = eo2, .written_elems = tot_u + 1 },
+        .{ .name = "hybrid.num_active", .v1 = na1, .v2 = na2, .written_elems = 1 },
+        .{ .name = "hybrid.sorted_pair", .v1 = sp1, .v2 = sp2, .written_elems = tot_p },
+        .{ .name = "hybrid.inv_pair", .v1 = ip1, .v2 = ip2 },
+        .{ .name = "hybrid.hot_tiles", .v1 = ht1, .v2 = ht2, .written_elems = tot_ht * 4 },
+        .{ .name = "hybrid.hot_meta", .v1 = hm1, .v2 = hm2, .written_elems = 2 },
+    };
+    try harness.verifyAllOutputsPositiveControl(&all_outputs, "L164.v1_vs_v2");
 
     // Independent pure-Zig exact integer oracle on ALL 7 outputs.
     try verifyHybridCpuOracle(
@@ -1393,87 +1125,51 @@ fn verifyGroupSmallMHybridCase(
         const fn_z = fusion_gen.nax_int8_moe_group_small_m_hybrid_e256_th4_metal_fn;
         const mm = fusion_gen.nax_int8_moe_group_small_m_hybrid_e256_th4_metal_math_mode;
 
-        // 1. All-7-output positive control: reset ALL 7 outputs to V2 sentinel, dispatch unmutated PSO,
-        //    and assert 0 mismatches on ALL 7 outputs (including unwritten logical slots & guard tails).
-        const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, fn_z, mm);
-        inline for (.{ ae2, eo2, na2, sp2, ip2, ht2, hm2 }) |g2| {
-            @memset(g2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-        }
-        try dispatchMutatedGroupHybrid(ctx, ctrl_pso, v2_spec);
-        try std.testing.expectEqual(tot_u, na2.view.hostSlice(u32).?[0]);
-        try std.testing.expectEqual(tot_hot, hm2.view.hostSlice(u32).?[0]);
-        try std.testing.expectEqual(tot_ht, hm2.view.hostSlice(u32).?[1]);
-        try std.testing.expectEqual(tot_p, eo2.view.hostSlice(u32).?[tot_u]);
-        for (0..tot_u) |u| {
-            try std.testing.expectEqual(ae1.view.hostSlice(u32).?[u], ae2.view.hostSlice(u32).?[u]);
-            try std.testing.expectEqual(eo1.view.hostSlice(u32).?[u], eo2.view.hostSlice(u32).?[u]);
-        }
-        for (0..tot_p) |p| try std.testing.expectEqual(sp1.view.hostSlice(u32).?[p], sp2.view.hostSlice(u32).?[p]);
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .uint32, "hybrid.ctrl.inv_pair"));
-        for (0..tot_ht * 4) |k| try std.testing.expectEqual(ht1.view.hostSlice(u32).?[k], ht2.view.hostSlice(u32).?[k]);
-
-        // 2. Core-math GPU mutants (each needle asserted unique: count == 1; kills counted across all 7 outputs):
-        //   (a) E boundary check (`ex < E` -> `ex < E - 1u`): killed by planted hot expert 255!
-        const mut_e_pso = try compileMutatedV2Pso(
+        const hybrid_mutants = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "hybrid_e_upper_bound",
+                    .site_class = .bounds,
+                    .needle = "if (ex < E) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
+                    .replacement = "if (ex < E - 1u) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
+                },
+                .killed_outputs = &.{ 0, 1, 2, 5, 6 },
+            },
+            .{
+                .patch = .{
+                    .name = "hybrid_hot_threshold",
+                    .site_class = .threshold,
+                    .needle = "const uint is_hot = (c >= T_HOT) ? 1u : 0u;",
+                    .replacement = "const uint is_hot = (c > T_HOT) ? 1u : 0u;",
+                },
+                .killed_outputs = &.{6},
+                .min_kills = 2,
+                .unchanged_outputs = &.{ 0, 1, 2, 3, 4 },
+            },
+            .{
+                .patch = .{
+                    .name = "hybrid_tie_break",
+                    .site_class = .tie_break,
+                    .needle = "const bool a_before_b = (ca > cb) || (ca == cb && ea < eb);",
+                    .replacement = "const bool a_before_b = (ca > cb) || (ca == cb && ea > eb);",
+                },
+                .killed_outputs = &.{ 0, 3 },
+                .min_kills = 2,
+            },
+        };
+        try harness.runGpuMutantSuite(
+            nax_int8.GroupSmallMHybridSpec,
             allocator,
             ctx,
+            "L164.group_small_m_hybrid",
             fn_z,
             msl,
             mm,
-            "if (ex < E) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
-            "if (ex < E - 1u) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
+            &all_outputs,
+            &hybrid_mutants,
+            v2_spec,
+            dispatchGroupHybridMutantCtx,
         );
-        inline for (.{ ae2, eo2, na2, sp2, ip2, ht2, hm2 }) |g2| {
-            @memset(g2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-        }
-        try dispatchMutatedGroupHybrid(ctx, mut_e_pso, v2_spec);
-        const e_kills = (try countNonSentinelMutantKills(na1, na2, .uint32)) +
-            (try countNonSentinelMutantKills(ae1, ae2, .uint32)) +
-            (try countNonSentinelMutantKills(eo1, eo2, .uint32)) +
-            (try countNonSentinelMutantKills(hm1, hm2, .uint32)) +
-            (try countNonSentinelMutantKills(ht1, ht2, .uint32));
-        try std.testing.expect(e_kills > 0);
-
-        //   (b) Hot threshold (`c >= T_HOT` -> `c > T_HOT`): killed by planted expert 11 (c == 4 == T_HOT)!
-        const mut_hot_pso = try compileMutatedV2Pso(
-            allocator,
-            ctx,
-            fn_z,
-            msl,
-            mm,
-            "const uint is_hot = (c >= T_HOT) ? 1u : 0u;",
-            "const uint is_hot = (c > T_HOT) ? 1u : 0u;",
-        );
-        inline for (.{ ae2, eo2, na2, sp2, ip2, ht2, hm2 }) |g2| {
-            @memset(g2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-        }
-        try dispatchMutatedGroupHybrid(ctx, mut_hot_pso, v2_spec);
-        const hot_meta_kills = try countNonSentinelMutantKills(hm1, hm2, .uint32);
-        try std.testing.expectEqual(@as(usize, 2), hot_meta_kills);
-        // Expert 11 (c == 4 == T_HOT) is the smallest hot expert, so dropping it reduces
-        // num_hot_experts and num_hot_tiles by 1 and leaves the dropped final tile untouched.
-        try std.testing.expectEqual(tot_hot - 1, hm2.view.hostSlice(u32).?[0]);
-        try std.testing.expectEqual(tot_ht - 1, hm2.view.hostSlice(u32).?[1]);
-        try std.testing.expectEqual(@as(u32, 11), ht1.view.hostSlice(u32).?[(tot_ht - 1) * 4]);
-        try std.testing.expectEqual(SENTINEL_U32_V2, ht2.view.hostSlice(u32).?[(tot_ht - 1) * 4]);
-
-        //   (c) Bitonic comparator tie-break (`ea < eb` -> `ea > eb`): killed by planted count-tie experts 20 & 25 (c == 6)!
-        const mut_tie_pso = try compileMutatedV2Pso(
-            allocator,
-            ctx,
-            fn_z,
-            msl,
-            mm,
-            "const bool a_before_b = (ca > cb) || (ca == cb && ea < eb);",
-            "const bool a_before_b = (ca > cb) || (ca == cb && ea > eb);",
-        );
-        inline for (.{ ae2, eo2, na2, sp2, ip2, ht2, hm2 }) |g2| {
-            @memset(g2.raw.hostSlice(u32).?, SENTINEL_U32_V2);
-        }
-        try dispatchMutatedGroupHybrid(ctx, mut_tie_pso, v2_spec);
-        const tie_ae_kills = try countNonSentinelMutantKills(ae1, ae2, .uint32);
-        const tie_sp_kills = try countNonSentinelMutantKills(sp1, sp2, .uint32);
-        try std.testing.expect(tie_ae_kills > 0 and tie_sp_kills > 0);
     }
 
     if (run_timing and shape_count > 0) {
@@ -1527,6 +1223,7 @@ fn verifyGroupSmallMHybridRow(
     var row_w_v2: f64 = 0.0;
     var row_w_sum: f64 = 0.0;
     var mut_done = false;
+    var route_branches: harness.BranchTracker(harness.RouteIndsBranch) = .{};
 
     for (row.shapes) |shape| {
         try verifyGroupSmallMHybridCase(
@@ -1542,6 +1239,7 @@ fn verifyGroupSmallMHybridRow(
             &row_w_v2,
             &row_w_sum,
             "recorded",
+            &route_branches,
         );
         mut_done = true;
     }
@@ -1565,17 +1263,19 @@ fn verifyGroupSmallMHybridRow(
             &row_w_v2,
             &row_w_sum,
             "synth",
+            &route_branches,
         );
     }
+    try route_branches.assertAllReached("L164.group_small_m_hybrid");
 
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
         const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
+        switch (harness.classifySpeedRatio(ratio)) {
+            .fail_under_095 => failed_rows.* += 1,
+            .warn_under_098 => warn_rows.* += 1,
+            .pass => {},
         }
         std.debug.print(
             "  [RS-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
