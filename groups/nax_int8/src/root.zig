@@ -9,6 +9,7 @@ pub const moe_route_gate = @import("moe_route_gate.zig");
 pub const prefill_router_i8 = @import("prefill_router_i8.zig");
 pub const prefill_route_sort = @import("prefill_route_sort.zig");
 pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
+pub const moe_coop_b256 = @import("moe_coop_b256.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -54,6 +55,12 @@ pub const RouteScatterB256Spec = prefill_route_sort.RouteScatterB256Spec;
 pub const RouteParFastInvSpec = prefill_route_sort.RouteParFastInvSpec;
 pub const RouteParPass1Spec = prefill_route_sort.RouteParPass1Spec;
 pub const RouteParPass2InvSpec = prefill_route_sort.RouteParPass2InvSpec;
+pub const encodeMoeCoopStage1DirectB256 = moe_coop_b256.encodeMoeCoopStage1DirectB256;
+pub const encodeMoeCoopStage1DirectB256SplitW = moe_coop_b256.encodeMoeCoopStage1DirectB256SplitW;
+pub const encodeMoeCoopStage2Det5B256 = moe_coop_b256.encodeMoeCoopStage2Det5B256;
+pub const CoopStage1Spec = moe_coop_b256.CoopStage1Spec;
+pub const CoopStage1SplitWSpec = moe_coop_b256.CoopStage1SplitWSpec;
+pub const CoopStage2Det5Spec = moe_coop_b256.CoopStage2Det5Spec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -66,4 +73,5 @@ test {
     _ = prefill_router_i8;
     _ = prefill_route_sort;
     _ = moe_det5_finalize;
+    _ = moe_coop_b256;
 }

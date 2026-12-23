@@ -265,6 +265,35 @@ fn emitOneGraph(
     );
     defer allocator.free(nax_qsa_defs);
     try msl.appendSlice(allocator, nax_qsa_defs);
+    const coop_defs = try std.fmt.allocPrint(
+        allocator,
+        "#define TNX_COOP_S1_BM {d}\n" ++
+            "#define TNX_COOP_S1_BN {d}\n" ++
+            "#define TNX_COOP_S1_NSG {d}\n" ++
+            "#define TNX_COOP_S1_FG {d}\n" ++
+            "#define TNX_COOP_S1_BK {d}\n" ++
+            "#define TNX_COOP_S2_BM_IN {d}\n" ++
+            "#define TNX_COOP_S2_BN {d}\n" ++
+            "#define TNX_COOP_S2_NSG {d}\n" ++
+            "#define TNX_COOP_S2_OT_ROWS {d}\n" ++
+            "#define TNX_COOP_S2_FG {d}\n" ++
+            "#define TNX_COOP_S2_MAX_OVF {d}\n",
+        .{
+            nax_int8_graphs.COOP_S1_BM,
+            nax_int8_graphs.COOP_S1_BN,
+            nax_int8_graphs.COOP_S1_NSG,
+            nax_int8_graphs.COOP_S1_FG,
+            nax_int8_graphs.COOP_S1_BK,
+            nax_int8_graphs.COOP_S2_BM_IN,
+            nax_int8_graphs.COOP_S2_BN,
+            nax_int8_graphs.COOP_S2_NSG,
+            nax_int8_graphs.COOP_S2_OT_ROWS,
+            nax_int8_graphs.COOP_S2_FG,
+            nax_int8_graphs.COOP_S2_MAX_OVF,
+        },
+    );
+    defer allocator.free(coop_defs);
+    try msl.appendSlice(allocator, coop_defs);
     const gdn_defs = try std.fmt.allocPrint(
         allocator,
         "#define TNX_GDN_HK {d}\n" ++
