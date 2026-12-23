@@ -48,13 +48,6 @@ pub const QK256_MAX_SEQ: u32 = 32;
 pub const QK256_TG_THREADS: u32 = 64;
 pub const QK256_SMEM_BYTES: u32 = 16;
 
-// Single-owner `tnx_qsa_pool_norm_rope_quant` geometry constants (`QSA_KERNEL == 36`).
-pub const POOL_MIN_N_NEW: u32 = 1;
-pub const POOL_MAX_N_NEW: u32 = 8192;
-pub const POOL_ROPE_DIMS_SERVED: u32 = 64;
-pub const POOL_TG_THREADS: u32 = 128;
-pub const POOL_SMEM_BYTES: u32 = 0;
-
 comptime {
     if (IDX_HEADS != 4) @compileError("QSA served graphs require IDX_HEADS == 4");
     if (IDX_DIM != 128) @compileError("QSA served graphs require IDX_DIM == 128");
@@ -1516,103 +1509,6 @@ pub const graph_qsa_qk_norm_rope_256_bf16: tree.Graph = .{
     },
 };
 
-// ── 12. QsaPoolNormRopeQuantCore (`QSA_KERNEL == 36`) ────────────────────────
-
-pub const node_qsa_pool_norm_rope_quant_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_pool_norm_rope_quant_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("full_k", VT_BF16),
-            bufRo("knorm", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = IDX_DIM,
-        .cpp_symbol = "QsaPoolNormRopeQuantLoader",
-        .cpp_header = "qsa/qsa_pool_norm_rope_quant_core.qkh.hpp",
-    },
-    makeRef("qsa_pool_norm_rope_quant_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_qsa_pool_norm_rope_quant_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_pool_norm_rope_quant_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("out_pool", VT_BF16),
-            bufWo("out_q", VT_I8),
-            bufWo("out_s", VT_F32),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = IDX_DIM,
-        .cpp_symbol = "QsaPoolNormRopeQuantStore",
-        .cpp_header = "qsa/qsa_pool_norm_rope_quant_core.qkh.hpp",
-    },
-    makeRef("qsa_pool_norm_rope_quant_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const graph_qsa_pool_norm_rope_quant_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qsa_pool_norm_rope_quant_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_QSA,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "n_new", .spec = .scalar_u32, .required = true },
-                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
-                    .{ .name = "rope_theta_bits", .spec = .scalar_u32, .required = true },
-                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
-                    .{ .name = "nb_cached", .spec = .scalar_u32, .required = true },
-                    .{ .name = "full_k_s1", .spec = .scalar_u32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = IDX_DIM,
-                .cpp_symbol = "QsaPoolNormRopeQuantCore",
-                .cpp_header = "qsa/qsa_pool_norm_rope_quant_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            POOL_SMEM_BYTES,
-            makeRef("qsa_pool_norm_rope_quant_core"),
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_qsa_pool_norm_rope_quant_loader, .store = &node_qsa_pool_norm_rope_quant_store },
-            MAP_SLOTS_QSA,
-        ),
-    },
-};
-
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_kvstats_part_bf16, .math_mode = "mlx_safe" },
@@ -1632,7 +1528,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16, .math_mode = "mlx_safe" },
-    .{ .graph = graph_qsa_pool_norm_rope_quant_bf16, .math_mode = "mlx_safe" },
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
@@ -1763,15 +1658,6 @@ pub const QkNormRope256Params = extern struct {
     eps_bits: u32,
 };
 
-pub const PoolNormRopeQuantParams = extern struct {
-    n_new: u32,
-    rope_dims: u32,
-    rope_theta_bits: u32,
-    eps_bits: u32,
-    nb_cached: u32,
-    full_k_s1: u32,
-};
-
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
@@ -1792,7 +1678,6 @@ comptime {
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
-        .{ .g = graph_qsa_pool_norm_rope_quant_bf16, .sz = @sizeOf(PoolNormRopeQuantParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

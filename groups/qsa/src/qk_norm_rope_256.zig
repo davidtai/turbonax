@@ -204,6 +204,8 @@ pub fn encodeQkNormRope256WithPso(
         .seq_len = v.dims.seq_len,
         .eps_bits = @bitCast(spec.eps),
     };
+    // Intentional 2D grid `(18, S, 1)` vs v1's 1D `(18*S, 1, 1)`: same threadgroup count and work
+    // per thread, avoiding runtime integer div/mod for `(head, seq)` decoding.
     const grid: [3]u32 = .{ HQ + HK, v.dims.seq_len, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 

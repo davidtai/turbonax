@@ -2,8 +2,10 @@
 // Composable Metal 4.0 QK RMSNorm + partial RoPE + head-major transpose core (`hd = 256`).
 //
 // Covers served Qwen4 rows L123 (S=1), L243 (S=8), and L242 (S=32) with one graph (`S in 1..32`):
-//   - 2D threadgroup grid `(HQ + HK, seq_len, 1)` = `(18, S, 1)`, TG `(64, 1, 1)` (2 simdgroups):
-//     zero integer division/modulo for head/seq decoding.
+//   - Intentional 2D grid refactoring vs v1/recorded 1D grid `(18*S, 1, 1)` (total threads
+//     `1152/9216/36864 x 64`): v2 launches `(HQ + HK, seq_len, 1) = (18, S, 1)` threadgroups x
+//     `(64, 1, 1)` (2 simdgroups) — identical threadgroup count and per-thread work, eliminating
+//     v1's runtime integer division/modulo for head/seq decoding while preserving 0-ULP parity.
 //   - Single threadgroup barrier (`16 B` SMEM `local_sums[2]`) instead of v1's 4 barriers + `512 B` SMEM.
 //   - Intra-simdgroup `simd_shuffle_xor(float(nrm), 8u)` inside `simd_group == 0` (`tid 0..15` cover
 //     all `j < 64` rotary dims) eliminates the `nrm[256]` threadgroup staging buffer while remaining

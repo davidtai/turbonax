@@ -4323,6 +4323,68 @@ def verify_hc_rules_against_v1_text(
             )
 
 
+def verify_ple_rules_against_v1_text(
+    ple_zig_src: str,
+    rows: list[DispatchRow],
+    ple_label: str = "src/qwen4/ple.zig",
+) -> None:
+    """Non-circular cross-check of all 5 served PLE Layer-2 rows' `v1_defines` directly against
+    `src/qwen4/ple.zig` (`getGateNormKernel`, `getConvAddKernel`, `getGateNormConvAddV2Kernel`).
+    """
+    m_gn = re.search(r"fn getGateNormKernel\b.*?\n\}", ple_zig_src, re.S)
+    if not m_gn:
+        raise ValueError(f"Could not locate `fn getGateNormKernel` in {ple_label}")
+    m_gn_j = re.search(r'"tnx_ple_gate_norm_joined".*?"(#define PLE_MODE 1[^"]+)"', m_gn.group(0), re.S)
+    if not m_gn_j:
+        raise ValueError(f"Could not parse PLE_MODE 1 joined defines in {ple_label}")
+    exp_gn = m_gn_j.group(1).replace("\\n", "\n")
+
+    m_ca = re.search(r"fn getConvAddKernel\b.*?\n\}", ple_zig_src, re.S)
+    if not m_ca:
+        raise ValueError(f"Could not locate `fn getConvAddKernel` in {ple_label}")
+    m_ca_p = re.search(
+        r'if \(has_prev\)\s*"(#define PLE_MODE 2[^"]+)"\s*else\s*"(#define PLE_MODE 2[^"]+)"',
+        m_ca.group(0),
+        re.S,
+    )
+    if not m_ca_p:
+        raise ValueError(f"Could not parse PLE_MODE 2 defines in {ple_label}")
+    exp_ca_prev = m_ca_p.group(1).replace("\\n", "\n")
+    exp_ca_noprev = m_ca_p.group(2).replace("\\n", "\n")
+
+    m_v2 = re.search(r"fn getGateNormConvAddV2Kernel\b.*?\n\}", ple_zig_src, re.S)
+    if not m_v2:
+        raise ValueError(f"Could not locate `fn getGateNormConvAddV2Kernel` in {ple_label}")
+    v2_defs = re.findall(r'"(#define PLE_MODE 5[^"]+)"', m_v2.group(0))
+    if len(v2_defs) != 4:
+        raise ValueError(f"Expected 4 PLE_MODE 5 define strings in {ple_label}, got {len(v2_defs)}")
+    exp_v2_nowrite = v2_defs[0].replace("\\n", "\n")
+    exp_v2_write = v2_defs[2].replace("\\n", "\n")
+
+    expected_by_kind = {
+        "gate_norm_joined": exp_gn,
+        "dilated_conv_add": exp_ca_prev,
+        "dilated_conv_add_noprev": exp_ca_noprev,
+        "gate_norm_conv_add_v2": exp_v2_nowrite,
+        "gate_norm_conv_add_v2_write": exp_v2_write,
+    }
+    checked = 0
+    for r in rows:
+        if r.ple_layer2 is None:
+            continue
+        exp = expected_by_kind.get(r.ple_layer2.kind)
+        if exp is None:
+            raise ValueError(f"Line {r.record_line} ({r.base_name}): unknown PLE kind {r.ple_layer2.kind!r}")
+        if r.ple_layer2.v1_defines != exp:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): ple_layer2 defines mismatch vs {ple_label}:\n"
+                f"  got:      {r.ple_layer2.v1_defines!r}\n  expected: {exp!r}"
+            )
+        checked += 1
+    if checked != 5:
+        raise ValueError(f"Expected 5 served PLE Layer-2 rows checked against {ple_label}, got {checked}")
+
+
 def verify_quant_rot_rules_against_v1_texts(
     hint8_gemv_zig_src: str,
     root_zig_src: str,
@@ -4396,6 +4458,7 @@ def verify_define_rules_against_v1_zig(
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     v1_hc_zig_path: pathlib.Path,
+    v1_ple_zig_path: pathlib.Path,
     v1_root_zig_path: pathlib.Path,
     rows: list[DispatchRow],
 ) -> None:
@@ -4439,6 +4502,7 @@ def verify_define_rules_against_v1_zig(
         str(v1_gdn_chunk_zig_path),
     )
     verify_hc_rules_against_v1_text(v1_hc_zig_path.read_text(encoding="utf-8"), rows, str(v1_hc_zig_path))
+    verify_ple_rules_against_v1_text(v1_ple_zig_path.read_text(encoding="utf-8"), rows, str(v1_ple_zig_path))
     verify_quant_rot_rules_against_v1_texts(
         gemv_src,
         v1_root_zig_path.read_text(encoding="utf-8"),
@@ -5764,6 +5828,7 @@ def run_negative_self_tests(
     v1_epilogue_zig_path: pathlib.Path,
     v1_gdn_chunk_zig_path: pathlib.Path,
     v1_hc_zig_path: pathlib.Path,
+    v1_ple_zig_path: pathlib.Path,
     v1_root_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
@@ -5778,6 +5843,7 @@ def run_negative_self_tests(
     epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
     gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
     hc_zig_src = v1_hc_zig_path.read_text(encoding="utf-8")
+    ple_zig_src = v1_ple_zig_path.read_text(encoding="utf-8")
     root_zig_src = v1_root_zig_path.read_text(encoding="utf-8")
 
     # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
@@ -6354,6 +6420,16 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: hc_up_mix FROM_H mutant was NOT caught!")
 
+    # Negative test 1m (non-circular): mutate PLE_MODE 5 HAS_WRITE 1 -> 0 in src/qwen4/ple.zig!
+    mut_ple = ple_zig_src.replace('"#define PLE_MODE 5\\n#define HAS_WRITE 1\\n#define HAS_PREV 0\\n"', '"#define PLE_MODE 5\\n#define HAS_WRITE 0\\n#define HAS_PREV 0\\n"', 1)
+    assert mut_ple != ple_zig_src
+    try:
+        verify_ple_rules_against_v1_text(mut_ple, rows, "<mutated-ple-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS ple_layer2 HAS_WRITE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: ple_layer2 HAS_WRITE mutant was NOT caught!")
+
     # Negative test 2c-prefill-router-sort (pre-parse): mutate M on L132, b1 on L160 scan, and P on L314!
     pr_mut_lines = list(det_lines)
     pr_idx = next(i for i, ln in enumerate(pr_mut_lines) if i >= 2 and "tnx_moe_router_topk_gate_prefill_i8" in ln and "c1:8=[1279,2048]" in ln)
@@ -6633,6 +6709,12 @@ def main() -> int:
         help="Verbatim v1 HC host dispatch source for HC_MODE 5/6/15/17/18 define cross-check",
     )
     ap.add_argument(
+        "--v1-ple-zig",
+        type=pathlib.Path,
+        default=pathlib.Path("src/qwen4/ple.zig"),
+        help="Verbatim v1 PLE host dispatch source for PLE_MODE 1/2/5 define cross-check",
+    )
+    ap.add_argument(
         "--v1-root-zig",
         type=pathlib.Path,
         default=pathlib.Path("src/root.zig"),
@@ -6685,6 +6767,7 @@ def main() -> int:
         args.v1_epilogue_zig,
         args.v1_gdn_chunk_zig,
         args.v1_hc_zig,
+        args.v1_ple_zig,
         args.v1_root_zig,
         rows,
     )
@@ -6702,6 +6785,7 @@ def main() -> int:
             args.v1_epilogue_zig,
             args.v1_gdn_chunk_zig,
             args.v1_hc_zig,
+            args.v1_ple_zig,
             args.v1_root_zig,
             sizes,
             rows,

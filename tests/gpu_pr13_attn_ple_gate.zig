@@ -2,10 +2,7 @@
 //! Served-Dispatch Per-Row Verification & 1-Process A/B/B/A Gate for PR #13:
 //!   1. `mlxserve_qk_norm_rope_256` (`qsa_qk_norm_rope_256_bf16`): L123 (S=1), L243 (S=8), L242 (S=32)
 //!      (SHA-256 verified pinned kit source, 0-ULP parity, f64 oracle, GPU mutant, A/B/B/A).
-//!   2. `tnx_qsa_pool_norm_rope_quant` (`qsa_pool_norm_rope_quant_bf16`, `QSA_KERNEL == 36`):
-//!      contiguous + strided `full_k`, `rope_dims in {0, 64}`, `n_new in {1, 4, 5, 16, 8192}`,
-//!      `nb_cached in {0, 1, 137, 513}`, 0-ULP parity, f64 oracle, GPU mutant, A/B/B/A.
-//!   3. PLE Layer-2 (`turbonax_hc.ple`): all 5 served rows (`L103` `ple_gate_norm_joined_bf16`,
+//!   2. PLE Layer-2 (`turbonax_hc.ple`): all 5 served rows (`L103` `ple_gate_norm_joined_bf16`,
 //!      `L110` `ple_dilated_conv_add_bf16`, `L296` `ple_dilated_conv_add_noprev_bf16`,
 //!      `L311` `ple_gate_norm_conv_add_v2_write_bf16`, `L753` `ple_gate_norm_conv_add_v2_bf16`),
 //!      all recorded shapes + contract boundary shapes, 0-ULP parity, f64 oracles, 3 GPU mutants, A/B/B/A.
@@ -18,7 +15,6 @@ const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
 
 const qk256 = qsa.qk_norm_rope_256;
-const qpool = qsa.pool_norm_rope_quant;
 const ple = hc.ple;
 
 const allocGuardedTensor = harness.allocGuardedTensor;
@@ -34,7 +30,6 @@ const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_qk256_src = @embedFile("v1_qk_norm_rope_256_metal");
 const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
-const v1_qsa_src = @embedFile("v1_qsa_metal");
 const v1_ple_src = @embedFile("v1_ple_metal");
 
 // Pinned mlx_serve_kit-26.11.4 SHA-256 digest from src/kernels/digests.txt.
@@ -475,279 +470,7 @@ fn verifyQk256Family(
 }
 
 // =============================================================================
-// 2. Family B: `tnx_qsa_pool_norm_rope_quant` (`QSA_KERNEL == 36`)
-// =============================================================================
-
-fn compileV1QsaPool(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    ins: []const qs.Tensor,
-    outs: []const qs.Tensor,
-) !CompiledV1 {
-    const hdr = try std.mem.concat(allocator, u8, &.{ "#define QSA_HEADER_STD\n", v1_qsa_src });
-    defer allocator.free(hdr);
-    const body = try std.mem.concat(allocator, u8, &.{ "#define QSA_KERNEL 36\n", v1_qsa_src });
-    defer allocator.free(body);
-
-    const in_names = [_][]const u8{ "FULL_K", "KNORM", "PARAMS" };
-    const out_names = [_][]const u8{ "OUT_POOL", "OUT_Q", "OUT_S" };
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
-        .{ .name = "KNORM_T", .value = .{ .dtype = .bfloat16 } },
-    };
-    var gen = try qs.custom_kernel.generateSource(
-        allocator,
-        .{
-            .name = "tnx_qsa_pool_norm_rope_quant",
-            .input_names = &in_names,
-            .output_names = &out_names,
-            .source = body,
-            .header = hdr,
-            .atomic_outputs = false,
-        },
-        ins,
-        outs,
-        &tmpls,
-    );
-    errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
-    return .{ .gen = gen, .pso = pso };
-}
-
-fn dispatchQsaPoolV2(
-    ctx: *qs.Context,
-    pso: qs.Pipeline,
-    spec: qpool.PoolNormRopeQuantSpec,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
-    var enc = try cb.beginCompute();
-    _ = try qpool.encodePoolNormRopeQuantWithPso(&enc, pso, spec);
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
-fn verifyQsaPoolF64Oracle(
-    full_k_bits: []const u16,
-    fk_s1: usize,
-    knorm_bits: []const u16,
-    out_pool_bits: []const u16,
-    out_q: []const i8,
-    out_s: []const f32,
-    n_new: usize,
-    nb_cached: usize,
-    rope_dims: u32,
-    rope_theta: f64,
-    eps: f64,
-) !void {
-    const d: usize = qpool.IDX_DIM;
-    for (0..n_new) |blk| {
-        var v: [d]f64 = undefined;
-        for (0..d) |c| {
-            var acc: f64 = 0.0;
-            for (0..4) |j| {
-                acc += @as(f64, bf16BitsToF32(full_k_bits[(blk * 4 + j) * fk_s1 + c]));
-            }
-            v[c] = acc * 0.25;
-        }
-        var ss: f64 = 0.0;
-        for (v) |x| ss += x * x;
-        const inv = 1.0 / @sqrt(ss / 128.0 + eps);
-        var pre_rope: [d]f64 = undefined;
-        for (0..d) |c| {
-            v[c] = (v[c] * inv) * @as(f64, bf16BitsToF32(knorm_bits[c]));
-            pre_rope[c] = v[c];
-        }
-        if (rope_dims == 64) {
-            const pos: f64 = @as(f64, @floatFromInt(nb_cached + blk)) * 4.0;
-            for (0..32) |lane| {
-                const inv_f = std.math.exp2((-(@as(f64, @floatFromInt(2 * lane)) / 64.0)) * @log2(rope_theta));
-                const ang = pos * inv_f;
-                const cs = @cos(ang);
-                const sn = @sin(ang);
-                const r0 = v[lane] * cs - v[lane + 32] * sn;
-                const r1 = v[lane] * sn + v[lane + 32] * cs;
-                v[lane] = r0;
-                v[lane + 32] = r1;
-            }
-        }
-        var amax: f64 = 0.0;
-        for (0..d) |c| {
-            const got_p: f64 = @floatCast(bf16BitsToF32(out_pool_bits[blk * d + c]));
-            const mag: f64 = if (rope_dims == 64 and c < 64)
-                @abs(pre_rope[c]) + @abs(pre_rope[c ^ 32])
-            else
-                @abs(pre_rope[c]);
-            const tol = @max(2e-3, 0.03 * mag);
-            if (@abs(got_p - v[c]) > tol) return error.OracleBoundExceeded;
-            amax = @max(amax, @abs(got_p));
-        }
-        const want_s = @max(amax, 1e-20) / 127.0;
-        const got_s: f64 = @floatCast(out_s[blk]);
-        if (@abs(got_s - want_s) > @max(1e-6, 1e-4 * want_s)) return error.OracleBoundExceeded;
-        for (0..d) |c| {
-            const deq = @as(f64, @floatFromInt(out_q[blk * d + c])) * got_s;
-            const got_p: f64 = @floatCast(bf16BitsToF32(out_pool_bits[blk * d + c]));
-            if (@abs(deq - got_p) > got_s + 1e-5) return error.OracleBoundExceeded;
-        }
-    }
-}
-
-fn verifyQsaPoolFamily(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    arena: *qs.Arena,
-    run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
-) !void {
-    const v2_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qpool.poolNormRopeQuantBundle());
-    const rope_theta: f32 = 10_000_000.0;
-    const eps: f32 = 1e-6;
-
-    const Case = struct { n_new: u32, nb_cached: u32, rope_dims: u32, s1: usize, label: []const u8 };
-    const cases = [_]Case{
-        .{ .n_new = 1, .nb_cached = 0, .rope_dims = 64, .s1 = 128, .label = "decode_n1_contig" },
-        .{ .n_new = 5, .nb_cached = 137, .rope_dims = 64, .s1 = 192, .label = "n5_strided_rope64" },
-        .{ .n_new = 4, .nb_cached = 513, .rope_dims = 0, .s1 = 128, .label = "n4_rope0" },
-        .{ .n_new = 16, .nb_cached = 1, .rope_dims = 64, .s1 = 128, .label = "n16_contig" },
-        .{ .n_new = qpool.MAX_N_NEW, .nb_cached = 7, .rope_dims = 64, .s1 = 128, .label = "n8192_max_boundary" },
-    };
-
-    for (cases, 0..) |cs, ci| {
-        try arena.reset();
-        const k_rows: usize = @as(usize, cs.n_new) * 4;
-        const backing = try arena.allocTensor(&.{ 1, @intCast(k_rows), @intCast(cs.s1) }, .bfloat16);
-        fillBf16(backing.hostSlice(u16).?, 0x7100 + ci, 1.5);
-        var full_k = backing;
-        full_k.shape[2] = @intCast(qpool.IDX_DIM);
-
-        const knorm = try arena.allocTensor(&.{@intCast(qpool.IDX_DIM)}, .bfloat16);
-        fillBf16(knorm.hostSlice(u16).?, 0x7200 + ci, 1.25);
-
-        const params_t = try arena.allocTensor(&.{5}, .int32);
-        const ps = params_t.hostSlice(i32).?;
-        ps[0] = @intCast(cs.n_new);
-        ps[1] = @intCast(cs.rope_dims);
-        ps[2] = @bitCast(rope_theta);
-        ps[3] = @bitCast(eps);
-        ps[4] = @intCast(cs.nb_cached);
-
-        const n_i: i32 = @intCast(cs.n_new);
-        const op1 = try allocGuardedTensor(arena, &.{ 1, n_i, @intCast(qpool.IDX_DIM) }, .bfloat16, false);
-        const oq1 = try allocGuardedTensor(arena, &.{ 1, n_i, @intCast(qpool.IDX_DIM) }, .int8, false);
-        const os1 = try allocGuardedTensor(arena, &.{ 1, 1, n_i }, .float32, false);
-        const op2 = try allocGuardedTensor(arena, &.{ 1, n_i, @intCast(qpool.IDX_DIM) }, .bfloat16, true);
-        const oq2 = try allocGuardedTensor(arena, &.{ 1, n_i, @intCast(qpool.IDX_DIM) }, .int8, true);
-        const os2 = try allocGuardedTensor(arena, &.{ 1, 1, n_i }, .float32, true);
-
-        const v1_ins = [_]qs.Tensor{ full_k, knorm, params_t };
-        const v1_outs = [_]qs.Tensor{ op1.view, oq1.view, os1.view };
-        var v1 = try compileV1QsaPool(allocator, ctx, &v1_ins, &v1_outs);
-        defer v1.deinit(allocator);
-
-        const v1_grid: [3]u32 = .{ ((cs.n_new + 3) / 4) * qpool.TG_THREADS, 1, 1 };
-        const v1_tg: [3]u32 = .{ qpool.TG_THREADS, 1, 1 };
-        _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
-
-        const v2_spec = qpool.PoolNormRopeQuantSpec{
-            .full_k = full_k,
-            .knorm = knorm,
-            .out_pool = op2.view,
-            .out_q = oq2.view,
-            .out_s = os2.view,
-            .nb_cached = cs.nb_cached,
-            .rope_dims = cs.rope_dims,
-            .rope_theta = rope_theta,
-            .eps = eps,
-        };
-        _ = try dispatchQsaPoolV2(ctx, v2_pso, v2_spec, false);
-
-        const outs = [_]harness.OutputPair{
-            .{ .name = "out_pool", .v1 = op1, .v2 = op2 },
-            .{ .name = "out_q", .v1 = oq1, .v2 = oq2 },
-            .{ .name = "out_s", .v1 = os1, .v2 = os2 },
-        };
-        try harness.verifyAllOutputsExact(&outs, cs.label);
-
-        if (cs.n_new == 5) {
-            try verifyQsaPoolF64Oracle(
-                backing.hostSlice(u16).?,
-                cs.s1,
-                knorm.hostSlice(u16).?,
-                op2.view.hostSlice(u16).?,
-                oq2.view.hostSlice(i8).?,
-                os2.view.hostSlice(f32).?,
-                cs.n_new,
-                cs.nb_cached,
-                cs.rope_dims,
-                @floatCast(rope_theta),
-                @floatCast(eps),
-            );
-            const MutCtx = struct { spec: qpool.PoolNormRopeQuantSpec };
-            const dispatch_fn = struct {
-                fn run(c_ptr: *qs.Context, pso: qs.Pipeline, m: MutCtx) anyerror!void {
-                    _ = try dispatchQsaPoolV2(c_ptr, pso, m.spec, false);
-                }
-            }.run;
-            const muts = [_]harness.MutantExpectation{.{
-                .patch = .{
-                    .name = "qsa_pool_mean_scale_2x",
-                    .site_class = .sign_or_scale,
-                    .needle = "float v0 = float(bfloat(acc0 * 0.25f));",
-                    .replacement = "float v0 = float(bfloat(acc0 * 0.5f));",
-                },
-                .killed_outputs = &.{
-                    .{ .output_idx = 0, .min_kills = 64 },
-                    .{ .output_idx = 1, .min_kills = 64 },
-                    .{ .output_idx = 2, .min_kills = 1 },
-                },
-            }};
-            const pool_bundle = qpool.poolNormRopeQuantBundle();
-            try harness.runGpuMutantSuite(
-                MutCtx,
-                allocator,
-                ctx,
-                "PR13-QSA-POOL",
-                pool_bundle.fn_name_z,
-                pool_bundle.msl_source.?,
-                pool_bundle.math_mode,
-                &outs,
-                &muts,
-                MutCtx{ .spec = v2_spec },
-                dispatch_fn,
-            );
-        }
-
-        if (run_timing and cs.n_new == 1) {
-            var warm_us: f64 = 0.0;
-            var warm_n: usize = 0;
-            while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                warm_us += try dispatchQsaPoolV2(ctx, v2_pso, v2_spec, true);
-            }
-            var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var idx_s: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                    t2[idx_s] = try dispatchQsaPoolV2(ctx, v2_pso, v2_spec, true);
-                    idx_s += 1;
-                }
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t2[idx_s] = try dispatchQsaPoolV2(ctx, v2_pso, v2_spec, true);
-                    t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                    idx_s += 1;
-                }
-            }
-            const m1 = medianUs(&t1);
-            const m2 = medianUs(&t2);
-            _ = speed_gate.recordRow(0, "tnx_qsa_pool_norm_rope_quant", "qsa_pool_norm_rope_quant_bf16", m1, m2, 256.0);
-        }
-    }
-}
-
-// =============================================================================
-// 3. Family C: PLE Layer-2 (`L103`, `L110`, `L296`, `L311`, `L753`)
+// 2. Family B: PLE Layer-2 (`L103`, `L110`, `L296`, `L311`, `L753`)
 // =============================================================================
 
 fn compileV1PleGateNormJoined(
@@ -1434,12 +1157,10 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
     var speed_gate: harness.SpeedGateTracker = .{};
     try verifyQk256Family(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-QK256] PASS (3/3 served rows L123/L243/L242 0-ULP + f64 oracle + GPU mutant)\n", .{});
-    try verifyQsaPoolFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
-    std.debug.print("[PR13-QSA-POOL] PASS (5/5 cases n=1..8192 contig+strided rope=(0,64) 0-ULP + f64 oracle + GPU mutant)\n", .{});
     try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 all shapes + S=9 boundary 0-ULP + f64 oracles + 3 GPU mutants)\n", .{});
 
     if (run_timing) {
-        try speed_gate.finish(9, "PR13-ATTN-PLE");
+        try speed_gate.finish(8, "PR13-ATTN-PLE");
     }
 }

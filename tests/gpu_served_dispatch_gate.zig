@@ -2671,10 +2671,10 @@ test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1dis
     try gate.finish(3, "PR12-L35-D1D");
 }
 
-test "gpu-pr13-attn-ple-parity: served-dispatch PR13 qk_norm_rope_256 (3 rows) + qsa_pool_norm_rope_quant + PLE Layer-2 (5 rows) bit-exact + f64 oracles + 5 GPU mutants" {
+test "gpu-pr13-attn-ple-parity: served-dispatch PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) bit-exact + f64 oracles + 4 GPU mutants" {
     try pr13_attn_ple_gate.runPr13AttnPleVerification(false);
 }
 
-test "gpu-pr13-attn-ple-abba: served-dispatch PR13 qk_norm_rope_256 (3 rows) + qsa_pool_norm_rope_quant + PLE Layer-2 (5 rows) bit-exact + paired A/B/B/A" {
+test "gpu-pr13-attn-ple-abba: served-dispatch PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) bit-exact + paired A/B/B/A" {
     try pr13_attn_ple_gate.runPr13AttnPleVerification(true);
 }
