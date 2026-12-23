@@ -124,6 +124,7 @@ fn validateHcPrefillDownDims(
     if (has_iw) {
         const iwf = facts.get(.inj_w).?;
         const ipf = facts.get(.inj_part).?;
+        if (!op_contract.isByteOffsetAligned(iwf, 16)) return error.InvalidShape;
         if (iwf.shape[0] != SUPPORTED_K or iwf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
         if (ipf.shape[0] != SPLIT_K or ipf.shape[1] != m_i or ipf.shape[2] != SUPPORTED_HC) return error.InvalidShape;
     }
@@ -135,6 +136,10 @@ fn validateHcPrefillDownDims(
     if (has_po and !has_iw) return error.InvalidShape; // served write variant always pairs with inj
     if (has_po) {
         const pof = facts.get(.prev_out).?;
+        const hnf = facts.get(.h_next).?;
+        if (!op_contract.isByteOffsetAligned(pof, 16) or !op_contract.isByteOffsetAligned(hnf, 16)) {
+            return error.InvalidShape;
+        }
         if (pof.ndim == 2) {
             if (pof.shape[0] != m_i or pof.shape[1] != SUPPORTED_HIDDEN) return error.InvalidShape;
         } else if (pof.ndim == 3) {
@@ -150,7 +155,7 @@ fn validateHcPrefillDownDims(
             if (pif.shape[0] != 1 or pif.shape[1] != m_i or pif.shape[2] != SUPPORTED_HC or pif.shape[3] != 1) return error.InvalidShape;
         } else return error.InvalidShape;
 
-        const hn_m = try parseHRows(facts.get(.h_next).?);
+        const hn_m = try parseHRows(hnf);
         if (hn_m != m) return error.InvalidShape;
     }
 
@@ -331,4 +336,22 @@ test "hc prefill_down contract: validates split f16 variants and rejects wrong s
     var bad_sk = base;
     bad_sk.set(.down_part, common.makeFakeFacts(&.{ 2, 17786, 256 }, .float16, 10));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_sk, @bitCast(graphs.SUPPORTED_EPS_BITS)));
+
+    var bad_iw = base;
+    var iw_f = common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 5);
+    iw_f.byte_offset = 4;
+    bad_iw.set(.inj_w, iw_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_iw, @bitCast(graphs.SUPPORTED_EPS_BITS)));
+
+    var bad_po = base;
+    var po_f = common.makeFakeFacts(&.{ 1, 17786, 2048 }, .bfloat16, 6);
+    po_f.byte_offset = 4;
+    bad_po.set(.prev_out, po_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_po, @bitCast(graphs.SUPPORTED_EPS_BITS)));
+
+    var bad_hn = base;
+    var hn_f = common.makeFakeFacts(&.{ 1, 17786, 8192 }, .bfloat16, 8);
+    hn_f.byte_offset = 4;
+    bad_hn.set(.h_next, hn_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_PREFILL_DOWN_CONTRACT, .metal, &bad_hn, @bitCast(graphs.SUPPORTED_EPS_BITS)));
 }

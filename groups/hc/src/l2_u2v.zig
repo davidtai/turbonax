@@ -27,9 +27,9 @@ pub const GRID_X_TGS: u32 = graphs.SUPPORTED_L2_GROUPS; // 128
 pub const HcL2U2vSpec = struct {
     /// Down projection partials `[M, n_parts, 256]` (typically `n_parts == 4`), F32, row-contiguous.
     down_part: qs.Tensor,
-    /// JHS-transposed up projection weights `[2048, 4, 256]` or `[8192, 256]`, I8, row-contiguous.
+    /// JHS-transposed up projection weights `[2048, 4, 256]`, I8, row-contiguous (pre-transpose `[4, 2048, 256]` and flat `[8192, 256]` are refused).
     up_q: qs.Tensor,
-    /// JHS-transposed up projection scales `[2048, 4]` or `[8192]`, F32, row-contiguous.
+    /// JHS-transposed up projection scales `[2048, 4]`, F32, row-contiguous (pre-transpose `[4, 2048]` and flat `[8192]` are refused).
     up_s: qs.Tensor,
     /// Normalized streams `[1, M, 4, 2048]` or `[M, 4, 2048]`, BF16, row-contiguous.
     n4: qs.Tensor,
@@ -82,18 +82,14 @@ fn validateHcL2Dims(
         return error.InvalidShape;
     }
 
-    if (uqf.ndim == 2) {
-        if (uqf.shape[0] != SUPPORTED_HC * SUPPORTED_HIDDEN or uqf.shape[1] != SUPPORTED_N_DOWN) return error.InvalidShape;
-    } else if (uqf.ndim == 3) {
-        if (uqf.shape[0] != SUPPORTED_HIDDEN or uqf.shape[1] != SUPPORTED_HC or uqf.shape[2] != SUPPORTED_N_DOWN) return error.InvalidShape;
-    } else return error.InvalidShape;
-
-    // JHS-transposed up_s ONLY (`[2048, 4]` or flat `[8192]`); reject pre-transpose `[4, 2048]`!
-    if (usf.ndim == 1) {
-        if (usf.shape[0] != SUPPORTED_HC * SUPPORTED_HIDDEN) return error.InvalidShape;
-    } else if (usf.ndim == 2) {
-        if (usf.shape[0] != SUPPORTED_HIDDEN or usf.shape[1] != SUPPORTED_HC) return error.InvalidShape;
-    } else return error.InvalidShape;
+    // JHS-transposed up_q `[2048, 4, 256]` and up_s `[2048, 4]` ONLY;
+    // refuse flat `[8192, 256]` / `[8192]` and pre-transpose `[4, 2048, 256]` / `[4, 2048]`.
+    if (uqf.ndim != 3 or uqf.shape[0] != SUPPORTED_HIDDEN or uqf.shape[1] != SUPPORTED_HC or uqf.shape[2] != SUPPORTED_N_DOWN) {
+        return error.InvalidShape;
+    }
+    if (usf.ndim != 2 or usf.shape[0] != SUPPORTED_HIDDEN or usf.shape[1] != SUPPORTED_HC) {
+        return error.InvalidShape;
+    }
 
     if (n4f.ndim == 3) {
         if (n4f.shape[0] != m_i or n4f.shape[1] != SUPPORTED_HC or n4f.shape[2] != SUPPORTED_HIDDEN) return error.InvalidShape;
@@ -162,8 +158,8 @@ fn woArg(rank: op_contract.Rank, dt: op_contract.DType, req: bool) op_contract.A
 pub const HC_L2_U2V_CONTRACT: op_contract.OpContract(HcL2Arg, common.Route, ?u32, HcL2Dims) = .{
     .args = .init(.{
         .down_part = roArg(op_contract.Rank.exact(3), .float32, true),
-        .up_q = roArg(op_contract.Rank.range(2, 3), .int8, true),
-        .up_s = roArg(op_contract.Rank.range(1, 2), .float32, true),
+        .up_q = roArg(op_contract.Rank.exact(3), .int8, true),
+        .up_s = roArg(op_contract.Rank.exact(2), .float32, true),
         .n4 = roArg(op_contract.Rank.range(3, 4), .bfloat16, true),
         .inj_part = roArg(op_contract.Rank.exact(3), .float32, false),
         .mixed = woArg(op_contract.Rank.range(2, 3), .bfloat16, true),
@@ -295,10 +291,20 @@ test "hc l2_u2v contract: validates BM=1..8 with/without inj and rejects bad bm 
     try std.testing.expectEqual(@as(u32, 5), ok.dims.bm);
     try std.testing.expect(ok.dims.with_inj);
 
-    // Reject pre-transpose [4, 2048] up_s, M > 8, n_parts != 4, inj_dim2 != 4, bad bm, or partial inj
+    // Reject pre-transpose [4, 2048] / flat [8192] up_s, flat [8192, 256] / pre-transpose [4, 2048, 256] up_q,
+    // M > 8, n_parts != 4, inj_dim2 != 4, bad bm, or partial inj.
     var bad_ups = base;
     bad_ups.set(.up_s, common.makeFakeFacts(&.{ 4, 2048 }, .float32, 3));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_ups, null));
+    var bad_ups_flat = base;
+    bad_ups_flat.set(.up_s, common.makeFakeFacts(&.{8192}, .float32, 3));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_ups_flat, null));
+    var bad_upq_flat = base;
+    bad_upq_flat.set(.up_q, common.makeFakeFacts(&.{ 8192, 256 }, .int8, 2));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_upq_flat, null));
+    var bad_upq_hs = base;
+    bad_upq_hs.set(.up_q, common.makeFakeFacts(&.{ 4, 2048, 256 }, .int8, 2));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_upq_hs, null));
     var bad_m = base;
     bad_m.set(.down_part, common.makeFakeFacts(&.{ 9, 4, 256 }, .float32, 1));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &bad_m, null));

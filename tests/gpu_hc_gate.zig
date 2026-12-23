@@ -412,8 +412,10 @@ pub fn runHcHostContractTests() !void {
         // Non-finite (NaN / Inf) or non-positive timings MUST fail closed too!
         const nan_row = [_]AbbaRowRecord{.{ .record_line = 1, .v1_us = std.math.nan(f64), .v2_us = 10.0, .weight = 1.0 }};
         try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&nan_row));
-        const inf_row = [_]AbbaRowRecord{.{ .record_line = 2, .v1_us = 10.0, .v2_us = 0.0, .weight = 1.0 }};
+        const inf_row = [_]AbbaRowRecord{.{ .record_line = 2, .v1_us = std.math.inf(f64), .v2_us = 10.0, .weight = 1.0 }};
         try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&inf_row));
+        const zero_row = [_]AbbaRowRecord{.{ .record_line = 3, .v1_us = 10.0, .v2_us = 0.0, .weight = 1.0 }};
+        try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&zero_row));
     }
     var hc_rows: usize = 0;
     var covered_hc_rows: usize = 0;
@@ -582,7 +584,8 @@ pub fn runHcHostContractTests() !void {
         l1_m1.set(.h_in, bad_h);
         try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &l1_m1, .{ .row_par = false }));
 
-        // L2: up_s [4, 2048] (non-JHS) MUST be refused; M=9, bm!=M, n_parts=2, inj_dim2=32 MUST be refused.
+        // L2: non-JHS [4, 2048] / flat [8192] up_s and flat [8192, 256] / [4, 2048, 256] up_q MUST be refused;
+        // M=9, bm!=M, n_parts=2, inj_dim2=32 MUST be refused.
         const l2_bad_ups: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
             .down_part = hc.common.makeFakeFacts(&.{ 2, 4, 256 }, .float32, 1),
             .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
@@ -593,6 +596,13 @@ pub fn runHcHostContractTests() !void {
             .inj = null,
         });
         try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_bad_ups, null));
+        var l2_flat_ups = l2_bad_ups;
+        l2_flat_ups.set(.up_s, hc.common.makeFakeFacts(&.{8192}, .float32, 3));
+        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_flat_ups, null));
+        var l2_flat_upq = l2_bad_ups;
+        l2_flat_upq.set(.up_q, hc.common.makeFakeFacts(&.{ 8192, 256 }, .int8, 2));
+        l2_flat_upq.set(.up_s, hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3));
+        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_flat_upq, null));
 
         const l2_m9: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
             .down_part = hc.common.makeFakeFacts(&.{ 9, 4, 256 }, .float32, 1),
@@ -1896,6 +1906,99 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(mx1, mx2, .bfloat16, uc.label));
         std.debug.print("{s} 0-ULP PASS\n", .{uc.label});
     }
+
+    // 5. L1 accepted domain closure (M = 13..16 across all 4 row1 variants vs verbatim v1).
+    const l1_rows = [_]u32{ 4, 82, 106, 748 };
+    const l1_ms = [_]i32{ 13, 14, 15, 16 };
+    var l1_domain_checked: usize = 0;
+    for (l1_rows) |rec_line| {
+        var found_row: ?table.DispatchRow = null;
+        for (table.ROWS) |r| {
+            if (r.record_line == rec_line) {
+                found_row = r;
+                break;
+            }
+        }
+        const row = found_row orelse return error.MissingHcSpec;
+        const s = row.hc_l1_fast orelse return error.MissingHcSpec;
+        for (l1_ms) |m_i| {
+            const m_u: u32 = @intCast(m_i);
+            const seed: u64 = @as(u64, rec_line) * 20011 + m_u;
+            try arena.reset();
+            const h_in = try arena.allocTensor(&.{ 1, m_i, 8192 }, .bfloat16);
+            const norm_w = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+            const down_q = try arena.allocTensor(&.{ 256, 8192 }, .int8);
+            const down_s = try arena.allocTensor(&.{ 32, 256 }, .float32);
+            const inj_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+            const prev_out = if (s.with_write) try arena.allocTensor(&.{ 1, m_i, 2048 }, .bfloat16) else null;
+            const prev_inj = if (s.with_write) try arena.allocTensor(&.{ 1, m_i, 4, 1 }, .bfloat16) else null;
+
+            fillDeterministicBf16Scale(h_in.hostSlice(u16).?, seed + 1, 0.5);
+            fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, seed + 2, 1.0);
+            fillDeterministicI8(down_q.hostSlice(i8).?, seed + 3);
+            fillDeterministicF32Range(down_s.hostSlice(f32).?, seed + 4, 0.001, 0.005);
+            fillDeterministicBf16Scale(inj_w.hostSlice(u16).?, seed + 5, 0.05);
+            if (prev_out) |po| fillDeterministicBf16Scale(po.hostSlice(u16).?, seed + 6, 0.25);
+            if (prev_inj) |pi| fillDeterministicBf16Scale(pi.hostSlice(u16).?, seed + 7, 0.5);
+
+            const hn1 = if (s.with_write) try allocGuardedTensor(arena, &.{ 1, m_i, 8192 }, .bfloat16, false) else null;
+            const hn2 = if (s.with_write) try allocGuardedTensor(arena, &.{ 1, m_i, 8192 }, .bfloat16, true) else null;
+            const n4_1 = try allocGuardedTensor(arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, false);
+            const n4_2 = try allocGuardedTensor(arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, true);
+            const dp1 = try allocGuardedTensor(arena, &.{ m_i, 4, 256 }, .float32, false);
+            const dp2 = try allocGuardedTensor(arena, &.{ m_i, 4, 256 }, .float32, true);
+            const ip1 = try allocGuardedTensor(arena, &.{ m_i, 4, 4 }, .float32, false);
+            const ip2 = try allocGuardedTensor(arena, &.{ m_i, 4, 4 }, .float32, true);
+
+            var in_arr: [7]qs.Tensor = undefined;
+            var out_arr: [4]qs.Tensor = undefined;
+            const ins: []const qs.Tensor = if (s.with_write) blk: {
+                in_arr = .{ h_in, norm_w, down_q, down_s, inj_w, prev_out.?, prev_inj.? };
+                break :blk in_arr[0..7];
+            } else blk: {
+                in_arr[0..5].* = .{ h_in, norm_w, down_q, down_s, inj_w };
+                break :blk in_arr[0..5];
+            };
+            const outs: []const qs.Tensor = if (s.with_write) blk: {
+                out_arr = .{ hn1.?.view, n4_1.view, dp1.view, ip1.view };
+                break :blk out_arr[0..4];
+            } else blk: {
+                out_arr[0..3].* = .{ n4_1.view, dp1.view, ip1.view };
+                break :blk out_arr[0..3];
+            };
+
+            var v1 = try compileV1HcL1Fast(allocator, ctx, row, ins, outs);
+            defer v1.deinit(allocator);
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, .{ m_u * 256, hc.l1_fast.TOTAL_TGS, 1 }, .{ 256, 1, 1 }, null);
+            _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
+                .h_in = h_in,
+                .norm_w = norm_w,
+                .down_q = down_q,
+                .down_s = down_s,
+                .inj_w = if (s.with_inj) inj_w else null,
+                .prev_out = prev_out,
+                .prev_inj = prev_inj,
+                .h_next = if (hn2) |g| g.view else null,
+                .n4 = n4_2.view,
+                .down_part = dp2.view,
+                .inj_part = ip2.view,
+                .row_par = true,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            if (s.with_write) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn1.?, hn2.?, .bfloat16, "edge_l1_m13_16.h_next"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_1, n4_2, .bfloat16, "edge_l1_m13_16.n4"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp1, dp2, .float32, "edge_l1_m13_16.down_part"));
+            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "edge_l1_m13_16.inj_part"));
+            l1_domain_checked += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 16), l1_domain_checked);
+    std.debug.print("[HC-EDGE 5/5] L1 M=13..16 x all 4 row1 variants (16/16 shapes) 0-ULP PASS\n", .{});
 }
 
 // =============================================================================
@@ -2519,7 +2622,9 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
     try runHcF64Oracles(allocator, &ctx, &arena);
     try runHcGpuKernelMutants(allocator, &ctx, &arena);
 
-    if (run_timing and weight_sum > 0.0) {
+    if (run_timing) {
+        try std.testing.expectEqual(@as(usize, 29), abba_row_count);
+        try std.testing.expect(weight_sum > 0.0);
         const tot_ratio = weighted_v1 / weighted_v2;
         var warn_n: usize = 0;
         var fail_n: usize = 0;
