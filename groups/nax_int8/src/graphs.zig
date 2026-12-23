@@ -23,7 +23,7 @@ pub const GemvTileSpec = struct {
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
-    gemv_tile: GemvTileSpec,
+    gemv_tile: ?GemvTileSpec = null,
     math_mode: []const u8 = "mlx_safe",
 };
 
@@ -120,6 +120,141 @@ fn refKFold(ctx: *tree.CpuRefContext) anyerror!void {
 fn refStore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_store_bf16");
 }
+fn refFwht256Core(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("fwht256_row_core");
+}
+fn refSwigluPairLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("swiglu_bf16_pair_loader");
+}
+fn refBf16Vec4Store(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("bf16_vec4_pair_store");
+}
+
+const TILES_FWHT256 = [_]c.TileShape{
+    .{ .m = 1, .n = 256, .k = 256 },
+};
+
+pub const node_swiglu_bf16_pair_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_swiglu_bf16_pair_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_FWHT256,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "y1",
+                .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } },
+                .required = true,
+            },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "SwigluBf16PairLoader",
+        .cpp_header = "nax_int8/fwht256_row_core.qkh.hpp",
+    },
+    refSwigluPairLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_bf16_vec4_pair_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_bf16_vec4_pair_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_FWHT256,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "act_rot",
+                .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } },
+                .required = true,
+            },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "Bf16Vec4PairStore",
+        .cpp_header = "nax_int8/fwht256_row_core.qkh.hpp",
+    },
+    refBf16Vec4Store,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_SWIGLU_ROT: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_FWHT256,
+        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_FWHT256,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_swiglu_rot_512_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_swiglu_rot_512_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_FWHT256,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "inter", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = "Fwht256RowCore",
+                .cpp_header = "nax_int8/fwht256_row_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            refFwht256Core,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_swiglu_bf16_pair_loader,
+                .store = &node_bf16_vec4_pair_store,
+            },
+            MAP_SLOTS_SWIGLU_ROT,
+        ),
+    },
+};
 
 pub const node_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_bf16_act_loader",
@@ -340,8 +475,8 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
     };
 }
 
-pub const GRAPHS: [MAX_COMPILED_BM]GraphEntry = blk: {
-    var entries: [MAX_COMPILED_BM]GraphEntry = undefined;
+pub const GRAPHS: [MAX_COMPILED_BM + 1]GraphEntry = blk: {
+    var entries: [MAX_COMPILED_BM + 1]GraphEntry = undefined;
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
@@ -351,6 +486,11 @@ pub const GRAPHS: [MAX_COMPILED_BM]GraphEntry = blk: {
             .math_mode = "mlx_safe",
         };
     }
+    entries[MAX_COMPILED_BM] = .{
+        .graph = graph_nax_int8_moe_swiglu_rot_512_bf16,
+        .gemv_tile = null,
+        .math_mode = "mlx_safe",
+    };
     break :blk entries;
 };
 
@@ -362,12 +502,22 @@ pub const GemvParams = extern struct {
     k_dim: u32,
 };
 
+pub const SwigluRotParams = extern struct {
+    m_rows: u32,
+    inter: u32,
+};
+
 comptime {
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
-        if (abi.params_size != @sizeOf(GemvParams)) {
-            @compileError("GemvParams ABI size mismatch");
+        const expected_size: usize = switch (root) {
+            .gemv => @sizeOf(GemvParams),
+            .map => @sizeOf(SwigluRotParams),
+            else => @compileError("unexpected root kind"),
+        };
+        if (abi.params_size != expected_size) {
+            @compileError("Params ABI size mismatch");
         }
     }
 }

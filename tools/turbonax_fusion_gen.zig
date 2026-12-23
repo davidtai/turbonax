@@ -7,6 +7,7 @@
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const nax_int8_graphs = @import("nax_int8_graphs");
+const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
 const params = fusion.params;
@@ -88,7 +89,7 @@ fn findUnit(units: []const LoadedUnit, include_name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn emitOneGemvGraph(
+fn emitOneGraph(
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: std.Io.Dir,
@@ -105,7 +106,10 @@ fn emitOneGemvGraph(
     };
     const hdr_raw = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(hdr_raw);
-    const hdr = try injectGemvTile(allocator, hdr_raw, entry.gemv_tile);
+    const hdr = if (entry.gemv_tile) |gt|
+        try injectGemvTile(allocator, hdr_raw, gt)
+    else
+        try allocator.dupe(u8, hdr_raw);
     defer allocator.free(hdr);
 
     const kbody_raw = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
@@ -133,16 +137,35 @@ fn emitOneGemvGraph(
             }
         };
         Helper.add(&hdrs, &count, root.contract().cpp_header);
-        const g = root.gemv;
-        if (g.slots.act_prepass) |n| Helper.addNode(&hdrs, &count, n);
-        if (g.slots.act) |n| Helper.addNode(&hdrs, &count, n);
-        Helper.addNode(&hdrs, &count, g.slots.weight);
-        if (g.slots.k_fold) |n| Helper.addNode(&hdrs, &count, n);
-        Helper.addNode(&hdrs, &count, g.slots.store);
+        switch (root) {
+            .gemv => |g| {
+                if (g.slots.act_prepass) |n| Helper.addNode(&hdrs, &count, n);
+                if (g.slots.act) |n| Helper.addNode(&hdrs, &count, n);
+                Helper.addNode(&hdrs, &count, g.slots.weight);
+                if (g.slots.k_fold) |n| Helper.addNode(&hdrs, &count, n);
+                Helper.addNode(&hdrs, &count, g.slots.store);
+            },
+            .map => |m| {
+                Helper.addNode(&hdrs, &count, m.slots.in);
+                Helper.addNode(&hdrs, &count, m.slots.store);
+            },
+            else => @compileError("unsupported root kind in turbonax-fusion-gen"),
+        }
         var out: [count][]const u8 = undefined;
         @memcpy(&out, hdrs[0..count]);
         break :blk out;
     };
+
+    var needs_sign_lut = false;
+    inline for (unique_headers) |hname| {
+        if (findUnit(units, hname)) |unit_src| {
+            if (std.mem.indexOf(u8, unit_src, "tnx_splitmix_sign") != null or
+                std.mem.indexOf(u8, unit_src, "TNX_SIGN_BITS") != null)
+            {
+                needs_sign_lut = true;
+            }
+        }
+    }
 
     var msl: std.ArrayList(u8) = .empty;
     defer msl.deinit(allocator);
@@ -153,6 +176,10 @@ fn emitOneGemvGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (needs_sign_lut) {
+        try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
+        try msl.append(allocator, '\n');
+    }
     inline for (unique_headers) |hname| {
         const unit_src = findUnit(units, hname) orelse {
             std.debug.print("turbonax-fusion-gen: missing kernel header '{s}'\n", .{hname});
@@ -228,7 +255,7 @@ pub fn main(init: std.process.Init) !void {
     );
 
     inline for (nax_int8_graphs.GRAPHS) |entry| {
-        try emitOneGemvGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, units.items, entry);
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, units.items, entry);
     }
 
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir, "turbonax_fusion_generated.zig" });

@@ -3,13 +3,17 @@
 
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const swiglu_rot = @import("swiglu_rot.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
+pub const encodeSwigluRot = swiglu_rot.encodeSwigluRot;
+pub const SwigluRotSpec = swiglu_rot.SwigluRotSpec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
 test {
     _ = graphs;
     _ = dispatch;
+    _ = swiglu_rot;
 }

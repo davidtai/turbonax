@@ -113,20 +113,22 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
-const GEMV_METAL_KERNELS: [graphs.GRAPHS.len][:0]const u8 = blk: {
-    var fns: [graphs.GRAPHS.len][:0]const u8 = undefined;
-    for (graphs.GRAPHS, 0..) |entry, idx| {
+const GEMV_METAL_KERNELS: [graphs.MAX_COMPILED_BM][:0]const u8 = blk: {
+    var fns: [graphs.MAX_COMPILED_BM][:0]const u8 = undefined;
+    for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
         const rid = entry.graph.single.id();
-        fns[idx] = @field(fusion_gen, rid ++ "_metal_fn");
+        fns[tile.bm - 1] = @field(fusion_gen, rid ++ "_metal_fn");
     }
     break :blk fns;
 };
 
-const GEMV_BUNDLES_BY_BM: [graphs.GRAPHS.len]qs.KernelBundle = blk: {
-    var bundles: [graphs.GRAPHS.len]qs.KernelBundle = undefined;
+const GEMV_BUNDLES_BY_BM: [graphs.MAX_COMPILED_BM]qs.KernelBundle = blk: {
+    var bundles: [graphs.MAX_COMPILED_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
         const rid = entry.graph.single.id();
-        const bm_idx = entry.gemv_tile.bm - 1;
+        const bm_idx = tile.bm - 1;
         bundles[bm_idx] = .{
             .fn_name_z = @field(fusion_gen, rid ++ "_metal_fn"),
             .msl_source = @field(fusion_gen, rid ++ "_metal_msl"),
@@ -228,6 +230,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed BM/N/K contract" {
     // All compiled BM graphs share the exact same buffer & params ABI layout.
     inline for (graphs.GRAPHS) |entry| {
         const root = entry.graph.single;
+        if (root != .gemv) continue;
         try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
         try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "w_q"));
         try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_s"));

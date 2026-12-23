@@ -262,6 +262,35 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_int8_gemv_m12_dir.metal",
         .file_mut = "air_int8_gemv_m12_mut.metal",
     },
+    // Proof 4: MoE SwiGLU + FWHT-256 Row Transform (`Fwht256RowCore`, `hint8_moe_swiglu_rot` counterpart).
+    .{
+        .name = "nax_int8_moe_swiglu_rot_512_bf16",
+        .filename = "nax_int8_moe_swiglu_rot_512_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_swiglu_rot_512_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_swiglu_rot_512_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_swiglu_rot_512_bf16",
+        .direct_tail =
+        \\struct QsDirectFwht256SwigluRotBinding {
+        \\    typedef ::qs_hooks::SwigluBf16PairLoader in_t;
+        \\    typedef ::qs_hooks::Bf16Vec4PairStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_swiglu_rot_512_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_y1, 0),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_act_rot, 1),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_swiglu_rot_512_bf16__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_swiglu_rot_512_bf16__metal::Bindings qs__b = { qs__op_y1, qs__op_act_rot };
+        \\    ::qs_cores::Fwht256RowCore::template run<QsDirectFwht256SwigluRotBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3)",
+        .mut_replacement = "bfloat(v0 + 1.0f), bfloat(v1), bfloat(v2), bfloat(v3)",
+        .file_gen = "air_moe_swiglu_rot_gen.metal",
+        .file_dir = "air_moe_swiglu_rot_dir.metal",
+        .file_mut = "air_moe_swiglu_rot_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
@@ -1688,9 +1717,22 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     try std.testing.expectEqual(@as(usize, 1), diag.metrics.user_alloca_count);
     try std.testing.expectEqual(@as(usize, 0), diag.metrics.user_alloca_budget);
 
-    // Mutant 2: allowlisted shader exceeding its exact budget by +1 fails.
+    // Pass case for allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1): exactly 1 alloca passes.
+    const clean_allowlisted_ir =
+        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [8 x float], align 4
+        \\  %2 = fadd contract float 1.0, 2.0
+        \\  ret void
+        \\}
+        \\
+    ;
+    const allow_m = try lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, clean_allowlisted_ir, null);
+    try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_count);
+    try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_budget);
+
+    // Mutant 2: allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1) exceeding its exact budget by +1 fails.
     const mutant_over_budget_ir =
-        \\define void @qs_fus__lane_attn_merge_bf16(ptr addrspace(1) %x) #0 {
+        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {
         \\  %1 = alloca [8 x float], align 4
         \\  %2 = alloca [8 x float], align 4
         \\  %3 = fadd float 1.0, 2.0
@@ -1700,7 +1742,7 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     ;
     try std.testing.expectError(
         error.StackAllocaBudgetExceeded,
-        lintShaderAir("lane_attn_merge_bf16", "qs_fus__lane_attn_merge_bf16", .precise, mutant_over_budget_ir, null),
+        lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, mutant_over_budget_ir, null),
     );
 }
 

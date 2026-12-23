@@ -11,6 +11,7 @@ const std = @import("std");
 
 const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
+    "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -61,6 +62,12 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
 
+    const sign_lut_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/w8a8/sign_lut.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+    });
+
     const fusion_gen_exe = b.addExecutable(.{
         .name = "turbonax-fusion-gen",
         .root_module = b.createModule(.{
@@ -70,6 +77,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
                 .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },
+                .{ .name = "sign_lut", .module = sign_lut_host_mod },
             },
         }),
     });
@@ -123,6 +131,7 @@ pub fn build(b: *std.Build) void {
     table_check_cmd.addFileInput(b.path("tests/generated_served_dispatch_table.zig"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
     table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
+    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_moe_fused.zig"));
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
@@ -155,6 +164,11 @@ pub fn build(b: *std.Build) void {
     step.dependOn(&run_air_check.step);
 
     // Verbatim v1 Metal source (exposes `src/w8a8/hint8_gemv.metal` directly with zero copy & zero edits to `src/`).
+    const sign_lut_mod = b.createModule(.{
+        .root_source_file = b.path("src/w8a8/sign_lut.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
         .target = target,
@@ -162,10 +176,14 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
     pr1_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{
         .root_source_file = b.path("src/w8a8/hint8_gemv.metal"),
+    });
+    pr1_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal"),
     });
 
     // Host-only invariant test inside gpu_served_dispatch_gate.zig
