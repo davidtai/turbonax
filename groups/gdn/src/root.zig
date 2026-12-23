@@ -7,14 +7,11 @@ pub const decode_replay = @import("decode_replay.zig");
 pub const rot_and_ab = @import("rot_and_ab.zig");
 pub const norm_gate_quant = @import("norm_gate_quant.zig");
 pub const norm_gate_rot = @import("norm_gate_rot.zig");
-pub const decode_1disp = @import("decode_1disp.zig");
 pub const wy_prep = @import("wy_prep.zig");
 pub const wy_state_out = @import("wy_state_out.zig");
 
 pub const encodeDecodeReplay = decode_replay.encodeDecodeReplay;
 pub const DecodeReplaySpec = decode_replay.DecodeReplaySpec;
-pub const encodeDecode1DispStrided = decode_1disp.encodeDecode1DispStrided;
-pub const Decode1DispSpec = decode_1disp.Decode1DispSpec;
 pub const encodeRotAndAb = rot_and_ab.encodeRotAndAb;
 pub const RotAndAbSpec = rot_and_ab.RotAndAbSpec;
 pub const encodeNormGateQuantPrefill = norm_gate_quant.encodeNormGateQuantPrefill;
@@ -32,7 +29,6 @@ test {
     _ = graphs;
     _ = common;
     _ = decode_replay;
-    _ = decode_1disp;
     _ = rot_and_ab;
     _ = norm_gate_quant;
     _ = norm_gate_rot;

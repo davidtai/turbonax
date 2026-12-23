@@ -1758,17 +1758,6 @@ def map_v2_graph(
             return "gdn_decode_replay_bf16"
         return None
     if gdn_decode_1disp_strided is not None:
-        if (
-            gdn_decode_1disp_strided.st_t == "bfloat16"
-            and gdn_decode_1disp_strided.hk == sizes.gdn_hk
-            and gdn_decode_1disp_strided.hv == sizes.gdn_hv
-            and gdn_decode_1disp_strided.dk == sizes.gdn_dk
-            and gdn_decode_1disp_strided.dv == sizes.gdn_dv
-            and gdn_decode_1disp_strided.conv_c == sizes.gdn_conv_c
-            and 1 <= gdn_decode_1disp_strided.tl <= 12
-            and gdn_decode_1disp_strided.linear == 1
-        ):
-            return "gdn_decode_1disp_strided_bf16"
         return None
     if gdn_rot_and_ab is not None:
         if (
