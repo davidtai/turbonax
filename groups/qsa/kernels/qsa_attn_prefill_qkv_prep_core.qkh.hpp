@@ -59,32 +59,18 @@ struct AttnQkvStridedLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    // Contract enforces 16B base alignment, elem_stride == 1, s1 % 8 == 0, col_off % 8 == 0,
+    // and base = (lane & 31) * 8, so (src + base) is always 16B-aligned and uses uint4 directly
+    // (bit-exact with v1's uint4 load & sum-of-squares accumulation order).
     static QS_DEVICE QS_FORCEINLINE float load_bf16_8_ss(
         const device bfloat* src,
         uint base,
-        uint elem_stride,
         thread float4& lo,
         thread float4& hi
     ) {
-        if (elem_stride == 1u && ((reinterpret_cast<ulong>(src + base)) & 15ul) == 0ul) {
-            const uint4 xu = *(const device uint4*)(src + base);
-            lo = float4(as_type<bfloat4>(xu.xy));
-            hi = float4(as_type<bfloat4>(xu.zw));
-        } else if (elem_stride == 1u && ((reinterpret_cast<ulong>(src + base)) & 7ul) == 0ul) {
-            lo = float4(*(const device bfloat4*)(src + base));
-            hi = float4(*(const device bfloat4*)(src + base + 4u));
-        } else {
-            lo = float4(
-                float(src[(size_t)(base + 0u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 1u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 2u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 3u) * (size_t)elem_stride]));
-            hi = float4(
-                float(src[(size_t)(base + 4u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 5u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 6u) * (size_t)elem_stride]),
-                float(src[(size_t)(base + 7u) * (size_t)elem_stride]));
-        }
+        const uint4 xu = *(const device uint4*)(src + base);
+        lo = float4(as_type<bfloat4>(xu.xy));
+        hi = float4(as_type<bfloat4>(xu.zw));
         return qsa_k31_sum_sq4(lo, hi);
     }
 
@@ -99,9 +85,10 @@ struct AttnQkvStridedLoader {
         thread float4& lo,
         thread float4& hi
     ) {
+        (void)q_s2;
         const device bfloat* q_proj = reinterpret_cast<const device bfloat*>(b.qs__op_q_proj);
-        const device bfloat* src = q_proj + (size_t)t * (size_t)q_s1 + (size_t)head * 512ul * (size_t)q_s2;
-        return load_bf16_8_ss(src, base, q_s2, lo, hi);
+        const device bfloat* src = q_proj + (size_t)t * (size_t)q_s1 + (size_t)head * 512ul;
+        return load_bf16_8_ss(src, base, lo, hi);
     }
 
     template <typename Bindings>
@@ -116,10 +103,11 @@ struct AttnQkvStridedLoader {
         thread float4& lo,
         thread float4& hi
     ) {
+        (void)k_s2;
         const device bfloat* k_proj = reinterpret_cast<const device bfloat*>(b.qs__op_k_proj);
         const device bfloat* src =
-            k_proj + (size_t)tok_abs * (size_t)k_s1 + ((size_t)k_col_off + (size_t)hk_idx * 256ul) * (size_t)k_s2;
-        return load_bf16_8_ss(src, base, k_s2, lo, hi);
+            k_proj + (size_t)tok_abs * (size_t)k_s1 + ((size_t)k_col_off + (size_t)hk_idx * 256ul);
+        return load_bf16_8_ss(src, base, lo, hi);
     }
 
     template <typename Bindings>
@@ -132,28 +120,11 @@ struct AttnQkvStridedLoader {
         uint v_s2,
         uint v_col_off
     ) {
+        (void)v_s2;
         const device bfloat* v_proj = reinterpret_cast<const device bfloat*>(b.qs__op_v_proj);
         const device bfloat* src =
-            v_proj + (size_t)tok_abs * (size_t)v_s1 + ((size_t)v_col_off + (size_t)hk_idx * 256ul) * (size_t)v_s2;
-        if (v_s2 == 1u && ((reinterpret_cast<ulong>(src + base)) & 15ul) == 0ul) {
-            return *(const device uint4*)(src + base);
-        }
-        if (v_s2 == 1u && ((reinterpret_cast<ulong>(src + base)) & 7ul) == 0ul) {
-            const bfloat4 vv0 = *(const device bfloat4*)(src + base);
-            const bfloat4 vv1 = *(const device bfloat4*)(src + base + 4u);
-            return uint4(as_type<uint2>(vv0), as_type<uint2>(vv1));
-        }
-        const bfloat4 vv0(
-            src[(size_t)(base + 0u) * (size_t)v_s2],
-            src[(size_t)(base + 1u) * (size_t)v_s2],
-            src[(size_t)(base + 2u) * (size_t)v_s2],
-            src[(size_t)(base + 3u) * (size_t)v_s2]);
-        const bfloat4 vv1(
-            src[(size_t)(base + 4u) * (size_t)v_s2],
-            src[(size_t)(base + 5u) * (size_t)v_s2],
-            src[(size_t)(base + 6u) * (size_t)v_s2],
-            src[(size_t)(base + 7u) * (size_t)v_s2]);
-        return uint4(as_type<uint2>(vv0), as_type<uint2>(vv1));
+            v_proj + (size_t)tok_abs * (size_t)v_s1 + ((size_t)v_col_off + (size_t)hk_idx * 256ul);
+        return *(const device uint4*)(src + base);
     }
 #endif
 };

@@ -163,4 +163,24 @@ test "qsa/attn_prefill_epilogue: contract accepts L215/L729 q_strides and refuse
         .xs = prep.makeFakeFacts(&.{ H_COUNT, 64 }, .float32, 4),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_GATE_MUL_QUANT_CONTRACT, .metal, &bad_stride, {}));
+
+    const ok_base: op_contract.Facts(AttnGateMulQuantArg) = .init(.{
+        .attn_out = prep.makeFakeFacts(&.{ 1, H_COUNT, 64, HEAD_DIM }, .bfloat16, 1),
+        .q_proj = prep.makeFakeFacts(&.{ 64, 9856 }, .bfloat16, 2),
+        .xq = prep.makeFakeFacts(&.{ 64, OUT_DIM }, .int8, 3),
+        .xs = prep.makeFakeFacts(&.{ H_COUNT, 64 }, .float32, 4),
+    });
+    const align_cases = [_]struct { arg: AttnGateMulQuantArg, bad_off: usize }{
+        .{ .arg = .attn_out, .bad_off = 4 },
+        .{ .arg = .q_proj, .bad_off = 4 },
+        .{ .arg = .xq, .bad_off = 2 },
+        .{ .arg = .xs, .bad_off = 2 },
+    };
+    for (align_cases) |tc| {
+        var f = ok_base;
+        var bad = f.get(tc.arg).?;
+        bad.byte_offset = tc.bad_off;
+        f.set(tc.arg, bad);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_GATE_MUL_QUANT_CONTRACT, .metal, &f, {}));
+    }
 }

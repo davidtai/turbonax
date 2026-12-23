@@ -280,58 +280,97 @@ fn verifyDenseStage1(
         }
     }
 
-    // Positive-control mutant kill: flip SwiGLU sign in v2 source -> must mismatch!
+    // Core-math GPU mutant suite via shared `harness.runGpuMutantSuite` (dual-sentinel positive control + unique-needle check).
     {
         try arena.reset();
-        const xq = try arena.allocTensor(&.{ 32, 2048 }, .int8);
+        const m_i: i32 = 32;
+        const xq = try arena.allocTensor(&.{ m_i, 2048 }, .int8);
         const w_gu = try arena.allocTensor(&.{ 1024, 2048 }, .int8);
-        const xs = try arena.allocTensor(&.{ 8, 32 }, .float32);
+        const xs = try arena.allocTensor(&.{ 8, m_i }, .float32);
         const ws_gu = try arena.allocTensor(&.{ 8, 1024 }, .float32);
         fillI8(xq.hostSlice(i8).?, 0xDEAD_1290);
         fillI8(w_gu.hostSlice(i8).?, 0xDEAD_1291);
         fillPosF32(xs.hostSlice(f32).?, 0xDEAD_1292, 0.04);
         fillPosF32(ws_gu.hostSlice(f32).?, 0xDEAD_1293, 0.03);
-        const aq_clean = try allocGuardedTensor(arena, &.{ 32, 512 }, .int8, false);
-        const as_clean = try allocGuardedTensor(arena, &.{ 2, 32 }, .float32, false);
-        const aq_mut = try allocGuardedTensor(arena, &.{ 32, 512 }, .int8, true);
-        const as_mut = try allocGuardedTensor(arena, &.{ 2, 32 }, .float32, true);
+        const aq_v1 = try allocGuardedTensor(arena, &.{ m_i, 512 }, .int8, false);
+        const as_v1 = try allocGuardedTensor(arena, &.{ 2, m_i }, .float32, false);
+        const aq_v2 = try allocGuardedTensor(arena, &.{ m_i, 512 }, .int8, true);
+        const as_v2 = try allocGuardedTensor(arena, &.{ 2, m_i }, .float32, true);
 
-        const needle = "((g_val / (1.0f + metal::exp(-g_val))) * acc_u[i_])";
-        const mut_msl = try std.mem.replaceOwned(u8, allocator, fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_msl, needle, "((g_val / (1.0f + metal::exp(g_val))) * acc_u[i_])");
-        defer allocator.free(mut_msl);
-        try std.testing.expect(!std.mem.eql(u8, mut_msl, fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_msl));
-        const mut_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, mut_msl, fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_fn, .mlx_safe);
-
+        const xq_shape = [2]i32{ m_i, 2048 };
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try nax_int8.encodeMoeDenseStage1SwigluQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
-                .xq = xq, .w_gu = w_gu, .xs = xs, .ws_gu = ws_gu, .act_q = aq_clean.view, .act_s = as_clean.view,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            const p = nax_int8.graphs.SwigluRotParams{ .m_rows = 32 };
-            enc.setPipeline(mut_pso);
+            enc.setPipeline(v1_pso);
             try enc.setTensor(xq, 0);
-            try enc.setTensor(w_gu, 1);
-            try enc.setTensor(xs, 2);
-            try enc.setTensor(ws_gu, 3);
-            try enc.setTensor(aq_mut.view, 4);
-            try enc.setTensor(as_mut.view, 5);
-            try enc.setValue(nax_int8.graphs.SwigluRotParams, &p, 6);
+            try enc.setValue([2]i32, &xq_shape, 1);
+            try enc.setTensor(w_gu, 2);
+            try enc.setTensor(xs, 3);
+            try enc.setTensor(ws_gu, 4);
+            try enc.setTensor(aq_v1.view, 5);
+            try enc.setTensor(as_v1.view, 6);
             try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(!std.mem.eql(i8, aq_clean.view.hostSlice(i8).?, aq_mut.view.hostSlice(i8).?));
+
+        const MutCtx = struct {
+            xq: qs.Tensor,
+            w_gu: qs.Tensor,
+            xs: qs.Tensor,
+            ws_gu: qs.Tensor,
+            act_q: qs.Tensor,
+            act_s: qs.Tensor,
+        };
+        const dispatchMut = struct {
+            fn f(c: *qs.Context, pso: qs.Pipeline, mc: MutCtx) !void {
+                var cb = try c.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                const p = nax_int8.graphs.SwigluRotParams{ .m_rows = 32 };
+                enc.setPipeline(pso);
+                try enc.setTensor(mc.xq, 0);
+                try enc.setTensor(mc.w_gu, 1);
+                try enc.setTensor(mc.xs, 2);
+                try enc.setTensor(mc.ws_gu, 3);
+                try enc.setTensor(mc.act_q, 4);
+                try enc.setTensor(mc.act_s, 5);
+                try enc.setValue(nax_int8.graphs.SwigluRotParams, &p, 6);
+                try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.f;
+
+        const out_pairs = [_]harness.OutputPair{
+            .{ .name = "L129.act_q", .v1 = aq_v1, .v2 = aq_v2 },
+            .{ .name = "L129.act_s", .v1 = as_v1, .v2 = as_v2 },
+        };
+        const muts = [_]harness.MutantExpectation{.{
+            .patch = .{
+                .name = "L129_swiglu_sign",
+                .site_class = .sign_or_scale,
+                .needle = "((g_val / (1.0f + metal::exp(-g_val))) * acc_u[i_])",
+                .replacement = "((g_val / (1.0f + metal::exp(g_val))) * acc_u[i_])",
+            },
+            .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+        }};
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            ctx,
+            "L129_dense_stage1",
+            fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_fn,
+            fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_msl,
+            fusion_gen.nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512_metal_math_mode,
+            &out_pairs,
+            &muts,
+            .{ .xq = xq, .w_gu = w_gu, .xs = xs, .ws_gu = ws_gu, .act_q = aq_v2.view, .act_s = as_v2.view },
+            dispatchMut,
+        );
     }
-    std.debug.print("[PREFILL-GATE L129 dense_stage1] 0-ULP PASS + mutant killed\n", .{});
+    std.debug.print("[PREFILL-GATE L129 dense_stage1] 0-ULP PASS + runGpuMutantSuite killed\n", .{});
 }
 
 // ── 2. L215 & L729: Prefill Attention Gate-Mul + FWHT-256 + INT8 Quant ──────
@@ -451,52 +490,90 @@ fn verifyAttnGateMulQuant(
             }
         }
     }
-    // Positive-control mutant kill: flip sigmoid sign in L215/L729 v2 source -> must mismatch!
+    // Core-math GPU mutant suite via shared `harness.runGpuMutantSuite`.
     {
         try arena.reset();
+        const v1_msl = try buildV1AttnGateMulQuantMsl(allocator, 9856);
+        defer allocator.free(v1_msl);
+        const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, "v1_attn_epi4", .mlx_safe);
+
         const attn_out = try arena.allocTensor(&.{ 1, 16, 16, 256 }, .bfloat16);
         const q_proj = try arena.allocTensor(&.{ 16, 9856 }, .bfloat16);
         fillDeterministicBf16(attn_out.hostSlice(u16).?, 0xDEAD_2150, 1.25);
         fillDeterministicBf16(q_proj.hostSlice(u16).?, 0xDEAD_2151, 2.5);
-        const xq_clean = try allocGuardedTensor(arena, &.{ 16, 4096 }, .int8, false);
-        const xs_clean = try allocGuardedTensor(arena, &.{ 16, 16 }, .float32, false);
-        const xq_mut = try allocGuardedTensor(arena, &.{ 16, 4096 }, .int8, true);
-        const xs_mut = try allocGuardedTensor(arena, &.{ 16, 16 }, .float32, true);
+        const xq_v1 = try allocGuardedTensor(arena, &.{ 16, 4096 }, .int8, false);
+        const xs_v1 = try allocGuardedTensor(arena, &.{ 16, 16 }, .float32, false);
+        const xq_v2 = try allocGuardedTensor(arena, &.{ 16, 4096 }, .int8, true);
+        const xs_v2 = try allocGuardedTensor(arena, &.{ 16, 16 }, .float32, true);
 
-        const needle = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[0])))";
-        const mut_msl = try std.mem.replaceOwned(u8, allocator, fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_msl, needle, "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(float(g0[0])))");
-        defer allocator.free(mut_msl);
-        try std.testing.expect(!std.mem.eql(u8, mut_msl, fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_msl));
-        const mut_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, mut_msl, fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_fn, .mlx_safe);
-
+        const attn_shape = [4]i32{ 1, 16, 16, 256 };
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try qsa.encodeAttnGateMulQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-                .attn_out = attn_out, .q_proj = q_proj, .xq = xq_clean.view, .xs = xs_clean.view,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            const p = qsa.graphs.AttnGateMulQuantPrefillParams{ .m_rows = 16, .q_stride = 9856 };
-            enc.setPipeline(mut_pso);
+            enc.setPipeline(v1_pso);
             try enc.setTensor(attn_out, 0);
-            try enc.setTensor(q_proj, 1);
-            try enc.setTensor(xq_mut.view, 2);
-            try enc.setTensor(xs_mut.view, 3);
-            try enc.setValue(qsa.graphs.AttnGateMulQuantPrefillParams, &p, 4);
+            try enc.setValue([4]i32, &attn_shape, 1);
+            try enc.setTensor(q_proj, 2);
+            try enc.setTensor(xq_v1.view, 3);
+            try enc.setTensor(xs_v1.view, 4);
             try enc.dispatchThreadgroups(.{ 16, 2, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(!std.mem.eql(i8, xq_clean.view.hostSlice(i8).?, xq_mut.view.hostSlice(i8).?));
+
+        const MutCtx = struct {
+            attn_out: qs.Tensor,
+            q_proj: qs.Tensor,
+            xq: qs.Tensor,
+            xs: qs.Tensor,
+        };
+        const dispatchMut = struct {
+            fn f(c: *qs.Context, pso: qs.Pipeline, mc: MutCtx) !void {
+                var cb = try c.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                const p = qsa.graphs.AttnGateMulQuantPrefillParams{ .m_rows = 16, .q_stride = 9856 };
+                enc.setPipeline(pso);
+                try enc.setTensor(mc.attn_out, 0);
+                try enc.setTensor(mc.q_proj, 1);
+                try enc.setTensor(mc.xq, 2);
+                try enc.setTensor(mc.xs, 3);
+                try enc.setValue(qsa.graphs.AttnGateMulQuantPrefillParams, &p, 4);
+                try enc.dispatchThreadgroups(.{ 16, 2, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.f;
+
+        const out_pairs = [_]harness.OutputPair{
+            .{ .name = "L215.xq", .v1 = xq_v1, .v2 = xq_v2 },
+            .{ .name = "L215.xs", .v1 = xs_v1, .v2 = xs_v2 },
+        };
+        const muts = [_]harness.MutantExpectation{.{
+            .patch = .{
+                .name = "L215_sigmoid_sign",
+                .site_class = .sign_or_scale,
+                .needle = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-float(g0[0])))",
+                .replacement = "metal::fast::divide(1.0f, 1.0f + metal::fast::exp(float(g0[0])))",
+            },
+            .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+        }};
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            ctx,
+            "L215_attn_gate_mul_quant",
+            fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_fn,
+            fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_msl,
+            fusion_gen.qsa_attn_gate_mul_quant_prefill_bf16_metal_math_mode,
+            &out_pairs,
+            &muts,
+            .{ .attn_out = attn_out, .q_proj = q_proj, .xq = xq_v2.view, .xs = xs_v2.view },
+            dispatchMut,
+        );
     }
-    std.debug.print("[PREFILL-GATE L215/L729 attn_gate_mul_quant] 0-ULP PASS (Q_STRIDE=9856 & 8192) + mutant killed\n", .{});
+    std.debug.print("[PREFILL-GATE L215/L729 attn_gate_mul_quant] 0-ULP PASS (Q_STRIDE=9856 & 8192) + runGpuMutantSuite killed\n", .{});
 }
 
 // ── 3. L267: Prefill Attention Q/K/V Prep + Q INT8 Quant ────────────────────
@@ -515,14 +592,13 @@ fn verifyAttnPrefillQkvPrepQuant(
     const Shape3 = struct { s: u32, off: i32, joined: bool, kv_off: u32, calls: usize };
     const shapes: []const Shape3 = if (run_abba)
         &[_]Shape3{
-            .{ .s = 1024, .off = 0, .joined = true, .kv_off = 0, .calls = 1 },
+            .{ .s = 64, .off = 0, .joined = true, .kv_off = 0, .calls = 1 },
             .{ .s = 17724, .off = 0, .joined = true, .kv_off = 0, .calls = 10 },
         }
     else
         &[_]Shape3{
-            .{ .s = 1, .off = 0, .joined = false, .kv_off = 0, .calls = 1 },
-            .{ .s = 3, .off = 7, .joined = true, .kv_off = 0, .calls = 1 },
-            .{ .s = 64, .off = 0, .joined = true, .kv_off = 0, .calls = 1 },
+            .{ .s = 64, .off = 0, .joined = false, .kv_off = 0, .calls = 1 },
+            .{ .s = 64, .off = 512, .joined = true, .kv_off = 512, .calls = 1 },
             .{ .s = 65, .off = 512, .joined = true, .kv_off = 512, .calls = 1 },
             .{ .s = 1024, .off = 0, .joined = true, .kv_off = 0, .calls = 1 },
             .{ .s = 1279, .off = 128, .joined = false, .kv_off = 0, .calls = 1 },
@@ -654,10 +730,11 @@ fn verifyAttnPrefillQkvPrepQuant(
             try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ov_v1, ov_v2, "L267 qkv_prep_quant ov"));
         } else {
             // Direct KV cache write check: active window [kv_off .. kv_off + s) matches v1 0-ULP,
-            // while prefix [0 .. kv_off) and suffix [kv_off + s .. kv_cap) remain untouched sentinel!
-            for ([_]struct { a: GuardedTensor, b: GuardedTensor }{
-                .{ .a = ok_v1, .b = ok_v2 },
-                .{ .a = ov_v1, .b = ov_v2 },
+            // prefix [0 .. kv_off) and suffix [kv_off + s .. kv_cap) remain untouched sentinel,
+            // AND both v1/v2 guard tails remain untouched!
+            for ([_]struct { a: GuardedTensor, b: GuardedTensor, label: []const u8 }{
+                .{ .a = ok_v1, .b = ok_v2, .label = "L267 kv_off ok" },
+                .{ .a = ov_v1, .b = ov_v2, .label = "L267 kv_off ov" },
             }) |pair| {
                 const a_sl = pair.a.view.hostSlice(u16).?;
                 const b_sl = pair.b.view.hostSlice(u16).?;
@@ -673,6 +750,13 @@ fn verifyAttnPrefillQkvPrepQuant(
                             }
                         }
                     }
+                }
+                // Check guard tails beyond logical elements on both v1 and v2 guarded buffers.
+                for (pair.a.raw.hostSlice(u16).?[pair.a.elems..]) |val| {
+                    try std.testing.expectEqual(harness.SENTINEL_BF16_V1, val);
+                }
+                for (pair.b.raw.hostSlice(u16).?[pair.b.elems..]) |val| {
+                    try std.testing.expectEqual(harness.SENTINEL_BF16_V2, val);
                 }
             }
         }
@@ -695,69 +779,144 @@ fn verifyAttnPrefillQkvPrepQuant(
             _ = tracker.recordRow(267, "tnx_attn_prefill_qkv_prep_quant_fast", "qsa_attn_prefill_qkv_prep_quant_bf16", medianUs(&s_v1), medianUs(&s_v2), @floatFromInt(sh.calls));
         }
     }
-    // Positive-control mutant kill: perturb qsc in L267 v2 source -> must mismatch!
+    // Core-math GPU mutant suite via shared `harness.runGpuMutantSuite` covering BOTH Q path and K path (served S=64).
     {
         try arena.reset();
-        const qkvi = try arena.allocTensor(&.{ 16, 9856 }, .bfloat16);
+        const s_m: i32 = 64;
+        const qkvi = try arena.allocTensor(&.{ s_m, 9856 }, .bfloat16);
         const qn = try arena.allocTensor(&.{256}, .bfloat16);
         const kn = try arena.allocTensor(&.{256}, .bfloat16);
         fillDeterministicBf16(qkvi.hostSlice(u16).?, 0xDEAD_2670, 1.5);
         fillDeterministicBf16(qn.hostSlice(u16).?, 0xDEAD_2671, 0.75);
         fillDeterministicBf16(kn.hostSlice(u16).?, 0xDEAD_2672, 0.75);
-        const qq_clean = try allocGuardedTensor(arena, &.{ 1, 16, 16, 256 }, .int8, false);
-        const qs_clean = try allocGuardedTensor(arena, &.{16 * 16}, .float32, false);
-        const ok_clean = try allocGuardedTensor(arena, &.{ 1, 2, 16, 256 }, .bfloat16, false);
-        const ov_clean = try allocGuardedTensor(arena, &.{ 1, 2, 16, 256 }, .bfloat16, false);
-        const qq_mut = try allocGuardedTensor(arena, &.{ 1, 16, 16, 256 }, .int8, true);
-        const qs_mut = try allocGuardedTensor(arena, &.{16 * 16}, .float32, true);
-        const ok_mut = try allocGuardedTensor(arena, &.{ 1, 2, 16, 256 }, .bfloat16, true);
-        const ov_mut = try allocGuardedTensor(arena, &.{ 1, 2, 16, 256 }, .bfloat16, true);
+        const qq_v1 = try allocGuardedTensor(arena, &.{ 1, 16, s_m, 256 }, .int8, false);
+        const qs_v1 = try allocGuardedTensor(arena, &.{16 * s_m}, .float32, false);
+        const ok_v1 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, false);
+        const ov_v1 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, false);
+        const qq_v2 = try allocGuardedTensor(arena, &.{ 1, 16, s_m, 256 }, .int8, true);
+        const qs_v2 = try allocGuardedTensor(arena, &.{16 * s_m}, .float32, true);
+        const ok_v2 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, true);
+        const ov_v2 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, true);
 
-        const needle = "const float qsc = metal::max(amax, 1e-20f) / 127.0f;";
-        const mut_msl = try std.mem.replaceOwned(u8, allocator, fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_msl, needle, "const float qsc = (metal::max(amax, 1e-20f) + 1.0f) / 127.0f;");
-        defer allocator.free(mut_msl);
-        try std.testing.expect(!std.mem.eql(u8, mut_msl, fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_msl));
-        const mut_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, mut_msl, fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_fn, .mlx_safe);
-
+        const v1_k_view = try qkvi.advanceBytes(8192 * 2);
+        const v1_v_view = try qkvi.advanceBytes(8704 * 2);
+        const rope_theta: f32 = 10_000_000.0;
+        const eps: f32 = 1e-6;
+        const params_buf = try arena.allocTensor(&.{8}, .int32);
+        const ps = params_buf.hostSlice(i32).?;
+        ps[0] = s_m;
+        ps[1] = 0;
+        ps[2] = 64;
+        ps[3] = @bitCast(rope_theta);
+        ps[4] = @bitCast(eps);
+        ps[5] = 16;
+        ps[6] = 2;
+        ps[7] = 0;
+        const q_st = [3]i64{ @as(i64, s_m) * 9856, 9856, 1 };
+        const w_st = [1]i64{1};
+        const total_tgs: u32 = 2 * 64 + 32;
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try qsa.encodeAttnPrefillQkvPrepQuant(ctx.dev, &ctx.pipelines, &enc, .{
-                .q_proj = qkvi, .k_proj = qkvi, .v_proj = qkvi, .q_norm = qn, .k_norm = kn,
-                .q_q = qq_clean.view, .q_s = qs_clean.view, .ok = ok_clean.view, .ov = ov_clean.view,
-                .offset = 0, .rope_theta = 10_000_000.0, .eps = 1e-6, .k_col_off = 8192, .v_col_off = 8704,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            const p = qsa.graphs.AttnPrefillQkvPrepQuantParams{
-                .seq_len = 16, .offset = 0, .rope_dims = 64, .rope_theta = 10_000_000.0, .eps = 1e-6,
-                .hq = 16, .hk = 2, .q_s1 = 9856, .q_s2 = 1, .k_s1 = 9856, .k_s2 = 1, .k_col_off = 8192,
-                .v_s1 = 9856, .v_s2 = 1, .v_col_off = 8704, .kv_cap = 16, .kv_write_off = 0,
-            };
-            enc.setPipeline(mut_pso);
+            enc.setPipeline(v1_pso);
             try enc.setTensor(qkvi, 0);
-            try enc.setTensor(qkvi, 1);
-            try enc.setTensor(qkvi, 2);
-            try enc.setTensor(qn, 3);
-            try enc.setTensor(kn, 4);
-            try enc.setTensor(qq_mut.view, 5);
-            try enc.setTensor(qs_mut.view, 6);
-            try enc.setTensor(ok_mut.view, 7);
-            try enc.setTensor(ov_mut.view, 8);
-            try enc.setValue(qsa.graphs.AttnPrefillQkvPrepQuantParams, &p, 9);
-            try enc.dispatchThreadgroups(.{ 40, 1, 1 }, .{ 256, 1, 1 });
+            try enc.setValue([3]i64, &q_st, 1);
+            try enc.setTensor(v1_k_view, 2);
+            try enc.setValue([3]i64, &q_st, 3);
+            try enc.setTensor(v1_v_view, 4);
+            try enc.setValue([3]i64, &q_st, 5);
+            try enc.setTensor(qn, 6);
+            try enc.setValue([1]i64, &w_st, 7);
+            try enc.setTensor(kn, 8);
+            try enc.setValue([1]i64, &w_st, 9);
+            try enc.setTensor(params_buf, 10);
+            try enc.setTensor(qq_v1.view, 11);
+            try enc.setTensor(qs_v1.view, 12);
+            try enc.setTensor(ok_v1.view, 13);
+            try enc.setTensor(ov_v1.view, 14);
+            try enc.dispatchThreadgroups(.{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(!std.mem.eql(i8, qq_clean.view.hostSlice(i8).?, qq_mut.view.hostSlice(i8).?));
+
+        const MutCtx = struct {
+            qkvi: qs.Tensor,
+            qn: qs.Tensor,
+            kn: qs.Tensor,
+            qq: qs.Tensor,
+            qs_t: qs.Tensor,
+            ok: qs.Tensor,
+            ov: qs.Tensor,
+        };
+        const dispatchMut = struct {
+            fn f(c: *qs.Context, pso: qs.Pipeline, mc: MutCtx) !void {
+                var cb = try c.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                const p = qsa.graphs.AttnPrefillQkvPrepQuantParams{
+                    .seq_len = 64, .offset = 0, .rope_dims = 64, .rope_theta = 10_000_000.0, .eps = 1e-6,
+                    .hq = 16, .hk = 2, .q_s1 = 9856, .q_s2 = 1, .k_s1 = 9856, .k_s2 = 1, .k_col_off = 8192,
+                    .v_s1 = 9856, .v_s2 = 1, .v_col_off = 8704, .kv_cap = 64, .kv_write_off = 0,
+                };
+                enc.setPipeline(pso);
+                try enc.setTensor(mc.qkvi, 0);
+                try enc.setTensor(mc.qkvi, 1);
+                try enc.setTensor(mc.qkvi, 2);
+                try enc.setTensor(mc.qn, 3);
+                try enc.setTensor(mc.kn, 4);
+                try enc.setTensor(mc.qq, 5);
+                try enc.setTensor(mc.qs_t, 6);
+                try enc.setTensor(mc.ok, 7);
+                try enc.setTensor(mc.ov, 8);
+                try enc.setValue(qsa.graphs.AttnPrefillQkvPrepQuantParams, &p, 9);
+                try enc.dispatchThreadgroups(.{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.f;
+
+        const out_pairs = [_]harness.OutputPair{
+            .{ .name = "L267.q_q", .v1 = qq_v1, .v2 = qq_v2 },
+            .{ .name = "L267.q_s", .v1 = qs_v1, .v2 = qs_v2 },
+            .{ .name = "L267.ok", .v1 = ok_v1, .v2 = ok_v2 },
+            .{ .name = "L267.ov", .v1 = ov_v1, .v2 = ov_v2 },
+        };
+        const muts = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "L267_q_scale_perturb",
+                    .site_class = .quantization,
+                    .needle = "const float qsc = metal::max(amax, 1e-20f) / 127.0f;",
+                    .replacement = "const float qsc = (metal::max(amax, 1e-20f) + 1.0f) / 127.0f;",
+                },
+                .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+            },
+            .{
+                .patch = .{
+                    .name = "L267_k_norm_scale_2x",
+                    .site_class = .sign_or_scale,
+                    .needle = "float(bfloat(wv0[0] * bfloat(xlo.x * inv))),",
+                    .replacement = "float(bfloat(wv0[0] * bfloat(xlo.x * inv * 2.0f))),",
+                },
+                .killed_outputs = &.{.{ .output_idx = 2, .min_kills = 1 }},
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            ctx,
+            "L267_attn_prefill_qkv_prep_quant",
+            fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_fn,
+            fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_msl,
+            fusion_gen.qsa_attn_prefill_qkv_prep_quant_bf16_metal_math_mode,
+            &out_pairs,
+            &muts,
+            .{ .qkvi = qkvi, .qn = qn, .kn = kn, .qq = qq_v2.view, .qs_t = qs_v2.view, .ok = ok_v2.view, .ov = ov_v2.view },
+            dispatchMut,
+        );
     }
-    std.debug.print("[PREFILL-GATE L267 attn_prefill_qkv_prep_quant] 0-ULP PASS (separate + joined qkvi + direct KV write) + mutant killed\n", .{});
+    std.debug.print("[PREFILL-GATE L267 attn_prefill_qkv_prep_quant] 0-ULP PASS (separate + joined qkvi + direct KV write) + runGpuMutantSuite Q+K killed\n", .{});
 }
 
 pub fn runPrefillSharedAttnVerification(run_abba: bool) !void {

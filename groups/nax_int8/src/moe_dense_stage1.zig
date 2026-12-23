@@ -204,8 +204,27 @@ test "nax_int8/moe_dense_stage1: contract accepts served shapes and refuses bad 
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_STAGE1_CONTRACT, .metal, &bad_k, {}));
 
-    var mis = dispatch.makeFakeFacts(&.{ 32, K_DIM }, .int8, 1);
-    mis.byte_offset = 8;
-    bad_k.set(.xq, mis);
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_STAGE1_CONTRACT, .metal, &bad_k, {}));
+    const ok_base: op_contract.Facts(DenseStage1Arg) = .init(.{
+        .xq = dispatch.makeFakeFacts(&.{ 32, K_DIM }, .int8, 1),
+        .w_gu = dispatch.makeFakeFacts(&.{ 2 * INTER_DIM, K_DIM }, .int8, 2),
+        .xs = dispatch.makeFakeFacts(&.{ KG, 32 }, .float32, 3),
+        .ws_gu = dispatch.makeFakeFacts(&.{ KG, 2 * INTER_DIM }, .float32, 4),
+        .act_q = dispatch.makeFakeFacts(&.{ 32, INTER_DIM }, .int8, 5),
+        .act_s = dispatch.makeFakeFacts(&.{ NB_I, 32 }, .float32, 6),
+    });
+    const align_cases = [_]struct { arg: DenseStage1Arg, bad_off: usize }{
+        .{ .arg = .xq, .bad_off = 8 },
+        .{ .arg = .w_gu, .bad_off = 8 },
+        .{ .arg = .xs, .bad_off = 2 },
+        .{ .arg = .ws_gu, .bad_off = 2 },
+        .{ .arg = .act_q, .bad_off = 2 },
+        .{ .arg = .act_s, .bad_off = 2 },
+    };
+    for (align_cases) |tc| {
+        var f = ok_base;
+        var bad = f.get(tc.arg).?;
+        bad.byte_offset = tc.bad_off;
+        f.set(tc.arg, bad);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_STAGE1_CONTRACT, .metal, &f, {}));
+    }
 }

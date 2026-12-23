@@ -19,6 +19,7 @@ pub const HK_SERVED: u32 = 2;
 pub const HEAD_DIM: u32 = 256;
 pub const ROPE_DIMS: u32 = 64;
 pub const TG_THREADS: u32 = 256;
+pub const MIN_SEQ_LEN: u32 = 64;
 pub const MAX_SEQ_LEN: u32 = 65536;
 
 pub const AttnPrefillQkvPrepSpec = struct {
@@ -81,15 +82,24 @@ fn validateDims(
     const ovf = facts.get(.ov) orelse return error.InvalidShape;
 
     const s = try op_contract.checkedPosDimU32(qpf.shape[0]);
-    if (s == 0 or s > MAX_SEQ_LEN) return error.InvalidShape;
+    if (s < MIN_SEQ_LEN or s > MAX_SEQ_LEN) return error.InvalidShape;
     const q_s1 = try op_contract.checkedPosDimU32(qpf.shape[1]);
-    if (q_s1 < HQ_SERVED * 512) return error.InvalidShape;
+    if (q_s1 < HQ_SERVED * 512 or (q_s1 % 8) != 0) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(kpf.shape[0]) != s) return error.InvalidShape;
     const k_s1 = try op_contract.checkedPosDimU32(kpf.shape[1]);
+    if ((k_s1 % 8) != 0 or (opts.k_col_off % 8) != 0) return error.InvalidShape;
     if (@as(u64, opts.k_col_off) + @as(u64, HK_SERVED) * HEAD_DIM > k_s1) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(vpf.shape[0]) != s) return error.InvalidShape;
     const v_s1 = try op_contract.checkedPosDimU32(vpf.shape[1]);
+    if ((v_s1 % 8) != 0 or (opts.v_col_off % 8) != 0) return error.InvalidShape;
     if (@as(u64, opts.v_col_off) + @as(u64, HK_SERVED) * HEAD_DIM > v_s1) return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(qpf, 16) or
+        !op_contract.isByteOffsetAligned(kpf, 16) or
+        !op_contract.isByteOffsetAligned(vpf, 16))
+    {
+        return error.InvalidShape;
+    }
 
     if (try op_contract.checkedPosDimU32(qnf.shape[0]) != HEAD_DIM) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(knf.shape[0]) != HEAD_DIM) return error.InvalidShape;
@@ -252,8 +262,8 @@ pub fn encodeAttnPrefillQkvPrepQuant(
     };
 }
 
-test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache write and refuses OOB" {
-    const s: usize = 1024;
+test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache write and refuses OOB/small S/bad stride/misalignment" {
+    const s: usize = 64;
     const ok_joined: op_contract.Facts(AttnPrefillQkvPrepArg) = .init(.{
         .q_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
         .k_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
@@ -265,17 +275,75 @@ test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache 
         .ok = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 6),
         .ov = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 7),
     });
-    const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
+    const ok_opts: AttnPrefillQkvPrepOpts = .{
         .k_col_off = 8192,
         .v_col_off = 8704,
         .kv_write_off = 512,
-    });
-    try std.testing.expectEqual(@as(u32, 1024), v.dims.seq_len);
+    };
+    const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, ok_opts);
+    try std.testing.expectEqual(@as(u32, 64), v.dims.seq_len);
     try std.testing.expectEqual(@as(u32, 32768), v.dims.kv_cap);
 
+    // One-past minimum S (63 < MIN_SEQ_LEN=64) must refuse.
+    const small_s: usize = MIN_SEQ_LEN - 1;
+    const bad_s: op_contract.Facts(AttnPrefillQkvPrepArg) = .init(.{
+        .q_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
+        .k_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
+        .v_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
+        .q_norm = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 2),
+        .k_norm = prep.makeFakeFacts(&.{HEAD_DIM}, .bfloat16, 3),
+        .q_q = prep.makeFakeFacts(&.{ 1, HQ_SERVED, small_s, HEAD_DIM }, .int8, 4),
+        .q_s = prep.makeFakeFacts(&.{HQ_SERVED * small_s}, .float32, 5),
+        .ok = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 6),
+        .ov = prep.makeFakeFacts(&.{ 1, HK_SERVED, 32768, HEAD_DIM }, .bfloat16, 7),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &bad_s, ok_opts));
+
+    // OOB kv_write_off + S > kv_cap must refuse.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
         .k_col_off = 8192,
         .v_col_off = 8704,
-        .kv_write_off = 32000,
+        .kv_write_off = 32720,
     }));
+
+    // Non-multiple-of-8 column offsets and row strides must refuse (keeps 16B uint4 path exact).
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
+        .k_col_off = 8196,
+        .v_col_off = 8704,
+        .kv_write_off = 0,
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &ok_joined, .{
+        .k_col_off = 8192,
+        .v_col_off = 8708,
+        .kv_write_off = 0,
+    }));
+    var bad_qs1 = ok_joined;
+    bad_qs1.set(.q_proj, prep.makeFakeFacts(&.{ s, 8196 }, .bfloat16, 10));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &bad_qs1, ok_opts));
+    var bad_ks1 = ok_joined;
+    bad_ks1.set(.k_proj, prep.makeFakeFacts(&.{ s, 9860 }, .bfloat16, 11));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &bad_ks1, ok_opts));
+    var bad_vs1 = ok_joined;
+    bad_vs1.set(.v_proj, prep.makeFakeFacts(&.{ s, 9860 }, .bfloat16, 12));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &bad_vs1, ok_opts));
+
+    // Alignment negative tests: every checked operand must refuse misaligned byte offsets.
+    const align_cases = [_]struct { arg: AttnPrefillQkvPrepArg, bad_off: usize }{
+        .{ .arg = .q_proj, .bad_off = 8 },
+        .{ .arg = .k_proj, .bad_off = 8 },
+        .{ .arg = .v_proj, .bad_off = 8 },
+        .{ .arg = .q_norm, .bad_off = 8 },
+        .{ .arg = .k_norm, .bad_off = 8 },
+        .{ .arg = .q_q, .bad_off = 4 },
+        .{ .arg = .q_s, .bad_off = 2 },
+        .{ .arg = .ok, .bad_off = 8 },
+        .{ .arg = .ov, .bad_off = 8 },
+    };
+    for (align_cases) |tc| {
+        var f = ok_joined;
+        var bad = f.get(tc.arg).?;
+        bad.byte_offset = tc.bad_off;
+        f.set(tc.arg, bad);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_CONTRACT, .metal, &f, ok_opts));
+    }
 }
