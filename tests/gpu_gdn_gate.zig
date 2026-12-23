@@ -3508,7 +3508,8 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
     }
     try std.testing.expectEqual(@as(usize, 2), rows_checked);
 
-    // Non-joined layout edge cases (standalone qkv + joined ab + standalone z) for BOTH served TL values.
+    // Non-joined layout edge cases (standalone qkv + joined ab + standalone z) for BOTH served TL values,
+    // plus F32 SSM state parity (matching reference plugin `ssm_state_f32 = true`) for TL=1 and TL=8.
     const qs_standalone = gdn.decode_1disp.SERVED_QS_STRIDES[0];
     const ab_joined = gdn.decode_1disp.SERVED_AB_LAYOUTS[1];
     const z_standalone = gdn.decode_1disp.SERVED_Z_LAYOUTS[0];
@@ -3529,6 +3530,28 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
             gdn.graphs.SUPPORTED_EPS_BITS,
             null,
             gname,
+            false,
+            false,
+            0,
+            0.0,
+            gate,
+        );
+        const f32_gname = if (tl == 1) "gdn_decode_1disp_strided_tl1_f32" else "gdn_decode_1disp_strided_tl8_f32";
+        try verifyDecode1DispCase(
+            allocator,
+            &ctx,
+            .float32,
+            .bfloat16,
+            tl,
+            gdn.graphs.SUPPORTED_QKV_STRIDE,
+            gdn.graphs.SUPPORTED_HV,
+            0,
+            0,
+            gdn.graphs.SUPPORTED_Z_OFF,
+            gdn.graphs.SUPPORTED_Z_STRIDE,
+            gdn.graphs.SUPPORTED_EPS_BITS,
+            null,
+            f32_gname,
             false,
             false,
             0,

@@ -982,7 +982,7 @@ const TILES_D1D = [_]c.TileShape{
     .{ .m = 8, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
 };
 
-fn makeD1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32) tree.KernelNode {
+fn makeD1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32, comptime st_vt: c.ValueType) tree.KernelNode {
     return tree.KernelNode.init(
         id,
         .{
@@ -999,7 +999,7 @@ fn makeD1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl:
                 roBuf("a_in", VT_BF16),
                 roBuf("b_in", VT_BF16),
                 roBuf("conv_state", VT_BF16),
-                roBuf("state_in", VT_BF16),
+                roBuf("state_in", st_vt),
                 roBuf("conv_w", VT_BF16),
                 roBuf("a_log", VT_BF16),
                 roBuf("dt_bias", VT_BF16),
@@ -1022,39 +1022,46 @@ fn makeD1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl:
     );
 }
 
-pub const node_gdn_d1d_bf16_tl1_loader = makeD1dLoader("gdn_d1d_bf16_tl1_loader", "GdnDecode1DispBf16Tl1Loader", 1);
-pub const node_gdn_d1d_bf16_tl8_loader = makeD1dLoader("gdn_d1d_bf16_tl8_loader", "GdnDecode1DispBf16Tl8Loader", 8);
+pub const node_gdn_d1d_bf16_tl1_loader = makeD1dLoader("gdn_d1d_bf16_tl1_loader", "GdnDecode1DispBf16Tl1Loader", 1, VT_BF16);
+pub const node_gdn_d1d_bf16_tl8_loader = makeD1dLoader("gdn_d1d_bf16_tl8_loader", "GdnDecode1DispBf16Tl8Loader", 8, VT_BF16);
+pub const node_gdn_d1d_f32_tl1_loader = makeD1dLoader("gdn_d1d_f32_tl1_loader", "GdnDecode1DispF32Tl1Loader", 1, VT_F32);
+pub const node_gdn_d1d_f32_tl8_loader = makeD1dLoader("gdn_d1d_f32_tl8_loader", "GdnDecode1DispF32Tl8Loader", 8, VT_F32);
 
-pub const node_gdn_d1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
-    "gdn_d1d_bf16_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_D1D,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            woBuf("x_rot", VT_BF16),
-            woBuf("conv_out", VT_BF16),
-            woBuf("state_out", VT_BF16),
+fn makeD1dStore(comptime id: []const u8, comptime sym: []const u8, comptime st_vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_D1D,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                woBuf("x_rot", VT_BF16),
+                woBuf("conv_out", VT_BF16),
+                woBuf("state_out", st_vt),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = "gdn/gdn_decode_1disp_core.qkh.hpp",
         },
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = SUPPORTED_DK,
-        .cpp_symbol = "GdnDecode1DispBf16Store",
-        .cpp_header = "gdn/gdn_decode_1disp_core.qkh.hpp",
-    },
-    refStub("gdn_d1d_bf16_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
 
-fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
+pub const node_gdn_d1d_bf16_store = makeD1dStore("gdn_d1d_bf16_store", "GdnDecode1DispBf16Store", VT_BF16);
+pub const node_gdn_d1d_f32_store = makeD1dStore("gdn_d1d_f32_store", "GdnDecode1DispF32Store", VT_F32);
+
+fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime store: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -1090,7 +1097,7 @@ fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode
                 METAL_ONLY_BACKEND,
                 .{
                     .in = loader,
-                    .store = &node_gdn_d1d_bf16_store,
+                    .store = store,
                 },
                 makeMapSlots(&TILES_D1D, VT_BF16, VT_BF16),
             ),
@@ -1099,9 +1106,13 @@ fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode
 }
 
 pub const graph_gdn_decode_1disp_strided_tl1_bf16 =
-    makeD1dGraph("gdn_decode_1disp_strided_tl1_bf16", &node_gdn_d1d_bf16_tl1_loader, 1, DECODE_1DISP_TL1_SMEM_BYTES);
+    makeD1dGraph("gdn_decode_1disp_strided_tl1_bf16", &node_gdn_d1d_bf16_tl1_loader, &node_gdn_d1d_bf16_store, 1, DECODE_1DISP_TL1_SMEM_BYTES);
 pub const graph_gdn_decode_1disp_strided_tl8_bf16 =
-    makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, 8, DECODE_1DISP_TL8_SMEM_BYTES);
+    makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, &node_gdn_d1d_bf16_store, 8, DECODE_1DISP_TL8_SMEM_BYTES);
+pub const graph_gdn_decode_1disp_strided_tl1_f32 =
+    makeD1dGraph("gdn_decode_1disp_strided_tl1_f32", &node_gdn_d1d_f32_tl1_loader, &node_gdn_d1d_f32_store, 1, DECODE_1DISP_TL1_SMEM_BYTES);
+pub const graph_gdn_decode_1disp_strided_tl8_f32 =
+    makeD1dGraph("gdn_decode_1disp_strided_tl8_f32", &node_gdn_d1d_f32_tl8_loader, &node_gdn_d1d_f32_store, 8, DECODE_1DISP_TL8_SMEM_BYTES);
 
 // ============================================================================
 // 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab_final`, TL in {2, 3, 4})
@@ -1247,6 +1258,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_decode_1disp_strided_tl1_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_decode_1disp_strided_tl8_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_decode_1disp_strided_tl1_f32, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_decode_1disp_strided_tl8_f32, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl2_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl3_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl4_bf16, .math_mode = "mlx_safe" },

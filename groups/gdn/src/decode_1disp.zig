@@ -83,20 +83,32 @@ fn isServedZLayout(z_stride: u32, z_off: u32) bool {
     return false;
 }
 
-pub fn bundleForTl(tl: u32) op_contract.Error!qs.KernelBundle {
+pub fn bundleFor(tl: u32, state_f32: bool) op_contract.Error!qs.KernelBundle {
     return switch (tl) {
-        1 => .{
+        1 => if (state_f32) .{
+            .fn_name_z = fusion_gen.gdn_decode_1disp_strided_tl1_f32_metal_fn,
+            .msl_source = fusion_gen.gdn_decode_1disp_strided_tl1_f32_metal_msl,
+            .math_mode = fusion_gen.gdn_decode_1disp_strided_tl1_f32_metal_math_mode,
+        } else .{
             .fn_name_z = fusion_gen.gdn_decode_1disp_strided_tl1_bf16_metal_fn,
             .msl_source = fusion_gen.gdn_decode_1disp_strided_tl1_bf16_metal_msl,
             .math_mode = fusion_gen.gdn_decode_1disp_strided_tl1_bf16_metal_math_mode,
         },
-        8 => .{
+        8 => if (state_f32) .{
+            .fn_name_z = fusion_gen.gdn_decode_1disp_strided_tl8_f32_metal_fn,
+            .msl_source = fusion_gen.gdn_decode_1disp_strided_tl8_f32_metal_msl,
+            .math_mode = fusion_gen.gdn_decode_1disp_strided_tl8_f32_metal_math_mode,
+        } else .{
             .fn_name_z = fusion_gen.gdn_decode_1disp_strided_tl8_bf16_metal_fn,
             .msl_source = fusion_gen.gdn_decode_1disp_strided_tl8_bf16_metal_msl,
             .math_mode = fusion_gen.gdn_decode_1disp_strided_tl8_bf16_metal_math_mode,
         },
         else => error.InvalidShape,
     };
+}
+
+pub fn bundleForTl(tl: u32) op_contract.Error!qs.KernelBundle {
+    return bundleFor(tl, false);
 }
 
 pub fn smemBytesForTl(tl: u32) op_contract.Error!u32 {
@@ -176,6 +188,7 @@ pub const Decode1DispConfig = struct {
 pub const Decode1DispDims = struct {
     batch: u32,
     tl: u32,
+    state_f32: bool,
     qs_stride: u32,
     ab_stride: u32,
     a_off: u32,
@@ -241,17 +254,20 @@ fn validateDecode1DispDims(
 
     if (si.shape[1] != SUPPORTED_HV or si.shape[2] != SUPPORTED_DV or si.shape[3] != SUPPORTED_DK) return error.InvalidShape;
     if (so.shape[0] != si.shape[0] or so.shape[1] != SUPPORTED_HV or so.shape[2] != SUPPORTED_DV or so.shape[3] != SUPPORTED_DK) return error.InvalidShape;
+    if (si.dtype != so.dtype) return error.InvalidDType;
+    const state_f32 = si.dtype == .float32;
+    const state_align: u64 = if (state_f32) 16 else 8;
 
-    // Alignment for 8-byte `vec<bfloat, 4>` vector loads/stores and 2-byte `bfloat` scalar accesses.
+    // Alignment for 8-byte `vec<bfloat, 4>` / 16-byte `float4` vector loads/stores and 2-byte `bfloat` scalar accesses.
     if (!op_contract.isByteOffsetAligned(qkv, 8) or
         !op_contract.isByteOffsetAligned(cs, 8) or
-        !op_contract.isByteOffsetAligned(si, 8) or
+        !op_contract.isByteOffsetAligned(si, state_align) or
         !op_contract.isByteOffsetAligned(cw, 8) or
         !op_contract.isByteOffsetAligned(zb, 8) or
         !op_contract.isByteOffsetAligned(nw, 8) or
         !op_contract.isByteOffsetAligned(xr, 8) or
         !op_contract.isByteOffsetAligned(co, 8) or
-        !op_contract.isByteOffsetAligned(so, 8) or
+        !op_contract.isByteOffsetAligned(so, state_align) or
         !op_contract.isByteOffsetAligned(ai, 2) or
         !op_contract.isByteOffsetAligned(bi, 2) or
         !op_contract.isByteOffsetAligned(al, 2) or
@@ -275,6 +291,7 @@ fn validateDecode1DispDims(
         .dims = .{
             .batch = batch,
             .tl = tl,
+            .state_f32 = state_f32,
             .qs_stride = qs_stride,
             .ab_stride = ab_stride,
             .a_off = cfg.a_off,
@@ -330,8 +347,9 @@ fn woArg(comptime rank: op_contract.Rank, comptime dts: op_contract.DTypeSet) op
 }
 
 const DT_BF16: op_contract.DTypeSet = op_contract.DTypeSet.only(.bfloat16);
+const DT_STATE: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
-/// Fail-closed contract for served `gdn_decode_1disp_strided_tl{1,8}_bf16` (bf16 state, bf16 A_log).
+/// Fail-closed contract for served `gdn_decode_1disp_strided_tl{1,8}_{bf16,f32}` (bf16 or f32 state, bf16 A_log).
 /// Domain bounds: `T` in `SERVED_TLS` (`{1, 8}`), `B <= MAX_BATCH`, `QS` in `SERVED_QS_STRIDES`,
 /// `(ab_stride, a_off, b_off)` in `SERVED_AB_LAYOUTS`, `(z_stride, z_off)` in `SERVED_Z_LAYOUTS`.
 pub const DECODE_1DISP_CONTRACT: op_contract.OpContract(Decode1DispArg, common.Route, Decode1DispConfig, Decode1DispDims) = .{
@@ -340,7 +358,7 @@ pub const DECODE_1DISP_CONTRACT: op_contract.OpContract(Decode1DispArg, common.R
         .a_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
         .b_in = roArg(op_contract.Rank.range(2, 3), DT_BF16),
         .conv_state = roArg(op_contract.Rank.range(2, 3), DT_BF16),
-        .state_in = roArg(op_contract.Rank.exact(4), DT_BF16),
+        .state_in = roArg(op_contract.Rank.exact(4), DT_STATE),
         .conv_w = roArg(op_contract.Rank.exact(2), DT_BF16),
         .a_log = roArg(op_contract.Rank.exact(1), DT_BF16),
         .dt_bias = roArg(op_contract.Rank.exact(1), DT_BF16),
@@ -350,12 +368,14 @@ pub const DECODE_1DISP_CONTRACT: op_contract.OpContract(Decode1DispArg, common.R
         .norm_w = roArg(op_contract.Rank.exact(1), DT_BF16),
         .x_rot = woArg(op_contract.Rank.exact(2), DT_BF16),
         .conv_out = woArg(op_contract.Rank.range(2, 3), DT_BF16),
-        .state_out = woArg(op_contract.Rank.exact(4), DT_BF16),
+        .state_out = woArg(op_contract.Rank.exact(4), DT_STATE),
     }),
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.gdn_decode_1disp_strided_tl1_bf16_metal_fn,
             fusion_gen.gdn_decode_1disp_strided_tl8_bf16_metal_fn,
+            fusion_gen.gdn_decode_1disp_strided_tl1_f32_metal_fn,
+            fusion_gen.gdn_decode_1disp_strided_tl8_f32_metal_fn,
         },
     }),
     .dims = validateDecode1DispDims,
@@ -368,17 +388,22 @@ pub fn encodeDecode1DispStridedWithPso(
 ) common.DispatchError!common.DispatchResult {
     comptime {
         const r1 = graphs.graph_gdn_decode_1disp_strided_tl1_bf16.single;
-        const r8 = graphs.graph_gdn_decode_1disp_strided_tl8_bf16.single;
-        for ([_][]const u8{
-            "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w",
-            "a_log", "dt_bias", "q_scale", "k_scale", "z_buf", "norm_w",
-            "x_rot", "conv_out", "state_out",
-        }) |nm| {
-            if (common.bufSlot(r1, nm) != common.bufSlot(r8, nm))
-                @compileError("decode_1disp tl1/tl8 buffer slot mismatch: " ++ nm);
+        for ([_]@TypeOf(r1){
+            graphs.graph_gdn_decode_1disp_strided_tl8_bf16.single,
+            graphs.graph_gdn_decode_1disp_strided_tl1_f32.single,
+            graphs.graph_gdn_decode_1disp_strided_tl8_f32.single,
+        }) |rk| {
+            for ([_][]const u8{
+                "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w",
+                "a_log", "dt_bias", "q_scale", "k_scale", "z_buf", "norm_w",
+                "x_rot", "conv_out", "state_out",
+            }) |nm| {
+                if (common.bufSlot(r1, nm) != common.bufSlot(rk, nm))
+                    @compileError("decode_1disp buffer slot mismatch: " ++ nm);
+            }
+            if (common.paramsSlot(r1) != common.paramsSlot(rk))
+                @compileError("decode_1disp params slot mismatch");
         }
-        if (common.paramsSlot(r1) != common.paramsSlot(r8))
-            @compileError("decode_1disp tl1/tl8 params slot mismatch");
     }
     const facts: op_contract.Facts(Decode1DispArg) = .init(.{
         .qkv = spec.qkv.facts(),
@@ -403,7 +428,7 @@ pub fn encodeDecode1DispStridedWithPso(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const bundle = try bundleForTl(v.dims.tl);
+    const bundle = try bundleFor(v.dims.tl, v.dims.state_f32);
     if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -456,7 +481,8 @@ pub fn encodeDecode1DispStrided(
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const qkv_rc = try extract2dOr3d(spec.qkv.facts());
     const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
-    const bundle = try bundleForTl(tl);
+    const state_f32 = spec.state_in.dtype == .float32;
+    const bundle = try bundleFor(tl, state_f32);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     return encodeDecode1DispStridedWithPso(enc, pso, spec);
 }
@@ -502,14 +528,29 @@ test "gdn/decode_1disp: comptime ABI slots, TL domain, and fail-closed PSO guard
         }
     }.facts;
 
-    // Exact served TL boundaries ({1, 8}) for served (bf16 state, bf16 A_log).
+    // Exact served TL boundaries ({1, 8}) for served (bf16/f32 state, bf16 A_log).
     const cfg_joined: Decode1DispConfig = .{ .z_off = graphs.SUPPORTED_Z_OFF };
     inline for (SERVED_TLS) |tl| {
-        const v = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(tl, .bfloat16, .bfloat16), cfg_joined);
-        try std.testing.expectEqual(tl, v.dims.tl);
-        _ = try bundleForTl(tl);
-        _ = try smemBytesForTl(tl);
+        for ([_]qs.op_contract.DType{ .bfloat16, .float32 }) |st_dt| {
+            const v = try op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &mk(tl, st_dt, .bfloat16), cfg_joined);
+            try std.testing.expectEqual(tl, v.dims.tl);
+            try std.testing.expectEqual(st_dt == .float32, v.dims.state_f32);
+            _ = try bundleFor(tl, st_dt == .float32);
+            _ = try smemBytesForTl(tl);
+        }
     }
+
+    // Mismatched state_in / state_out dtype fails closed.
+    var bad_st_mix = mk(1, .float32, .bfloat16);
+    bad_st_mix.set(.state_out, common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 14));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &bad_st_mix, cfg_joined));
+
+    // F32 state requires 16-byte alignment (8-byte offset fails closed).
+    var bad_f32_align = mk(1, .float32, .bfloat16);
+    var si_unaligned = common.makeFakeFacts(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .float32, 5);
+    si_unaligned.byte_offset = 8;
+    bad_f32_align.set(.state_in, si_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_1DISP_CONTRACT, .metal, &bad_f32_align, cfg_joined));
 
     // Every unserved TL (0, 2, 7, 9, 12, 13) MUST fail closed.
     for ([_]usize{ 0, 2, 7, 9, 12, 13 }) |bad_t| {

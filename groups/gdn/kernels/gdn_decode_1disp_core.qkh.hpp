@@ -194,6 +194,18 @@ struct GdnDecode1DispBf16Tl8Loader {
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
+struct GdnDecode1DispF32Tl1Loader {
+    typedef GdnDecode1DispLoader<true, false, 1> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnDecode1DispF32Tl8Loader {
+    typedef GdnDecode1DispLoader<true, false, 8> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
 template <bool StateIsF32>
 struct GdnDecode1DispStore {
     template <typename CtxT>
@@ -275,6 +287,12 @@ struct GdnDecode1DispStore {
 
 struct GdnDecode1DispBf16Store {
     typedef GdnDecode1DispStore<false> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
+};
+
+struct GdnDecode1DispF32Store {
+    typedef GdnDecode1DispStore<true> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
 };
