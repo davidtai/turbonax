@@ -3949,8 +3949,45 @@ const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
 const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = undefined;
+const EXTRA_GRAPHS = [_]tree.Graph{
+    graph_nax_int8_moe_swiglu_rot_512_bf16,
+    graph_nax_int8_moe_sum_topk_shared_v4_bf16,
+    graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16,
+    graph_nax_int8_moe_group_small_m_desc_e256,
+    graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16,
+    graph_nax_int8_moe_router_softmax_e256_k8_bf16,
+    graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16,
+    graph_nax_int8_moe_group_small_m_hybrid_e256_th4,
+    graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16,
+    graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4,
+    graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1,
+    graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16,
+    graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16,
+    graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64,
+    graph_nax_int8_moe_route_hist_b256_e256_ntg16,
+    graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16,
+    graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16,
+    graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17,
+    graph_nax_int8_moe_route_par_pass1_e256,
+    graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17,
+    graph_nax_int8_moe_det5_build_table,
+    graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16,
+    graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32,
+    graph_nax_int8_moe_coop_stage1_direct_b256_bf16,
+    graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16,
+    graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm32,
+    graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64,
+    graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16,
+    graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16,
+    graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16,
+    graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16,
+    graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16,
+    graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16,
+    graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512,
+};
+
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -3992,43 +4029,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = blk: {
         };
         idx += 1;
     }
-    const extra_graphs = [_]tree.Graph{
-        graph_nax_int8_moe_swiglu_rot_512_bf16,
-        graph_nax_int8_moe_sum_topk_shared_v4_bf16,
-        graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16,
-        graph_nax_int8_moe_group_small_m_desc_e256,
-        graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16,
-        graph_nax_int8_moe_router_softmax_e256_k8_bf16,
-        graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16,
-        graph_nax_int8_moe_group_small_m_hybrid_e256_th4,
-        graph_nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16,
-        graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4,
-        graph_nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1,
-        graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16,
-        graph_nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16,
-        graph_nax_int8_moe_route_tiles_b256_e256_k8_bm64,
-        graph_nax_int8_moe_route_hist_b256_e256_ntg16,
-        graph_nax_int8_moe_route_scan_b256_e256_bm64_ntg16,
-        graph_nax_int8_moe_route_scatter_b256_e256_k8_ntg16,
-        graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17,
-        graph_nax_int8_moe_route_par_pass1_e256,
-        graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17,
-        graph_nax_int8_moe_det5_build_table,
-        graph_nax_int8_moe_det_i32_fin_det5_shared_k2048_v8_bf16,
-        graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32,
-        graph_nax_int8_moe_coop_stage1_direct_b256_bf16,
-        graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16,
-        graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm32,
-        graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64,
-        graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16,
-        graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16,
-        graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16,
-        graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16,
-        graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16,
-        graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16,
-        graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512,
-    };
-    for (extra_graphs) |eg| {
+    for (EXTRA_GRAPHS) |eg| {
         entries[idx] = .{ .graph = eg, .gemv_tile = null, .math_mode = "mlx_safe" };
         idx += 1;
     }
