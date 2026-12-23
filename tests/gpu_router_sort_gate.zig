@@ -504,8 +504,7 @@ fn verifyRouterSoftmaxRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     try verifyAllKitRouterSources();
     const sp = row.router_softmax orelse return error.MissingRouterSoftmaxSpec;
@@ -639,7 +638,7 @@ fn verifyRouterSoftmaxRow(
                         .needle = "const uint gidx = metal::min(metal::simd_min(cand), NE - 1u);",
                         .replacement = "const uint gidx = metal::min(metal::simd_max((best == gmax) ? bidx : 0u), NE - 1u);",
                     },
-                    .killed_outputs = &.{0},
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     .unchanged_outputs = &.{2},
                 },
                 .{
@@ -649,7 +648,7 @@ fn verifyRouterSoftmaxRow(
                         .needle = "const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);",
                         .replacement = "const float lane_sum = (lane == 0u) ? pg0 : 0.0f;",
                     },
-                    .killed_outputs = &.{1},
+                    .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                     .unchanged_outputs = &.{ 0, 2 },
                 },
                 .{
@@ -659,7 +658,7 @@ fn verifyRouterSoftmaxRow(
                         .needle = "tot = float(static_cast<bfloat>(metal::simd_shuffle(w, ushort(j)) + tot));",
                         .replacement = "tot = metal::simd_shuffle(w, ushort(j)) + tot;",
                     },
-                    .killed_outputs = &.{1},
+                    .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                     .unchanged_outputs = &.{ 0, 2 },
                 },
                 .{
@@ -669,23 +668,23 @@ fn verifyRouterSoftmaxRow(
                         .needle = "for (uint k = tid - 32u; k < GK; k += (TG - 32u)) {",
                         .replacement = "for (uint k = tid - 32u; k < GK; k += (TG - 32u) * 2u) {",
                     },
-                    .killed_outputs = &.{2},
+                    .killed_outputs = &.{.{ .output_idx = 2, .min_kills = 1 }},
                     .unchanged_outputs = &.{ 0, 1 },
                 },
             };
             const plain_mutants = [_]harness.MutantExpectation{
                 .{
                     .patch = gate_mutants[0].patch,
-                    .killed_outputs = &.{0},
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                 },
                 .{
                     .patch = gate_mutants[1].patch,
-                    .killed_outputs = &.{1},
+                    .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                     .unchanged_outputs = &.{0},
                 },
                 .{
                     .patch = gate_mutants[2].patch,
-                    .killed_outputs = &.{1},
+                    .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                     .unchanged_outputs = &.{0},
                 },
             };
@@ -822,16 +821,7 @@ fn verifyRouterSoftmaxRow(
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        switch (harness.classifySpeedRatio(ratio)) {
-            .fail_under_095 => failed_rows.* += 1,
-            .warn_under_098 => warn_rows.* += 1,
-            .pass => {},
-        }
-        std.debug.print(
-            "  [RS-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -999,6 +989,23 @@ fn dispatchMutatedGroupHybrid(
     _ = try cb.commitAndWait();
 }
 
+fn verifyHybridHotThresholdExact(outputs: []const harness.OutputPair) !void {
+    const ht1 = outputs[5].v1.view.hostSlice(u32).?;
+    const ht2 = outputs[5].v2.view.hostSlice(u32).?;
+    const hm1 = outputs[6].v1.view.hostSlice(u32).?;
+    const hm2 = outputs[6].v2.view.hostSlice(u32).?;
+    const tot_hot = hm1[0];
+    const tot_ht = hm1[1];
+    // Expert 11 (c == 4 == T_HOT) is deterministically the sole smallest hot expert, so
+    // mutating `c >= T_HOT` -> `c > T_HOT` drops both counts by exactly 1, preserves all
+    // preceding tiles, and leaves expert 11's final tile slot untouched at SENTINEL_U32_V2.
+    try std.testing.expectEqual(tot_hot - 1, hm2[0]);
+    try std.testing.expectEqual(tot_ht - 1, hm2[1]);
+    for (0..(tot_ht - 1) * 4) |k| try std.testing.expectEqual(ht1[k], ht2[k]);
+    try std.testing.expectEqual(harness.PLANTED_EXP_HOT_EXACT, ht1[(tot_ht - 1) * 4]);
+    try std.testing.expectEqual(harness.SENTINEL_U32_V2, ht2[(tot_ht - 1) * 4]);
+}
+
 fn dispatchGroupHybridMutantCtx(ctx: *qs.Context, pso: qs.Pipeline, spec: nax_int8.GroupSmallMHybridSpec) !void {
     try dispatchMutatedGroupHybrid(ctx, pso, spec);
 }
@@ -1104,7 +1111,7 @@ fn verifyGroupSmallMHybridCase(
         .{ .name = "hybrid.hot_tiles", .v1 = ht1, .v2 = ht2, .written_elems = tot_ht * 4 },
         .{ .name = "hybrid.hot_meta", .v1 = hm1, .v2 = hm2, .written_elems = 2 },
     };
-    try harness.verifyAllOutputsPositiveControl(&all_outputs, "L164.v1_vs_v2");
+    try harness.verifyAllOutputsExact(&all_outputs, "L164.v1_vs_v2");
 
     // Independent pure-Zig exact integer oracle on ALL 7 outputs.
     try verifyHybridCpuOracle(
@@ -1133,7 +1140,14 @@ fn verifyGroupSmallMHybridCase(
                     .needle = "if (ex < E) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
                     .replacement = "if (ex < E - 1u) {\n                metal::atomic_fetch_add_explicit(&smem.hist.cnt[ex], 1u, metal::memory_order_relaxed);",
                 },
-                .killed_outputs = &.{ 0, 1, 2, 5, 6 },
+                .killed_outputs = &.{
+                    .{ .output_idx = 0, .min_kills = 1 },
+                    .{ .output_idx = 1, .min_kills = 1 },
+                    .{ .output_idx = 2, .min_kills = 1 },
+                    .{ .output_idx = 5, .min_kills = 1 },
+                    .{ .output_idx = 6, .min_kills = 2 },
+                },
+                .min_total_kills = 6,
             },
             .{
                 .patch = .{
@@ -1142,9 +1156,10 @@ fn verifyGroupSmallMHybridCase(
                     .needle = "const uint is_hot = (c >= T_HOT) ? 1u : 0u;",
                     .replacement = "const uint is_hot = (c > T_HOT) ? 1u : 0u;",
                 },
-                .killed_outputs = &.{6},
-                .min_kills = 2,
+                .killed_outputs = &.{.{ .output_idx = 6, .min_kills = 2 }},
+                .min_total_kills = 2,
                 .unchanged_outputs = &.{ 0, 1, 2, 3, 4 },
+                .extra_check = verifyHybridHotThresholdExact,
             },
             .{
                 .patch = .{
@@ -1153,8 +1168,11 @@ fn verifyGroupSmallMHybridCase(
                     .needle = "const bool a_before_b = (ca > cb) || (ca == cb && ea < eb);",
                     .replacement = "const bool a_before_b = (ca > cb) || (ca == cb && ea > eb);",
                 },
-                .killed_outputs = &.{ 0, 3 },
-                .min_kills = 2,
+                .killed_outputs = &.{
+                    .{ .output_idx = 0, .min_kills = 1 },
+                    .{ .output_idx = 3, .min_kills = 1 },
+                },
+                .min_total_kills = 2,
             },
         };
         try harness.runGpuMutantSuite(
@@ -1212,8 +1230,7 @@ fn verifyGroupSmallMHybridRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(16 * 1024 * 1024);
@@ -1271,16 +1288,7 @@ fn verifyGroupSmallMHybridRow(
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        switch (harness.classifySpeedRatio(ratio)) {
-            .fail_under_095 => failed_rows.* += 1,
-            .warn_under_098 => warn_rows.* += 1,
-            .pass => {},
-        }
-        std.debug.print(
-            "  [RS-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -1294,23 +1302,25 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
     std.debug.print("\n=== TurboNAX PR #7 Decode Router/Sort Served-Dispatch Verification ({s}) ===\n", .{mode_label});
 
     var checked: usize = 0;
-    var failed_rows: usize = 0;
-    var warn_rows: usize = 0;
+    var speed_gate: harness.SpeedGateTracker = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .moe_router_softmax => {
-                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate);
                 checked += 1;
             },
             .moe_group_small_m_hybrid => {
-                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate);
                 checked += 1;
             },
             else => {},
         }
     }
     try std.testing.expectEqual(@as(usize, 3), checked);
-    try std.testing.expectEqual(@as(usize, 0), failed_rows);
-    std.debug.print("[RS-GATE-SUMMARY] router_sort_rows_verified={d}/3 failed_rows={d} warn_rows_under_098={d} PASS\n", .{ checked, failed_rows, warn_rows });
+    if (run_timing) {
+        try speed_gate.finish(3, "router_sort");
+    } else {
+        std.debug.print("[RS-GATE-SUMMARY] router_sort_rows_verified={d}/3 PASS\n", .{checked});
+    }
 }

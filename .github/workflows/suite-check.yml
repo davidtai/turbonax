@@ -27,4 +27,5 @@ jobs:
           echo "$RUNNER_TEMP/zig-aarch64-macos-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
       - run: python3 scripts/gen_served_dispatch_table.py --check --self-test
+      - run: zig build gate-harness-test --summary all
       - run: zig build suite-check -Dsuite --summary all

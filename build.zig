@@ -332,7 +332,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = v1_kit_digests_path,
     });
 
-    // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker).
+    // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker, speed gate).
     const gate_harness_test = b.addTest(.{
         .name = "turbonax-gate-harness-test",
         .root_module = b.createModule(.{
@@ -344,6 +344,8 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"host:"},
     });
     const run_gate_harness_test = b.addRunArtifact(gate_harness_test);
+    const gate_harness_step = b.step("gate-harness-test", "Run shared GPU gate harness host unit tests");
+    gate_harness_step.dependOn(&run_gate_harness_test.step);
     v2_step.dependOn(&run_gate_harness_test.step);
     step.dependOn(&run_gate_harness_test.step);
 
