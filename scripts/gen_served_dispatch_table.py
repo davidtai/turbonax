@@ -69,6 +69,10 @@ DET5_FIN_BASES = (
     "hint8_moe_det_i32_fin_det5",
     "hint8_moe_det_i32_fin_det5_shared",
 )
+HINT4L_DECODE_BASES = (
+    "hint4l_moe_gemv_s1_shared_fast_sgs2_r2",
+    "hint4l_moe_gemv_stage2_wsum_inline_shared",
+)
 QSA_BASES = {
     "tnx_qsa_prep_idx_q": "qsa_prep_idx_q",
     "tnx_qsa_kvstats_part": "qsa_kvstats_part",
@@ -303,6 +307,17 @@ class Det5FinSpec:
     out_t: str
     sh_t: str
     with_shared: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class Hint4lDecodeSpec:
+    kind: str  # "s1_shared_fast" | "s2_wsum_inline_shared"
+    m_tok: int
+    k_dim: int
+    n_dim: int
+    topk: int
     v1_source: str
     v1_defines: str
 
@@ -592,6 +607,7 @@ class DispatchRow:
     v2_graph: str | None
     quant_rot: QuantRotSpec | None = None
     coop_b256: CoopB256Spec | None = None
+    hint4l_decode: Hint4lDecodeSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1717,6 +1733,7 @@ def map_v2_graph(
     sizes: V2SupportedSizes | None = None,
     quant_rot: QuantRotSpec | None = None,
     coop_b256: CoopB256Spec | None = None,
+    hint4l_decode: Hint4lDecodeSpec | None = None,
 ) -> str | None:
     if coop_b256 is not None:
         if coop_b256.kind == "stage1" and coop_b256.bm_t == 64:
@@ -2148,6 +2165,24 @@ def map_v2_graph(
             if (not det5_fin.with_shared) and det5_fin.out_t == "float32":
                 return f"nax_int8_moe_det_i32_fin_det5_k{sizes.det5_k_out}_v{sizes.det5_vec_w}_f32"
         return None
+    if hint4l_decode is not None:
+        if hint4l_decode.kind == "s1_shared_fast":
+            if (
+                1 <= hint4l_decode.m_tok <= 3
+                and hint4l_decode.k_dim == 2048
+                and hint4l_decode.n_dim == 1024
+                and hint4l_decode.topk == 8
+            ):
+                return f"nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m{hint4l_decode.m_tok}_bf16"
+        elif hint4l_decode.kind == "s2_wsum_inline_shared":
+            if (
+                1 <= hint4l_decode.m_tok <= 3
+                and hint4l_decode.k_dim == 2048
+                and hint4l_decode.n_dim == 512
+                and hint4l_decode.topk == 8
+            ):
+                return f"nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m{hint4l_decode.m_tok}_bf16"
+        return None
     if gemv is None:
         return None
     if gemv.b_blk != 256 or gemv.xt != "bfloat16":
@@ -2316,6 +2351,7 @@ def parse_recording_texts(
         is_route_par = base in ROUTE_PAR_BASES
         is_det5_bt = base == DET5_BUILD_TABLE_BASE
         is_det5_fin = base in DET5_FIN_BASES
+        is_hint4l_decode = base in HINT4L_DECODE_BASES
         qsa_family = QSA_BASES.get(base)
         is_router_sm = base in (ROUTER_SOFTMAX_BASE, ROUTER_SOFTMAX_GATE_BASE)
         is_gdn_replay = base == "msv_gdn_decode_replay"
@@ -2360,6 +2396,8 @@ def parse_recording_texts(
             if is_det5_bt
             else "moe_det_i32_fin_det5"
             if is_det5_fin
+            else "hint4l_moe_decode"
+            if is_hint4l_decode
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_decode_1disp_strided"
@@ -2403,6 +2441,35 @@ def parse_recording_texts(
         route_par = derive_route_par_spec(base, tmpl) if is_route_par else None
         det5_bt = derive_det5_build_table_spec(base, sizes) if is_det5_bt else None
         det5_fin = derive_det5_fin_spec(base, tmpl) if is_det5_fin else None
+        hint4l_dec: Hint4lDecodeSpec | None = None
+        if is_hint4l_decode:
+            if base == "hint4l_moe_gemv_s1_shared_fast_sgs2_r2":
+                if tmpl.get("T") == "bfloat16" and tmpl.get("XT") == "bfloat16" and tmpl.get("IS_STAGE1") == "1":
+                    hint4l_dec = Hint4lDecodeSpec(
+                        kind="s1_shared_fast",
+                        m_tok=int(tmpl["M_TOK"]),
+                        k_dim=int(tmpl["K"]),
+                        n_dim=int(tmpl["N"]),
+                        topk=int(tmpl["K_TOP"]),
+                        v1_source="src/hint4l/moe.metal",
+                        v1_defines="#define HINT4_MOE_MODE 15\n#define HINT4_N_LUT 16\n#define WITH_SHARED_S1 1\n#define FAST_ROWS_SG 2\n",
+                    )
+            elif base == "hint4l_moe_gemv_stage2_wsum_inline_shared":
+                if (
+                    tmpl.get("T") == "bfloat16"
+                    and tmpl.get("AT") == "bfloat16"
+                    and tmpl.get("ROWS_SG") == "1"
+                    and tmpl.get("GROUP_SIZE") == "16"
+                ):
+                    hint4l_dec = Hint4lDecodeSpec(
+                        kind="s2_wsum_inline_shared",
+                        m_tok=int(tmpl["M_TOK"]),
+                        k_dim=int(tmpl["K_OUT"]),
+                        n_dim=int(tmpl["INTER"]),
+                        topk=int(tmpl["TOPK"]),
+                        v1_source="src/hint4l/moe.metal",
+                        v1_defines="#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n",
+                    )
         qsa = derive_qsa_spec(base, tmpl) if qsa_family is not None else None
         router_sm = derive_router_softmax_spec(base, tmpl) if is_router_sm else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
@@ -2926,6 +2993,9 @@ def parse_recording_texts(
                         )
                 n_dim = rec_m
                 k_dim = rec_k
+            elif hint4l_dec is not None:
+                n_dim = hint4l_dec.m_tok
+                k_dim = hint4l_dec.k_dim
             elif qsa is not None:
                 if base == "tnx_qsa_prep_idx_q":
                     if kind != "th" or tx != 128 or ty != 1 or tz != 1 or gy != 1 or gz != 1 or (gx % 128) != 0:
@@ -3619,6 +3689,7 @@ def parse_recording_texts(
                 dense_i8_narrow=dense_narrow,
                 quant_rot=quant_rot,
                 coop_b256=coop_b256,
+                hint4l_decode=hint4l_dec,
                 shapes=parsed_shapes,
                 shape_count_remainder=remainder,
                 v2_graph=map_v2_graph(
@@ -3652,6 +3723,7 @@ def parse_recording_texts(
                     sizes,
                     quant_rot=quant_rot,
                     coop_b256=coop_b256,
+                    hint4l_decode=hint4l_dec,
                 ),
             )
         )
@@ -4496,7 +4568,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
         "qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, "
         "gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, "
-        "dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, "
+        "dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, hint4l_moe_decode, "
         "builtin, other };"
     )
     out.append("pub const MathMode = enum { mlx_safe, fast, precise };")
@@ -4865,6 +4937,21 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    v1_defines: []const u8,")
     out.append("};")
     out.append("")
+    out.append("pub const Hint4lDecodeKind = enum {")
+    out.append("    s1_shared_fast,")
+    out.append("    s2_wsum_inline_shared,")
+    out.append("};")
+    out.append("")
+    out.append("pub const Hint4lDecodeSpec = struct {")
+    out.append("    kind: Hint4lDecodeKind,")
+    out.append("    m_tok: u32,")
+    out.append("    k_dim: u32,")
+    out.append("    n_dim: u32,")
+    out.append("    topk: u32,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
     out.append("pub const DispatchRow = struct {")
     out.append("    record_line: u32,")
     out.append("    pipeline: []const u8,")
@@ -4902,6 +4989,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    dense_i8_narrow: ?DenseNarrowSpec = null,")
     out.append("    quant_rot: ?QuantRotSpec,")
     out.append("    coop_b256: ?CoopB256Spec,")
+    out.append("    hint4l_decode: ?Hint4lDecodeSpec = null,")
     out.append("    shapes: []const RecordedShape,")
     out.append("    shape_count_remainder: u32,")
     out.append("    v2_graph: ?[]const u8,")
@@ -5338,6 +5426,17 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .e_half = {cb.e_half},")
             out.append(f'            .v1_source = "{zig_escape(cb.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(cb.v1_defines)}",')
+            out.append("        },")
+        if r.hint4l_decode is not None:
+            hd = r.hint4l_decode
+            out.append("        .hint4l_decode = .{")
+            out.append(f"            .kind = .{hd.kind},")
+            out.append(f"            .m_tok = {hd.m_tok},")
+            out.append(f"            .k_dim = {hd.k_dim},")
+            out.append(f"            .n_dim = {hd.n_dim},")
+            out.append(f"            .topk = {hd.topk},")
+            out.append(f'            .v1_source = "{zig_escape(hd.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(hd.v1_defines)}",')
             out.append("        },")
         out.append("        .shapes = &.{")
         for s in r.shapes:

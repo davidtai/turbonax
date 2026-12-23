@@ -371,6 +371,44 @@ fn emitOneGraph(
     );
     defer allocator.free(hc_defs);
     try msl.appendSlice(allocator, hc_defs);
+    // Emit HINT4L decode MoE defines only for units that consume them so unrelated shaders stay byte-identical.
+    const needs_h4_decode_defs = comptime blk_h4: {
+        for (unique_headers) |hname| {
+            if (std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s1_core.qkh.hpp") or
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp"))
+            {
+                break :blk_h4 true;
+            }
+        }
+        break :blk_h4 false;
+    };
+    if (needs_h4_decode_defs) {
+        const h4_defs = try std.fmt.allocPrint(
+            allocator,
+            "#define TNX_H4_DECODE_S1_K {d}\n" ++
+                "#define TNX_H4_DECODE_S1_N {d}\n" ++
+                "#define TNX_H4_DECODE_S1_TOPK {d}\n" ++
+                "#define TNX_H4_DECODE_S1_FAST_ROWS_SG {d}\n" ++
+                "#define TNX_H4_DECODE_S1_SGS {d}\n" ++
+                "#define TNX_H4_DECODE_S2_K_OUT {d}\n" ++
+                "#define TNX_H4_DECODE_S2_INTER {d}\n" ++
+                "#define TNX_H4_DECODE_S2_TOPK {d}\n" ++
+                "#define TNX_H4_DECODE_S2_SMEM_BYTES {d}u\n",
+            .{
+                nax_int8_graphs.H4_DECODE_S1_K,
+                nax_int8_graphs.H4_DECODE_S1_N,
+                nax_int8_graphs.H4_DECODE_S1_TOPK,
+                nax_int8_graphs.H4_DECODE_S1_FAST_ROWS_SG,
+                nax_int8_graphs.H4_DECODE_S1_SGS,
+                nax_int8_graphs.H4_DECODE_S2_K_OUT,
+                nax_int8_graphs.H4_DECODE_S2_INTER,
+                nax_int8_graphs.H4_DECODE_S2_TOPK,
+                nax_int8_graphs.H4_DECODE_S2_SMEM_BYTES,
+            },
+        );
+        defer allocator.free(h4_defs);
+        try msl.appendSlice(allocator, h4_defs);
+    }
     if (std.mem.eql(u8, entry.math_mode, "fast")) {
         try msl.appendSlice(allocator, "#define QS_FAST_MATH 1\n");
     }

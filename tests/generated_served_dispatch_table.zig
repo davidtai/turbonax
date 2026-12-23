@@ -56,7 +56,7 @@ pub const HC_SUPPORTED_HIDDEN: u32 = 2048;
 pub const HC_SUPPORTED_N_DOWN: u32 = 256;
 pub const HC_SUPPORTED_EPS_BITS: u32 = 897988541;
 pub const GridKind = enum { th, tg };
-pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, moe_prefill_router_i8, moe_route_b256, moe_route_par, moe_det5_build_table, moe_det_i32_fin_det5, qsa_prep_idx_q, qsa_kvstats_part, qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, builtin, other };
+pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, moe_group_small_m_desc, moe_group_small_m_hybrid, moe_rot_router_gate, moe_router_softmax, moe_prefill_router_i8, moe_route_b256, moe_route_par, moe_det5_build_table, moe_det_i32_fin_det5, qsa_prep_idx_q, qsa_kvstats_part, qsa_kvstats_merge, qsa_kvprep_256, qsa_score_i8, qsa_select_packed, qsa_prefill_nax_i8_paired, qsa_decode_parts, qsa_decode_merge, gdn_decode_replay, gdn_decode_1disp_strided, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, hc_l1_fast, hc_l2_u2v, hc_prefill_down, hc_silu_quant_rf_part, hc_up_mix_prefill_from_h, dense_i8_fold, dense_i8_narrow, quant_rot, moe_coop_b256, hint4l_moe_decode, builtin, other };
 pub const MathMode = enum { mlx_safe, fast, precise };
 
 pub const RecordedShape = struct {
@@ -423,6 +423,21 @@ pub const CoopB256Spec = struct {
     v1_defines: []const u8,
 };
 
+pub const Hint4lDecodeKind = enum {
+    s1_shared_fast,
+    s2_wsum_inline_shared,
+};
+
+pub const Hint4lDecodeSpec = struct {
+    kind: Hint4lDecodeKind,
+    m_tok: u32,
+    k_dim: u32,
+    n_dim: u32,
+    topk: u32,
+    v1_source: []const u8,
+    v1_defines: []const u8,
+};
+
 pub const DispatchRow = struct {
     record_line: u32,
     pipeline: []const u8,
@@ -460,6 +475,7 @@ pub const DispatchRow = struct {
     dense_i8_narrow: ?DenseNarrowSpec = null,
     quant_rot: ?QuantRotSpec,
     coop_b256: ?CoopB256Spec,
+    hint4l_decode: ?Hint4lDecodeSpec = null,
     shapes: []const RecordedShape,
     shape_count_remainder: u32,
     v2_graph: ?[]const u8,
@@ -2352,7 +2368,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_s1_shared_fast_sgs2_r2",
         .templates = "T=bfloat16,XT=bfloat16,K=2048,N=1024,K_TOP=8,IS_STAGE1=1,TOTAL_PAIRS=24,M_TOK=3",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -2379,11 +2395,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s1_shared_fast,
+            .m_tok = 3,
+            .k_dim = 2048,
+            .n_dim = 1024,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 15\n#define HINT4_N_LUT 16\n#define WITH_SHARED_S1 1\n#define FAST_ROWS_SG 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 32, 512, 27 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 32, 512, 27 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 3, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16",
     },
     .{
         .record_line = 36,
@@ -2393,7 +2418,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_stage2_wsum_inline_shared",
         .templates = "T=bfloat16,AT=bfloat16,K_OUT=2048,INTER=512,TOPK=8,ROWS_SG=1,GROUP_SIZE=16,M_TOK=3",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -2420,11 +2445,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s2_wsum_inline_shared,
+            .m_tok = 3,
+            .k_dim = 2048,
+            .n_dim = 512,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 4760, .short_cnt = 400, .count = 5160, .n_dim = 3, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16",
     },
     .{
         .record_line = 37,
@@ -4877,7 +4911,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_s1_shared_fast_sgs2_r2",
         .templates = "T=bfloat16,XT=bfloat16,K=2048,N=1024,K_TOP=8,IS_STAGE1=1,TOTAL_PAIRS=8,M_TOK=1",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -4904,11 +4938,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s1_shared_fast,
+            .m_tok = 1,
+            .k_dim = 2048,
+            .n_dim = 1024,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 15\n#define HINT4_N_LUT 16\n#define WITH_SHARED_S1 1\n#define FAST_ROWS_SG 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 32, 512, 9 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 32, 512, 9 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 1, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16",
     },
     .{
         .record_line = 80,
@@ -4918,7 +4961,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_stage2_wsum_inline_shared",
         .templates = "T=bfloat16,AT=bfloat16,K_OUT=2048,INTER=512,TOPK=8,ROWS_SG=1,GROUP_SIZE=16,M_TOK=1",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -4945,11 +4988,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s2_wsum_inline_shared,
+            .m_tok = 1,
+            .k_dim = 2048,
+            .n_dim = 512,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 760, .short_cnt = 720, .count = 1480, .n_dim = 1, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16",
     },
     .{
         .record_line = 81,
@@ -5740,7 +5792,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_s1_shared_fast_sgs2_r2",
         .templates = "T=bfloat16,XT=bfloat16,K=2048,N=1024,K_TOP=8,IS_STAGE1=1,TOTAL_PAIRS=16,M_TOK=2",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -5767,11 +5819,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s1_shared_fast,
+            .m_tok = 2,
+            .k_dim = 2048,
+            .n_dim = 1024,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 15\n#define HINT4_N_LUT 16\n#define WITH_SHARED_S1 1\n#define FAST_ROWS_SG 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 32, 512, 18 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 32, 512, 18 }, .tg = .{ 32, 2, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 2, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16",
     },
     .{
         .record_line = 96,
@@ -5781,7 +5842,7 @@ pub const ROWS = [_]DispatchRow{
         .base_name = "hint4l_moe_gemv_stage2_wsum_inline_shared",
         .templates = "T=bfloat16,AT=bfloat16,K_OUT=2048,INTER=512,TOPK=8,ROWS_SG=1,GROUP_SIZE=16,M_TOK=2",
         .math_mode = .mlx_safe,
-        .family = .other,
+        .family = .hint4l_moe_decode,
         .gemv = null,
         .swiglu_rot = null,
         .sum_topk = null,
@@ -5808,11 +5869,20 @@ pub const ROWS = [_]DispatchRow{
         .hc_up_mix_prefill_from_h = null,
         .quant_rot = null,
         .coop_b256 = null,
+        .hint4l_decode = .{
+            .kind = .s2_wsum_inline_shared,
+            .m_tok = 2,
+            .k_dim = 2048,
+            .n_dim = 512,
+            .topk = 8,
+            .v1_source = "src/hint4l/moe.metal",
+            .v1_defines = "#define HINT4_MOE_MODE 3\n#define HINT4_N_LUT 16\n#define WITH_SHARED 2\n",
+        },
         .shapes = &.{
-            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 0, .k_dim = 0 },
+            .{ .kind = .th, .grid = .{ 65536, 1, 1 }, .tg = .{ 256, 1, 1 }, .p01_cnt = 400, .short_cnt = 400, .count = 800, .n_dim = 2, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16",
     },
     .{
         .record_line = 97,
