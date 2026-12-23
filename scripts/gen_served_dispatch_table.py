@@ -2168,7 +2168,7 @@ def map_v2_graph(
     if hint4l_decode is not None:
         if hint4l_decode.kind == "s1_shared_fast":
             if (
-                1 <= hint4l_decode.m_tok <= 3
+                1 <= hint4l_decode.m_tok <= 2
                 and hint4l_decode.k_dim == 2048
                 and hint4l_decode.n_dim == 1024
                 and hint4l_decode.topk == 8

@@ -968,7 +968,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hint4l_dec_gate.runHint4lDecodeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 6,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 5,
     );
 }
 
@@ -2649,10 +2649,10 @@ test "gpu-coop-b256-abba: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exa
     try coop_b256_gate.runCoopB256PerRowVerification(true);
 }
 
-test "gpu-hint4l-decode-parity: served-dispatch PR11 HINT4L decode MoE S1+S2 6-row bit-exact + GPU mutants" {
+test "gpu-hint4l-decode-parity: served-dispatch PR11 HINT4L decode MoE S1(M=1..2)+S2(M=1..3) 5-row bit-exact + GPU mutants" {
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(false);
 }
 
-test "gpu-hint4l-decode-abba: served-dispatch PR11 HINT4L decode MoE S1+S2 6-row bit-exact + paired A/B/B/A" {
+test "gpu-hint4l-decode-abba: served-dispatch PR11 HINT4L decode MoE S1(M=1..2)+S2(M=1..3) 5-row bit-exact + paired A/B/B/A" {
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(true);
 }

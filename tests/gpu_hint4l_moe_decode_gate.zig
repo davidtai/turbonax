@@ -3,7 +3,6 @@
 //!   - Stage-1 + Inline Shared (`HINT4_MOE_MODE == 15, WITH_SHARED_S1 == 1, FAST_ROWS_SG == 2`):
 //!     `L79` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16`
 //!     `L95` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16`
-//!     `L35` (`M=3`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16`
 //!   - Stage-2 WSum + Inline Shared (`HINT4_MOE_MODE == 3, WITH_SHARED == 2, INLINE_ACT_ROT == 0`):
 //!     `L80` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16`
 //!     `L96` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16`
@@ -101,7 +100,25 @@ pub fn runHint4lDecodeHostContractTests() !void {
     for (table.ROWS) |row| {
         if (row.family != .hint4l_moe_decode) continue;
         const hd = row.hint4l_decode orelse return error.MissingHint4lDecodeSpec;
-        try std.testing.expect(row.v2_graph != null);
+        if (row.v2_graph == null) {
+            // Uncovered M=3 Stage-1 (`L35`, deferred to follow-up) MUST be refused by Stage-1 contract.
+            try std.testing.expectEqual(table.Hint4lDecodeKind.s1_shared_fast, hd.kind);
+            const m: usize = hd.m_tok;
+            const tp = m * S1_TOPK;
+            const tr = tp + m;
+            const facts: op_contract.Facts(h4dec.Hint4lDecodeS1Arg) = .init(.{
+                .x_rot = makeFakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
+                .w = makeFakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+                .ms = makeFakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+                .ws = makeFakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+                .inds = makeFakeFacts(&.{tp}, .uint32, 5, 0),
+                .w_sgu = makeFakeFacts(&.{ S1_N, S1_K }, .int8, 6, 0),
+                .ws_sgu = makeFakeFacts(&.{ S1_NB, S1_N }, .float32, 7, 0),
+                .y = makeFakeFacts(&.{ tr, S1_N }, .bfloat16, 8, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&h4dec.HINT4L_DECODE_S1_CONTRACT, .metal, &facts, {}));
+            continue;
+        }
         found += 1;
 
         const m: usize = hd.m_tok;
@@ -147,7 +164,7 @@ pub fn runHint4lDecodeHostContractTests() !void {
             },
         }
     }
-    try std.testing.expectEqual(@as(usize, 6), found);
+    try std.testing.expectEqual(@as(usize, 5), found);
 }
 
 // ── Deterministic Input Generators ──────────────────────────────────────────
@@ -478,12 +495,12 @@ fn runHint4lDecodeGpuMutants(
     ctx: *qs.Context,
     arena: *qs.Arena,
     fast_hdr: []const u8,
-    s1_rows: [3]table.DispatchRow,
+    s1_rows: [2]table.DispatchRow,
     s2_rows: [3]table.DispatchRow,
 ) !void {
     const e: usize = 8;
 
-    // 1. Stage-1 (`L79` M=1, `L95` M=2, `L35` M=3): 1 core-math mutant per compiled M-specialization (routed + shared)
+    // 1. Stage-1 (`L79` M=1, `L95` M=2): 1 core-math mutant per compiled M-specialization (routed + shared)
     const s1_cases = [_]harness.MutantExpectation{
         .{
             .patch = .{
@@ -503,19 +520,10 @@ fn runHint4lDecodeGpuMutants(
             },
             .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
         },
-        .{
-            .patch = .{
-                .name = "h4_s1_m3_routed_fma_scale",
-                .site_class = .sign_or_scale,
-                .needle = "acc0 = metal::fma(d0_0 + d1_0, ws0_cur, acc0);",
-                .replacement = "acc0 = metal::fma(d0_0 + d1_0, -ws0_cur, acc0);",
-            },
-            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
-        },
     };
-    const s1_labels = [_][]const u8{ "L79_s1_m1", "L95_s1_m2", "L35_s1_m3" };
+    const s1_labels = [_][]const u8{ "L79_s1_m1", "L95_s1_m2" };
 
-    for (0..3) |mi| {
+    for (0..2) |mi| {
         const m: u32 = @intCast(mi + 1);
         const m_i: i32 = @intCast(m);
         const tp_i: i32 = @intCast(m * S1_TOPK);
@@ -720,7 +728,7 @@ fn runHint4lDecodeGpuMutants(
             S2MutCtx.dispatch,
         );
     }
-    std.debug.print("[HINT4L-DECODE-MUTANTS] PASS 6/6 core-math GPU mutants killed across L79/L95/L35/L80/L96/L36\n", .{});
+    std.debug.print("[HINT4L-DECODE-MUTANTS] PASS 5/5 core-math GPU mutants killed across L79/L95/L80/L96/L36\n", .{});
 }
 
 // ── Main Per-Row Verification & 1-Process A/B/B/A Entry ─────────────────────
@@ -736,10 +744,11 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
     const fast_hdr = try extractV1H4lFastHeader(allocator);
     defer allocator.free(fast_hdr);
 
-    var s1_rows_opt: [3]?table.DispatchRow = .{ null, null, null };
+    var s1_rows_opt: [2]?table.DispatchRow = .{ null, null };
     var s2_rows_opt: [3]?table.DispatchRow = .{ null, null, null };
     for (table.ROWS) |r| {
         if (r.family != .hint4l_moe_decode) continue;
+        if (r.v2_graph == null) continue;
         const hd = r.hint4l_decode orelse return error.MissingHint4lDecodeSpec;
         const idx: usize = hd.m_tok - 1;
         switch (hd.kind) {
@@ -747,10 +756,9 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
             .s2_wsum_inline_shared => s2_rows_opt[idx] = r,
         }
     }
-    const s1_rows: [3]table.DispatchRow = .{
+    const s1_rows: [2]table.DispatchRow = .{
         s1_rows_opt[0] orelse return error.MissingS1M1Row,
         s1_rows_opt[1] orelse return error.MissingS1M2Row,
-        s1_rows_opt[2] orelse return error.MissingS1M3Row,
     };
     const s2_rows: [3]table.DispatchRow = .{
         s2_rows_opt[0] orelse return error.MissingS2M1Row,
@@ -760,7 +768,7 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
 
     var speed_gate: harness.SpeedGateTracker = .{};
 
-    // ── A. Stage-1 Rows: L79 (M=1), L95 (M=2), L35 (M=3) at full E=256 + min E=1 ─
+    // ── A. Stage-1 Rows: L79 (M=1), L95 (M=2) at full E=256 + min E=1 ─────────
     for (s1_rows, 0..) |row, mi| {
         const m: u32 = @intCast(mi + 1);
         const m_i: i32 = @intCast(m);
@@ -972,12 +980,12 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
         }
     }
 
-    // Core-math GPU mutants across all 4 graphs (5 mutants total).
+    // Core-math GPU mutants across all 5 graphs (5 mutants total).
     try runHint4lDecodeGpuMutants(allocator, &ctx, &arena, fast_hdr, s1_rows, s2_rows);
 
     if (run_timing) {
-        try speed_gate.finish(6, "PR11-HINT4L-DECODE");
+        try speed_gate.finish(5, "PR11-HINT4L-DECODE");
     } else {
-        std.debug.print("[HINT4L-DECODE-PARITY] PASS 6/6 served rows (L79, L95, L35, L80, L96, L36), full E=256 + synthetic edges + 6/6 GPU mutants (0-ULP)\n", .{});
+        std.debug.print("[HINT4L-DECODE-PARITY] PASS 5/5 served rows (L79, L95, L80, L96, L36), full E=256 + synthetic edges + 5/5 GPU mutants (0-ULP)\n", .{});
     }
 }

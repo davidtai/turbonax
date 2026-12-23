@@ -3,7 +3,6 @@
 //!   - Stage-1 (`HINT4_MOE_MODE == 15`, `WITH_SHARED_S1 == 1`, `FAST_ROWS_SG == 2`, `SGS == 2`):
 //!     `L79` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16`
 //!     `L95` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16`
-//!     `L35` (`M=3`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16`
 //!   - Stage-2 (`HINT4_MOE_MODE == 3`, `WITH_SHARED == 2`, `INLINE_ACT_ROT == 0`, `ROWS_SG == 1`, `GROUP_SIZE == 16`):
 //!     `L80` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16`
 //!     `L96` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16`
@@ -34,10 +33,10 @@ pub const S2_NT: u32 = 256;
 pub const S2_N_BLOCKS: u32 = (S2_K_OUT + 7) / 8; // 256
 pub const S2_SMEM_BYTES: u32 = graphs.H4_DECODE_S2_SMEM_BYTES; // 1536
 
-/// Single-owner served domain for Decode HINT4L-G16 Stage-1 (`L79`, `L95`, `L35`).
+/// Single-owner served domain for Decode HINT4L-G16 Stage-1 (`L79`, `L95`).
 pub const Hint4lDecodeS1Domain = struct {
     min_m: u32 = 1,
-    max_m: u32 = graphs.H4_DECODE_MAX_M, // 3
+    max_m: u32 = graphs.H4_DECODE_S1_MAX_M, // 2
     k_dim: u32 = S1_K, // 2048
     n_dim: u32 = S1_N, // 1024
     topk: u32 = S1_TOPK, // 8
@@ -206,12 +205,11 @@ pub const HINT4L_DECODE_S1_CONTRACT: op_contract.OpContract(Hint4lDecodeS1Arg, d
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
-        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS1Dims,
 };
 
-pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
+pub const HINT4L_DECODE_S1_BUNDLES: [2]qs.KernelBundle = .{
     .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_msl,
@@ -221,11 +219,6 @@ pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_math_mode,
-    },
-    .{
-        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_math_mode,
     },
 };
 
@@ -242,13 +235,11 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     comptime {
         const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
         const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single;
-        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single;
         assertZeroParams(r1);
         assertZeroParams(r2);
-        assertZeroParams(r3);
         for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
-                @compileError("Stage-1 m1/m2/m3 buffer slot mismatch: " ++ nm);
+            if (bufSlot(r1, nm) != bufSlot(r2, nm))
+                @compileError("Stage-1 m1/m2 buffer slot mismatch: " ++ nm);
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS1Arg) = .init(.{
@@ -592,7 +583,7 @@ fn s2Facts(m: usize, e: usize, act_off: usize, w_off: usize, ms_off: usize, wsdn
 
 test "host: HINT4L_DECODE_S1_CONTRACT accepts min/max Domain and refuses one-past & misalignments" {
     const dom = HINT4L_DECODE_S1_DOMAIN;
-    for ([_]usize{ dom.min_m, 2, dom.max_m }) |m| {
+    for ([_]usize{ dom.min_m, dom.max_m }) |m| {
         for ([_]usize{ dom.min_e, dom.max_e }) |e| {
             const f = s1Facts(m, e, 0, 0, 0, 0);
             const v = try op_contract.validate(&HINT4L_DECODE_S1_CONTRACT, .metal, &f, {});
