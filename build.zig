@@ -37,8 +37,14 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp",
     "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_qk_norm_rope_256_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_attn_gate_mul_rot_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_attn_prep_joined_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
@@ -742,6 +748,49 @@ pub fn build(b: *std.Build) void {
     const run_prefill_shared_attn_gpu = b.addRunArtifact(prefill_shared_attn_abba_test);
     run_prefill_shared_attn_gpu.has_side_effects = true;
     gpu_prefill_shared_attn_gate_step.dependOn(&run_prefill_shared_attn_gpu.step);
+
+    // PR #14 MTP verify GPU gate (GDN verify_1disp + 7 QSA/Attn verify kernels, 100% in-tree v1)
+    const pr14_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pr14_mtp_verify_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
+        },
+    });
+    pr14_gate_mod.addAnonymousImport("v1_epilogue_metal", .{
+        .root_source_file = b.path("src/qwen4/epilogue.metal"),
+    });
+    pr14_gate_mod.addAnonymousImport("v1_qsa_metal", .{
+        .root_source_file = b.path("src/attention/qsa.metal"),
+    });
+
+    const pr14_parity_test = b.addTest(.{
+        .name = "turbonax-pr14-mtp-verify-parity",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-pr14-mtp-verify-parity:"},
+    });
+    const pr14_abba_test = b.addTest(.{
+        .name = "turbonax-pr14-mtp-verify-gate",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-pr14-mtp-verify-abba:"},
+    });
+    const gpu_pr14_compile_step = b.step("gpu-pr14-compile", "Compile PR #14 MTP verify GPU parity and A/B/B/A gate");
+    gpu_pr14_compile_step.dependOn(&pr14_parity_test.step);
+    gpu_pr14_compile_step.dependOn(&pr14_abba_test.step);
+
+    const gpu_pr14_parity_step = b.step("gpu-pr14-parity", "Run PR #14 MTP verify GPU 0-ULP parity + f64 oracles + 8 GPU mutants (no timing)");
+    const run_pr14_parity = b.addRunArtifact(pr14_parity_test);
+    run_pr14_parity.has_side_effects = true;
+    gpu_pr14_parity_step.dependOn(&run_pr14_parity.step);
+
+    const gpu_pr14_gate_step = b.step("gpu-pr14-gate", "Run PR #14 MTP verify GPU gate (0-ULP + 1-process A/B/B/A + f64 oracles + 8 GPU mutants)");
+    const run_pr14_gpu = b.addRunArtifact(pr14_abba_test);
+    run_pr14_gpu.has_side_effects = true;
+    gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

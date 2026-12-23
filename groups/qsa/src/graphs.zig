@@ -100,7 +100,7 @@ const ROOT_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
     .allowed_value_types = ALL_VT,
     .allowed_addr_spaces = ALL_ADDR,
     .allowed_index_domains = ALL_DOMAINS,
-    .max_buffers = 10,
+    .max_buffers = 16,
 };
 
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
@@ -109,6 +109,7 @@ const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -1509,6 +1510,677 @@ pub const graph_qsa_qk_norm_rope_256_bf16: tree.Graph = .{
     },
 };
 
+// ── 12. Verify Attention Gate-Mul + FWHT-256 (`L33`, `EPI_MODE == 2`) ────────
+
+pub const node_qsa_attn_gate_mul_rot_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_gate_mul_rot_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("attn_out", VT_BF16),
+            bufRo("q_proj", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnGateMulRotLoader",
+        .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_gate_mul_rot_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_gate_mul_rot_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_gate_mul_rot_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("x_rot", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnGateMulRotStore",
+        .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_gate_mul_rot_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_attn_gate_mul_rot_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_attn_gate_mul_rot_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "q_stride", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaAttnGateMulRotCore",
+                .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_attn_gate_mul_rot_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_attn_gate_mul_rot_loader, .store = &node_qsa_attn_gate_mul_rot_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 12. Verify Joined Attention Prep (`L60` kraw, `L50` kraw+idxq) ───────────
+
+pub const ATTN_PREP_JOINED_SMEM_BYTES: u32 = 16;
+
+pub const node_qsa_attn_prep_joined_kraw_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_prep_joined_kraw_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("j_all", VT_BF16),
+            bufRo("qw", VT_BF16),
+            bufRo("kw", VT_BF16),
+            bufRo("angles", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnPrepJoinedKrawLoader",
+        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_prep_joined_kraw_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_prep_joined_kraw_idxq_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_prep_joined_kraw_idxq_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("j_all", VT_BF16),
+            bufRo("qw", VT_BF16),
+            bufRo("kw", VT_BF16),
+            bufRo("angles", VT_F32),
+            bufRo("iqw", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnPrepJoinedKrawIdxQLoader",
+        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_prep_joined_kraw_idxq_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_prep_joined_kraw_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_prep_joined_kraw_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("oq", VT_BF16),
+            bufWo("ok", VT_BF16),
+            bufWo("ov", VT_BF16),
+            bufWo("ok_raw", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnPrepJoinedKrawStore",
+        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_prep_joined_kraw_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_attn_prep_joined_kraw_idxq_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_prep_joined_kraw_idxq_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("oq", VT_BF16),
+            bufWo("ok", VT_BF16),
+            bufWo("ov", VT_BF16),
+            bufWo("ok_raw", VT_BF16),
+            bufWo("oq_idx", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaAttnPrepJoinedKrawIdxQStore",
+        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
+    },
+    makeRef("qsa_attn_prep_joined_kraw_idxq_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeAttnPrepJoinedGraph(
+    comptime id: []const u8,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = HEAD_DIM,
+                    .cpp_symbol = "QsaAttnPrepJoinedCore",
+                    .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                ATTN_PREP_JOINED_SMEM_BYTES,
+                makeRef("qsa_attn_prep_joined_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_attn_prep_joined_kraw_bf16 = makeAttnPrepJoinedGraph(
+    "qsa_attn_prep_joined_kraw_bf16",
+    &node_qsa_attn_prep_joined_kraw_loader,
+    &node_qsa_attn_prep_joined_kraw_store,
+);
+pub const graph_qsa_attn_prep_joined_kraw_idxq_bf16 = makeAttnPrepJoinedGraph(
+    "qsa_attn_prep_joined_kraw_idxq_bf16",
+    &node_qsa_attn_prep_joined_kraw_idxq_loader,
+    &node_qsa_attn_prep_joined_kraw_idxq_store,
+);
+
+// ── 13. Verify/Decode QSA Block Score (`L113`+ base, `L89`+ extra) ───────────
+
+pub const node_qsa_score_decode_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_decode_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("pool", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreDecodeLoader",
+        .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_score_decode_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_score_decode_extra_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_decode_extra_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("q", VT_BF16),
+            bufRo("pool", VT_BF16),
+            bufRo("tail", VT_BF16),
+            bufRo("kraw", VT_BF16),
+            bufRo("knorm", VT_BF16),
+            bufRo("gids", VT_I32),
+            bufRo("vflags", VT_I32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreDecodeExtraLoader",
+        .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_score_decode_extra_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_score_decode_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_score_decode_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("out", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaScoreDecodeStore",
+        .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+    },
+    makeRef("qsa_score_decode_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_score_decode_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_score_decode_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "n_q", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_hist", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaScoreDecodeCore",
+                .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_score_decode_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_score_decode_loader, .store = &node_qsa_score_decode_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+pub const graph_qsa_score_decode_extra_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_score_decode_extra_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "n_q", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_hist", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_extra", .spec = .scalar_u32, .required = true },
+                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_htail", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+                    .{ .name = "abs_blk0", .spec = .scalar_i32, .required = true },
+                    .{ .name = "rope_theta_bits", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaScoreDecodeCore",
+                .cpp_header = "qsa/qsa_score_decode_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            0,
+            makeRef("qsa_score_decode_extra_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_score_decode_extra_loader, .store = &node_qsa_score_decode_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 14. Verify Small-S Split-KV Merge (`L49`, `QSA_KERNEL == 10`) ────────────
+
+pub const SMALL_S_MERGE_SMEM_BYTES: u32 = 528;
+
+pub const node_qsa_small_s_merge_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_small_s_merge_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("pacc", VT_F32),
+            bufRo("pml", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaSmallSMergeLoader",
+        .cpp_header = "qsa/qsa_small_s_merge_core.qkh.hpp",
+    },
+    makeRef("qsa_small_s_merge_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_small_s_merge_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_small_s_merge_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("out", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaSmallSMergeStore",
+        .cpp_header = "qsa/qsa_small_s_merge_core.qkh.hpp",
+    },
+    makeRef("qsa_small_s_merge_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_small_s_merge_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_small_s_merge_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "q_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_splits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = HEAD_DIM,
+                .cpp_symbol = "QsaSmallSMergeCore",
+                .cpp_header = "qsa/qsa_small_s_merge_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            SMALL_S_MERGE_SMEM_BYTES,
+            makeRef("qsa_small_s_merge_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_small_s_merge_loader, .store = &node_qsa_small_s_merge_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
+// ── 15. Verify Multi-Q Solo Tree/Chain SDPA Partials (`L83`+, `QSA_KERNEL == 37`) ──
+
+pub const TREE_SOLO_NS: u32 = 40;
+pub const TREE_SOLO_SUPPORTED_MAX_WS = [_]u32{ 2, 3, 4, 5, 6, 8 };
+
+pub fn treeSoloSmemBytes(comptime max_w: u32) u32 {
+    const union_bytes: u32 = if (max_w * 2048 > 8192) max_w * 2048 else 8192;
+    const raw: u32 = union_bytes + 2560 + max_w * 108 + 56;
+    return ((raw + 15) / 16) * 16;
+}
+
+fn makeTreeSoloLoader(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QSA,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                bufRo("qb", VT_BF16),
+                bufRo("nkb", VT_BF16),
+                bufRo("nvb", VT_BF16),
+                bufRo("blkb", VT_I32),
+                bufRo("ancb", VT_U32),
+                bufRo("hk0", VT_BF16),
+                bufRo("hv0", VT_BF16),
+            },
+            .needs_context = COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = HEAD_DIM,
+            .cpp_symbol = sym,
+            .cpp_header = "qsa/qsa_tree_dec_solo_multiq_core.qkh.hpp",
+        },
+        makeRef(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_qsa_tree_solo_w2_loader = makeTreeSoloLoader("qsa_tree_solo_w2_loader", "QsaTreeDecSoloW2Loader");
+pub const node_qsa_tree_solo_w3_loader = makeTreeSoloLoader("qsa_tree_solo_w3_loader", "QsaTreeDecSoloW3Loader");
+pub const node_qsa_tree_solo_w4_loader = makeTreeSoloLoader("qsa_tree_solo_w4_loader", "QsaTreeDecSoloW4Loader");
+pub const node_qsa_tree_solo_w5_loader = makeTreeSoloLoader("qsa_tree_solo_w5_loader", "QsaTreeDecSoloW5Loader");
+pub const node_qsa_tree_solo_w6_loader = makeTreeSoloLoader("qsa_tree_solo_w6_loader", "QsaTreeDecSoloW6Loader");
+pub const node_qsa_tree_solo_w8_loader = makeTreeSoloLoader("qsa_tree_solo_w8_loader", "QsaTreeDecSoloW8Loader");
+
+pub const node_qsa_tree_solo_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_tree_solo_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("pacc", VT_F32),
+            bufWo("pml", VT_F32),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = HEAD_DIM,
+        .cpp_symbol = "QsaTreeDecSoloMultiqStore",
+        .cpp_header = "qsa/qsa_tree_dec_solo_multiq_core.qkh.hpp",
+    },
+    makeRef("qsa_tree_solo_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeTreeSoloGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime max_w: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QSA,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+                        .{ .name = "scale_bits", .spec = .scalar_u32, .required = true },
+                        .{ .name = "m_chunk", .spec = .scalar_u32, .required = true },
+                        .{ .name = "bl_s2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "chunk_row0", .spec = .scalar_u32, .required = true },
+                        .{ .name = "row_off", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "p0", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nb_blk_limit", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nk_len", .spec = .scalar_u32, .required = true },
+                        .{ .name = "tree_mode", .spec = .scalar_u32, .required = true },
+                        .{ .name = "kb", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_st1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nk_st1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nk_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nv_st1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "nv_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "hk_st1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "hk_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "hv_st1", .spec = .scalar_u32, .required = true },
+                        .{ .name = "hv_st2", .spec = .scalar_u32, .required = true },
+                        .{ .name = "n_splits", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = HEAD_DIM,
+                    .cpp_symbol = "QsaTreeDecSoloMultiqCore",
+                    .cpp_header = "qsa/qsa_tree_dec_solo_multiq_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                treeSoloSmemBytes(max_w),
+                makeRef("qsa_tree_dec_solo_multiq_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_qsa_tree_solo_store },
+                MAP_SLOTS_QSA,
+            ),
+        },
+    };
+}
+
+pub const graph_qsa_tree_dec_solo_multiq_w2_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w2_bf16", &node_qsa_tree_solo_w2_loader, 2);
+pub const graph_qsa_tree_dec_solo_multiq_w3_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w3_bf16", &node_qsa_tree_solo_w3_loader, 3);
+pub const graph_qsa_tree_dec_solo_multiq_w4_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w4_bf16", &node_qsa_tree_solo_w4_loader, 4);
+pub const graph_qsa_tree_dec_solo_multiq_w5_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w5_bf16", &node_qsa_tree_solo_w5_loader, 5);
+pub const graph_qsa_tree_dec_solo_multiq_w6_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w6_bf16", &node_qsa_tree_solo_w6_loader, 6);
+pub const graph_qsa_tree_dec_solo_multiq_w8_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w8_bf16", &node_qsa_tree_solo_w8_loader, 8);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_kvstats_part_bf16, .math_mode = "mlx_safe" },
@@ -1528,6 +2200,18 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_gate_mul_rot_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prep_joined_kraw_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prep_joined_kraw_idxq_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_score_decode_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_score_decode_extra_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_small_s_merge_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w2_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w3_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w4_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w5_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w6_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_tree_dec_solo_multiq_w8_bf16, .math_mode = "mlx_safe" },
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
@@ -1658,6 +2342,64 @@ pub const QkNormRope256Params = extern struct {
     eps_bits: u32,
 };
 
+pub const AttnGateMulRotParams = extern struct {
+    m_rows: u32,
+    q_stride: u32,
+};
+
+pub const AttnPrepJoinedParams = extern struct {
+    seq_len: u32,
+    eps_bits: u32,
+};
+
+pub const ScoreDecodeParams = extern struct {
+    n_q: u32,
+    nb_hist: u32,
+};
+
+pub const ScoreDecodeExtraParams = extern struct {
+    n_q: u32,
+    nb_hist: u32,
+    n_extra: u32,
+    ratio: u32,
+    n_htail: u32,
+    rope_dims: u32,
+    abs_blk0: i32,
+    rope_theta_bits: u32,
+    eps_bits: u32,
+};
+
+pub const SmallSMergeParams = extern struct {
+    q_len: u32,
+    n_splits: u32,
+};
+
+pub const TreeDecSoloMultiqParams = extern struct {
+    ratio: u32,
+    scale_bits: u32,
+    m_chunk: u32,
+    bl_s2: u32,
+    chunk_row0: u32,
+    row_off: u32,
+    q_len: u32,
+    p0: u32,
+    nb_blk_limit: u32,
+    nk_len: u32,
+    tree_mode: u32,
+    kb: u32,
+    q_st1: u32,
+    q_st2: u32,
+    nk_st1: u32,
+    nk_st2: u32,
+    nv_st1: u32,
+    nv_st2: u32,
+    hk_st1: u32,
+    hk_st2: u32,
+    hv_st1: u32,
+    hv_st2: u32,
+    n_splits: u32,
+};
+
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
@@ -1678,6 +2420,18 @@ comptime {
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
+        .{ .g = graph_qsa_attn_gate_mul_rot_bf16, .sz = @sizeOf(AttnGateMulRotParams) },
+        .{ .g = graph_qsa_attn_prep_joined_kraw_bf16, .sz = @sizeOf(AttnPrepJoinedParams) },
+        .{ .g = graph_qsa_attn_prep_joined_kraw_idxq_bf16, .sz = @sizeOf(AttnPrepJoinedParams) },
+        .{ .g = graph_qsa_score_decode_bf16, .sz = @sizeOf(ScoreDecodeParams) },
+        .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },
+        .{ .g = graph_qsa_small_s_merge_bf16, .sz = @sizeOf(SmallSMergeParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w2_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w3_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w4_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w5_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w6_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_tree_dec_solo_multiq_w8_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

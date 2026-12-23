@@ -9,6 +9,9 @@ pub const decode = @import("decode.zig");
 pub const attn_prefill_epilogue = @import("attn_prefill_epilogue.zig");
 pub const attn_prefill_qkv_prep = @import("attn_prefill_qkv_prep.zig");
 pub const qk_norm_rope_256 = @import("qk_norm_rope_256.zig");
+pub const verify_attn_epi = @import("verify_attn_epi.zig");
+pub const verify_score_decode = @import("verify_score_decode.zig");
+pub const verify_tree_sdpa = @import("verify_tree_sdpa.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -46,6 +49,31 @@ pub const encodeQkNormRope256 = qk_norm_rope_256.encodeQkNormRope256;
 pub const encodeQkNormRope256WithPso = qk_norm_rope_256.encodeQkNormRope256WithPso;
 pub const QkNormRope256Spec = qk_norm_rope_256.QkNormRope256Spec;
 
+pub const encodeAttnGateMulRot = verify_attn_epi.encodeAttnGateMulRot;
+pub const encodeAttnGateMulRotWithPso = verify_attn_epi.encodeAttnGateMulRotWithPso;
+pub const AttnGateMulRotSpec = verify_attn_epi.AttnGateMulRotSpec;
+pub const encodeAttnPrepJoinedKraw = verify_attn_epi.encodeAttnPrepJoinedKraw;
+pub const encodeAttnPrepJoinedKrawWithPso = verify_attn_epi.encodeAttnPrepJoinedKrawWithPso;
+pub const AttnPrepJoinedKrawSpec = verify_attn_epi.AttnPrepJoinedKrawSpec;
+pub const encodeAttnPrepJoinedKrawIdxQ = verify_attn_epi.encodeAttnPrepJoinedKrawIdxQ;
+pub const encodeAttnPrepJoinedKrawIdxQWithPso = verify_attn_epi.encodeAttnPrepJoinedKrawIdxQWithPso;
+pub const AttnPrepJoinedKrawIdxQSpec = verify_attn_epi.AttnPrepJoinedKrawIdxQSpec;
+
+pub const encodeScoreDecode = verify_score_decode.encodeScoreDecode;
+pub const encodeScoreDecodeWithPso = verify_score_decode.encodeScoreDecodeWithPso;
+pub const ScoreDecodeSpec = verify_score_decode.ScoreDecodeSpec;
+pub const encodeScoreDecodeExtra = verify_score_decode.encodeScoreDecodeExtra;
+pub const encodeScoreDecodeExtraWithPso = verify_score_decode.encodeScoreDecodeExtraWithPso;
+pub const ScoreDecodeExtraSpec = verify_score_decode.ScoreDecodeExtraSpec;
+
+pub const planTreeDecSoloSplits = verify_tree_sdpa.planTreeDecSoloSplits;
+pub const encodeTreeDecSoloMultiq = verify_tree_sdpa.encodeTreeDecSoloMultiq;
+pub const encodeTreeDecSoloMultiqWithPso = verify_tree_sdpa.encodeTreeDecSoloMultiqWithPso;
+pub const TreeDecSoloSpec = verify_tree_sdpa.TreeDecSoloSpec;
+pub const encodeSmallSMerge = verify_tree_sdpa.encodeSmallSMerge;
+pub const encodeSmallSMergeWithPso = verify_tree_sdpa.encodeSmallSMergeWithPso;
+pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
+
 test {
     _ = graphs;
     _ = prep;
@@ -55,4 +83,7 @@ test {
     _ = attn_prefill_epilogue;
     _ = attn_prefill_qkv_prep;
     _ = qk_norm_rope_256;
+    _ = verify_attn_epi;
+    _ = verify_score_decode;
+    _ = verify_tree_sdpa;
 }
