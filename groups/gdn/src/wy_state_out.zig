@@ -341,8 +341,17 @@ test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
     s63.set(.y, common.makeFakeFacts(&.{ 1, 63, 32, 128 }, .bfloat16, 7));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &s63, {}));
 
-    // Refuses huge n_chunks whose s_qk = n_chunks * 64 would overflow i32 (no @intCast trap/UB).
+    // Refuses huge n_chunks whose s_qk = n_chunks * 64 = 2^31 would overflow i32 (no @intCast trap/UB).
+    // Use consistent fake facts with y.shape[1] = 2^31 - 1 so the seq_len window check alone would pass.
+    const huge_nc_i: i32 = 1 << 25;
+    const huge_s: i32 = std.math.maxInt(i32); // 2^31 - 1, inside (2^31 - 64, 2^31]
     var huge_nc = ok;
-    huge_nc.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, 1 << 25, 64 }, .float32, 6));
+    huge_nc.set(.q, common.makeFakeFacts(&.{ 1, huge_s, 16, 128 }, .bfloat16, 1));
+    huge_nc.set(.k, common.makeFakeFacts(&.{ 1, huge_s, 16, 128 }, .bfloat16, 2));
+    huge_nc.set(.w, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64, 128 }, .bfloat16, 3));
+    huge_nc.set(.u, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64, 128 }, .bfloat16, 4));
+    huge_nc.set(.a, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64, 64 }, .bfloat16, 5));
+    huge_nc.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64 }, .float32, 6));
+    huge_nc.set(.y, common.makeFakeFacts(&.{ 1, huge_s, 32, 128 }, .bfloat16, 7));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &huge_nc, {}));
 }

@@ -39,6 +39,8 @@ pub const SUPPORTED_EPS_BITS: u32 = 897988541; // 1e-6f
 pub const SUPPORTED_ROT_K: u32 = 2048;
 pub const SUPPORTED_ROT_MAX_M: u32 = 512;
 pub const SUPPORTED_FWHT_BLOCK: u32 = 256;
+pub const SUPPORTED_REPLAY_MAX_T: u32 = 12; // served maximum decode_replay window & path length
+pub const SUPPORTED_NGQ_RPS1_MAX_M: u32 = 63; // explicit rps1 valid for M < 64 (M >= 64 uses rps4)
 
 // Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
 pub const ROT_AND_AB_SMEM_BYTES: u32 = SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4; // 5120

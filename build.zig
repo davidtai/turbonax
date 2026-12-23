@@ -3,9 +3,11 @@
 //! Coexists v1 (`src/`) and incremental v2 composable Metal 4.0 kernel-group DAGs (`groups/`):
 //! - `zig build test`: MLX-free v1 host tests + v2 PR 1 host tests + generated served-dispatch table
 //!   freshness/self-test + Metal 4.0 AIR zero-overhead proof & all-shader lint.
-//! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it.
-//! - `zig build gpu-pr1-gate`: run PR 1 per-row 0-ULP (distinct sentinels) + count-weighted A/B/B/A
-//!   against verbatim `src/w8a8/hint8_gemv.metal` + `f64` oracle parity.
+//! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it (offline).
+//! - `zig build gpu-pr1-parity -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + f64 oracle + GPU
+//!   kernel mutants across all covered v2 rows (GDN L16 `decode_replay` requires the pinned kit).
+//! - `zig build gpu-pr1-gate -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + count-weighted A/B/B/A
+//!   against verbatim v1 Metal sources + `f64` oracle parity (GDN L16 requires the pinned kit).
 //! - `zig build suite-check -Dsuite` / `zig build suite -Dsuite -Dmlx-lib=<dir>`: existing v1 MLX suite.
 const std = @import("std");
 

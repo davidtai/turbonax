@@ -31,6 +31,7 @@ pub const SUPPORTED_DK: u32 = graphs.SUPPORTED_DK;
 pub const SUPPORTED_DV: u32 = graphs.SUPPORTED_DV;
 pub const SUPPORTED_CONV_DIM: u32 = graphs.SUPPORTED_CONV_DIM;
 pub const SUPPORTED_CONV_STATE_ROWS: u32 = graphs.SUPPORTED_CONV_STATE_ROWS;
+pub const MAX_T_WINDOW: u32 = graphs.SUPPORTED_REPLAY_MAX_T; // 12 (served max T and path.len)
 
 pub const DecodeReplaySpec = struct {
     /// Initial SSM state `[1, HV, DV, DK]`, BF16, row-contiguous.
@@ -47,7 +48,7 @@ pub const DecodeReplaySpec = struct {
     /// Replay path length `[1]`, I32, row-contiguous.
     /// Caller MUST guarantee `0 <= n_path[0] <= N_PATH`.
     n_path: qs.Tensor,
-    /// Conv input window `[1, conv_rows_in, C]` (`conv_rows_in >= 3`, typically `3 + T`), BF16, row-contiguous.
+    /// Conv input window `[1, T + 3, C]` (`1 <= T <= MAX_T_WINDOW`), BF16, row-contiguous.
     conv_in: qs.Tensor,
     /// Conv rows to copy `[3]`, I32, row-contiguous.
     /// Caller MUST guarantee `0 <= conv_rows[r] < conv_rows_in` for all `r in 0..3`.
@@ -96,14 +97,16 @@ fn validateDecodeReplayDims(
     if (so.shape[0] != 1 or so.shape[1] != SUPPORTED_HV or so.shape[2] != SUPPORTED_DV or so.shape[3] != SUPPORTED_DK) return error.InvalidShape;
 
     const t_win = try op_contract.checkedPosDimU32(pk.shape[0]);
+    if (t_win > MAX_T_WINDOW) return error.InvalidShape;
     if (pk.shape[1] != SUPPORTED_HK or pk.shape[2] != SUPPORTED_DK) return error.InvalidShape;
     if (pv.shape[0] != pk.shape[0] or pv.shape[1] != SUPPORTED_HV or pv.shape[2] != SUPPORTED_DV) return error.InvalidShape;
     if (pg.shape[0] != pk.shape[0] or pg.shape[1] != SUPPORTED_HV or pg.shape[2] != 2) return error.InvalidShape;
 
     const path_len = try op_contract.checkedPosDimU32(path.shape[0]);
+    if (path_len > MAX_T_WINDOW) return error.InvalidShape;
     if (n_path.shape[0] != 1) return error.InvalidShape;
     const conv_rows_in = try op_contract.checkedPosDimU32(ci.shape[1]);
-    if (ci.shape[0] != 1 or conv_rows_in < SUPPORTED_CONV_STATE_ROWS or ci.shape[2] != SUPPORTED_CONV_DIM) return error.InvalidShape;
+    if (ci.shape[0] != 1 or conv_rows_in != t_win + SUPPORTED_CONV_STATE_ROWS or ci.shape[2] != SUPPORTED_CONV_DIM) return error.InvalidShape;
     if (cr.shape[0] != SUPPORTED_CONV_STATE_ROWS) return error.InvalidShape;
     if (co.shape[0] != 1 or co.shape[1] != SUPPORTED_CONV_STATE_ROWS or co.shape[2] != SUPPORTED_CONV_DIM) return error.InvalidShape;
 
@@ -263,4 +266,31 @@ test "gdn/decode_replay: comptime ABI slots and fail-closed contract" {
     var bad_hv = ok;
     bad_hv.set(.state_in, common.makeFakeFacts(&.{ 1, 16, 128, 128 }, .bfloat16, 1));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_REPLAY_CONTRACT, .metal, &bad_hv, {}));
+
+    // Accepts exact max boundary: T = 12, path.len = 12, conv_rows_in = 15.
+    var max_ok = ok;
+    max_ok.set(.pk, common.makeFakeFacts(&.{ 12, 16, 128 }, .float32, 2));
+    max_ok.set(.pv, common.makeFakeFacts(&.{ 12, 32, 128 }, .float32, 3));
+    max_ok.set(.pg, common.makeFakeFacts(&.{ 12, 32, 2 }, .float32, 4));
+    max_ok.set(.path, common.makeFakeFacts(&.{12}, .int32, 5));
+    max_ok.set(.conv_in, common.makeFakeFacts(&.{ 1, 15, 8192 }, .bfloat16, 7));
+    _ = try op_contract.validate(&DECODE_REPLAY_CONTRACT, .metal, &max_ok, {});
+
+    // Refuses T > 12 (MAX_T_WINDOW).
+    var bad_t = max_ok;
+    bad_t.set(.pk, common.makeFakeFacts(&.{ 13, 16, 128 }, .float32, 2));
+    bad_t.set(.pv, common.makeFakeFacts(&.{ 13, 32, 128 }, .float32, 3));
+    bad_t.set(.pg, common.makeFakeFacts(&.{ 13, 32, 2 }, .float32, 4));
+    bad_t.set(.conv_in, common.makeFakeFacts(&.{ 1, 16, 8192 }, .bfloat16, 7));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_REPLAY_CONTRACT, .metal, &bad_t, {}));
+
+    // Refuses path.len > 12 (MAX_T_WINDOW).
+    var bad_path = max_ok;
+    bad_path.set(.path, common.makeFakeFacts(&.{13}, .int32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_REPLAY_CONTRACT, .metal, &bad_path, {}));
+
+    // Refuses conv_rows_in != T + 3 (e.g. 3 or 8 when T = 4).
+    var bad_conv = ok;
+    bad_conv.set(.conv_in, common.makeFakeFacts(&.{ 1, 3, 8192 }, .bfloat16, 7));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_REPLAY_CONTRACT, .metal, &bad_conv, {}));
 }

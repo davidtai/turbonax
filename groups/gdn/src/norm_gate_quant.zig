@@ -22,6 +22,7 @@ pub const SUPPORTED_HV: u32 = graphs.SUPPORTED_HV; // 32
 pub const SUPPORTED_DV: u32 = graphs.SUPPORTED_DV; // 128
 pub const SUPPORTED_Z_OFF: u32 = graphs.SUPPORTED_Z_OFF; // 8192
 pub const SUPPORTED_Z_STRIDE: u32 = graphs.SUPPORTED_Z_STRIDE; // 12288
+pub const RPS1_MAX_M: u32 = graphs.SUPPORTED_NGQ_RPS1_MAX_M; // 63 (explicit rps1 refused for M >= 64)
 
 pub const RowsPerSg = enum(u8) { rps1 = 1, rps4 = 4 };
 
@@ -44,11 +45,12 @@ pub const NormGateQuantArg = enum(u8) { y, z_buf, norm_w, xq, xs };
 
 pub const NormGateQuantDims = struct {
     m_rows: u32,
+    rps: RowsPerSg,
 };
 
 fn validateNormGateQuantDims(
     facts: *const op_contract.Facts(NormGateQuantArg),
-    _: void,
+    rows_per_sg: ?RowsPerSg,
 ) op_contract.Error!op_contract.Need(NormGateQuantArg, NormGateQuantDims) {
     const yf = facts.get(.y) orelse return error.InvalidShape;
     const zf = facts.get(.z_buf) orelse return error.InvalidShape;
@@ -58,6 +60,8 @@ fn validateNormGateQuantDims(
 
     if (yf.shape[0] != 1 or yf.shape[2] != SUPPORTED_HV or yf.shape[3] != SUPPORTED_DV) return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(yf.shape[1]);
+    const rps: RowsPerSg = rows_per_sg orelse (if (m > RPS1_MAX_M) .rps4 else .rps1);
+    if (rps == .rps1 and m > RPS1_MAX_M) return error.InvalidShape;
     if (zf.ndim == 2) {
         if (zf.shape[0] != yf.shape[1] or zf.shape[1] != SUPPORTED_Z_STRIDE) return error.InvalidShape;
     } else if (zf.ndim == 3) {
@@ -69,7 +73,7 @@ fn validateNormGateQuantDims(
     if (xsf.shape[0] != SUPPORTED_HV / 2 or xsf.shape[1] != yf.shape[1]) return error.InvalidShape;
 
     return .{
-        .dims = .{ .m_rows = m },
+        .dims = .{ .m_rows = m, .rps = rps },
         .elems = .init(.{
             .y = try op_contract.checkedMulU64(m, @as(u64, SUPPORTED_HV) * SUPPORTED_DV),
             .z_buf = try op_contract.checkedMulU64(m, SUPPORTED_Z_STRIDE),
@@ -81,10 +85,11 @@ fn validateNormGateQuantDims(
 }
 
 /// Fail-closed contract for `gdn_norm_gate_quant_prefill_rps{1,4}_bf16`.
+/// Refuses explicit `.rps1` for `M > RPS1_MAX_M` (63); `M >= 64` requires `.rps4` or `null` (auto).
 /// Caller MUST issue `enc.memoryBarrierBuffers()` before calling `encodeNormGateQuantPrefill`
 /// whenever `y`, `z_buf`, or `norm_w` was written earlier in the same compute encoder, and again
 /// before any downstream kernel reads `xq` or `xs`.
-pub const NORM_GATE_QUANT_CONTRACT: op_contract.OpContract(NormGateQuantArg, common.Route, void, NormGateQuantDims) = .{
+pub const NORM_GATE_QUANT_CONTRACT: op_contract.OpContract(NormGateQuantArg, common.Route, ?RowsPerSg, NormGateQuantDims) = .{
     .args = .init(.{
         .y = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .z_buf = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(2, 3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -119,8 +124,8 @@ pub fn encodeNormGateQuantPrefill(
         .xq = spec.xq.facts(),
         .xs = spec.xs.facts(),
     });
-    const v = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &facts, {});
-    const rps: RowsPerSg = spec.rows_per_sg orelse (if (v.dims.m_rows >= 64) .rps4 else .rps1);
+    const v = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &facts, spec.rows_per_sg);
+    const rps: RowsPerSg = v.dims.rps;
     const bundle: qs.KernelBundle = switch (rps) {
         .rps1 => .{
             .fn_name_z = fusion_gen.gdn_norm_gate_quant_prefill_rps1_bf16_metal_fn,
@@ -176,10 +181,32 @@ test "gdn/norm_gate_quant: comptime ABI slots and fail-closed contract" {
         .xq = common.makeFakeFacts(&.{ 1279, 4096 }, .int8, 4),
         .xs = common.makeFakeFacts(&.{ 16, 1279 }, .float32, 5),
     });
-    const v = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &ok, {});
+    const v = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &ok, null);
     try std.testing.expectEqual(@as(u32, 1279), v.dims.m_rows);
+    try std.testing.expectEqual(RowsPerSg.rps4, v.dims.rps);
+
+    // Explicit rps1 refused for M >= 64 (gate-compared rps1 domain is 1..63).
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &ok, .rps1));
+
+    var m64 = ok;
+    m64.set(.y, common.makeFakeFacts(&.{ 1, 64, 32, 128 }, .bfloat16, 1));
+    m64.set(.z_buf, common.makeFakeFacts(&.{ 1, 64, 12288 }, .bfloat16, 2));
+    m64.set(.xq, common.makeFakeFacts(&.{ 64, 4096 }, .int8, 4));
+    m64.set(.xs, common.makeFakeFacts(&.{ 16, 64 }, .float32, 5));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &m64, .rps1));
+    const v64_auto = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &m64, null);
+    try std.testing.expectEqual(RowsPerSg.rps4, v64_auto.dims.rps);
+
+    // Explicit rps1 accepted at exact boundary M = 63.
+    var m63 = ok;
+    m63.set(.y, common.makeFakeFacts(&.{ 1, 63, 32, 128 }, .bfloat16, 1));
+    m63.set(.z_buf, common.makeFakeFacts(&.{ 1, 63, 12288 }, .bfloat16, 2));
+    m63.set(.xq, common.makeFakeFacts(&.{ 63, 4096 }, .int8, 4));
+    m63.set(.xs, common.makeFakeFacts(&.{ 16, 63 }, .float32, 5));
+    const v63 = try op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &m63, .rps1);
+    try std.testing.expectEqual(RowsPerSg.rps1, v63.dims.rps);
 
     var bad_z = ok;
     bad_z.set(.z_buf, common.makeFakeFacts(&.{ 1, 1279, 8192 }, .bfloat16, 2));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &bad_z, {}));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_QUANT_CONTRACT, .metal, &bad_z, null));
 }

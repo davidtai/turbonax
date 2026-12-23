@@ -266,6 +266,55 @@ fn verifyKitKernelDigest(
     if (!found) return error.KitKernelDigestMismatch;
 }
 
+/// Counts mutant kills strictly on output cells written by v1 (ignoring V1 sentinel) where the
+/// mutant wrote a distinct non-sentinel value (never counting unwritten V2 sentinel bytes as kills),
+/// while still verifying guard tails remain untouched.
+fn countNonSentinelMutantKills(
+    v1_out: GuardedTensor,
+    mut_out: GuardedTensor,
+    dtype: qs.DType,
+) !usize {
+    try std.testing.expectEqual(v1_out.elems, mut_out.elems);
+    var kills: usize = 0;
+    switch (dtype) {
+        .bfloat16 => {
+            const sa = v1_out.view.hostSlice(u16).?;
+            const sb = mut_out.view.hostSlice(u16).?;
+            for (sa, sb) |va, vb| {
+                if (va != SENTINEL_BF16_V1 and vb != SENTINEL_BF16_V2 and va != vb) {
+                    kills += 1;
+                }
+            }
+            for (v1_out.raw.hostSlice(u16).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V1, v);
+            for (mut_out.raw.hostSlice(u16).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
+        },
+        .int8 => {
+            const sa = v1_out.view.hostSlice(i8).?;
+            const sb = mut_out.view.hostSlice(i8).?;
+            for (sa, sb) |va, vb| {
+                if (va != SENTINEL_I8_V1 and vb != SENTINEL_I8_V2 and va != vb) {
+                    kills += 1;
+                }
+            }
+            for (v1_out.raw.hostSlice(i8).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V1, v);
+            for (mut_out.raw.hostSlice(i8).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V2, v);
+        },
+        .float32 => {
+            const sa = v1_out.view.hostSlice(u32).?;
+            const sb = mut_out.view.hostSlice(u32).?;
+            for (sa, sb) |va, vb| {
+                if (va != SENTINEL_F32_V1 and vb != SENTINEL_F32_V2 and va != vb) {
+                    kills += 1;
+                }
+            }
+            for (v1_out.raw.hostSlice(u32).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V1, v);
+            for (mut_out.raw.hostSlice(u32).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V2, v);
+        },
+        else => return error.UnsupportedDType,
+    }
+    return kills;
+}
+
 /// Compiles a real perturbed v2 Metal 4.0 kernel source (replacing `needle` with `replacement`)
 /// into a distinct PSO entry via full-source hashing (`PipelineCache.getOrCompile`). Fails closed
 /// if `needle` is absent in `msl_source`.
@@ -353,7 +402,8 @@ pub fn runGdnHostContractTests() !void {
                         .xq = gdn.common.makeFakeFacts(&.{ m, sp.hv * 128 }, .int8, 4),
                         .xs = gdn.common.makeFakeFacts(&.{ sp.hv / 2, m }, .float32, 5),
                     });
-                    const v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &facts, {});
+                    const rps_arg: ?gdn.norm_gate_quant.RowsPerSg = if (sp.rows_per_sg == 4) .rps4 else .rps1;
+                    const v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &facts, rps_arg);
                     try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims.m_rows);
                 }
             },
@@ -744,7 +794,19 @@ fn verifyDecodeReplayCase(
     for (state_out.raw.hostSlice(u16).?[state_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
 
     if (run_mutant) {
-        // Real compiled GPU v2 kernel mutant: perturb st0 store by +1.0f and assert 0-ULP compare kills it.
+        // Positive control: run the UNMUTATED v2 PSO through the exact same mutant dispatcher and require 0 mismatches.
+        const ctrl_pso = try ctx.pipelines.getOrCompile(
+            ctx.dev,
+            fusion_gen.gdn_decode_replay_bf16_metal_msl,
+            fusion_gen.gdn_decode_replay_bf16_metal_fn,
+            fusion_gen.gdn_decode_replay_bf16_metal_math_mode,
+        );
+        @memset(state_out.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+        try dispatchMutatedDecodeReplay(ctx, ctrl_pso, v2_spec);
+        const ctrl_mis = try assertGuardedEqualAndUntouched(state_out_v1, state_out, .bfloat16, "decode_replay.control");
+        try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
+
+        // Real compiled GPU v2 kernel mutant: perturb st0 store by +1.0f and count kills strictly on non-sentinel cells.
         const mut_pso = try compileMutatedV2Pso(
             allocator,
             ctx,
@@ -756,8 +818,8 @@ fn verifyDecodeReplayCase(
         );
         @memset(state_out.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
         try dispatchMutatedDecodeReplay(ctx, mut_pso, v2_spec);
-        const mut_mis = try assertGuardedEqualAndUntouched(state_out_v1, state_out, .bfloat16, "decode_replay.mutant");
-        try std.testing.expect(mut_mis > 0);
+        const mut_kills = try countNonSentinelMutantKills(state_out_v1, state_out, .bfloat16);
+        try std.testing.expect(mut_kills > 0);
     }
 
     if (run_timing and shape_count > 0) {
@@ -1090,7 +1152,26 @@ fn verifyRotAndAbRow(
 
         if (!mut_done) {
             mut_done = true;
-            // Real compiled GPU v2 kernel mutant: perturb v0 store by +1.0f and assert 0-ULP compare kills it.
+            const rot_spec: gdn.rot_and_ab.RotAndAbSpec = .{
+                .x = x,
+                .w_ab = w_ab,
+                .x_rot = xr2.view,
+                .a_out = a2.view,
+                .b_out = b2.view,
+            };
+            // Positive control: run UNMUTATED v2 PSO through the exact same mutant dispatcher -> 0 mismatches.
+            const ctrl_pso = try ctx.pipelines.getOrCompile(
+                ctx.dev,
+                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_msl,
+                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
+                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_math_mode,
+            );
+            @memset(xr2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+            try dispatchMutatedRotAndAb(ctx, ctrl_pso, rot_spec);
+            const ctrl_mis = try assertGuardedEqualAndUntouched(xr1, xr2, .bfloat16, "rot_and_ab.control");
+            try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
+
+            // Real compiled GPU v2 kernel mutant: perturb v0 store by +1.0f and count kills strictly on non-sentinel cells.
             const mut_pso = try compileMutatedV2Pso(
                 allocator,
                 ctx,
@@ -1101,15 +1182,9 @@ fn verifyRotAndAbRow(
                 "bfloat(v0 + 1.0f), bfloat(v1), bfloat(v2), bfloat(v3)",
             );
             @memset(xr2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRotAndAb(ctx, mut_pso, .{
-                .x = x,
-                .w_ab = w_ab,
-                .x_rot = xr2.view,
-                .a_out = a2.view,
-                .b_out = b2.view,
-            });
-            const mut_mis = try assertGuardedEqualAndUntouched(xr1, xr2, .bfloat16, "rot_and_ab.mutant");
-            try std.testing.expect(mut_mis > 0);
+            try dispatchMutatedRotAndAb(ctx, mut_pso, rot_spec);
+            const mut_kills = try countNonSentinelMutantKills(xr1, xr2, .bfloat16);
+            try std.testing.expect(mut_kills > 0);
         }
 
         if (run_timing) {
@@ -1405,7 +1480,7 @@ fn verifyNormGateQuantRow(
                 try std.testing.expect(@abs(got_q - want_q) <= 1.0);
             }
 
-            // Real compiled GPU v2 kernel mutant: perturb v0 quant by +1.0f and assert 0-ULP compare kills it.
+            // Positive control + real compiled GPU v2 kernel mutant through one shared dispatch path.
             const mut_fn = if (sp.rows_per_sg == 4)
                 fusion_gen.gdn_norm_gate_quant_prefill_rps4_bf16_metal_fn
             else
@@ -1418,6 +1493,7 @@ fn verifyNormGateQuantRow(
                 fusion_gen.gdn_norm_gate_quant_prefill_rps4_bf16_metal_math_mode
             else
                 fusion_gen.gdn_norm_gate_quant_prefill_rps1_bf16_metal_math_mode;
+            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
             const mut_pso = try compileMutatedV2Pso(
                 allocator,
                 ctx,
@@ -1427,7 +1503,6 @@ fn verifyNormGateQuantRow(
                 "metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)",
                 "metal::fast::clamp(metal::fast::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
             );
-            @memset(xq2.raw.hostSlice(i8).?, SENTINEL_I8_V2);
             const m_facts: qs.op_contract.Facts(gdn.norm_gate_quant.NormGateQuantArg) = .init(.{
                 .y = y.facts(),
                 .z_buf = z_buf.facts(),
@@ -1435,23 +1510,45 @@ fn verifyNormGateQuantRow(
                 .xq = xq2.view.facts(),
                 .xs = xs2.view.facts(),
             });
-            const m_v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &m_facts, {});
+            const m_rps: ?gdn.norm_gate_quant.RowsPerSg = if (sp.rows_per_sg == 4) .rps4 else .rps1;
+            const m_v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &m_facts, m_rps);
             const m_root = gdn.graphs.graph_gdn_norm_gate_quant_prefill_rps4_bf16.single;
             const m_p: gdn.graphs.NormGateQuantParams = .{ .m_rows = m_v.dims.m_rows };
-            var cb_m = try ctx.beginCommandBuffer(false);
-            var enc_m = try cb_m.beginCompute();
-            try enc_m.bindPipeline(m_v.ticket(), mut_pso);
-            try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(m_root, "y"));
-            try enc_m.setTensorReadOnly(z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
-            try enc_m.setTensorReadOnly(norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
-            try enc_m.setTensor(xq2.view, comptime gdn.common.bufSlot(m_root, "xq"));
-            try enc_m.setTensor(xs2.view, comptime gdn.common.bufSlot(m_root, "xs"));
-            try enc_m.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-            try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-            enc_m.end();
-            _ = try cb_m.commitAndWait();
-            const mut_mis = try assertGuardedEqualAndUntouched(xq1, xq2, .int8, "ngq.mutant");
-            try std.testing.expect(mut_mis > 0);
+            // 1. Positive control (unmutated PSO -> 0 mismatches).
+            @memset(xq2.raw.hostSlice(i8).?, SENTINEL_I8_V2);
+            {
+                var cb_c = try ctx.beginCommandBuffer(false);
+                var enc_c = try cb_c.beginCompute();
+                try enc_c.bindPipeline(m_v.ticket(), ctrl_pso);
+                try enc_c.setTensorReadOnly(y, comptime gdn.common.bufSlot(m_root, "y"));
+                try enc_c.setTensorReadOnly(z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
+                try enc_c.setTensorReadOnly(norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
+                try enc_c.setTensor(xq2.view, comptime gdn.common.bufSlot(m_root, "xq"));
+                try enc_c.setTensor(xs2.view, comptime gdn.common.bufSlot(m_root, "xs"));
+                try enc_c.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                try enc_c.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
+                enc_c.end();
+                _ = try cb_c.commitAndWait();
+                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(xq1, xq2, .int8, "ngq.control"));
+            }
+            // 2. Mutated PSO -> non-sentinel kills > 0.
+            @memset(xq2.raw.hostSlice(i8).?, SENTINEL_I8_V2);
+            {
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                try enc_m.bindPipeline(m_v.ticket(), mut_pso);
+                try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(m_root, "y"));
+                try enc_m.setTensorReadOnly(z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
+                try enc_m.setTensorReadOnly(norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
+                try enc_m.setTensor(xq2.view, comptime gdn.common.bufSlot(m_root, "xq"));
+                try enc_m.setTensor(xs2.view, comptime gdn.common.bufSlot(m_root, "xs"));
+                try enc_m.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                const mut_kills = try countNonSentinelMutantKills(xq1, xq2, .int8);
+                try std.testing.expect(mut_kills > 0);
+            }
         }
 
         if (run_timing) {
@@ -1725,12 +1822,16 @@ fn verifyWyPrepRow(
                 }
             }
         }
-        // Inject extreme a_in rows so BOTH softplus clamps (apd > 20.0f and apd < -20.0f) execute on GPU.
+        // Inject extreme a_in rows so BOTH softplus clamps (apd < -20.0f and apd > +20.0f) are live and observable:
+        //   - row 0 (all heads): a_in = -30.0 -> g_cum[0] directly exposes the lower clamp (0.0 vs exp(-30))
+        //   - row 1 (odd heads): a_in = +100.0 -> without the upper clamp, fast::exp(+101) overflows to +inf
         const ab_s = ab_buf.hostSlice(u16).?;
         if (s_len >= 4) {
             for (0..hv) |h| {
-                ab_s[0 * sp.a_stride + sp.a_off + h] = f32ToBf16Bits(30.0); // apd > +20 clamp
-                ab_s[1 * sp.a_stride + sp.a_off + h] = f32ToBf16Bits(-30.0); // apd < -20 clamp
+                ab_s[0 * sp.a_stride + sp.a_off + h] = f32ToBf16Bits(-30.0);
+                if ((h & 1) == 1) {
+                    ab_s[1 * sp.a_stride + sp.a_off + h] = f32ToBf16Bits(100.0);
+                }
             }
         }
         q_scale_1d.hostSlice(u16).?[0] = f32ToBf16Bits(0.08838835);
@@ -1818,6 +1919,7 @@ fn verifyWyPrepRow(
                 fusion_gen.gdn_wy_prep_v6_f32_alog_metal_math_mode
             else
                 fusion_gen.gdn_wy_prep_v6_f32_alog_init_metal_math_mode;
+            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
             const mut_pso = try compileMutatedV2Pso(
                 allocator,
                 ctx,
@@ -1827,8 +1929,6 @@ fn verifyWyPrepRow(
                 "smem.wy.meta[0].beta_s[row] * metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])",
                 "metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])",
             );
-            @memset(w2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            @memset(uo2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
             const m_facts: qs.op_contract.Facts(gdn.wy_prep.WyPrepArg) = .init(.{
                 .qkv = v2_spec.qkv.facts(),
                 .conv_state = if (v2_spec.conv_state) |cs| cs.facts() else null,
@@ -1849,53 +1949,87 @@ fn verifyWyPrepRow(
             });
             const m_v = try qs.op_contract.validate(&gdn.wy_prep.WY_PREP_CONTRACT, .metal, &m_facts, {});
             const m_p: gdn.graphs.WyPrepParams = .{ .seq_len = m_v.dims.seq_len };
-            var cb_m = try ctx.beginCommandBuffer(false);
-            var enc_m = try cb_m.beginCompute();
-            try enc_m.bindPipeline(m_v.ticket(), mut_pso);
-            if (sp.has_conv_init) {
-                const m_root = gdn.graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
-                try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
-                try enc_m.setTensorReadOnly(v2_spec.conv_state.?, comptime gdn.common.bufSlot(m_root, "conv_state"));
-                try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
-                try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
-                try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
-                try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
-                try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
-                try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
-                try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
-                try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
-                try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
-                try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
-                try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-            } else {
-                const m_root = gdn.graphs.graph_gdn_wy_prep_v6_bf16.single;
-                try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
-                try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
-                try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
-                try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
-                try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
-                try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
-                try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
-                try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
-                try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
-                try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
-                try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
-                try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+            // Run positive control (idx 0: unmutated PSO -> 0 mismatches) then mutant (idx 1: !ok-only kills).
+            for ([_]qs.Pipeline{ ctrl_pso, mut_pso }, 0..) |run_pso, pass_idx| {
+                @memset(w2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+                @memset(uo2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                try enc_m.bindPipeline(m_v.ticket(), run_pso);
+                if (sp.has_conv_init) {
+                    const m_root = gdn.graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
+                    try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
+                    try enc_m.setTensorReadOnly(v2_spec.conv_state.?, comptime gdn.common.bufSlot(m_root, "conv_state"));
+                    try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
+                    try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
+                    try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
+                    try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
+                    try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
+                    try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
+                    try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
+                    try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                    try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                    try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                    try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                    try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
+                    try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
+                    try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
+                    try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                } else {
+                    const m_root = gdn.graphs.graph_gdn_wy_prep_v6_bf16.single;
+                    try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
+                    try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
+                    try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
+                    try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
+                    try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
+                    try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
+                    try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
+                    try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
+                    try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                    try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                    try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                    try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                    try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
+                    try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
+                    try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
+                    try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                }
+                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                if (pass_idx == 0) {
+                    const ctrl_mis = (try assertGuardedEqualAndUntouched(w1, w2, .bfloat16, "wy_prep.control.w")) +
+                        (try assertGuardedEqualAndUntouched(uo1, uo2, .bfloat16, "wy_prep.control.u"));
+                    try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
+                } else {
+                    const mut_kills = (try countNonSentinelMutantKills(w1, w2, .bfloat16)) +
+                        (try countNonSentinelMutantKills(uo1, uo2, .bfloat16));
+                    try std.testing.expect(mut_kills > 0);
+                    // Prove mutant is strictly !ok-specific: even (ok == true) heads must still match v1 bit-for-bit!
+                    const w1_s = w1.view.hostSlice(u16).?;
+                    const w2_s = w2.view.hostSlice(u16).?;
+                    const u1_s = uo1.view.hostSlice(u16).?;
+                    const u2_s = uo2.view.hostSlice(u16).?;
+                    const head_elems: usize = nc * 64 * 128;
+                    var odd_kills: usize = 0;
+                    for (0..hv) |h| {
+                        const off = h * head_elems;
+                        for (0..head_elems) |k| {
+                            if ((h & 1) == 0) {
+                                try std.testing.expectEqual(w1_s[off + k], w2_s[off + k]);
+                                try std.testing.expectEqual(u1_s[off + k], u2_s[off + k]);
+                            } else {
+                                if ((w1_s[off + k] != w2_s[off + k] and w2_s[off + k] != SENTINEL_BF16_V2) or
+                                    (u1_s[off + k] != u2_s[off + k] and u2_s[off + k] != SENTINEL_BF16_V2))
+                                {
+                                    odd_kills += 1;
+                                }
+                            }
+                        }
+                    }
+                    try std.testing.expect(odd_kills > 0);
+                }
             }
-            try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-            enc_m.end();
-            _ = try cb_m.commitAndWait();
-            const mut_mis = (try assertGuardedEqualAndUntouched(w1, w2, .bfloat16, "wy_prep.not_ok_mutant.w")) +
-                (try assertGuardedEqualAndUntouched(uo1, uo2, .bfloat16, "wy_prep.not_ok_mutant.u"));
-            try std.testing.expect(mut_mis > 0);
         }
 
         if (run_timing) {
@@ -2159,6 +2293,7 @@ fn verifyWyStateOutRow(
                 fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_metal_math_mode
             else
                 fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_init_metal_math_mode;
+            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
             const mut_pso = try compileMutatedV2Pso(
                 allocator,
                 ctx,
@@ -2168,7 +2303,6 @@ fn verifyWyStateOutRow(
                 "d_y[i] = bfloat(c_av_ref[i]);",
                 "d_y[i] = bfloat(c_av_ref[i] + 1.0f);",
             );
-            @memset(y2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
             const m_facts: qs.op_contract.Facts(gdn.wy_state_out.WyStateOutArg) = .init(.{
                 .q = v2_spec.q.facts(),
                 .k = v2_spec.k.facts(),
@@ -2182,38 +2316,54 @@ fn verifyWyStateOutRow(
             });
             const m_v = try qs.op_contract.validate(&gdn.wy_state_out.WY_STATE_OUT_CONTRACT, .metal, &m_facts, {});
             const m_p: gdn.graphs.WyStateOutParams = .{ .n_chunks = m_v.dims.n_chunks, .seq_len = m_v.dims.seq_len };
-            var cb_m = try ctx.beginCommandBuffer(false);
-            var enc_m = try cb_m.beginCompute();
-            try enc_m.bindPipeline(m_v.ticket(), mut_pso);
-            if (sp.has_ssm_init) {
-                const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
-                try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
-                try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
-                try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                try enc_m.setTensorReadOnly(v2_spec.state_in.?, comptime gdn.common.bufSlot(m_root, "state_in"));
-                try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
-                try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
-                try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-            } else {
-                const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
-                try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
-                try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
-                try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
-                try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
-                try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+            // Positive control (idx 0: unmutated PSO -> 0 mismatches) then mutant (idx 1: y kills > 0, state_out == v1).
+            for ([_]qs.Pipeline{ ctrl_pso, mut_pso }, 0..) |run_pso, pass_idx| {
+                @memset(y2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+                if (st_dt == .float32) {
+                    @memset(st2.raw.hostSlice(u32).?, SENTINEL_F32_V2);
+                } else {
+                    @memset(st2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
+                }
+                var cb_m = try ctx.beginCommandBuffer(false);
+                var enc_m = try cb_m.beginCompute();
+                try enc_m.bindPipeline(m_v.ticket(), run_pso);
+                if (sp.has_ssm_init) {
+                    const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
+                    try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
+                    try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
+                    try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                    try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                    try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                    try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                    try enc_m.setTensorReadOnly(v2_spec.state_in.?, comptime gdn.common.bufSlot(m_root, "state_in"));
+                    try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
+                    try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
+                    try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                } else {
+                    const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
+                    try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
+                    try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
+                    try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                    try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                    try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                    try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                    try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
+                    try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
+                    try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                }
+                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+                if (pass_idx == 0) {
+                    const ctrl_mis = (try assertGuardedEqualAndUntouched(y1, y2, .bfloat16, "wy_state_out.control.y")) +
+                        (try assertGuardedEqualAndUntouched(st1, st2, st_dt, "wy_state_out.control.state_out"));
+                    try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(st1, st2, st_dt, "wy_state_out.mutant.state_out"));
+                    const mut_kills = try countNonSentinelMutantKills(y1, y2, .bfloat16);
+                    try std.testing.expect(mut_kills > 0);
+                }
             }
-            try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-            enc_m.end();
-            _ = try cb_m.commitAndWait();
-            const mut_mis = try assertGuardedEqualAndUntouched(y1, y2, .bfloat16, "wy_state_out.mutant");
-            try std.testing.expect(mut_mis > 0);
         }
 
         if (run_timing) {
