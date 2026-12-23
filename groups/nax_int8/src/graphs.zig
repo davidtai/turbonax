@@ -14,8 +14,29 @@ const params = fusion.params;
 pub const MAX_COMPILED_BM: u32 = 12;
 /// Single-owner served width for `Fwht256RowCore` (`hint8_moe_swiglu_rot{,_dep}`).
 pub const SUPPORTED_INTER: u32 = 512;
-/// Single-owner served width for `MoeSumTopkCore` (`hint8_moe_sum_topk_shared*v4`).
+/// Single-owner served width for `MoeSumTopkCore` and `MoeRotRouterGateCore`.
 pub const SUPPORTED_K_OUT: u32 = 2048;
+/// Single-owner served expert count for `MoeGroupSmallMCore` and `MoeRotRouterGateCore`.
+pub const SUPPORTED_EXPERTS: u32 = 256;
+/// Single-owner served small-M route pair capacity for `MoeGroupSmallMCore`.
+pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = 1024;
+/// Single-owner served small-M batch cap for `MoeRotRouterGateCore`.
+pub const ROUTER_MAX_M: u32 = 16;
+
+comptime {
+    if (SUPPORTED_INTER == 0 or (SUPPORTED_INTER % 256) != 0 or SUPPORTED_INTER > 16384)
+        @compileError("SUPPORTED_INTER must be a positive multiple of 256 <= 16384");
+    if (SUPPORTED_EXPERTS != 256)
+        @compileError("MoeGroupSmallMCore requires SUPPORTED_EXPERTS == 256 == TG threads");
+    if (SUPPORTED_K_OUT == 0 or (SUPPORTED_K_OUT % 256) != 0 or SUPPORTED_K_OUT > 4096)
+        @compileError("MoeRotRouterGateCore requires SUPPORTED_K_OUT % 256 == 0 and <= 4096");
+    if ((SUPPORTED_EXPERTS % 8) != 0)
+        @compileError("MoeRotRouterGateCore requires SUPPORTED_EXPERTS % 8 == 0");
+    if (((SUPPORTED_K_OUT / 32) % 4) != 0)
+        @compileError("MoeRotRouterGateCore requires K_CHUNK = SUPPORTED_K_OUT / 32 to be a multiple of 4");
+    if (ROUTE_SMALL_M_MAX_PAIRS == 0 or ROUTE_SMALL_M_MAX_PAIRS > 4096)
+        @compileError("ROUTE_SMALL_M_MAX_PAIRS must be in 1..4096");
+}
 
 pub const GemvTileSpec = struct {
     bm: u32,
@@ -161,6 +182,33 @@ fn refSharedSigmoidGateHook(ctx: *tree.CpuRefContext) anyerror!void {
 fn refBf16Vec8Store(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("bf16_vec8_store");
 }
+fn refFwht256TransformHook(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("fwht256_transform_hook");
+}
+fn refRotRouterGateCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("moe_rot_router_gate_core");
+}
+fn refRotRouterGateInputLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("rot_router_gate_input_loader");
+}
+fn refRouterGateLogitsStoreHook(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("router_gate_logits_store_hook");
+}
+fn refXRotBf16Vec8Store(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("xrot_bf16_vec8_store");
+}
+fn refGroupSmallMCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("moe_group_small_m_core");
+}
+fn refRouteIndsU32Loader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("route_inds_u32_loader");
+}
+fn refDescCountSortPolicyHook(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("desc_count_sort_policy_hook");
+}
+fn refRouteGroupedStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("route_grouped_store");
+}
 
 const TILES_FWHT256 = [_]c.TileShape{
     .{ .m = 1, .n = 256, .k = 256 },
@@ -168,6 +216,14 @@ const TILES_FWHT256 = [_]c.TileShape{
 
 const TILES_SUM_TOPK = [_]c.TileShape{
     .{ .m = 1, .n = SUPPORTED_K_OUT, .k = 8 },
+};
+
+const TILES_ROT_ROUTER_GATE = [_]c.TileShape{
+    .{ .m = 1, .n = SUPPORTED_EXPERTS, .k = SUPPORTED_K_OUT },
+};
+
+const TILES_GROUP_SMALL_M = [_]c.TileShape{
+    .{ .m = 1, .n = SUPPORTED_EXPERTS, .k = ROUTE_SMALL_M_MAX_PAIRS },
 };
 
 pub const node_swiglu_bf16_pair_loader: tree.KernelNode = tree.KernelNode.init(
@@ -494,6 +550,325 @@ pub const graph_nax_int8_moe_sum_topk_shared_v4_bf16 =
 pub const graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16 =
     makeSumTopkGraph("nax_int8_moe_sum_topk_shared_inv_v4_bf16", &node_inv_pair_topk8_bf16_loader);
 
+// ── PR #3c: MoeRotRouterGateCore (4-stage KGDAG reusing Fwht256TransformHook) ──
+
+pub const node_fwht256_transform_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_fwht256_transform_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "Fwht256TransformHook",
+        .cpp_header = "nax_int8/fwht256_row_core.qkh.hpp",
+    },
+    refFwht256TransformHook,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_rot_router_gate_input_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_rot_router_gate_input_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w_r", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_sg", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RotRouterGateInputLoader",
+        .cpp_header = "nax_int8/moe_rot_router_gate_core.qkh.hpp",
+    },
+    refRotRouterGateInputLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_fwht256_transform_hook,
+);
+
+pub const node_router_gate_logits_store_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_router_gate_logits_store_hook",
+    .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "r_logits", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "sg_logit", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "RouterGateLogitsStoreHook",
+        .cpp_header = "nax_int8/moe_rot_router_gate_core.qkh.hpp",
+    },
+    refRouterGateLogitsStoreHook,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_xrot_bf16_vec8_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_xrot_bf16_vec8_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_ROUTER_GATE,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "XRotBf16Vec8Store",
+        .cpp_header = "nax_int8/moe_rot_router_gate_core.qkh.hpp",
+    },
+    refXRotBf16Vec8Store,
+    METAL_ONLY_BACKEND,
+    &node_router_gate_logits_store_hook,
+    null,
+);
+
+const MAP_SLOTS_ROT_ROUTER_GATE: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROT_ROUTER_GATE,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_BF16, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_ROT_ROUTER_GATE,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_BF16 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_rot_router_gate_k2048_e256_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROT_ROUTER_GATE,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_K_OUT,
+                .cpp_symbol = "MoeRotRouterGateCore",
+                .cpp_header = "nax_int8/moe_rot_router_gate_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            SUPPORTED_K_OUT * 2 + 1024,
+            refRotRouterGateCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_rot_router_gate_input_loader,
+                .store = &node_xrot_bf16_vec8_store,
+            },
+            MAP_SLOTS_ROT_ROUTER_GATE,
+        ),
+    },
+};
+
+// ── PR #3c: MoeGroupSmallMCore (3-stage KGDAG with swappable sort policy) ───
+
+pub const node_desc_count_sort_policy_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_desc_count_sort_policy_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_GROUP_SMALL_M,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_SMALL_M_MAX_PAIRS,
+        .cpp_symbol = "DescCountSortPolicyHook",
+        .cpp_header = "nax_int8/moe_group_small_m_core.qkh.hpp",
+    },
+    refDescCountSortPolicyHook,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_route_inds_u32_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_inds_u32_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_GROUP_SMALL_M,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_SMALL_M_MAX_PAIRS,
+        .cpp_symbol = "RouteIndsU32Loader",
+        .cpp_header = "nax_int8/moe_group_small_m_core.qkh.hpp",
+    },
+    refRouteIndsU32Loader,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_desc_count_sort_policy_hook,
+);
+
+pub const node_route_grouped_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_route_grouped_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_GROUP_SMALL_M,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "active_exp", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "exp_off", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "num_active", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "sorted_pair", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = ROUTE_SMALL_M_MAX_PAIRS,
+        .cpp_symbol = "RouteGroupedStore",
+        .cpp_header = "nax_int8/moe_group_small_m_core.qkh.hpp",
+    },
+    refRouteGroupedStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const MAP_SLOTS_GROUP_SMALL_M: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_GROUP_SMALL_M,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_GROUP_SMALL_M,
+        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+pub const graph_nax_int8_moe_group_small_m_desc_e256: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_group_small_m_desc_e256",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_GROUP_SMALL_M,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_pairs", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_SMALL_M_MAX_PAIRS,
+                .cpp_symbol = "MoeGroupSmallMCore",
+                .cpp_header = "nax_int8/moe_group_small_m_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            (SUPPORTED_EXPERTS * 3 + 16 + ROUTE_SMALL_M_MAX_PAIRS) * 4,
+            refGroupSmallMCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_route_inds_u32_loader,
+                .store = &node_route_grouped_store,
+            },
+            MAP_SLOTS_GROUP_SMALL_M,
+        ),
+    },
+};
+
 pub const node_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_bf16_act_loader",
     .{
@@ -713,8 +1088,8 @@ fn makeGemvGraph(comptime id: []const u8, comptime bm: u32) tree.Graph {
     };
 }
 
-pub const GRAPHS: [MAX_COMPILED_BM + 3]GraphEntry = blk: {
-    var entries: [MAX_COMPILED_BM + 3]GraphEntry = undefined;
+pub const GRAPHS: [MAX_COMPILED_BM + 5]GraphEntry = blk: {
+    var entries: [MAX_COMPILED_BM + 5]GraphEntry = undefined;
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
@@ -739,6 +1114,16 @@ pub const GRAPHS: [MAX_COMPILED_BM + 3]GraphEntry = blk: {
         .gemv_tile = null,
         .math_mode = "mlx_safe",
     };
+    entries[MAX_COMPILED_BM + 3] = .{
+        .graph = graph_nax_int8_moe_group_small_m_desc_e256,
+        .gemv_tile = null,
+        .math_mode = "mlx_safe",
+    };
+    entries[MAX_COMPILED_BM + 4] = .{
+        .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16,
+        .gemv_tile = null,
+        .math_mode = "mlx_safe",
+    };
     break :blk entries;
 };
 
@@ -756,6 +1141,14 @@ pub const SwigluRotParams = extern struct {
 
 pub const SumTopkParams = extern struct {
     m_tokens: u32,
+};
+
+pub const MoeGroupSmallMParams = extern struct {
+    total_pairs: u32,
+};
+
+pub const MoeRotRouterGateParams = extern struct {
+    m_rows: u32,
 };
 
 comptime {

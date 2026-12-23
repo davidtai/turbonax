@@ -45,12 +45,15 @@ SUM_TOPK_SHARED_BASES = (
     "hint8_moe_sum_topk_shared_inv_v4",
     "hint8_moe_sum_topk_shared_inv_dep_v4",
 )
+GROUP_SMALL_M_BASE = "hint8_moe_group_small_m_desc"
+ROT_ROUTER_GATE_BASE = "hint8_moe_rot_router_gate"
 GDN_WY_PREP_V6_PIPE_RE = re.compile(
     r"^qs_ck_tnx_gdn_wy_prep_prework_fused_v6_"
     r"(bfloat16_t|float)_"
     r"(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)_"
     r"([a-z0-9_]+)$"
 )
+C1_PAIRS_RE = re.compile(r"c1:4=\[(\d+)\]")
 C1_16_SHAPE_RE = re.compile(r"c1:16=\[(\d+),(\d+),(\d+),(\d+)\]")
 C1_12_SHAPE_RE = re.compile(r"c1:12=\[(\d+),(\d+),(\d+)\]")
 C6_16_SHAPE_RE = re.compile(r"c6:16=\[(\d+),(\d+),(\d+),(\d+)\]")
@@ -141,6 +144,23 @@ class SumTopkSpec:
 
 
 @dataclass(frozen=True)
+class GroupSmallMSpec:
+    e_cnt: int
+    sort_desc: bool
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
+class RotRouterGateSpec:
+    k_dim: int
+    e_cnt: int
+    xt: str
+    v1_source: str
+    v1_defines: str
+
+
+@dataclass(frozen=True)
 class GdnDecodeReplaySpec:
     st_t: str
     hk: int
@@ -224,6 +244,8 @@ class DispatchRow:
     gemv: GemvSpec | None
     swiglu_rot: SwigluRotSpec | None
     sum_topk: SumTopkSpec | None
+    group_small_m: GroupSmallMSpec | None
+    rot_router_gate: RotRouterGateSpec | None
     gdn_decode_replay: GdnDecodeReplaySpec | None
     gdn_rot_and_ab: GdnRotAndAbSpec | None
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None
@@ -494,6 +516,29 @@ def derive_sum_topk_spec(base: str, tmpl: dict[str, str]) -> SumTopkSpec:
     )
 
 
+def derive_group_small_m_spec(base: str, tmpl: dict[str, str]) -> GroupSmallMSpec:
+    if base != GROUP_SMALL_M_BASE:
+        raise ValueError(f"Unknown group_small_m base_name: {base}")
+    return GroupSmallMSpec(
+        e_cnt=int(tmpl["E"]),
+        sort_desc=True,
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines="#define FUSED_MOE_MODE 11\n#define SORT_DESC 1\n#include <metal_atomic>\n",
+    )
+
+
+def derive_rot_router_gate_spec(base: str, tmpl: dict[str, str]) -> RotRouterGateSpec:
+    if base != ROT_ROUTER_GATE_BASE:
+        raise ValueError(f"Unknown rot_router_gate base_name: {base}")
+    return RotRouterGateSpec(
+        k_dim=int(tmpl["K"]),
+        e_cnt=int(tmpl["E"]),
+        xt=tmpl["XT"],
+        v1_source="src/w8a8/hint8_moe_fused.metal",
+        v1_defines="#define FUSED_MOE_MODE 17\n",
+    )
+
+
 def derive_gdn_decode_replay_spec(tmpl: dict[str, str]) -> GdnDecodeReplaySpec:
     return GdnDecodeReplaySpec(
         st_t=tmpl["StT"],
@@ -591,6 +636,9 @@ class V2SupportedSizes:
     max_compiled_bm: int
     supported_inter: int
     supported_k_out: int
+    supported_experts: int
+    route_small_m_max_pairs: int
+    router_max_m: int
     gdn_hk: int
     gdn_hv: int
     gdn_dk: int
@@ -634,6 +682,9 @@ def read_v2_supported_sizes(
         max_compiled_bm=extract(src, graphs_zig_path, "MAX_COMPILED_BM"),
         supported_inter=extract(src, graphs_zig_path, "SUPPORTED_INTER"),
         supported_k_out=extract(src, graphs_zig_path, "SUPPORTED_K_OUT"),
+        supported_experts=extract(src, graphs_zig_path, "SUPPORTED_EXPERTS"),
+        route_small_m_max_pairs=extract(src, graphs_zig_path, "ROUTE_SMALL_M_MAX_PAIRS"),
+        router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
         gdn_hk=gdn_hk,
         gdn_hv=gdn_hv,
         gdn_dk=gdn_dk,
@@ -657,6 +708,8 @@ def map_v2_graph(
     gemv: GemvSpec | None,
     swiglu_rot: SwigluRotSpec | None = None,
     sum_topk: SumTopkSpec | None = None,
+    group_small_m: GroupSmallMSpec | None = None,
+    rot_router_gate: RotRouterGateSpec | None = None,
     gdn_decode_replay: GdnDecodeReplaySpec | None = None,
     gdn_rot_and_ab: GdnRotAndAbSpec | None = None,
     gdn_norm_gate_quant: GdnNormGateQuantSpec | None = None,
@@ -761,6 +814,18 @@ def map_v2_graph(
             if sum_topk.use_inv_pair:
                 return "nax_int8_moe_sum_topk_shared_inv_v4_bf16"
             return "nax_int8_moe_sum_topk_shared_v4_bf16"
+        return None
+    if group_small_m is not None:
+        if group_small_m.e_cnt == sizes.supported_experts and group_small_m.sort_desc:
+            return f"nax_int8_moe_group_small_m_desc_e{sizes.supported_experts}"
+        return None
+    if rot_router_gate is not None:
+        if (
+            rot_router_gate.k_dim == sizes.supported_k_out
+            and rot_router_gate.e_cnt == sizes.supported_experts
+            and rot_router_gate.xt == "bfloat16"
+        ):
+            return f"nax_int8_moe_rot_router_gate_k{sizes.supported_k_out}_e{sizes.supported_experts}_bf16"
         return None
     if gemv is None:
         return None
@@ -893,6 +958,8 @@ def parse_recording_texts(
         is_gemv = base.startswith("tnx_hint8_gemv_")
         is_swrot = base in SWIGLU_ROT_BASES
         is_sum_topk = base in SUM_TOPK_SHARED_BASES
+        is_group_sm = base == GROUP_SMALL_M_BASE
+        is_rot_rg = base == ROT_ROUTER_GATE_BASE
         is_gdn_replay = base == "msv_gdn_decode_replay"
         is_gdn_rot_ab = base == "tnx_gdn_rot_and_ab"
         is_gdn_ngq = base == "tnx_gdn_norm_gate_quant_prefill"
@@ -905,6 +972,10 @@ def parse_recording_texts(
             if is_swrot
             else "moe_sum_topk_shared"
             if is_sum_topk
+            else "moe_group_small_m_desc"
+            if is_group_sm
+            else "moe_rot_router_gate"
+            if is_rot_rg
             else "gdn_decode_replay"
             if is_gdn_replay
             else "gdn_rot_and_ab"
@@ -920,6 +991,8 @@ def parse_recording_texts(
         gemv = derive_gemv_spec(base, tmpl) if is_gemv else None
         swrot = derive_swiglu_rot_spec(base, tmpl) if is_swrot else None
         sum_topk = derive_sum_topk_spec(base, tmpl) if is_sum_topk else None
+        group_sm = derive_group_small_m_spec(base, tmpl) if is_group_sm else None
+        rot_rg = derive_rot_router_gate_spec(base, tmpl) if is_rot_rg else None
         gdn_replay = derive_gdn_decode_replay_spec(tmpl) if is_gdn_replay else None
         gdn_rot_ab = derive_gdn_rot_and_ab_spec(tmpl) if is_gdn_rot_ab else None
         gdn_ngq = derive_gdn_ngq_spec(tmpl) if is_gdn_ngq else None
@@ -1064,6 +1137,50 @@ def parse_recording_texts(
                         )
                 n_dim = rec_m
                 k_dim = rec_k
+            elif group_sm is not None:
+                if kind != "th" or gx != 256 or gy != 1 or gz != 1 or tx != 256 or ty != 1 or tz != 1:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected group_small_m grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                mc = C1_PAIRS_RE.search(cbytes)
+                mb0 = B0_LEN_RE.search(bufs)
+                mb5 = B5_LEN_RE.search(bufs)
+                if not (mc and mb0 and mb5):
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): missing c1:4=[pairs] or b0/b5 in '{bufs}' | '{cbytes}'"
+                    )
+                pairs = int(mc.group(1))
+                if pairs <= 0 or pairs > sizes.route_small_m_max_pairs:
+                    raise ValueError(f"Detail line {dline_no} ({p}): out-of-range pairs={pairs}")
+                exp_b0 = max(4096, mlx_alloc_bucket(pairs * 4))
+                if int(mb0.group(1)) != exp_b0 or int(mb5.group(1)) != exp_b0:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): group_small_m buffer mismatch in '{bufs}' (expected b0/b5={exp_b0})"
+                    )
+                n_dim = pairs
+                k_dim = group_sm.e_cnt
+            elif rot_rg is not None:
+                exp_gx = (1 + rot_rg.e_cnt // 8) * 256
+                if kind != "th" or gx != exp_gx or gz != 1 or tx != 256 or ty != 1 or tz != 1 or gy <= 0 or gy > sizes.router_max_m:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): unexpected rot_router_gate grid/tg {kind}({gx}x{gy}/{tx}x{ty})"
+                    )
+                mb0 = B0_LEN_RE.search(bufs)
+                mb1 = B1_LEN_RE.search(bufs)
+                mb3 = B3_LEN_RE.search(bufs)
+                if not (mb0 and mb1 and mb3):
+                    raise ValueError(f"Detail line {dline_no} ({p}): missing b0/b1/b3 in '{bufs}'")
+                xt_b = DTYPE_BYTES[rot_rg.xt]
+                exp_x = max(4096, mlx_alloc_bucket(gy * rot_rg.k_dim * 2))
+                exp_wr = max(4096, mlx_alloc_bucket(rot_rg.k_dim * rot_rg.e_cnt * 2))
+                exp_xr = max(4096, mlx_alloc_bucket(gy * rot_rg.k_dim * xt_b))
+                if int(mb0.group(1)) != exp_x or int(mb1.group(1)) != exp_wr or int(mb3.group(1)) != exp_xr:
+                    raise ValueError(
+                        f"Detail line {dline_no} ({p}): rot_router_gate buffer mismatch in '{bufs}' "
+                        f"(expected b0={exp_x}, b1={exp_wr}, b3={exp_xr} for M={gy}, K={rot_rg.k_dim}, E={rot_rg.e_cnt})"
+                    )
+                n_dim = gy
+                k_dim = rot_rg.k_dim
             elif gdn_replay is not None:
                 bm = {m.group(1): int(m.group(2)) for m in B_ANY_LEN_RE.finditer(bufs)}
                 if kind != "th" or gx != 32 or gy != gdn_replay.dv or gz != gdn_replay.hv or tx != 32 or ty != 4 or tz != 1:
@@ -1238,6 +1355,8 @@ def parse_recording_texts(
                 gemv=gemv,
                 swiglu_rot=swrot,
                 sum_topk=sum_topk,
+                group_small_m=group_sm,
+                rot_router_gate=rot_rg,
                 gdn_decode_replay=gdn_replay,
                 gdn_rot_and_ab=gdn_rot_ab,
                 gdn_norm_gate_quant=gdn_ngq,
@@ -1250,6 +1369,8 @@ def parse_recording_texts(
                     gemv,
                     swrot,
                     sum_topk,
+                    group_sm,
+                    rot_rg,
                     gdn_replay,
                     gdn_rot_ab,
                     gdn_ngq,
@@ -1524,6 +1645,7 @@ def verify_define_rules_against_v1_zig(
     fused_src = v1_fused_zig_path.read_text(encoding="utf-8")
     verify_swiglu_rot_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_sum_topk_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
+    verify_moe_route_gate_rules_against_v1_text(fused_src, rows, str(v1_fused_zig_path))
     verify_gdn_rules_against_v1_texts(
         v1_epilogue_zig_path.read_text(encoding="utf-8"),
         v1_gdn_chunk_zig_path.read_text(encoding="utf-8"),
@@ -1531,6 +1653,50 @@ def verify_define_rules_against_v1_zig(
         str(v1_epilogue_zig_path),
         str(v1_gdn_chunk_zig_path),
     )
+
+
+def verify_moe_route_gate_rules_against_v1_text(
+    fused_zig_src: str,
+    rows: list[DispatchRow],
+    v1_fused_label: str = "src/w8a8/hint8_moe_fused.zig",
+) -> None:
+    """Non-circular cross-check of `GroupSmallMSpec.v1_defines` and `RotRouterGateSpec.v1_defines`
+    directly against `getGroupSmallMKernel` and `getRotRouterGateKernel` in `src/w8a8/hint8_moe_fused.zig`.
+    """
+    m_gsm = re.search(r"fn getGroupSmallMKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_gsm:
+        raise ValueError(f"Could not locate `fn getGroupSmallMKernel` in {v1_fused_label}")
+    m_gsm_hdr = re.search(
+        r'"(#define FUSED_MOE_MODE 11\\n#define SORT_DESC 1\\n#include <metal_atomic>\\n)"',
+        m_gsm.group(0),
+    )
+    if not m_gsm_hdr:
+        raise ValueError(f"Could not parse SORT_DESC=1 header in `getGroupSmallMKernel` ({v1_fused_label})")
+    exp_gsm = m_gsm_hdr.group(1).replace("\\n", "\n")
+
+    m_rrg = re.search(r"fn getRotRouterGateKernel\b.*?\n\}", fused_zig_src, re.S)
+    if not m_rrg:
+        raise ValueError(f"Could not locate `fn getRotRouterGateKernel` in {v1_fused_label}")
+    m_rrg_hdr = re.search(
+        r'buildKernel\(\s*"hint8_moe_rot_router_gate",.*?"(#define FUSED_MOE_MODE 17\\n)"\s*\+\+\s*SIGN_LUT_HEADER',
+        m_rrg.group(0),
+        re.S,
+    )
+    if not m_rrg_hdr:
+        raise ValueError(f"Could not parse MODE 17 header in `getRotRouterGateKernel` ({v1_fused_label})")
+    exp_rrg = m_rrg_hdr.group(1).replace("\\n", "\n")
+
+    for r in rows:
+        if r.group_small_m is not None and r.group_small_m.v1_defines != exp_gsm:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): group_small_m v1_defines mismatch vs {v1_fused_label}.\n"
+                f"  got:      {r.group_small_m.v1_defines!r}\n  expected: {exp_gsm!r}"
+            )
+        if r.rot_router_gate is not None and r.rot_router_gate.v1_defines != exp_rrg:
+            raise ValueError(
+                f"Line {r.record_line} ({r.base_name}): rot_router_gate v1_defines mismatch vs {v1_fused_label}.\n"
+                f"  got:      {r.rot_router_gate.v1_defines!r}\n  expected: {exp_rrg!r}"
+            )
 
 
 def zig_escape(s: str) -> str:
@@ -1555,6 +1721,9 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const MAX_COMPILED_BM: u32 = {sizes.max_compiled_bm};")
     out.append(f"pub const SUPPORTED_INTER: u32 = {sizes.supported_inter};")
     out.append(f"pub const SUPPORTED_K_OUT: u32 = {sizes.supported_k_out};")
+    out.append(f"pub const SUPPORTED_EXPERTS: u32 = {sizes.supported_experts};")
+    out.append(f"pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = {sizes.route_small_m_max_pairs};")
+    out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")
     out.append(f"pub const GDN_SUPPORTED_HK: u32 = {sizes.gdn_hk};")
     out.append(f"pub const GDN_SUPPORTED_HV: u32 = {sizes.gdn_hv};")
     out.append(f"pub const GDN_SUPPORTED_DK: u32 = {sizes.gdn_dk};")
@@ -1563,6 +1732,7 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("pub const GridKind = enum { th, tg };")
     out.append(
         "pub const Family = enum { hint8_gemv, moe_swiglu_rot, moe_sum_topk_shared, "
+        "moe_group_small_m_desc, moe_rot_router_gate, "
         "gdn_decode_replay, gdn_rot_and_ab, gdn_norm_gate_quant, gdn_wy_prep_v6, gdn_wy_state_out_v6_dv8, "
         "builtin, other };"
     )
@@ -1613,6 +1783,21 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    out_t: []const u8,")
     out.append("    use_inv_pair: bool,")
     out.append("    has_dep: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const GroupSmallMSpec = struct {")
+    out.append("    e_cnt: u32,")
+    out.append("    sort_desc: bool,")
+    out.append("    v1_source: []const u8,")
+    out.append("    v1_defines: []const u8,")
+    out.append("};")
+    out.append("")
+    out.append("pub const RotRouterGateSpec = struct {")
+    out.append("    k_dim: u32,")
+    out.append("    e_cnt: u32,")
+    out.append("    xt: []const u8,")
     out.append("    v1_source: []const u8,")
     out.append("    v1_defines: []const u8,")
     out.append("};")
@@ -1695,6 +1880,8 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append("    gemv: ?GemvSpec,")
     out.append("    swiglu_rot: ?SwigluRotSpec,")
     out.append("    sum_topk: ?SumTopkSpec,")
+    out.append("    group_small_m: ?GroupSmallMSpec,")
+    out.append("    rot_router_gate: ?RotRouterGateSpec,")
     out.append("    gdn_decode_replay: ?GdnDecodeReplaySpec,")
     out.append("    gdn_rot_and_ab: ?GdnRotAndAbSpec,")
     out.append("    gdn_norm_gate_quant: ?GdnNormGateQuantSpec,")
@@ -1763,6 +1950,27 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
             out.append(f"            .has_dep = {'true' if st.has_dep else 'false'},")
             out.append(f'            .v1_source = "{zig_escape(st.v1_source)}",')
             out.append(f'            .v1_defines = "{zig_escape(st.v1_defines)}",')
+            out.append("        },")
+        if r.group_small_m is None:
+            out.append("        .group_small_m = null,")
+        else:
+            gs = r.group_small_m
+            out.append("        .group_small_m = .{")
+            out.append(f"            .e_cnt = {gs.e_cnt},")
+            out.append(f"            .sort_desc = {'true' if gs.sort_desc else 'false'},")
+            out.append(f'            .v1_source = "{zig_escape(gs.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(gs.v1_defines)}",')
+            out.append("        },")
+        if r.rot_router_gate is None:
+            out.append("        .rot_router_gate = null,")
+        else:
+            rr = r.rot_router_gate
+            out.append("        .rot_router_gate = .{")
+            out.append(f"            .k_dim = {rr.k_dim},")
+            out.append(f"            .e_cnt = {rr.e_cnt},")
+            out.append(f'            .xt = "{zig_escape(rr.xt)}",')
+            out.append(f'            .v1_source = "{zig_escape(rr.v1_source)}",')
+            out.append(f'            .v1_defines = "{zig_escape(rr.v1_defines)}",')
             out.append("        },")
         if r.gdn_decode_replay is None:
             out.append("        .gdn_decode_replay = null,")
@@ -1934,6 +2142,8 @@ def run_negative_self_tests(
                     gemv=bad_gemv,
                     swiglu_rot=r.swiglu_rot,
                     sum_topk=r.sum_topk,
+                    group_small_m=r.group_small_m,
+                    rot_router_gate=r.rot_router_gate,
                     gdn_decode_replay=r.gdn_decode_replay,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
@@ -1988,6 +2198,8 @@ def run_negative_self_tests(
                     gemv=bad_gemv,
                     swiglu_rot=r.swiglu_rot,
                     sum_topk=r.sum_topk,
+                    group_small_m=r.group_small_m,
+                    rot_router_gate=r.rot_router_gate,
                     gdn_decode_replay=r.gdn_decode_replay,
                     gdn_rot_and_ab=r.gdn_rot_and_ab,
                     gdn_norm_gate_quant=r.gdn_norm_gate_quant,
@@ -2111,7 +2323,46 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse sum_topk M mutant was NOT caught!")
 
-    # Negative test 1f (non-circular): mutate GDN EPI_MODE / WY_V6 / WY_DV8_SMEM in v1 zig sources!
+    # Negative test 1f (non-circular): mutate SORT_DESC 1 -> 0 in hint8_moe_fused.zig!
+    mut_gsm_zig = fused_zig_src.replace(
+        "#define FUSED_MOE_MODE 11\\n#define SORT_DESC 1\\n#include <metal_atomic>\\n",
+        "#define FUSED_MOE_MODE 11\\n#define SORT_DESC 0\\n#include <metal_atomic>\\n",
+        1,
+    )
+    assert mut_gsm_zig != fused_zig_src
+    try:
+        verify_moe_route_gate_rules_against_v1_text(mut_gsm_zig, rows, "<mutated-gsm-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS group_small_m SORT_DESC mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: group_small_m SORT_DESC mutant was NOT caught!")
+
+    # Negative test 1g (non-circular): mutate MODE 17 -> MODE 40 in getRotRouterGateKernel!
+    mut_rrg_zig = fused_zig_src.replace(
+        '"#define FUSED_MOE_MODE 17\\n" ++ SIGN_LUT_HEADER',
+        '"#define FUSED_MOE_MODE 40\\n" ++ SIGN_LUT_HEADER',
+        1,
+    )
+    assert mut_rrg_zig != fused_zig_src
+    try:
+        verify_moe_route_gate_rules_against_v1_text(mut_rrg_zig, rows, "<mutated-rrg-zig>")
+    except ValueError as exc:
+        print(f"[self-test] PASS rot_router_gate MODE 17 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
+    else:
+        raise RuntimeError("FAIL: rot_router_gate MODE 17 mutant was NOT caught!")
+
+    # Negative test 2c-rrg (pre-parse): edit M (gy) on hint8_moe_rot_router_gate BEFORE parsing!
+    rrg_mut_lines = list(det_lines)
+    rrg_idx = next(i for i, ln in enumerate(rrg_mut_lines) if i >= 2 and "qs_ck_hint8_moe_rot_router_gate_" in ln and "\t8448\t3\t1\t" in ln)
+    rrg_mut_lines[rrg_idx] = rrg_mut_lines[rrg_idx].replace("\t8448\t3\t1\t", "\t8448\t4\t1\t", 1)
+    try:
+        parse_recording_texts("\n".join(rrg_mut_lines) + "\n", sum_text, sizes, "<pre-parse-rrg-m-mutant>")
+    except ValueError as exc:
+        print(f"[self-test] PASS pre-parse rot_router_gate M mutant caught by b0 check: {exc.args[0]}")
+    else:
+        raise RuntimeError("FAIL: pre-parse rot_router_gate M mutant was NOT caught!")
+
+    # Negative test 1h (non-circular): mutate GDN EPI_MODE / WY_V6 / WY_DV8_SMEM in v1 zig sources!
     mut_epi = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 5\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 6\\n"', 1)
     assert mut_epi != epilogue_zig_src
     try:

@@ -49,9 +49,13 @@ const suffix_hdr =
     \\  return (z & 1ul) == 0ul ? 1.0f : -1.0f;
     \\}
     \\
+    \\inline uint tnx_sign_mask8_lut(size_t k_aligned8) {
+    \\  return (TNX_SIGN_BITS[k_aligned8 >> 5] >> uint(k_aligned8 & 31u)) & 0xFFu;
+    \\}
+    \\
     \\inline uint tnx_sign_mask8(size_t k_aligned8) {
     \\  if (k_aligned8 + 8u <= 16384u) {
-    \\    return (TNX_SIGN_BITS[k_aligned8 >> 5] >> uint(k_aligned8 & 31u)) & 0xFFu;
+    \\    return tnx_sign_mask8_lut(k_aligned8);
     \\  }
     \\  uint mask = 0u;
     \\  for (uint r = 0u; r < 8u; ++r) {
