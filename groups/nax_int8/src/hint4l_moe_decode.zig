@@ -3,6 +3,7 @@
 //!   - Stage-1 (`HINT4_MOE_MODE == 15`, `WITH_SHARED_S1 == 1`, `FAST_ROWS_SG == 2`, `SGS == 2`):
 //!     `L79` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16`
 //!     `L95` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16`
+//!     `L35` (`M=3`) -> `nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16`
 //!   - Stage-2 (`HINT4_MOE_MODE == 3`, `WITH_SHARED == 2`, `INLINE_ACT_ROT == 0`, `ROWS_SG == 1`, `GROUP_SIZE == 16`):
 //!     `L80` (`M=1`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16`
 //!     `L96` (`M=2`) -> `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16`
@@ -33,10 +34,10 @@ pub const S2_NT: u32 = 256;
 pub const S2_N_BLOCKS: u32 = (S2_K_OUT + 7) / 8; // 256
 pub const S2_SMEM_BYTES: u32 = graphs.H4_DECODE_S2_SMEM_BYTES; // 1536
 
-/// Single-owner served domain for Decode HINT4L-G16 Stage-1 (`L79`, `L95`).
+/// Single-owner served domain for Decode HINT4L-G16 Stage-1 (`L79`, `L95`, `L35`).
 pub const Hint4lDecodeS1Domain = struct {
     min_m: u32 = 1,
-    max_m: u32 = graphs.H4_DECODE_S1_MAX_M, // 2
+    max_m: u32 = graphs.H4_DECODE_S1_MAX_M, // 3
     k_dim: u32 = S1_K, // 2048
     n_dim: u32 = S1_N, // 1024
     topk: u32 = S1_TOPK, // 8
@@ -205,11 +206,12 @@ pub const HINT4L_DECODE_S1_CONTRACT: op_contract.OpContract(Hint4lDecodeS1Arg, d
     .kernels = .init(.{ .metal = &.{
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS1Dims,
 };
 
-pub const HINT4L_DECODE_S1_BUNDLES: [2]qs.KernelBundle = .{
+pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
     .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_msl,
@@ -219,6 +221,11 @@ pub const HINT4L_DECODE_S1_BUNDLES: [2]qs.KernelBundle = .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_math_mode,
     },
 };
 
@@ -235,11 +242,13 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     comptime {
         const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
         const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single;
+        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single;
         assertZeroParams(r1);
         assertZeroParams(r2);
+        assertZeroParams(r3);
         for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm))
-                @compileError("Stage-1 m1/m2 buffer slot mismatch: " ++ nm);
+            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
+                @compileError("Stage-1 m1/m2/m3 buffer slot mismatch: " ++ nm);
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS1Arg) = .init(.{
@@ -257,6 +266,7 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     if (pso.max_tg_threads < tg[0] * tg[1]) return error.InvalidShape;
     const grid: [3]u32 = .{ 1, S1_N_BLOCKS, v.dims.total_rows };
     const bundle = try stage1BundleForM(v.dims.m_tok);
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -485,6 +495,7 @@ pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
     if (pso.max_tg_threads < tg[0]) return error.InvalidShape;
     const grid: [3]u32 = .{ S2_N_BLOCKS, 1, 1 };
     const bundle = try stage2BundleForM(v.dims.m_tok);
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single;
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -583,7 +594,7 @@ fn s2Facts(m: usize, e: usize, act_off: usize, w_off: usize, ms_off: usize, wsdn
 
 test "host: HINT4L_DECODE_S1_CONTRACT accepts min/max Domain and refuses one-past & misalignments" {
     const dom = HINT4L_DECODE_S1_DOMAIN;
-    for ([_]usize{ dom.min_m, dom.max_m }) |m| {
+    for ([_]usize{ dom.min_m, 2, dom.max_m }) |m| {
         for ([_]usize{ dom.min_e, dom.max_e }) |e| {
             const f = s1Facts(m, e, 0, 0, 0, 0);
             const v = try op_contract.validate(&HINT4L_DECODE_S1_CONTRACT, .metal, &f, {});
@@ -638,4 +649,57 @@ test "host: HINT4L_DECODE_S2_CONTRACT accepts min/max Domain and refuses one-pas
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_DECODE_S2_CONTRACT, .metal, &f_bad_ms, {}));
     const f_bad_sdn = s2Facts(dom.min_m, dom.min_e, 0, 0, 0, 8);
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_DECODE_S2_CONTRACT, .metal, &f_bad_sdn, {}));
+}
+
+fn makeDummyTensor(shape: []const i32, dtype: qs.DType, buf_id: usize) qs.Tensor {
+    return qs.Tensor.initContiguous(
+        @ptrFromInt(buf_id * 4096),
+        0,
+        null,
+        shape,
+        dtype,
+    ) catch unreachable;
+}
+
+test "host: WithPso refuses mismatched M-specialization PSO kernel_id before binding" {
+    var dummy_enc: qs.Encoder = undefined;
+    var m1_s1_pso: qs.Pipeline = undefined;
+    m1_s1_pso.max_tg_threads = 1024;
+    m1_s1_pso.simd_width = 32;
+    m1_s1_pso.kernel_id = op_contract.kernelId((try stage1BundleForM(1)).fn_name_z);
+    const s1_m3_spec: Hint4lDecodeS1Spec = .{
+        .x_rot = makeDummyTensor(&.{ 3, S1_K }, .bfloat16, 1),
+        .w = makeDummyTensor(&.{ 1, S1_N, S1_K / 2 }, .uint8, 2),
+        .ms = makeDummyTensor(&.{ 1, S1_N, S1_NB }, .uint64, 3),
+        .ws = makeDummyTensor(&.{ 1, S1_N, S1_NB }, .float32, 4),
+        .inds = makeDummyTensor(&.{3 * S1_TOPK}, .uint32, 5),
+        .w_sgu = makeDummyTensor(&.{ S1_N, S1_K }, .int8, 6),
+        .ws_sgu = makeDummyTensor(&.{ S1_NB, S1_N }, .float32, 7),
+        .y = makeDummyTensor(&.{ 3 * (S1_TOPK + 1), S1_N }, .bfloat16, 8),
+    };
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        encodeHint4lMoeDecodeS1SharedFastWithPso(&dummy_enc, m1_s1_pso, s1_m3_spec),
+    );
+
+    var m1_s2_pso: qs.Pipeline = undefined;
+    m1_s2_pso.max_tg_threads = 1024;
+    m1_s2_pso.simd_width = 32;
+    m1_s2_pso.kernel_id = op_contract.kernelId((try stage2BundleForM(1)).fn_name_z);
+    const s2_m2_spec: Hint4lDecodeS2Spec = .{
+        .act_rot = makeDummyTensor(&.{ 2 * (S2_TOPK + 1), S2_INTER }, .bfloat16, 1),
+        .w_dn = makeDummyTensor(&.{ 1, S2_K_OUT, S2_INTER / 2 }, .uint8, 2),
+        .ms_dn = makeDummyTensor(&.{ 1, S2_K_OUT, S2_NB }, .uint64, 3),
+        .ws_dn = makeDummyTensor(&.{ 1, S2_K_OUT, S2_NB }, .float32, 4),
+        .inds = makeDummyTensor(&.{2 * S2_TOPK}, .uint32, 5),
+        .scores = makeDummyTensor(&.{2 * S2_TOPK}, .bfloat16, 6),
+        .w_sdn = makeDummyTensor(&.{ S2_K_OUT, S2_INTER }, .int8, 7),
+        .ws_sdn = makeDummyTensor(&.{ S2_NB, S2_K_OUT }, .float32, 8),
+        .gate = makeDummyTensor(&.{2}, .bfloat16, 9),
+        .out = makeDummyTensor(&.{ 2, S2_K_OUT }, .bfloat16, 10),
+    };
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(&dummy_enc, m1_s2_pso, s2_m2_spec),
+    );
 }

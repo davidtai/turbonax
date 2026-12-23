@@ -34,6 +34,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
     "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",

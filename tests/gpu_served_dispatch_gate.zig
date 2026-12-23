@@ -34,6 +34,7 @@ const dense_int8_gate = @import("gpu_dense_int8_gate.zig");
 const det5_gate = @import("gpu_moe_det5_finalize_gate.zig");
 const coop_b256_gate = @import("gpu_moe_coop_b256_gate.zig");
 const hint4l_dec_gate = @import("gpu_hint4l_moe_decode_gate.zig");
+const harness = @import("gpu_gate_harness.zig");
 const table = @import("generated_served_dispatch_table.zig");
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
@@ -968,7 +969,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hint4l_dec_gate.runHint4lDecodeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 12 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 5,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 6,
     );
 }
 
@@ -2649,10 +2650,22 @@ test "gpu-coop-b256-abba: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exa
     try coop_b256_gate.runCoopB256PerRowVerification(true);
 }
 
-test "gpu-hint4l-decode-parity: served-dispatch PR11 HINT4L decode MoE S1(M=1..2)+S2(M=1..3) 5-row bit-exact + GPU mutants" {
+test "gpu-hint4l-decode-parity: served-dispatch PR11 HINT4L decode MoE S1(M=1..3)+S2(M=1..3) 6-row bit-exact + GPU mutants" {
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(false);
 }
 
-test "gpu-hint4l-decode-abba: served-dispatch PR11 HINT4L decode MoE S1(M=1..2)+S2(M=1..3) 5-row bit-exact + paired A/B/B/A" {
+test "gpu-hint4l-decode-abba: served-dispatch PR11 HINT4L decode MoE S1(M=1..3)+S2(M=1..3) 6-row bit-exact + paired A/B/B/A" {
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(true);
+}
+
+test "gpu-pr12-l35-d1d-parity: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1disp (L93 TL=1, L203 TL=8) bit-exact + oracles + 3 GPU mutants" {
+    try hint4l_dec_gate.runL35OnlyVerification(false, null);
+    try gdn_gate.runDecode1DispOnlyVerification(false, null);
+}
+
+test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1disp (L93 TL=1, L203 TL=8) bit-exact + paired A/B/B/A" {
+    var gate: harness.SpeedGateTracker = .{};
+    try hint4l_dec_gate.runL35OnlyVerification(true, &gate);
+    try gdn_gate.runDecode1DispOnlyVerification(true, &gate);
+    try gate.finish(3, "PR12-L35-D1D");
 }

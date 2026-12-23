@@ -94,13 +94,13 @@ pub const COOP_S2_FG: u32 = 256;
 pub const COOP_S2_MAX_OVF: u32 = 262144;
 pub const COOP_S2_BM32_SMEM_BYTES: u32 = COOP_S2_OT_ROWS * (COOP_S2_BN + 1) * 4 + 32 * 8; // 16768 B
 pub const COOP_S2_BM64_SMEM_BYTES: u32 = COOP_S2_OT_ROWS * (COOP_S2_BN + 1) * 4 + 64 * 8; // 17024 B
-/// Single-owner constants for Decode HINT4L-G16 MoE Stage-1 (`L79`, `L95`) & Stage-2 (`L80`, `L96`, `L36`).
+/// Single-owner constants for Decode HINT4L-G16 MoE Stage-1 (`L79`, `L95`, `L35`) & Stage-2 (`L80`, `L96`, `L36`).
 pub const H4_DECODE_S1_K: u32 = 2048;
 pub const H4_DECODE_S1_N: u32 = 1024;
 pub const H4_DECODE_S1_TOPK: u32 = 8;
 pub const H4_DECODE_S1_FAST_ROWS_SG: u32 = 2;
 pub const H4_DECODE_S1_SGS: u32 = 2;
-pub const H4_DECODE_S1_MAX_M: u32 = 2;
+pub const H4_DECODE_S1_MAX_M: u32 = 3;
 pub const H4_DECODE_S2_K_OUT: u32 = 2048;
 pub const H4_DECODE_S2_INTER: u32 = 512;
 pub const H4_DECODE_S2_TOPK: u32 = 8;
@@ -3534,6 +3534,7 @@ fn makeH4DecodeS1SharedHook(comptime id: []const u8, comptime cpp_sym: []const u
 
 pub const node_h4_decode_s1_m1_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m1_hook", "Stage1DecodeSharedM1Hook", 1);
 pub const node_h4_decode_s1_m2_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m2_hook", "Stage1DecodeSharedM2Hook", 2);
+pub const node_h4_decode_s1_m3_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m3_hook", "Stage1DecodeSharedM3Hook", 3);
 
 fn makeH4DecodeS1Loader(comptime id: []const u8, comptime hook: *const tree.KernelNode, comptime m_tok: u32) tree.KernelNode {
     return tree.KernelNode.init(
@@ -3572,6 +3573,7 @@ fn makeH4DecodeS1Loader(comptime id: []const u8, comptime hook: *const tree.Kern
 
 pub const node_h4_decode_s1_m1_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m1_loader", &node_h4_decode_s1_m1_hook, 1);
 pub const node_h4_decode_s1_m2_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m2_loader", &node_h4_decode_s1_m2_hook, 2);
+pub const node_h4_decode_s1_m3_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m3_loader", &node_h4_decode_s1_m3_hook, 3);
 
 pub const node_h4_decode_s1_store: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_h4_decode_s1_bf16_store",
@@ -3660,6 +3662,8 @@ pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16 =
     makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16", &node_h4_decode_s1_m1_loader, 1);
 pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16 =
     makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16", &node_h4_decode_s1_m2_loader, 2);
+pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16 =
+    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16", &node_h4_decode_s1_m3_loader, 3);
 
 fn makeH4DecodeS2PolicyHook(comptime id: []const u8, comptime cpp_sym: []const u8, comptime m_tok: u32) tree.KernelNode {
     return tree.KernelNode.init(
@@ -3827,8 +3831,8 @@ const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
 const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
 const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 32]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + 32]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + 33]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -3900,6 +3904,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + 32]GraphEntry = blk: {
         graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64,
         graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16,
         graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16,
+        graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16,
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16,
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16,
         graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16,
