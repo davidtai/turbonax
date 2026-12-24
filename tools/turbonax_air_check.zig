@@ -101,7 +101,6 @@ const AirLintMetrics = struct {
     fp_nonfast: usize = 0,
     loop_coop_get_ptr_count: usize = 0,
     scratch_coop_loop_get_ptr_count: usize = 0,
-    scratch_coop_loop_budget: usize = 0,
 };
 
 const AirLintDiagnostic = struct {
@@ -199,16 +198,29 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl6_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl7_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
-    // Prefill Hyper-Connection NAX accumulators (register-promotable fixed arrays matching v1
-    // `src/qwen4/hc.metal`; using `float[CAP]` avoids dynamic `cooperative_tensor<float>`
-    // `get_element_pointer` calls in the hot accumulation/mix loops):
-    // - `hc_prefill_*_down_split_*`: 1 `float acc[32]` (`[32 x float]`).
+    // Fixed float accumulator arrays, as v1 keeps them (the AIR keeps the alloca; a
+    // `cooperative_tensor<float>` instead costs an opaque `get_element_pointer` call per access):
+    // - `hc_prefill_*_down_split_*`: 1 `float acc[32]` (`src/qwen4/hc.metal`).
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
+    // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
+    // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
     .{ "hc_prefill_write_down_split_inj_f16", 1 },
     .{ "hc_prefill_down_split_inj_f16", 1 },
     .{ "hc_prefill_down_split_noinj_f16", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
     .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s0_k1024_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", 2 },
+    .{ "dense_i8_narrow_16x64_sg4_bf16", 1 },
+    .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -229,29 +241,18 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "hc_prefill_write_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
-});
-
-/// Strict zero-scratch-`cooperative_tensor` ratchet (default 0 for all clean & future shaders):
-/// A `cooperative_tensor` that is NEVER passed to a hardware NAX op (`run_cooperative_*`,
-/// `cooperative_tensor_load_*`, `cooperative_tensor_store_*`) and is instead indexed via
-/// `__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer` inside a loop emits
-/// opaque dynamic element-pointer calls on every read/write instead of register-promoted array
-/// indexing (`float acc[CAP]`).
-/// Legacy allowlist: only the 12 existing `dense_int8` shaders still carry this pattern and are
-/// pinned here so they cannot regress while a follow-up PR migrates them to `float acc[CAP]`.
-const SCRATCH_COOP_LOOP_BUDGETS = std.StaticStringMap(usize).initComptime(.{
-    .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", 20 },
-    .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", 20 },
-    .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s0_k1024_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16", 20 },
-    .{ "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16", 20 },
-    .{ "dense_i8_narrow_16x64_sg4_bf16", 11 },
-    .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", 11 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s0_k1024_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
 });
 
 fn stackAllocaBudget(id: []const u8) usize {
@@ -260,10 +261,6 @@ fn stackAllocaBudget(id: []const u8) usize {
 
 fn stackAllocaPinnedType(id: []const u8) ?[]const u8 {
     return STACK_ALLOCA_PINNED_TYPES.get(id);
-}
-
-fn scratchCoopLoopBudget(id: []const u8) usize {
-    return SCRATCH_COOP_LOOP_BUDGETS.get(id) orelse 0;
 }
 
 const AirProof = struct {
@@ -2277,8 +2274,7 @@ fn analyzeCoopTensorsInEntry(
 ///   - Exact kernel entry `@<fn_name>(` present.
 ///   - Zero unintended outlined functions outside Metal/MPP stdlib stubs.
 ///   - Non-MPP stack `alloca` count <= `stackAllocaBudget(id)` (default 0).
-///   - Zero scratch-only `cooperative_tensor_get_element_pointer` calls in loops
-///     (`<= scratchCoopLoopBudget(id)`, default 0).
+///   - Zero scratch-only `cooperative_tensor_get_element_pointer` calls in loops (no allowlist).
 ///   - Fast-math integrity for `.precise`/`.mlx_safe` (zero `fast` FP ops) and `.fast`
 ///     (reject `fp_fast == 0 && fp_nonfast > 2`).
 fn lintShaderAir(
@@ -2290,7 +2286,6 @@ fn lintShaderAir(
 ) AirLintError!AirLintMetrics {
     var metrics: AirLintMetrics = .{
         .user_alloca_budget = stackAllocaBudget(id),
-        .scratch_coop_loop_budget = scratchCoopLoopBudget(id),
     };
     var has_entry = false;
     var in_entry = false;
@@ -2396,7 +2391,7 @@ fn lintShaderAir(
         return error.StackAllocaTypeMismatch;
     }
 
-    if (metrics.scratch_coop_loop_get_ptr_count > metrics.scratch_coop_loop_budget) {
+    if (metrics.scratch_coop_loop_get_ptr_count > 0) {
         if (diag_out) |d| {
             d.metrics = metrics;
             d.setDetail(first_scratch_coop);
@@ -2995,8 +2990,6 @@ fn runAllShaderAirLint(
     var total_user_allocas: usize = 0;
     var total_stdlib_defs: usize = 0;
     var total_loop_coop_get_ptr: usize = 0;
-    var shaders_with_scratch_coop: usize = 0;
-    var total_scratch_coop_loop_get_ptr: usize = 0;
 
     for (specs, outcomes) |spec, outcome| {
         if (outcome.err) |err| {
@@ -3022,12 +3015,11 @@ fn runAllShaderAirLint(
                     .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
                 ),
                 error.ScratchCoopTensorInLoop => std.debug.print(
-                    "[turbonax-air-check] FAIL ({s}, {s}): scratch cooperative_tensor_get_element_pointer in loop count {d} exceeds budget {d} (first: {s}; use register-promoted float[CAP] array instead of cooperative_tensor<float>)\n",
+                    "[turbonax-air-check] FAIL ({s}, {s}): {d} scratch cooperative_tensor_get_element_pointer calls in loops (first: {s}; keep the values in a float[CAP] array instead of a cooperative_tensor that no NAX op uses)\n",
                     .{
                         spec.id,
                         spec.math_mode.name(),
                         outcome.diag.metrics.scratch_coop_loop_get_ptr_count,
-                        outcome.diag.metrics.scratch_coop_loop_budget,
                         outcome.diag.detail(),
                     },
                 ),
@@ -3063,14 +3055,6 @@ fn runAllShaderAirLint(
             }
             total_stdlib_defs += outcome.diag.metrics.stdlib_define_count;
             total_loop_coop_get_ptr += outcome.diag.metrics.loop_coop_get_ptr_count;
-            if (outcome.diag.metrics.scratch_coop_loop_get_ptr_count > 0) {
-                shaders_with_scratch_coop += 1;
-                total_scratch_coop_loop_get_ptr += outcome.diag.metrics.scratch_coop_loop_get_ptr_count;
-                std.debug.print(
-                    "[turbonax-air-check] LEGACY scratch-coop ({s}): {d} loop get_element_pointer calls (budget {d})\n",
-                    .{ spec.id, outcome.diag.metrics.scratch_coop_loop_get_ptr_count, outcome.diag.metrics.scratch_coop_loop_budget },
-                );
-            }
         }
     }
 
@@ -3083,7 +3067,7 @@ fn runAllShaderAirLint(
     }
 
     std.debug.print(
-        "[turbonax-air-check] PASS (all-shaders): {d}/{d} shaders clean (0 warnings, 0 unintended outlines, {d} stdlib stubs, {d}/{d} shaders within allowlisted alloca budget [total={d}], loop_coop_get_ptr={d} [scratch={d} in {d} legacy shaders], fast-math verified; {d} workers, {d:.1} ms)\n",
+        "[turbonax-air-check] PASS (all-shaders): {d}/{d} shaders clean (0 warnings, 0 unintended outlines, {d} stdlib stubs, {d}/{d} shaders within allowlisted alloca budget [total={d}], loop_coop_get_ptr={d} [scratch=0], fast-math verified; {d} workers, {d:.1} ms)\n",
         .{
             specs.len,
             specs.len,
@@ -3092,8 +3076,6 @@ fn runAllShaderAirLint(
             specs.len,
             total_user_allocas,
             total_loop_coop_get_ptr,
-            total_scratch_coop_loop_get_ptr,
-            shaders_with_scratch_coop,
             num_workers,
             elapsed_ms,
         },
@@ -3564,9 +3546,9 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
     try std.testing.expectEqual(@as(usize, 2), diag.metrics.scratch_coop_loop_get_ptr_count);
     try std.testing.expectEqualStrings("%ct_acc", diag.detail());
 
-    // Mutant 2: legacy allowlisted shader (`dense_i8_narrow_16x64_sg4_bf16`, budget=11) passes at <=11
-    // and fails closed at 12.
-    const legacy_ok_ir =
+    // Mutant 2: no shader has an allowlist, including the dense_int8 shaders that once carried the
+    // pattern: one scratch access in a loop fails.
+    const former_pin_ir =
         \\define void @qs_fus__dense_i8_narrow_16x64_sg4_bf16(i8 addrspace(1)* %x) #0 {
         \\  %ct_acc = alloca i8, i64 %sz, align 4
         \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 64, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc)
@@ -3577,41 +3559,8 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
         \\}
         \\
     ;
-    const leg_m = try lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, legacy_ok_ir, null);
-    try std.testing.expectEqual(@as(usize, 1), leg_m.scratch_coop_loop_get_ptr_count);
-    try std.testing.expectEqual(@as(usize, 11), leg_m.scratch_coop_loop_budget);
-
-    const legacy_get_ptr =
-        \\  call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 64, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc, i16 0)
-        \\
-    ;
-    const legacy_head =
-        \\define void @qs_fus__dense_i8_narrow_16x64_sg4_bf16(i8 addrspace(1)* %x) #0 {
-        \\  %ct_acc = alloca i8, i64 %sz, align 4
-        \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 64, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc)
-        \\  br label %loop
-        \\loop:
-        \\
-    ;
-    const legacy_tail =
-        \\  br label %loop
-        \\}
-        \\
-    ;
-    const repeat = struct {
-        fn ir(comptime n: usize) []const u8 {
-            comptime var body: []const u8 = legacy_head;
-            inline for (0..n) |_| body = body ++ legacy_get_ptr;
-            return body ++ legacy_tail;
-        }
-    };
-    const legacy_at_budget_ir = comptime repeat.ir(11);
-    const at_m = try lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, legacy_at_budget_ir, null);
-    try std.testing.expectEqual(@as(usize, 11), at_m.scratch_coop_loop_get_ptr_count);
-
-    const legacy_over_budget_ir = comptime repeat.ir(12);
     try std.testing.expectError(
         error.ScratchCoopTensorInLoop,
-        lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, legacy_over_budget_ir, null),
+        lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, former_pin_ir, null),
     );
 }
