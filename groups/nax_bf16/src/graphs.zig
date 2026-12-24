@@ -112,6 +112,7 @@ const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -517,8 +518,8 @@ fn refNaxBf16MoeCore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_bf16_moe_core");
 }
 
-fn refNaxBf16MoeWeightedScatterStore(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("nax_bf16_moe_weighted_scatter_store");
+fn refNaxBf16MoeDetI32ScatterStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_moe_det_i32_scatter_store");
 }
 
 const NAX_BF16_NARROW_CORE_CONTRACT: c.NodeContract = .{
@@ -593,21 +594,22 @@ pub const graph_nax_bf16_narrow_nt_bf16: tree.Graph = makeNaxBf16NarrowGraph(
     &node_nax_bf16_store_bf16,
 );
 
-pub const node_nax_bf16_moe_weighted_scatter_store: tree.KernelNode = tree.KernelNode.init(
-    "nax_bf16_moe_weighted_scatter_store",
+pub const node_nax_bf16_moe_det_i32_scatter_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_bf16_moe_det_i32_scatter_store",
     .{
         .role = .hook_epilogue,
         .in_arity = 1,
         .out_arity = 1,
         .granularity = .tile_2d,
         .supported_tiles = &TILE_NAX_BF16,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32 }},
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
         .operands = &.{
             .{ .name = "scatter_indices", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
             .{ .name = "route_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
-            .{ .name = "y_out", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "y_acc", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "y_hi", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
         },
         .needs_context = .{
             .row_idx = true,
@@ -623,20 +625,58 @@ pub const node_nax_bf16_moe_weighted_scatter_store: tree.KernelNode = tree.Kerne
         .load_schedule = .default,
         .block_m = 16,
         .block_k = 16,
-        .cpp_symbol = "NaxBf16MoeWeightedScatterStore",
+        .cpp_symbol = "NaxBf16MoeDetI32ScatterStore",
         .cpp_header = "nax_bf16/nax_bf16_moe_core.qkh.hpp",
     },
-    refNaxBf16MoeWeightedScatterStore,
+    refNaxBf16MoeDetI32ScatterStore,
     METAL_ONLY_BACKEND,
     null,
     null,
+);
+
+pub const node_nax_bf16_moe_det_i32_ovf_flags: tree.KernelNode = tree.KernelNode.init(
+    "nax_bf16_moe_det_i32_ovf_flags",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_ovf", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "y_row_ovf", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = false,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 16,
+        .cpp_symbol = "NaxBf16MoeDetI32OvfFlags",
+        .cpp_header = "nax_bf16/nax_bf16_moe_core.qkh.hpp",
+    },
+    refNaxBf16MoeDetI32ScatterStore,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_nax_bf16_moe_det_i32_scatter_store,
 );
 
 const NAX_BF16_MOE_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
     .allowed_value_types = ALL_VT,
     .allowed_addr_spaces = ALL_ADDR,
     .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED,
-    .max_buffers = 8,
+    .max_buffers = 14,
 };
 
 pub const NAX_BF16_MOE_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
@@ -647,11 +687,17 @@ pub const NAX_BF16_MOE_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     .store = .{
         .accepted_granularity = .tile_2d,
         .accepted_tiles = &TILE_NAX_BF16,
-        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_U32 },
+            .{ .in = VT_U32, .out = VT_I32 },
+            .{ .in = VT_F32, .out = VT_I32 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = NAX_BF16_MATMUL_SLOT_CONTRACTS.store.available_context,
-        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 4 },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 8 },
         .supports_load_before_prologue = false,
     },
 };
@@ -731,11 +777,11 @@ pub const graph_nax_bf16_moe_nt_bf16: tree.Graph = makeNaxBf16MoeGraph(
     &node_nax_bf16_store_bf16,
 );
 
-/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (direct BF16 NT, weighted f32 scatter-add).
-pub const graph_nax_bf16_moe_nt_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
-    "nax_bf16_moe_nt_scatter_f32",
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (direct BF16 NT, deterministic Q31.22 DET_I32=2 scatter-add).
+pub const graph_nax_bf16_moe_nt_scatter_det_i32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_nt_scatter_det_i32",
     &node_bf16_dense_weight_loader,
-    &node_nax_bf16_moe_weighted_scatter_store,
+    &node_nax_bf16_moe_det_i32_ovf_flags,
 );
 
 /// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable MLX affine Q4_G64, grouped BF16 output).
@@ -745,11 +791,11 @@ pub const graph_nax_bf16_moe_q4_g64_bf16: tree.Graph = makeNaxBf16MoeGraph(
     &node_nax_bf16_store_bf16,
 );
 
-/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable MLX affine Q4_G64, weighted f32 scatter-add).
-pub const graph_nax_bf16_moe_q4_g64_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
-    "nax_bf16_moe_q4_g64_scatter_f32",
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable MLX affine Q4_G64, deterministic Q31.22 DET_I32=2 scatter-add).
+pub const graph_nax_bf16_moe_q4_g64_scatter_det_i32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_q4_g64_scatter_det_i32",
     &node_mlx_affine_q4_g64_weight_loader,
-    &node_nax_bf16_moe_weighted_scatter_store,
+    &node_nax_bf16_moe_det_i32_ovf_flags,
 );
 
 // ── Row-Invariant Affine Q4-G64 SIMT GEMV (BF16 / F16 / F32) ─────────────────
@@ -1192,9 +1238,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_g64_bf16, .layout = LAYOUT_DENSE_NT },
     .{ .graph = graph_nax_bf16_narrow_nt_bf16, .layout = LAYOUT_NARROW_NT },
     .{ .graph = graph_nax_bf16_moe_nt_bf16, .layout = LAYOUT_MOE_NT },
-    .{ .graph = graph_nax_bf16_moe_nt_scatter_f32, .layout = LAYOUT_MOE_NT },
+    .{ .graph = graph_nax_bf16_moe_nt_scatter_det_i32, .layout = LAYOUT_MOE_NT, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_moe_q4_g64_bf16, .layout = LAYOUT_MOE_NT },
-    .{ .graph = graph_nax_bf16_moe_q4_g64_scatter_f32, .layout = LAYOUT_MOE_NT },
+    .{ .graph = graph_nax_bf16_moe_q4_g64_scatter_det_i32, .layout = LAYOUT_MOE_NT, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_bf16, .layout = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_f16, .layout = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_bf16_q4_g64_row_inv_f32, .layout = null, .math_mode = "mlx_safe" },

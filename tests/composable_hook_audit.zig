@@ -258,9 +258,34 @@ test "composable_hook_audit: 100% of walked group kernel headers invoke real Bin
         }
     }
     // Walk must discover every `.qkh.hpp` across all 4 active groups (`nax_bf16`, `nax_int8`, `attn`, `qwen4`)
-    // and audit all 30 active `struct *Core` definitions (DS41 is deferred).
+    // and audit all 31 active `struct *Core` definitions (DS41 is deferred).
     try testing.expectEqual(@as(usize, 25), total_files);
-    try testing.expectEqual(@as(usize, 30), total_cores);
+    try testing.expectEqual(@as(usize, 31), total_cores);
+}
+
+test "composable_hook_audit: zero nondeterministic atomic_float in any group kernel header" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    for (AUDITED_KERNEL_DIRS) |dir_rel| {
+        var dir = try cwd.openDir(io, dir_rel, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(testing.allocator);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".qkh.hpp")) continue;
+            const full_rel = try std.fs.path.join(testing.allocator, &.{ dir_rel, entry.path });
+            defer testing.allocator.free(full_rel);
+            const bytes = try cwd.readFileAlloc(io, full_rel, testing.allocator, .limited(2 * 1024 * 1024));
+            defer testing.allocator.free(bytes);
+            const stripped = try stripCommentsAndStrings(testing.allocator, bytes);
+            defer testing.allocator.free(stripped);
+            if (std.mem.indexOf(u8, stripped, "atomic_float") != null) {
+                std.debug.print("FAIL: nondeterministic atomic_float found in {s}\n", .{full_rel});
+                return error.NondeterministicFloatAtomicFound;
+            }
+        }
+    }
 }
 
 test "composable_hook_audit: red-first mutants catch stub, comment-only, and unused-typedef cores" {

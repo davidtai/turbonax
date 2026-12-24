@@ -6,7 +6,7 @@
 //!   1. `turbonax_nax_bf16` (Standard BF16 NAX):
 //!      - Dense BM=64 NT & Narrow BM=16 NT (aligned, M > 64 multi-tile, non-aligned K-tail)
 //!      - Dense MLX Q4 G64 (`gemm_q4_g64_bf16`)
-//!      - Composable MoE Grouped-GEMM (BM=32) + weighted atomic f32 scatter-add (`moe_nt_bf16`, `moe_nt_scatter_f32`)
+//!      - Composable MoE Grouped-GEMM (BM=32) + deterministic Q31.22 DET_I32=2 scatter-add (`moe_nt_bf16`, `moe_nt_scatter_det_i32`)
 //!   2. `turbonax_nax_int8` (Fast 8-bit NAX):
 //!      - Dense BM=64 INT8 B256F & HINT4L G16
 //!      - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`i8_b256f` M=1/M=4, `hint4l_g16` M=1)
@@ -324,7 +324,11 @@ test "gpu-parity nax_bf16: MoE grouped-GEMM + weighted atomic f32 scatter-add (B
     const x = try arena.allocTensor(&.{ T_TOK, K }, .bfloat16);
     const w = try arena.allocTensor(&.{ E * N, K }, .bfloat16);
     const y_grp = try arena.allocTensor(&.{ total, N }, .bfloat16);
-    const y_scat = try arena.allocTensor(&.{ T_TOK, N }, .float32);
+    const y_acc = try arena.allocTensor(&.{ T_TOK, N }, .int32);
+    const y_hi = try arena.allocTensor(&.{ T_TOK, N }, .int32);
+    const y_ovf = try arena.allocTensor(&.{1}, .uint32);
+    const y_rovf = try arena.allocTensor(&.{(T_TOK + 31) / 32}, .uint32);
+    const y_scat = try arena.allocTensor(&.{ T_TOK, N }, .bfloat16);
 
     @memcpy(expert_offsets.hostSlice(u32).?, &offsets);
     var prng = std.Random.DefaultPrng.init(0x60E_BF16);
@@ -340,7 +344,10 @@ test "gpu-parity nax_bf16: MoE grouped-GEMM + weighted atomic f32 scatter-add (B
     }
     fillRandomBf16(x.hostSlice(u16).?, 0x60E_1111, 0.4);
     fillRandomBf16(w.hostSlice(u16).?, 0x60E_2222, 0.4);
-    @memset(y_scat.hostSlice(f32).?, 0.0);
+    @memset(y_acc.hostSlice(i32).?, 0);
+    @memset(y_hi.hostSlice(i32).?, 0);
+    @memset(y_ovf.hostSlice(u32).?, 0);
+    @memset(y_rovf.hostSlice(u32).?, 0);
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
@@ -362,17 +369,25 @@ test "gpu-parity nax_bf16: MoE grouped-GEMM + weighted atomic f32 scatter-add (B
         .{ .expert_offsets = expert_offsets, .token_indices = token_indices },
         x,
         .{ .dense_bf16_nt = .{ .weight = w } },
-        .{ .weighted_scatter_f32 = .{ .scatter_indices = scatter_indices, .route_weights = route_weights } },
-        y_scat,
+        .{ .det_i32_scatter = .{ .scatter_indices = scatter_indices, .route_weights = route_weights, .y_hi = y_hi, .y_ovf = y_ovf, .y_row_ovf = y_rovf } },
+        y_acc,
         max_tiles,
     );
+    enc.memoryBarrierBuffers();
+    _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_acc = y_acc,
+        .y_hi = y_hi,
+        .y_ovf = y_ovf,
+        .y_row_ovf = y_rovf,
+        .y_out = y_scat,
+    });
     enc.end();
     _ = try cb.commitAndWait();
 
     const xh = x.hostSlice(u16).?;
     const wh = w.hostSlice(u16).?;
     const ygh = y_grp.hostSlice(u16).?;
-    const ysh = y_scat.hostSlice(f32).?;
+    const ysh = y_scat.hostSlice(u16).?;
     var ref_scat = try std.testing.allocator.alloc(f64, T_TOK * N);
     defer std.testing.allocator.free(ref_scat);
     @memset(ref_scat, 0.0);
@@ -392,9 +407,10 @@ test "gpu-parity nax_bf16: MoE grouped-GEMM + weighted atomic f32 scatter-add (B
         }
     }
     for (0..T_TOK * N) |i| {
-        try std.testing.expect(@abs(@as(f64, ysh[i]) - ref_scat[i]) <= @max(0.08, 0.03 * @abs(ref_scat[i])));
+        const got_s = @as(f64, qs.bf16ToF32(ysh[i]));
+        try std.testing.expect(@abs(got_s - ref_scat[i]) <= @max(0.08, 0.03 * @abs(ref_scat[i])));
     }
-    std.debug.print("[turbonax gpu-parity nax_bf16] MoE grouped + weighted scatter-add (E=4, empty + >BM) PASS\n", .{});
+    std.debug.print("[turbonax gpu-parity nax_bf16] MoE grouped + deterministic DET_I32 scatter-add (E=4, empty + >BM) PASS\n", .{});
 }
 
 // ============================================================================

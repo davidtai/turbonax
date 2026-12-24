@@ -339,6 +339,48 @@ pub fn build(b: *std.Build) void {
     const gpu_ab_compile_step = b.step("gpu-ab-compile", "Compile-check gpu-ab-gate without running GPU tests");
     gpu_ab_compile_step.dependOn(&gpu_ab_gate.step);
 
+    // Deterministic BF16/Q4_G64 MoE DET_I32=2 scatter 20x repeatability + paired A/B/B/A speed gate.
+    const det_gate_imports = gpu_imports ++ [_]std.Build.Module.Import{
+        .{ .name = "quickgroup_fusion", .module = fusion_mod },
+    };
+    const gpu_bf16_moe_det_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_moe_det_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &det_gate_imports,
+    });
+    const gpu_bf16_moe_det_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_moe_det_gate.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &det_gate_imports,
+    });
+    const gpu_bf16_moe_det_parity = b.addTest(.{
+        .name = "turbonax-bf16-moe-det-parity",
+        .root_module = gpu_bf16_moe_det_parity_mod,
+        .filters = &.{"gpu-bf16-moe-det-parity:"},
+    });
+    const gpu_bf16_moe_det_gate = b.addTest(.{
+        .name = "turbonax-bf16-moe-det-gate",
+        .root_module = gpu_bf16_moe_det_gate_mod,
+        .filters = &.{"gpu-bf16-moe-det-gate:"},
+    });
+    const gpu_bf16_moe_det_compile_step = b.step("gpu-bf16-moe-det-compile", "Compile deterministic BF16/Q4_G64 MoE scatter 20x repeatability & speed gate");
+    gpu_bf16_moe_det_compile_step.dependOn(&gpu_bf16_moe_det_parity.step);
+    gpu_bf16_moe_det_compile_step.dependOn(&gpu_bf16_moe_det_gate.step);
+
+    const run_bf16_moe_det_parity = b.addRunArtifact(gpu_bf16_moe_det_parity);
+    run_bf16_moe_det_parity.has_side_effects = true;
+    const gpu_bf16_moe_det_parity_step = b.step("gpu-bf16-moe-det-parity", "Run deterministic BF16/Q4_G64 MoE scatter overflow + 20x repeatability at M=2600 & M=17725 (no timing)");
+    gpu_bf16_moe_det_parity_step.dependOn(&run_bf16_moe_det_parity.step);
+
+    const run_bf16_moe_det_gate = b.addRunArtifact(gpu_bf16_moe_det_gate);
+    run_bf16_moe_det_gate.has_side_effects = true;
+    const gpu_bf16_moe_det_gate_step = b.step("gpu-bf16-moe-det-gate", "Run deterministic BF16/Q4_G64 MoE scatter 20x repeatability + positive control + paired A/B/B/A speed at M=2600 & M=17725");
+    gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
+
     // Complete Qwen4 hot-graph paired A/B/B/A gate + HcMix vs v1 small-M NAX cost + 116-graph accounting.
     const gpu_qwen4_hot_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qwen4_hot_abba_gate.zig"),

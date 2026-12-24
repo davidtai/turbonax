@@ -71,7 +71,7 @@ test "turbonax-nax-bf16: all 14 graphs validate comptime and have exact ABI size
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(SigtabSwigluJoinedParams));
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
-        try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 10);
+        try std.testing.expect(abi.buffers.len >= 3 and abi.buffers.len <= 12);
     }
 }
 

@@ -4,7 +4,7 @@
 //! Covers additional kept variants from the 57-graph catalog:
 //!   Test 1 (`turbonax_nax_bf16`):
 //!     - `nax_bf16_moe_q4_g64_bf16`
-//!     - `nax_bf16_moe_q4_g64_scatter_f32`
+//!     - `nax_bf16_moe_q4_g64_scatter_det_i32` + `nax_int8_moe_det_i32_finalize_bf16`
 //!   Test 2 (`turbonax_nax_int8`):
 //!     - `nax_int8_gemm_i8_b256f_bf16` (M>64, N>128 partial edge)
 //!     - `nax_int8_narrow_m16_bn64_bf16` (4-SG K-split TG reduction)
@@ -69,7 +69,7 @@ fn fillRandomPosF32(slice: []f32, seed: u64, lo: f32, hi: f32) void {
 // Test 1: Kept `turbonax_nax_bf16` MoE Q4_G64 Variants
 // ============================================================================
 
-test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
+test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & deterministic DET_I32 scatter" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
@@ -96,7 +96,11 @@ test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
     const ws = try arena.allocTensor(&.{ E * N, n_grp }, .bfloat16);
     const wb = try arena.allocTensor(&.{ E * N, n_grp }, .bfloat16);
     const y_q4_grp = try arena.allocTensor(&.{ total, N }, .bfloat16);
-    const y_q4_scat = try arena.allocTensor(&.{ T_TOK, N }, .float32);
+    const y_q4_acc = try arena.allocTensor(&.{ T_TOK, N }, .int32);
+    const y_q4_hi = try arena.allocTensor(&.{ T_TOK, N }, .int32);
+    const y_q4_ovf = try arena.allocTensor(&.{1}, .uint32);
+    const y_q4_rovf = try arena.allocTensor(&.{(T_TOK + 31) / 32}, .uint32);
+    const y_q4_scat = try arena.allocTensor(&.{ T_TOK, N }, .bfloat16);
 
     @memcpy(expert_offsets.hostSlice(u32).?, &offsets);
     var prng = std.Random.DefaultPrng.init(0x100B_0500);
@@ -114,7 +118,10 @@ test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
     for (wq.hostSlice(u32).?) |*v| v.* = r.int(u32);
     fillRandomBf16(ws.hostSlice(u16).?, 0x100B_0504, 0.08);
     fillRandomBf16(wb.hostSlice(u16).?, 0x100B_0505, 0.25);
-    @memset(y_q4_scat.hostSlice(f32).?, 0.0);
+    @memset(y_q4_acc.hostSlice(i32).?, 0);
+    @memset(y_q4_hi.hostSlice(i32).?, 0);
+    @memset(y_q4_ovf.hostSlice(u32).?, 0);
+    @memset(y_q4_rovf.hostSlice(u32).?, 0);
 
     const routing: bf16.moe_dispatch.MoeRoutingSpec = .{
         .expert_offsets = expert_offsets,
@@ -144,12 +151,20 @@ test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
         routing,
         x,
         q4_weight,
-        .{ .weighted_scatter_f32 = .{ .scatter_indices = scatter_indices, .route_weights = route_weights } },
-        y_q4_scat,
+        .{ .det_i32_scatter = .{ .scatter_indices = scatter_indices, .route_weights = route_weights, .y_hi = y_q4_hi, .y_ovf = y_q4_ovf, .y_row_ovf = y_q4_rovf } },
+        y_q4_acc,
         max_tiles,
     );
+    enc.memoryBarrierBuffers();
+    _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_acc = y_q4_acc,
+        .y_hi = y_q4_hi,
+        .y_ovf = y_q4_ovf,
+        .y_row_ovf = y_q4_rovf,
+        .y_out = y_q4_scat,
+    });
     try std.testing.expectEqual(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_bf16, res_q4_grp.plan.selection.graph_id);
-    try std.testing.expectEqual(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_scatter_f32, res_q4_scat.plan.selection.graph_id);
+    try std.testing.expectEqual(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_scatter_det_i32, res_q4_scat.plan.selection.graph_id);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -158,7 +173,7 @@ test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
     const wsh = ws.hostSlice(u16).?;
     const wbh = wb.hostSlice(u16).?;
     const yqgh = y_q4_grp.hostSlice(u16).?;
-    const yqsh = y_q4_scat.hostSlice(f32).?;
+    const yqsh = y_q4_scat.hostSlice(u16).?;
 
     const ref_scat = try std.testing.allocator.alloc(f64, T_TOK * N);
     defer std.testing.allocator.free(ref_scat);
@@ -189,11 +204,12 @@ test "gpu-parity-100pct nax_bf16: MoE Q4_G64 grouped & weighted f32 scatter" {
     }
     var max_err_q4s: f64 = 0.0;
     for (0..T_TOK * N) |i| {
-        const err_s = @abs(@as(f64, yqsh[i]) - ref_scat[i]);
+        const got_s = @as(f64, qs.bf16ToF32(yqsh[i]));
+        const err_s = @abs(got_s - ref_scat[i]);
         if (err_s > max_err_q4s) max_err_q4s = err_s;
         try std.testing.expect(err_s <= @max(0.12, 0.03 * @abs(ref_scat[i])));
     }
-    std.debug.print("[turbonax gpu-parity-100pct nax_bf16] MoE q4_g64 ({e:.3}) + q4_g64_scatter ({e:.3}) PASS\n", .{ max_err_q4g, max_err_q4s });
+    std.debug.print("[turbonax gpu-parity-100pct nax_bf16] MoE q4_g64 ({e:.3}) + q4_g64_scatter_det_i32 ({e:.3}) PASS\n", .{ max_err_q4g, max_err_q4s });
 }
 
 // ============================================================================
