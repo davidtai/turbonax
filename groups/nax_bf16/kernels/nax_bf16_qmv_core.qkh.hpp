@@ -342,91 +342,53 @@ struct MlxAffineQmvWideCore {
         const device bfloat* brow = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases) +
             static_cast<size_t>(row) * static_cast<size_t>(in_g);
 
+        // Same loop shape as MLX's `qmv_wide_impl`: rolled sub-chunk and vector loops over small
+        // arrays and scalar x loads. Fully unrolling them (8 sub-chunks x vecs x 8 products, plus
+        // a second aligned-load path) made the kernel 2-6x slower than stock's with the same bits.
         const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
-        const device bfloat* xv0 = x_base + static_cast<size_t>((vec0 + 0 < M - 1) ? (vec0 + 0) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv1 = x_base + static_cast<size_t>((vec0 + 1 < M - 1) ? (vec0 + 1) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv2 = x_base + static_cast<size_t>((vec0 + 2 < M - 1) ? (vec0 + 2) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv3 = x_base + static_cast<size_t>((vec0 + 3 < M - 1) ? (vec0 + 3) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv4 = x_base + static_cast<size_t>((vec0 + 4 < M - 1) ? (vec0 + 4) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv5 = x_base + static_cast<size_t>((vec0 + 5 < M - 1) ? (vec0 + 5) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv6 = x_base + static_cast<size_t>((vec0 + 6 < M - 1) ? (vec0 + 6) : (M - 1)) * static_cast<size_t>(K);
-        const device bfloat* xv7 = x_base + static_cast<size_t>((vec0 + 7 < M - 1) ? (vec0 + 7) : (M - 1)) * static_cast<size_t>(K);
+        const device bfloat* xv[VECS_PER_TG];
+        for (int v = 0; v < static_cast<int>(VECS_PER_TG); v++) {
+            xv[v] = x_base + static_cast<size_t>(metal::min(vec0 + v, M - 1)) * static_cast<size_t>(K);
+        }
 
-        float res0 = 0.0f, res1 = 0.0f, res2 = 0.0f, res3 = 0.0f;
-        float res4 = 0.0f, res5 = 0.0f, res6 = 0.0f, res7 = 0.0f;
-
-        const bool x_al16 = ((reinterpret_cast<qs_u64>(x_base) & 15ull) == 0ull) && ((K & 7) == 0);
-
-        #define QS_WIDE_ACCUM_ROW(VIDX, XVP, RES)                                                      \
-            if constexpr (VECS_PER_TG > (VIDX)) {                                                      \
-                const device bfloat* xc = (XVP) + k0;                                                  \
-                float acc = 0.0f;                                                                      \
-                if (x_al16) {                                                                          \
-                    const uint4 xu = *reinterpret_cast<const device uint4*>(xc);                       \
-                    const metal::vec<bfloat, 4> xb0 = as_type<metal::vec<bfloat, 4>>(xu.xy);           \
-                    const metal::vec<bfloat, 4> xb1 = as_type<metal::vec<bfloat, 4>>(xu.zw);           \
-                    acc += static_cast<float>(xb0[0]) * w_dq.lo.x;                                     \
-                    acc += static_cast<float>(xb0[1]) * w_dq.lo.y;                                     \
-                    acc += static_cast<float>(xb0[2]) * w_dq.lo.z;                                     \
-                    acc += static_cast<float>(xb0[3]) * w_dq.lo.w;                                     \
-                    acc += static_cast<float>(xb1[0]) * w_dq.hi.x;                                     \
-                    acc += static_cast<float>(xb1[1]) * w_dq.hi.y;                                     \
-                    acc += static_cast<float>(xb1[2]) * w_dq.hi.z;                                     \
-                    acc += static_cast<float>(xb1[3]) * w_dq.hi.w;                                     \
-                } else {                                                                               \
-                    acc += static_cast<float>(xc[0]) * w_dq.lo.x;                                      \
-                    acc += static_cast<float>(xc[1]) * w_dq.lo.y;                                      \
-                    acc += static_cast<float>(xc[2]) * w_dq.lo.z;                                      \
-                    acc += static_cast<float>(xc[3]) * w_dq.lo.w;                                      \
-                    acc += static_cast<float>(xc[4]) * w_dq.hi.x;                                      \
-                    acc += static_cast<float>(xc[5]) * w_dq.hi.y;                                      \
-                    acc += static_cast<float>(xc[6]) * w_dq.hi.z;                                      \
-                    acc += static_cast<float>(xc[7]) * w_dq.hi.w;                                      \
-                }                                                                                      \
-                (RES) += acc;                                                                          \
-            }
+        float result[VECS_PER_TG] = {0};
 
         for (int g = static_cast<int>(k_lane); g < in_g; g += static_cast<int>(K_LANES)) {
             const float scale = static_cast<float>(srow[g]);
             const float bias = static_cast<float>(brow[g]);
-            #pragma clang loop unroll(full)
-            for (qs_u32 sc = 0u; sc < SUB_CHUNKS; ++sc) {
-                const int k0 = g * static_cast<int>(GROUP_SIZE) + static_cast<int>(sc * SUB);
+#pragma unroll
+            for (int sc = 0; sc < static_cast<int>(SUB_CHUNKS); sc++) {
+                const int k0 = g * static_cast<int>(GROUP_SIZE) + sc * static_cast<int>(SUB);
                 const device uint8_t* wc = wrow + static_cast<size_t>((k0 * static_cast<int>(BITS)) / 8);
-                const auto w_dq = WL::dequant_sub8_f32(wc, scale, bias);
-                QS_WIDE_ACCUM_ROW(0u, xv0, res0);
-                QS_WIDE_ACCUM_ROW(1u, xv1, res1);
-                QS_WIDE_ACCUM_ROW(2u, xv2, res2);
-                QS_WIDE_ACCUM_ROW(3u, xv3, res3);
-                QS_WIDE_ACCUM_ROW(4u, xv4, res4);
-                QS_WIDE_ACCUM_ROW(5u, xv5, res5);
-                QS_WIDE_ACCUM_ROW(6u, xv6, res6);
-                QS_WIDE_ACCUM_ROW(7u, xv7, res7);
+                const auto dq = WL::dequant_sub8_f32(wc, scale, bias);
+                const float w_dq[SUB] = { dq.lo.x, dq.lo.y, dq.lo.z, dq.lo.w, dq.hi.x, dq.hi.y, dq.hi.z, dq.hi.w };
+#pragma unroll
+                for (int v = 0; v < static_cast<int>(VECS_PER_TG); v++) {
+                    const device bfloat* xc = xv[v] + k0;
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < static_cast<int>(SUB); i++) {
+                        acc += static_cast<float>(xc[i]) * w_dq[i];
+                    }
+                    result[v] += acc;
+                }
             }
         }
-        #undef QS_WIDE_ACCUM_ROW
-
-        #define QS_WIDE_REDUCE_AND_STORE(VIDX, RES)                                                    \
-            if constexpr (VECS_PER_TG > (VIDX)) {                                                      \
-                (RES) += metal::simd_shuffle_down((RES), 4);                                           \
-                (RES) += metal::simd_shuffle_down((RES), 2);                                           \
-                (RES) += metal::simd_shuffle_down((RES), 1);                                           \
-                if (k_lane == 0u && out_row < N && (vec0 + static_cast<int>(VIDX) < M)) {              \
-                    y_base[static_cast<size_t>(vec0 + static_cast<int>(VIDX)) * static_cast<size_t>(N) + static_cast<size_t>(out_row)] = \
-                        static_cast<bfloat>(RES);                                                      \
-                }                                                                                      \
-            }
 
         device bfloat* y_base = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        QS_WIDE_REDUCE_AND_STORE(0u, res0);
-        QS_WIDE_REDUCE_AND_STORE(1u, res1);
-        QS_WIDE_REDUCE_AND_STORE(2u, res2);
-        QS_WIDE_REDUCE_AND_STORE(3u, res3);
-        QS_WIDE_REDUCE_AND_STORE(4u, res4);
-        QS_WIDE_REDUCE_AND_STORE(5u, res5);
-        QS_WIDE_REDUCE_AND_STORE(6u, res6);
-        QS_WIDE_REDUCE_AND_STORE(7u, res7);
-        #undef QS_WIDE_REDUCE_AND_STORE
+        for (int v = 0; v < static_cast<int>(VECS_PER_TG); v++) {
+            result[v] += metal::simd_shuffle_down(result[v], 4);
+            result[v] += metal::simd_shuffle_down(result[v], 2);
+            result[v] += metal::simd_shuffle_down(result[v], 1);
+        }
+        if (k_lane == 0u && out_row < N) {
+            for (int v = 0; v < static_cast<int>(VECS_PER_TG); v++) {
+                if (vec0 + v < M) {
+                    y_base[static_cast<size_t>(vec0 + v) * static_cast<size_t>(N) + static_cast<size_t>(out_row)] =
+                        static_cast<bfloat>(result[v]);
+                }
+            }
+        }
 #else
         (void)b;
         (void)p;

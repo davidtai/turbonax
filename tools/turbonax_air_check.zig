@@ -214,7 +214,13 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
 });
 
+/// `nax_bf16_qmv_wide_*` keeps MLX `qmv_wide_impl`'s three small arrays (`xv`, `result`, `w_dq`)
+/// with its rolled loops; unrolling them away made the kernel 2-6x slower than stock's.
+const QMV_WIDE_PREFIX = "nax_bf16_qmv_wide_";
+const QMV_WIDE_ALLOCAS: usize = 3;
+
 fn stackAllocaBudget(id: []const u8) usize {
+    if (std.mem.startsWith(u8, id, QMV_WIDE_PREFIX)) return QMV_WIDE_ALLOCAS;
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
 }
 
