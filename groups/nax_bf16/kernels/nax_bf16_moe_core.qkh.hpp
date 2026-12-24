@@ -42,12 +42,22 @@ struct NaxBf16MoeDetI32OvfFlags {
 /// store epilogue (`.store` slot on `NaxBf16MoeCore`, chained after `NaxBf16MoeDetI32OvfFlags`).
 /// Uses native hardware 32-bit integer `atomic_fetch_add_explicit` (associative modulo 2^32,
 /// 100% bit-identical across arbitrary GPU threadgroup scheduling orders):
-///   - Fast path (`!simd_any(is_ovf)`, `|val| < 32.0f`):
+///   - IEEE-754 integer bit-mask check (`(as_type<uint>(val) & 0x7FFFFFFFu) < 0x42000000u`),
+///     immune to `-fmetal-math-mode=fast` NaN/Inf assumptions and avoiding per-element `simd_any`:
+///   - Fast path (`|val| < 32.0f` finite):
 ///     `atomic_add(y_acc[off], int(rint(val * 4194304.0f)))`
-///   - Unbounded overflow path (`|val| >= 32.0f`):
+///   - Cold overflow path (`|val| >= 32.0f` or non-finite):
 ///     splits `hi = int(trunc(fc * 0.03125f))` and `lo = int(rint((fc - float(hi) * 32.0f) * 4194304.0f))`,
 ///     accumulating into `y_acc`, `y_hi`, `y_ovf[0] = 1u`, and `y_row_ovf[dst_tok >> 5] |= 1u << (dst_tok & 31)`.
 struct NaxBf16MoeDetI32ScatterStore {
+    static QS_DEVICE QS_FORCEINLINE qs_i32 round_even_i32(float x) {
+#if defined(__METAL_VERSION__)
+        return (qs_i32)metal::rint(x);
+#else
+        return (qs_i32)__builtin_rintf(x);
+#endif
+    }
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_u32 v_bits, QS_CONST_REF(CtxT) ctx) {
 #if defined(__METAL_VERSION__)
@@ -60,15 +70,13 @@ struct NaxBf16MoeDetI32ScatterStore {
         const float fv = raw * ctx.qs__op_route_weights[ctx.row_idx];
         const qs_u64 off = (qs_u64)dst + (qs_u64)ctx.col_idx;
         if (fv > -32.0f && fv < 32.0f) {
-            const float scaled = fv * 4194304.0f;
-            const qs_i32 lo = (qs_i32)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+            const qs_i32 lo = round_even_i32(fv * 4194304.0f);
             ctx.qs__op_y_acc[off] += lo;
             return lo;
         }
         const float fc = (fv < -2147483648.0f) ? -2147483648.0f : ((fv > 2147483648.0f) ? 2147483648.0f : fv);
         const qs_i32 hi = (qs_i32)(fc * 0.03125f);
-        const float rem = (fc - (float)hi * 32.0f) * 4194304.0f;
-        const qs_i32 lo = (qs_i32)(rem >= 0.0f ? (rem + 0.5f) : (rem - 0.5f));
+        const qs_i32 lo = round_even_i32((fc - (float)hi * 32.0f) * 4194304.0f);
         ctx.qs__op_y_acc[off] += lo;
         ctx.qs__op_y_hi[off] += hi;
         return lo;
@@ -90,68 +98,55 @@ struct NaxBf16MoeDetI32ScatterStore {
         int n_len
     ) {
         device int* y_acc = reinterpret_cast<device int*>(b.qs__op_y_acc);
-        const ushort cap = ushort(cT.get_capacity());
-        for (ushort i = 0; i < cap; ++i) {
-            bool live = false;
-            qs_u32 dst_tok = 0u;
-            size_t off = 0u;
-            float val = 0.0f;
+        for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
             if (cT.is_valid_element(i)) {
                 const auto ids = cT.get_multidimensional_index(i);
                 const int col = (int)ids[0];
                 const int row = (int)ids[1];
                 if (row < m_len && col < n_len) {
-                    live = true;
                     const qs_u32 sorted_row = (qs_u32)(m0 + row);
-                    dst_tok = b.qs__op_scatter_indices[sorted_row];
+                    const qs_u32 dst_tok = b.qs__op_scatter_indices[sorted_row];
                     const float rw = b.qs__op_route_weights[sorted_row];
-                    val = cT[i] * rw;
-                    off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + col);
-                }
-            }
-            const bool is_ovf = live && !(metal::abs(val) < 32.0f);
-            if (!metal::simd_any(is_ovf)) {
-                if (live) {
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_int*>(y_acc + off),
-                        int(metal::rint(val * 4194304.0f)),
-                        memory_order_relaxed
-                    );
-                }
-            } else if (live) {
-                if (!is_ovf) {
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_int*>(y_acc + off),
-                        int(metal::rint(val * 4194304.0f)),
-                        memory_order_relaxed
-                    );
-                } else {
-                    device int* y_hi = reinterpret_cast<device int*>(b.qs__op_y_hi);
-                    device uint* y_ovf = reinterpret_cast<device uint*>(b.qs__op_y_ovf);
-                    device uint* y_row_ovf = reinterpret_cast<device uint*>(b.qs__op_y_row_ovf);
-                    const float fc = metal::clamp(val, -2147483648.0f, 2147483648.0f);
-                    const int hi = int(metal::trunc(fc * 0.03125f));
-                    const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_int*>(y_acc + off),
-                        lo,
-                        memory_order_relaxed
-                    );
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_int*>(y_hi + off),
-                        hi,
-                        memory_order_relaxed
-                    );
-                    atomic_store_explicit(
-                        reinterpret_cast<device atomic_uint*>(y_ovf),
-                        1u,
-                        memory_order_relaxed
-                    );
-                    atomic_fetch_or_explicit(
-                        reinterpret_cast<device atomic_uint*>(y_row_ovf + (dst_tok >> 5u)),
-                        1u << (dst_tok & 31u),
-                        memory_order_relaxed
-                    );
+                    const float val = cT[i] * rw;
+                    const size_t off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + col);
+                    const uint bits = as_type<uint>(val);
+                    const uint mag = bits & 0x7FFFFFFFu;
+                    if (mag < 0x42000000u) {
+                        atomic_fetch_add_explicit(
+                            reinterpret_cast<device atomic_int*>(y_acc + off),
+                            int(metal::rint(val * 4194304.0f)),
+                            memory_order_relaxed
+                        );
+                    } else {
+                        device int* y_hi = reinterpret_cast<device int*>(b.qs__op_y_hi);
+                        device uint* y_ovf = reinterpret_cast<device uint*>(b.qs__op_y_ovf);
+                        device uint* y_row_ovf = reinterpret_cast<device uint*>(b.qs__op_y_row_ovf);
+                        const float fc = (mag >= 0x4F000000u)
+                            ? ((bits & 0x80000000u) ? -2147483648.0f : 2147483648.0f)
+                            : val;
+                        const int hi = int(metal::trunc(fc * 0.03125f));
+                        const int lo = int(metal::rint((fc - float(hi) * 32.0f) * 4194304.0f));
+                        atomic_fetch_add_explicit(
+                            reinterpret_cast<device atomic_int*>(y_acc + off),
+                            lo,
+                            memory_order_relaxed
+                        );
+                        atomic_fetch_add_explicit(
+                            reinterpret_cast<device atomic_int*>(y_hi + off),
+                            hi,
+                            memory_order_relaxed
+                        );
+                        atomic_store_explicit(
+                            reinterpret_cast<device atomic_uint*>(y_ovf),
+                            1u,
+                            memory_order_relaxed
+                        );
+                        atomic_fetch_or_explicit(
+                            reinterpret_cast<device atomic_uint*>(y_row_ovf + (dst_tok >> 5u)),
+                            1u << (dst_tok & 31u),
+                            memory_order_relaxed
+                        );
+                    }
                 }
             }
         }

@@ -420,6 +420,9 @@ fn moeDims(
             const yof = facts.get(.y_ovf) orelse return error.InvalidShape;
             const yrf = facts.get(.y_row_ovf) orelse return error.InvalidShape;
             if (yf.dtype != .int32) return error.InvalidDType;
+            // Q31.22 int32 fast-path headroom: each term < 2^27, so <= 15 terms per output row guarantees
+            // |y_acc| < 15 * 2^27 < 2^31 (no signed int32 wrap).
+            if (@as(u64, total_assignments) > @as(u64, y_rows) * 15) return error.InvalidShape;
             if (scf.ndim != 1 or rwf.ndim != 1) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(scf.shape[0]) != total_assignments) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(rwf.shape[0]) != total_assignments) return error.InvalidShape;
@@ -971,6 +974,18 @@ test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless 
     var alias_facts = det_facts;
     alias_facts.set(.y_hi, y_acc_t.facts());
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_q4_det, .metal, &alias_facts, .{
+        .weight_format = .mlx_q4_g64,
+        .epilogue = .det_i32_scatter,
+        .max_m_tiles_per_expert = 1,
+    }));
+
+    // Q31.22 headroom guard: refuse total_assignments > y_rows * 15 (e.g. 16 assignments for 1 token).
+    const y_acc_1 = try qs.Tensor.initContiguous(@ptrFromInt(0xD000), 0, null, &.{ 1, 135 }, .int32);
+    const y_hi_1 = try qs.Tensor.initContiguous(@ptrFromInt(0xE000), 0, null, &.{ 1, 135 }, .int32);
+    var ovf_topk_facts = det_facts;
+    ovf_topk_facts.set(.y_out, y_acc_1.facts());
+    ovf_topk_facts.set(.y_hi, y_hi_1.facts());
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_q4_det, .metal, &ovf_topk_facts, .{
         .weight_format = .mlx_q4_g64,
         .epilogue = .det_i32_scatter,
         .max_m_tiles_per_expert = 1,
