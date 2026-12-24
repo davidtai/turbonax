@@ -16,6 +16,7 @@ const gdn_graphs = @import("gdn_graphs");
 const hc_graphs = @import("hc_graphs");
 const dense_int8_graphs = @import("dense_int8_graphs");
 const quant_graphs = @import("quant_graphs");
+const dflash2_graphs = @import("dflash2_graphs");
 const sign_lut = @import("sign_lut");
 
 const tree = fusion.tree;
@@ -414,7 +415,9 @@ fn emitOneGraph(
     const needs_h4_decode_defs = comptime blk_h4: {
         for (unique_headers) |hname| {
             if (std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s1_core.qkh.hpp") or
-                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp"))
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp") or
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp") or
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp"))
             {
                 break :blk_h4 true;
             }
@@ -609,6 +612,9 @@ pub fn main(init: std.process.Init) !void {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
     inline for (quant_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
+    inline for (dflash2_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
 

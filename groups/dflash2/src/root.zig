@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+//! TurboNAX v2 DFlash2 drafter & selector kernel group (`groups/dflash2/`).
+
+pub const graphs = @import("graphs.zig");
+pub const dispatch = @import("dispatch.zig");
+
+pub const Error = dispatch.Error;
+pub const AttnSplitPlan = dispatch.AttnSplitPlan;
+pub const planAttnSplits = dispatch.planAttnSplits;
+
+pub const dyn_conv_s0_bundle = dispatch.dyn_conv_s0_bundle;
+pub const dyn_conv_s1_bundle = dispatch.dyn_conv_s1_bundle;
+pub const dyn_conv_s0_lb2_bundle = dispatch.dyn_conv_s0_lb2_bundle;
+pub const dyn_conv_s0_lb3_bundle = dispatch.dyn_conv_s0_lb3_bundle;
+pub const dyn_conv_s0_lb4_bundle = dispatch.dyn_conv_s0_lb4_bundle;
+pub const dyn_conv_s0_lb8_bundle = dispatch.dyn_conv_s0_lb8_bundle;
+pub const dyn_conv_s1_lb2_bundle = dispatch.dyn_conv_s1_lb2_bundle;
+pub const dyn_conv_s1_lb3_bundle = dispatch.dyn_conv_s1_lb3_bundle;
+pub const dyn_conv_s1_lb4_bundle = dispatch.dyn_conv_s1_lb4_bundle;
+pub const dyn_conv_s1_lb8_bundle = dispatch.dyn_conv_s1_lb8_bundle;
+pub const dynConvBundleFor = dispatch.dynConvBundleFor;
+pub const kv_norm_rope_bundle = dispatch.kv_norm_rope_bundle;
+pub const qkv_norm_rope_bundle = dispatch.qkv_norm_rope_bundle;
+pub const swiglu_bundle = dispatch.swiglu_bundle;
+pub const attn_part_bundle = dispatch.attn_part_bundle;
+pub const attn_part_sp_bundle = dispatch.attn_part_sp_bundle;
+pub const attn_merge_bundle = dispatch.attn_merge_bundle;
+pub const edges_probs_bundle = dispatch.edges_probs_bundle;
+pub const scatter_probs_bundle = dispatch.scatter_probs_bundle;
+pub const sampled_select_bundle = dispatch.sampled_select_bundle;
+pub const overlap_verdict_bundle = dispatch.overlap_verdict_bundle;
+
+pub const DynConvSpec = dispatch.DynConvSpec;
+pub const KvNormRopeSpec = dispatch.KvNormRopeSpec;
+pub const QkvNormRopeSpec = dispatch.QkvNormRopeSpec;
+pub const AttnPartSpec = dispatch.AttnPartSpec;
+pub const AttnMergeSpec = dispatch.AttnMergeSpec;
+pub const EdgesProbsSpec = dispatch.EdgesProbsSpec;
+pub const ScatterProbsSpec = dispatch.ScatterProbsSpec;
+pub const SampledSelectSpec = dispatch.SampledSelectSpec;
+pub const OverlapVerdictSpec = dispatch.OverlapVerdictSpec;
+
+pub const validateDynConv = dispatch.validateDynConv;
+pub const encodeDynConvWithPso = dispatch.encodeDynConvWithPso;
+pub const validateKvNormRope = dispatch.validateKvNormRope;
+pub const encodeKvNormRopeWithPso = dispatch.encodeKvNormRopeWithPso;
+pub const validateQkvNormRope = dispatch.validateQkvNormRope;
+pub const encodeQkvNormRopeWithPso = dispatch.encodeQkvNormRopeWithPso;
+pub const validateSwiglu = dispatch.validateSwiglu;
+pub const encodeSwigluWithPso = dispatch.encodeSwigluWithPso;
+pub const validateAttnPart = dispatch.validateAttnPart;
+pub const encodeAttnPartWithPso = dispatch.encodeAttnPartWithPso;
+pub const validateAttnPartSp = dispatch.validateAttnPartSp;
+pub const encodeAttnPartSpWithPso = dispatch.encodeAttnPartSpWithPso;
+pub const validateAttnMerge = dispatch.validateAttnMerge;
+pub const encodeAttnMergeWithPso = dispatch.encodeAttnMergeWithPso;
+pub const validateEdgesProbs = dispatch.validateEdgesProbs;
+pub const encodeEdgesProbsWithPso = dispatch.encodeEdgesProbsWithPso;
+pub const validateScatterProbs = dispatch.validateScatterProbs;
+pub const encodeScatterProbsWithPso = dispatch.encodeScatterProbsWithPso;
+pub const validateSampledSelect = dispatch.validateSampledSelect;
+pub const encodeSampledSelectWithPso = dispatch.encodeSampledSelectWithPso;
+pub const validateOverlapVerdict = dispatch.validateOverlapVerdict;
+pub const encodeOverlapVerdictWithPso = dispatch.encodeOverlapVerdictWithPso;
+
+test {
+    _ = graphs;
+    _ = dispatch;
+}

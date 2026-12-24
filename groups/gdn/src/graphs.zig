@@ -47,8 +47,10 @@ pub const SUPPORTED_WY_MAX_BATCH: u32 = 1;
 /// Served `tnx_gdn_decode_1disp_strided` sequence lengths (`L93` TL=1, `L203` TL=8).
 pub const SUPPORTED_DECODE_1DISP_TLS = [_]u32{ 1, 8 };
 pub const SUPPORTED_DECODE_1DISP_MAX_BATCH: u32 = 1;
-/// Served `tnx_gdn_verify_1disp_fused_ab_final` sequence lengths (`L107` TL=2, `L59` TL=3, `L37` TL=4).
-pub const SUPPORTED_VERIFY_1DISP_TLS = [_]u32{ 2, 3, 4 };
+/// Served `tnx_gdn_verify_1disp_fused_ab_final` linear sequence lengths (`TL=2..8`).
+pub const SUPPORTED_VERIFY_1DISP_TLS = [_]u32{ 2, 3, 4, 5, 6, 7, 8 };
+/// Served `tnx_gdn_verify_1disp_fused_ab` branching-tree sequence lengths (`TL=3..8`).
+pub const SUPPORTED_VERIFY_1DISP_TREE_TLS = [_]u32{ 3, 4, 5, 6, 7, 8 };
 pub const SUPPORTED_VERIFY_1DISP_MAX_BATCH: u32 = 1;
 
 // Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
@@ -62,6 +64,10 @@ pub const VERIFY_1DISP_AB_SMEM_BYTES: u32 = 32 * 4 * 4; // 512
 pub const VERIFY_1DISP_TL2_SMEM_BYTES: u32 = 2 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 2592
 pub const VERIFY_1DISP_TL3_SMEM_BYTES: u32 = 3 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 3632
 pub const VERIFY_1DISP_TL4_SMEM_BYTES: u32 = 4 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 4672
+pub const VERIFY_1DISP_TL5_SMEM_BYTES: u32 = 5 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 5712
+pub const VERIFY_1DISP_TL6_SMEM_BYTES: u32 = 6 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 6752
+pub const VERIFY_1DISP_TL7_SMEM_BYTES: u32 = 7 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 7792
+pub const VERIFY_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 8832
 
 comptime {
     // Mirror v1 Metal static_asserts and host preconditions directly on the single-owner constants.
@@ -1104,13 +1110,17 @@ pub const graph_gdn_decode_1disp_strided_tl8_bf16 =
     makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, 8, DECODE_1DISP_TL8_SMEM_BYTES);
 
 // ============================================================================
-// 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab_final`, TL in {2, 3, 4})
+// 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab[_final]`, linear TL=2..8, tree TL=3..8)
 // ============================================================================
 
 const TILES_V1D = [_]c.TileShape{
     .{ .m = 2, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
     .{ .m = 3, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
     .{ .m = 4, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
+    .{ .m = 5, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
+    .{ .m = 6, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
+    .{ .m = 7, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
+    .{ .m = 8, .n = SUPPORTED_DK, .k = SUPPORTED_DK },
 };
 
 fn makeV1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32) tree.KernelNode {
@@ -1156,6 +1166,89 @@ fn makeV1dLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl:
 pub const node_gdn_v1d_bf16_tl2_loader = makeV1dLoader("gdn_v1d_bf16_tl2_loader", "GdnVerify1DispBf16Tl2Loader", 2);
 pub const node_gdn_v1d_bf16_tl3_loader = makeV1dLoader("gdn_v1d_bf16_tl3_loader", "GdnVerify1DispBf16Tl3Loader", 3);
 pub const node_gdn_v1d_bf16_tl4_loader = makeV1dLoader("gdn_v1d_bf16_tl4_loader", "GdnVerify1DispBf16Tl4Loader", 4);
+pub const node_gdn_v1d_bf16_tl5_loader = makeV1dLoader("gdn_v1d_bf16_tl5_loader", "GdnVerify1DispBf16Tl5Loader", 5);
+pub const node_gdn_v1d_bf16_tl6_loader = makeV1dLoader("gdn_v1d_bf16_tl6_loader", "GdnVerify1DispBf16Tl6Loader", 6);
+pub const node_gdn_v1d_bf16_tl7_loader = makeV1dLoader("gdn_v1d_bf16_tl7_loader", "GdnVerify1DispBf16Tl7Loader", 7);
+pub const node_gdn_v1d_bf16_tl8_loader = makeV1dLoader("gdn_v1d_bf16_tl8_loader", "GdnVerify1DispBf16Tl8Loader", 8);
+
+fn makeV1dTreeLoader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_V1D,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                roBuf("qkv", VT_BF16),
+                roBuf("x_in", VT_BF16),
+                roBuf("w_ab", VT_BF16),
+                roBuf("conv_state", VT_BF16),
+                roBuf("state_in", VT_BF16),
+                roBuf("conv_w", VT_BF16),
+                roBuf("a_log", VT_BF16),
+                roBuf("dt_bias", VT_BF16),
+                roBuf("q_scale", VT_BF16),
+                roBuf("k_scale", VT_BF16),
+                roBuf("parents", VT_I32),
+                roBuf("z_buf", VT_BF16),
+                roBuf("norm_w", VT_BF16),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = tl,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = "gdn/gdn_verify_1disp_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_gdn_v1d_tree_bf16_tl3_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl3_loader", "GdnVerify1DispTreeBf16Tl3Loader", 3);
+pub const node_gdn_v1d_tree_bf16_tl4_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl4_loader", "GdnVerify1DispTreeBf16Tl4Loader", 4);
+pub const node_gdn_v1d_tree_bf16_tl5_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl5_loader", "GdnVerify1DispTreeBf16Tl5Loader", 5);
+pub const node_gdn_v1d_tree_bf16_tl6_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl6_loader", "GdnVerify1DispTreeBf16Tl6Loader", 6);
+pub const node_gdn_v1d_tree_bf16_tl7_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl7_loader", "GdnVerify1DispTreeBf16Tl7Loader", 7);
+pub const node_gdn_v1d_tree_bf16_tl8_loader = makeV1dTreeLoader("gdn_v1d_tree_bf16_tl8_loader", "GdnVerify1DispTreeBf16Tl8Loader", 8);
+
+pub const node_gdn_v1d_tree_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_v1d_tree_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_V1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            woBuf("x_rot", VT_BF16),
+            woBuf("pk", VT_F32),
+            woBuf("pv", VT_F32),
+            woBuf("pg", VT_F32),
+            woBuf("conv_in", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 3,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnVerify1DispBf16Store",
+        .cpp_header = "gdn/gdn_verify_1disp_core.qkh.hpp",
+    },
+    refStub("gdn_v1d_tree_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
 
 pub const node_gdn_v1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
     "gdn_v1d_bf16_store",
@@ -1190,7 +1283,7 @@ pub const node_gdn_v1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-fn makeV1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
+fn makeV1dGraphWithStore(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime store: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -1224,7 +1317,7 @@ fn makeV1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode
                 METAL_ONLY_BACKEND,
                 .{
                     .in = loader,
-                    .store = &node_gdn_v1d_bf16_store,
+                    .store = store,
                 },
                 makeMapSlots(&TILES_V1D, VT_BF16, VT_BF16),
             ),
@@ -1233,11 +1326,32 @@ fn makeV1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode
 }
 
 pub const graph_gdn_verify_1disp_fused_ab_final_tl2_bf16 =
-    makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl2_bf16", &node_gdn_v1d_bf16_tl2_loader, 2, VERIFY_1DISP_TL2_SMEM_BYTES);
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl2_bf16", &node_gdn_v1d_bf16_tl2_loader, &node_gdn_v1d_bf16_store, 2, VERIFY_1DISP_TL2_SMEM_BYTES);
 pub const graph_gdn_verify_1disp_fused_ab_final_tl3_bf16 =
-    makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl3_bf16", &node_gdn_v1d_bf16_tl3_loader, 3, VERIFY_1DISP_TL3_SMEM_BYTES);
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl3_bf16", &node_gdn_v1d_bf16_tl3_loader, &node_gdn_v1d_bf16_store, 3, VERIFY_1DISP_TL3_SMEM_BYTES);
 pub const graph_gdn_verify_1disp_fused_ab_final_tl4_bf16 =
-    makeV1dGraph("gdn_verify_1disp_fused_ab_final_tl4_bf16", &node_gdn_v1d_bf16_tl4_loader, 4, VERIFY_1DISP_TL4_SMEM_BYTES);
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl4_bf16", &node_gdn_v1d_bf16_tl4_loader, &node_gdn_v1d_bf16_store, 4, VERIFY_1DISP_TL4_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_final_tl5_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl5_bf16", &node_gdn_v1d_bf16_tl5_loader, &node_gdn_v1d_bf16_store, 5, VERIFY_1DISP_TL5_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_final_tl6_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl6_bf16", &node_gdn_v1d_bf16_tl6_loader, &node_gdn_v1d_bf16_store, 6, VERIFY_1DISP_TL6_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_final_tl7_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl7_bf16", &node_gdn_v1d_bf16_tl7_loader, &node_gdn_v1d_bf16_store, 7, VERIFY_1DISP_TL7_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_final_tl8_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_final_tl8_bf16", &node_gdn_v1d_bf16_tl8_loader, &node_gdn_v1d_bf16_store, 8, VERIFY_1DISP_TL8_SMEM_BYTES);
+
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl3_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl3_bf16", &node_gdn_v1d_tree_bf16_tl3_loader, &node_gdn_v1d_tree_bf16_store, 3, VERIFY_1DISP_TL3_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl4_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl4_bf16", &node_gdn_v1d_tree_bf16_tl4_loader, &node_gdn_v1d_tree_bf16_store, 4, VERIFY_1DISP_TL4_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl5_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl5_bf16", &node_gdn_v1d_tree_bf16_tl5_loader, &node_gdn_v1d_tree_bf16_store, 5, VERIFY_1DISP_TL5_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl6_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl6_bf16", &node_gdn_v1d_tree_bf16_tl6_loader, &node_gdn_v1d_tree_bf16_store, 6, VERIFY_1DISP_TL6_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl7_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl7_bf16", &node_gdn_v1d_tree_bf16_tl7_loader, &node_gdn_v1d_tree_bf16_store, 7, VERIFY_1DISP_TL7_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16 =
+    makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl8_bf16", &node_gdn_v1d_tree_bf16_tl8_loader, &node_gdn_v1d_tree_bf16_store, 8, VERIFY_1DISP_TL8_SMEM_BYTES);
 
 // ============================================================================
 // Registered GDN graph table + ABI params structs
@@ -1250,6 +1364,16 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl2_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl3_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl4_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl5_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl6_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl7_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_final_tl8_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl3_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl4_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl5_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl6_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl7_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_rot_and_ab_2048_32_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps1_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps4_bf16, .math_mode = "mlx_safe" },
@@ -1327,7 +1451,7 @@ comptime {
             @sizeOf(NormGateRotParams)
         else if (std.mem.startsWith(u8, rid, "gdn_decode_1disp_strided_"))
             @sizeOf(Decode1DispParams)
-        else if (std.mem.startsWith(u8, rid, "gdn_verify_1disp_fused_ab_final_"))
+        else if (std.mem.startsWith(u8, rid, "gdn_verify_1disp_fused_ab_"))
             @sizeOf(Verify1DispParams)
         else
             @sizeOf(u32);

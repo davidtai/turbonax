@@ -178,6 +178,17 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
     // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
+    // Grouped HINT4L MoE Stage-1 (`L9`, `HINT4_MOE_MODE==17`): verbatim-v1-matched cold lane-0
+    // store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6703-6705`).
+    .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
+    // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
+    // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
+    .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
+    .{ "gdn_verify_1disp_fused_ab_tree_tl4_bf16", 3 },
+    .{ "gdn_verify_1disp_fused_ab_tree_tl5_bf16", 3 },
+    .{ "gdn_verify_1disp_fused_ab_tree_tl6_bf16", 3 },
+    .{ "gdn_verify_1disp_fused_ab_tree_tl7_bf16", 3 },
+    .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
