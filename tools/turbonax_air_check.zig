@@ -273,22 +273,8 @@ fn prefixAllocaBudget(id: []const u8) ?PrefixAllocaBudget {
     return null;
 }
 
-/// `nax_bf16` MLX-affine cores keep MLX's rolled loop arrays so LLVM matches stock's compact AIR.
-const QMV_WIDE_PREFIX = "nax_bf16_qmv_wide_";
-const QMV_WIDE_ALLOCAS: usize = 3;
-const QMV_FAST_PREFIX = "nax_bf16_qmv_fast_";
-const QMV_GENERAL_PREFIX = "nax_bf16_qmv_q";
-const QMV_FAST_ALLOCAS: usize = 2;
-const QMM_NAX_PREFIX = "nax_bf16_qmm_q";
-const QMM_STAGED_ALLOCAS: usize = 3;
-
 fn stackAllocaBudget(id: []const u8) usize {
     if (prefixAllocaBudget(id)) |p| return p.count;
-    if (std.mem.startsWith(u8, id, QMV_WIDE_PREFIX)) return QMV_WIDE_ALLOCAS;
-    if (std.mem.startsWith(u8, id, QMV_FAST_PREFIX) or std.mem.startsWith(u8, id, QMV_GENERAL_PREFIX)) return QMV_FAST_ALLOCAS;
-    if (std.mem.startsWith(u8, id, QMM_NAX_PREFIX) and (std.mem.endsWith(u8, id, "_staged_bf16") or std.mem.endsWith(u8, id, "_splitk_f32"))) {
-        return QMM_STAGED_ALLOCAS;
-    }
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
 }
 

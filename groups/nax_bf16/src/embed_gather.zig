@@ -278,7 +278,7 @@ pub fn encodeAffineEmbedGatherWithPso(
 
 comptime {
     @setEvalBranchQuota(200_000);
-    const abi = fusion.params.deriveRootAbiLayout(graphs.Q8_G64_SUITE[14].graph.single, .metal);
+    const abi = fusion.params.deriveRootAbiLayout(graphs.graph_embed_q8_g64_bf16.single, .metal);
     if (abi.buffers.len != 5 or abi.params_buffer_index != 5) @compileError("EmbedGather buffer layout mismatch");
     if (!std.mem.eql(u8, abi.buffers[0].name, "tokens")) @compileError("EmbedGather slot 0 must be tokens");
     if (!std.mem.eql(u8, abi.buffers[1].name, "w_q")) @compileError("EmbedGather slot 1 must be w_q");

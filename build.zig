@@ -74,8 +74,6 @@ const v2_kernel_units = [_][]const u8{
     "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_qmv_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp",
 };
 
