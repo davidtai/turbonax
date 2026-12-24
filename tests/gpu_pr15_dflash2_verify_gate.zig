@@ -1673,8 +1673,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "kv_rope_pos_shift",
                             .site_class = .indexing,
-                            .needle = ": (b.qs__op_pos_arr[bi] + (qs_i32)t);",
-                            .replacement = ": (b.qs__op_pos_arr[bi] + (qs_i32)t + 7);",
+                            .needle = "const int pos = b.qs__op_pos_arr[0] + t;",
+                            .replacement = "const int pos = b.qs__op_pos_arr[0] + t + 7;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                         .unchanged_outputs = &.{1},

@@ -68,6 +68,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/quant/kernels/hint8_rot_core.qkh.hpp",
     "groups/quant/kernels/quant_b256_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_kv_norm_rope_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
 };

@@ -33,7 +33,7 @@ pub const Error = error{
 
 pub const DynConvParams = graphs.DynConvGenericParams;
 pub const DynConvFixedParams = graphs.DynConvFixedParams;
-pub const KvNormRopeParams = graphs.KvNormRopeHostParams;
+pub const KvNormRopeParams = extern struct { eps_bits: u32, log_theta_bits: u32 };
 pub const QkvNormRopeParams = graphs.QkvNormRopeHostParams;
 pub const SwigluParams = graphs.SwigluHostParams;
 pub const AttnPartParams = extern struct { q_len: u32, is_causal: u32 };
@@ -129,8 +129,8 @@ pub const dyn_conv_s1_lb8_bundle: qs.KernelBundle = .{
     .math_mode = gen.dflash2_dyn_conv_v2_s1_lb8_bf16_metal_math_mode,
 };
 
-/// Single-owner selector for DynConv V2: served fixed lengths `{2, 3, 4, 8}` use the zero-param
-/// specialized bundles; any other positive `lb_len` uses the generic dynamic-length bundle.
+/// Single-owner selector for DynConv V2: served fixed lengths `{2, 3, 4, 8}` use the fixed-L
+/// specialized MapCore bundles (`total_elems` only); other positive `lb_len` use the generic bundle.
 pub fn dynConvBundleFor(stage: u32, lb_len: u32) Error!qs.KernelBundle {
     if (stage > 1 or lb_len == 0) return error.InvalidShape;
     if (stage == 0) {
@@ -472,23 +472,12 @@ pub fn encodeKvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormR
     const facts: op_contract.Facts(KvNormRopeArg) = .init(.{ .kv = kv.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
     const v = try op_contract.validate(&KV_NORM_ROPE_CONTRACT, .metal, &facts, {});
     const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
-    const p: KvNormRopeParams = .{
-        .hq = 0,
-        .hkv = graphs.SUPPORTED_HKV,
-        .seq_len = spec.b_len,
-        .head_dim = graphs.SUPPORTED_HEAD_DIM,
-        .pos_is_array = 0,
-        .trad = 0,
-        .eps = spec.eps,
-        .log_theta = log_theta,
-    };
+    const p: KvNormRopeParams = .{ .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
     const root = graphs.graph_dflash2_kv_norm_rope_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
-    // HeadNormRopeCore dead-code-eliminates `q_norm` when `kKvOnly == 1`; bind `k_norm` into the unused slot.
-    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "q_norm"));
+    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
     try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
-    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "packed_in"));
     try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
     try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
     try enc.setValue(KvNormRopeParams, &p, comptime paramsSlot(root));
