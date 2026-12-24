@@ -146,7 +146,7 @@ var g_arch_mu: std.c.pthread_mutex_t = .{};
 var arch_buf: [128]u8 = undefined;
 var arch_len: ?usize = null;
 
-/// The machine key of the tuning table: the GPU architecture string MLX reports ("" when it reports none).
+/// The machine key of the tuning table: `tune.machineKey` of the GPU architecture MLX reports ("" when it reports none).
 pub fn machine() []const u8 {
     _ = std.c.pthread_mutex_lock(&g_arch_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_arch_mu);
@@ -160,7 +160,7 @@ pub fn machine() []const u8 {
     if (mlx.mlx_device_info_get(&info, dev) != 0) return "";
     var cstr: [*:0]const u8 = undefined;
     if (mlx.mlx_device_info_get_string(&cstr, info, "architecture") != 0) return "";
-    const a = std.mem.span(cstr);
+    const a = tune.machineKey(std.mem.span(cstr));
     if (a.len > arch_buf.len) return "";
     @memcpy(arch_buf[0..a.len], a);
     arch_len = a.len;
