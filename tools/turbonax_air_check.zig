@@ -258,11 +258,28 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
 });
 
+/// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
+/// the shared FWHT256 (`hc/hc_fwht256.qkh.hpp`) on one `float[8]` per lane.
+const PrefixAllocaBudget = struct { prefix: []const u8, count: usize, pinned_type: []const u8 };
+const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
+    .{ .prefix = "hc_l1_fast_", .count = 1, .pinned_type = " = alloca [8 x float]," },
+    .{ .prefix = "hc_l2_u2v_", .count = 1, .pinned_type = " = alloca [8 x float]," },
+};
+
+fn prefixAllocaBudget(id: []const u8) ?PrefixAllocaBudget {
+    for (PREFIX_ALLOCA_BUDGETS) |p| {
+        if (std.mem.startsWith(u8, id, p.prefix)) return p;
+    }
+    return null;
+}
+
 fn stackAllocaBudget(id: []const u8) usize {
+    if (prefixAllocaBudget(id)) |p| return p.count;
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
 }
 
 fn stackAllocaPinnedType(id: []const u8) ?[]const u8 {
+    if (prefixAllocaBudget(id)) |p| return p.pinned_type;
     return STACK_ALLOCA_PINNED_TYPES.get(id);
 }
 
@@ -1049,8 +1066,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "v0 *= inv_s256; v1 *= inv_s256;",
-        .mut_replacement = "v0 *= (inv_s256 + 1.0f); v1 *= inv_s256;",
+        .mut_needle = "for (int r = 0; r < 8; ++r) v[r] *= inv_s256;",
+        .mut_replacement = "for (int r = 0; r < 8; ++r) v[r] *= (inv_s256 + 1.0f);",
         .file_gen = "air_hc_l1_fast_gen.metal",
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
