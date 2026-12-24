@@ -10,7 +10,7 @@
 //       4. `64x128_sg8_s0`    (L312, L778, L779, L780)
 //   - Zero direct buffer accesses in core: delegates swizzle/tile coords, device tensor pointers,
 //     scale staging, and cooperative-tensor/edge output stores to `Binding::in_t` and `Binding::store_t`.
-//   - Zero stack allocas (uses MPP `cooperative_tensor<..., float>` accumulator).
+//   - Scale-fold accumulator is `qs_hooks::qs_dense_i8_acc<CAP>` (`float[CAP]`, as v1).
 
 #ifndef QS_DENSE_INT8_FOLD_CORE_QKH_HPP
 #define QS_DENSE_INT8_FOLD_CORE_QKH_HPP
@@ -53,14 +53,8 @@ struct DenseInt8FoldCore {
         const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(c0, over);
         const bool all_held = (hm == TNX_FULL_MASK(CAP));
 
-        auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-        if (all_held) {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
-        } else {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP, i) acc[i] = 0.0f;
-        }
+        ::qs_hooks::qs_dense_i8_acc<CAP> acc;
+        ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
 
         if (all_held) {
             for (int bi = 0; bi < NB; ++bi) {
