@@ -11,7 +11,7 @@
 //
 // Exact 0-ULP equivalence with verbatim `src/qwen4/hc.metal` (`HC_MODE == 5`,
 // `tnx_hc_silu_quant_rf_part_inj_f16` L130; plus `no_inj` variant).
-// Zero threadgroup memory (`smem_bytes() == 0`), zero barriers, zero private stack allocas.
+// Zero threadgroup memory (`smem_bytes() == 0`), zero barriers; FWHT over `float rot_v[8]` as v1.
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::in_t`    (`HcSiluQuantRfPartLoader<WithInj>`)
@@ -33,55 +33,9 @@
 
 static_assert(TNX_HC_COUNT == 4, "HcSiluQuantRfPartCore serves HC == 4");
 
-namespace qs_hooks {
+#include "hc/hc_fwht256.qkh.hpp"
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static QS_DEVICE QS_FORCEINLINE void tnx_hc5_fwht256_scaled(
-    thread float& v0,
-    thread float& v1,
-    thread float& v2,
-    thread float& v3,
-    thread float& v4,
-    thread float& v5,
-    thread float& v6,
-    thread float& v7,
-    uint lane
-) {
-    { float p = v0, q = v1; v0 = p + q; v1 = p - q; }
-    { float p = v2, q = v3; v2 = p + q; v3 = p - q; }
-    { float p = v4, q = v5; v4 = p + q; v5 = p - q; }
-    { float p = v6, q = v7; v6 = p + q; v7 = p - q; }
-    { float p = v0, q = v2; v0 = p + q; v2 = p - q; }
-    { float p = v1, q = v3; v1 = p + q; v3 = p - q; }
-    { float p = v4, q = v6; v4 = p + q; v6 = p - q; }
-    { float p = v5, q = v7; v5 = p + q; v7 = p - q; }
-    { float p = v0, q = v4; v0 = p + q; v4 = p - q; }
-    { float p = v1, q = v5; v1 = p + q; v5 = p - q; }
-    { float p = v2, q = v6; v2 = p + q; v6 = p - q; }
-    { float p = v3, q = v7; v3 = p + q; v7 = p - q; }
-    #define TNX_HC5_XOR(lb_)                                                            \
-      do {                                                                              \
-        const bool neg_ = ((lane & uint(lb_)) != 0u);                                   \
-        const float o0_ = metal::simd_shuffle_xor(v0, ushort(lb_)); v0 = neg_ ? (o0_ - v0) : (v0 + o0_); \
-        const float o1_ = metal::simd_shuffle_xor(v1, ushort(lb_)); v1 = neg_ ? (o1_ - v1) : (v1 + o1_); \
-        const float o2_ = metal::simd_shuffle_xor(v2, ushort(lb_)); v2 = neg_ ? (o2_ - v2) : (v2 + o2_); \
-        const float o3_ = metal::simd_shuffle_xor(v3, ushort(lb_)); v3 = neg_ ? (o3_ - v3) : (v3 + o3_); \
-        const float o4_ = metal::simd_shuffle_xor(v4, ushort(lb_)); v4 = neg_ ? (o4_ - v4) : (v4 + o4_); \
-        const float o5_ = metal::simd_shuffle_xor(v5, ushort(lb_)); v5 = neg_ ? (o5_ - v5) : (v5 + o5_); \
-        const float o6_ = metal::simd_shuffle_xor(v6, ushort(lb_)); v6 = neg_ ? (o6_ - v6) : (v6 + o6_); \
-        const float o7_ = metal::simd_shuffle_xor(v7, ushort(lb_)); v7 = neg_ ? (o7_ - v7) : (v7 + o7_); \
-      } while (0)
-    TNX_HC5_XOR(1);
-    TNX_HC5_XOR(2);
-    TNX_HC5_XOR(4);
-    TNX_HC5_XOR(8);
-    TNX_HC5_XOR(16);
-    #undef TNX_HC5_XOR
-    const float inv_s256 = as_type<float>(0x3D800000u);
-    v0 *= inv_s256; v1 *= inv_s256; v2 *= inv_s256; v3 *= inv_s256;
-    v4 *= inv_s256; v5 *= inv_s256; v6 *= inv_s256; v7 *= inv_s256;
-}
-#endif
+namespace qs_hooks {
 
 template <bool WithInj>
 struct HcSiluQuantRfPartLoader {
@@ -249,49 +203,30 @@ struct HcSiluQuantRfPartCore {
         Loader::loadDownPartSum(b, sk_cnt, m_stride, base, d0, d1);
 
         const uint smask = tnx_sign_mask8(size_t(lane) * 8u);
-        const float sw0 = d0[0] / (1.0f + metal::fast::exp(-d0[0]));
-        const float sw1 = d0[1] / (1.0f + metal::fast::exp(-d0[1]));
-        const float sw2 = d0[2] / (1.0f + metal::fast::exp(-d0[2]));
-        const float sw3 = d0[3] / (1.0f + metal::fast::exp(-d0[3]));
-        const float sw4 = d1[0] / (1.0f + metal::fast::exp(-d1[0]));
-        const float sw5 = d1[1] / (1.0f + metal::fast::exp(-d1[1]));
-        const float sw6 = d1[2] / (1.0f + metal::fast::exp(-d1[2]));
-        const float sw7 = d1[3] / (1.0f + metal::fast::exp(-d1[3]));
+        float rot_v[8];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const float s0 = d0[r] / (1.0f + metal::fast::exp(-d0[r]));
+            const float s1 = d1[r] / (1.0f + metal::fast::exp(-d1[r]));
+            rot_v[r] = (((smask >> uint(r)) & 1u) != 0u) ? -s0 : s0;
+            rot_v[4 + r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -s1 : s1;
+        }
 
-        float v0 = ((smask & 1u) != 0u) ? -sw0 : sw0;
-        float v1 = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
-        float v2 = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
-        float v3 = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
-        float v4 = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
-        float v5 = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
-        float v6 = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
-        float v7 = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
-
-        qs_hooks::tnx_hc5_fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        qs_hooks::tnx_hc_fwht256_scaled(rot_v, lane);
 
         float t = 0.0f;
-        t = metal::max(t, metal::abs(v0));
-        t = metal::max(t, metal::abs(v1));
-        t = metal::max(t, metal::abs(v2));
-        t = metal::max(t, metal::abs(v3));
-        t = metal::max(t, metal::abs(v4));
-        t = metal::max(t, metal::abs(v5));
-        t = metal::max(t, metal::abs(v6));
-        t = metal::max(t, metal::abs(v7));
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) t = metal::max(t, metal::abs(rot_v[r]));
         const float a = metal::simd_max(t);
         const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
         const float inv = metal::precise::divide(1.0f, sv);
 
-        const char4 q0(
-            char(metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v1 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v2 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v3 * inv), -127.0f, 127.0f)));
-        const char4 q1(
-            char(metal::clamp(metal::rint(v4 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v5 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v6 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v7 * inv), -127.0f, 127.0f)));
+        char4 q0, q1;
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            q0[r] = char(metal::clamp(metal::rint(rot_v[r] * inv), -127.0f, 127.0f));
+            q1[r] = char(metal::clamp(metal::rint(rot_v[4 + r] * inv), -127.0f, 127.0f));
+        }
 
         Store::storeAct(b, base, m_idx, lane, q0, q1, sv);
 

@@ -198,15 +198,19 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl6_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl7_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
-    // Fixed float accumulator arrays, as v1 keeps them (the AIR keeps the alloca; a
-    // `cooperative_tensor<float>` instead costs an opaque `get_element_pointer` call per access):
-    // - `hc_prefill_*_down_split_*`: 1 `float acc[32]` (`src/qwen4/hc.metal`).
+    // Fixed float arrays, as v1 keeps them (the AIR keeps the alloca; a `cooperative_tensor<float>`
+    // instead costs an opaque `get_element_pointer` call per access):
+    // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
+    //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
+    // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
     // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
-    .{ "hc_prefill_write_down_split_inj_f16", 1 },
-    .{ "hc_prefill_down_split_inj_f16", 1 },
-    .{ "hc_prefill_down_split_noinj_f16", 1 },
+    .{ "hc_prefill_write_down_split_inj_f16", 8 },
+    .{ "hc_prefill_down_split_inj_f16", 7 },
+    .{ "hc_prefill_down_split_noinj_f16", 3 },
+    .{ "hc_silu_quant_rf_part_inj_f16", 1 },
+    .{ "hc_silu_quant_rf_part_f16", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
     .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
@@ -238,9 +242,8 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
-    .{ "hc_prefill_write_down_split_inj_f16", " = alloca [32 x float]," },
-    .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
-    .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
+    .{ "hc_silu_quant_rf_part_inj_f16", " = alloca [8 x float]," },
+    .{ "hc_silu_quant_rf_part_f16", " = alloca [8 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
