@@ -146,70 +146,28 @@ const StockKernelSpec = struct {
     fn fnNameZ(self: *const StockKernelSpec) [:0]const u8 {
         return self.fn_name_buf[0..self.fn_name_len :0];
     }
-
-    fn setName(self: *StockKernelSpec, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(self.fn_name_buf[0 .. self.fn_name_buf.len - 1], fmt, args) catch unreachable;
-        self.fn_name_len = s.len;
-        self.fn_name_buf[self.fn_name_len] = 0;
-    }
 };
 
+/// Stock dispatch for the kernel `stockKernelName(plan)` names. Parity cases first check that name
+/// against the one written out by hand from `quantized.cpp`.
 fn stockSpecForPlan(plan: affine_matmul.AffineMatmulPlan) StockKernelSpec {
-    const gs = plan.format.group_size;
-    const b = plan.format.bits;
     var spec: StockKernelSpec = .{
-        .unit = .kg_gather_quantized_qmv_bf16,
+        .unit = .kg_gather_quantized_qmm_nax,
         .takes_m = true,
         .split_k = plan.split_k,
         .grid = plan.grid,
         .tg = plan.tg,
     };
+    spec.fn_name_len = affine_matmul.stockKernelName(plan, &spec.fn_name_buf).len;
     switch (plan.kind) {
-        .qmv_fast => {
+        .qmv_fast, .qmv_general => {
             spec.unit = .kg_gather_quantized_qmv_bf16;
             spec.takes_m = false;
-            const pr: u32 = if ((plan.n % 8) != 0) 1 else 0;
-            spec.setName("affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ gs, b, pr });
         },
-        .qmv_general => {
-            spec.unit = .kg_gather_quantized_qmv_bf16;
-            spec.takes_m = false;
-            spec.setName("affine_qmv_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ gs, b });
-        },
-        .qmv_wide => {
-            spec.unit = .kg_gather_quantized_qmv_bf16;
-            spec.takes_m = true;
-            spec.setName("affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, plan.vecs_per_tg });
-        },
-        .qmv_nax => {
-            spec.unit = .kg_gather_quantized_qmm_nax;
-            spec.takes_m = true;
-            spec.setName("affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{ gs, b });
-        },
-        .qmm_staged => {
-            spec.unit = .kg_gather_quantized_qmm_nax;
-            spec.takes_m = true;
-            spec.tg = .{ 128, 1, 1 };
-            spec.setName("affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b });
-        },
-        .qmm_splitk => {
-            spec.unit = .kg_gather_quantized_qmm_nax;
-            spec.takes_m = true;
-            spec.tg = .{ 128, 1, 1 };
-            spec.setName("affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b });
-        },
-        .qmm_tgp_bm64 => {
-            spec.unit = .kg_gather_quantized_qmm_nax;
-            spec.takes_m = true;
-            const aln: u32 = if ((plan.n % 64) == 0) 1 else 0;
-            spec.setName("affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_64_bn_64_wm_2_wn_2", .{ gs, b, aln });
-        },
-        .qmm_tgp_bm32 => {
-            spec.unit = .kg_gather_quantized_qmm_nax;
-            spec.takes_m = true;
-            const aln: u32 = if ((plan.n % 64) == 0) 1 else 0;
-            spec.setName("affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_64_wm_2_wn_2", .{ gs, b, aln });
-        },
+        .qmv_wide => spec.unit = .kg_gather_quantized_qmv_bf16,
+        .qmv_nax, .qmm_tgp_bm64, .qmm_tgp_bm32 => {},
+        .qmm_staged, .qmm_splitk => spec.tg = .{ 128, 1, 1 },
+        .qmm_splitk_stock => spec.unit = .kg_gather_quantized_qmm,
     }
     return spec;
 }
@@ -413,7 +371,9 @@ const MatmulCase = struct {
     m: u32,
     n: u32,
     k: u32,
-    want_kind: ?affine_matmul.ScheduleKind = null,
+    /// The kernel MLX 0.33.0 runs for this call, written out by hand from `quantized.cpp`
+    /// (same on M5 Max g17s and M5 Ultra g17d for every case below).
+    stock: []const u8,
     check_f64: bool = false,
 };
 
@@ -449,14 +409,13 @@ fn runMatmulParityCase(ctx: *qs.Context, tc: MatmulCase, seed: u64) !void {
         x.t.byteOffset(),
         w_q.t.byteOffset(),
     );
-    if (tc.want_kind) |wk| {
-        if (plan.kind != wk) {
-            std.debug.print(
-                "[ROUTE-MISMATCH] {s}: expected {s}, got {s}\n",
-                .{ tc.label, @tagName(wk), @tagName(plan.kind) },
-            );
-            return error.UnexpectedScheduleKind;
-        }
+    const stock_spec = stockSpecForPlan(plan);
+    if (!std.mem.eql(u8, stock_spec.fnNameZ(), tc.stock)) {
+        std.debug.print(
+            "[ROUTE-MISMATCH] {s}: MLX runs {s}, plan reproduces {s} ({s})\n",
+            .{ tc.label, tc.stock, stock_spec.fnNameZ(), @tagName(plan.kind) },
+        );
+        return error.UnexpectedScheduleKind;
     }
 
     var scratch_v1: ?OwnedGuarded = null;
@@ -470,7 +429,6 @@ fn runMatmulParityCase(ctx: *qs.Context, tc: MatmulCase, seed: u64) !void {
     }
 
     // 1. Stock MLX 0.33.0 Reference Arm
-    const stock_spec = stockSpecForPlan(plan);
     const stock_pso = try compileStockMatmulPso(ctx, &stock_spec);
     const stock_accum_pso: ?qs.Pipeline = if (stock_spec.split_k > 1) try compileStockAccumPso(ctx) else null;
     {
@@ -1345,56 +1303,64 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
 
     const matmul_cases = [_]MatmulCase{
         // Q8-G64 across every schedule & oQ4e shape boundary
-        .{ .label = "q8_g64_m1_fast_4096x2048", .fmt = q8_g64, .m = 1, .n = 4096, .k = 2048, .want_kind = .qmv_fast, .check_f64 = true },
-        .{ .label = "q8_g64_m1_fast_n32", .fmt = q8_g64, .m = 1, .n = 32, .k = 2048, .want_kind = .qmv_fast },
-        .{ .label = "q8_g64_m1_fast_n4", .fmt = q8_g64, .m = 1, .n = 4, .k = 2048, .want_kind = .qmv_fast },
-        .{ .label = "q8_g64_m1_fast_n1", .fmt = q8_g64, .m = 1, .n = 1, .k = 2048, .want_kind = .qmv_fast },
-        .{ .label = "q8_g64_m1_general_k192", .fmt = q8_g64, .m = 1, .n = 256, .k = 192, .want_kind = .qmv_general, .check_f64 = true },
-        .{ .label = "q8_g64_m2_wide", .fmt = q8_g64, .m = 2, .n = 2048, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m3_wide", .fmt = q8_g64, .m = 3, .n = 2048, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m4_wide", .fmt = q8_g64, .m = 4, .n = 2048, .k = 2048, .want_kind = .qmv_wide, .check_f64 = true },
-        .{ .label = "q8_g64_m5_wide", .fmt = q8_g64, .m = 5, .n = 2048, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m6_wide_n64", .fmt = q8_g64, .m = 6, .n = 64, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m7_wide_n64", .fmt = q8_g64, .m = 7, .n = 64, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m8_wide_n64", .fmt = q8_g64, .m = 8, .n = 64, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g64_m6_nax", .fmt = q8_g64, .m = 6, .n = 2048, .k = 2048, .want_kind = .qmv_nax },
-        .{ .label = "q8_g64_m8_nax", .fmt = q8_g64, .m = 8, .n = 2048, .k = 2048, .want_kind = .qmv_nax, .check_f64 = true },
-        .{ .label = "q8_g64_m16_nax", .fmt = q8_g64, .m = 16, .n = 2048, .k = 2048, .want_kind = .qmv_nax },
-        .{ .label = "q8_g64_m64_splitk", .fmt = q8_g64, .m = 64, .n = 512, .k = 2048, .want_kind = .qmm_splitk, .check_f64 = true },
-        .{ .label = "q8_g64_m129_staged", .fmt = q8_g64, .m = 129, .n = 640, .k = 2048, .check_f64 = true },
-        .{ .label = "q8_g64_m512_staged", .fmt = q8_g64, .m = 512, .n = 2048, .k = 2048, .want_kind = .qmm_staged },
-        .{ .label = "q8_g64_m65_tgp_n32", .fmt = q8_g64, .m = 65, .n = 32, .k = 2048, .want_kind = .qmm_tgp_bm64, .check_f64 = true },
-        .{ .label = "q8_g64_m65_tgp_n4", .fmt = q8_g64, .m = 65, .n = 4, .k = 2048, .want_kind = .qmm_tgp_bm64 },
-        .{ .label = "q8_g64_m65_tgp_n1", .fmt = q8_g64, .m = 65, .n = 1, .k = 2048, .want_kind = .qmm_tgp_bm64 },
-        .{ .label = "q8_g64_m28_tgp_bm32_n32", .fmt = q8_g64, .m = 28, .n = 32, .k = 4096, .want_kind = .qmm_tgp_bm32 },
+        .{ .label = "q8_g64_m1_fast_4096x2048", .fmt = q8_g64, .m = 1, .n = 4096, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
+        .{ .label = "q8_g64_m1_fast_n32", .fmt = q8_g64, .m = 1, .n = 32, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .label = "q8_g64_m1_fast_n4", .fmt = q8_g64, .m = 1, .n = 4, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
+        .{ .label = "q8_g64_m1_fast_n1", .fmt = q8_g64, .m = 1, .n = 1, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
+        .{ .label = "q8_g64_m1_general_k192", .fmt = q8_g64, .m = 1, .n = 256, .k = 192, .stock = "affine_qmv_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
+        .{ .label = "q8_g64_m2_wide", .fmt = q8_g64, .m = 2, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_2_kl_8_batch_0" },
+        .{ .label = "q8_g64_m3_wide", .fmt = q8_g64, .m = 3, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_3_kl_8_batch_0" },
+        .{ .label = "q8_g64_m4_wide", .fmt = q8_g64, .m = 4, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
+        .{ .label = "q8_g64_m5_wide", .fmt = q8_g64, .m = 5, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_5_kl_8_batch_0" },
+        .{ .label = "q8_g64_m6_wide_n64", .fmt = q8_g64, .m = 6, .n = 64, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_6_kl_8_batch_0" },
+        .{ .label = "q8_g64_m7_wide_n64", .fmt = q8_g64, .m = 7, .n = 64, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_7_kl_8_batch_0" },
+        .{ .label = "q8_g64_m8_wide_n64", .fmt = q8_g64, .m = 8, .n = 64, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+        .{ .label = "q8_g64_m6_nax", .fmt = q8_g64, .m = 6, .n = 2048, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+        .{ .label = "q8_g64_m8_nax", .fmt = q8_g64, .m = 8, .n = 2048, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32", .check_f64 = true },
+        .{ .label = "q8_g64_m16_nax", .fmt = q8_g64, .m = 16, .n = 2048, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+        .{ .label = "q8_g64_m64_nax_splitk", .fmt = q8_g64, .m = 64, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
+        .{ .label = "q8_g64_m129_nax_splitk_n640", .fmt = q8_g64, .m = 129, .n = 640, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
+        .{ .label = "q8_g64_m512_staged", .fmt = q8_g64, .m = 512, .n = 2048, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+        // Stock's non-NAX split-K (N % 64 != 0): the served in_proj_a_b, hc_block_inject and shared_expert_gate shapes
+        .{ .label = "q8_g64_m512_splitk_stock_in_proj_a_b", .fmt = q8_g64, .m = 512, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", .check_f64 = true },
+        .{ .label = "q8_g64_m16_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 16, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", .check_f64 = true },
+        .{ .label = "q8_g64_m512_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 512, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m512_splitk_stock_shared_expert_gate", .fmt = q8_g64, .m = 512, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m65_splitk_stock_n32", .fmt = q8_g64, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m28_splitk_stock_n32_k4096", .fmt = q8_g64, .m = 28, .n = 32, .k = 4096, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        // N % 64 != 0 with one partition left (513 column tiles): the TGP NAX kernels
+        .{ .label = "q8_g64_m65_tgp_bm64_n16416", .fmt = q8_g64, .m = 65, .n = 16416, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2" },
+        .{ .label = "q8_g64_m24_tgp_bm32_n16416", .fmt = q8_g64, .m = 24, .n = 16416, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_64_wm_2_wn_2" },
         // Q8-G128 (shared expert shapes)
-        .{ .label = "q8_g128_m1_fast_512x2048", .fmt = q8_g128, .m = 1, .n = 512, .k = 2048, .want_kind = .qmv_fast, .check_f64 = true },
-        .{ .label = "q8_g128_m1_general_k384", .fmt = q8_g128, .m = 1, .n = 256, .k = 384, .want_kind = .qmv_general },
-        .{ .label = "q8_g128_m4_wide_512x2048", .fmt = q8_g128, .m = 4, .n = 512, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q8_g128_m7_wide_2048x512", .fmt = q8_g128, .m = 7, .n = 2048, .k = 512, .want_kind = .qmv_wide, .check_f64 = true },
-        .{ .label = "q8_g128_m8_nax_512x2048", .fmt = q8_g128, .m = 8, .n = 512, .k = 2048, .want_kind = .qmv_nax, .check_f64 = true },
-        .{ .label = "q8_g128_m8_splitk_2048x512", .fmt = q8_g128, .m = 8, .n = 2048, .k = 512, .want_kind = .qmm_splitk },
-        .{ .label = "q8_g128_m64_splitk_512x2048", .fmt = q8_g128, .m = 64, .n = 512, .k = 2048, .want_kind = .qmm_splitk },
-        .{ .label = "q8_g128_m512_staged_512x2048", .fmt = q8_g128, .m = 512, .n = 512, .k = 2048 },
-        .{ .label = "q8_g128_m512_staged_2048x512", .fmt = q8_g128, .m = 512, .n = 2048, .k = 512, .want_kind = .qmm_staged, .check_f64 = true },
+        .{ .label = "q8_g128_m1_fast_512x2048", .fmt = q8_g128, .m = 1, .n = 512, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
+        .{ .label = "q8_g128_m1_general_k384", .fmt = q8_g128, .m = 1, .n = 256, .k = 384, .stock = "affine_qmv_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .label = "q8_g128_m4_wide_512x2048", .fmt = q8_g128, .m = 4, .n = 512, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_4_kl_8_batch_0" },
+        .{ .label = "q8_g128_m7_wide_2048x512", .fmt = q8_g128, .m = 7, .n = 2048, .k = 512, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_7_kl_8_batch_0", .check_f64 = true },
+        .{ .label = "q8_g128_m8_nax_512x2048", .fmt = q8_g128, .m = 8, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_128_b_8_hgs_0_wk_8_bn_32", .check_f64 = true },
+        .{ .label = "q8_g128_m8_nax_splitk_2048x512", .fmt = q8_g128, .m = 8, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+        .{ .label = "q8_g128_m64_nax_splitk_512x2048", .fmt = q8_g128, .m = 64, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+        .{ .label = "q8_g128_m512_nax_splitk_512x2048", .fmt = q8_g128, .m = 512, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+        .{ .label = "q8_g128_m512_staged_2048x512", .fmt = q8_g128, .m = 512, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
+        .{ .label = "q8_g128_m65_splitk_stock_n32", .fmt = q8_g128, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         // Q6-G64 (lm_head M=1..8 + prefill)
-        .{ .label = "q6_g64_m1_fast_lm_head", .fmt = q6_g64, .m = 1, .n = 248320, .k = 2048, .want_kind = .qmv_fast, .check_f64 = true },
-        .{ .label = "q6_g64_m1_general_k192", .fmt = q6_g64, .m = 1, .n = 256, .k = 192, .want_kind = .qmv_general },
-        .{ .label = "q6_g64_m2_wide", .fmt = q6_g64, .m = 2, .n = 4096, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q6_g64_m3_wide", .fmt = q6_g64, .m = 3, .n = 4096, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q6_g64_m4_wide_lm_head", .fmt = q6_g64, .m = 4, .n = 248320, .k = 2048, .want_kind = .qmv_wide, .check_f64 = true },
-        .{ .label = "q6_g64_m5_wide", .fmt = q6_g64, .m = 5, .n = 4096, .k = 2048, .want_kind = .qmv_wide },
-        .{ .label = "q6_g64_m6_nax", .fmt = q6_g64, .m = 6, .n = 4096, .k = 2048, .want_kind = .qmv_nax },
-        .{ .label = "q6_g64_m7_nax", .fmt = q6_g64, .m = 7, .n = 4096, .k = 2048, .want_kind = .qmv_nax },
-        .{ .label = "q6_g64_m8_nax_lm_head", .fmt = q6_g64, .m = 8, .n = 248320, .k = 2048, .want_kind = .qmv_nax, .check_f64 = true },
-        .{ .label = "q6_g64_m64_splitk", .fmt = q6_g64, .m = 64, .n = 512, .k = 2048, .want_kind = .qmm_splitk, .check_f64 = true },
-        .{ .label = "q6_g64_m512_staged", .fmt = q6_g64, .m = 512, .n = 2048, .k = 2048, .want_kind = .qmm_staged },
-        .{ .label = "q6_g64_m65_tgp_n32", .fmt = q6_g64, .m = 65, .n = 32, .k = 2048, .want_kind = .qmm_tgp_bm64 },
+        .{ .label = "q6_g64_m1_fast_lm_head", .fmt = q6_g64, .m = 1, .n = 248320, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
+        .{ .label = "q6_g64_m1_general_k192", .fmt = q6_g64, .m = 1, .n = 256, .k = 192, .stock = "affine_qmv_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4" },
+        .{ .label = "q6_g64_m2_wide", .fmt = q6_g64, .m = 2, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_2_kl_8_batch_0" },
+        .{ .label = "q6_g64_m3_wide", .fmt = q6_g64, .m = 3, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_3_kl_8_batch_0" },
+        .{ .label = "q6_g64_m4_wide_lm_head", .fmt = q6_g64, .m = 4, .n = 248320, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
+        .{ .label = "q6_g64_m5_wide", .fmt = q6_g64, .m = 5, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_5_kl_8_batch_0" },
+        .{ .label = "q6_g64_m6_nax", .fmt = q6_g64, .m = 6, .n = 4096, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_6_hgs_0_wk_8_bn_32" },
+        .{ .label = "q6_g64_m7_nax", .fmt = q6_g64, .m = 7, .n = 4096, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_6_hgs_0_wk_8_bn_32" },
+        .{ .label = "q6_g64_m8_nax_lm_head", .fmt = q6_g64, .m = 8, .n = 248320, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_6_hgs_0_wk_8_bn_32", .check_f64 = true },
+        .{ .label = "q6_g64_m64_nax_splitk", .fmt = q6_g64, .m = 64, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
+        .{ .label = "q6_g64_m512_staged", .fmt = q6_g64, .m = 512, .n = 2048, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+        .{ .label = "q6_g64_m65_splitk_stock_n32", .fmt = q6_g64, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .label = "q6_g64_m65_tgp_bm64_n16416", .fmt = q6_g64, .m = 65, .n = 16416, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_6_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2" },
         // Q4-G32 (proves bits=4, group_size=32 on the exact same parameterized loader)
-        .{ .label = "q4_g32_m1_fast", .fmt = q4_g32, .m = 1, .n = 256, .k = 512, .want_kind = .qmv_fast, .check_f64 = true },
-        .{ .label = "q4_g32_m4_wide", .fmt = q4_g32, .m = 4, .n = 256, .k = 512, .want_kind = .qmv_wide, .check_f64 = true },
-        .{ .label = "q4_g32_m4_nax", .fmt = q4_g32, .m = 4, .n = 512, .k = 1024, .want_kind = .qmv_nax, .check_f64 = true },
-        .{ .label = "q4_g32_m512_staged", .fmt = q4_g32, .m = 512, .n = 2048, .k = 512, .want_kind = .qmm_staged, .check_f64 = true },
+        .{ .label = "q4_g32_m1_fast", .fmt = q4_g32, .m = 1, .n = 256, .k = 512, .stock = "affine_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
+        .{ .label = "q4_g32_m4_wide", .fmt = q4_g32, .m = 4, .n = 256, .k = 512, .stock = "affine_qmv_wide_bfloat16_t_gs_32_b_4_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
+        .{ .label = "q4_g32_m4_nax", .fmt = q4_g32, .m = 4, .n = 512, .k = 1024, .stock = "affine_qmv_nax_bfloat16_t_gs_32_b_4_hgs_0_wk_8_bn_32", .check_f64 = true },
+        .{ .label = "q4_g32_m512_staged", .fmt = q4_g32, .m = 512, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_bfloat16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
     };
 
     for (matmul_cases, 0..) |tc, idx| {

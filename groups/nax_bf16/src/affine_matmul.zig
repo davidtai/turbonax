@@ -9,8 +9,10 @@
 //!   - `M = 1`                 -> `MlxAffineQmvFastCore` (`K % qmvFastKAlignment == 0`) or `MlxAffineQmvGeneralCore`
 //!   - Prefill (`M >= vector_limit` or `mid_rows`):
 //!       * `useQmmNaxSplitK` & `split_k > 1` -> `NaxBf16MatmulCore` (split-K `f32` partials) + `NaxBf16SplitKAccumCore`
+//!       * no NAX split-K & stock's `qmm_splitk` picks `split_k > 1` (`N % 64 != 0`, e.g. `N = 1, 4, 32`) ->
+//!         MLX's own `affine_qmm_t_splitk` (vendored in Quicksilver, called, not ported) + `NaxBf16SplitKAccumCore`
 //!       * `N % 64 == 0 && x_offset % 8 == 0` -> `NaxBf16MatmulCore` (staged double-buffered, `WM=4, WN=1`)
-//!       * else (`N % 64 != 0` e.g. `N = 1, 4, 32` or unaligned `x`) -> `NaxBf16MatmulCore` (TGP `BM=32/64, WM=2, WN=2`)
+//!       * else (`N % 64 != 0` with one partition, or unaligned `x`) -> `NaxBf16MatmulCore` (TGP `BM=32/64, WM=2, WN=2`)
 //!
 //! Every bundle is precompiled at build time (`allServedBundles()`), zero runtime JIT.
 
@@ -48,6 +50,7 @@ pub const ScheduleKind = enum {
     qmv_nax,
     qmm_staged,
     qmm_splitk,
+    qmm_splitk_stock,
     qmm_tgp_bm64,
     qmm_tgp_bm32,
 };
@@ -117,9 +120,29 @@ fn bundleFor(comptime id: []const u8) qs.KernelBundle {
 
 pub const splitk_accum_bundle: qs.KernelBundle = bundleFor("nax_bf16_qmm_splitk_accum_bf16");
 
+/// MLX 0.33.0's own non-NAX split-K kernel (`quantized.h` `affine_qmm_t_splitk`, BM = BN = BK = 32),
+/// vendored in Quicksilver's `qs_mlx_quantized_qmm.metal`. Stock runs it when no NAX split-K applies
+/// and it picks more than one partition (`quantized.cpp:1749-1826`); this route calls it rather than
+/// porting it, so its bits are stock's by construction.
+fn stockQmmSplitKBundle(comptime fmt: AffineFormat, comptime aligned_n: u1) qs.KernelBundle {
+    @setEvalBranchQuota(100_000);
+    return .{
+        .fn_name_z = std.fmt.comptimePrint(
+            "affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32",
+            .{ fmt.group_size, fmt.bits, aligned_n },
+        ),
+        .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm).source,
+        .math_mode = .mlx_safe,
+    };
+}
+
+pub const STOCK_QMM_SPLITK_BM: u32 = 32;
+pub const STOCK_QMM_SPLITK_BN: u32 = 32;
+
 const FormatBundleSet = struct {
     staged: qs.KernelBundle,
     splitk: ?qs.KernelBundle,
+    splitk_stock: [2]?qs.KernelBundle, // index `aligned_n` (`N % 32 == 0`)
     tgp_bm64: ?qs.KernelBundle,
     tgp_bm32: ?qs.KernelBundle,
     qmv_fast: qs.KernelBundle,
@@ -128,10 +151,11 @@ const FormatBundleSet = struct {
     qmv_nax: qs.KernelBundle,
 };
 
-fn makeFullFormatBundles(comptime tag: []const u8) FormatBundleSet {
+fn makeFullFormatBundles(comptime tag: []const u8, comptime fmt: AffineFormat) FormatBundleSet {
     return .{
         .staged = bundleFor("nax_bf16_qmm_" ++ tag ++ "_staged_bf16"),
         .splitk = bundleFor("nax_bf16_qmm_" ++ tag ++ "_splitk_f32"),
+        .splitk_stock = .{ stockQmmSplitKBundle(fmt, 0), stockQmmSplitKBundle(fmt, 1) },
         .tgp_bm64 = bundleFor("nax_bf16_qmm_" ++ tag ++ "_tgp_bm64_bf16"),
         .tgp_bm32 = bundleFor("nax_bf16_qmm_" ++ tag ++ "_tgp_bm32_bf16"),
         .qmv_fast = bundleFor("nax_bf16_qmv_fast_" ++ tag ++ "_bf16"),
@@ -149,12 +173,13 @@ fn makeFullFormatBundles(comptime tag: []const u8) FormatBundleSet {
     };
 }
 
-const BUNDLES_Q8_G64 = makeFullFormatBundles("q8_g64");
-const BUNDLES_Q8_G128 = makeFullFormatBundles("q8_g128");
-const BUNDLES_Q6_G64 = makeFullFormatBundles("q6_g64");
+const BUNDLES_Q8_G64 = makeFullFormatBundles("q8_g64", .{ .bits = 8, .group_size = 64 });
+const BUNDLES_Q8_G128 = makeFullFormatBundles("q8_g128", .{ .bits = 8, .group_size = 128 });
+const BUNDLES_Q6_G64 = makeFullFormatBundles("q6_g64", .{ .bits = 6, .group_size = 64 });
 const BUNDLES_Q4_G32: FormatBundleSet = .{
     .staged = bundleFor("nax_bf16_qmm_q4_g32_staged_bf16"),
     .splitk = null,
+    .splitk_stock = .{ null, null },
     .tgp_bm64 = null,
     .tgp_bm32 = null,
     .qmv_fast = bundleFor("nax_bf16_qmv_fast_q4_g32_bf16"),
@@ -223,6 +248,12 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q4_G32.qmv_wide[2].?,
             BUNDLES_Q4_G32.qmv_nax,
             splitk_accum_bundle,
+            BUNDLES_Q8_G64.splitk_stock[0].?,
+            BUNDLES_Q8_G64.splitk_stock[1].?,
+            BUNDLES_Q8_G128.splitk_stock[0].?,
+            BUNDLES_Q8_G128.splitk_stock[1].?,
+            BUNDLES_Q6_G64.splitk_stock[0].?,
+            BUNDLES_Q6_G64.splitk_stock[1].?,
         };
     };
     return &S.list;
@@ -363,6 +394,21 @@ fn qmmNaxKPartitions(prof: DeviceProfile, m: u32, n: u32, k: u32, group_size: u3
     return split_k;
 }
 
+/// Stock's non-NAX `qmm_splitk` partition count (`quantized.cpp:1749-1772`).
+fn qmmSplitKPartitions(m: u32, n: u32, k: u32, group_size: u32) u32 {
+    const tgs: u64 = @as(u64, ceilDiv(n, STOCK_QMM_SPLITK_BN)) * ceilDiv(m, STOCK_QMM_SPLITK_BM);
+    const k_align: u32 = @max(group_size, 32);
+    var split_k: u64 = @min(@max(1, 512 / tgs), k / k_align);
+    while (split_k > 1 and k % (split_k * k_align) != 0) split_k -= 1;
+    return @intCast(split_k);
+}
+
+fn splitKScratchBytes(split_k: u32, m: u32, n: u32) Error!usize {
+    const mn = std.math.mul(usize, @as(usize, m), @as(usize, n)) catch return error.InvalidShape;
+    const elems = std.math.mul(usize, @as(usize, split_k), mn) catch return error.InvalidShape;
+    return std.math.mul(usize, elems, @sizeOf(f32)) catch return error.InvalidShape;
+}
+
 fn planQmv(bset: *const FormatBundleSet, fmt: AffineFormat, m: u32, n: u32, k: u32) Error!AffineMatmulPlan {
     if (m >= 2) {
         const n_tiles = ceilDiv(m, 8);
@@ -459,10 +505,6 @@ pub fn planAffineMatmul(
         const split_k = qmmNaxKPartitions(prof, m, n, k, fmt.group_size);
         if (split_k > 1) {
             if (bset.splitk) |sk_bundle| {
-                const k_part = k / split_k;
-                const mn = std.math.mul(usize, @as(usize, m), @as(usize, n)) catch return error.InvalidShape;
-                const scratch_elems = std.math.mul(usize, @as(usize, split_k), mn) catch return error.InvalidShape;
-                const scratch_bytes = std.math.mul(usize, scratch_elems, @sizeOf(f32)) catch return error.InvalidShape;
                 return .{
                     .format = fmt,
                     .kind = .qmm_splitk,
@@ -470,19 +512,43 @@ pub fn planAffineMatmul(
                     .n = n,
                     .k = k,
                     .split_k = split_k,
-                    .k_partition_size = k_part,
+                    .k_partition_size = k / split_k,
                     .bundle = sk_bundle,
                     .accum_bundle = splitk_accum_bundle,
                     .grid = .{ ceilDiv(n, graphs.QMM_NAX_BN), ceilDiv(m, graphs.QMM_NAX_BM), split_k },
                     .tg = .{ 32, 1, 4 },
                     .smem_bytes = graphs.QMM_NAX_STAGED_SMEM_BYTES,
-                    .scratch_bytes = scratch_bytes,
+                    .scratch_bytes = try splitKScratchBytes(split_k, m, n),
                 };
             }
         }
     }
 
-    // 4. Staged double-buffered NAX (`N % 64 == 0`, `x_offset % 8 == 0`).
+    // 4. Stock's non-NAX split-K (`quantized.cpp:1749-1826`): reached only without NAX split-K.
+    if (!nax_splitk) {
+        const split_k = qmmSplitKPartitions(m, n, k, fmt.group_size);
+        if (split_k > 1) {
+            const aligned_n: usize = @intFromBool((n % STOCK_QMM_SPLITK_BN) == 0);
+            const sk_bundle = bset.splitk_stock[aligned_n] orelse return error.UnsupportedFormat;
+            return .{
+                .format = fmt,
+                .kind = .qmm_splitk_stock,
+                .m = m,
+                .n = n,
+                .k = k,
+                .split_k = split_k,
+                .k_partition_size = k / split_k,
+                .bundle = sk_bundle,
+                .accum_bundle = splitk_accum_bundle,
+                .grid = .{ ceilDiv(n, STOCK_QMM_SPLITK_BN), ceilDiv(m, STOCK_QMM_SPLITK_BM), split_k },
+                .tg = .{ 32, 2, 2 },
+                .smem_bytes = 0,
+                .scratch_bytes = try splitKScratchBytes(split_k, m, n),
+            };
+        }
+    }
+
+    // 5. Staged double-buffered NAX (`N % 64 == 0`, `x_offset % 8 == 0`).
     if ((n % 64) == 0 and (x_offset % 8) == 0) {
         return .{
             .format = fmt,
@@ -498,7 +564,7 @@ pub fn planAffineMatmul(
         };
     }
 
-    // 5. General TGP NAX (`N % 64 != 0` e.g. `N = 1, 4, 32` or unaligned `x`).
+    // 6. General TGP NAX (`N % 64 != 0` with one partition, or unaligned `x`).
     if (m <= 32) {
         const bm32_bundle = bset.tgp_bm32 orelse return error.UnsupportedFormat;
         return .{
@@ -527,6 +593,29 @@ pub fn planAffineMatmul(
         .smem_bytes = graphs.QMM_NAX_TGP_SMEM_BYTES,
         .scratch_bytes = 0,
     };
+}
+
+/// Name of the MLX 0.33.0 kernel (`quantized.metal`) whose bits `plan` reproduces: the kernel stock
+/// itself runs for this call. Tests compare it with names written out by hand from `quantized.cpp`.
+pub fn stockKernelName(plan: AffineMatmulPlan, buf: []u8) [:0]const u8 {
+    const gs = plan.format.group_size;
+    const b = plan.format.bits;
+    const s = switch (plan.kind) {
+        .qmv_fast => std.fmt.bufPrintSentinel(buf, "affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ gs, b, @intFromBool((plan.n % 8) != 0) }, 0),
+        .qmv_general => std.fmt.bufPrintSentinel(buf, "affine_qmv_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_0_r_4", .{ gs, b }, 0),
+        .qmv_wide => std.fmt.bufPrintSentinel(buf, "affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, plan.vecs_per_tg }, 0),
+        .qmv_nax => std.fmt.bufPrintSentinel(buf, "affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{ gs, b }, 0),
+        .qmm_staged => std.fmt.bufPrintSentinel(buf, "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b }, 0),
+        .qmm_splitk => std.fmt.bufPrintSentinel(buf, "affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{ gs, b }, 0),
+        .qmm_splitk_stock => std.fmt.bufPrintSentinel(buf, "{s}", .{plan.bundle.fn_name_z}, 0),
+        .qmm_tgp_bm64, .qmm_tgp_bm32 => std.fmt.bufPrintSentinel(buf, "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_64_wm_2_wn_2", .{
+            gs,
+            b,
+            @intFromBool((plan.n % 64) == 0),
+            @as(u32, if (plan.kind == .qmm_tgp_bm64) 64 else 32),
+        }, 0),
+    };
+    return s catch unreachable;
 }
 
 /// Scratch bytes required by `encodeAffineMatmul` (`0` for non-split-K routes; `split_k * M * N * 4` for split-K).
@@ -624,6 +713,26 @@ fn validatePlanAndScratch(
     }
 }
 
+/// Sums the `split_k` f32 partials in partition order (stock's `gemm_splitk_accum`) into bf16 `y`.
+fn encodeSplitKAccum(enc: *qs.Encoder, plan: AffineMatmulPlan, apso: qs.Pipeline, sc: Tensor, y: Tensor) Error!void {
+    enc.memoryBarrierBuffers();
+    const acc_facts: op_contract.Facts(SplitKAccumArg) = .init(.{
+        .c_split = sc.facts(),
+        .y_out = y.facts(),
+    });
+    const va = try op_contract.validate(&SPLITK_ACCUM_CONTRACT, .metal, &acc_facts, {});
+    try enc.bindPipeline(va.ticket(), apso);
+    try enc.setTensorReadOnly(sc, 0);
+    try enc.setTensor(y, 1);
+    const p_acc: graphs.SplitKAccumParams = .{
+        .m_dim = plan.m,
+        .n_dim = plan.n,
+        .k_partitions = plan.split_k,
+    };
+    try enc.setValue(graphs.SplitKAccumParams, &p_acc, 2);
+    try enc.launchThreadgroups(va.ticket(), .{ ceilDiv(plan.n, 32), plan.m, 1 }, .{ 32, 1, 1 });
+}
+
 fn dispatchPlanWithPso(
     enc: *qs.Encoder,
     plan: AffineMatmulPlan,
@@ -669,23 +778,41 @@ fn dispatchPlanWithPso(
             try enc.setThreadgroupMemory(plan.smem_bytes, 0);
             try enc.launchThreadgroups(v.ticket(), plan.grid, plan.tg);
 
-            enc.memoryBarrierBuffers();
+            try encodeSplitKAccum(enc, plan, apso, sc, y);
+        },
+        .qmm_splitk_stock => {
+            const sc = scratch orelse return error.InsufficientScratch;
+            const apso = accum_pso orelse return error.InvalidKernelId;
+            try checkPso(apso, splitk_accum_bundle, 32);
 
-            const acc_facts: op_contract.Facts(SplitKAccumArg) = .init(.{
-                .c_split = sc.facts(),
-                .y_out = y.facts(),
+            const facts: op_contract.Facts(MatmulArg) = .init(.{
+                .x_in = x.facts(),
+                .w_q = w_q.facts(),
+                .w_scales = w_scales.facts(),
+                .w_biases = w_biases.facts(),
+                .y_out = sc.facts(),
             });
-            const va = try op_contract.validate(&SPLITK_ACCUM_CONTRACT, .metal, &acc_facts, {});
-            try enc.bindPipeline(va.ticket(), apso);
-            try enc.setTensorReadOnly(sc, 0);
-            try enc.setTensor(y, 1);
-            const p_acc: graphs.SplitKAccumParams = .{
-                .m_dim = plan.m,
-                .n_dim = plan.n,
-                .k_partitions = plan.split_k,
-            };
-            try enc.setValue(graphs.SplitKAccumParams, &p_acc, 2);
-            try enc.launchThreadgroups(va.ticket(), .{ ceilDiv(plan.n, 32), plan.m, 1 }, .{ 32, 1, 1 });
+            const v = try op_contract.validate(&MATMUL_SPLITK_CONTRACT, .metal, &facts, {});
+            try enc.bindPipeline(v.ticket(), pso);
+            // `affine_qmm_t_splitk` argument table (`quantized.h`).
+            try enc.setTensorReadOnly(w_q, 0);
+            try enc.setTensorReadOnly(w_scales, 1);
+            try enc.setTensorReadOnly(w_biases, 2);
+            try enc.setTensorReadOnly(x, 3);
+            try enc.setTensor(sc, 4);
+            const k_i: i32 = @intCast(plan.k);
+            const n_i: i32 = @intCast(plan.n);
+            const m_i: i32 = @intCast(plan.m);
+            const k_part: i32 = @intCast(plan.k_partition_size);
+            const p_stride: i32 = std.math.cast(i32, @as(u64, plan.m) * plan.n) orelse return error.InvalidShape;
+            try enc.setValue(i32, &k_i, 5);
+            try enc.setValue(i32, &n_i, 6);
+            try enc.setValue(i32, &m_i, 7);
+            try enc.setValue(i32, &k_part, 8);
+            try enc.setValue(i32, &p_stride, 9);
+            try enc.launchThreadgroups(v.ticket(), plan.grid, plan.tg);
+
+            try encodeSplitKAccum(enc, plan, apso, sc, y);
         },
         .qmm_staged, .qmm_tgp_bm64, .qmm_tgp_bm32 => {
             const facts: op_contract.Facts(MatmulArg) = .init(.{
@@ -892,19 +1019,121 @@ test "host: affine_matmul MLX 0.33.0 routing covers all oQ4e shapes & regimes" {
     try std.testing.expectEqual(ScheduleKind.qmm_staged, p_st.kind);
     try std.testing.expectEqual(@as(usize, 0), p_st.scratch_bytes);
 
-    // Prefill TGP unaligned N (oQ4e N=1, 4, 32 at M=512)
+    // Prefill unaligned N (oQ4e N=1, 4, 32): stock's non-NAX split-K, then the TGP kernel once one partition is left
     const p_n32 = try planAffineMatmul(m5_ultra, q8_g64, 512, 32, 2048, 0, 0);
-    try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm64, p_n32.kind);
-    const p_n4 = try planAffineMatmul(m5_ultra, q8_g64, 512, 4, 8192, 0, 0);
-    try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm64, p_n4.kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, p_n32.kind);
+    try std.testing.expectEqual(@as(u32, 32), p_n32.split_k);
+    try std.testing.expectEqual(@as(usize, 32) * 512 * 32 * 4, p_n32.scratch_bytes);
+    const p_n4 = try planAffineMatmul(m5_ultra, q8_g64, 16, 4, 8192, 0, 0);
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, p_n4.kind);
+    try std.testing.expectEqual(@as(u32, 128), p_n4.split_k);
     const p_n1 = try planAffineMatmul(m5_ultra, q8_g64, 16, 1, 2048, 0, 0);
     try std.testing.expectEqual(ScheduleKind.qmv_wide, p_n1.kind);
+    const p_tgp64 = try planAffineMatmul(m5_ultra, q8_g64, 65, 16416, 2048, 0, 0);
+    try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm64, p_tgp64.kind);
+    const p_tgp32 = try planAffineMatmul(m5_ultra, q8_g64, 24, 16416, 2048, 0, 0);
+    try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm32, p_tgp32.kind);
 
     // Q4-G32 proof routes (M=4 -> qmv_nax since bits==4 min_rows=4; M=512 -> qmm_staged)
     const p_q4_4 = try planAffineMatmul(m5_ultra, q4_g32, 4, 512, 2048, 0, 0);
     try std.testing.expectEqual(ScheduleKind.qmv_nax, p_q4_4.kind);
     const p_q4_512 = try planAffineMatmul(m5_ultra, q4_g32, 512, 4096, 2048, 0, 0);
     try std.testing.expectEqual(ScheduleKind.qmm_staged, p_q4_512.kind);
+}
+
+/// Every oQ4e linear at M = 1, 4, 8, 16, 512 (lm_head at 1, 4, 8) with the kernel MLX 0.33.0 runs for
+/// it, worked out by hand from `quantized.cpp` (`QuantizedMatmul::eval_gpu`, `dispatch_qmv`,
+/// `dispatch_qmm_t`, `qmm_splitk`). Same names on the M5 Ultra box (g17d, 80 cores) and the M5 Max
+/// laptop (g17s, 40 cores): the split counts differ there, the kernels do not.
+const OQ4E_STOCK_ROUTES = [_]struct { label: []const u8, fmt: AffineFormat, m: u32, n: u32, k: u32, stock: []const u8 }{
+    .{ .label = "qkv_q_ple_key m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 8192, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "qkv_q_ple_key m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 8192, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "qkv_q_ple_key m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 8192, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "qkv_q_ple_key m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 8192, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "qkv_q_ple_key m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 8192, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "in_proj_z m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 4096, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "in_proj_z m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "in_proj_z m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 4096, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "in_proj_z m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 4096, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "in_proj_z m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 4096, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "out_o_proj m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 2048, .k = 4096, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "out_o_proj m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 2048, .k = 4096, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "out_o_proj m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 2048, .k = 4096, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "out_o_proj m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 2048, .k = 4096, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "out_o_proj m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 2048, .k = 4096, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "ple_value m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 2048, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "ple_value m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "ple_value m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 2048, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "ple_value m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 2048, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "ple_value m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 2048, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "index_qk m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 640, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "index_qk m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 640, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "index_qk m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 640, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "index_qk m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 640, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "index_qk m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 640, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "k_v_proj m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 512, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "k_v_proj m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 512, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "k_v_proj m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "k_v_proj m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "k_v_proj m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "hc_mix_down m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 256, .k = 8192, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "hc_mix_down m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 256, .k = 8192, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "hc_mix_down m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 256, .k = 8192, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "hc_mix_down m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 256, .k = 8192, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "hc_mix_down m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 256, .k = 8192, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "hc_mix_up m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 8192, .k = 256, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "hc_mix_up m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 8192, .k = 256, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "hc_mix_up m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 8192, .k = 256, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "hc_mix_up m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 8192, .k = 256, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "hc_mix_up m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 8192, .k = 256, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "in_proj_a_b m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 32, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "in_proj_a_b m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 32, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "in_proj_a_b m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 32, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "in_proj_a_b m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 32, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "in_proj_a_b m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+    .{ .label = "hc_block_inject m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 4, .k = 8192, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
+    .{ .label = "hc_block_inject m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 4, .k = 8192, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "hc_block_inject m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 4, .k = 8192, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "hc_block_inject m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+    .{ .label = "hc_block_inject m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+    .{ .label = "shared_expert_gate m1", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1, .n = 1, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
+    .{ .label = "shared_expert_gate m4", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 4, .n = 1, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "shared_expert_gate m8", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8, .n = 1, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "shared_expert_gate m16", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16, .n = 1, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_8_kl_8_batch_0" },
+    .{ .label = "shared_expert_gate m512", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 512, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+    .{ .label = "shared_gate_up m1", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 1, .n = 512, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "shared_gate_up m4", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 4, .n = 512, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "shared_gate_up m8", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 8, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_128_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "shared_gate_up m16", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 16, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_128_b_8_hgs_0_wk_8_bn_32" },
+    .{ .label = "shared_gate_up m512", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 512, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "shared_down m1", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 1, .n = 2048, .k = 512, .stock = "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "shared_down m4", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 4, .n = 2048, .k = 512, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "shared_down m8", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 8, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "shared_down m16", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 16, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "shared_down m512", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 512, .n = 2048, .k = 512, .stock = "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
+    .{ .label = "lm_head m1", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 1, .n = 248320, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4" },
+    .{ .label = "lm_head m4", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 4, .n = 248320, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_4_kl_8_batch_0" },
+    .{ .label = "lm_head m8", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 8, .n = 248320, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_64_b_6_hgs_0_wk_8_bn_32" },
+};
+
+test "host: every oQ4e linear x M runs the kernel MLX 0.33.0 runs (hand-written table)" {
+    const profiles = [_]DeviceProfile{
+        .{ .supports_nax = true, .arch_gen = 17, .arch_size = 'd', .gpu_cores = 80 },
+        .{ .supports_nax = true, .arch_gen = 17, .arch_size = 's', .gpu_cores = 40 },
+    };
+    var mismatches: usize = 0;
+    for (profiles) |prof| {
+        for (OQ4E_STOCK_ROUTES) |row| {
+            const plan = try planAffineMatmul(prof, row.fmt, row.m, row.n, row.k, 0, 0);
+            var buf: [160]u8 = undefined;
+            const got = stockKernelName(plan, &buf);
+            if (!std.mem.eql(u8, got, row.stock)) {
+                std.debug.print("[OQ4E-ROUTE] {s} (g{d}{c}): want {s}, got {s} ({s})\n", .{ row.label, prof.arch_gen, prof.arch_size, row.stock, got, @tagName(plan.kind) });
+                mismatches += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
 }
 
 test "host: affine_matmul fail-closed refusals (format, shape, dtype, alignment, aliasing, scratch)" {
