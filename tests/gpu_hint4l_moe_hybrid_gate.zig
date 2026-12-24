@@ -14,8 +14,48 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
 const hyb = nax_int8.hint4l_moe_hybrid;
+const grp = nax_int8.hint4l_moe_grouped;
 const route = nax_int8.moe_route_gate;
 const harness = @import("gpu_gate_harness.zig");
+
+const RETRY_COPIES_PER_ARM: usize = 8;
+const RETRY_PALINDROME_ROUNDS: usize = 4;
+const RETRY_PALINDROME_ITERS: usize = 2;
+const MIN_WARMUP_US: f64 = 60_000.0;
+
+fn fnv1a64(bytes: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+fn compileFreshRetryPipeline(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    base_src: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: qs.MathMode,
+    use_static: bool,
+    row_name: []const u8,
+    arm_tag: []const u8,
+    copy_idx: usize,
+    order_idx: usize,
+) !qs.Pipeline {
+    const src_k = try std.fmt.allocPrint(
+        allocator,
+        "{s}\n// retry8x row={s} arm={s} copy={d} order={d}\nkernel void _qs_retry8x_pad_c{d}_o{d}(device int* p [[buffer(0)]]) {{ p[0] = {d}; }}\n",
+        .{ base_src, row_name, arm_tag, copy_idx, order_idx, copy_idx, order_idx, order_idx },
+    );
+    defer allocator.free(src_k);
+    if (use_static) {
+        return cache.getOrCompileStatic(dev, .msl, src_k, fn_name_z, math_mode);
+    }
+    return cache.getOrCompile(dev, src_k, fn_name_z, math_mode);
+}
 
 const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
@@ -698,72 +738,173 @@ fn runHybridCase(
     }
 
     if (do_timing) {
+        const runV1Step = struct {
+            fn call(
+                c: *qs.Context,
+                p_cs1: qs.Pipeline, s_cs1: []const qs.custom_kernel.ShapeInfo, i_cs1: []const qs.Tensor, o_cs1: []const qs.Tensor,
+                p_hs1: qs.Pipeline, s_hs1: []const qs.custom_kernel.ShapeInfo, i_hs1: []const qs.Tensor, o_hs1: []const qs.Tensor,
+                p_cs2: qs.Pipeline, s_cs2: []const qs.custom_kernel.ShapeInfo, i_cs2: []const qs.Tensor, o_cs2: []const qs.Tensor,
+                p_hs2: qs.Pipeline, s_hs2: []const qs.custom_kernel.ShapeInfo, i_hs2: []const qs.Tensor, o_hs2: []const qs.Tensor,
+                mu: u32, mht: u32, timed: bool,
+            ) !f64 {
+                var cb = try c.beginCommandBuffer(timed);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p_cs1, s_cs1, i_cs1, o_cs1, .{ 32, hyb.S1_N / 2, mu }, .{ 32, 8, 1 }, null);
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p_hs1, s_hs1, i_hs1, o_hs1, .{ (hyb.S1_N / 64) * 128, mht, 1 }, .{ 128, 1, 1 }, null);
+                enc.memoryBarrierBuffers();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p_cs2, s_cs2, i_cs2, o_cs2, .{ 32, hyb.S2_N / 4, mu }, .{ 32, 8, 1 }, null);
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p_hs2, s_hs2, i_hs2, o_hs2, .{ (hyb.S2_N / 64) * 128, mht, 1 }, .{ 128, 1, 1 }, null);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        }.call;
+        const runV2Step = struct {
+            fn call(
+                c: *qs.Context,
+                p_cs1: qs.Pipeline, sp_cs1: hyb.Hint4lColdS1Spec,
+                p_hs1: qs.Pipeline, sp_hs1: hyb.Hint4lHotS1Spec,
+                p_cs2: qs.Pipeline, sp_cs2: hyb.Hint4lColdS2Spec,
+                p_hs2: qs.Pipeline, sp_hs2: hyb.Hint4lHotS2Spec,
+                timed: bool,
+            ) !f64 {
+                var cb = try c.beginCommandBuffer(timed);
+                var enc = try cb.beginCompute();
+                _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc, p_cs1, sp_cs1);
+                _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc, p_hs1, sp_hs1);
+                enc.memoryBarrierBuffers();
+                _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc, p_cs2, sp_cs2);
+                _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc, p_hs2, sp_hs2);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        }.call;
+
+        var warm_us: f64 = 0.0;
+        var wi: usize = 0;
+        while (wi < 6 or warm_us < MIN_WARMUP_US) : (wi += 1) {
+            warm_us += try runV1Step(ctx, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, max_u, max_ht, true);
+            warm_us += try runV2Step(ctx, pso_cs1, cs1_spec, pso_hs1, hs1_spec, pso_cs2, cs2_spec, pso_hs2, hs2_spec, true);
+            if (wi >= 500) break;
+        }
+
         var v1_s: [24]f64 = undefined;
         var v2_s: [24]f64 = undefined;
-        for (0..6) |_| {
-            var cb1 = try ctx.beginCommandBuffer(false);
-            var enc1 = try cb1.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, .{ 32, s1_n / 2, max_u }, .{ 32, 8, 1 }, null);
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, .{ (s1_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-            enc1.memoryBarrierBuffers();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, .{ 32, s2_n / 4, max_u }, .{ 32, 8, 1 }, null);
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, .{ (s2_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-            enc1.end();
-            _ = try cb1.commitAndWait();
-
-            var cb2 = try ctx.beginCommandBuffer(false);
-            var enc2 = try cb2.beginCompute();
-            _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc2, pso_cs1, cs1_spec);
-            _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc2, pso_hs1, hs1_spec);
-            enc2.memoryBarrierBuffers();
-            _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc2, pso_cs2, cs2_spec);
-            _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc2, pso_hs2, hs2_spec);
-            enc2.end();
-            _ = try cb2.commitAndWait();
-        }
         var n1: usize = 0;
         var n2: usize = 0;
         for (0..6) |_| {
-            for (0..2) |_| {
-                var cb1 = try ctx.beginCommandBuffer(true);
-                var enc1 = try cb1.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, .{ 32, s1_n / 2, max_u }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, .{ (s1_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-                enc1.memoryBarrierBuffers();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, .{ 32, s2_n / 4, max_u }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, .{ (s2_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-                enc1.end();
-                v1_s[n1] = (try cb1.commitAndWait()).elapsedMs() * 1000.0;
-                n1 += 1;
-            }
-            for (0..4) |_| {
-                var cb2 = try ctx.beginCommandBuffer(true);
-                var enc2 = try cb2.beginCompute();
-                _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc2, pso_cs1, cs1_spec);
-                _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc2, pso_hs1, hs1_spec);
-                enc2.memoryBarrierBuffers();
-                _ = try hyb.encodeHint4lMoeColdS2WithPso(&enc2, pso_cs2, cs2_spec);
-                _ = try hyb.encodeHint4lMoeHotS2WithPso(&enc2, pso_hs2, hs2_spec);
-                enc2.end();
-                v2_s[n2] = (try cb2.commitAndWait()).elapsedMs() * 1000.0;
-                n2 += 1;
-            }
-            for (0..2) |_| {
-                var cb1 = try ctx.beginCommandBuffer(true);
-                var enc1 = try cb1.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, .{ 32, s1_n / 2, max_u }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, .{ (s1_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-                enc1.memoryBarrierBuffers();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, .{ 32, s2_n / 4, max_u }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc1, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, .{ (s2_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
-                enc1.end();
-                v1_s[n1] = (try cb1.commitAndWait()).elapsedMs() * 1000.0;
-                n1 += 1;
-            }
+            for (0..2) |_| { v1_s[n1] = try runV1Step(ctx, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, max_u, max_ht, true); n1 += 1; }
+            for (0..4) |_| { v2_s[n2] = try runV2Step(ctx, pso_cs1, cs1_spec, pso_hs1, hs1_spec, pso_cs2, cs2_spec, pso_hs2, hs2_spec, true); n2 += 1; }
+            for (0..2) |_| { v1_s[n1] = try runV1Step(ctx, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, max_u, max_ht, true); n1 += 1; }
         }
-        const m1 = medianUs(v1_s[0..n1]);
-        const m2 = medianUs(v2_s[0..n2]);
+        var m1 = medianUs(v1_s[0..n1]);
+        var m2 = medianUs(v2_s[0..n2]);
+        const ratio1 = m1 / m2;
+
+        // Coordinator rule: compile 8 fresh pipelines per arm in shuffled order for any row within 10% (or slower).
+        if (ratio1 < 1.10) {
+            std.debug.print("  [HYBRID-RETRY-8X] {s} pass1 v1={d:.1}us v2={d:.1}us ratio={d:.3}x (<1.10x) -> 8 fresh pipelines/arm shuffled\n", .{ tag, m1, m2, ratio1 });
+            const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
+            const Job = struct { is_v2: bool, copy_idx: usize };
+            var jobs: [TOTAL]Job = undefined;
+            for (0..RETRY_COPIES_PER_ARM) |c| {
+                jobs[c] = .{ .is_v2 = false, .copy_idx = c };
+                jobs[RETRY_COPIES_PER_ARM + c] = .{ .is_v2 = true, .copy_idx = c };
+            }
+            var rng = splitmix64((@as(u64, m) *% 0x9E3779B97F4A7C15) ^ fnv1a64(tag));
+            var sh_i: usize = TOTAL;
+            while (sh_i > 1) {
+                sh_i -= 1;
+                rng = splitmix64(rng +% 0x9E3779B97F4A7C15);
+                const sh_j: usize = @intCast(rng % (sh_i + 1));
+                const tmp = jobs[sh_i];
+                jobs[sh_i] = jobs[sh_j];
+                jobs[sh_j] = tmp;
+            }
+            var rcs: [TOTAL]qs.PipelineCache = undefined;
+            for (0..TOTAL) |ci| rcs[ci] = qs.PipelineCache.init(allocator);
+            defer for (&rcs) |*rc| rc.deinit();
+
+            const Inst = struct { is_v2: bool, copy_idx: usize, order_idx: usize, p_cs1: qs.Pipeline, p_hs1: qs.Pipeline, p_cs2: qs.Pipeline, p_hs2: qs.Pipeline, med_us: f64 = 0.0, p10_us: f64 = 0.0, p90_us: f64 = 0.0 };
+            var insts: [TOTAL]Inst = undefined;
+            for (jobs, 0..) |job, ord| {
+                if (job.is_v2) {
+                    insts[ord] = .{
+                        .is_v2 = true, .copy_idx = job.copy_idx, .order_idx = ord,
+                        .p_cs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], hyb.COLD_S1_BUNDLE.msl_source.?, hyb.COLD_S1_BUNDLE.fn_name_z, hyb.COLD_S1_BUNDLE.math_mode, true, tag, "v2_cs1", job.copy_idx, ord),
+                        .p_hs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], hyb.HOT_S1_BUNDLE.msl_source.?, hyb.HOT_S1_BUNDLE.fn_name_z, hyb.HOT_S1_BUNDLE.math_mode, true, tag, "v2_hs1", job.copy_idx, ord),
+                        .p_cs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], hyb.COLD_S2_BUNDLE.msl_source.?, hyb.COLD_S2_BUNDLE.fn_name_z, hyb.COLD_S2_BUNDLE.math_mode, true, tag, "v2_cs2", job.copy_idx, ord),
+                        .p_hs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], hyb.HOT_S2_BUNDLE.msl_source.?, hyb.HOT_S2_BUNDLE.fn_name_z, hyb.HOT_S2_BUNDLE.math_mode, true, tag, "v2_hs2", job.copy_idx, ord),
+                    };
+                } else {
+                    insts[ord] = .{
+                        .is_v2 = false, .copy_idx = job.copy_idx, .order_idx = ord,
+                        .p_cs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs1.gen.source, v1_cs1.gen.fn_name_z, hyb.COLD_S1_BUNDLE.math_mode, false, tag, "v1_cs1", job.copy_idx, ord),
+                        .p_hs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs1.gen.source, v1_hs1.gen.fn_name_z, hyb.HOT_S1_BUNDLE.math_mode, false, tag, "v1_hs1", job.copy_idx, ord),
+                        .p_cs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs2.gen.source, v1_cs2.gen.fn_name_z, hyb.COLD_S2_BUNDLE.math_mode, false, tag, "v1_cs2", job.copy_idx, ord),
+                        .p_hs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs2.gen.source, v1_hs2.gen.fn_name_z, hyb.HOT_S2_BUNDLE.math_mode, false, tag, "v1_hs2", job.copy_idx, ord),
+                    };
+                }
+            }
+            for (0..TOTAL) |i| for (i + 1..TOTAL) |j| {
+                if (@intFromPtr(insts[i].p_hs1.raw) == @intFromPtr(insts[j].p_hs1.raw)) return error.DuplicateRetryPipelineHandle;
+                if (@intFromPtr(insts[i].p_hs2.raw) == @intFromPtr(insts[j].p_hs2.raw)) return error.DuplicateRetryPipelineHandle;
+            };
+
+            const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
+            var samples: [TOTAL][N_SAMP]f64 = undefined;
+            var counts: [TOTAL]usize = @splat(0);
+            for (0..RETRY_PALINDROME_ROUNDS) |_| {
+                for (insts, 0..) |inst, idx| {
+                    for (0..RETRY_PALINDROME_ITERS) |_| {
+                        samples[idx][counts[idx]] = if (inst.is_v2)
+                            try runV2Step(ctx, inst.p_cs1, cs1_spec, inst.p_hs1, hs1_spec, inst.p_cs2, cs2_spec, inst.p_hs2, hs2_spec, true)
+                        else
+                            try runV1Step(ctx, inst.p_cs1, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, inst.p_hs1, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, inst.p_cs2, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, inst.p_hs2, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, max_u, max_ht, true);
+                        counts[idx] += 1;
+                    }
+                }
+                var rev: usize = TOTAL;
+                while (rev > 0) {
+                    rev -= 1;
+                    const inst = insts[rev];
+                    for (0..RETRY_PALINDROME_ITERS) |_| {
+                        samples[rev][counts[rev]] = if (inst.is_v2)
+                            try runV2Step(ctx, inst.p_cs1, cs1_spec, inst.p_hs1, hs1_spec, inst.p_cs2, cs2_spec, inst.p_hs2, hs2_spec, true)
+                        else
+                            try runV1Step(ctx, inst.p_cs1, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, inst.p_hs1, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, inst.p_cs2, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, inst.p_hs2, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, max_u, max_ht, true);
+                        counts[rev] += 1;
+                    }
+                }
+            }
+
+            var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
+            var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
+            var nv1: usize = 0;
+            var nv2: usize = 0;
+            for (&insts, 0..) |*inst, idx| {
+                const sl = samples[idx][0..N_SAMP];
+                std.mem.sort(f64, sl, {}, std.sort.asc(f64));
+                inst.med_us = 0.5 * (sl[N_SAMP / 2 - 1] + sl[N_SAMP / 2]);
+                inst.p10_us = sl[N_SAMP / 10];
+                inst.p90_us = sl[(N_SAMP * 9) / 10];
+                if (inst.is_v2) { v2_meds[nv2] = inst.med_us; nv2 += 1; } else { v1_meds[nv1] = inst.med_us; nv1 += 1; }
+            }
+            for (0..2) |arm_i| {
+                const want_v2 = (arm_i == 1);
+                for (insts) |inst| {
+                    if (inst.is_v2 != want_v2) continue;
+                    std.debug.print("    [RETRY-PIPE] {s} {s}[{d}] ord={d:<2} med={d:7.1}us (p10={d:6.1} p90={d:6.1})\n", .{ tag, if (want_v2) "v2" else "v1", inst.copy_idx, inst.order_idx, inst.med_us, inst.p10_us, inst.p90_us });
+                }
+            }
+            m1 = medianUs(&v1_meds);
+            m2 = medianUs(&v2_meds);
+        }
+
         std.debug.print("  [HYBRID-ABBA] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht, m1, m2, m1 / m2 });
+        if (m1 / m2 < 0.98) {
+            std.debug.print("  [HYBRID-FAIL] {s} ratio={d:.3}x < 0.98x\n", .{ tag, m1 / m2 });
+            return error.HybridSpeedRegression;
+        }
     } else {
         std.debug.print("  [HYBRID-PARITY] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | y1+y2+out 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht });
     }
@@ -819,7 +960,263 @@ fn runAll(do_timing: bool) !void {
             w1.t, ms1.t, ws1.t, w2.t, ms2.t, ws2.t,
         );
     }
-    std.debug.print("[HYBRID-GATE] ALL {d} shapes PASS (0-ULP vs v1 .fast + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
+
+    // Also verify raised GROUPED_MAX_M = 16 (M=13..16 grouped S1/S2 0-ULP vs verbatim v1 MODE 17)
+    for ([_]u32{ 13, 14, 15, 16 }) |gm| {
+        const tp: u32 = gm * 8;
+        const mu: u32 = @min(tp, 256);
+        var g_inds = try allocInput(&ctx, &.{@intCast(tp)}, .uint32);
+        defer g_inds.deinit();
+        var g_x1 = try allocInput(&ctx, &.{ @intCast(gm), hyb.S1_K }, .bfloat16);
+        defer g_x1.deinit();
+        var g_sc = try allocInput(&ctx, &.{ @intCast(gm), 8 }, .bfloat16);
+        defer g_sc.deinit();
+        var g_dum = try allocInput(&ctx, &.{1}, .float32);
+        defer g_dum.deinit();
+        fillRoutingInds(g_inds.slice(u32), .zipf, gm, 256, 0x9913 +% gm);
+        fillBf16(g_x1.slice(u16), 0x9923 +% gm, 0.35);
+        fillBf16(g_sc.slice(u16), 0x9933 +% gm, 0.5);
+        g_dum.slice(f32)[0] = 1.0;
+
+        var g_ae = try allocInput(&ctx, &.{@intCast(mu)}, .uint32);
+        defer g_ae.deinit();
+        var g_eo = try allocInput(&ctx, &.{@intCast(mu + 1)}, .uint32);
+        defer g_eo.deinit();
+        var g_na = try allocInput(&ctx, &.{1}, .uint32);
+        defer g_na.deinit();
+        var g_sp = try allocInput(&ctx, &.{@intCast(tp)}, .uint32);
+        defer g_sp.deinit();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try route.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                .inds = g_inds.t, .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        var gy1_v1 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S1_N }, .bfloat16, false);
+        defer gy1_v1.deinit();
+        var gy1_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S1_N }, .bfloat16, true);
+        defer gy1_v2.deinit();
+        var g_act = try allocInput(&ctx, &.{ @intCast(tp), hyb.S2_K }, .bfloat16);
+        defer g_act.deinit();
+        var gy2_v1 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S2_N }, .bfloat16, false);
+        defer gy2_v1.deinit();
+        var gy2_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S2_N }, .bfloat16, true);
+        defer gy2_v2.deinit();
+
+        const hdr_gs1 = try std.fmt.allocPrint(allocator, "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n", .{h4_fast_hdr});
+        defer allocator.free(hdr_gs1);
+        const hdr_gs2 = try std.fmt.allocPrint(allocator, "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n{s}\n", .{h4_fast_hdr});
+        defer allocator.free(hdr_gs2);
+        const g_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" };
+        const gs1_ins = [_]qs.Tensor{ g_x1.t, w1.t, ms1.t, ws1.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_dum.t };
+        const gs1_outs = [_]qs.Tensor{gy1_v1.t};
+        var v1_gs1 = try compileV1Custom(allocator, &ctx, grp.GROUPED_S1_BUNDLE.math_mode, "hint4l_moe_grouped_gemv_fast", hdr_gs1, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .float32 } },
+            .{ .name = "K", .value = .{ .int = hyb.S1_K } }, .{ .name = "N", .value = .{ .int = hyb.S1_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
+            .{ .name = "IS_STAGE1", .value = .{ .int = 1 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 0 } }, .{ .name = "S2_ITERS", .value = .{ .int = 1 } },
+        }, &gs1_ins, &gs1_outs);
+        defer v1_gs1.deinit(allocator);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, .{ 32, hyb.S1_N / 2, mu }, .{ 32, 8, 1 }, null);
+            _ = try grp.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
+                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = gy1_v2.t, .act_rot = g_act.t });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{.{ .name = "grp_y1", .v1 = gy1_v1.gt, .v2 = gy1_v2.gt }}, "grouped_m13_16_s1");
+
+        var g_sc_flat = try qs.Tensor.initContiguous(g_sc.t.mtlBuf(), g_sc.t.byteOffset(), g_sc.t.hostPtr(), &.{@intCast(tp)}, .bfloat16);
+        g_sc_flat.owner = g_sc.t.owner;
+        const gs2_ins = [_]qs.Tensor{ g_act.t, w2.t, ms2.t, ws2.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_sc_flat };
+        const gs2_outs = [_]qs.Tensor{gy2_v1.t};
+        var v1_gs2 = try compileV1Custom(allocator, &ctx, grp.GROUPED_S2_BUNDLE.math_mode, "hint4l_moe_s2_reuse2", hdr_gs2, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = hyb.S2_K } }, .{ .name = "N", .value = .{ .int = hyb.S2_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
+            .{ .name = "IS_STAGE1", .value = .{ .int = 0 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 1 } }, .{ .name = "S2_ITERS", .value = .{ .int = 2 } },
+        }, &gs2_ins, &gs2_outs);
+        defer v1_gs2.deinit(allocator);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, .{ 32, hyb.S2_N / 4, mu }, .{ 32, 8, 1 }, null);
+            _ = try grp.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = g_act.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
+                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .scores = g_sc.t, .y = gy2_v2.t,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{.{ .name = "grp_y2", .v1 = gy2_v1.gt, .v2 = gy2_v2.gt }}, "grouped_m13_16_s2");
+        if (do_timing) {
+            const pso_gs1 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode);
+            const pso_gs2 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, grp.GROUPED_S2_BUNDLE.msl_source.?, grp.GROUPED_S2_BUNDLE.fn_name_z, grp.GROUPED_S2_BUNDLE.math_mode);
+            const gs1_spec: grp.Hint4lGroupedS1Spec = .{
+                .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
+                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,
+            };
+            const gs2_spec: grp.Hint4lGroupedS2Spec = .{
+                .x_rot = g_act.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
+                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .scores = g_sc.t, .y = gy2_v2.t,
+            };
+            const runGrpV1 = struct {
+                fn call(
+                    c: *qs.Context,
+                    p1: qs.Pipeline, s1: []const qs.custom_kernel.ShapeInfo, in1: []const qs.Tensor, o1: []const qs.Tensor,
+                    p2: qs.Pipeline, s2: []const qs.custom_kernel.ShapeInfo, in2: []const qs.Tensor, o2: []const qs.Tensor,
+                    mu_v: u32,
+                ) !f64 {
+                    var cb = try c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p1, s1, in1, o1, .{ 32, hyb.S1_N / 2, mu_v }, .{ 32, 8, 1 }, null);
+                    enc.memoryBarrierBuffers();
+                    try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, p2, s2, in2, o2, .{ 32, hyb.S2_N / 4, mu_v }, .{ 32, 8, 1 }, null);
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            }.call;
+            const runGrpV2 = struct {
+                fn call(c: *qs.Context, p1: qs.Pipeline, sp1: grp.Hint4lGroupedS1Spec, p2: qs.Pipeline, sp2: grp.Hint4lGroupedS2Spec) !f64 {
+                    var cb = try c.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, p1, sp1);
+                    enc.memoryBarrierBuffers();
+                    _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, p2, sp2);
+                    enc.end();
+                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                }
+            }.call;
+
+            var warm_us: f64 = 0.0;
+            var wi: usize = 0;
+            while (wi < 6 or warm_us < MIN_WARMUP_US) : (wi += 1) {
+                warm_us += try runGrpV1(&ctx, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, mu);
+                warm_us += try runGrpV2(&ctx, pso_gs1, gs1_spec, pso_gs2, gs2_spec);
+                if (wi >= 500) break;
+            }
+            var v1_s: [24]f64 = undefined;
+            var v2_s: [24]f64 = undefined;
+            var n1: usize = 0;
+            var n2: usize = 0;
+            for (0..6) |_| {
+                for (0..2) |_| { v1_s[n1] = try runGrpV1(&ctx, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, mu); n1 += 1; }
+                for (0..4) |_| { v2_s[n2] = try runGrpV2(&ctx, pso_gs1, gs1_spec, pso_gs2, gs2_spec); n2 += 1; }
+                for (0..2) |_| { v1_s[n1] = try runGrpV1(&ctx, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, mu); n1 += 1; }
+            }
+            var m1 = medianUs(v1_s[0..n1]);
+            var m2 = medianUs(v2_s[0..n2]);
+            var gtag_buf: [32]u8 = undefined;
+            const gtag = std.fmt.bufPrint(&gtag_buf, "grouped_m{d}", .{gm}) catch "grouped_m";
+            if (m1 / m2 < 1.10) {
+                std.debug.print("  [GROUPED-RETRY-8X] {s} pass1 v1={d:.1}us v2={d:.1}us ratio={d:.3}x (<1.10x) -> 8 fresh pipelines/arm shuffled\n", .{ gtag, m1, m2, m1 / m2 });
+                const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
+                const Job = struct { is_v2: bool, copy_idx: usize };
+                var jobs: [TOTAL]Job = undefined;
+                for (0..RETRY_COPIES_PER_ARM) |c| {
+                    jobs[c] = .{ .is_v2 = false, .copy_idx = c };
+                    jobs[RETRY_COPIES_PER_ARM + c] = .{ .is_v2 = true, .copy_idx = c };
+                }
+                var rng = splitmix64((@as(u64, gm) *% 0x9E3779B97F4A7C15) ^ fnv1a64(gtag));
+                var sh_i: usize = TOTAL;
+                while (sh_i > 1) {
+                    sh_i -= 1;
+                    rng = splitmix64(rng +% 0x9E3779B97F4A7C15);
+                    const sh_j: usize = @intCast(rng % (sh_i + 1));
+                    const tmp = jobs[sh_i];
+                    jobs[sh_i] = jobs[sh_j];
+                    jobs[sh_j] = tmp;
+                }
+                var rcs: [TOTAL]qs.PipelineCache = undefined;
+                for (0..TOTAL) |ci| rcs[ci] = qs.PipelineCache.init(allocator);
+                defer for (&rcs) |*rc| rc.deinit();
+
+                const Inst = struct { is_v2: bool, copy_idx: usize, order_idx: usize, p1: qs.Pipeline, p2: qs.Pipeline, med_us: f64 = 0.0, p10_us: f64 = 0.0, p90_us: f64 = 0.0 };
+                var insts: [TOTAL]Inst = undefined;
+                for (jobs, 0..) |job, ord| {
+                    if (job.is_v2) {
+                        insts[ord] = .{
+                            .is_v2 = true, .copy_idx = job.copy_idx, .order_idx = ord,
+                            .p1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, gtag, "v2_gs1", job.copy_idx, ord),
+                            .p2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], grp.GROUPED_S2_BUNDLE.msl_source.?, grp.GROUPED_S2_BUNDLE.fn_name_z, grp.GROUPED_S2_BUNDLE.math_mode, true, gtag, "v2_gs2", job.copy_idx, ord),
+                        };
+                    } else {
+                        insts[ord] = .{
+                            .is_v2 = false, .copy_idx = job.copy_idx, .order_idx = ord,
+                            .p1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs1.gen.source, v1_gs1.gen.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, false, gtag, "v1_gs1", job.copy_idx, ord),
+                            .p2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs2.gen.source, v1_gs2.gen.fn_name_z, grp.GROUPED_S2_BUNDLE.math_mode, false, gtag, "v1_gs2", job.copy_idx, ord),
+                        };
+                    }
+                }
+                for (0..TOTAL) |i| for (i + 1..TOTAL) |j| {
+                    if (@intFromPtr(insts[i].p1.raw) == @intFromPtr(insts[j].p1.raw)) return error.DuplicateRetryPipelineHandle;
+                    if (@intFromPtr(insts[i].p2.raw) == @intFromPtr(insts[j].p2.raw)) return error.DuplicateRetryPipelineHandle;
+                };
+                const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
+                var samples: [TOTAL][N_SAMP]f64 = undefined;
+                var counts: [TOTAL]usize = @splat(0);
+                for (0..RETRY_PALINDROME_ROUNDS) |_| {
+                    for (insts, 0..) |inst, idx| {
+                        for (0..RETRY_PALINDROME_ITERS) |_| {
+                            samples[idx][counts[idx]] = if (inst.is_v2)
+                                try runGrpV2(&ctx, inst.p1, gs1_spec, inst.p2, gs2_spec)
+                            else
+                                try runGrpV1(&ctx, inst.p1, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, inst.p2, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, mu);
+                            counts[idx] += 1;
+                        }
+                    }
+                    var rev: usize = TOTAL;
+                    while (rev > 0) {
+                        rev -= 1;
+                        const inst = insts[rev];
+                        for (0..RETRY_PALINDROME_ITERS) |_| {
+                            samples[rev][counts[rev]] = if (inst.is_v2)
+                                try runGrpV2(&ctx, inst.p1, gs1_spec, inst.p2, gs2_spec)
+                            else
+                                try runGrpV1(&ctx, inst.p1, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, inst.p2, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, mu);
+                            counts[rev] += 1;
+                        }
+                    }
+                }
+                var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
+                var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
+                var nv1: usize = 0;
+                var nv2: usize = 0;
+                for (&insts, 0..) |*inst, idx| {
+                    const sl = samples[idx][0..N_SAMP];
+                    std.mem.sort(f64, sl, {}, std.sort.asc(f64));
+                    inst.med_us = 0.5 * (sl[N_SAMP / 2 - 1] + sl[N_SAMP / 2]);
+                    inst.p10_us = sl[N_SAMP / 10];
+                    inst.p90_us = sl[(N_SAMP * 9) / 10];
+                    if (inst.is_v2) { v2_meds[nv2] = inst.med_us; nv2 += 1; } else { v1_meds[nv1] = inst.med_us; nv1 += 1; }
+                }
+                for (0..2) |arm_i| {
+                    const want_v2 = (arm_i == 1);
+                    for (insts) |inst| {
+                        if (inst.is_v2 != want_v2) continue;
+                        std.debug.print("    [RETRY-PIPE] {s} {s}[{d}] ord={d:<2} med={d:7.1}us (p10={d:6.1} p90={d:6.1})\n", .{ gtag, if (want_v2) "v2" else "v1", inst.copy_idx, inst.order_idx, inst.med_us, inst.p10_us, inst.p90_us });
+                    }
+                }
+                m1 = medianUs(&v1_meds);
+                m2 = medianUs(&v2_meds);
+            }
+            std.debug.print("  [GROUPED-ABBA] {s:18} M={d:2} (max_m=16) | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ gtag, gm, m1, m2, m1 / m2 });
+            if (m1 / m2 < 0.98) {
+                std.debug.print("  [GROUPED-FAIL] {s} ratio={d:.3}x < 0.98x\n", .{ gtag, m1 / m2 });
+                return error.GroupedSpeedRegression;
+            }
+        } else {
+            std.debug.print("  [GROUPED-PARITY] M={d:2} (raised max_m=16) S1+S2 0-ULP PASS\n", .{gm});
+        }
+    }
+    std.debug.print("[HYBRID-GATE] ALL {d} hybrid + 4 grouped (M=13..16) shapes PASS (0-ULP vs v1 + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
 }
 
 test "gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511" {

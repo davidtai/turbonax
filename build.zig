@@ -909,6 +909,10 @@ pub fn build(b: *std.Build) void {
         .root_module = hybrid_moe_gate_mod,
         .filters = &.{"gpu-hint4l-moe-hybrid-abba:"},
     });
+    const gpu_hybrid_moe_compile_step = b.step("gpu-hint4l-moe-hybrid-compile", "Compile Wave 11 Hybrid Hot/Cold MoE GPU parity and A/B/B/A gate");
+    gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_parity_test.step);
+    gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_abba_test.step);
+
     const gpu_hybrid_moe_parity_step = b.step("gpu-hint4l-moe-hybrid-parity", "Run Wave 11 Hybrid Hot/Cold MoE GPU 0-ULP parity + f64 oracle + 4 GPU mutants");
     const run_hybrid_moe_parity = b.addRunArtifact(hybrid_moe_parity_test);
     run_hybrid_moe_parity.has_side_effects = true;
