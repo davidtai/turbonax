@@ -3948,6 +3948,99 @@ pub const graph_nax_int8_hint4l_moe_grouped_gemv_fast_bf16: tree.Graph = .{
     },
 };
 
+pub const node_h4_cold_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_cold_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+            .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S1_K,
+        .cpp_symbol = "Hint4lColdS1Bf16Loader",
+        .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_h4_cold_s1_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_cold_s1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S1_N,
+        .cpp_symbol = "Hint4lColdS1Bf16Store",
+        .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_H4_GROUPED_S1,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = H4_DECODE_S1_K,
+                .cpp_symbol = "Hint4lMoeGroupedS1Core",
+                .cpp_header = "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp",
+            },
+            H4_DECODE_OPERAND_CONSTRAINTS,
+            0,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_h4_cold_s1_loader, .store = &node_h4_cold_s1_store },
+            MAP_SLOTS_H4_GROUPED_S1,
+        ),
+    },
+};
+
 pub const node_h4_grouped_s2_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_h4_grouped_s2_loader",
     .{
@@ -4059,6 +4152,287 @@ pub const graph_nax_int8_hint4l_moe_s2_reuse2_bf16: tree.Graph = .{
             refHint4lDecode,
             METAL_ONLY_BACKEND,
             .{ .in = &node_h4_grouped_s2_loader, .store = &node_h4_grouped_s2_store },
+            MAP_SLOTS_H4_GROUPED_S2,
+        ),
+    },
+};
+
+pub const node_h4_cold_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_cold_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S2,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "active_exp", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "exp_off", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "num_active", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+            .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S2_INTER,
+        .cpp_symbol = "Hint4lColdS2Bf16Loader",
+        .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_h4_cold_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_cold_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S2,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S2_K_OUT,
+        .cpp_symbol = "Hint4lColdS2Bf16Store",
+        .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_H4_GROUPED_S2,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = H4_DECODE_S2_INTER,
+                .cpp_symbol = "Hint4lMoeGroupedS2Core",
+                .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+            },
+            H4_DECODE_OPERAND_CONSTRAINTS,
+            0,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_h4_cold_s2_loader, .store = &node_h4_cold_s2_store },
+            MAP_SLOTS_H4_GROUPED_S2,
+        ),
+    },
+};
+
+// ── Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`) ──
+
+pub const H4_HOT_WS_SMEM_BYTES: u32 = 16384;
+
+pub const node_h4_hot_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_hot_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "hot_tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+            .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S1_K,
+        .cpp_symbol = "Hint4lHotS1Bf16Loader",
+        .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_h4_hot_s1_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_hot_s1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S1,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S1_N,
+        .cpp_symbol = "Hint4lHotS1Bf16Store",
+        .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_hint4l_moe_hot_s1_ws_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_moe_hot_s1_ws_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_H4_GROUPED_S1,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = H4_DECODE_S1_K,
+                .cpp_symbol = "Hint4lMoeHotS1WsBf16Core",
+                .cpp_header = "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+            },
+            H4_DECODE_OPERAND_CONSTRAINTS,
+            H4_HOT_WS_SMEM_BYTES,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_h4_hot_s1_loader, .store = &node_h4_hot_s1_store },
+            MAP_SLOTS_H4_GROUPED_S1,
+        ),
+    },
+};
+
+pub const node_h4_hot_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_hot_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S2,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "w", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ms", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "hot_tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "hot_meta", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .element } }, .required = true },
+            .{ .name = "sorted_pair", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S2_INTER,
+        .cpp_symbol = "Hint4lHotS2Bf16Loader",
+        .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_h4_hot_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_hot_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S2,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S2_K_OUT,
+        .cpp_symbol = "Hint4lHotS2Bf16Store",
+        .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_nax_int8_hint4l_moe_hot_s2_ws_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_moe_hot_s2_ws_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_H4_GROUPED_S2,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = H4_DECODE_S2_INTER,
+                .cpp_symbol = "Hint4lMoeHotS2WsBf16Core",
+                .cpp_header = "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
+            },
+            H4_DECODE_OPERAND_CONSTRAINTS,
+            H4_HOT_WS_SMEM_BYTES,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_h4_hot_s2_loader, .store = &node_h4_hot_s2_store },
             MAP_SLOTS_H4_GROUPED_S2,
         ),
     },
@@ -4479,6 +4853,10 @@ const EXTRA_GRAPHS = [_]tree.Graph{
     graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16,
     graph_nax_int8_hint4l_moe_grouped_gemv_fast_bf16,
     graph_nax_int8_hint4l_moe_s2_reuse2_bf16,
+    graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16,
+    graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16,
+    graph_nax_int8_hint4l_moe_hot_s1_ws_bf16,
+    graph_nax_int8_hint4l_moe_hot_s2_ws_bf16,
     graph_nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512,
     graph_nax_int8_hint8_to_q2_g64,
     graph_nax_int8_q2_g64_nax_smallm_lse0_f16,
@@ -4537,7 +4915,18 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = blk: {
         idx += 1;
     }
     for (EXTRA_GRAPHS) |eg| {
-        entries[idx] = .{ .graph = eg, .gemv_tile = null, .math_mode = "mlx_safe" };
+        const rid = eg.single.id();
+        // Wave 11 Hybrid Hot/Cold MoE kernels match plugin `src/hint4l/moe.zig:4779,4902` -> `.fast`.
+        const is_hybrid_hot_cold =
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16");
+        entries[idx] = .{
+            .graph = eg,
+            .gemv_tile = null,
+            .math_mode = if (is_hybrid_hot_cold) "fast" else "mlx_safe",
+        };
         idx += 1;
     }
     if (idx != entries.len) @compileError("GRAPHS entry count mismatch");
@@ -4584,6 +4973,10 @@ comptime {
             std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_grouped_gemv_fast_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
             std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16"))
         {

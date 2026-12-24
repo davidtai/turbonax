@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fail-closed OpContract dispatchers & single-owner Domains for Wave 11 Hybrid Hot/Cold
+//! BF16 NAX HINT4L-G16 MoE (`1 <= M <= 511`, `T_HOT = 4`, `total_pairs <= 4096`):
+//!   - Cold Stage-1: `nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`
+//!     (`HINT4_MOE_MODE == 17`, `H4_COLD_OFFSET=1`, `H4_S1_OUT_SORTED=1`, `K=2048`, `N=1024`, `TG=(32,8,1)`)
+//!   - Hot Stage-1:  `nax_int8_hint4l_moe_hot_s1_ws_bf16`
+//!     (`HINT4_MOE_MODE == 24`, `BM_STEP=16`, `MAX_MSTEPS=4`, `BN=64`, `BK=64`, `NSG=4`, `SMEM=16384B`, `TG=(128,1,1)`)
+//!   - Cold Stage-2: `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16`
+//!     (`HINT4_MOE_MODE == 17`, `H4_COLD_OFFSET=1`, `H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=1`, `K=512`, `N=2048`, `TG=(32,8,1)`)
+//!   - Hot Stage-2:  `nax_int8_hint4l_moe_hot_s2_ws_bf16`
+//!     (`HINT4_MOE_MODE == 25`, `DIRECT_X`, `w_tg[2]`, `BM_STEP=16`, `MAX_MSTEPS=4`, `BN=64`, `BK=64`, `NSG=4`, `SMEM=16384B`, `TG=(128,1,1)`)
+//!
+//! Ordering contract (Quicksilver single-CB concurrent encoder):
+//!   Cold S1 writes sorted rows `[EXP_OFF[num_hot], P)` and Hot S1 writes disjoint sorted rows
+//!   `[0, EXP_OFF[num_hot])` of the SAME `y1_sorted [P, 1024]` buffer, so they run concurrently
+//!   with zero dummy `SYNC` buffer; caller MUST place `enc.memoryBarrierBuffers()` before
+//!   `encodeSwigluRot`. Same disjoint-row property holds for Cold S2 + Hot S2 -> `y2_sorted [P, 2048]`
+//!   before `encodeSumTopkSharedInv`.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const graphs = @import("graphs.zig");
+const dispatch = @import("dispatch.zig");
+const moe_route_gate = @import("moe_route_gate.zig");
+const fusion_gen = @import("turbonax_fusion_generated");
+
+const op_contract = qs.op_contract;
+
+pub const S1_K: u32 = graphs.H4_DECODE_S1_K; // 2048
+pub const S1_N: u32 = graphs.H4_DECODE_S1_N; // 1024
+pub const S1_TOPK: u32 = graphs.H4_DECODE_S1_TOPK; // 8
+pub const S1_NB: u32 = S1_K / 256; // 8
+pub const S1_COLD_SGS: u32 = 8;
+pub const S1_COLD_N_BLOCKS: u32 = (S1_N + S1_COLD_SGS * 2 - 1) / (S1_COLD_SGS * 2); // 64
+pub const S1_HOT_BN: u32 = 64;
+pub const S1_HOT_N_TILES: u32 = S1_N / S1_HOT_BN; // 16
+pub const HOT_TG_THREADS: u32 = 128; // 4 SGs/TG
+
+pub const S2_K: u32 = graphs.H4_DECODE_S2_INTER; // 512
+pub const S2_N: u32 = graphs.H4_DECODE_S2_K_OUT; // 2048
+pub const S2_TOPK: u32 = graphs.H4_DECODE_S2_TOPK; // 8
+pub const S2_NB: u32 = S2_K / 256; // 2
+pub const S2_COLD_SGS: u32 = 8;
+pub const S2_COLD_ITERS: u32 = 2;
+pub const S2_COLD_N_BLOCKS: u32 = (S2_N + S2_COLD_SGS * (2 * S2_COLD_ITERS) - 1) / (S2_COLD_SGS * (2 * S2_COLD_ITERS)); // 64
+pub const S2_HOT_BN: u32 = 64;
+pub const S2_HOT_N_TILES: u32 = S2_N / S2_HOT_BN; // 32
+
+pub const HYBRID_MAX_M: u32 = 511; // covers all 1..511 (total_pairs <= 4088 <= ROUTE_HYBRID_MAX_PAIRS)
+pub const HYBRID_T_HOT: u32 = graphs.ROUTE_HYBRID_T_HOT; // 4
+
+pub const Hint4lHybridDomain = struct {
+    min_m: u32 = 1,
+    max_m: u32 = HYBRID_MAX_M,
+    min_e: u32 = 1,
+    max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
+    x_align_bytes: usize = 16,
+    w_align_bytes: usize = 16,
+    ms_align_bytes: usize = 8,
+    hot_tiles_align_bytes: usize = 16,
+};
+
+pub const HINT4L_HYBRID_DOMAIN: Hint4lHybridDomain = .{};
+
+pub const COLD_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_s1_sorted_out_cold_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_s1_sorted_out_cold_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_s1_sorted_out_cold_bf16_metal_math_mode,
+};
+
+pub const HOT_S1_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_hot_s1_ws_bf16_metal_math_mode,
+};
+
+pub const COLD_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16_metal_math_mode,
+};
+
+pub const HOT_S2_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_hot_s2_ws_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_hot_s2_ws_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_hot_s2_ws_bf16_metal_math_mode,
+};
+
+fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
+    const abi = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        break :blk fusion.params.deriveRootAbiLayout(root, .metal);
+    };
+    inline for (abi.buffers) |buf| {
+        if (std.mem.eql(u8, buf.name, name)) return buf.index;
+    }
+    @compileError("missing buffer slot: " ++ name);
+}
+
+fn assertZeroParams(comptime root: fusion.tree.Root) void {
+    const abi = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        break :blk fusion.params.deriveRootAbiLayout(root, .metal);
+    };
+    if (abi.hasParamsBinding()) @compileError("expected zero scalar params on Wave 11 Hybrid HINT4L MoE graph");
+}
+
+fn roArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet) op_contract.ArgContract(dispatch.Route) {
+    return .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = rank,
+        .dtypes = dtypes,
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .exact,
+        .in_place_with = null,
+    };
+}
+
+fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet) op_contract.ArgContract(dispatch.Route) {
+    return .{
+        .role = .buffer_wo,
+        .required = true,
+        .rank = rank,
+        .dtypes = dtypes,
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .exact,
+        .in_place_with = null,
+    };
+}
+
+const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
+const DT_U8 = op_contract.DTypeSet.only(.uint8);
+const DT_U32 = op_contract.DTypeSet.only(.uint32);
+const DT_U64 = op_contract.DTypeSet.only(.uint64);
+const DT_F32 = op_contract.DTypeSet.only(.float32);
+
+// ── 1. Cold Stage-1 (`MODE 17`, `H4_COLD_OFFSET=1`, `H4_S1_OUT_SORTED=1`) ────
+
+pub const Hint4lColdS1Spec = struct {
+    /// `[M, 2048]` bf16, 16B aligned.
+    x_rot: qs.Tensor,
+    /// `[E, 1024, 1024]` u8, 16B aligned.
+    w: qs.Tensor,
+    /// `[E, 1024, 8]` u64, 8B aligned.
+    ms: qs.Tensor,
+    /// `[E, 1024, 8]` f32.
+    ws: qs.Tensor,
+    /// `[max_u]` u32 (`max_u == min(M * 8, E)`).
+    active_exp: qs.Tensor,
+    /// `[max_u + 1]` u32.
+    exp_off: qs.Tensor,
+    /// `[1]` u32.
+    num_active: qs.Tensor,
+    /// `[M * 8]` u32.
+    sorted_pair: qs.Tensor,
+    /// `[2]` u32 (`hot_meta[0] = num_hot`, `hot_meta[1] = num_ht`).
+    hot_meta: qs.Tensor,
+    /// `[M * 8, 1024]` bf16 (sorted rows `[EXP_OFF[num_hot]..P)` written).
+    y: qs.Tensor,
+};
+
+pub const Hint4lColdS1Arg = enum(u8) { x_rot, w, ms, ws, active_exp, exp_off, num_active, sorted_pair, hot_meta, y };
+
+pub const Hint4lColdDims = struct {
+    m_tok: u32,
+    e_cnt: u32,
+    total_pairs: u32,
+    max_u: u32,
+};
+
+fn validateHint4lColdS1Dims(
+    facts: *const op_contract.Facts(Hint4lColdS1Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Hint4lColdS1Arg, Hint4lColdDims) {
+    const dom = HINT4L_HYBRID_DOMAIN;
+    const xf = facts.get(.x_rot) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+    const msf = facts.get(.ms) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws) orelse return error.InvalidShape;
+    const aef = facts.get(.active_exp) orelse return error.InvalidShape;
+    const eof = facts.get(.exp_off) orelse return error.InvalidShape;
+    const naf = facts.get(.num_active) orelse return error.InvalidShape;
+    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+    const hmf = facts.get(.hot_meta) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(xf.shape[1]) != S1_K) return error.InvalidShape;
+
+    const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
+    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(wf.shape[2]) != S1_K / 2)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != S1_NB)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(wsf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(wsf.shape[2]) != S1_NB)
+        return error.InvalidShape;
+
+    const total_pairs: u32 = m * S1_TOPK;
+    const max_u: u32 = @min(total_pairs, e_cnt);
+    if (try op_contract.checkedPosDimU32(aef.shape[0]) != max_u) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(eof.shape[0]) != max_u + 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(naf.shape[0]) != 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(hmf.shape[0]) != 2) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(yf.shape[0]) != total_pairs or
+        try op_contract.checkedPosDimU32(yf.shape[1]) != S1_N)
+        return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wf, dom.w_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(msf, dom.ms_align_bytes)) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .m_tok = m, .e_cnt = e_cnt, .total_pairs = total_pairs, .max_u = max_u },
+        .elems = .init(.{
+            .x_rot = @as(u64, m) * S1_K,
+            .w = @as(u64, e_cnt) * S1_N * (S1_K / 2),
+            .ms = @as(u64, e_cnt) * S1_N * S1_NB,
+            .ws = @as(u64, e_cnt) * S1_N * S1_NB,
+            .active_exp = max_u,
+            .exp_off = max_u + 1,
+            .num_active = 1,
+            .sorted_pair = total_pairs,
+            .hot_meta = 2,
+            .y = @as(u64, total_pairs) * S1_N,
+        }),
+    };
+}
+
+pub const HINT4L_COLD_S1_CONTRACT: op_contract.OpContract(Hint4lColdS1Arg, dispatch.Route, void, Hint4lColdDims) = .{
+    .args = .init(.{
+        .x_rot = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .w = roArg(op_contract.Rank.exact(3), DT_U8),
+        .ms = roArg(op_contract.Rank.exact(3), DT_U64),
+        .ws = roArg(op_contract.Rank.exact(3), DT_F32),
+        .active_exp = roArg(op_contract.Rank.exact(1), DT_U32),
+        .exp_off = roArg(op_contract.Rank.exact(1), DT_U32),
+        .num_active = roArg(op_contract.Rank.exact(1), DT_U32),
+        .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
+        .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
+        .y = woArg(op_contract.Rank.exact(2), DT_BF16),
+    }),
+    .kernels = .init(.{ .metal = &.{COLD_S1_BUNDLE.fn_name_z} }),
+    .dims = validateHint4lColdS1Dims,
+};
+
+pub fn encodeHint4lMoeColdS1WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lColdS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w = spec.w.facts(),
+        .ms = spec.ms.facts(),
+        .ws = spec.ws.facts(),
+        .active_exp = spec.active_exp.facts(),
+        .exp_off = spec.exp_off.facts(),
+        .num_active = spec.num_active.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .hot_meta = spec.hot_meta.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(COLD_S1_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.max_tg_threads < 32 * S1_COLD_SGS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16.single;
+    comptime assertZeroParams(root);
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensorReadOnly(spec.w, comptime bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.ms, comptime bufSlot(root, "ms"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.active_exp, comptime bufSlot(root, "active_exp"));
+    try enc.setTensorReadOnly(spec.exp_off, comptime bufSlot(root, "exp_off"));
+    try enc.setTensorReadOnly(spec.num_active, comptime bufSlot(root, "num_active"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensorReadOnly(spec.hot_meta, comptime bufSlot(root, "hot_meta"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+
+    const grid: [3]u32 = .{ 1, S1_COLD_N_BLOCKS, v.dims.max_u };
+    const tg: [3]u32 = .{ 32, S1_COLD_SGS, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16",
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+pub fn encodeHint4lMoeColdS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lColdS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const pso = try cache.getOrCompileBundle(dev, COLD_S1_BUNDLE);
+    return encodeHint4lMoeColdS1WithPso(enc, pso, spec);
+}
+
+// ── 2. Hot Stage-1 (`MODE 24`, BF16 NAX WS, SMEM = 16,384 B) ────────────────
+
+pub const Hint4lHotS1Spec = struct {
+    /// `[M, 2048]` bf16, 16B aligned.
+    x_rot: qs.Tensor,
+    /// `[E, 1024, 1024]` u8, 16B aligned.
+    w: qs.Tensor,
+    /// `[E, 1024, 8]` u64, 8B aligned.
+    ms: qs.Tensor,
+    /// `[E, 1024, 8]` f32.
+    ws: qs.Tensor,
+    /// `[max_hot_tiles, 4]` u32, 16B aligned.
+    hot_tiles: qs.Tensor,
+    /// `[2]` u32 (`hot_meta[0] = num_hot`, `hot_meta[1] = num_ht`).
+    hot_meta: qs.Tensor,
+    /// `[M * 8]` u32.
+    sorted_pair: qs.Tensor,
+    /// `[M * 8, 1024]` bf16 (disjoint sorted rows `[0..EXP_OFF[num_hot])` written).
+    y: qs.Tensor,
+};
+
+pub const Hint4lHotS1Arg = enum(u8) { x_rot, w, ms, ws, hot_tiles, hot_meta, sorted_pair, y };
+
+pub const Hint4lHotDims = struct {
+    m_tok: u32,
+    e_cnt: u32,
+    total_pairs: u32,
+    max_hot_tiles: u32,
+};
+
+fn validateHint4lHotS1Dims(
+    facts: *const op_contract.Facts(Hint4lHotS1Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Hint4lHotS1Arg, Hint4lHotDims) {
+    const dom = HINT4L_HYBRID_DOMAIN;
+    const xf = facts.get(.x_rot) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+    const msf = facts.get(.ms) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws) orelse return error.InvalidShape;
+    const htf = facts.get(.hot_tiles) orelse return error.InvalidShape;
+    const hmf = facts.get(.hot_meta) orelse return error.InvalidShape;
+    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(xf.shape[1]) != S1_K) return error.InvalidShape;
+
+    const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
+    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(wf.shape[2]) != S1_K / 2)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != S1_NB)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(wsf.shape[1]) != S1_N or
+        try op_contract.checkedPosDimU32(wsf.shape[2]) != S1_NB)
+        return error.InvalidShape;
+
+    const total_pairs: u32 = m * S1_TOPK;
+    const max_ht: u32 = moe_route_gate.hybridMaxHotTiles(total_pairs);
+    if (try op_contract.checkedPosDimU32(htf.shape[0]) != max_ht or
+        try op_contract.checkedPosDimU32(htf.shape[1]) != 4)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(hmf.shape[0]) != 2) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(yf.shape[0]) != total_pairs or
+        try op_contract.checkedPosDimU32(yf.shape[1]) != S1_N)
+        return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wf, dom.w_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(msf, dom.ms_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(htf, dom.hot_tiles_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(yf, 16)) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .m_tok = m, .e_cnt = e_cnt, .total_pairs = total_pairs, .max_hot_tiles = max_ht },
+        .elems = .init(.{
+            .x_rot = @as(u64, m) * S1_K,
+            .w = @as(u64, e_cnt) * S1_N * (S1_K / 2),
+            .ms = @as(u64, e_cnt) * S1_N * S1_NB,
+            .ws = @as(u64, e_cnt) * S1_N * S1_NB,
+            .hot_tiles = @as(u64, max_ht) * 4,
+            .hot_meta = 2,
+            .sorted_pair = total_pairs,
+            .y = @as(u64, total_pairs) * S1_N,
+        }),
+    };
+}
+
+pub const HINT4L_HOT_S1_CONTRACT: op_contract.OpContract(Hint4lHotS1Arg, dispatch.Route, void, Hint4lHotDims) = .{
+    .args = .init(.{
+        .x_rot = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .w = roArg(op_contract.Rank.exact(3), DT_U8),
+        .ms = roArg(op_contract.Rank.exact(3), DT_U64),
+        .ws = roArg(op_contract.Rank.exact(3), DT_F32),
+        .hot_tiles = roArg(op_contract.Rank.exact(2), DT_U32),
+        .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
+        .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
+        .y = woArg(op_contract.Rank.exact(2), DT_BF16),
+    }),
+    .kernels = .init(.{ .metal = &.{HOT_S1_BUNDLE.fn_name_z} }),
+    .dims = validateHint4lHotS1Dims,
+};
+
+pub fn encodeHint4lMoeHotS1WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lHotS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w = spec.w.facts(),
+        .ms = spec.ms.facts(),
+        .ws = spec.ws.facts(),
+        .hot_tiles = spec.hot_tiles.facts(),
+        .hot_meta = spec.hot_meta.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(HOT_S1_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.max_tg_threads < HOT_TG_THREADS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_hint4l_moe_hot_s1_ws_bf16.single;
+    comptime assertZeroParams(root);
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensorReadOnly(spec.w, comptime bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.ms, comptime bufSlot(root, "ms"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.hot_tiles, comptime bufSlot(root, "hot_tiles"));
+    try enc.setTensorReadOnly(spec.hot_meta, comptime bufSlot(root, "hot_meta"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+
+    const grid: [3]u32 = .{ S1_HOT_N_TILES, v.dims.max_hot_tiles, 1 };
+    const tg: [3]u32 = .{ HOT_TG_THREADS, 1, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = "nax_int8_hint4l_moe_hot_s1_ws_bf16",
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.H4_HOT_WS_SMEM_BYTES,
+        },
+    };
+}
+
+pub fn encodeHint4lMoeHotS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lHotS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const pso = try cache.getOrCompileBundle(dev, HOT_S1_BUNDLE);
+    return encodeHint4lMoeHotS1WithPso(enc, pso, spec);
+}
+
+// ── 3. Cold Stage-2 (`MODE 17`, `H4_COLD_OFFSET=1`, `H4_S2_REUSE=2`, sorted I/O) ─
+
+pub const Hint4lColdS2Spec = struct {
+    /// `[M * 8, 512]` bf16 (sorted order), 16B aligned.
+    x_rot: qs.Tensor,
+    /// `[E, 2048, 256]` u8, 16B aligned.
+    w: qs.Tensor,
+    /// `[E, 2048, 2]` u64, 8B aligned.
+    ms: qs.Tensor,
+    /// `[E, 2048, 2]` f32.
+    ws: qs.Tensor,
+    /// `[max_u]` u32.
+    active_exp: qs.Tensor,
+    /// `[max_u + 1]` u32.
+    exp_off: qs.Tensor,
+    /// `[1]` u32.
+    num_active: qs.Tensor,
+    /// `[M * 8]` u32.
+    sorted_pair: qs.Tensor,
+    /// `[M * 8]` or `[M, 8]` bf16.
+    scores: qs.Tensor,
+    /// `[2]` u32.
+    hot_meta: qs.Tensor,
+    /// `[M * 8, 2048]` bf16 (sorted rows `[EXP_OFF[num_hot]..P)` written).
+    y: qs.Tensor,
+};
+
+pub const Hint4lColdS2Arg = enum(u8) { x_rot, w, ms, ws, active_exp, exp_off, num_active, sorted_pair, scores, hot_meta, y };
+
+fn validateHint4lColdS2Dims(
+    facts: *const op_contract.Facts(Hint4lColdS2Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Hint4lColdS2Arg, Hint4lColdDims) {
+    const dom = HINT4L_HYBRID_DOMAIN;
+    const xf = facts.get(.x_rot) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+    const msf = facts.get(.ms) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws) orelse return error.InvalidShape;
+    const aef = facts.get(.active_exp) orelse return error.InvalidShape;
+    const eof = facts.get(.exp_off) orelse return error.InvalidShape;
+    const naf = facts.get(.num_active) orelse return error.InvalidShape;
+    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+    const scf = facts.get(.scores) orelse return error.InvalidShape;
+    const hmf = facts.get(.hot_meta) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+
+    const total_pairs = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if ((total_pairs % S2_TOPK) != 0) return error.InvalidShape;
+    const m = total_pairs / S2_TOPK;
+    if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(xf.shape[1]) != S2_K) return error.InvalidShape;
+
+    const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
+    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(wf.shape[2]) != S2_K / 2)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != S2_NB)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(wsf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(wsf.shape[2]) != S2_NB)
+        return error.InvalidShape;
+
+    const max_u: u32 = @min(total_pairs, e_cnt);
+    if (try op_contract.checkedPosDimU32(aef.shape[0]) != max_u) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(eof.shape[0]) != max_u + 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(naf.shape[0]) != 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (scf.ndim == 1) {
+        if (try op_contract.checkedPosDimU32(scf.shape[0]) != total_pairs) return error.InvalidShape;
+    } else {
+        if (try op_contract.checkedPosDimU32(scf.shape[0]) != m or
+            try op_contract.checkedPosDimU32(scf.shape[1]) != S2_TOPK)
+            return error.InvalidShape;
+    }
+    if (try op_contract.checkedPosDimU32(hmf.shape[0]) != 2) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(yf.shape[0]) != total_pairs or
+        try op_contract.checkedPosDimU32(yf.shape[1]) != S2_N)
+        return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wf, dom.w_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(msf, dom.ms_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(yf, 4)) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .m_tok = m, .e_cnt = e_cnt, .total_pairs = total_pairs, .max_u = max_u },
+        .elems = .init(.{
+            .x_rot = @as(u64, total_pairs) * S2_K,
+            .w = @as(u64, e_cnt) * S2_N * (S2_K / 2),
+            .ms = @as(u64, e_cnt) * S2_N * S2_NB,
+            .ws = @as(u64, e_cnt) * S2_N * S2_NB,
+            .active_exp = max_u,
+            .exp_off = max_u + 1,
+            .num_active = 1,
+            .sorted_pair = total_pairs,
+            .scores = total_pairs,
+            .hot_meta = 2,
+            .y = @as(u64, total_pairs) * S2_N,
+        }),
+    };
+}
+
+pub const HINT4L_COLD_S2_CONTRACT: op_contract.OpContract(Hint4lColdS2Arg, dispatch.Route, void, Hint4lColdDims) = .{
+    .args = .init(.{
+        .x_rot = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .w = roArg(op_contract.Rank.exact(3), DT_U8),
+        .ms = roArg(op_contract.Rank.exact(3), DT_U64),
+        .ws = roArg(op_contract.Rank.exact(3), DT_F32),
+        .active_exp = roArg(op_contract.Rank.exact(1), DT_U32),
+        .exp_off = roArg(op_contract.Rank.exact(1), DT_U32),
+        .num_active = roArg(op_contract.Rank.exact(1), DT_U32),
+        .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
+        .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
+        .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
+        .y = woArg(op_contract.Rank.exact(2), DT_BF16),
+    }),
+    .kernels = .init(.{ .metal = &.{COLD_S2_BUNDLE.fn_name_z} }),
+    .dims = validateHint4lColdS2Dims,
+};
+
+pub fn encodeHint4lMoeColdS2WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lColdS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w = spec.w.facts(),
+        .ms = spec.ms.facts(),
+        .ws = spec.ws.facts(),
+        .active_exp = spec.active_exp.facts(),
+        .exp_off = spec.exp_off.facts(),
+        .num_active = spec.num_active.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .scores = spec.scores.facts(),
+        .hot_meta = spec.hot_meta.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(COLD_S2_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.max_tg_threads < 32 * S2_COLD_SGS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16.single;
+    comptime assertZeroParams(root);
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensorReadOnly(spec.w, comptime bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.ms, comptime bufSlot(root, "ms"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.active_exp, comptime bufSlot(root, "active_exp"));
+    try enc.setTensorReadOnly(spec.exp_off, comptime bufSlot(root, "exp_off"));
+    try enc.setTensorReadOnly(spec.num_active, comptime bufSlot(root, "num_active"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensorReadOnly(spec.hot_meta, comptime bufSlot(root, "hot_meta"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+
+    const grid: [3]u32 = .{ 1, S2_COLD_N_BLOCKS, v.dims.max_u };
+    const tg: [3]u32 = .{ 32, S2_COLD_SGS, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16",
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+pub fn encodeHint4lMoeColdS2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lColdS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const pso = try cache.getOrCompileBundle(dev, COLD_S2_BUNDLE);
+    return encodeHint4lMoeColdS2WithPso(enc, pso, spec);
+}
+
+// ── 4. Hot Stage-2 (`MODE 25`, DIRECT_X + double-buffered W, SMEM = 16,384 B) ─
+
+pub const Hint4lHotS2Spec = struct {
+    /// `[M * 8, 512]` bf16 (sorted order), 16B aligned.
+    act_rot: qs.Tensor,
+    /// `[E, 2048, 256]` u8, 16B aligned.
+    w: qs.Tensor,
+    /// `[E, 2048, 2]` u64, 8B aligned.
+    ms: qs.Tensor,
+    /// `[E, 2048, 2]` f32.
+    ws: qs.Tensor,
+    /// `[max_hot_tiles, 4]` u32, 16B aligned.
+    hot_tiles: qs.Tensor,
+    /// `[2]` u32.
+    hot_meta: qs.Tensor,
+    /// `[M * 8]` u32.
+    sorted_pair: qs.Tensor,
+    /// `[M * 8]` or `[M, 8]` bf16.
+    scores: qs.Tensor,
+    /// `[M * 8, 2048]` bf16 (disjoint sorted rows `[0..EXP_OFF[num_hot])` written).
+    y: qs.Tensor,
+};
+
+pub const Hint4lHotS2Arg = enum(u8) { act_rot, w, ms, ws, hot_tiles, hot_meta, sorted_pair, scores, y };
+
+fn validateHint4lHotS2Dims(
+    facts: *const op_contract.Facts(Hint4lHotS2Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Hint4lHotS2Arg, Hint4lHotDims) {
+    const dom = HINT4L_HYBRID_DOMAIN;
+    const xf = facts.get(.act_rot) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+    const msf = facts.get(.ms) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws) orelse return error.InvalidShape;
+    const htf = facts.get(.hot_tiles) orelse return error.InvalidShape;
+    const hmf = facts.get(.hot_meta) orelse return error.InvalidShape;
+    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
+    const scf = facts.get(.scores) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+
+    const total_pairs = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if ((total_pairs % S2_TOPK) != 0) return error.InvalidShape;
+    const m = total_pairs / S2_TOPK;
+    if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(xf.shape[1]) != S2_K) return error.InvalidShape;
+
+    const e_cnt = try op_contract.checkedPosDimU32(wf.shape[0]);
+    if (e_cnt < dom.min_e or e_cnt > dom.max_e) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(wf.shape[2]) != S2_K / 2)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != S2_NB)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e_cnt or
+        try op_contract.checkedPosDimU32(wsf.shape[1]) != S2_N or
+        try op_contract.checkedPosDimU32(wsf.shape[2]) != S2_NB)
+        return error.InvalidShape;
+
+    const max_ht: u32 = moe_route_gate.hybridMaxHotTiles(total_pairs);
+    if (try op_contract.checkedPosDimU32(htf.shape[0]) != max_ht or
+        try op_contract.checkedPosDimU32(htf.shape[1]) != 4)
+        return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(hmf.shape[0]) != 2) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (scf.ndim == 1) {
+        if (try op_contract.checkedPosDimU32(scf.shape[0]) != total_pairs) return error.InvalidShape;
+    } else {
+        if (try op_contract.checkedPosDimU32(scf.shape[0]) != m or
+            try op_contract.checkedPosDimU32(scf.shape[1]) != S2_TOPK)
+            return error.InvalidShape;
+    }
+    if (try op_contract.checkedPosDimU32(yf.shape[0]) != total_pairs or
+        try op_contract.checkedPosDimU32(yf.shape[1]) != S2_N)
+        return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(wf, dom.w_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(msf, dom.ms_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(htf, dom.hot_tiles_align_bytes)) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(yf, 16)) return error.InvalidShape;
+
+    return .{
+        .dims = .{ .m_tok = m, .e_cnt = e_cnt, .total_pairs = total_pairs, .max_hot_tiles = max_ht },
+        .elems = .init(.{
+            .act_rot = @as(u64, total_pairs) * S2_K,
+            .w = @as(u64, e_cnt) * S2_N * (S2_K / 2),
+            .ms = @as(u64, e_cnt) * S2_N * S2_NB,
+            .ws = @as(u64, e_cnt) * S2_N * S2_NB,
+            .hot_tiles = @as(u64, max_ht) * 4,
+            .hot_meta = 2,
+            .sorted_pair = total_pairs,
+            .scores = total_pairs,
+            .y = @as(u64, total_pairs) * S2_N,
+        }),
+    };
+}
+
+pub const HINT4L_HOT_S2_CONTRACT: op_contract.OpContract(Hint4lHotS2Arg, dispatch.Route, void, Hint4lHotDims) = .{
+    .args = .init(.{
+        .act_rot = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .w = roArg(op_contract.Rank.exact(3), DT_U8),
+        .ms = roArg(op_contract.Rank.exact(3), DT_U64),
+        .ws = roArg(op_contract.Rank.exact(3), DT_F32),
+        .hot_tiles = roArg(op_contract.Rank.exact(2), DT_U32),
+        .hot_meta = roArg(op_contract.Rank.exact(1), DT_U32),
+        .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
+        .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
+        .y = woArg(op_contract.Rank.exact(2), DT_BF16),
+    }),
+    .kernels = .init(.{ .metal = &.{HOT_S2_BUNDLE.fn_name_z} }),
+    .dims = validateHint4lHotS2Dims,
+};
+
+pub fn encodeHint4lMoeHotS2WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lHotS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
+        .act_rot = spec.act_rot.facts(),
+        .w = spec.w.facts(),
+        .ms = spec.ms.facts(),
+        .ws = spec.ws.facts(),
+        .hot_tiles = spec.hot_tiles.facts(),
+        .hot_meta = spec.hot_meta.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .scores = spec.scores.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(HOT_S2_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.max_tg_threads < HOT_TG_THREADS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_hint4l_moe_hot_s2_ws_bf16.single;
+    comptime assertZeroParams(root);
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.act_rot, comptime bufSlot(root, "act_rot"));
+    try enc.setTensorReadOnly(spec.w, comptime bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.ms, comptime bufSlot(root, "ms"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.hot_tiles, comptime bufSlot(root, "hot_tiles"));
+    try enc.setTensorReadOnly(spec.hot_meta, comptime bufSlot(root, "hot_meta"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+
+    const grid: [3]u32 = .{ S2_HOT_N_TILES, v.dims.max_hot_tiles, 1 };
+    const tg: [3]u32 = .{ HOT_TG_THREADS, 1, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = "nax_int8_hint4l_moe_hot_s2_ws_bf16",
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = graphs.H4_HOT_WS_SMEM_BYTES,
+        },
+    };
+}
+
+pub fn encodeHint4lMoeHotS2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lHotS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const pso = try cache.getOrCompileBundle(dev, HOT_S2_BUNDLE);
+    return encodeHint4lMoeHotS2WithPso(enc, pso, spec);
+}
+
+fn fakeFacts(shape: []const i32, dtype: op_contract.DType, buf_id: usize, byte_offset: usize) op_contract.ArgFacts {
+    var dims_buf: [8]usize = undefined;
+    for (shape, 0..) |d, i| dims_buf[i] = @intCast(d);
+    var f = dispatch.makeFakeFacts(dims_buf[0..shape.len], dtype, buf_id);
+    f.byte_offset = byte_offset;
+    return f;
+}
+
+test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignment, and aliasing" {
+    for ([_]i32{ 1, 17, 62, 67, 187, 305, 511 }) |m| {
+        const tp: i32 = m * 8;
+        const mu: i32 = @min(tp, 256);
+        const mht: i32 = @intCast(moe_route_gate.hybridMaxHotTiles(@intCast(tp)));
+
+        const f_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+            .active_exp = fakeFacts(&.{mu}, .uint32, 5, 0),
+            .exp_off = fakeFacts(&.{mu + 1}, .uint32, 6, 0),
+            .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+            .sorted_pair = fakeFacts(&.{tp}, .uint32, 8, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 9, 0),
+            .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 10, 0),
+        });
+        const v_cs1 = try op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &f_cs1, {});
+        try std.testing.expectEqual(@as(u32, @intCast(m)), v_cs1.dims.m_tok);
+
+        const f_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ m, S1_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+            .hot_tiles = fakeFacts(&.{ mht, 4 }, .uint32, 5, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+            .sorted_pair = fakeFacts(&.{tp}, .uint32, 7, 0),
+            .y = fakeFacts(&.{ tp, S1_N }, .bfloat16, 8, 0),
+        });
+        const v_hs1 = try op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &f_hs1, {});
+        try std.testing.expectEqual(@as(u32, @intCast(mht)), v_hs1.dims.max_hot_tiles);
+
+        const f_cs2: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ tp, S2_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+            .active_exp = fakeFacts(&.{mu}, .uint32, 5, 0),
+            .exp_off = fakeFacts(&.{mu + 1}, .uint32, 6, 0),
+            .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+            .sorted_pair = fakeFacts(&.{tp}, .uint32, 8, 0),
+            .scores = fakeFacts(&.{ m, 8 }, .bfloat16, 9, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 10, 0),
+            .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 11, 0),
+        });
+        _ = try op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &f_cs2, {});
+
+        const f_hs2: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
+            .act_rot = fakeFacts(&.{ tp, S2_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+            .hot_tiles = fakeFacts(&.{ mht, 4 }, .uint32, 5, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+            .sorted_pair = fakeFacts(&.{tp}, .uint32, 7, 0),
+            .scores = fakeFacts(&.{ m, 8 }, .bfloat16, 8, 0),
+            .y = fakeFacts(&.{ tp, S2_N }, .bfloat16, 9, 0),
+        });
+        _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_hs2, {});
+    }
+
+    // Negative: M=512 out of domain, unaligned hot_tiles, aliased y
+    const bad_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+        .x_rot = fakeFacts(&.{ 512, S1_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+        .hot_tiles = fakeFacts(&.{ @intCast(moe_route_gate.hybridMaxHotTiles(512 * 8)), 4 }, .uint32, 5, 0),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+        .sorted_pair = fakeFacts(&.{512 * 8}, .uint32, 7, 0),
+        .y = fakeFacts(&.{ 512 * 8, S1_N }, .bfloat16, 8, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_hs1, {}));
+
+    const bad_align: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+        .x_rot = fakeFacts(&.{ 62, S1_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+        .hot_tiles = fakeFacts(&.{ @intCast(moe_route_gate.hybridMaxHotTiles(62 * 8)), 4 }, .uint32, 5, 8),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+        .sorted_pair = fakeFacts(&.{62 * 8}, .uint32, 7, 0),
+        .y = fakeFacts(&.{ 62 * 8, S1_N }, .bfloat16, 8, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_align, {}));
+
+    const bad_alias: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
+        .act_rot = fakeFacts(&.{ 62 * 8, S2_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+        .hot_tiles = fakeFacts(&.{ @intCast(moe_route_gate.hybridMaxHotTiles(62 * 8)), 4 }, .uint32, 5, 0),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+        .sorted_pair = fakeFacts(&.{62 * 8}, .uint32, 7, 0),
+        .scores = fakeFacts(&.{ 62, 8 }, .bfloat16, 8, 0),
+        .y = fakeFacts(&.{ 62 * 8, S2_N }, .bfloat16, 1, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &bad_alias, {}));
+}

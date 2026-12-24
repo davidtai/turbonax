@@ -55,6 +55,29 @@ namespace qs_hooks {
 struct Hint4lGroupedS1Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = false;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        (void)b;
+        return z;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_K + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4lColdS1Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -65,6 +88,29 @@ struct Hint4lGroupedS1Bf16Loader {
 struct Hint4lGroupedS1Bf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_out_sorted = false;
+
+    static QS_DEVICE QS_FORCEINLINE size_t out_row(qs_u32 p_cur, qs_u32 pair_id) {
+        (void)p_cur;
+        return (size_t)pair_id;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S1_N + (size_t)ctx.col_idx] = v;
+        return v;
+    }
+};
+
+struct Hint4lColdS1Bf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_out_sorted = true;
+
+    static QS_DEVICE QS_FORCEINLINE size_t out_row(qs_u32 p_cur, qs_u32 pair_id) {
+        (void)pair_id;
+        return (size_t)p_cur;
+    }
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
@@ -147,13 +193,15 @@ struct Hint4lMoeGroupedS1Core {
         (void)p;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
+        typedef typename Binding::in_t Loader;
+        typedef typename Binding::store_t Store;
         constexpr int K = TNX_H4_DECODE_S1_K; // 2048
         constexpr int N = TNX_H4_DECODE_S1_N; // 1024
         constexpr int K_TOP = TNX_H4_DECODE_S1_TOPK; // 8
         constexpr int NB = K / 256; // 8
 
         const uint lane = uint(QS_HW_LANE_ID());
-        const uint u = uint(QS_BLOCK_IDX_Z());
+        const uint u = Loader::expert_u(b, uint(QS_BLOCK_IDX_Z()));
         if (u >= b.qs__op_num_active[0]) return;
 
         const int n0 = int(QS_BLOCK_IDX_Y() * 8u + QS_HW_WARP_ID()) * 2;
@@ -212,7 +260,7 @@ struct Hint4lMoeGroupedS1Core {
             const float t00 = simd_sum(a00);
             const float t01 = simd_sum(a01);
             if (lane == 0u) {
-                const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+                const size_t y0 = Store::out_row(p_lo, id0) * size_t(N) + size_t(n0);
                 Y[y0] = bfloat(t00);
                 Y[y0 + 1u] = bfloat(t01);
             }
@@ -338,15 +386,22 @@ struct Hint4lMoeGroupedS1Core {
             const float t70 = simd_sum(a70);
             const float t71 = simd_sum(a71);
             if (lane == 0u) {
-                const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
-                const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
-                const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
-#pragma clang loop unroll(full)
-                for (int oi = 0; oi < 8; ++oi) {
-                    const size_t y_out = size_t(ids_o[oi]) * size_t(N) + size_t(n0);
-                    Y[y_out] = bfloat(v0_o[oi]);
-                    Y[y_out + 1u] = bfloat(v1_o[oi]);
-                }
+                const size_t y0 = Store::out_row(p0 + 0u, id0) * size_t(N) + size_t(n0);
+                Y[y0] = bfloat(t00); Y[y0 + 1u] = bfloat(t01);
+                const size_t y1 = Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0);
+                Y[y1] = bfloat(t10); Y[y1 + 1u] = bfloat(t11);
+                const size_t y2 = Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0);
+                Y[y2] = bfloat(t20); Y[y2 + 1u] = bfloat(t21);
+                const size_t y3 = Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0);
+                Y[y3] = bfloat(t30); Y[y3 + 1u] = bfloat(t31);
+                const size_t y4 = Store::out_row(p0 + 4u, id4) * size_t(N) + size_t(n0);
+                Y[y4] = bfloat(t40); Y[y4 + 1u] = bfloat(t41);
+                const size_t y5 = Store::out_row(p0 + 5u, id5) * size_t(N) + size_t(n0);
+                Y[y5] = bfloat(t50); Y[y5 + 1u] = bfloat(t51);
+                const size_t y6 = Store::out_row(p0 + 6u, id6) * size_t(N) + size_t(n0);
+                Y[y6] = bfloat(t60); Y[y6 + 1u] = bfloat(t61);
+                const size_t y7 = Store::out_row(p0 + 7u, id7) * size_t(N) + size_t(n0);
+                Y[y7] = bfloat(t70); Y[y7 + 1u] = bfloat(t71);
             }
         }
 
@@ -442,21 +497,21 @@ struct Hint4lMoeGroupedS1Core {
             const float t30 = (p_cnt > 3u) ? simd_sum(a30) : 0.0f;
             const float t31 = (p_cnt > 3u) ? simd_sum(a31) : 0.0f;
             if (lane == 0u) {
-                const size_t y0 = size_t(id0) * size_t(N) + size_t(n0);
+                const size_t y0 = Store::out_row(p0, id0) * size_t(N) + size_t(n0);
                 Y[y0] = bfloat(t00);
                 Y[y0 + 1u] = bfloat(t01);
                 if (p_cnt > 1u) {
-                    const size_t y1 = size_t(id1) * size_t(N) + size_t(n0);
+                    const size_t y1 = Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0);
                     Y[y1] = bfloat(t10);
                     Y[y1 + 1u] = bfloat(t11);
                 }
                 if (p_cnt > 2u) {
-                    const size_t y2 = size_t(id2) * size_t(N) + size_t(n0);
+                    const size_t y2 = Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0);
                     Y[y2] = bfloat(t20);
                     Y[y2 + 1u] = bfloat(t21);
                 }
                 if (p_cnt > 3u) {
-                    const size_t y3 = size_t(id3) * size_t(N) + size_t(n0);
+                    const size_t y3 = Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0);
                     Y[y3] = bfloat(t30);
                     Y[y3 + 1u] = bfloat(t31);
                 }

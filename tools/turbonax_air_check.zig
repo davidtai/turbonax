@@ -181,6 +181,10 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // Grouped HINT4L MoE Stage-1 (`L9`, `HINT4_MOE_MODE==17`): verbatim-v1-matched cold lane-0
     // store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6703-6705`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
+    // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
+    // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
+    .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
+    .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
     // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
     // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
     .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
@@ -198,6 +202,8 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", " = alloca [8 x float]," },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", " = alloca [8 x float]," },
     .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
+    .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },

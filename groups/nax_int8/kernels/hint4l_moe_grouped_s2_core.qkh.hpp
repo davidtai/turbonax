@@ -56,6 +56,31 @@ namespace qs_hooks {
 struct Hint4lGroupedS2Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = false;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = false;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        (void)b;
+        return z;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_INTER + (size_t)ctx.col_idx];
+    }
+};
+
+struct Hint4lColdS2Bf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_cold_offset = true;
+    QS_STATIC_CONSTEXPR bool is_sorted_x = true;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 expert_u(QS_CONST_REF(Bindings) b, qs_u32 z) {
+        return z + b.qs__op_hot_meta[0];
+    }
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -66,6 +91,19 @@ struct Hint4lGroupedS2Bf16Loader {
 struct Hint4lGroupedS2Bf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_out_sorted = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_K_OUT + (size_t)ctx.col_idx] = v;
+        return v;
+    }
+};
+
+struct Hint4lColdS2Bf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_out_sorted = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
@@ -155,12 +193,14 @@ struct Hint4lMoeGroupedS2Core {
         (void)p;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
+        typedef typename Binding::in_t Loader;
+        typedef typename Binding::store_t Store;
         constexpr int K = TNX_H4_DECODE_S2_INTER; // 512 (NB=2)
         constexpr int N = TNX_H4_DECODE_S2_K_OUT; // 2048
         constexpr int S2_ITERS = 2;
 
         const uint lane = uint(QS_HW_LANE_ID());
-        const uint u = uint(QS_BLOCK_IDX_Z());
+        const uint u = Loader::expert_u(b, uint(QS_BLOCK_IDX_Z()));
         if (u >= b.qs__op_num_active[0]) return;
 
         const int n0_base = int(QS_BLOCK_IDX_Y() * 8u + QS_HW_WARP_ID()) * (2 * S2_ITERS);
@@ -205,8 +245,9 @@ struct Hint4lMoeGroupedS2Core {
                 decode16_const_f32(pw.zw, m1, e4, f4, g1, h4);
 #define H4_M17_S2R2_PAIR(P_IDX_)                                                    \
                 do {                                                                \
-                    const uint id_ = SORTED_PAIR[(P_IDX_)];                         \
-                    const device bfloat* xp_ = X_ROT + size_t(id_) * size_t(K) + x_off; \
+                    const uint p_cur_ = (P_IDX_);                                   \
+                    const uint x_row_ = Loader::is_sorted_x ? p_cur_ : SORTED_PAIR[p_cur_]; \
+                    const device bfloat* xp_ = X_ROT + size_t(x_row_) * size_t(K) + x_off; \
                     float4 x0_, x1_, x2_, x3_;                                      \
                     load_x16_bf16(xp_, x0_, x1_, x2_, x3_);                         \
                     const float lo_ = dot16_wregs_f32(a, b4, c4, d4, x0_, x1_, x2_, x3_); \
@@ -217,9 +258,21 @@ struct Hint4lMoeGroupedS2Core {
                     v_ += simd_shuffle_xor(v_, ushort(4));                          \
                     v_ += simd_shuffle_xor(v_, ushort(2));                          \
                     v_ += simd_shuffle_xor(v_, ushort(1));                          \
-                    if (sub16 == 0u) {                                              \
-                        v_ *= float(SCORES[id_]);                                   \
-                        Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_); \
+                    if constexpr (Store::is_out_sorted) {                           \
+                        const float v1_ = simd_shuffle(v_, ushort(16));             \
+                        if (lane == 0u) {                                           \
+                            const float sc_ = float(SCORES[SORTED_PAIR[p_cur_]]);   \
+                            const float o0_ = v_ * sc_;                             \
+                            const float o1_ = v1_ * sc_;                            \
+                            *reinterpret_cast<device uint*>(Y + size_t(p_cur_) * size_t(N) + size_t(n0)) = \
+                                as_type<uint>(vec<bfloat, 2>(bfloat(o0_), bfloat(o1_))); \
+                        }                                                           \
+                    } else {                                                        \
+                        if (sub16 == 0u) {                                          \
+                            const uint id_ = SORTED_PAIR[p_cur_];                   \
+                            v_ *= float(SCORES[id_]);                               \
+                            Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_); \
+                        }                                                           \
                     }                                                               \
                 } while (0)
                 for (; p_idx + 4u <= p_hi; p_idx += 4u) {
@@ -239,8 +292,8 @@ struct Hint4lMoeGroupedS2Core {
                 }
 #undef H4_M17_S2R2_PAIR
             } else if (p_idx < p_hi) {
-                const uint id = SORTED_PAIR[p_idx];
-                const device bfloat* xp = X_ROT + size_t(id) * size_t(K) + x_off;
+                const uint x_row = Loader::is_sorted_x ? p_idx : SORTED_PAIR[p_idx];
+                const device bfloat* xp = X_ROT + size_t(x_row) * size_t(K) + x_off;
                 const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
                 const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
                 float tot = (d0 + d1) * ws;
@@ -248,9 +301,21 @@ struct Hint4lMoeGroupedS2Core {
                 tot += simd_shuffle_xor(tot, ushort(4));
                 tot += simd_shuffle_xor(tot, ushort(2));
                 tot += simd_shuffle_xor(tot, ushort(1));
-                if (sub16 == 0u) {
-                    tot *= float(SCORES[id]);
-                    Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
+                if constexpr (Store::is_out_sorted) {
+                    const float tot1 = simd_shuffle(tot, ushort(16));
+                    if (lane == 0u) {
+                        const float sc = float(SCORES[SORTED_PAIR[p_idx]]);
+                        const float o0 = tot * sc;
+                        const float o1 = tot1 * sc;
+                        *reinterpret_cast<device uint*>(Y + size_t(p_idx) * size_t(N) + size_t(n0)) =
+                            as_type<uint>(vec<bfloat, 2>(bfloat(o0), bfloat(o1)));
+                    }
+                } else {
+                    if (sub16 == 0u) {
+                        const uint id = SORTED_PAIR[p_idx];
+                        tot *= float(SCORES[id]);
+                        Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
+                    }
                 }
             }
         }
