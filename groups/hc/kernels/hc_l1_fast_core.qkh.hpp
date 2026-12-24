@@ -40,59 +40,9 @@ static_assert(TNX_HC_COUNT == 4, "HcL1FastCore serves HC == 4");
 static_assert(TNX_HC_HIDDEN == 2048, "HcL1FastCore serves HIDDEN == 2048");
 static_assert(TNX_HC_N_DOWN == 256, "HcL1FastCore serves N_DOWN == 256");
 
-namespace qs_hooks {
+#include "hc/hc_fwht256.qkh.hpp"
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled(
-    thread float& v0,
-    thread float& v1,
-    thread float& v2,
-    thread float& v3,
-    thread float& v4,
-    thread float& v5,
-    thread float& v6,
-    thread float& v7,
-    uint lane
-) {
-    // Stage 1: stride 1 within thread
-    { float p = v0, q = v1; v0 = p + q; v1 = p - q; }
-    { float p = v2, q = v3; v2 = p + q; v3 = p - q; }
-    { float p = v4, q = v5; v4 = p + q; v5 = p - q; }
-    { float p = v6, q = v7; v6 = p + q; v7 = p - q; }
-    // Stage 2: stride 2 within thread
-    { float p = v0, q = v2; v0 = p + q; v2 = p - q; }
-    { float p = v1, q = v3; v1 = p + q; v3 = p - q; }
-    { float p = v4, q = v6; v4 = p + q; v6 = p - q; }
-    { float p = v5, q = v7; v5 = p + q; v7 = p - q; }
-    // Stage 3: stride 4 within thread
-    { float p = v0, q = v4; v0 = p + q; v4 = p - q; }
-    { float p = v1, q = v5; v1 = p + q; v5 = p - q; }
-    { float p = v2, q = v6; v2 = p + q; v6 = p - q; }
-    { float p = v3, q = v7; v3 = p + q; v7 = p - q; }
-    // Stages 4..8: simd_shuffle_xor across 32 lanes (lb = 1, 2, 4, 8, 16)
-    #define TNX_HC_XOR_STAGE(lb_)                                                        \
-      do {                                                                               \
-        const bool neg_ = ((lane & uint(lb_)) != 0u);                                    \
-        const float o0_ = metal::simd_shuffle_xor(v0, ushort(lb_)); v0 = neg_ ? (o0_ - v0) : (v0 + o0_); \
-        const float o1_ = metal::simd_shuffle_xor(v1, ushort(lb_)); v1 = neg_ ? (o1_ - v1) : (v1 + o1_); \
-        const float o2_ = metal::simd_shuffle_xor(v2, ushort(lb_)); v2 = neg_ ? (o2_ - v2) : (v2 + o2_); \
-        const float o3_ = metal::simd_shuffle_xor(v3, ushort(lb_)); v3 = neg_ ? (o3_ - v3) : (v3 + o3_); \
-        const float o4_ = metal::simd_shuffle_xor(v4, ushort(lb_)); v4 = neg_ ? (o4_ - v4) : (v4 + o4_); \
-        const float o5_ = metal::simd_shuffle_xor(v5, ushort(lb_)); v5 = neg_ ? (o5_ - v5) : (v5 + o5_); \
-        const float o6_ = metal::simd_shuffle_xor(v6, ushort(lb_)); v6 = neg_ ? (o6_ - v6) : (v6 + o6_); \
-        const float o7_ = metal::simd_shuffle_xor(v7, ushort(lb_)); v7 = neg_ ? (o7_ - v7) : (v7 + o7_); \
-      } while (0)
-    TNX_HC_XOR_STAGE(1);
-    TNX_HC_XOR_STAGE(2);
-    TNX_HC_XOR_STAGE(4);
-    TNX_HC_XOR_STAGE(8);
-    TNX_HC_XOR_STAGE(16);
-    #undef TNX_HC_XOR_STAGE
-    const float inv_s256 = as_type<float>(0x3D800000u);
-    v0 *= inv_s256; v1 *= inv_s256; v2 *= inv_s256; v3 *= inv_s256;
-    v4 *= inv_s256; v5 *= inv_s256; v6 *= inv_s256; v7 *= inv_s256;
-}
-#endif
+namespace qs_hooks {
 
 template <bool WithWrite, bool WithInj, bool RowPar>
 struct HcL1Loader {
@@ -395,18 +345,19 @@ struct HcL1FastCore {
             const bfloat bf6 = bfloat(float(bfloat(float(x1[2]) * inv_rms)) * float(nw1[2]));
             const bfloat bf7 = bfloat(float(bfloat(float(x1[3]) * inv_rms)) * float(nw1[3]));
 
-            float r0 = ((smask & 1u) != 0u) ? -float(bf0) : float(bf0);
-            float r1 = (((smask >> 1u) & 1u) != 0u) ? -float(bf1) : float(bf1);
-            float r2 = (((smask >> 2u) & 1u) != 0u) ? -float(bf2) : float(bf2);
-            float r3 = (((smask >> 3u) & 1u) != 0u) ? -float(bf3) : float(bf3);
-            float r4 = (((smask >> 4u) & 1u) != 0u) ? -float(bf4) : float(bf4);
-            float r5 = (((smask >> 5u) & 1u) != 0u) ? -float(bf5) : float(bf5);
-            float r6 = (((smask >> 6u) & 1u) != 0u) ? -float(bf6) : float(bf6);
-            float r7 = (((smask >> 7u) & 1u) != 0u) ? -float(bf7) : float(bf7);
+            float r[8];
+            r[0] = ((smask & 1u) != 0u) ? -float(bf0) : float(bf0);
+            r[1] = (((smask >> 1u) & 1u) != 0u) ? -float(bf1) : float(bf1);
+            r[2] = (((smask >> 2u) & 1u) != 0u) ? -float(bf2) : float(bf2);
+            r[3] = (((smask >> 3u) & 1u) != 0u) ? -float(bf3) : float(bf3);
+            r[4] = (((smask >> 4u) & 1u) != 0u) ? -float(bf4) : float(bf4);
+            r[5] = (((smask >> 5u) & 1u) != 0u) ? -float(bf5) : float(bf5);
+            r[6] = (((smask >> 6u) & 1u) != 0u) ? -float(bf6) : float(bf6);
+            r[7] = (((smask >> 7u) & 1u) != 0u) ? -float(bf7) : float(bf7);
 
-            qs_hooks::tnx_hc_fwht256_scaled(r0, r1, r2, r3, r4, r5, r6, r7, lane);
-            const metal::vec<bfloat, 4> rb0 = metal::vec<bfloat, 4>(bfloat(r0), bfloat(r1), bfloat(r2), bfloat(r3));
-            const metal::vec<bfloat, 4> rb1 = metal::vec<bfloat, 4>(bfloat(r4), bfloat(r5), bfloat(r6), bfloat(r7));
+            qs_hooks::tnx_hc_fwht256_scaled(r, lane);
+            const metal::vec<bfloat, 4> rb0 = metal::vec<bfloat, 4>(bfloat(r[0]), bfloat(r[1]), bfloat(r[2]), bfloat(r[3]));
+            const metal::vec<bfloat, 4> rb1 = metal::vec<bfloat, 4>(bfloat(r[4]), bfloat(r[5]), bfloat(r[6]), bfloat(r[7]));
             *reinterpret_cast<threadgroup uint4*>(rot_s + k_local) = uint4(as_type<uint2>(rb0), as_type<uint2>(rb1));
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);

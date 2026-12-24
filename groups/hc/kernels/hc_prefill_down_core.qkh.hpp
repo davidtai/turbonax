@@ -34,55 +34,9 @@
 
 static_assert(TNX_HC_COUNT == 4 && TNX_HC_HIDDEN == 2048 && TNX_HC_N_DOWN == 256, "HcPrefillDownCore serves HC=4, HIDDEN=2048, N_DOWN=256");
 
-namespace qs_hooks {
+#include "hc/hc_fwht256.qkh.hpp"
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static QS_DEVICE QS_FORCEINLINE void tnx_hc15_fwht256_scaled(
-    thread float& v0,
-    thread float& v1,
-    thread float& v2,
-    thread float& v3,
-    thread float& v4,
-    thread float& v5,
-    thread float& v6,
-    thread float& v7,
-    uint lane
-) {
-    { float p = v0, q = v1; v0 = p + q; v1 = p - q; }
-    { float p = v2, q = v3; v2 = p + q; v3 = p - q; }
-    { float p = v4, q = v5; v4 = p + q; v5 = p - q; }
-    { float p = v6, q = v7; v6 = p + q; v7 = p - q; }
-    { float p = v0, q = v2; v0 = p + q; v2 = p - q; }
-    { float p = v1, q = v3; v1 = p + q; v3 = p - q; }
-    { float p = v4, q = v6; v4 = p + q; v6 = p - q; }
-    { float p = v5, q = v7; v5 = p + q; v7 = p - q; }
-    { float p = v0, q = v4; v0 = p + q; v4 = p - q; }
-    { float p = v1, q = v5; v1 = p + q; v5 = p - q; }
-    { float p = v2, q = v6; v2 = p + q; v6 = p - q; }
-    { float p = v3, q = v7; v3 = p + q; v7 = p - q; }
-    #define TNX_HC15_XOR(lb_)                                                           \
-      do {                                                                              \
-        const bool neg_ = ((lane & uint(lb_)) != 0u);                                   \
-        const float o0_ = metal::simd_shuffle_xor(v0, ushort(lb_)); v0 = neg_ ? (o0_ - v0) : (v0 + o0_); \
-        const float o1_ = metal::simd_shuffle_xor(v1, ushort(lb_)); v1 = neg_ ? (o1_ - v1) : (v1 + o1_); \
-        const float o2_ = metal::simd_shuffle_xor(v2, ushort(lb_)); v2 = neg_ ? (o2_ - v2) : (v2 + o2_); \
-        const float o3_ = metal::simd_shuffle_xor(v3, ushort(lb_)); v3 = neg_ ? (o3_ - v3) : (v3 + o3_); \
-        const float o4_ = metal::simd_shuffle_xor(v4, ushort(lb_)); v4 = neg_ ? (o4_ - v4) : (v4 + o4_); \
-        const float o5_ = metal::simd_shuffle_xor(v5, ushort(lb_)); v5 = neg_ ? (o5_ - v5) : (v5 + o5_); \
-        const float o6_ = metal::simd_shuffle_xor(v6, ushort(lb_)); v6 = neg_ ? (o6_ - v6) : (v6 + o6_); \
-        const float o7_ = metal::simd_shuffle_xor(v7, ushort(lb_)); v7 = neg_ ? (o7_ - v7) : (v7 + o7_); \
-      } while (0)
-    TNX_HC15_XOR(1);
-    TNX_HC15_XOR(2);
-    TNX_HC15_XOR(4);
-    TNX_HC15_XOR(8);
-    TNX_HC15_XOR(16);
-    #undef TNX_HC15_XOR
-    const float inv_s256 = as_type<float>(0x3D800000u);
-    v0 *= inv_s256; v1 *= inv_s256; v2 *= inv_s256; v3 *= inv_s256;
-    v4 *= inv_s256; v5 *= inv_s256; v6 *= inv_s256; v7 *= inv_s256;
-}
-#endif
+namespace qs_hooks {
 
 template <bool WithWrite, bool WithInj>
 struct HcPrefillDownLoader {
@@ -377,15 +331,20 @@ struct HcPrefillDownCore {
         #pragma clang loop unroll(full)
         for (short i_ = 0; i_ < CAP; ++i_) acc[i_] = 0.0f;
 
-        float ssq0 = 0.0f, ssq1 = 0.0f, ssq2 = 0.0f, ssq3 = 0.0f;
-        float pinj0 = 0.0f, pinj1 = 0.0f, pinj2 = 0.0f, pinj3 = 0.0f;
-        if constexpr (Loader::kWithWrite) {
-            if (sg_row0 + 0 < m_live) pinj0 = Loader::loadPrevInj(b, m0 + sg_row0 + 0, s_idx);
-            if (sg_row0 + 1 < m_live) pinj1 = Loader::loadPrevInj(b, m0 + sg_row0 + 1, s_idx);
-            if (sg_row0 + 2 < m_live) pinj2 = Loader::loadPrevInj(b, m0 + sg_row0 + 2, s_idx);
-            if (sg_row0 + 3 < m_live) pinj3 = Loader::loadPrevInj(b, m0 + sg_row0 + 3, s_idx);
+        // Per-row state of this simdgroup's ROWS_SG rows, kept in small arrays as v1 does.
+        float ssq[ROWS_SG];
+        float pinj[ROWS_SG];
+        float inj_s[ROWS_SG][HC];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS_SG; ++r) {
+            ssq[r] = 0.0f;
+            pinj[r] = 0.0f;
+            if constexpr (Loader::kWithWrite) {
+                if (sg_row0 + r < m_live) pinj[r] = Loader::loadPrevInj(b, m0 + sg_row0 + r, s_idx);
+            }
+            #pragma clang loop unroll(full)
+            for (int o = 0; o < HC; ++o) inj_s[r][o] = 0.0f;
         }
-        float4 inj_s0 = float4(0.0f), inj_s1 = float4(0.0f), inj_s2 = float4(0.0f), inj_s3 = float4(0.0f);
 
         for (int blk = 0; blk < NB_STREAM; ++blk) {
             const int g = s_idx * NB_STREAM + blk;
@@ -403,76 +362,61 @@ struct HcPrefillDownCore {
                 *reinterpret_cast<threadgroup float4*>(ws_t + tid * 4u) = Loader::loadDownS4(b, g, tid);
             }
 
-            #define TNX_HC15_QUANT_ROW(r_, ssq_v_, pinj_v_, inj_v_)                                 \
-              do {                                                                                  \
-                const int row_ = sg_row0 + (r_);                                                    \
-                if (row_ < m_live) {                                                                \
-                    const int m_idx_ = m0 + row_;                                                   \
-                    const size_t stream_off_ = (size_t(m_idx_) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN); \
-                    float4 f0_w_, f1_w_;                                                            \
-                    uint4 hnext_u4_;                                                                \
-                    Loader::loadH1Pass(b, m_idx_, stream_off_, k_local, (pinj_v_), f0_w_, f1_w_, hnext_u4_); \
-                    Store::storeHNext(b, stream_off_, k_local, hnext_u4_);                          \
-                    (ssq_v_) += metal::dot(f0_w_, f0_w_) + metal::dot(f1_w_, f1_w_);                \
-                    const float4 v0_n_ = f0_w_ * nw0;                                               \
-                    const float4 v1_n_ = f1_w_ * nw1;                                               \
-                    float rv0_ = ((smask & 1u) != 0u) ? -v0_n_[0] : v0_n_[0];                       \
-                    float rv1_ = (((smask >> 1u) & 1u) != 0u) ? -v0_n_[1] : v0_n_[1];               \
-                    float rv2_ = (((smask >> 2u) & 1u) != 0u) ? -v0_n_[2] : v0_n_[2];               \
-                    float rv3_ = (((smask >> 3u) & 1u) != 0u) ? -v0_n_[3] : v0_n_[3];               \
-                    float rv4_ = (((smask >> 4u) & 1u) != 0u) ? -v1_n_[0] : v1_n_[0];               \
-                    float rv5_ = (((smask >> 5u) & 1u) != 0u) ? -v1_n_[1] : v1_n_[1];               \
-                    float rv6_ = (((smask >> 6u) & 1u) != 0u) ? -v1_n_[2] : v1_n_[2];               \
-                    float rv7_ = (((smask >> 7u) & 1u) != 0u) ? -v1_n_[3] : v1_n_[3];               \
-                    if constexpr (Loader::kWithInj) {                                               \
-                        float4 ia_ = (inj_v_);                                                      \
-                        ia_ = metal::fma(float4(v0_n_[0]), float4(iwa0), ia_);                      \
-                        ia_ = metal::fma(float4(v1_n_[0]), float4(iwb0), ia_);                      \
-                        ia_ = metal::fma(float4(v0_n_[1]), float4(iwa1), ia_);                      \
-                        ia_ = metal::fma(float4(v1_n_[1]), float4(iwb1), ia_);                      \
-                        ia_ = metal::fma(float4(v0_n_[2]), float4(iwa2), ia_);                      \
-                        ia_ = metal::fma(float4(v1_n_[2]), float4(iwb2), ia_);                      \
-                        ia_ = metal::fma(float4(v0_n_[3]), float4(iwa3), ia_);                      \
-                        ia_ = metal::fma(float4(v1_n_[3]), float4(iwb3), ia_);                      \
-                        (inj_v_) = ia_;                                                             \
-                    }                                                                               \
-                    qs_hooks::tnx_hc15_fwht256_scaled(rv0_, rv1_, rv2_, rv3_, rv4_, rv5_, rv6_, rv7_, lane); \
-                    float tmax_ = 0.0f;                                                             \
-                    tmax_ = metal::max(tmax_, metal::abs(rv0_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv1_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv2_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv3_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv4_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv5_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv6_));                                    \
-                    tmax_ = metal::max(tmax_, metal::abs(rv7_));                                    \
-                    const float a_ = metal::simd_max(tmax_);                                        \
-                    const float sv_ = metal::max(a_ * INV_127, FLOOR_S);                            \
-                    const float inv_ = metal::fast::divide(1.0f, sv_);                              \
-                    const char4 q0_(                                                                \
-                        char(metal::clamp(metal::rint(rv0_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv1_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv2_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv3_ * inv_), -127.0f, 127.0f)));             \
-                    const char4 q1_(                                                                \
-                        char(metal::clamp(metal::rint(rv4_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv5_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv6_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv7_ * inv_), -127.0f, 127.0f)));             \
-                    *reinterpret_cast<threadgroup uint2*>(xq_t + size_t(row_) * size_t(XQ_STRIDE) + size_t(lane) * 8u) = \
-                        uint2(as_type<uint>(q0_), as_type<uint>(q1_));                              \
-                    if (lane == 0u) xs_t[row_] = sv_;                                               \
-                } else {                                                                            \
-                    *reinterpret_cast<threadgroup uint2*>(xq_t + size_t(row_) * size_t(XQ_STRIDE) + size_t(lane) * 8u) = \
-                        uint2(0u, 0u);                                                              \
-                    if (lane == 0u) xs_t[row_] = 1.0f;                                              \
-                }                                                                                   \
-              } while (0)
-            TNX_HC15_QUANT_ROW(0, ssq0, pinj0, inj_s0);
-            TNX_HC15_QUANT_ROW(1, ssq1, pinj1, inj_s1);
-            TNX_HC15_QUANT_ROW(2, ssq2, pinj2, inj_s2);
-            TNX_HC15_QUANT_ROW(3, ssq3, pinj3, inj_s3);
-            #undef TNX_HC15_QUANT_ROW
+            const float4 iwa[4] = { float4(iwa0), float4(iwa1), float4(iwa2), float4(iwa3) };
+            const float4 iwb[4] = { float4(iwb0), float4(iwb1), float4(iwb2), float4(iwb3) };
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS_SG; ++r) {
+                const int row = sg_row0 + r;
+                if (row < m_live) {
+                    const int m_idx = m0 + row;
+                    const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
+                    float4 f0_w, f1_w;
+                    uint4 hnext_u4;
+                    Loader::loadH1Pass(b, m_idx, stream_off, k_local, pinj[r], f0_w, f1_w, hnext_u4);
+                    Store::storeHNext(b, stream_off, k_local, hnext_u4);
+                    ssq[r] += metal::dot(f0_w, f0_w) + metal::dot(f1_w, f1_w);
+                    const float4 v0_n = f0_w * nw0;
+                    const float4 v1_n = f1_w * nw1;
+                    float rot_v[8];
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) {
+                        rot_v[i] = (((smask >> uint(i)) & 1u) != 0u) ? -v0_n[i] : v0_n[i];
+                        rot_v[4 + i] = (((smask >> uint(4 + i)) & 1u) != 0u) ? -v1_n[i] : v1_n[i];
+                    }
+                    if constexpr (Loader::kWithInj) {
+                        float4 ia = float4(inj_s[r][0], inj_s[r][1], inj_s[r][2], inj_s[r][3]);
+                        #pragma clang loop unroll(full)
+                        for (int i = 0; i < 4; ++i) {
+                            ia = metal::fma(float4(v0_n[i]), iwa[i], ia);
+                            ia = metal::fma(float4(v1_n[i]), iwb[i], ia);
+                        }
+                        inj_s[r][0] = ia[0];
+                        inj_s[r][1] = ia[1];
+                        inj_s[r][2] = ia[2];
+                        inj_s[r][3] = ia[3];
+                    }
+                    qs_hooks::tnx_hc_fwht256_scaled(rot_v, lane);
+                    float t = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 8; ++i) t = metal::max(t, metal::abs(rot_v[i]));
+                    const float a = metal::simd_max(t);
+                    const float sv = metal::max(a * INV_127, FLOOR_S);
+                    const float inv = metal::fast::divide(1.0f, sv);
+                    char4 q0, q1;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) {
+                        q0[i] = char(metal::clamp(metal::rint(rot_v[i] * inv), -127.0f, 127.0f));
+                        q1[i] = char(metal::clamp(metal::rint(rot_v[4 + i] * inv), -127.0f, 127.0f));
+                    }
+                    *reinterpret_cast<threadgroup uint2*>(xq_t + size_t(row) * size_t(XQ_STRIDE) + size_t(lane) * 8u) =
+                        uint2(as_type<uint>(q0), as_type<uint>(q1));
+                    if (lane == 0u) xs_t[row] = sv;
+                } else {
+                    *reinterpret_cast<threadgroup uint2*>(xq_t + size_t(row) * size_t(XQ_STRIDE) + size_t(lane) * 8u) =
+                        uint2(0u, 0u);
+                    if (lane == 0u) xs_t[row] = 1.0f;
+                }
+            }
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -494,28 +438,23 @@ struct HcPrefillDownCore {
         }
 
         // Compute inv_rms once per row, store inv_rms + ir_t, and scale acc & inj_part by inv_rms.
-        float ir0 = 0.0f, ir1 = 0.0f, ir2 = 0.0f, ir3 = 0.0f;
-        #define TNX_HC15_IR_ROW(r_, ssq_v_, ir_v_)                                  \
-          do {                                                                      \
-            const int row_ = sg_row0 + (r_);                                        \
-            if (row_ < m_live) {                                                    \
-                const float total_sq_ = metal::simd_sum(ssq_v_);                    \
-                const float ir_ = metal::rsqrt(total_sq_ * inv_hidden + eps);       \
-                (ir_v_) = ir_;                                                      \
-                if (lane == 0u) {                                                   \
-                    Store::storeInvRms(b, m0 + row_, s_idx, ir_);                   \
-                    ir_t[row_] = ir_;                                               \
-                }                                                                   \
-            } else {                                                                \
-                (ir_v_) = 0.0f;                                                     \
-                if (lane == 0u && row_ < BM) ir_t[row_] = 0.0f;                     \
-            }                                                                       \
-          } while (0)
-        TNX_HC15_IR_ROW(0, ssq0, ir0);
-        TNX_HC15_IR_ROW(1, ssq1, ir1);
-        TNX_HC15_IR_ROW(2, ssq2, ir2);
-        TNX_HC15_IR_ROW(3, ssq3, ir3);
-        #undef TNX_HC15_IR_ROW
+        float ir_reg[ROWS_SG];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < ROWS_SG; ++r) {
+            const int row = sg_row0 + r;
+            if (row < m_live) {
+                const float total_sq = metal::simd_sum(ssq[r]);
+                const float ir = metal::rsqrt(total_sq * inv_hidden + eps);
+                ir_reg[r] = ir;
+                if (lane == 0u) {
+                    Store::storeInvRms(b, m0 + row, s_idx, ir);
+                    ir_t[row] = ir;
+                }
+            } else {
+                ir_reg[r] = 0.0f;
+                if (lane == 0u && row < BM) ir_t[row] = 0.0f;
+            }
+        }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -534,27 +473,17 @@ struct HcPrefillDownCore {
         }
 
         if constexpr (Loader::kWithInj) {
-            #define TNX_HC15_STORE_INJ_ROW(r_, inj_v_, ir_v_)                                   \
-              do {                                                                              \
-                const int row_ = sg_row0 + (r_);                                                \
-                if (row_ < m_live) {                                                            \
-                    const float s0_ = metal::simd_sum((inj_v_)[0]) * (ir_v_);                   \
-                    const float s1_ = metal::simd_sum((inj_v_)[1]) * (ir_v_);                   \
-                    const float s2_ = metal::simd_sum((inj_v_)[2]) * (ir_v_);                   \
-                    const float s3_ = metal::simd_sum((inj_v_)[3]) * (ir_v_);                   \
-                    if (lane == 0u) {                                                           \
-                        Store::storeInjPart(b, sk_idx, M, m0 + row_, 0, s0_);                   \
-                        Store::storeInjPart(b, sk_idx, M, m0 + row_, 1, s1_);                   \
-                        Store::storeInjPart(b, sk_idx, M, m0 + row_, 2, s2_);                   \
-                        Store::storeInjPart(b, sk_idx, M, m0 + row_, 3, s3_);                   \
-                    }                                                                           \
-                }                                                                               \
-              } while (0)
-            TNX_HC15_STORE_INJ_ROW(0, inj_s0, ir0);
-            TNX_HC15_STORE_INJ_ROW(1, inj_s1, ir1);
-            TNX_HC15_STORE_INJ_ROW(2, inj_s2, ir2);
-            TNX_HC15_STORE_INJ_ROW(3, inj_s3, ir3);
-            #undef TNX_HC15_STORE_INJ_ROW
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS_SG; ++r) {
+                const int row = sg_row0 + r;
+                if (row < m_live) {
+                    #pragma clang loop unroll(full)
+                    for (int o = 0; o < HC; ++o) {
+                        const float ss = metal::simd_sum(inj_s[r][o]) * ir_reg[r];
+                        if (lane == 0u) Store::storeInjPart(b, sk_idx, M, m0 + row, o, ss);
+                    }
+                }
+            }
         }
 
         if (hover) {
