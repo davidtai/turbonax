@@ -23,6 +23,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_det5_finalize_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_lut_g16.qkh.hpp",
     "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_decode_s1_core.qkh.hpp",
@@ -970,8 +971,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
         },
     });
+    moe_inline_s1_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    moe_inline_s1_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
 
     const moe_inline_s1_parity_test = b.addTest(.{
         .name = "turbonax-moe-inline-s1-parity",

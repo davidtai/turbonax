@@ -23,6 +23,8 @@
 #include <metal_simdgroup>
 #endif
 
+#include "nax_int8/hint4l_lut_g16.qkh.hpp"
+
 #ifndef TNX_SUPPORTED_K_OUT
 #error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen from graphs.SUPPORTED_K_OUT"
 #endif
@@ -111,27 +113,6 @@ struct Stage1SplitWeightHook {
 #endif
 };
 
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static constant int8_t qs_s1_hint4l_lut_g16[256] = {
-     -36,  -27,  -21,  -16,  -12,   -9,   -5,   -2,    2,    5,    9,   12,   16,   21,   27,   36,
-     -42,  -32,  -25,  -19,  -14,  -10,   -6,   -2,    2,    6,   10,   14,   19,   25,   32,   42,
-     -48,  -36,  -28,  -22,  -16,  -11,   -7,   -2,    2,    7,   11,   16,   22,   28,   36,   48,
-     -54,  -41,  -32,  -25,  -19,  -13,   -8,   -3,    3,    8,   13,   19,   25,   32,   41,   54,
-     -60,  -45,  -35,  -28,  -21,  -14,   -9,   -3,    3,    9,   14,   21,   28,   35,   45,   60,
-     -66,  -50,  -39,  -30,  -23,  -16,   -9,   -3,    3,    9,   16,   23,   30,   39,   50,   66,
-     -72,  -55,  -43,  -33,  -25,  -17,  -10,   -3,    3,   10,   17,   25,   33,   43,   55,   72,
-     -78,  -59,  -46,  -36,  -27,  -19,  -11,   -4,    4,   11,   19,   27,   36,   46,   59,   78,
-     -83,  -64,  -50,  -39,  -29,  -20,  -12,   -4,    4,   12,   20,   29,   39,   50,   64,   83,
-     -90,  -68,  -54,  -42,  -31,  -22,  -13,   -4,    4,   13,   22,   31,   42,   54,   68,   90,
-    -100,  -71,  -57,  -44,  -33,  -23,  -14,   -5,    5,   14,   23,   33,   44,   57,   71,  100,
-     -94,  -78,  -61,  -47,  -35,  -25,  -15,   -5,    5,   15,   25,   35,   47,   61,   78,   94,
-    -110,  -76,  -64,  -50,  -37,  -26,  -15,   -5,    5,   15,   26,   37,   50,   64,   76,  110,
-    -104,  -84,  -68,  -53,  -40,  -28,  -16,   -5,    5,   16,   28,   40,   53,   68,   84,  104,
-    -117,  -88,  -73,  -56,  -42,  -29,  -17,   -6,    6,   17,   29,   42,   56,   73,   88,  117,
-    -127,  -91,  -75,  -58,  -44,  -31,  -18,   -6,    6,   18,   31,   44,   58,   75,   91,  127
-};
-#endif
-
 /// Swappable Stage-1 weight-source hook (HINT4L-G16 inline unpack, f1): reads packed 4-bit
 /// `w_gu_pack [E, 2*INTER, K/2] u8` + `ms_gu [E, 2*INTER, K/256] u64` and cooperatively unpacks
 /// one `BN x BK` (`64 x 128` = 8 KiB) `int8_t` tile into threadgroup SRAM for `matmul2d`.
@@ -140,7 +121,7 @@ struct Stage1Hint4lWeightHook {
     QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE uint4 unpack_chunk16(uint2 pw, uint m4) {
-        const constant int8_t* lut = qs_s1_hint4l_lut_g16 + (m4 << 4);
+        const constant int8_t* lut = ::TNX_HINT4_LUT_G16_I8 + (m4 << 4);
         const uint a = pw.x;
         const uint b = pw.y;
         const uint p0 =
