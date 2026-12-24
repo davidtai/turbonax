@@ -1340,8 +1340,8 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             fusion_gen.hc_l1_fast_write_inj_row1_metal_fn,
             fusion_gen.hc_l1_fast_write_inj_row1_metal_msl,
             fusion_gen.hc_l1_fast_write_inj_row1_metal_math_mode,
-            "{ float p = v0, q = v4; v0 = p + q; v4 = p - q; }",
-            "{ float p = v0, q = v4; v0 = p + q; v4 = p + q; }",
+            "v[r + bit] = p - q;",
+            "v[r + bit] = p + q;",
         );
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
