@@ -125,14 +125,21 @@ struct Hint4lMoeGroupedS2Core {
         return d0 + d1;
     }
 
-    static QS_DEVICE QS_FORCEINLINE float dot16_const_f32_regs(
-        uint2 pw, uint m4, float4 x0, float4 x1, float4 x2, float4 x3
+    static QS_DEVICE QS_FORCEINLINE float dot16_const_f32_dev(
+        uint2 pw, uint m4, const device bfloat* xp
     ) {
         constant float* row = TNX_H4_GRP_S2_LUT_G16_F32 + (m4 << 4);
         const uint w0 = pw.x;
         const uint w1 = pw.y;
+        const device uint4* xu = reinterpret_cast<const device uint4*>(xp);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        const float4 x0 = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        const float4 x1 = float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
         const float d0 = metal::dot(float4(row[w0 & 0xFu], row[(w0 >> 4) & 0xFu], row[(w0 >> 8) & 0xFu], row[(w0 >> 12) & 0xFu]), x0)
                        + metal::dot(float4(row[(w0 >> 16) & 0xFu], row[(w0 >> 20) & 0xFu], row[(w0 >> 24) & 0xFu], row[w0 >> 28]), x1);
+        const float4 x2 = float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        const float4 x3 = float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
         const float d1 = metal::dot(float4(row[w1 & 0xFu], row[(w1 >> 4) & 0xFu], row[(w1 >> 8) & 0xFu], row[(w1 >> 12) & 0xFu]), x2)
                        + metal::dot(float4(row[(w1 >> 16) & 0xFu], row[(w1 >> 20) & 0xFu], row[(w1 >> 24) & 0xFu], row[w1 >> 28]), x3);
         return d0 + d1;
@@ -180,43 +187,7 @@ struct Hint4lMoeGroupedS2Core {
         const device float* WS = b.qs__op_ws;
         const device uint* SORTED_PAIR = b.qs__op_sorted_pair;
 
-        // 1-pair fast path hoisted across `it = 0..1`: loads X_ROT (32 bf16), SORTED_PAIR, and SCORES once
-        // and reuses them across both output row pairs (0-ULP bit-exact, halves X/meta loads for ~80% of experts).
-        if (p_lo + 1u == p_hi) {
-            const uint id = SORTED_PAIR[p_lo];
-            const device bfloat* xp = X_ROT + size_t(id) * size_t(K) + x_off;
-            float4 x0, x1, x2, x3, x4, x5, x6, x7;
-            load_x16_bf16(xp, x0, x1, x2, x3);
-            load_x16_bf16(xp + 16u, x4, x5, x6, x7);
-            const float sc = (sub16 == 0u) ? float(SCORES[id]) : 0.0f;
-            for (int it = 0; it < S2_ITERS; ++it) {
-                const int n0 = n0_base + it * 2;
-                const size_t row_my = size_t(ex) * size_t(N) + size_t(n0) + size_t(half_sg);
-                const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
-                const size_t ms_idx = row_my * 2u + size_t(g);
-                const ulong m64 = MS[ms_idx];
-                const float ws = WS[ms_idx];
-                const uint m0 = uint((m64 >> m_sh0) & 0xFul);
-                const uint m1 = uint((m64 >> m_sh1) & 0xFul);
-                const float d0 = dot16_const_f32_regs(pw.xy, m0, x0, x1, x2, x3);
-                const float d1 = dot16_const_f32_regs(pw.zw, m1, x4, x5, x6, x7);
-                float tot = (d0 + d1) * ws;
-                tot += simd_shuffle_xor(tot, ushort(8));
-                tot += simd_shuffle_xor(tot, ushort(4));
-                tot += simd_shuffle_xor(tot, ushort(2));
-                tot += simd_shuffle_xor(tot, ushort(1));
-                if (sub16 == 0u) {
-                    tot *= sc;
-                    Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
-                }
-            }
-            return;
-        }
-
-        if (p_lo >= p_hi) return;
-
-        // Multi-pair (`p_hi - p_lo >= 2`) weight-reuse path: decode weights once per `it`,
-        // compact rolled pair loop avoids 4x+2x+1x icache/register inflation.
+        // Exact verbatim v1 `src/hint4l/moe.metal:5195-5368` (`H4_S2_REUSE == 2`):
         for (int it = 0; it < S2_ITERS; ++it) {
             const int n0 = n0_base + it * 2;
             const size_t row_my = size_t(ex) * size_t(N) + size_t(n0) + size_t(half_sg);
@@ -227,26 +198,59 @@ struct Hint4lMoeGroupedS2Core {
             const uint m0 = uint((m64 >> m_sh0) & 0xFul);
             const uint m1 = uint((m64 >> m_sh1) & 0xFul);
 
-            float4 a, b4, c4, d4, e4, f4, g1, h4;
-            decode16_const_f32(pw.xy, m0, a, b4, c4, d4);
-            decode16_const_f32(pw.zw, m1, e4, f4, g1, h4);
-
-            for (uint p_idx = p_lo; p_idx < p_hi; ++p_idx) {
-                const uint id_ = SORTED_PAIR[p_idx];
-                const device bfloat* xp_ = X_ROT + size_t(id_) * size_t(K) + x_off;
-                float4 x0_, x1_, x2_, x3_;
-                load_x16_bf16(xp_, x0_, x1_, x2_, x3_);
-                const float lo_ = dot16_wregs_f32(a, b4, c4, d4, x0_, x1_, x2_, x3_);
-                load_x16_bf16(xp_ + 16u, x0_, x1_, x2_, x3_);
-                const float hi_ = dot16_wregs_f32(e4, f4, g1, h4, x0_, x1_, x2_, x3_);
-                float v_ = (lo_ + hi_) * ws;
-                v_ += simd_shuffle_xor(v_, ushort(8));
-                v_ += simd_shuffle_xor(v_, ushort(4));
-                v_ += simd_shuffle_xor(v_, ushort(2));
-                v_ += simd_shuffle_xor(v_, ushort(1));
+            uint p_idx = p_lo;
+            if (p_hi - p_idx >= 2u) {
+                float4 a, b4, c4, d4, e4, f4, g1, h4;
+                decode16_const_f32(pw.xy, m0, a, b4, c4, d4);
+                decode16_const_f32(pw.zw, m1, e4, f4, g1, h4);
+#define H4_M17_S2R2_PAIR(P_IDX_)                                                    \
+                do {                                                                \
+                    const uint id_ = SORTED_PAIR[(P_IDX_)];                         \
+                    const device bfloat* xp_ = X_ROT + size_t(id_) * size_t(K) + x_off; \
+                    float4 x0_, x1_, x2_, x3_;                                      \
+                    load_x16_bf16(xp_, x0_, x1_, x2_, x3_);                         \
+                    const float lo_ = dot16_wregs_f32(a, b4, c4, d4, x0_, x1_, x2_, x3_); \
+                    load_x16_bf16(xp_ + 16u, x0_, x1_, x2_, x3_);                   \
+                    const float hi_ = dot16_wregs_f32(e4, f4, g1, h4, x0_, x1_, x2_, x3_); \
+                    float v_ = (lo_ + hi_) * ws;                                    \
+                    v_ += simd_shuffle_xor(v_, ushort(8));                          \
+                    v_ += simd_shuffle_xor(v_, ushort(4));                          \
+                    v_ += simd_shuffle_xor(v_, ushort(2));                          \
+                    v_ += simd_shuffle_xor(v_, ushort(1));                          \
+                    if (sub16 == 0u) {                                              \
+                        v_ *= float(SCORES[id_]);                                   \
+                        Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_); \
+                    }                                                               \
+                } while (0)
+                for (; p_idx + 4u <= p_hi; p_idx += 4u) {
+#pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 4u; ++j) {
+                        H4_M17_S2R2_PAIR(p_idx + j);
+                    }
+                }
+                if (p_idx + 2u <= p_hi) {
+                    H4_M17_S2R2_PAIR(p_idx);
+                    H4_M17_S2R2_PAIR(p_idx + 1u);
+                    p_idx += 2u;
+                }
+                if (p_idx < p_hi) {
+                    H4_M17_S2R2_PAIR(p_idx);
+                    p_idx += 1u;
+                }
+#undef H4_M17_S2R2_PAIR
+            } else if (p_idx < p_hi) {
+                const uint id = SORTED_PAIR[p_idx];
+                const device bfloat* xp = X_ROT + size_t(id) * size_t(K) + x_off;
+                const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
+                const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
+                float tot = (d0 + d1) * ws;
+                tot += simd_shuffle_xor(tot, ushort(8));
+                tot += simd_shuffle_xor(tot, ushort(4));
+                tot += simd_shuffle_xor(tot, ushort(2));
+                tot += simd_shuffle_xor(tot, ushort(1));
                 if (sub16 == 0u) {
-                    v_ *= float(SCORES[id_]);
-                    Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_);
+                    tot *= float(SCORES[id]);
+                    Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
                 }
             }
         }

@@ -135,6 +135,10 @@ fn scalarU32(comptime name: []const u8) c.OperandDecl {
     return .{ .name = name, .spec = .scalar_u32, .required = true };
 }
 
+fn scalarI32(comptime name: []const u8) c.OperandDecl {
+    return .{ .name = name, .spec = .scalar_i32, .required = true };
+}
+
 fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     return struct {
         fn run(ctx: *tree.CpuRefContext) anyerror!void {
@@ -459,9 +463,23 @@ pub const graph_dflash2_overlap_verdict_i32 = makeSimpleMapGraph(
     "Dflash2OverlapVerdictLoader",
     "Dflash2OverlapVerdictStore",
     "Dflash2OverlapVerdictCore",
-    &.{ roBuf("want", VT_I32), roBuf("tree", VT_I32), roBuf("params", VT_I32) },
+    &.{ roBuf("want", VT_I32), roBuf("tree", VT_I32) },
     &.{ woBuf("path", VT_I32), woBuf("info", VT_I32), woBuf("pos", VT_I32), woBuf("meta", VT_I32), woBuf("ids", VT_I32), woBuf("aid", VT_I32), woBuf("vidx", VT_I32) },
-    &.{ scalarU32("w_len"), scalarU32("p_len"), scalarU32("q_len") },
+    &.{
+        scalarU32("w_len"),
+        scalarU32("p_len"),
+        scalarU32("q_len"),
+        scalarI32("max_accept"),
+        scalarI32("vocab"),
+        scalarI32("p0"),
+        scalarI32("head"),
+        scalarI32("cap"),
+        scalarI32("kps"),
+        scalarI32("window"),
+        scalarI32("mask_token"),
+        scalarI32("n_chains"),
+        scalarI32("cur_ctx_len"),
+    },
     0,
     SUPPORTED_OVERLAP_MAX_ROWS,
     SUPPORTED_OVERLAP_MAX_ROWS,

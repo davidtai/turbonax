@@ -216,13 +216,11 @@ struct Hint4lMoeGroupedS1Core {
                 Y[y0] = bfloat(t00);
                 Y[y0 + 1u] = bfloat(t01);
             }
-            return;
-        }
+        } else {
+            uint p0 = p_lo;
 
-        uint p0 = p_lo;
-
-        // 8-pair main loop (exact v1 H4_M17_8PAIR_N2_STEP)
-        for (; p0 + 8u <= p_hi; p0 += 8u) {
+            // 8-pair main loop (exact verbatim v1 `src/hint4l/moe.metal:6585-6725`)
+            for (; p0 + 8u <= p_hi; p0 += 8u) {
             const uint id0 = SORTED_PAIR[p0];
             const uint id1 = SORTED_PAIR[p0 + 1u];
             const uint id2 = SORTED_PAIR[p0 + 2u];
@@ -340,21 +338,15 @@ struct Hint4lMoeGroupedS1Core {
             const float t70 = simd_sum(a70);
             const float t71 = simd_sum(a71);
             if (lane == 0u) {
-#define H4_S1_STORE_PAIR(ID_, V0_, V1_)                        \
-                do {                                           \
-                    const size_t y_out_ = size_t(ID_) * size_t(N) + size_t(n0); \
-                    Y[y_out_] = bfloat(V0_);                   \
-                    Y[y_out_ + 1u] = bfloat(V1_);              \
-                } while (0)
-                H4_S1_STORE_PAIR(id0, t00, t01);
-                H4_S1_STORE_PAIR(id1, t10, t11);
-                H4_S1_STORE_PAIR(id2, t20, t21);
-                H4_S1_STORE_PAIR(id3, t30, t31);
-                H4_S1_STORE_PAIR(id4, t40, t41);
-                H4_S1_STORE_PAIR(id5, t50, t51);
-                H4_S1_STORE_PAIR(id6, t60, t61);
-                H4_S1_STORE_PAIR(id7, t70, t71);
-#undef H4_S1_STORE_PAIR
+                const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
+                const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
+                const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
+#pragma clang loop unroll(full)
+                for (int oi = 0; oi < 8; ++oi) {
+                    const size_t y_out = size_t(ids_o[oi]) * size_t(N) + size_t(n0);
+                    Y[y_out] = bfloat(v0_o[oi]);
+                    Y[y_out + 1u] = bfloat(v1_o[oi]);
+                }
             }
         }
 
@@ -469,6 +461,7 @@ struct Hint4lMoeGroupedS1Core {
                     Y[y3 + 1u] = bfloat(t31);
                 }
             }
+        }
         }
 #endif
     }

@@ -426,103 +426,70 @@ struct GdnVerify1DispCore {
             store_st4(7u, st7);
         } else {
             // Branching-tree recurrence (LINEAR == 0, STATE_OUT == 0):
-            // 4-row tiled passes (2 passes x 4 rows) with rolled `t` loop and register-cached
-            // `parents`/`keep_mask` (0 LLVM AIR allocas, 0 DRAM reloads of parents inside loop,
-            // ~5x smaller code size and 2x fewer SMEM reloads vs unrolled 2-row tiling).
-            const float4 init0 = load_st4(0u);
-            const float4 init1 = load_st4(1u);
-            const float4 init2 = load_st4(2u);
-            const float4 init3 = load_st4(3u);
-
-            const device int* parents = b.qs__op_parents;
-            uint p_packed = 0u;
-            uint keep_mask = 0u;
+            // Exact verbatim v1 `src/qwen4/epilogue.metal:2580-2765` single-pass body:
+            // `float st[8][4]` + `vec<bfloat, 4> kept[TL][8]` (1 private alloca, matching v1).
+            float st[8][4];
 #pragma clang loop unroll(full)
-            for (int t = 0; t < TL; ++t) {
-                if (t > 0) {
-                    p_packed |= (uint(parents[t]) & 0xFu) << (uint(t) * 4u);
-                }
-                if (t < TL - 1 && parents[5 * TL + t] != 0) {
-                    keep_mask |= (1u << uint(t));
-                }
+            for (int r = 0; r < 8; ++r) {
+                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + uint(r))) * 128u + size_t(lane) * 4u;
+                const vec<bfloat, 4> st_init = *reinterpret_cast<const device vec<bfloat, 4>*>(state_in_b + base);
+                st[r][0] = float(st_init[0]);
+                st[r][1] = float(st_init[1]);
+                st[r][2] = float(st_init[2]);
+                st[r][3] = float(st_init[3]);
             }
+            vec<bfloat, 4> kept[TL][8];
+            const device int* parents = b.qs__op_parents;
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            struct KeptSlot4 {
-                vec<bfloat, 4> r0, r1, r2, r3;
-            };
-
-#pragma clang loop unroll(disable)
-            for (int rb = 0; rb < 8; rb += 4) {
-                float4 rs0 = (rb == 0) ? init0 : load_st4(4u);
-                float4 rs1 = (rb == 0) ? init1 : load_st4(5u);
-                float4 rs2 = (rb == 0) ? init2 : load_st4(6u);
-                float4 rs3 = (rb == 0) ? init3 : load_st4(7u);
-                KeptSlot4 ks0 = {}, ks1 = {}, ks2 = {}, ks3 = {}, ks4 = {}, ks5 = {}, ks6 = {};
-
-#pragma clang loop unroll(disable)
-                for (int t = 0; t < TL; ++t) {
-                    const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
-                    const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
-                    const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
-                    const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
-                    const float g = smem.g_smem[t][h_local];
-                    const float beta = smem.b_smem[t][h_local];
-                    const vec<bfloat, 4> vn = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + uint(rb));
-
-                    if (t > 0) {
-                        const int p_idx = int((p_packed >> (uint(t) * 4u)) & 0xFu);
-                        if (p_idx != t - 1) {
-                            KeptSlot4 kp = ks0;
-                            if (p_idx == 1) kp = ks1;
-                            if constexpr (TL > 3) { if (p_idx == 2) kp = ks2; }
-                            if constexpr (TL > 4) { if (p_idx == 3) kp = ks3; }
-                            if constexpr (TL > 5) { if (p_idx == 4) kp = ks4; }
-                            if constexpr (TL > 6) { if (p_idx == 5) kp = ks5; }
-                            if constexpr (TL > 7) { if (p_idx == 6) kp = ks6; }
-                            rs0 = float4(float(kp.r0[0]), float(kp.r0[1]), float(kp.r0[2]), float(kp.r0[3]));
-                            rs1 = float4(float(kp.r1[0]), float(kp.r1[1]), float(kp.r1[2]), float(kp.r1[3]));
-                            rs2 = float4(float(kp.r2[0]), float(kp.r2[1]), float(kp.r2[2]), float(kp.r2[3]));
-                            rs3 = float4(float(kp.r3[0]), float(kp.r3[1]), float(kp.r3[2]), float(kp.r3[3]));
-                        }
+            for (int t = 0; t < TL; ++t) {
+                const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
+                const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
+                const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+                const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+                const float g = smem.g_smem[t][h_local];
+                const float beta = smem.b_smem[t][h_local];
+                const vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base);
+                const vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + 4u);
+                const int par = parents[t];
+                if (t > 0 && par != t - 1) {
+#pragma clang loop unroll(full)
+                    for (int r = 0; r < 8; ++r) {
+                        const vec<bfloat, 4> kp = kept[par][r];
+                        st[r][0] = float(kp[0]);
+                        st[r][1] = float(kp[1]);
+                        st[r][2] = float(kp[2]);
+                        st[r][3] = float(kp[3]);
                     }
-
-                    auto step_tree_row = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) -> vec<bfloat, 4> {
-                        float kv_mem = 0.0f;
-                        st.x = st.x * g; kv_mem += st.x * kk.x;
-                        st.y = st.y * g; kv_mem += st.y * kk.y;
-                        st.z = st.z * g; kv_mem += st.z * kk.z;
-                        st.w = st.w * g; kv_mem += st.w * kk.w;
-                        kv_mem = simd_sum(kv_mem);
-                        const float delta = (vt_r - kv_mem) * beta;
-                        float out = 0.0f;
-                        st.x = st.x + kk.x * delta; out += st.x * qq.x;
-                        st.y = st.y + kk.y * delta; out += st.y * qq.y;
-                        st.z = st.z + kk.z * delta; out += st.z * qq.z;
-                        st.w = st.w + kk.w * delta; out += st.w * qq.w;
-                        out = simd_sum(out);
-                        if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + r_off] = bfloat(out);
-                        const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
-                        st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
-                        return sr;
-                    };
-
-                    const vec<bfloat, 4> sr0 = step_tree_row(rs0, float(vn[0]), uint(rb + 0));
-                    const vec<bfloat, 4> sr1 = step_tree_row(rs1, float(vn[1]), uint(rb + 1));
-                    const vec<bfloat, 4> sr2 = step_tree_row(rs2, float(vn[2]), uint(rb + 2));
-                    const vec<bfloat, 4> sr3 = step_tree_row(rs3, float(vn[3]), uint(rb + 3));
-
-                    if ((keep_mask & (1u << uint(t))) != 0u) {
-                        const KeptSlot4 cur = { sr0, sr1, sr2, sr3 };
-                        if (t == 0) ks0 = cur;
-                        else if (t == 1) ks1 = cur;
-                        else if (TL > 3 && t == 2) ks2 = cur;
-                        else if (TL > 4 && t == 3) ks3 = cur;
-                        else if (TL > 5 && t == 4) ks4 = cur;
-                        else if (TL > 6 && t == 5) ks5 = cur;
-                        else if (TL > 7 && t == 6) ks6 = cur;
+                }
+                const float vt[8] = {
+                    float(vn0[0]), float(vn0[1]), float(vn0[2]), float(vn0[3]),
+                    float(vn1[0]), float(vn1[1]), float(vn1[2]), float(vn1[3]),
+                };
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 8; ++r) {
+                    float kv_mem = 0.0f;
+#pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) {
+                        st[r][i] = st[r][i] * g;
+                        kv_mem += st[r][i] * kk[i];
                     }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta = (vt[r] - kv_mem) * beta;
+                    float out = 0.0f;
+#pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) {
+                        st[r][i] = st[r][i] + kk[i] * delta;
+                        out += st[r][i] * qq[i];
+                    }
+                    out = simd_sum(out);
+                    if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + uint(r)] = bfloat(out);
+                    const vec<bfloat, 4> st_r = vec<bfloat, 4>(
+                        bfloat(st[r][0]), bfloat(st[r][1]), bfloat(st[r][2]), bfloat(st[r][3]));
+#pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) st[r][i] = float(st_r[i]);
+                    if (parents[5 * TL + t] != 0) kept[t][r] = st_r;
                 }
             }
         }

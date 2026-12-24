@@ -466,10 +466,9 @@ struct Dflash2OverlapVerdictCore {
 
         const device int* want = b.qs__op_want;
         const device int* tree = b.qs__op_tree;
-        const device int* params = b.qs__op_params;
 
-        const int max_accept = params[0];
-        const int vocab = params[1];
+        const int max_accept = p.qs__op_max_accept;
+        const int vocab = p.qs__op_vocab;
         int cur = 0;
         int len = 1;
         int ok = 1;
@@ -499,24 +498,24 @@ struct Dflash2OverlapVerdictCore {
         b.qs__op_info[1] = cur;
         b.qs__op_info[2] = nxt;
         b.qs__op_info[3] = ok;
-        const int window = params[8];
-        const int cur_ctx_len = params[11];
+        const int window = p.qs__op_window;
+        const int cur_ctx_len = p.qs__op_cur_ctx_len;
         const int total_len = cur_ctx_len + lc;
         const int drop = (total_len > window) ? (total_len - window) : 0;
         const int next_ctx_len = (total_len < window) ? total_len : window;
         const int next_skip = (next_ctx_len >= window) ? 1 : 0;
         const int next_eff = next_ctx_len - next_skip;
-        b.qs__op_pos[0] = params[2] + len;
-        b.qs__op_meta[0] = (params[3] + drop + next_skip) % params[4];
+        b.qs__op_pos[0] = p.qs__op_p0 + len;
+        b.qs__op_meta[0] = (p.qs__op_head + drop + next_skip) % p.qs__op_cap;
         b.qs__op_meta[1] = next_eff;
-        b.qs__op_meta[2] = params[4];
-        b.qs__op_meta[3] = params[7];
+        b.qs__op_meta[2] = p.qs__op_cap;
+        b.qs__op_meta[3] = p.qs__op_kps;
         b.qs__op_meta[4] = window;
         const int safe_nxt = (ok != 0) ? nxt : 0;
         b.qs__op_ids[0] = safe_nxt;
-        for (int i = 1; i < Q; ++i) b.qs__op_ids[i] = params[9];
+        for (int i = 1; i < Q; ++i) b.qs__op_ids[i] = p.qs__op_mask_token;
         b.qs__op_aid[0] = safe_nxt;
-        b.qs__op_vidx[0] = ((lc < params[10]) ? lc : params[10]) - 1;
+        b.qs__op_vidx[0] = ((lc < p.qs__op_n_chains) ? lc : p.qs__op_n_chains) - 1;
 #else
         (void)b;
         (void)p;

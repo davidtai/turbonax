@@ -11,14 +11,15 @@
 //!     - Tree:   L87 (TL=3, 992), L85 (TL=4, 1052), L94 (TL=5, 812), L114 (TL=6, 392),
 //!               L135 (TL=7, 212), L202 (TL=8, 62) + read-only live state + sentinel tree-parent mutant
 //!
-//!   Family C — DFlash2 Drafter, Selector & Overlap Verdict (`groups/dflash2/`, 29,683 calls, 75 timed rows):
+//!   Family C — DFlash2 Drafter, Selector & Overlap Verdict (`groups/dflash2/`, 29,687 calls, 394 timed rows):
 //!     - L38/L39 `dyn_conv_v2` s0/s1 (L=2,3,4,8), L24 `kv_norm_rope` (all 16 served B values),
 //!       L65 `qkv_norm_rope` (Q=2,3,4,8), L66 `swiglu` (B=2,3,4,8),
 //!       L64 `attn_part` + L63 `attn_merge` (all 10 served (Q, splits) pairs incl. Q=2..4 & splits=44,45 window-mask)
 //!       + L371 `attn_sp` (splits=1 + f64 SDPA oracle),
 //!       L117 `edges_probs` (R=1,2,3,7 + TRUE_MASS=1), L172 `scatter_probs` (rows=1,2,3,7),
 //!       L174 `sampled_select` (EFF=1,2,3 + batch=2 per-row seeds + all filter flags),
-//!       `overlap_verdict` (all 11 served W=2..12 widths + stop/ok=0/window-drop branches) + 11 sentinel mutants
+//!       `overlap_verdict` (all 330 served (W,P,Q) tuples from `qwen4-served-dispatches.tsv`, 1,021 calls,
+//!       + stop/ok=0/len>P/cur_ctx_len=0/window-drop branches) + 12 sentinel mutants
 //!
 //!   Family D — Q2-G64 LM-Head & HINT8 Top-32 Rerank (`groups/nax_int8/`, full VOCAB=248320, 1,818 calls, 55 timed rows):
 //!     - L750 `hint8_to_q2_g64`,
@@ -50,12 +51,13 @@ const v1_hint8_decode_src = @embedFile("v1_hint8_decode_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 const v1_dflash2_zig = @embedFile("v1_dflash2_zig");
 const v1_draft_overlap_zig = @embedFile("v1_draft_overlap_zig");
+const served_dispatches_tsv = @embedFile("data/qwen4-served-dispatches.tsv");
 
 // Served plugin revision 14487ec6 digests (matches tests/data/qwen4-served-dispatches.tsv header)
 const PINNED_DFLASH2_SHA256 = "6fe27c1ab8af7634ec4c8b70482fa142bf90518e91cf01b32a8227e01d438265";
 const PINNED_DRAFT_OVERLAP_SHA256 = "02a2d4e5b1916add257debae567362bd7885c9bae395c4d202bdbad63acbda32";
 
-const EXPECTED_TIMED_ROWS: usize = 18 + 10 + 75 + 55; // 158 exact (row, shape) entries
+const EXPECTED_TIMED_ROWS: usize = 18 + 10 + 394 + 55; // 477 exact (row, shape) entries (77,175 served calls)
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
@@ -225,15 +227,18 @@ fn dispatchV1Custom(
     return (try cb.commitAndWait()).elapsedMs() * 1000.0;
 }
 
-fn runAbbaPair(
+const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
+
+fn runAbbaPairWithWarmup(
     v1_ctx: anytype,
     comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
     v2_ctx: anytype,
     comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-) !struct { v1_us: f64, v2_us: f64 } {
+    min_warmup_us: f64,
+) !AbbaTiming {
     var warm_us: f64 = 0.0;
     var warm_iters: usize = 0;
-    while (warm_iters < ABBA_WARMUP or warm_us < MIN_WARMUP_US) : (warm_iters += 1) {
+    while (warm_iters < ABBA_WARMUP or warm_us < min_warmup_us) : (warm_iters += 1) {
         warm_us += try runV1(v1_ctx, true);
         warm_us += try runV2(v2_ctx, true);
         if (warm_iters >= 4000) break;
@@ -249,6 +254,15 @@ fn runAbbaPair(
         for (0..ABBA_ITERS_PER_ROUND) |_| { v1_samples[n1] = try runV1(v1_ctx, true); n1 += 1; }
     }
     return .{ .v1_us = medianUs(v1_samples[0..n1]), .v2_us = medianUs(v2_samples[0..n2]) };
+}
+
+fn runAbbaPair(
+    v1_ctx: anytype,
+    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
+    v2_ctx: anytype,
+    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
+) !AbbaTiming {
+    return runAbbaPairWithWarmup(v1_ctx, runV1, v2_ctx, runV2, MIN_WARMUP_US);
 }
 
 fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
@@ -919,8 +933,8 @@ fn runOneGdnVerify(
                     .patch = .{
                         .name = "gdn_tree_parent_zero",
                         .site_class = .indexing,
-                        .needle = "const int p_idx = int((p_packed >> (uint(t) * 4u)) & 0xFu);",
-                        .replacement = "const int p_idx = 0;",
+                        .needle = "const int par = parents[t];",
+                        .replacement = "const int par = 0;",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     .unchanged_outputs = &.{ 1, 2, 3, 4 },
@@ -1037,22 +1051,85 @@ fn runOneGdnVerify(
 }
 
 fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
-    try runOneGdnVerify(allocator, ctx, 5, false, 70, "gdn_verify_lin_tl5", 1832, true, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 6, false, 88, "gdn_verify_lin_tl6", 962, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 7, false, 108, "gdn_verify_lin_tl7", 602, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 8, false, 98, "gdn_verify_lin_tl8", 752, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 3, true, 87, "gdn_verify_tree_tl3", 992, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 4, true, 85, "gdn_verify_tree_tl4", 1052, true, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 5, true, 94, "gdn_verify_tree_tl5", 812, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 6, true, 114, "gdn_verify_tree_tl6", 392, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 7, true, 135, "gdn_verify_tree_tl7", 212, false, do_timing, tracker);
-    try runOneGdnVerify(allocator, ctx, 8, true, 202, "gdn_verify_tree_tl8", 62, false, do_timing, tracker);
+    const GdnCase = struct { tl: u32, is_tree: bool, line: u32, name: []const u8, calls: u64, do_mutant: bool };
+    const cases = [_]GdnCase{
+        .{ .tl = 5, .is_tree = false, .line = 70, .name = "gdn_verify_lin_tl5", .calls = 1832, .do_mutant = true },
+        .{ .tl = 6, .is_tree = false, .line = 88, .name = "gdn_verify_lin_tl6", .calls = 962, .do_mutant = false },
+        .{ .tl = 7, .is_tree = false, .line = 108, .name = "gdn_verify_lin_tl7", .calls = 602, .do_mutant = false },
+        .{ .tl = 8, .is_tree = false, .line = 98, .name = "gdn_verify_lin_tl8", .calls = 752, .do_mutant = false },
+        .{ .tl = 3, .is_tree = true, .line = 87, .name = "gdn_verify_tree_tl3", .calls = 992, .do_mutant = false },
+        .{ .tl = 4, .is_tree = true, .line = 85, .name = "gdn_verify_tree_tl4", .calls = 1052, .do_mutant = true },
+        .{ .tl = 5, .is_tree = true, .line = 94, .name = "gdn_verify_tree_tl5", .calls = 812, .do_mutant = false },
+        .{ .tl = 6, .is_tree = true, .line = 114, .name = "gdn_verify_tree_tl6", .calls = 392, .do_mutant = false },
+        .{ .tl = 7, .is_tree = true, .line = 135, .name = "gdn_verify_tree_tl7", .calls = 212, .do_mutant = false },
+        .{ .tl = 8, .is_tree = true, .line = 202, .name = "gdn_verify_tree_tl8", .calls = 62, .do_mutant = false },
+    };
+    var first_err: ?anyerror = null;
+    for (cases) |cs| {
+        runOneGdnVerify(allocator, ctx, cs.tl, cs.is_tree, cs.line, cs.name, cs.calls, cs.do_mutant, do_timing, tracker) catch |err| {
+            std.debug.print("[PR15-B] ROW FAIL {s}: {s}\n", .{ cs.name, @errorName(err) });
+            if (first_err == null) first_err = err;
+        };
+    }
+    if (first_err) |err| return err;
     std.debug.print("[PR15-B] PASS: GDN linear TL=5..8 + tree TL=3..8 (10 rows) 0-ULP + live-state RO + 2 sentinel mutants\n", .{});
 }
 
 // =============================================================================
-// Family C: DFlash2 Drafter, Selector & Overlap Verdict (Served 14487ec6, 75 Timed Rows)
+// Family C: DFlash2 Drafter, Selector & Overlap Verdict (Served 14487ec6, 394 Timed Rows)
 // =============================================================================
+
+const OvServedCase = struct {
+    line: u32,
+    w: u32,
+    p: u32,
+    q: u32,
+    calls: u64,
+};
+
+fn parseOverlapServedCases(allocator: std.mem.Allocator) ![]OvServedCase {
+    var list: std.ArrayList(OvServedCase) = .empty;
+    errdefer list.deinit(allocator);
+    var total_calls: u64 = 0;
+    var lines = std.mem.splitScalar(u8, served_dispatches_tsv, '\n');
+    var line_no: u32 = 0;
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        _ = cols.next() orelse continue; // PIPELINE
+        const p01_s = cols.next() orelse continue;
+        const sh_s = cols.next() orelse continue;
+        const base_s = cols.next() orelse continue;
+        const tmpl_s = cols.next() orelse continue;
+        if (!std.mem.eql(u8, base_s, "msv_q4dflash2_overlap_verdict")) continue;
+        const p01 = try std.fmt.parseInt(u64, p01_s, 10);
+        const sh = try std.fmt.parseInt(u64, sh_s, 10);
+        var w: u32 = 0;
+        var p: u32 = 0;
+        var q: u32 = 0;
+        var kv_it = std.mem.splitScalar(u8, tmpl_s, ',');
+        while (kv_it.next()) |kv| {
+            if (std.mem.startsWith(u8, kv, "W=")) {
+                w = try std.fmt.parseInt(u32, kv[2..], 10);
+            } else if (std.mem.startsWith(u8, kv, "P=")) {
+                p = try std.fmt.parseInt(u32, kv[2..], 10);
+            } else if (std.mem.startsWith(u8, kv, "Q=")) {
+                q = try std.fmt.parseInt(u32, kv[2..], 10);
+            }
+        }
+        if (w == 0 or p == 0 or q == 0) return error.InvalidServedTable;
+        const calls = p01 + sh;
+        total_calls += calls;
+        try list.append(allocator, .{ .line = line_no, .w = w, .p = p, .q = q, .calls = calls });
+    }
+    if (list.items.len != 330 or total_calls != 1021) {
+        std.debug.print("[PR15-C] FAIL: overlap_verdict TSV rows={d} (want 330) calls={d} (want 1021)\n", .{ list.items.len, total_calls });
+        return error.InvalidServedTable;
+    }
+    return list.toOwnedSlice(allocator);
+}
 
 fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
     try verifyServedPluginDigests();
@@ -2269,30 +2346,22 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }
         }
 
-        // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, 1,021 served calls across W=2..12)
+        // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, ALL 330 served (W,P,Q) tuples from TSV, 1,021 calls)
         {
             const src = try extractZigMultilineAfter(allocator, v1_draft_overlap_zig, "const VERDICT_SOURCE:");
             defer allocator.free(src);
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.overlap_verdict_bundle);
 
-            // All 11 served W=2..12 widths with exact aggregate served counts (sum = 1,021)
-            // Exercises P=W, P<W, Q in {2,3,4,5,8}, stop token, out-of-range ok=0, and window drop!
-            const OvCase = struct { line: u32, w: u32, p: u32, q: u32, calls: u64, mode: u8, tag: []const u8 };
-            const ov_cases = [_]OvCase{
-                .{ .line = 195, .w = 3, .p = 3, .q = 8, .calls = 129, .mode = 0, .tag = "ov_verdict_w3" },
-                .{ .line = 200, .w = 4, .p = 4, .q = 8, .calls = 132, .mode = 0, .tag = "ov_verdict_w4" },
-                .{ .line = 204, .w = 5, .p = 4, .q = 8, .calls = 118, .mode = 1, .tag = "ov_verdict_w5_stop" },
-                .{ .line = 236, .w = 6, .p = 5, .q = 5, .calls = 85, .mode = 2, .tag = "ov_verdict_w6_lenp" },
-                .{ .line = 266, .w = 7, .p = 7, .q = 4, .calls = 77, .mode = 0, .tag = "ov_verdict_w7" },
-                .{ .line = 256, .w = 8, .p = 8, .q = 8, .calls = 86, .mode = 3, .tag = "ov_verdict_w8_badtok" },
-                .{ .line = 658, .w = 9, .p = 6, .q = 3, .calls = 81, .mode = 0, .tag = "ov_verdict_w9" },
-                .{ .line = 317, .w = 10, .p = 7, .q = 2, .calls = 91, .mode = 0, .tag = "ov_verdict_w10" },
-                .{ .line = 317, .w = 11, .p = 8, .q = 8, .calls = 100, .mode = 0, .tag = "ov_verdict_w11" },
-                .{ .line = 317, .w = 12, .p = 7, .q = 8, .calls = 112, .mode = 0, .tag = "ov_verdict_w12" },
-                .{ .line = 195, .w = 2, .p = 2, .q = 8, .calls = 10, .mode = 0, .tag = "ov_verdict_w2" },
-            };
+            const ov_cases = try parseOverlapServedCases(allocator);
+            defer allocator.free(ov_cases);
 
             for (ov_cases, 0..) |oc, oi| {
+                var tag_buf: [48]u8 = undefined;
+                const tag = std.fmt.bufPrint(&tag_buf, "ov_w{d}_p{d}_q{d}", .{ oc.w, oc.p, oc.q }) catch unreachable;
+                // Deterministic branch coverage across all 330 tuples:
+                // oi == 0 keeps mode 0 (full walk for mutant check); subsequent tuples cycle stop/len>P/ok=0/full
+                const mode: u8 = if (oi == 0) 0 else @intCast(oi % 4);
+
                 var want = try allocInput(ctx, &.{@intCast(oc.w)}, .int32);
                 defer want.deinit();
                 var tree = try allocInput(ctx, &.{@intCast(3 * oc.w)}, .int32);
@@ -2330,30 +2399,47 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 var vidx2 = try allocGuarded(ctx, &.{1}, .int32, true);
                 defer vidx2.deinit();
 
-                // Build deterministic branching tree where path 0 -> 1 -> 2 -> ... matches want[]
+                // Build deterministic chain tree where path 0 -> 1 -> 2 -> ... matches want[]
                 const ts = tree.slice(i32);
                 const ws = want.slice(i32);
                 for (0..oc.w) |i| {
                     ts[i] = @intCast(100 + i * 7); // token
                     ts[oc.w + i] = if (i == 0) -1 else @intCast(i - 1); // parent chain
-                    ts[2 * oc.w + i] = if (oc.mode == 1 and i == 2) 1 else 0; // stop flag
+                    ts[2 * oc.w + i] = if (mode == 1 and oc.w >= 3 and i == 2) 1 else 0; // stop flag
                     ws[i] = if (i + 1 < oc.w) @intCast(100 + (i + 1) * 7) else 777;
                 }
-                if (oc.mode == 3) ws[1] = 999999; // triggers ok=0 out-of-range vocab check
+                if (mode == 3) ws[1] = 999999; // triggers ok=0 out-of-range vocab check
+
+                const max_accept: u32 = if (mode == 2) oc.w else oc.p - 1; // mode 2 triggers len > P when P < W
+                const vocab: u32 = 248320;
+                const p0: i32 = 1000;
+                const head: u32 = 512;
+                const cap: u32 = 2048;
+                const kps: i32 = 48;
+                const window: u32 = 2048;
+                const mask_token: u32 = 248319;
+                const n_chains: u32 = oc.p;
+                // Cycle cur_ctx_len across 0 (v1 full-window default), window (drop>0), and 64 (drop==0)
+                const cur_ctx_len_raw: u32 = switch (oi % 3) {
+                    0 => 0,
+                    1 => window,
+                    else => 64,
+                };
+                const cur_ctx_len_eff: u32 = if (cur_ctx_len_raw == 0) window else cur_ctx_len_raw;
 
                 const ps = params.slice(i32);
-                ps[0] = if (oc.mode == 2) @intCast(oc.w) else @intCast(oc.p - 1); // max_accept (mode 2 triggers len > P)
-                ps[1] = 248320; // vocab
-                ps[2] = 1000; // p0
-                ps[3] = 512; // head
-                ps[4] = 2048; // cap
-                ps[5] = 1; // skip
-                ps[6] = 2047; // eff_ctx_len
-                ps[7] = 48; // kps
-                ps[8] = 2048; // window
-                ps[9] = 248319; // mask_token
-                ps[10] = @intCast(oc.p); // n_chains
-                ps[11] = if ((oi & 1) == 0) 2048 else 64; // full window (drop>0) vs short ctx (drop==0)
+                ps[0] = @intCast(max_accept);
+                ps[1] = @intCast(vocab);
+                ps[2] = p0;
+                ps[3] = @intCast(head);
+                ps[4] = @intCast(cap);
+                ps[5] = 1; // skip (unused by kernel)
+                ps[6] = 2047; // eff_ctx_len (unused by kernel)
+                ps[7] = kps;
+                ps[8] = @intCast(window);
+                ps[9] = @intCast(mask_token);
+                ps[10] = @intCast(n_chains);
+                ps[11] = @intCast(cur_ctx_len_eff);
 
                 const ins = [_]qs.Tensor{ want.t, tree.t, params.t };
                 const outs = [_]qs.Tensor{ path1.t, info1.t, pos1.t, meta1.t, ids1.t, aid1.t, vidx1.t };
@@ -2364,12 +2450,26 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }, &ins, &outs);
                 defer v1.deinit(allocator);
 
-                const spec: dflash2.OverlapVerdictSpec = .{ .w_len = oc.w, .p_len = oc.p, .q_len = oc.q };
+                const spec: dflash2.OverlapVerdictSpec = .{
+                    .w_len = oc.w,
+                    .p_len = oc.p,
+                    .q_len = oc.q,
+                    .max_accept = max_accept,
+                    .vocab = vocab,
+                    .p0 = p0,
+                    .head = head,
+                    .cap = cap,
+                    .kps = kps,
+                    .window = window,
+                    .mask_token = mask_token,
+                    .n_chains = n_chains,
+                    .cur_ctx_len = cur_ctx_len_raw,
+                };
                 _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, false);
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    try dflash2.encodeOverlapVerdictWithPso(&enc, pso_v2, spec, want.t, tree.t, params.t, path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t);
+                    try dflash2.encodeOverlapVerdictWithPso(&enc, pso_v2, spec, want.t, tree.t, path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -2382,10 +2482,10 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     .{ .name = "aid", .v1 = aid1.gt, .v2 = aid2.gt },
                     .{ .name = "vidx", .v1 = vidx1.gt, .v2 = vidx2.gt },
                 };
-                try harness.verifyAllOutputsExact(&pairs, oc.tag);
+                try harness.verifyAllOutputsExact(&pairs, tag);
 
                 if (oi == 0) {
-                    const MCtx = struct { spec: dflash2.OverlapVerdictSpec, ins: [3]qs.Tensor, outs: [7]qs.Tensor };
+                    const MCtx = struct { spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
                     try harness.runGpuMutantSuite(
                         MCtx,
                         allocator,
@@ -2404,12 +2504,12 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             },
                             .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
                         }},
-                        .{ .spec = spec, .ins = ins, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
+                        .{ .spec = spec, .ins = .{ want.t, tree.t }, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
                         struct {
                             fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
                                 var cb = try c.beginCommandBuffer(false);
                                 var enc = try cb.beginCompute();
-                                try dflash2.encodeOverlapVerdictWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.outs[0], m.outs[1], m.outs[2], m.outs[3], m.outs[4], m.outs[5], m.outs[6]);
+                                try dflash2.encodeOverlapVerdictWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.outs[0], m.outs[1], m.outs[2], m.outs[3], m.outs[4], m.outs[5], m.outs[6]);
                                 enc.end();
                                 _ = try cb.commitAndWait();
                             }
@@ -2419,25 +2519,27 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [3]qs.Tensor, outs: [7]qs.Tensor };
-                    const r = try runAbbaPair(
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
+                    const warm_target: f64 = if (oi == 0) MIN_WARMUP_US else 2_000.0;
+                    const r = try runAbbaPairWithWarmup(
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = .{ want.t, tree.t }, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
                         struct { fn f(c: V2C, t: bool) !f64 {
                             var cb = try c.ctx.beginCommandBuffer(t);
                             var enc = try cb.beginCompute();
-                            try dflash2.encodeOverlapVerdictWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.outs[0], c.outs[1], c.outs[2], c.outs[3], c.outs[4], c.outs[5], c.outs[6]);
+                            try dflash2.encodeOverlapVerdictWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.outs[0], c.outs[1], c.outs[2], c.outs[3], c.outs[4], c.outs[5], c.outs[6]);
                             enc.end();
                             return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                         } }.f,
+                        warm_target,
                     );
-                    recordGateRow(tracker, oc.line, oc.tag, dflash2.overlap_verdict_bundle.fn_name_z, oc.calls, r.v1_us, r.v2_us);
+                    recordGateRow(tracker, oc.line, tag, dflash2.overlap_verdict_bundle.fn_name_z, oc.calls, r.v1_us, r.v2_us);
                 }
             }
         }
     }
-    std.debug.print("[PR15-C] PASS: all 11 DFlash2 kernels (75 served shapes, 14487ec6) 0-ULP + f64 SDPA oracle + 11 sentinel mutants\n", .{});
+    std.debug.print("[PR15-C] PASS: all 12 DFlash2 kernels (394 served shapes incl. all 330 overlap_verdict (W,P,Q) tuples, 14487ec6) 0-ULP + f64 SDPA oracle + 12 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -3057,20 +3159,37 @@ fn runAll(do_timing: bool) !void {
     var tracker: harness.SpeedGateTracker = .{};
     const tr_opt: ?*harness.SpeedGateTracker = if (do_timing) &tracker else null;
 
-    try runFamilyA(allocator, &ctx, h4l_hdr, do_timing, tr_opt);
-    try runFamilyB(allocator, &ctx, do_timing, tr_opt);
-    try runFamilyC(allocator, &ctx, do_timing, tr_opt);
-    try runFamilyD(allocator, &ctx, do_timing, tr_opt);
+    // Run every family before failing so a single gate run always reports all four families' results.
+    var first_err: ?anyerror = null;
+    runFamilyA(allocator, &ctx, h4l_hdr, do_timing, tr_opt) catch |err| {
+        std.debug.print("[PR15-A] FAIL: {s}\n", .{@errorName(err)});
+        if (first_err == null) first_err = err;
+    };
+    runFamilyB(allocator, &ctx, do_timing, tr_opt) catch |err| {
+        std.debug.print("[PR15-B] FAIL: {s}\n", .{@errorName(err)});
+        if (first_err == null) first_err = err;
+    };
+    runFamilyC(allocator, &ctx, do_timing, tr_opt) catch |err| {
+        std.debug.print("[PR15-C] FAIL: {s}\n", .{@errorName(err)});
+        if (first_err == null) first_err = err;
+    };
+    runFamilyD(allocator, &ctx, do_timing, tr_opt) catch |err| {
+        std.debug.print("[PR15-D] FAIL: {s}\n", .{@errorName(err)});
+        if (first_err == null) first_err = err;
+    };
 
     if (do_timing) {
-        try tracker.finish(EXPECTED_TIMED_ROWS, "pr15_dflash2_verify");
+        tracker.finish(EXPECTED_TIMED_ROWS, "pr15_dflash2_verify") catch |err| {
+            if (first_err == null) first_err = err;
+        };
     }
+    if (first_err) |err| return err;
 }
 
-test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 20 sentinel GPU mutants across all 4 families" {
+test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 21 sentinel GPU mutants across all 4 families" {
     try runAll(false);
 }
 
-test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 158 served (row, shape) entries" {
+test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 477 served (row, shape) entries" {
     try runAll(true);
 }

@@ -39,7 +39,21 @@ pub const AttnMergeParams = extern struct { splits: u32, rows: u32 };
 pub const EdgesProbsParams = extern struct { k_sel: u32, true_mass: u32 };
 pub const ScatterProbsParams = extern struct { k_sel: u32, vocab_size: u32 };
 pub const SampledSelectParams = extern struct { eff: u32, k_sel: u32, top_k: u32, true_mass: u32 };
-pub const OverlapVerdictParams = extern struct { w_len: u32, p_len: u32, q_len: u32 };
+pub const OverlapVerdictParams = extern struct {
+    w_len: u32,
+    p_len: u32,
+    q_len: u32,
+    max_accept: i32,
+    vocab: i32,
+    p0: i32,
+    head: i32,
+    cap: i32,
+    kps: i32,
+    window: i32,
+    mask_token: i32,
+    n_chains: i32,
+    cur_ctx_len: i32,
+};
 
 pub const AttnSplitPlan = struct {
     kps: u32,
@@ -682,28 +696,54 @@ pub fn encodeSampledSelectWithPso(
 
 // ── 7. Overlap Greedy Verdict (`msv_q4dflash2_overlap_verdict`, 1,021 served calls) ──
 
-pub const OverlapVerdictSpec = struct { w_len: u32, p_len: u32, q_len: u32 };
-const OverlapVerdictArg = enum { want, tree, params, path, info, pos, meta, ids, aid, vidx };
+pub const OverlapVerdictSpec = struct {
+    w_len: u32,
+    p_len: u32,
+    q_len: u32,
+    max_accept: u32,
+    vocab: u32,
+    p0: i32,
+    head: u32,
+    cap: u32,
+    kps: i32,
+    window: u32,
+    mask_token: u32,
+    n_chains: u32,
+    /// Active context length before the round's rows land (`0` = full window, matching v1 `draft_overlap.zig:282`).
+    cur_ctx_len: u32 = 0,
+};
+const OverlapVerdictArg = enum { want, tree, path, info, pos, meta, ids, aid, vidx };
 const OVERLAP_VERDICT_CONTRACT = makeDummyContract(OverlapVerdictArg, gen.dflash2_overlap_verdict_i32_metal_fn, .init(.{
-    .want = roArg(.int32), .tree = roArg(.int32), .params = roArg(.int32),
+    .want = roArg(.int32), .tree = roArg(.int32),
     .path = woArg(.int32), .info = woArg(.int32), .pos = woArg(.int32),
     .meta = woArg(.int32), .ids = woArg(.int32), .aid = woArg(.int32), .vidx = woArg(.int32),
 }));
 
 pub fn validateOverlapVerdict(
     spec: OverlapVerdictSpec,
-    want: Tensor, tree: Tensor, params: Tensor,
+    want: Tensor, tree: Tensor,
     path: Tensor, info: Tensor, pos: Tensor, meta: Tensor, ids: Tensor, aid: Tensor, vidx: Tensor,
 ) Error!void {
     const max_r = graphs.SUPPORTED_OVERLAP_MAX_ROWS;
-    if (spec.w_len == 0 or spec.w_len > max_r or spec.p_len == 0 or spec.p_len > max_r or spec.q_len == 0 or spec.q_len > max_r)
+    const max_i32: u32 = @intCast(std.math.maxInt(i32));
+    // Mirrors every host refusal in served v1 `draft_overlap.zig:274`:
+    //   w_n == 0 || w_n > 32 || p_rows == 0 || p_rows > 32 || q_len == 0 || q_len > 32 ||
+    //   n_chains == 0 || n_chains > p_rows || cap == 0 || window == 0 || cur_ctx_len > window
+    if (spec.w_len == 0 or spec.w_len > max_r or
+        spec.p_len == 0 or spec.p_len > max_r or
+        spec.q_len == 0 or spec.q_len > max_r or
+        spec.n_chains == 0 or spec.n_chains > spec.p_len or
+        spec.cap == 0 or spec.cap > max_i32 or
+        spec.window == 0 or spec.window > max_i32 or
+        spec.cur_ctx_len > spec.window or
+        spec.max_accept > max_i32 or spec.vocab > max_i32 or
+        spec.head > max_i32 or spec.mask_token > max_i32)
         return error.InvalidShape;
     const w_b = @as(usize, spec.w_len) * 4;
     const p_b = @as(usize, spec.p_len) * 4;
     const q_b = @as(usize, spec.q_len) * 4;
     try checkBuf(want, .int32, w_b, 4);
     try checkBuf(tree, .int32, 3 * w_b, 4);
-    try checkBuf(params, .int32, 12 * 4, 4);
     try checkBuf(path, .int32, p_b, 4);
     try checkBuf(info, .int32, 4 * 4, 4);
     try checkBuf(pos, .int32, 4, 4);
@@ -711,7 +751,7 @@ pub fn validateOverlapVerdict(
     try checkBuf(ids, .int32, q_b, 4);
     try checkBuf(aid, .int32, 4, 4);
     try checkBuf(vidx, .int32, 4, 4);
-    const ins = [_]Tensor{ want, tree, params };
+    const ins = [_]Tensor{ want, tree };
     const outs = [_]struct { t: Tensor, bytes: usize }{
         .{ .t = path, .bytes = p_b },
         .{ .t = info, .bytes = 16 },
@@ -731,23 +771,37 @@ pub fn validateOverlapVerdict(
 
 pub fn encodeOverlapVerdictWithPso(
     enc: *qs.Encoder, pso: qs.Pipeline, spec: OverlapVerdictSpec,
-    want: Tensor, tree: Tensor, params: Tensor,
+    want: Tensor, tree: Tensor,
     path: Tensor, info: Tensor, pos: Tensor, meta: Tensor, ids: Tensor, aid: Tensor, vidx: Tensor,
 ) Error!void {
-    try validateOverlapVerdict(spec, want, tree, params, path, info, pos, meta, ids, aid, vidx);
+    try validateOverlapVerdict(spec, want, tree, path, info, pos, meta, ids, aid, vidx);
     try checkPso(pso, overlap_verdict_bundle, 32);
     const facts: op_contract.Facts(OverlapVerdictArg) = .init(.{
-        .want = want.facts(), .tree = tree.facts(), .params = params.facts(),
+        .want = want.facts(), .tree = tree.facts(),
         .path = path.facts(), .info = info.facts(), .pos = pos.facts(),
         .meta = meta.facts(), .ids = ids.facts(), .aid = aid.facts(), .vidx = vidx.facts(),
     });
     const v = try op_contract.validate(&OVERLAP_VERDICT_CONTRACT, .metal, &facts, {});
-    const p: OverlapVerdictParams = .{ .w_len = spec.w_len, .p_len = spec.p_len, .q_len = spec.q_len };
+    const cur_ctx_len_eff: u32 = if (spec.cur_ctx_len == 0) spec.window else spec.cur_ctx_len;
+    const p: OverlapVerdictParams = .{
+        .w_len = spec.w_len,
+        .p_len = spec.p_len,
+        .q_len = spec.q_len,
+        .max_accept = @intCast(spec.max_accept),
+        .vocab = @intCast(spec.vocab),
+        .p0 = spec.p0,
+        .head = @intCast(spec.head),
+        .cap = @intCast(spec.cap),
+        .kps = spec.kps,
+        .window = @intCast(spec.window),
+        .mask_token = @intCast(spec.mask_token),
+        .n_chains = @intCast(spec.n_chains),
+        .cur_ctx_len = @intCast(cur_ctx_len_eff),
+    };
     const root = graphs.graph_dflash2_overlap_verdict_i32.single;
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(want, comptime bufSlot(root, "want"));
     try enc.setTensorReadOnly(tree, comptime bufSlot(root, "tree"));
-    try enc.setTensorReadOnly(params, comptime bufSlot(root, "params"));
     try enc.setTensor(path, comptime bufSlot(root, "path"));
     try enc.setTensor(info, comptime bufSlot(root, "info"));
     try enc.setTensor(pos, comptime bufSlot(root, "pos"));
@@ -834,10 +888,9 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
         dummyTensor(29, 0, 17 * 7, .int32), dummyTensor(30, 0, 17 * 7 * 16, .float32), dummyTensor(31, 0, 17 * 7, .float32),
     ));
 
-    // Overlap verdict domain & aliasing checks
+    // Overlap verdict domain, v1 host refusals (draft_overlap.zig:274), and aliasing checks
     const ov_want = dummyTensor(40, 0, 8, .int32);
     const ov_tree = dummyTensor(41, 0, 24, .int32);
-    const ov_prm = dummyTensor(42, 0, 12, .int32);
     const ov_path = dummyTensor(43, 0, 8, .int32);
     const ov_info = dummyTensor(44, 0, 4, .int32);
     const ov_pos = dummyTensor(45, 0, 1, .int32);
@@ -845,9 +898,44 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     const ov_ids = dummyTensor(47, 0, 8, .int32);
     const ov_aid = dummyTensor(48, 0, 1, .int32);
     const ov_vidx = dummyTensor(49, 0, 1, .int32);
-    try validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx);
-    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(.{ .w_len = 0, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
-    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(.{ .w_len = 33, .p_len = 8, .q_len = 8 }, dummyTensor(40, 0, 33, .int32), dummyTensor(41, 0, 99, .int32), ov_prm, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
-    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_want, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
-    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(.{ .w_len = 8, .p_len = 8, .q_len = 8 }, ov_want, ov_tree, ov_prm, ov_path, ov_info, ov_aid, ov_meta, ov_ids, ov_aid, ov_vidx));
+    const ov_ok: OverlapVerdictSpec = .{
+        .w_len = 8, .p_len = 8, .q_len = 8,
+        .max_accept = 7, .vocab = 248320, .p0 = 1000,
+        .head = 512, .cap = 2048, .kps = 48, .window = 2048,
+        .mask_token = 248319, .n_chains = 8, .cur_ctx_len = 64,
+    };
+    try validateOverlapVerdict(ov_ok, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx);
+    // cur_ctx_len == 0 (full window) and cur_ctx_len == window are both valid
+    var ov_ctx0 = ov_ok;
+    ov_ctx0.cur_ctx_len = 0;
+    try validateOverlapVerdict(ov_ctx0, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx);
+    var ov_ctx_full = ov_ok;
+    ov_ctx_full.cur_ctx_len = ov_ok.window;
+    try validateOverlapVerdict(ov_ctx_full, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx);
+    // W/P/Q bounds
+    var ov_bad = ov_ok;
+    ov_bad.w_len = 0;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    ov_bad = ov_ok;
+    ov_bad.w_len = 33;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, dummyTensor(40, 0, 33, .int32), dummyTensor(41, 0, 99, .int32), ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    // v1 draft_overlap.zig:274 refusals: n_chains==0, n_chains>p_len, cap==0, window==0, cur_ctx_len>window
+    ov_bad = ov_ok;
+    ov_bad.n_chains = 0;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    ov_bad = ov_ok;
+    ov_bad.n_chains = ov_ok.p_len + 1;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    ov_bad = ov_ok;
+    ov_bad.cap = 0;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    ov_bad = ov_ok;
+    ov_bad.window = 0;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    ov_bad = ov_ok;
+    ov_bad.cur_ctx_len = ov_ok.window + 1;
+    try std.testing.expectError(error.InvalidShape, validateOverlapVerdict(ov_bad, ov_want, ov_tree, ov_path, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    // Aliasing checks
+    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(ov_ok, ov_want, ov_tree, ov_want, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
+    try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(ov_ok, ov_want, ov_tree, ov_path, ov_info, ov_aid, ov_meta, ov_ids, ov_aid, ov_vidx));
 }
