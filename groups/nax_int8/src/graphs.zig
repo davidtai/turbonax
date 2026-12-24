@@ -44,11 +44,14 @@ pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = 1024;
 /// Single-owner served small-M hybrid route pair capacity for `MoeGroupSmallMHybridCore` (`L164`, matches v1 `MOE_ROUTE_MAX_PAIRS`).
 pub const ROUTE_HYBRID_MAX_PAIRS: u32 = 8192;
 /// Single-owner served domain bounds for Inline 4-bit HINT4L-G16 Coop Stage-1 & Stage-2.
-/// Upper limits are pinned by M5 Ultra crossover measurement (3,402..8,192 rows).
+/// Upper limits are pinned by M5 Ultra 40-layer Qwen4 crossover measurements (>= 1% margin
+/// against both served v4_3 and server unpack):
+///   - Stage 1 (`dual-wb`): +4.6-4.7% (+3.78 ms/40L) at 4,608; 5,120 is +0.5-0.6% (< 1%) -> 4,608.
+///   - Stage 2 (`bm64`):    +2.7% (+1.40 ms/40L) at 7,168; 7,680 is +0.4% (< 1%) -> 7,168.
 pub const STAGE1_HINT4L_MIN_M: u32 = 512;
-pub const STAGE1_HINT4L_MAX_M: u32 = 8192;
+pub const STAGE1_HINT4L_MAX_M: u32 = 4608;
 pub const STAGE2_HINT4L_MIN_M: u32 = 512;
-pub const STAGE2_HINT4L_MAX_M: u32 = 8192;
+pub const STAGE2_HINT4L_MAX_M: u32 = 7168;
 /// Single-owner served hot-expert threshold for `MoeGroupSmallMHybridCore` (`L164`, `T_HOT = 4`).
 pub const ROUTE_HYBRID_T_HOT: u32 = 4;
 /// Single-owner threadgroup shared-memory budget for `MoeGroupSmallMHybridCore` (`HINT4_MOE_MODE == 23`).
@@ -139,10 +142,10 @@ comptime {
         @compileError("ROUTE_SMALL_M_MAX_PAIRS must be in 1..4096");
     if (ROUTE_HYBRID_MAX_PAIRS == 0 or ROUTE_HYBRID_MAX_PAIRS > 8192)
         @compileError("ROUTE_HYBRID_MAX_PAIRS must be in 1..8192");
-    if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 8192)
-        @compileError("STAGE1_HINT4L_MIN_M..STAGE1_HINT4L_MAX_M must be a valid subrange of 1..8192");
-    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 8192)
-        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..8192");
+    if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 4608)
+        @compileError("STAGE1_HINT4L_MIN_M..STAGE1_HINT4L_MAX_M must be a valid subrange of 1..4608");
+    if (STAGE2_HINT4L_MIN_M == 0 or STAGE2_HINT4L_MIN_M > STAGE2_HINT4L_MAX_M or STAGE2_HINT4L_MAX_M > 7168)
+        @compileError("STAGE2_HINT4L_MIN_M..STAGE2_HINT4L_MAX_M must be a valid subrange of 1..7168");
     if (ROUTE_HYBRID_T_HOT == 0 or ROUTE_HYBRID_T_HOT > 64)
         @compileError("ROUTE_HYBRID_T_HOT must be in 1..64");
     if (ROUTE_HYBRID_SMEM_BYTES != 16384)

@@ -1466,6 +1466,8 @@ test "host: Coop Stage-2 DET5 contracts accept min/max bounds for BM32 & BM64 an
 
 test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refuses one-past, alignment, dtype, aliasing" {
     const dom = STAGE1_HINT4L_DOMAIN;
+    try std.testing.expectEqual(@as(u32, 512), dom.min_m);
+    try std.testing.expectEqual(@as(u32, 4608), dom.max_m);
     try std.testing.expectEqual(graphs.STAGE1_HINT4L_MIN_M, dom.min_m);
     try std.testing.expectEqual(graphs.STAGE1_HINT4L_MAX_M, dom.max_m);
     for ([_]struct { m: u32, e: u32, tiles: u32 }{
@@ -1588,6 +1590,8 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
 test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for BM32 & BM64 and refuses one-past, alignment, dtype, aliasing" {
     for ([_]Stage2BmVariant{ .bm32, .bm64 }) |variant| {
         const dom = if (variant == .bm32) STAGE2_HINT4L_BM32_DOMAIN else STAGE2_HINT4L_BM64_DOMAIN;
+        try std.testing.expectEqual(@as(u32, 512), dom.min_m);
+        try std.testing.expectEqual(@as(u32, 7168), dom.max_m);
         try std.testing.expectEqual(graphs.STAGE2_HINT4L_MIN_M, dom.min_m);
         try std.testing.expectEqual(graphs.STAGE2_HINT4L_MAX_M, dom.max_m);
         for ([_]struct { m: u32, e: u32, tiles: u32 }{

@@ -907,6 +907,8 @@ const CrossoverRow = struct {
     m_rows: usize,
     n_layers: usize,
     avg_tiles: f64,
+    s1_in_domain: bool,
+    s2_in_domain: bool,
     s1_v4_3_ms: f64,
     s1_qsrv_ms: f64,
     s1_inline_ms: f64,
@@ -1032,7 +1034,10 @@ fn runCrossoverForM(
         }
     }.run;
 
-    // Load layer 0 & pre-verify 0-ULP parity on the exact benchmark tensors before timing.
+    // Load layer 0 & pre-verify 0-ULP parity on the exact benchmark tensors before timing
+    // (or verify fail-closed refusal when M exceeds a stage's pinned domain).
+    const s1_in_domain = (m_rows >= coop.STAGE1_HINT4L_DOMAIN.min_m and m_rows <= coop.STAGE1_HINT4L_DOMAIN.max_m);
+    const s2_in_domain = (m_rows >= coop.STAGE2_HINT4L_BM64_DOMAIN.min_m and m_rows <= coop.STAGE2_HINT4L_BM64_DOMAIN.max_m);
     _ = try loadLayer(alloc, 0, use_captured, layer_indices.items, captured, m_rows, total_pairs, inds.hostSlice(u32).?, scores.hostSlice(u16).?, tiles.hostSlice(u32).?, tcount.hostSlice(u32).?, rmap.hostSlice(u32).?, order.hostSlice(u32).?);
     @memset(y_a.hostSlice(i32).?, 0);
     @memset(y_b.hostSlice(i32).?, 0);
@@ -1040,33 +1045,49 @@ fn runCrossoverForM(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try v1_unp_w13.encode(ctx, &enc, w13_pack, ms13, w13_i8);
-        try v1_unp_w2.encode(ctx, &enc, w2_pack, ms2, w2_i8);
+        if (s1_in_domain) try v1_unp_w13.encode(ctx, &enc, w13_pack, ms13, w13_i8);
+        if (s2_in_domain) try v1_unp_w2.encode(ctx, &enc, w2_pack, ms2, w2_i8);
         enc.memoryBarrierBuffers();
-        _ = try coop.encodeMoeCoopStage1DirectB256WithPso(&enc, pso_s1_i8, .{
-            .xq = xq, .w_gu = w13_i8, .xs = xs, .ws_gu = ws13,
-            .tiles = tiles, .tcount = tcount, .rmap = rmap, .act_sw = act_sw_a,
-        });
-        _ = try coop.encodeMoeCoopStage1Hint4lB256WithPso(&enc, pso_s1_h4, .{
-            .xq = xq, .w_gu_pack = w13_pack, .ms_gu = ms13, .xs = xs, .ws_gu = ws13,
-            .tiles = tiles, .tcount = tcount, .rmap = rmap, .act_sw = act_sw_b,
-        });
-        _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, pso_s2_i8, .{
-            .act_q = act_q, .w_dn = w2_i8, .act_s = act_s, .ws_dn = ws2,
-            .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
-            .y = y_a, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
-            .variant = .bm64,
-        });
-        _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, pso_s2_h4, .{
-            .act_q = act_q, .w_dn_pack = w2_pack, .ms_dn = ms2, .act_s = act_s, .ws_dn = ws2,
-            .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
-            .y = y_b, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
-            .variant = .bm64,
-        });
+        if (s1_in_domain) {
+            _ = try coop.encodeMoeCoopStage1DirectB256WithPso(&enc, pso_s1_i8, .{
+                .xq = xq, .w_gu = w13_i8, .xs = xs, .ws_gu = ws13,
+                .tiles = tiles, .tcount = tcount, .rmap = rmap, .act_sw = act_sw_a,
+            });
+            _ = try coop.encodeMoeCoopStage1Hint4lB256WithPso(&enc, pso_s1_h4, .{
+                .xq = xq, .w_gu_pack = w13_pack, .ms_gu = ms13, .xs = xs, .ws_gu = ws13,
+                .tiles = tiles, .tcount = tcount, .rmap = rmap, .act_sw = act_sw_b,
+            });
+        } else {
+            try std.testing.expectError(error.InvalidShape, coop.encodeMoeCoopStage1Hint4lB256WithPso(&enc, pso_s1_h4, .{
+                .xq = xq, .w_gu_pack = w13_pack, .ms_gu = ms13, .xs = xs, .ws_gu = ws13,
+                .tiles = tiles, .tcount = tcount, .rmap = rmap, .act_sw = act_sw_b,
+            }));
+        }
+        if (s2_in_domain) {
+            _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, pso_s2_i8, .{
+                .act_q = act_q, .w_dn = w2_i8, .act_s = act_s, .ws_dn = ws2,
+                .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
+                .y = y_a, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
+                .variant = .bm64,
+            });
+            _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, pso_s2_h4, .{
+                .act_q = act_q, .w_dn_pack = w2_pack, .ms_dn = ms2, .act_s = act_s, .ws_dn = ws2,
+                .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
+                .y = y_b, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
+                .variant = .bm64,
+            });
+        } else {
+            try std.testing.expectError(error.InvalidShape, coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, pso_s2_h4, .{
+                .act_q = act_q, .w_dn_pack = w2_pack, .ms_dn = ms2, .act_s = act_s, .ws_dn = ws2,
+                .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
+                .y = y_b, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
+                .variant = .bm64,
+            }));
+        }
         enc.end();
         _ = try cb.commitAndWait();
-        try std.testing.expectEqualSlices(u16, act_sw_a.hostSlice(u16).?, act_sw_b.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(i32, y_a.hostSlice(i32).?, y_b.hostSlice(i32).?);
+        if (s1_in_domain) try std.testing.expectEqualSlices(u16, act_sw_a.hostSlice(u16).?, act_sw_b.hostSlice(u16).?);
+        if (s2_in_domain) try std.testing.expectEqualSlices(i32, y_a.hostSlice(i32).?, y_b.hostSlice(i32).?);
     }
 
     const Arm = enum(usize) {
@@ -1168,13 +1189,16 @@ fn runCrossoverForM(
         .act_sw = act_sw_a, .y = y_a, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
     };
 
-    // Warmup >= 60ms across all 6 arms
+    const armActive = [N_ARMS]bool{ s1_in_domain, s1_in_domain, s1_in_domain, s2_in_domain, s2_in_domain, s2_in_domain };
+
+    // Warmup >= 60ms across active arms
     var warm_ms: f64 = 0.0;
     var wi: usize = 0;
     while (wi < 2 or warm_ms < 60.0) : (wi += 1) {
         inline for (0..N_ARMS) |a| {
-            warm_ms += try runner.run(@enumFromInt(a));
+            if (armActive[a]) warm_ms += try runner.run(@enumFromInt(a));
         }
+        if (!s1_in_domain and !s2_in_domain) break;
     }
 
     const reps_per_layer: usize = if (use_captured) 1 else 6;
@@ -1185,21 +1209,21 @@ fn runCrossoverForM(
         const tc = try loadLayer(alloc, li, use_captured, layer_indices.items, captured, m_rows, total_pairs, inds.hostSlice(u32).?, scores.hostSlice(u16).?, tiles.hostSlice(u32).?, tcount.hostSlice(u32).?, rmap.hostSlice(u32).?, order.hostSlice(u32).?);
         tile_sum += @floatFromInt(tc);
 
-        // Paired symmetric forward + reverse pass across all 6 arms (A/B/C/C/B/A)
+        // Paired symmetric forward + reverse pass across active arms (A/B/C/C/B/A)
         var layer_samples: [N_ARMS][12]f64 = undefined;
         for (0..reps_per_layer) |r| {
             inline for (0..N_ARMS) |a| {
-                layer_samples[a][r * 2 + 0] = try runner.run(@enumFromInt(a));
+                if (armActive[a]) layer_samples[a][r * 2 + 0] = try runner.run(@enumFromInt(a));
             }
             var rev: usize = N_ARMS;
             while (rev > 0) {
                 rev -= 1;
-                layer_samples[rev][r * 2 + 1] = try runner.run(@enumFromInt(rev));
+                if (armActive[rev]) layer_samples[rev][r * 2 + 1] = try runner.run(@enumFromInt(rev));
             }
         }
         const n_s = reps_per_layer * 2;
         inline for (0..N_ARMS) |a| {
-            sum_ms[a] += harness.medianUs(layer_samples[a][0..n_s]);
+            if (armActive[a]) sum_ms[a] += harness.medianUs(layer_samples[a][0..n_s]);
         }
     }
 
@@ -1208,6 +1232,8 @@ fn runCrossoverForM(
         .m_rows = m_rows,
         .n_layers = n_layers,
         .avg_tiles = tile_sum * inv_l,
+        .s1_in_domain = s1_in_domain,
+        .s2_in_domain = s2_in_domain,
         .s1_v4_3_ms = sum_ms[0] * inv_l,
         .s1_qsrv_ms = sum_ms[1] * inv_l,
         .s1_inline_ms = sum_ms[2] * inv_l,
@@ -1266,7 +1292,7 @@ test "gpu-moe-inline-crossover-gate: M5 Ultra crossover sweep for S1 (dual-wb) &
         std.debug.print("[crossover-GATE] QWEN4_ROUTING_FILE not set -> using synthetic qwen4_skewed\n", .{});
     }
 
-    const sweep_ms = [_]usize{ 3402, 4096, 4608, 5120, 5632, 6144, 7168, 7680, 8192 };
+    const sweep_ms = [_]usize{ 3402, 4096, 4608, 5120, 5632, 6144, 7168 };
     var rows: [sweep_ms.len]CrossoverRow = undefined;
     for (sweep_ms, 0..) |m, idx| {
         rows[idx] = try runCrossoverForM(alloc, &ctx, w13_math, w2_math, pso_qsrv, m, captured);
@@ -1276,6 +1302,10 @@ test "gpu-moe-inline-crossover-gate: M5 Ultra crossover sweep for S1 (dual-wb) &
     var s1_max_win_v4_3: usize = 0;
     var s1_max_win_qsrv: usize = 0;
     for (rows) |r| {
+        if (!r.s1_in_domain) {
+            std.debug.print("[CROSSOVER-S1] M={d:4} REFUSED (above STAGE1_HINT4L_MAX_M={d})\n", .{ r.m_rows, coop.STAGE1_HINT4L_DOMAIN.max_m });
+            continue;
+        }
         const d_v4 = (r.s1_v4_3_ms - r.s1_inline_ms) * N_LAYERS_MODEL;
         const d_qs = (r.s1_qsrv_ms - r.s1_inline_ms) * N_LAYERS_MODEL;
         const sv: []const u8 = if (d_v4 >= 0.0) "+" else "";
@@ -1292,6 +1322,10 @@ test "gpu-moe-inline-crossover-gate: M5 Ultra crossover sweep for S1 (dual-wb) &
     var s2_max_win_v4_3: usize = 0;
     var s2_max_win_qsrv: usize = 0;
     for (rows) |r| {
+        if (!r.s2_in_domain) {
+            std.debug.print("[CROSSOVER-S2] M={d:4} REFUSED (above STAGE2_HINT4L_MAX_M={d})\n", .{ r.m_rows, coop.STAGE2_HINT4L_BM64_DOMAIN.max_m });
+            continue;
+        }
         const d_v4 = (r.s2_v4_3_ms - r.s2_inline_ms) * N_LAYERS_MODEL;
         const d_qs = (r.s2_qsrv_ms - r.s2_inline_ms) * N_LAYERS_MODEL;
         const sv: []const u8 = if (d_v4 >= 0.0) "+" else "";
