@@ -1416,6 +1416,31 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 7 embed_gather + 5 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
 }
 
+/// oQ4e affine linears (Qwen4-35B-A3B-oQ4e pack safetensors headers): `(N, K)` and the number of
+/// tensors of that shape in one forward pass of the main model. Each tensor is one dispatch per
+/// forward, so that count is the row weight. Routed experts (`switch_mlp`) are not affine linears.
+const OQ4E_LINEARS = [_]struct { name: []const u8, fmt: AffineFormat, n: u32, k: u32, per_forward: f64 }{
+    .{ .name = "qkv_q_ple_key", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 8192, .k = 2048, .per_forward = 41 },
+    .{ .name = "in_proj_z", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 4096, .k = 2048, .per_forward = 30 },
+    .{ .name = "out_o_proj", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 2048, .k = 4096, .per_forward = 40 },
+    .{ .name = "ple_value", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 2048, .k = 2048, .per_forward = 1 },
+    .{ .name = "index_qk", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 640, .k = 2048, .per_forward = 10 },
+    .{ .name = "k_v_proj", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 512, .k = 2048, .per_forward = 20 },
+    .{ .name = "hc_mix_down", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 256, .k = 8192, .per_forward = 81 },
+    .{ .name = "hc_mix_up", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 8192, .k = 256, .per_forward = 81 },
+    .{ .name = "in_proj_a_b", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 32, .k = 2048, .per_forward = 60 },
+    .{ .name = "hc_block_inject", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 4, .k = 8192, .per_forward = 80 },
+    .{ .name = "shared_expert_gate", .fmt = .{ .bits = 8, .group_size = 64 }, .n = 1, .k = 2048, .per_forward = 40 },
+    .{ .name = "shared_gate_up", .fmt = .{ .bits = 8, .group_size = 128 }, .n = 512, .k = 2048, .per_forward = 80 },
+    .{ .name = "shared_down", .fmt = .{ .bits = 8, .group_size = 128 }, .n = 2048, .k = 512, .per_forward = 40 },
+};
+/// Row counts: decode (1), verify widths (4, 8, 16) and one prefill chunk (512).
+const OQ4E_GATE_M = [_]u32{ 1, 4, 8, 16, 512 };
+/// lm_head (Q6-G64, 248320 x 2048) runs once per forward on 1 to 8 rows.
+const OQ4E_LM_HEAD_M = [_]u32{ 1, 4, 8 };
+/// embed_tokens (Q8-G64, 248320 x 2048) gathers once per forward.
+const OQ4E_EMBED_M = [_]u32{ 1, 8, 512 };
+
 test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
@@ -1426,43 +1451,55 @@ test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
     }
 
-    const q8_g64: AffineFormat = .{ .bits = 8, .group_size = 64 };
-    const q8_g128: AffineFormat = .{ .bits = 8, .group_size = 128 };
-    const q6_g64: AffineFormat = .{ .bits = 6, .group_size = 64 };
-
-    const gate_rows = [_]GateMatmulRow{
-        // Q8-G64 prefill (staged, splitk, unaligned N)
-        .{ .row_line = 1, .name = "q8_g64_prefill_512x4096x2048", .fmt = q8_g64, .m = 512, .n = 4096, .k = 2048, .calls = 40 },
-        .{ .row_line = 2, .name = "q8_g64_prefill_512x8192x2048", .fmt = q8_g64, .m = 512, .n = 8192, .k = 2048, .calls = 30 },
-        .{ .row_line = 3, .name = "q8_g64_prefill_64x512x2048_sk", .fmt = q8_g64, .m = 64, .n = 512, .k = 2048, .calls = 40 },
-        .{ .row_line = 4, .name = "q8_g64_prefill_512x32x2048_tgp", .fmt = q8_g64, .m = 512, .n = 32, .k = 2048, .calls = 30 },
-        // Q8-G64 decode & verify (M=1..16)
-        .{ .row_line = 5, .name = "q8_g64_dec_m1_4096x2048", .fmt = q8_g64, .m = 1, .n = 4096, .k = 2048, .calls = 120 },
-        .{ .row_line = 6, .name = "q8_g64_ver_m4_4096x2048", .fmt = q8_g64, .m = 4, .n = 4096, .k = 2048, .calls = 80 },
-        .{ .row_line = 7, .name = "q8_g64_ver_m8_4096x2048", .fmt = q8_g64, .m = 8, .n = 4096, .k = 2048, .calls = 120 },
-        .{ .row_line = 8, .name = "q8_g64_ver_m16_4096x2048", .fmt = q8_g64, .m = 16, .n = 4096, .k = 2048, .calls = 40 },
-        // Q8-G128 shared expert (prefill + decode/verify)
-        .{ .row_line = 9, .name = "q8_g128_prefill_512x512x2048", .fmt = q8_g128, .m = 512, .n = 512, .k = 2048, .calls = 80 },
-        .{ .row_line = 10, .name = "q8_g128_prefill_512x2048x512", .fmt = q8_g128, .m = 512, .n = 2048, .k = 512, .calls = 40 },
-        .{ .row_line = 11, .name = "q8_g128_dec_m1_512x2048", .fmt = q8_g128, .m = 1, .n = 512, .k = 2048, .calls = 80 },
-        .{ .row_line = 12, .name = "q8_g128_ver_m4_512x2048", .fmt = q8_g128, .m = 4, .n = 512, .k = 2048, .calls = 80 },
-        .{ .row_line = 13, .name = "q8_g128_ver_m8_512x2048", .fmt = q8_g128, .m = 8, .n = 512, .k = 2048, .calls = 80 },
-        .{ .row_line = 14, .name = "q8_g128_ver_m7_2048x512", .fmt = q8_g128, .m = 7, .n = 2048, .k = 512, .calls = 40 },
-        // Q6-G64 lm_head (M=1, 4, 8, N=248320, K=2048)
-        .{ .row_line = 15, .name = "q6_g64_lmhead_m1_248320x2048", .fmt = q6_g64, .m = 1, .n = 248320, .k = 2048, .calls = 60 },
-        .{ .row_line = 16, .name = "q6_g64_lmhead_m4_248320x2048", .fmt = q6_g64, .m = 4, .n = 248320, .k = 2048, .calls = 30 },
-        .{ .row_line = 17, .name = "q6_g64_lmhead_m8_248320x2048", .fmt = q6_g64, .m = 8, .n = 248320, .k = 2048, .calls = 60 },
-    };
-
     var tracker: harness.SpeedGateTracker = .{};
-    for (gate_rows, 0..) |row, idx| {
-        try runGateMatmulRow(allocator, &ctx, row, &tracker, 0xA000 + @as(u64, idx) * 29);
+    var parity_failures: usize = 0;
+    var row_line: u32 = 0;
+    var name_buf: [96]u8 = undefined;
+
+    for (OQ4E_LINEARS) |lin| {
+        for (OQ4E_GATE_M) |m| {
+            row_line += 1;
+            const name = try std.fmt.bufPrint(&name_buf, "q{d}_g{d}_{s}_m{d}_{d}x{d}", .{ lin.fmt.bits, lin.fmt.group_size, lin.name, m, lin.n, lin.k });
+            runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = lin.fmt, .m = m, .n = lin.n, .k = lin.k, .calls = lin.per_forward }, &tracker, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
+                error.ParityMismatch => {
+                    std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                    parity_failures += 1;
+                },
+                else => return err,
+            };
+        }
+    }
+    const q6_g64: AffineFormat = .{ .bits = 6, .group_size = 64 };
+    for (OQ4E_LM_HEAD_M) |m| {
+        row_line += 1;
+        const name = try std.fmt.bufPrint(&name_buf, "q6_g64_lm_head_m{d}_248320x2048", .{m});
+        runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = q6_g64, .m = m, .n = 248320, .k = 2048, .calls = 1 }, &tracker, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
+            error.ParityMismatch => {
+                std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                parity_failures += 1;
+            },
+            else => return err,
+        };
     }
 
-    // Q8-G64 row-selective embed_gather vs stock MLX affine_dequantize of M rows
-    try runGateEmbedRow(allocator, &ctx, 18, "q8_g64_embed_m1_248320x2048", q8_g64, 248320, 1, 2048, 60, &tracker, 0xB001);
-    try runGateEmbedRow(allocator, &ctx, 19, "q8_g64_embed_m8_248320x2048", q8_g64, 248320, 8, 2048, 60, &tracker, 0xB002);
-    try runGateEmbedRow(allocator, &ctx, 20, "q8_g64_embed_m512_248320x2048", q8_g64, 248320, 512, 2048, 10, &tracker, 0xB003);
+    // Row-selective embed_gather against stock MLX affine_dequantize of the same M rows, already
+    // gathered (stock's separate row gather is not timed, which favors the reference arm).
+    const q8_g64: AffineFormat = .{ .bits = 8, .group_size = 64 };
+    for (OQ4E_EMBED_M) |m| {
+        row_line += 1;
+        const name = try std.fmt.bufPrint(&name_buf, "q8_g64_embed_m{d}_248320x2048", .{m});
+        runGateEmbedRow(allocator, &ctx, row_line, name, q8_g64, 248320, m, 2048, 1, &tracker, 0xB000 + @as(u64, m)) catch |err| switch (err) {
+            error.ParityMismatch => {
+                std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                parity_failures += 1;
+            },
+            else => return err,
+        };
+    }
 
-    try tracker.finish(gate_rows.len + 3, "nax_bf16_oq4e_affine_vs_mlx");
+    const expected_rows = OQ4E_LINEARS.len * OQ4E_GATE_M.len + OQ4E_LM_HEAD_M.len + OQ4E_EMBED_M.len;
+    std.debug.print("[GATE-PARITY-SUMMARY] rows={d} parity_failures={d}\n", .{ row_line, parity_failures });
+    const speed_result = tracker.finish(expected_rows - parity_failures, "nax_bf16_oq4e_affine_vs_mlx");
+    if (parity_failures != 0) return error.ParityMismatch;
+    try speed_result;
 }
