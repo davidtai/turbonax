@@ -38,6 +38,20 @@ pub const DECODE_NS_65: u32 = 65;
 pub const PREFILL_TOPK_CAP: u32 = 512;
 pub const PREFILL_CAP_R: u32 = 514;
 
+/// Single-owner domain bounds for `qsa_commit_pool_tail_bf16`.
+pub const COMMIT_POOL_TAIL_DOMAIN = struct {
+    pub const ratio: u32 = RATIO_SERVED;
+    pub const idx_dim: u32 = IDX_DIM;
+    pub const rope_dims: u32 = 64;
+    pub const tg_threads: u32 = 32;
+    pub const smem_bytes: u32 = 0;
+    pub const min_n_rows: u32 = 1;
+    pub const max_n_rows: u32 = 262_144;
+    pub const max_pool_cap: u32 = 262_144;
+    /// Exact integer range of IEEE-754 binary32 (`2^24`), guaranteeing exact `pos = pos_base + (nb_cached + b) * 4`.
+    pub const max_rope_pos: u32 = 1 << 24;
+};
+
 // Single-owner `mlxserve_qk_norm_rope_256` geometry constants (L123 S=1, L243 S=8, L242 S=32).
 pub const QK256_HQ: u32 = 16;
 pub const QK256_HK: u32 = 2;
@@ -201,6 +215,14 @@ fn bufWo(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
     return .{
         .name = name,
         .spec = .{ .buffer_wo = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } },
+        .required = true,
+    };
+}
+
+fn bufRw(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .{ .buffer_rw = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } },
         .required = true,
     };
 }
@@ -2181,6 +2203,131 @@ pub const graph_qsa_tree_dec_solo_multiq_w5_bf16 = makeTreeSoloGraph("qsa_tree_d
 pub const graph_qsa_tree_dec_solo_multiq_w6_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w6_bf16", &node_qsa_tree_solo_w6_loader, 6);
 pub const graph_qsa_tree_dec_solo_multiq_w8_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w8_bf16", &node_qsa_tree_solo_w8_loader, 8);
 
+// ── 16. Fused QSA Commit Pool+Tail (`qsa_commit_pool_tail_bf16`) ─────────────
+
+pub const node_qsa_commit_rms_norm_rope64: tree.KernelNode = tree.KernelNode.init(
+    "qsa_commit_rms_norm_rope64",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("idx_k_norm", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaCommitRmsNormRope64Hook",
+        .cpp_header = "qsa/qsa_commit_pool_tail_core.qkh.hpp",
+    },
+    makeRef("qsa_commit_rms_norm_rope64"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_commit_pool_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_commit_pool_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRo("k_raw", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaCommitPoolLoader",
+        .cpp_header = "qsa/qsa_commit_pool_tail_core.qkh.hpp",
+    },
+    makeRef("qsa_commit_pool_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_qsa_commit_rms_norm_rope64,
+);
+
+pub const node_qsa_commit_pool_tail_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_commit_pool_tail_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_QSA,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufWo("k_pool", VT_BF16),
+            bufRw("raw_tail", VT_BF16),
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaCommitPoolTailStore",
+        .cpp_header = "qsa/qsa_commit_pool_tail_core.qkh.hpp",
+    },
+    makeRef("qsa_commit_pool_tail_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qsa_commit_pool_tail_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_commit_pool_tail_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_QSA,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "n_rows", .spec = .scalar_u32, .required = true },
+                    .{ .name = "t_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_cached", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_new", .spec = .scalar_u32, .required = true },
+                    .{ .name = "n_new_clamped", .spec = .scalar_u32, .required = true },
+                    .{ .name = "rem", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pos_base", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                    .{ .name = "log2_base", .spec = .scalar_f32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaCommitPoolTailCore",
+                .cpp_header = "qsa/qsa_commit_pool_tail_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            COMMIT_POOL_TAIL_DOMAIN.smem_bytes,
+            makeRef("qsa_commit_pool_tail_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_commit_pool_loader, .store = &node_qsa_commit_pool_tail_store },
+            MAP_SLOTS_QSA,
+        ),
+    },
+};
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16 },
     .{ .graph = graph_qsa_kvstats_part_bf16 },
@@ -2212,6 +2359,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w5_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w6_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w8_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
+    .{ .graph = graph_qsa_commit_pool_tail_bf16 },
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
@@ -2400,6 +2548,18 @@ pub const TreeDecSoloMultiqParams = extern struct {
     n_splits: u32,
 };
 
+pub const CommitPoolTailParams = extern struct {
+    n_rows: u32,
+    t_len: u32,
+    nb_cached: u32,
+    n_new: u32,
+    n_new_clamped: u32,
+    rem: u32,
+    pos_base: u32,
+    eps: f32,
+    log2_base: f32,
+};
+
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_prep_idx_q_bf16, .sz = @sizeOf(PrepIdxQParams) },
@@ -2432,6 +2592,7 @@ comptime {
         .{ .g = graph_qsa_tree_dec_solo_multiq_w5_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w6_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w8_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = graph_qsa_commit_pool_tail_bf16, .sz = @sizeOf(CommitPoolTailParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

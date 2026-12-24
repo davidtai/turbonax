@@ -12,6 +12,7 @@ pub const qk_norm_rope_256 = @import("qk_norm_rope_256.zig");
 pub const verify_attn_epi = @import("verify_attn_epi.zig");
 pub const verify_score_decode = @import("verify_score_decode.zig");
 pub const verify_tree_sdpa = @import("verify_tree_sdpa.zig");
+pub const commit_pool_tail = @import("commit_pool_tail.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -74,6 +75,12 @@ pub const encodeSmallSMerge = verify_tree_sdpa.encodeSmallSMerge;
 pub const encodeSmallSMergeWithPso = verify_tree_sdpa.encodeSmallSMergeWithPso;
 pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
 
+pub const commitPoolTailBundle = commit_pool_tail.commitPoolTailBundle;
+pub const encodeCommitPoolTail = commit_pool_tail.encodeCommitPoolTail;
+pub const encodeCommitPoolTailWithPso = commit_pool_tail.encodeCommitPoolTailWithPso;
+pub const CommitPoolTailSpec = commit_pool_tail.CommitPoolTailSpec;
+pub const CommitPoolTailResult = commit_pool_tail.CommitPoolTailResult;
+
 test {
     _ = graphs;
     _ = prep;
@@ -86,4 +93,5 @@ test {
     _ = verify_attn_epi;
     _ = verify_score_decode;
     _ = verify_tree_sdpa;
+    _ = commit_pool_tail;
 }

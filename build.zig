@@ -47,6 +47,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp",
     "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp",
     "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_commit_pool_tail_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
@@ -960,6 +961,40 @@ pub fn build(b: *std.Build) void {
     const run_hybrid_moe_gpu = b.addRunArtifact(hybrid_moe_abba_test);
     run_hybrid_moe_gpu.has_side_effects = true;
     gpu_hybrid_moe_gate_step.dependOn(&run_hybrid_moe_gpu.step);
+
+    // Fused QSA Commit Pool+Tail GPU parity & M5 Ultra A/B/B/A gate (`qsa_commit_pool_tail_bf16`)
+    const qsa_commit_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_commit_pool_tail_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_commit_parity_test = b.addTest(.{
+        .name = "turbonax-qsa-commit-parity",
+        .root_module = qsa_commit_gate_mod,
+        .filters = &.{"gpu-qsa-commit-parity:"},
+    });
+    const qsa_commit_abba_test = b.addTest(.{
+        .name = "turbonax-qsa-commit-gate",
+        .root_module = qsa_commit_gate_mod,
+        .filters = &.{"gpu-qsa-commit-abba:"},
+    });
+    const gpu_qsa_commit_compile_step = b.step("gpu-qsa-commit-compile", "Compile QSA commit pool+tail GPU parity and A/B/B/A gate");
+    gpu_qsa_commit_compile_step.dependOn(&qsa_commit_parity_test.step);
+    gpu_qsa_commit_compile_step.dependOn(&qsa_commit_abba_test.step);
+
+    const gpu_qsa_commit_parity_step = b.step("gpu-qsa-commit-parity", "Run QSA commit pool+tail GPU 0-ULP parity + f64 oracle + 3 GPU mutants");
+    const run_qsa_commit_parity = b.addRunArtifact(qsa_commit_parity_test);
+    run_qsa_commit_parity.has_side_effects = true;
+    gpu_qsa_commit_parity_step.dependOn(&run_qsa_commit_parity.step);
+
+    const gpu_qsa_commit_gate_step = b.step("gpu-qsa-commit-gate", "Run QSA commit pool+tail GPU 0-ULP parity + M5 Ultra A/B/B/A timing gate");
+    const run_qsa_commit_gpu = b.addRunArtifact(qsa_commit_abba_test);
+    run_qsa_commit_gpu.has_side_effects = true;
+    gpu_qsa_commit_gate_step.dependOn(&run_qsa_commit_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
