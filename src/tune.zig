@@ -795,6 +795,17 @@ pub fn parseShapeOverrides(raw: []const u8, out: *ShapeOverrides) ?[]const u8 {
     return null;
 }
 
+/// The rows' key for a GPU. Every M5 takes the rows measured on the M5 Ultra (`g17d`). They are not measured on the
+/// M5, M5 Pro or M5 Max (`g17g`, `g17c`, `g17s`).
+pub fn machineKey(arch: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, arch, "applegpu_g17")) "applegpu_g17d" else arch;
+}
+
+test "every M5 takes the M5 Ultra's rows" {
+    for ([_][]const u8{ "applegpu_g17g", "applegpu_g17c", "applegpu_g17s", "applegpu_g17d" }) |a| try std.testing.expectEqualStrings("applegpu_g17d", machineKey(a));
+    for ([_][]const u8{ "applegpu_g16s", "paravirtual", "" }) |a| try std.testing.expectEqualStrings(a, machineKey(a));
+}
+
 /// The config a call takes (see the file comment).
 pub fn pick(table: []const Row, arch: []const u8, kind: Kind, m: c_int, n: c_int, k: c_int) Config {
     if (kind == .int8 and table.len == block_rows.len and table.ptr == @as([]const Row, &block_rows).ptr and std.mem.eql(u8, arch, "applegpu_g17d")) {
