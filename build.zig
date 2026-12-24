@@ -72,6 +72,10 @@ const v2_kernel_units = [_][]const u8{
     "groups/dflash2/kernels/dflash2_kv_norm_rope_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_qmv_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp",
 };
 
 const qs_fusion_kernel_units = [_][]const u8{
@@ -163,6 +167,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const nax_bf16_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/nax_bf16/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -191,6 +201,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "dense_int8_graphs", .module = dense_int8_host_graphs },
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
                 .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
+                .{ .name = "nax_bf16_graphs", .module = nax_bf16_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
                 .{ .name = "served_dispatch_table", .module = served_table_host_mod },
             },
@@ -282,6 +293,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
+        .root_source_file = b.path("groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
@@ -346,6 +367,15 @@ pub fn build(b: *std.Build) void {
     const run_dflash2_unit = b.addRunArtifact(dflash2_unit_test);
     v2_step.dependOn(&run_dflash2_unit.step);
     step.dependOn(&run_dflash2_unit.step);
+
+    const nax_bf16_unit_test = b.addTest(.{
+        .name = "turbonax-nax-bf16-test",
+        .root_module = nax_bf16_mod,
+        .filters = v2_filters,
+    });
+    const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
+    v2_step.dependOn(&run_nax_bf16_unit.step);
+    step.dependOn(&run_nax_bf16_unit.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -1000,6 +1030,40 @@ pub fn build(b: *std.Build) void {
     const run_moe_inline_s1_gpu = b.addRunArtifact(moe_inline_s1_abba_test);
     run_moe_inline_s1_gpu.has_side_effects = true;
     gpu_moe_inline_s1_gate_step.dependOn(&run_moe_inline_s1_gpu.step);
+
+    // Parameterized MLX Affine BF16 Matmul + Row-Selective Embedding Gather GPU Parity & Speed Gate
+    const nax_bf16_affine_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_nax_bf16_affine_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        },
+    });
+    const nax_bf16_affine_parity_test = b.addTest(.{
+        .name = "turbonax-nax-bf16-affine-parity",
+        .root_module = nax_bf16_affine_gate_mod,
+        .filters = &.{"gpu-nax-bf16-affine-parity:"},
+    });
+    const nax_bf16_affine_abba_test = b.addTest(.{
+        .name = "turbonax-nax-bf16-affine-gate",
+        .root_module = nax_bf16_affine_gate_mod,
+        .filters = &.{"gpu-nax-bf16-affine-abba:"},
+    });
+    const gpu_nax_bf16_affine_compile_step = b.step("gpu-nax-bf16-affine-compile", "Compile parameterized MLX affine BF16 GPU parity and A/B/B/A gate");
+    gpu_nax_bf16_affine_compile_step.dependOn(&nax_bf16_affine_parity_test.step);
+    gpu_nax_bf16_affine_compile_step.dependOn(&nax_bf16_affine_abba_test.step);
+
+    const gpu_nax_bf16_affine_parity_step = b.step("gpu-nax-bf16-affine-parity", "Run parameterized MLX affine BF16 GPU 0-ULP parity + f64 oracle + rt_jit==0 + 5 GPU mutants");
+    const run_nax_bf16_affine_parity = b.addRunArtifact(nax_bf16_affine_parity_test);
+    run_nax_bf16_affine_parity.has_side_effects = true;
+    gpu_nax_bf16_affine_parity_step.dependOn(&run_nax_bf16_affine_parity.step);
+
+    const gpu_nax_bf16_affine_gate_step = b.step("gpu-nax-bf16-affine-gate", "Run parameterized MLX affine BF16 GPU 0-ULP parity + M5 Ultra A/B/B/A speed gate vs MLX 0.33.0");
+    const run_nax_bf16_affine_gpu = b.addRunArtifact(nax_bf16_affine_abba_test);
+    run_nax_bf16_affine_gpu.has_side_effects = true;
+    gpu_nax_bf16_affine_gate_step.dependOn(&run_nax_bf16_affine_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
