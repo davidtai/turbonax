@@ -269,18 +269,17 @@ struct GdnVerify1DispCore {
             float sumsq = 0.0f;
             auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
                 const vec<bfloat, 4> cw = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + size_t(ch_base + i) * 4u);
-                float acc = 0.0f;
-                acc += float(tap0[i]) * float(cw[0]);
-                acc += float(tap1[i]) * float(cw[1]);
-                acc += float(tap2[i]) * float(cw[2]);
-                acc += float(tap3[i]) * float(cw[3]);
+                float acc = float(tap0[i]) * float(cw[0]);
+                acc = metal::fma(float(tap1[i]), float(cw[1]), acc);
+                acc = metal::fma(float(tap2[i]), float(cw[2]), acc);
+                acc = metal::fma(float(tap3[i]), float(cw[3]), acc);
                 const bfloat conv = bfloat(acc);
                 const bfloat ac = bfloat(fabs(float(conv)));
                 const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(exp(float(ac))));
                 const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
                 const bfloat act_v = conv * sig;
                 const float vf = float(act_v);
-                sumsq += vf * vf;
+                sumsq = metal::fma(vf, vf, sumsq);
                 return act_v;
             };
             const bfloat act0 = conv_silu_lane(0u);
@@ -469,20 +468,16 @@ struct GdnVerify1DispCore {
                 };
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 8; ++r) {
-                    float kv_mem = 0.0f;
-#pragma clang loop unroll(full)
-                    for (int i = 0; i < 4; ++i) {
-                        st[r][i] = st[r][i] * g;
-                        kv_mem += st[r][i] * kk[i];
-                    }
+                    st[r][0] = st[r][0] * g; float kv_mem = st[r][0] * kk[0];
+                    st[r][1] = st[r][1] * g; kv_mem = metal::fma(st[r][1], kk[1], kv_mem);
+                    st[r][2] = st[r][2] * g; kv_mem = metal::fma(st[r][2], kk[2], kv_mem);
+                    st[r][3] = st[r][3] * g; kv_mem = metal::fma(st[r][3], kk[3], kv_mem);
                     kv_mem = simd_sum(kv_mem);
                     const float delta = (vt[r] - kv_mem) * beta;
-                    float out = 0.0f;
-#pragma clang loop unroll(full)
-                    for (int i = 0; i < 4; ++i) {
-                        st[r][i] = st[r][i] + kk[i] * delta;
-                        out += st[r][i] * qq[i];
-                    }
+                    st[r][0] = metal::fma(kk[0], delta, st[r][0]); float out = st[r][0] * qq[0];
+                    st[r][1] = metal::fma(kk[1], delta, st[r][1]); out = metal::fma(st[r][1], qq[1], out);
+                    st[r][2] = metal::fma(kk[2], delta, st[r][2]); out = metal::fma(st[r][2], qq[2], out);
+                    st[r][3] = metal::fma(kk[3], delta, st[r][3]); out = metal::fma(st[r][3], qq[3], out);
                     out = simd_sum(out);
                     if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + uint(r)] = bfloat(out);
                     const vec<bfloat, 4> st_r = vec<bfloat, 4>(
@@ -550,6 +545,7 @@ struct GdnVerify1DispCore {
             float v7 = lane_val(yf7, nw1[3], z1[3], 7u);
 
             {
+#pragma clang fp reassociate(off)
                 const float t0 = v0 + v1; const float t1 = v0 - v1;
                 const float t2 = v2 + v3; const float t3 = v2 - v3;
                 const float t4 = v4 + v5; const float t5 = v4 - v5;
@@ -558,6 +554,7 @@ struct GdnVerify1DispCore {
                 v4 = t4; v5 = t5; v6 = t6; v7 = t7;
             }
             {
+#pragma clang fp reassociate(off)
                 const float t0 = v0 + v2; const float t2 = v0 - v2;
                 const float t1 = v1 + v3; const float t3 = v1 - v3;
                 const float t4 = v4 + v6; const float t6 = v4 - v6;
@@ -566,6 +563,7 @@ struct GdnVerify1DispCore {
                 v4 = t4; v5 = t5; v6 = t6; v7 = t7;
             }
             {
+#pragma clang fp reassociate(off)
                 const float t0 = v0 + v4; const float t4 = v0 - v4;
                 const float t1 = v1 + v5; const float t5 = v1 - v5;
                 const float t2 = v2 + v6; const float t6 = v2 - v6;

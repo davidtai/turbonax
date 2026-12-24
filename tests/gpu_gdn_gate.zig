@@ -2551,7 +2551,7 @@ fn compileV1WyStateOutDirect(
         .source = v1_gdn_chunk_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = try harness.servedMathModeForBaseName("tnx_gdn_wy_state_out_fused_v6_dv8_smem"),
     };
     const targs = [_]qs.custom_kernel.TemplateBinding{
         .{ .name = "StT", .value = .{ .dtype = st_dt } },
@@ -2727,6 +2727,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .{ .name = "HAS_CONV_INIT", .value = .{ .int = 1 } },
             .{ .name = "WY_STEP2_NAX", .value = .{ .int = 0 } },
         };
+        const wp_mm = try harness.servedMathModeForKernelName("tnx_gdn_wy_prep_prework_fused_v6");
         var gen = try qs.custom_kernel.generateSource(allocator, .{
             .name = "tnx_gdn_wy_prep_prework_fused_v6",
             .input_names = &in_names,
@@ -2734,13 +2735,13 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .source = v1_gdn_chunk_src,
             .header = hdr,
             .atomic_outputs = false,
-            .math_mode = .mlx_safe,
+            .math_mode = wp_mm,
         }, &v1_ins, &v1_outs, &targs);
         defer gen.deinit(allocator);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = gen.fn_name_z,
             .msl_source = gen.source,
-            .math_mode = .mlx_safe,
+            .math_mode = wp_mm,
         });
 
         var cb = try ctx.beginCommandBuffer(false);
@@ -2810,6 +2811,7 @@ fn compileV1NormGateRot(
         .{ .name = "Z_STRIDE", .value = .{ .int = @intCast(z_stride) } },
         .{ .name = "EPS_BITS", .value = .{ .int = @intCast(eps_bits) } },
     };
+    const ngr_mm = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode;
     var gen = try qs.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_norm_gate_rot",
         .input_names = &in_names,
@@ -2817,13 +2819,13 @@ fn compileV1NormGateRot(
         .source = v1_epilogue_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = ngr_mm,
     }, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
         .msl_source = gen.source,
-        .math_mode = .mlx_safe,
+        .math_mode = ngr_mm,
     });
     return .{ .gen = gen, .pso = pso };
 }
@@ -3123,6 +3125,7 @@ fn compileV1Decode1Disp(
         .{ .name = "AOFF", .value = .{ .int = @intCast(a_off) } },
         .{ .name = "BOFF", .value = .{ .int = @intCast(b_off) } },
     };
+    const d1d_mm = try harness.servedMathModeForKernelName("tnx_gdn_decode_1disp_strided");
     var gen = try qs.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_decode_1disp_strided",
         .input_names = &in_names,
@@ -3130,7 +3133,7 @@ fn compileV1Decode1Disp(
         .source = v1_epilogue_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = d1d_mm,
     }, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |pipe| {
@@ -3139,7 +3142,7 @@ fn compileV1Decode1Disp(
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
         .msl_source = gen.source,
-        .math_mode = .mlx_safe,
+        .math_mode = d1d_mm,
     });
     return .{ .gen = gen, .pso = pso };
 }

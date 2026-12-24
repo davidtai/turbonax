@@ -560,7 +560,7 @@ fn runOracleAndMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *q
         const defs = "#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM 128\n#define BN 64\n#define NSG 8\n#define BK 64\n#define SWZ 3\n#define ORDER2D 0\n#define SPLIT 1\n#define FB 256\n#define WROW 0\n#define MODE2_PIPE 0\n#define NO_DEAD_TG 0\n";
         const ins = [_]qs.Tensor{ x, w, xs, ws };
         const outs = [_]qs.Tensor{y1.view};
-        var v1 = try compileV1Fold(allocator, ctx, "turbonax_gemm_fold_m2_128x64_sg8_s3_k1_b256", null, defs, n, k, .mlx_safe, &ins, &outs);
+        var v1 = try compileV1Fold(allocator, ctx, "turbonax_gemm_fold_m2_128x64_sg8_s3_k1_b256", null, defs, n, k, try harness.servedMathModeForBaseName("turbonax_gemm_fold_m2_128x64_sg8_s3_k1_b256"), &ins, &outs);
         defer v1.deinit(allocator);
         const tgs = dense.foldGridTgs(128, 64, 3, false, m, n);
         {
@@ -638,7 +638,7 @@ fn runOracleAndMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *q
         const defs = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 64\n#define NSG 4\n";
         const ins = [_]qs.Tensor{ xq, wq, xs, ws };
         const outs = [_]qs.Tensor{y1.view};
-        var v1 = try compileV1Narrow(allocator, ctx, "tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4", null, defs, .mlx_safe, &ins, &outs);
+        var v1 = try compileV1Narrow(allocator, ctx, "tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4", null, defs, try harness.servedMathModeForBaseName("tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4"), &ins, &outs);
         defer v1.deinit(allocator);
         const tgs = dense.narrowGridTgs(m, n);
         {
@@ -732,7 +732,7 @@ fn runEdgeCases(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
             ec.k,
             .{ tgs * 256, 1, 1 },
             .{ 256, 1, 1 },
-            .mlx_safe,
+            try harness.servedMathModeForBaseName("turbonax_gemm_fold_m2_128x64_sg8_s3_k1_b256"),
             8000 + idx * 17,
             false,
             null,
@@ -766,7 +766,7 @@ fn runEdgeCases(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
             ec.k,
             .{ tgs * 128, 1, 1 },
             .{ 128, 1, 1 },
-            .mlx_safe,
+            try harness.servedMathModeForBaseName("tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4"),
             9000 + idx * 19,
             false,
             null,

@@ -1193,10 +1193,64 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
 
     // Core-math GPU mutant suite across all 4 variants.
     try runCoopB256GpuMutants(allocator, &ctx, &arena, row_s1, row_s1_sw, row_s2_32, row_s2_64);
+    try verifyStage2Det5NanPreserved(allocator, &ctx, &arena);
 
     if (run_timing) {
         try speed_gate.finish(4, "PR10-COOP-B256");
     } else {
-        std.debug.print("[COOP-B256-PARITY] PASS 4/4 served rows (L157, L315, L187, L213), 8/8 recorded + synthetic boundaries + 4/4 GPU mutants (0-ULP)\n", .{});
+        std.debug.print("[COOP-B256-PARITY] PASS 4/4 served rows (L157, L315, L187, L213), 8/8 recorded + synthetic boundaries + 4/4 GPU mutants + NaN guard (0-ULP)\n", .{});
     }
+}
+
+/// Proves Stage 2 det5 does NOT swallow a single-lane NaN via `metal::max(NaN, finite)`
+/// when sibling columns `(col + 32, +64, +96)` are finite (under served `.mlx_safe`).
+fn verifyStage2Det5NanPreserved(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+) !void {
+    const m: u32 = 32;
+    const e: u32 = 4;
+    const tp: u32 = m * TOPK;
+    const mt: u32 = 8;
+
+    for ([_]coop.Stage2BmVariant{ .bm32, .bm64 }) |variant| {
+        try arena.reset();
+        const act_q = try arena.allocTensor(&.{ tp, INTER_DIM }, .int8);
+        const w_dn = try arena.allocTensor(&.{ e, K_DIM, INTER_DIM }, .int8);
+        const act_s = try arena.allocTensor(&.{ S2_KG, tp }, .float32);
+        const ws_dn = try arena.allocTensor(&.{ e, K_DIM, S2_KG }, .float32);
+        const tiles = try arena.allocTensor(&.{ mt, 4 }, .uint32);
+        const tcount = try arena.allocTensor(&.{1}, .uint32);
+        const rmap_tmp = try allocator.alloc(u32, tp);
+        defer allocator.free(rmap_tmp);
+        const order = try arena.allocTensor(&.{tp}, .uint32);
+        const scores = try arena.allocTensor(&.{tp}, .bfloat16);
+        const y_v2 = try allocGuardedTensor(arena, &.{ m, K_DIM }, .int32, true);
+        const oi_v2 = try allocGuardedTensor(arena, &.{S2_MAX_OVF}, .uint32, true);
+        const ov_v2 = try allocGuardedTensor(arena, &.{S2_MAX_OVF}, .int32, true);
+        const oc_v2 = try allocGuardedTensor(arena, &.{1}, .uint32, true);
+
+        fillI8(act_q.hostSlice(i8).?, 0x8100);
+        fillI8(w_dn.hostSlice(i8).?, 0x8200);
+        fillScales(act_s.hostSlice(f32).?, 0x8300, 0.005);
+        fillScales(ws_dn.hostSlice(f32).?, 0x8400, 0.005);
+        for (scores.hostSlice(u16).?, 0..) |*sc, i| {
+            sc.* = f32ToBf16Bits(0.125 + 0.01 * @as(f32, @floatFromInt(i % 8)));
+        }
+        _ = try fillCoopRouting(allocator, m, e, mt, tiles.hostSlice(u32).?, tcount.hostSlice(u32).?, rmap_tmp, order.hostSlice(u32).?, 0x8500);
+
+        // Control: finite inputs must NOT set the NaN/overflow sentinel bit 0x80000000.
+        zeroStage2Outputs(y_v2, oi_v2, ov_v2, oc_v2);
+        _ = try dispatchStage2V2(ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y_v2.view, oi_v2.view, ov_v2.view, oc_v2.view, false);
+        try std.testing.expectEqual(@as(u32, 0), oc_v2.view.hostSlice(u32).?[0] & 0x8000_0000);
+
+        // Single-lane NaN on col=0 of expert 0 while sibling cols (32, 64, 96) stay finite:
+        // MUST trip the NaN/overflow sentinel bit 0x80000000 (not swallowed by metal::max).
+        ws_dn.hostSlice(f32).?[0] = std.math.nan(f32);
+        zeroStage2Outputs(y_v2, oi_v2, ov_v2, oc_v2);
+        _ = try dispatchStage2V2(ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y_v2.view, oi_v2.view, ov_v2.view, oc_v2.view, false);
+        try std.testing.expect((oc_v2.view.hostSlice(u32).?[0] & 0x8000_0000) != 0);
+    }
+    std.debug.print("[COOP-B256-NAN] PASS single-lane NaN preserved (0x80000000 set) for bm32 & bm64 under served mlx_safe\n", .{});
 }

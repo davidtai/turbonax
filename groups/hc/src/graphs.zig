@@ -73,7 +73,6 @@ comptime {
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
-    math_mode: []const u8 = "mlx_safe",
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .int32, .uint32 };

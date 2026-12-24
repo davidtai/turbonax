@@ -61,7 +61,6 @@ const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
 const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
-const served_dispatches_tsv = @embedFile("served_dispatches_tsv");
 
 const ServedMathModes = struct {
     cold_s1: qs.MathMode,
@@ -71,37 +70,6 @@ const ServedMathModes = struct {
     grp_s1: qs.MathMode,
     grp_s2: qs.MathMode,
 };
-
-fn parseMathModeName(s: []const u8) !qs.MathMode {
-    return std.meta.stringToEnum(qs.MathMode, s) orelse error.UnknownTsvMathMode;
-}
-
-fn lookupTsvMathMode(base_name: []const u8) !qs.MathMode {
-    var found: ?qs.MathMode = null;
-    var lines = std.mem.splitScalar(u8, served_dispatches_tsv, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "SERVED_RUNS:") or
-            std.mem.startsWith(u8, line, "UNIQUE_PIPELINES=") or
-            std.mem.startsWith(u8, line, "PIPELINE\t"))
-            continue;
-        var cols = std.mem.splitScalar(u8, line, '\t');
-        _ = cols.next() orelse continue; // 0: PIPELINE
-        _ = cols.next() orelse continue; // 1: P01_CNT
-        _ = cols.next() orelse continue; // 2: SHORT_CNT
-        const col_base = cols.next() orelse continue; // 3: BASE_NAME
-        if (!std.mem.eql(u8, col_base, base_name)) continue;
-        _ = cols.next() orelse continue; // 4: TEMPLATES
-        const col_mode = cols.next() orelse return error.MissingTsvMathMode; // 5: MATH_MODE
-        const parsed = try parseMathModeName(col_mode);
-        if (found) |prev| {
-            if (prev != parsed) return error.ConflictingTsvMathMode;
-        } else {
-            found = parsed;
-        }
-    }
-    return found orelse error.TsvKernelNotFound;
-}
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
@@ -958,15 +926,15 @@ fn runHybridCase(
 }
 
 fn runAll(do_timing: bool) !void {
-    // Derive served math mode directly from `tests/data/qwen4-served-dispatches.tsv` MATH_MODE column
+    // Derive served math mode from the single TSV-generated reader (`generated_served_dispatch_table.zig`)
     // and assert every v2 bundle matches the recorded served mode (fail-closed).
     const modes: ServedMathModes = .{
-        .cold_s1 = try lookupTsvMathMode("hint4l_moe_s1_sorted_out_cold"),
-        .hot_s1 = try lookupTsvMathMode("hint4l_moe_hot_s1_ws_bf16"),
-        .cold_s2 = try lookupTsvMathMode("hint4l_moe_s2_reuse2_sorted_io_cold"),
-        .hot_s2 = try lookupTsvMathMode("hint4l_moe_hot_s2_ws_bf16"),
-        .grp_s1 = try lookupTsvMathMode("hint4l_moe_grouped_gemv_fast"),
-        .grp_s2 = try lookupTsvMathMode("hint4l_moe_s2_reuse2"),
+        .cold_s1 = try harness.servedMathModeForBaseName("hint4l_moe_s1_sorted_out_cold"),
+        .hot_s1 = try harness.servedMathModeForBaseName("hint4l_moe_hot_s1_ws_bf16"),
+        .cold_s2 = try harness.servedMathModeForBaseName("hint4l_moe_s2_reuse2_sorted_io_cold"),
+        .hot_s2 = try harness.servedMathModeForBaseName("hint4l_moe_hot_s2_ws_bf16"),
+        .grp_s1 = try harness.servedMathModeForBaseName("hint4l_moe_grouped_gemv_fast"),
+        .grp_s2 = try harness.servedMathModeForBaseName("hint4l_moe_s2_reuse2"),
     };
     try std.testing.expectEqual(modes.cold_s1, hyb.COLD_S1_BUNDLE.math_mode);
     try std.testing.expectEqual(modes.hot_s1, hyb.HOT_S1_BUNDLE.math_mode);

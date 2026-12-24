@@ -65,6 +65,11 @@ fn scalarView(base: qs.Tensor) !qs.Tensor {
     return v;
 }
 
+fn expectGuardedExact(a: harness.GuardedTensor, b: harness.GuardedTensor, label: []const u8) !void {
+    const mis = try harness.assertGuardedEqualAndUntouched(a, b, label);
+    if (mis != 0) return error.PositiveControlMismatch;
+}
+
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
@@ -237,7 +242,7 @@ fn compileV1GdnVerify1Disp(
         &tmpls,
     );
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForKernelName("tnx_gdn_verify_1disp_fused_ab_final"));
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -371,13 +376,13 @@ fn verifyGdnVerify1Disp(
             _ = try cb.commitAndWait();
         }
 
-        _ = try harness.assertGuardedEqualAndUntouched(v1_xrot, v2_xrot, "gdn_v1d.x_rot");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_pk, v2_pk, "gdn_v1d.pk");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_pv, v2_pv, "gdn_v1d.pv");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_pg, v2_pg, "gdn_v1d.pg");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_cin, v2_cin, "gdn_v1d.conv_in");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_cout, v2_cout, "gdn_v1d.conv_out");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_sout, v2_sout, "gdn_v1d.state_out");
+        try expectGuardedExact(v1_xrot, v2_xrot, "gdn_v1d.x_rot");
+        try expectGuardedExact(v1_pk, v2_pk, "gdn_v1d.pk");
+        try expectGuardedExact(v1_pv, v2_pv, "gdn_v1d.pv");
+        try expectGuardedExact(v1_pg, v2_pg, "gdn_v1d.pg");
+        try expectGuardedExact(v1_cin, v2_cin, "gdn_v1d.conv_in");
+        try expectGuardedExact(v1_cout, v2_cout, "gdn_v1d.conv_out");
+        try expectGuardedExact(v1_sout, v2_sout, "gdn_v1d.state_out");
         try checkExactU16("gdn_v1d.readonly_conv_state", conv_st_snap, conv_st.hostSlice(u16).?);
         try checkExactU16("gdn_v1d.readonly_state_in", state_in_snap, state_in.hostSlice(u16).?);
 
@@ -568,7 +573,7 @@ fn verifyAttnGateMulRot(
             &tmpls,
         );
         defer gen.deinit(allocator);
-        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_rot"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
         _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 16 * 32, tc.m, 1 }, .{ 32, 1, 1 }, false);
 
@@ -580,7 +585,7 @@ fn verifyAttnGateMulRot(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        _ = try harness.assertGuardedEqualAndUntouched(v1_o, v2_o, "attn_gate_mul_rot.x_rot");
+        try expectGuardedExact(v1_o, v2_o, "attn_gate_mul_rot.x_rot");
 
         // Independent f64 oracle on row 0, heads 0..15.
         for (0..16) |h| {
@@ -738,7 +743,7 @@ fn verifyAttnPrepJoined(
                 &tmpls,
             );
             defer gen.deinit(allocator);
-            const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+            const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_prep_from_joined_kraw"));
             const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
             _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 21 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 }, false);
 
@@ -760,10 +765,10 @@ fn verifyAttnPrepJoined(
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            _ = try harness.assertGuardedEqualAndUntouched(v1_oq, v2_oq, "L60.oq");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_ok, v2_ok, "L60.ok");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_ov, v2_ov, "L60.ov");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_kr, v2_kr, "L60.ok_raw");
+            try expectGuardedExact(v1_oq, v2_oq, "L60.oq");
+            try expectGuardedExact(v1_ok, v2_ok, "L60.ok");
+            try expectGuardedExact(v1_ov, v2_ov, "L60.ov");
+            try expectGuardedExact(v1_kr, v2_kr, "L60.ok_raw");
 
             if (si == 0) {
                 const MutCtx = struct { spec: epi.AttnPrepJoinedKrawSpec };
@@ -880,7 +885,7 @@ fn verifyAttnPrepJoined(
                 &tmpls,
             );
             defer gen.deinit(allocator);
-            const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+            const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_prep_from_joined_kraw_idxq"));
             const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
             _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 25 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 }, false);
 
@@ -904,11 +909,11 @@ fn verifyAttnPrepJoined(
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            _ = try harness.assertGuardedEqualAndUntouched(v1_oq, v2_oq, "L50.oq");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_ok, v2_ok, "L50.ok");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_ov, v2_ov, "L50.ov");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_kr, v2_kr, "L50.ok_raw");
-            _ = try harness.assertGuardedEqualAndUntouched(v1_iq, v2_iq, "L50.oq_idx");
+            try expectGuardedExact(v1_oq, v2_oq, "L50.oq");
+            try expectGuardedExact(v1_ok, v2_ok, "L50.ok");
+            try expectGuardedExact(v1_ov, v2_ov, "L50.ov");
+            try expectGuardedExact(v1_kr, v2_kr, "L50.ok_raw");
+            try expectGuardedExact(v1_iq, v2_iq, "L50.oq_idx");
 
             // Independent f64 oracle on L50 (Q head 0, K head 0, V head 0, K_RAW, IDX_Q head 0) for seq 0.
             {
@@ -1088,7 +1093,7 @@ fn verifyScoreDecode(
             &tmpls,
         );
         defer gen.deinit(allocator);
-        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_score_decode"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
         const n_tg = (tc.nb + 15) / 16;
         _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ n_tg * 256, 1, 1 }, .{ 256, 1, 1 }, false);
@@ -1101,7 +1106,7 @@ fn verifyScoreDecode(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        _ = try harness.assertGuardedEqualAndUntouched(v1_o, v2_o, "score_decode.out");
+        try expectGuardedExact(v1_o, v2_o, "score_decode.out");
 
         // Independent f64 oracle on first 16 blocks.
         const check_nb = @min(@as(usize, tc.nb), 16);
@@ -1260,7 +1265,7 @@ fn verifyScoreDecode(
             &tmpls,
         );
         defer gen.deinit(allocator);
-        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe);
+        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_score_decode_extra"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
         const tot_tgs = (tc.nb + 15) / 16 + tc.n_extra;
         _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, false);
@@ -1290,7 +1295,7 @@ fn verifyScoreDecode(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        _ = try harness.assertGuardedEqualAndUntouched(v1_o, v2_o, "score_decode_extra.out");
+        try expectGuardedExact(v1_o, v2_o, "score_decode_extra.out");
 
         // Independent f64 oracle on extra columns (both vflags==0 -> -INF and vflags==1 -> pool+norm+rope+dot).
         for (0..tc.n_extra) |bi| {
@@ -1575,7 +1580,7 @@ fn verifyTreeSdpaAndMerge(
             &p_tmpls,
         );
         defer gen_p.deinit(allocator);
-        const v1_p_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_p.source, gen_p.fn_name_z, .mlx_safe);
+        const v1_p_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_p.source, gen_p.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_tree_dec_solo_multiq"));
         const v1_p_comp: CompiledV1 = .{ .gen = gen_p, .pso = v1_p_pso };
         _ = try dispatchV1Custom(ctx, &v1_p_comp, &v1_p_ins, &v1_p_outs, .{ ns * 256, 2, 1 }, .{ 256, 1, 1 }, false);
 
@@ -1599,7 +1604,7 @@ fn verifyTreeSdpaAndMerge(
             &m_tmpls,
         );
         defer gen_m.deinit(allocator);
-        const v1_m_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, .mlx_safe);
+        const v1_m_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_small_s_merge"));
         const v1_m_comp: CompiledV1 = .{ .gen = gen_m, .pso = v1_m_pso };
         _ = try dispatchV1Custom(ctx, &v1_m_comp, &v1_m_ins, &v1_m_outs, .{ 256, tc.q_len, 16 }, .{ 256, 1, 1 }, false);
 
@@ -1642,9 +1647,9 @@ fn verifyTreeSdpaAndMerge(
             _ = try cb.commitAndWait();
         }
 
-        _ = try harness.assertGuardedEqualAndUntouched(v1_pacc, v2_pacc, "tree_dec_solo.pacc");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_pml, v2_pml, "tree_dec_solo.pml");
-        _ = try harness.assertGuardedEqualAndUntouched(v1_out, v2_out, "small_s_merge.out");
+        try expectGuardedExact(v1_pacc, v2_pacc, "tree_dec_solo.pacc");
+        try expectGuardedExact(v1_pml, v2_pml, "tree_dec_solo.pml");
+        try expectGuardedExact(v1_out, v2_out, "small_s_merge.out");
 
         // Independent f64 sparse-block + tail + branching-tree SDPA oracle on small-p0 tree case!
         if (tc.run_oracle) {
@@ -1886,7 +1891,7 @@ fn verifyTreeSdpaAndMerge(
             &m_tmpls,
         );
         defer gen_m.deinit(allocator);
-        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, .mlx_safe);
+        const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_small_s_merge"));
         const v1_comp: CompiledV1 = .{ .gen = gen_m, .pso = v1_pso };
         _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 256, ql, 16 }, .{ 256, 1, 1 }, false);
         {
@@ -1896,7 +1901,7 @@ fn verifyTreeSdpaAndMerge(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        _ = try harness.assertGuardedEqualAndUntouched(v1_o, v2_o, "small_s_merge.fallback.out");
+        try expectGuardedExact(v1_o, v2_o, "small_s_merge.fallback.out");
     }
     std.debug.print("[PR14] PASS L83+/L49 tree_dec_solo_multiq (W=2..8, linear+tree, NS=3/9/40) + small_s_merge (NS=16,40,65,130,256, 0-ULP + f64 oracle + 2 mutants)\n", .{});
 }

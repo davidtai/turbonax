@@ -194,6 +194,7 @@ fn scalarView(base: qs.Tensor) !qs.Tensor {
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
+    math_mode: qs.MathMode,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
         self.gen.deinit(allocator);
@@ -374,7 +375,7 @@ fn runAbbaOrRetry8xWithWarmup(
         const pso = if (job.is_v2)
             try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v2_bundle.msl_source.?, v2_bundle.fn_name_z, v2_bundle.math_mode, true, row_name, "v2", job.copy_idx, ord)
         else
-            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v1_ctx.v1.gen.source, v1_ctx.v1.gen.fn_name_z, .mlx_safe, false, row_name, "v1", job.copy_idx, ord);
+            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v1_ctx.v1.gen.source, v1_ctx.v1.gen.fn_name_z, v1_ctx.v1.math_mode, false, row_name, "v1", job.copy_idx, ord);
         insts[ord] = .{ .is_v2 = job.is_v2, .copy_idx = job.copy_idx, .order_idx = ord, .pso = pso };
     }
 
@@ -584,11 +585,12 @@ fn compileV1Custom(
         tmpls,
     );
     errdefer gen.deinit(allocator);
-    const pso = ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .mlx_safe) catch |err| {
+    const v1_mm = try harness.servedMathModeForKernelName(name);
+    const pso = ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, v1_mm) catch |err| {
         std.debug.print("[PR15-V1-COMPILE-FAIL] name={s} err={s}\n", .{ name, @errorName(err) });
         return err;
     };
-    return .{ .gen = gen, .pso = pso };
+    return .{ .gen = gen, .pso = pso, .math_mode = v1_mm };
 }
 
 // =============================================================================
@@ -913,8 +915,8 @@ fn runFamilyA(
             var rcs: [4]qs.PipelineCache = undefined;
             for (0..4) |ri| rcs[ri] = qs.PipelineCache.init(allocator);
             defer for (&rcs) |*rc| rc.deinit();
-            const pv1_a = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[0], v1_s1.gen.source, v1_s1.gen.fn_name_z, .mlx_safe, false, "smoke_s1", "v1", 0, 0);
-            const pv1_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[1], v1_s1.gen.source, v1_s1.gen.fn_name_z, .mlx_safe, false, "smoke_s1", "v1", 1, 1);
+            const pv1_a = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[0], v1_s1.gen.source, v1_s1.gen.fn_name_z, v1_s1.math_mode, false, "smoke_s1", "v1", 0, 0);
+            const pv1_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[1], v1_s1.gen.source, v1_s1.gen.fn_name_z, v1_s1.math_mode, false, "smoke_s1", "v1", 1, 1);
             const pv2_a = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[2], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, "smoke_s1", "v2", 0, 2);
             const pv2_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[3], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, "smoke_s1", "v2", 1, 3);
             const ptrs = [_]usize{ @intFromPtr(pv1_a.raw), @intFromPtr(pv1_b.raw), @intFromPtr(pv2_a.raw), @intFromPtr(pv2_b.raw) };
@@ -2270,6 +2272,14 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }
                 fillF32(unary.slice(f32), 0xC702 + ec.r, 2.5);
                 for (unary.slice(f32)) |*uv| uv.* -= 3.5;
+                if (ec.r == 3) {
+                    // Exercise -INFINITY, NaN, and all-masked rows under .fast so any
+                    // broken isfinite() folding is caught fail-closed (v2 == v1 == 0.0f).
+                    const us = unary.slice(f32);
+                    us[1 * k_sel + 0] = -std.math.inf(f32);
+                    us[1 * k_sel + 1] = std.math.nan(f32);
+                    for (0..k_sel) |jj| us[2 * k_sel + jj] = -std.math.inf(f32);
+                }
                 fillBf16(hp.slice(u16), 0xC703 + ec.r, 0.4);
 
                 const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t };
@@ -2296,6 +2306,17 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             _ = try cb.commitAndWait();
                         }
                         try harness.verifyAllOutputsExact(&.{.{ .name = ec.tag, .v1 = probs_v1.gt, .v2 = probs_v2.gt }}, ec.tag);
+                        if (ec.r == 3) {
+                            const ps = probs_v2.slice(f32);
+                            for (0..k_sel) |pi| {
+                                const r1 = (1 * k_sel + pi) * k_sel;
+                                if (ps[r1 + 0] != 0.0 or ps[r1 + 1] != 0.0) return error.FastMathInfNanGuardBroken;
+                                const r2 = (2 * k_sel + pi) * k_sel;
+                                for (0..k_sel) |jj| {
+                                    if (ps[r2 + jj] != 0.0) return error.FastMathAllMaskedGuardBroken;
+                                }
+                            }
+                        }
 
                         if (!tm and ec.r == 7) {
                             const MCtx = struct { spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };

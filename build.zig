@@ -163,6 +163,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
     });
 
+    const served_table_host_mod = b.createModule(.{
+        .root_source_file = b.path("tests/generated_served_dispatch_table.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+    });
+
     const fusion_gen_exe = b.addExecutable(.{
         .name = "turbonax-fusion-gen",
         .root_module = b.createModule(.{
@@ -179,6 +185,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
                 .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
+                .{ .name = "served_dispatch_table", .module = served_table_host_mod },
             },
         }),
     });
@@ -898,7 +905,6 @@ pub fn build(b: *std.Build) void {
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
-    hybrid_moe_gate_mod.addAnonymousImport("served_dispatches_tsv", .{ .root_source_file = b.path("tests/data/qwen4-served-dispatches.tsv") });
 
     const hybrid_moe_parity_test = b.addTest(.{
         .name = "turbonax-hint4l-moe-hybrid-parity",
