@@ -281,14 +281,9 @@ struct HcUpMixPrefillFromHCore {
             }
         }
 
-        auto mix_acc = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), float>();
-        if (all_held) {
-            #pragma clang loop unroll(full)
-            for (short i = 0; i < CAP; ++i) mix_acc[i] = 0.0f;
-        } else {
-            #pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP, i) mix_acc[i] = 0.0f;
-        }
+        float mix_acc[CAP];
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < CAP; ++i) mix_acc[i] = 0.0f;
 
         #define TNX_HC6_MIX_ONE(h_val_expr_, r_idx_, col_idx_, idx_i_)                              \
           do {                                                                                      \
@@ -332,10 +327,10 @@ struct HcUpMixPrefillFromHCore {
                     }
                 }
             } else {
-                auto hT = op_m.template get_destination_cooperative_tensor<decltype(sX), decltype(sW0), bfloat>();
+                bfloat h_reg[CAP];
                 #pragma clang loop unroll(full)
                 TNX_FOR_HELD_IN(live_mask, CAP, cT, i, r, col) {
-                    hT[i] = h_s_base[size_t(r) * size_t(HC * HIDDEN) + size_t(col)];
+                    h_reg[i] = h_s_base[size_t(r) * size_t(HC * HIDDEN) + size_t(col)];
                 }
 
                 w_tensor tW(
@@ -350,7 +345,7 @@ struct HcUpMixPrefillFromHCore {
                 const threadgroup bfloat* nw_s_ptr = nw_t + s * BN;
                 #pragma clang loop unroll(full)
                 TNX_FOR_HELD_IN(live_mask, CAP, cT, i, r, col) {
-                    TNX_HC6_MIX_ONE(hT[i], r, col, i);
+                    TNX_HC6_MIX_ONE(h_reg[i], r, col, i);
                 }
             }
         }
@@ -358,13 +353,11 @@ struct HcUpMixPrefillFromHCore {
 
         constexpr float inv_hc = 1.0f / float(HC);
         if (hover) {
-            TNX_FOR_HELD_V(mix_acc, i) mix_acc[i] = TNX_NAN;
-        } else if (all_held) {
             #pragma clang loop unroll(full)
-            for (short i = 0; i < CAP; ++i) mix_acc[i] *= inv_hc;
+            for (short i = 0; i < CAP; ++i) mix_acc[i] = TNX_NAN;
         } else {
             #pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP, i) mix_acc[i] *= inv_hc;
+            for (short i = 0; i < CAP; ++i) mix_acc[i] *= inv_hc;
         }
 
         device bfloat* mixed = Store::mixedPtr(b);

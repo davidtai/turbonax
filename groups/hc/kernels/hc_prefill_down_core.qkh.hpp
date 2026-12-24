@@ -373,14 +373,9 @@ struct HcPrefillDownCore {
         const ulong hm = qs_hc15_held_mask<CAP>(cT, hover);
         const bool all_held = (hm == TNX_FULL_MASK(CAP));
 
-        auto acc = op_m.template get_destination_cooperative_tensor<a_tensor, decltype(b0), float>();
-        if (all_held) {
-            #pragma clang loop unroll(full)
-            for (short i_ = 0; i_ < CAP; ++i_) acc[i_] = 0.0f;
-        } else {
-            #pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP, i_) acc[i_] = 0.0f;
-        }
+        float acc[CAP];
+        #pragma clang loop unroll(full)
+        for (short i_ = 0; i_ < CAP; ++i_) acc[i_] = 0.0f;
 
         float ssq0 = 0.0f, ssq1 = 0.0f, ssq2 = 0.0f, ssq3 = 0.0f;
         float pinj0 = 0.0f, pinj1 = 0.0f, pinj2 = 0.0f, pinj3 = 0.0f;
@@ -563,7 +558,8 @@ struct HcPrefillDownCore {
         }
 
         if (hover) {
-            TNX_FOR_HELD_V(acc, i_) acc[i_] = TNX_NAN;
+            #pragma clang loop unroll(full)
+            for (short i_ = 0; i_ < CAP; ++i_) acc[i_] = TNX_NAN;
         }
 
         device half* down_part = Store::downPartPtr(b);
