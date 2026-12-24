@@ -179,6 +179,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16", 2 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
     // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
@@ -241,6 +243,8 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
+    .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
     .{ "hc_silu_quant_rf_part_inj_f16", " = alloca [8 x float]," },
     .{ "hc_silu_quant_rf_part_f16", " = alloca [8 x float]," },

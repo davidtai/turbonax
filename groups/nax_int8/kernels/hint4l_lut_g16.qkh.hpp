@@ -25,6 +25,40 @@ constant int8_t TNX_HINT4_LUT_G16_I8[256] = {
     -117,  -88,  -73,  -56,  -42,  -29,  -17,   -6,    6,   17,   29,   42,   56,   73,   88,  117,
     -127,  -91,  -75,  -58,  -44,  -31,  -18,   -6,    6,   18,   31,   44,   58,   75,   91,  127
 };
+
+namespace qs_hooks {
+
+/// Single-owner HINT4L-G16 chunk16 unpack helper shared across Coop Stage-1 and Stage-2
+/// inline 4-bit weight hooks (unpacks 16 packed 4-bit nibbles from `pw` using LUT row `m4`
+/// into 16 `int8_t` bytes packed as `uint4`).
+static QS_DEVICE QS_FORCEINLINE uint4 tnx_hint4l_g16_unpack_chunk16(uint2 pw, uint m4) {
+    const constant int8_t* lut = ::TNX_HINT4_LUT_G16_I8 + (m4 << 4);
+    const uint a = pw.x;
+    const uint b = pw.y;
+    const uint p0 =
+        uint(uchar(lut[a & 0xFu])) |
+        (uint(uchar(lut[(a >> 4) & 0xFu])) << 8) |
+        (uint(uchar(lut[(a >> 8) & 0xFu])) << 16) |
+        (uint(uchar(lut[(a >> 12) & 0xFu])) << 24);
+    const uint p1 =
+        uint(uchar(lut[(a >> 16) & 0xFu])) |
+        (uint(uchar(lut[(a >> 20) & 0xFu])) << 8) |
+        (uint(uchar(lut[(a >> 24) & 0xFu])) << 16) |
+        (uint(uchar(lut[(a >> 28) & 0xFu])) << 24);
+    const uint p2 =
+        uint(uchar(lut[b & 0xFu])) |
+        (uint(uchar(lut[(b >> 4) & 0xFu])) << 8) |
+        (uint(uchar(lut[(b >> 8) & 0xFu])) << 16) |
+        (uint(uchar(lut[(b >> 12) & 0xFu])) << 24);
+    const uint p3 =
+        uint(uchar(lut[(b >> 16) & 0xFu])) |
+        (uint(uchar(lut[(b >> 20) & 0xFu])) << 8) |
+        (uint(uchar(lut[(b >> 24) & 0xFu])) << 16) |
+        (uint(uchar(lut[(b >> 28) & 0xFu])) << 24);
+    return uint4(p0, p1, p2, p3);
+}
+
+} // namespace qs_hooks
 #endif
 
 #endif // TNX_HINT4_LUT_G16_QKH_HPP
