@@ -23,6 +23,7 @@ pub const SUPPORTED_HIDDEN: u32 = 2048;
 pub const SUPPORTED_CONV_KS: u32 = 2;
 pub const SUPPORTED_CONV_GS: u32 = 16;
 pub const SUPPORTED_CONV_GROUPS: u32 = SUPPORTED_HIDDEN / SUPPORTED_CONV_GS; // 128
+pub const SUPPORTED_DYN_CONV_FIXED_LBS = [_]u32{ 2, 3, 4, 8 };
 pub const SUPPORTED_HQ: u32 = 16;
 pub const SUPPORTED_HKV: u32 = 2;
 pub const SUPPORTED_HEAD_DIM: u32 = 128;
@@ -298,6 +299,38 @@ pub const graph_dflash2_dyn_conv_v2_s1_bf16 = makeSimpleMapGraph(
     VT_BF16,
 );
 
+// Served fixed-length DynConv V2 specializations (`L in {2, 3, 4, 8}`, zero scalar params binding).
+fn makeDynConvFixedGraph(comptime id: []const u8, comptime loader_sym: []const u8, comptime stage: u32) tree.Graph {
+    const in_ops: []const c.OperandDecl = if (stage == 0)
+        &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16) }
+    else
+        &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16), roBuf("res", VT_BF16) };
+    return makeSimpleMapGraph(
+        id,
+        "dflash2/dflash2_dyn_conv_v2_core.qkh.hpp",
+        loader_sym,
+        "Dflash2DynConvV2Store",
+        "Dflash2DynConvV2Core",
+        in_ops,
+        &.{woBuf("y", VT_BF16)},
+        &.{},
+        0,
+        SUPPORTED_HIDDEN,
+        SUPPORTED_HIDDEN,
+        VT_BF16,
+        VT_BF16,
+    );
+}
+
+pub const graph_dflash2_dyn_conv_v2_s0_lb2_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s0_lb2_bf16", "Dflash2DynConvV2S0Lb2Loader", 0);
+pub const graph_dflash2_dyn_conv_v2_s0_lb3_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s0_lb3_bf16", "Dflash2DynConvV2S0Lb3Loader", 0);
+pub const graph_dflash2_dyn_conv_v2_s0_lb4_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s0_lb4_bf16", "Dflash2DynConvV2S0Lb4Loader", 0);
+pub const graph_dflash2_dyn_conv_v2_s0_lb8_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s0_lb8_bf16", "Dflash2DynConvV2S0Lb8Loader", 0);
+pub const graph_dflash2_dyn_conv_v2_s1_lb2_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb2_bf16", "Dflash2DynConvV2S1Lb2Loader", 1);
+pub const graph_dflash2_dyn_conv_v2_s1_lb3_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb3_bf16", "Dflash2DynConvV2S1Lb3Loader", 1);
+pub const graph_dflash2_dyn_conv_v2_s1_lb4_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb4_bf16", "Dflash2DynConvV2S1Lb4Loader", 1);
+pub const graph_dflash2_dyn_conv_v2_s1_lb8_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb8_bf16", "Dflash2DynConvV2S1Lb8Loader", 1);
+
 // ── 2. KV Norm+RoPE (L24) ──
 pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     "dflash2_kv_norm_rope_bf16",
@@ -490,6 +523,14 @@ pub const graph_dflash2_overlap_verdict_i32 = makeSimpleMapGraph(
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s0_bf16 },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb2_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb3_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb4_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb8_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb2_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb3_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb4_bf16 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb8_bf16 },
     .{ .graph = graph_dflash2_kv_norm_rope_bf16 },
     .{ .graph = graph_dflash2_qkv_norm_rope_bf16 },
     .{ .graph = graph_dflash2_swiglu_bf16 },
@@ -507,5 +548,20 @@ comptime {
     for (GRAPHS) |entry| {
         const abi = params.deriveRootAbiLayout(entry.graph.single, .metal);
         if (abi.buffers.len == 0) @compileError("expected at least 1 buffer in dflash2 graph");
+    }
+    const fixed_dyn_graphs = [_]tree.Graph{
+        graph_dflash2_dyn_conv_v2_s0_lb2_bf16,
+        graph_dflash2_dyn_conv_v2_s0_lb3_bf16,
+        graph_dflash2_dyn_conv_v2_s0_lb4_bf16,
+        graph_dflash2_dyn_conv_v2_s0_lb8_bf16,
+        graph_dflash2_dyn_conv_v2_s1_lb2_bf16,
+        graph_dflash2_dyn_conv_v2_s1_lb3_bf16,
+        graph_dflash2_dyn_conv_v2_s1_lb4_bf16,
+        graph_dflash2_dyn_conv_v2_s1_lb8_bf16,
+    };
+    for (fixed_dyn_graphs) |g| {
+        if (params.deriveRootAbiLayout(g.single, .metal).hasParamsBinding()) {
+            @compileError("fixed-length dyn_conv graph must have zero scalar params binding");
+        }
     }
 }

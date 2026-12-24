@@ -10,6 +10,15 @@ pub const planAttnSplits = dispatch.planAttnSplits;
 
 pub const dyn_conv_s0_bundle = dispatch.dyn_conv_s0_bundle;
 pub const dyn_conv_s1_bundle = dispatch.dyn_conv_s1_bundle;
+pub const dyn_conv_s0_lb2_bundle = dispatch.dyn_conv_s0_lb2_bundle;
+pub const dyn_conv_s0_lb3_bundle = dispatch.dyn_conv_s0_lb3_bundle;
+pub const dyn_conv_s0_lb4_bundle = dispatch.dyn_conv_s0_lb4_bundle;
+pub const dyn_conv_s0_lb8_bundle = dispatch.dyn_conv_s0_lb8_bundle;
+pub const dyn_conv_s1_lb2_bundle = dispatch.dyn_conv_s1_lb2_bundle;
+pub const dyn_conv_s1_lb3_bundle = dispatch.dyn_conv_s1_lb3_bundle;
+pub const dyn_conv_s1_lb4_bundle = dispatch.dyn_conv_s1_lb4_bundle;
+pub const dyn_conv_s1_lb8_bundle = dispatch.dyn_conv_s1_lb8_bundle;
+pub const dynConvBundleFor = dispatch.dynConvBundleFor;
 pub const kv_norm_rope_bundle = dispatch.kv_norm_rope_bundle;
 pub const qkv_norm_rope_bundle = dispatch.qkv_norm_rope_bundle;
 pub const swiglu_bundle = dispatch.swiglu_bundle;

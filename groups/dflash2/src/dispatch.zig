@@ -86,6 +86,68 @@ pub const dyn_conv_s1_bundle: qs.KernelBundle = .{
     .msl_source = gen.dflash2_dyn_conv_v2_s1_bf16_metal_msl,
     .math_mode = gen.dflash2_dyn_conv_v2_s1_bf16_metal_math_mode,
 };
+pub const dyn_conv_s0_lb2_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s0_lb2_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s0_lb2_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s0_lb2_bf16_metal_math_mode,
+};
+pub const dyn_conv_s0_lb3_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s0_lb3_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s0_lb3_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s0_lb3_bf16_metal_math_mode,
+};
+pub const dyn_conv_s0_lb4_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s0_lb4_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s0_lb4_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s0_lb4_bf16_metal_math_mode,
+};
+pub const dyn_conv_s0_lb8_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s0_lb8_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s0_lb8_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s0_lb8_bf16_metal_math_mode,
+};
+pub const dyn_conv_s1_lb2_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_lb2_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s1_lb2_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s1_lb2_bf16_metal_math_mode,
+};
+pub const dyn_conv_s1_lb3_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_lb3_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s1_lb3_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s1_lb3_bf16_metal_math_mode,
+};
+pub const dyn_conv_s1_lb4_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_lb4_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s1_lb4_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s1_lb4_bf16_metal_math_mode,
+};
+pub const dyn_conv_s1_lb8_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_dyn_conv_v2_s1_lb8_bf16_metal_fn,
+    .msl_source = gen.dflash2_dyn_conv_v2_s1_lb8_bf16_metal_msl,
+    .math_mode = gen.dflash2_dyn_conv_v2_s1_lb8_bf16_metal_math_mode,
+};
+
+/// Single-owner selector for DynConv V2: served fixed lengths `{2, 3, 4, 8}` use the zero-param
+/// specialized bundles; any other positive `lb_len` uses the generic dynamic-length bundle.
+pub fn dynConvBundleFor(stage: u32, lb_len: u32) Error!qs.KernelBundle {
+    if (stage > 1 or lb_len == 0) return error.InvalidShape;
+    if (stage == 0) {
+        return switch (lb_len) {
+            2 => dyn_conv_s0_lb2_bundle,
+            3 => dyn_conv_s0_lb3_bundle,
+            4 => dyn_conv_s0_lb4_bundle,
+            8 => dyn_conv_s0_lb8_bundle,
+            else => dyn_conv_s0_bundle,
+        };
+    }
+    return switch (lb_len) {
+        2 => dyn_conv_s1_lb2_bundle,
+        3 => dyn_conv_s1_lb3_bundle,
+        4 => dyn_conv_s1_lb4_bundle,
+        8 => dyn_conv_s1_lb8_bundle,
+        else => dyn_conv_s1_bundle,
+    };
+}
 pub const kv_norm_rope_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_kv_norm_rope_bf16_metal_fn,
     .msl_source = gen.dflash2_kv_norm_rope_bf16_metal_msl,
@@ -237,6 +299,30 @@ const DYN_CONV_S0_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_con
 const DYN_CONV_S1_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_bf16_metal_fn, .init(.{
     .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
 }));
+const DYN_CONV_S0_LB2_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_conv_v2_s0_lb2_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S0_LB3_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_conv_v2_s0_lb3_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S0_LB4_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_conv_v2_s0_lb4_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S0_LB8_CONTRACT = makeDummyContract(DynConvS0Arg, gen.dflash2_dyn_conv_v2_s0_lb8_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S1_LB2_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_lb2_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S1_LB3_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_lb3_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S1_LB4_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_lb4_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
+const DYN_CONV_S1_LB8_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn_conv_v2_s1_lb8_bf16_metal_fn, .init(.{
+    .x = roArg(.bfloat16), .dyn_flat = roArg(.bfloat16), .base = roArg(.bfloat16), .res = roArg(.bfloat16), .y = woArg(.bfloat16),
+}));
 
 pub fn validateDynConv(spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
     if (spec.stage > 1 or spec.l_len == 0 or spec.lb_len == 0 or spec.l_len % spec.lb_len != 0) return error.InvalidShape;
@@ -260,33 +346,85 @@ pub fn validateDynConv(spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Ten
 
 pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
     try validateDynConv(spec, x, dyn_flat, base, res_opt, y);
-    const p: DynConvParams = .{ .lb_len = spec.lb_len };
+    const bundle = try dynConvBundleFor(spec.stage, spec.lb_len);
+    try checkPso(pso, bundle, 256);
     const gx: u32 = graphs.SUPPORTED_HIDDEN / 256; // 8 (exact for H=2048)
     if (spec.stage == 0) {
-        try checkPso(pso, dyn_conv_s0_bundle, 256);
         const facts: op_contract.Facts(DynConvS0Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .y = y.facts() });
-        const v = try op_contract.validate(&DYN_CONV_S0_CONTRACT, .metal, &facts, {});
+        const v = switch (spec.lb_len) {
+            2 => try op_contract.validate(&DYN_CONV_S0_LB2_CONTRACT, .metal, &facts, {}),
+            3 => try op_contract.validate(&DYN_CONV_S0_LB3_CONTRACT, .metal, &facts, {}),
+            4 => try op_contract.validate(&DYN_CONV_S0_LB4_CONTRACT, .metal, &facts, {}),
+            8 => try op_contract.validate(&DYN_CONV_S0_LB8_CONTRACT, .metal, &facts, {}),
+            else => try op_contract.validate(&DYN_CONV_S0_CONTRACT, .metal, &facts, {}),
+        };
         const root = graphs.graph_dflash2_dyn_conv_v2_s0_bf16.single;
+        comptime {
+            for ([_]fusion.tree.Graph{
+                graphs.graph_dflash2_dyn_conv_v2_s0_lb2_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s0_lb3_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s0_lb4_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s0_lb8_bf16,
+            }) |fg| {
+                if (bufSlot(fg.single, "x") != bufSlot(root, "x") or
+                    bufSlot(fg.single, "dyn_flat") != bufSlot(root, "dyn_flat") or
+                    bufSlot(fg.single, "base") != bufSlot(root, "base") or
+                    bufSlot(fg.single, "y") != bufSlot(root, "y"))
+                    @compileError("fixed-length dyn_conv s0 buffer slots diverged from generic graph");
+            }
+        }
         try enc.bindPipeline(v.ticket(), pso);
         try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
         try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
         try enc.setTensor(y, comptime bufSlot(root, "y"));
-        try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+        switch (spec.lb_len) {
+            2, 3, 4, 8 => {},
+            else => {
+                const p: DynConvParams = .{ .lb_len = spec.lb_len };
+                try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+            },
+        }
         try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
     } else {
-        try checkPso(pso, dyn_conv_s1_bundle, 256);
         const res = res_opt.?;
         const facts: op_contract.Facts(DynConvS1Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .res = res.facts(), .y = y.facts() });
-        const v = try op_contract.validate(&DYN_CONV_S1_CONTRACT, .metal, &facts, {});
+        const v = switch (spec.lb_len) {
+            2 => try op_contract.validate(&DYN_CONV_S1_LB2_CONTRACT, .metal, &facts, {}),
+            3 => try op_contract.validate(&DYN_CONV_S1_LB3_CONTRACT, .metal, &facts, {}),
+            4 => try op_contract.validate(&DYN_CONV_S1_LB4_CONTRACT, .metal, &facts, {}),
+            8 => try op_contract.validate(&DYN_CONV_S1_LB8_CONTRACT, .metal, &facts, {}),
+            else => try op_contract.validate(&DYN_CONV_S1_CONTRACT, .metal, &facts, {}),
+        };
         const root = graphs.graph_dflash2_dyn_conv_v2_s1_bf16.single;
+        comptime {
+            for ([_]fusion.tree.Graph{
+                graphs.graph_dflash2_dyn_conv_v2_s1_lb2_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s1_lb3_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s1_lb4_bf16,
+                graphs.graph_dflash2_dyn_conv_v2_s1_lb8_bf16,
+            }) |fg| {
+                if (bufSlot(fg.single, "x") != bufSlot(root, "x") or
+                    bufSlot(fg.single, "dyn_flat") != bufSlot(root, "dyn_flat") or
+                    bufSlot(fg.single, "base") != bufSlot(root, "base") or
+                    bufSlot(fg.single, "res") != bufSlot(root, "res") or
+                    bufSlot(fg.single, "y") != bufSlot(root, "y"))
+                    @compileError("fixed-length dyn_conv s1 buffer slots diverged from generic graph");
+            }
+        }
         try enc.bindPipeline(v.ticket(), pso);
         try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
         try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
         try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
         try enc.setTensor(y, comptime bufSlot(root, "y"));
-        try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+        switch (spec.lb_len) {
+            2, 3, 4, 8 => {},
+            else => {
+                const p: DynConvParams = .{ .lb_len = spec.lb_len };
+                try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
+            },
+        }
         try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
     }
 }
@@ -837,6 +975,19 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     const y = dummyTensor(5, 0, 8 * 2048, .bfloat16);
     try validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 0 }, x, dyn, base, null, y);
     try validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 1 }, x, dyn, base, res, y);
+    try validateDynConv(.{ .l_len = 8, .lb_len = 4, .stage = 0 }, x, dyn, base, null, y);
+    try std.testing.expectEqualStrings(dyn_conv_s0_lb2_bundle.fn_name_z, (try dynConvBundleFor(0, 2)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s0_lb3_bundle.fn_name_z, (try dynConvBundleFor(0, 3)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s0_lb4_bundle.fn_name_z, (try dynConvBundleFor(0, 4)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s0_lb8_bundle.fn_name_z, (try dynConvBundleFor(0, 8)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s1_lb2_bundle.fn_name_z, (try dynConvBundleFor(1, 2)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s1_lb3_bundle.fn_name_z, (try dynConvBundleFor(1, 3)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s1_lb4_bundle.fn_name_z, (try dynConvBundleFor(1, 4)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s1_lb8_bundle.fn_name_z, (try dynConvBundleFor(1, 8)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s0_bundle.fn_name_z, (try dynConvBundleFor(0, 6)).fn_name_z);
+    try std.testing.expectEqualStrings(dyn_conv_s1_bundle.fn_name_z, (try dynConvBundleFor(1, 6)).fn_name_z);
+    try std.testing.expectError(error.InvalidShape, dynConvBundleFor(0, 0));
+    try std.testing.expectError(error.InvalidShape, dynConvBundleFor(2, 8));
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 2 }, x, dyn, base, res, y));
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 7, .lb_len = 4, .stage = 0 }, x, dyn, base, null, y));
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 1 }, x, dyn, base, null, y));
