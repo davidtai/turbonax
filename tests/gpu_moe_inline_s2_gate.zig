@@ -673,7 +673,10 @@ fn verifyLiveDomainBoundaries(ctx: *qs.Context) !void {
             try std.testing.expectError(error.InvalidShape, res);
         }
     }
-    std.debug.print("[moe-inline-s2-PARITY] live contract refuses M=511 and M=4097 for bm32 & bm64 PASS\n", .{});
+    std.debug.print("[moe-inline-s2-PARITY] live contract refuses M={d} and M={d} for bm32 & bm64 PASS\n", .{
+        coop.STAGE2_HINT4L_BM64_DOMAIN.min_m - 1,
+        coop.STAGE2_HINT4L_BM64_DOMAIN.max_m + 1,
+    });
 }
 
 fn verifyQsrvUnpackW2BitExact(

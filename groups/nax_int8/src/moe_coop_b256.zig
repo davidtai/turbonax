@@ -88,8 +88,8 @@ pub const STAGE1_SPLITW_DOMAIN: CoopStage1Domain = .{
     .max_max_tiles = 8192,
 };
 
-/// Single-owner allowed domain for Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`):
-/// bit-identical Path 3 (`512..4096` rows, `total_pairs == M * 8`) with existing Stage-2 DET5.
+/// Single-owner allowed domain for Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1` dual-`wb`):
+/// upper bound pinned by M5 Ultra crossover measurement (`graphs.STAGE1_HINT4L_MAX_M`).
 pub const STAGE1_HINT4L_DOMAIN: CoopStage1Domain = .{
     .min_m = graphs.STAGE1_HINT4L_MIN_M,
     .max_m = graphs.STAGE1_HINT4L_MAX_M,
@@ -143,7 +143,8 @@ pub const STAGE2_BM64_DOMAIN: CoopStage2Domain = .{
     .max_max_tiles = 8192,
 };
 
-/// Single-owner allowed domains for Inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`512..4096` rows).
+/// Single-owner allowed domains for Inline 4-bit HINT4L-G16 Coop Stage-2 DET5
+/// (upper bound pinned by M5 Ultra crossover measurement: `graphs.STAGE2_HINT4L_MAX_M`).
 pub const STAGE2_HINT4L_BM32_DOMAIN: CoopStage2Domain = .{
     .bm = 32,
     .sub_n = 2,
@@ -1466,7 +1467,9 @@ test "host: Coop Stage-2 DET5 contracts accept min/max bounds for BM32 & BM64 an
 test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refuses one-past, alignment, dtype, aliasing" {
     const dom = STAGE1_HINT4L_DOMAIN;
     try std.testing.expectEqual(@as(u32, 512), dom.min_m);
-    try std.testing.expectEqual(@as(u32, 4096), dom.max_m);
+    try std.testing.expectEqual(@as(u32, 4608), dom.max_m);
+    try std.testing.expectEqual(graphs.STAGE1_HINT4L_MIN_M, dom.min_m);
+    try std.testing.expectEqual(graphs.STAGE1_HINT4L_MAX_M, dom.max_m);
     for ([_]struct { m: u32, e: u32, tiles: u32 }{
         .{ .m = dom.min_m, .e = dom.min_e, .tiles = dom.min_max_tiles },
         .{ .m = 1872, .e = dom.max_e, .tiles = 512 },
@@ -1588,7 +1591,9 @@ test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for 
     for ([_]Stage2BmVariant{ .bm32, .bm64 }) |variant| {
         const dom = if (variant == .bm32) STAGE2_HINT4L_BM32_DOMAIN else STAGE2_HINT4L_BM64_DOMAIN;
         try std.testing.expectEqual(@as(u32, 512), dom.min_m);
-        try std.testing.expectEqual(@as(u32, 4096), dom.max_m);
+        try std.testing.expectEqual(@as(u32, 7168), dom.max_m);
+        try std.testing.expectEqual(graphs.STAGE2_HINT4L_MIN_M, dom.min_m);
+        try std.testing.expectEqual(graphs.STAGE2_HINT4L_MAX_M, dom.max_m);
         for ([_]struct { m: u32, e: u32, tiles: u32 }{
             .{ .m = dom.min_m, .e = dom.min_e, .tiles = dom.min_max_tiles },
             .{ .m = 1004, .e = dom.max_e, .tiles = 512 },
