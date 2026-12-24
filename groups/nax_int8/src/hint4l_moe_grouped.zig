@@ -29,7 +29,7 @@ pub const S2_SGS: u32 = 8;
 pub const S2_ITERS: u32 = 2;
 pub const S2_N_BLOCKS: u32 = (S2_N + S2_SGS * (2 * S2_ITERS) - 1) / (S2_SGS * (2 * S2_ITERS)); // 64
 
-pub const GROUPED_MAX_M: u32 = 16; // covers served M=4..16 (max_u=32..128)
+pub const GROUPED_MAX_M: u32 = 16; // covers M=4..16 (served recording has grouped rows at max_u=32..96)
 
 pub const Hint4lGroupedS1Domain = struct {
     min_m: u32 = 4,

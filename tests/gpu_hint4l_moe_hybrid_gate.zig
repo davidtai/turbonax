@@ -8,7 +8,7 @@
 //!   - Hot S1:     `nax_int8_hint4l_moe_hot_s1_ws_bf16` vs `MODE 24`
 //!   - Cold S2:    `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` vs `MODE 17` slot 16 (`H4_COLD_OFFSET=1`, `H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=1`)
 //!   - Hot S2:     `nax_int8_hint4l_moe_hot_s2_ws_bf16` vs `MODE 25`
-//!   - Both arms compiled in `.fast` (matching served plugin `src/hint4l/moe.zig:4779,4902`).
+//!   - Both arms compiled in `.mlx_safe` (matching `tests/data/qwen4-served-dispatches.tsv` MATH_MODE for served plugin `14487ec6` / `quicksilver` `#1253`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -61,6 +61,47 @@ const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
 const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
+const served_dispatches_tsv = @embedFile("served_dispatches_tsv");
+
+const ServedMathModes = struct {
+    cold_s1: qs.MathMode,
+    hot_s1: qs.MathMode,
+    cold_s2: qs.MathMode,
+    hot_s2: qs.MathMode,
+    grp_s1: qs.MathMode,
+    grp_s2: qs.MathMode,
+};
+
+fn parseMathModeName(s: []const u8) !qs.MathMode {
+    return std.meta.stringToEnum(qs.MathMode, s) orelse error.UnknownTsvMathMode;
+}
+
+fn lookupTsvMathMode(base_name: []const u8) !qs.MathMode {
+    var found: ?qs.MathMode = null;
+    var lines = std.mem.splitScalar(u8, served_dispatches_tsv, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "SERVED_RUNS:") or
+            std.mem.startsWith(u8, line, "UNIQUE_PIPELINES=") or
+            std.mem.startsWith(u8, line, "PIPELINE\t"))
+            continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        _ = cols.next() orelse continue; // 0: PIPELINE
+        _ = cols.next() orelse continue; // 1: P01_CNT
+        _ = cols.next() orelse continue; // 2: SHORT_CNT
+        const col_base = cols.next() orelse continue; // 3: BASE_NAME
+        if (!std.mem.eql(u8, col_base, base_name)) continue;
+        _ = cols.next() orelse continue; // 4: TEMPLATES
+        const col_mode = cols.next() orelse return error.MissingTsvMathMode; // 5: MATH_MODE
+        const parsed = try parseMathModeName(col_mode);
+        if (found) |prev| {
+            if (prev != parsed) return error.ConflictingTsvMathMode;
+        } else {
+            found = parsed;
+        }
+    }
+    return found orelse error.TsvKernelNotFound;
+}
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
@@ -294,12 +335,18 @@ fn runHybridCase(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     h4_fast_hdr: []const u8,
+    modes: ServedMathModes,
+    row_line: u32,
     tag: []const u8,
     m: u32,
     mode: DistMode,
+    calls_weight: f64,
+    is_served_shape: bool,
     run_oracle: bool,
     run_mutants: bool,
     do_timing: bool,
+    served_tracker: *harness.SpeedGateTracker,
+    all_tracker: *harness.SpeedGateTracker,
     w1: qs.Tensor,
     ms1: qs.Tensor,
     ws1: qs.Tensor,
@@ -395,7 +442,7 @@ fn runHybridCase(
     var sync2 = try allocInput(ctx, &.{1}, .uint32);
     defer sync2.deinit();
 
-    // Compile verbatim v1 kernels in `.fast` (exact plugin `src/hint4l/moe.zig:2761,2762,2866,2896`)
+    // Compile verbatim v1 kernels in the TSV-recorded served `MATH_MODE` (`L165..L168`)
     const hdr_cs1 = try std.fmt.allocPrint(
         allocator,
         "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S1_REUSE 0\n#define H4_S1_OUT_SORTED 1\n#define H4_S1_FIX57 0\n#define H4_COLD_OFFSET 1\n{s}\n",
@@ -424,7 +471,7 @@ fn runHybridCase(
     const cold_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES", "HOT_META" };
     const cs1_ins = [_]qs.Tensor{ x1.t, w1, ms1, ws1, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, dummy_scores_f32.t, hot_meta.t };
     const cs1_outs = [_]qs.Tensor{y1_v1.t};
-    var v1_cs1 = try compileV1Custom(allocator, ctx, hyb.COLD_S1_BUNDLE.math_mode, "hint4l_moe_s1_sorted_out_cold", hdr_cs1, v1_hint4l_moe_src, &cold_in_names, &.{"Y"}, &.{
+    var v1_cs1 = try compileV1Custom(allocator, ctx, modes.cold_s1, "hint4l_moe_s1_sorted_out_cold", hdr_cs1, v1_hint4l_moe_src, &cold_in_names, &.{"Y"}, &.{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ST", .value = .{ .dtype = .float32 } },
@@ -440,7 +487,7 @@ fn runHybridCase(
     const hs1_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "HOT_TILES", "HOT_META", "SORTED_PAIR", "Y_IN" };
     const hs1_ins = [_]qs.Tensor{ x1.t, w1, ms1, ws1, hot_tiles.t, hot_meta.t, sorted_pair.t, y1_v1.t };
     const hs1_outs = [_]qs.Tensor{sync1.t};
-    var v1_hs1 = try compileV1Custom(allocator, ctx, hyb.HOT_S1_BUNDLE.math_mode, "hint4l_moe_hot_s1_ws_bf16", hdr_hs1, v1_hint4l_moe_src, &hs1_in_names, &.{"SYNC"}, &.{
+    var v1_hs1 = try compileV1Custom(allocator, ctx, modes.hot_s1, "hint4l_moe_hot_s1_ws_bf16", hdr_hs1, v1_hint4l_moe_src, &hs1_in_names, &.{"SYNC"}, &.{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "N", .value = .{ .int = s1_n } },
         .{ .name = "K", .value = .{ .int = s1_k } },
@@ -496,7 +543,7 @@ fn runHybridCase(
     scores_flat.owner = scores.t.owner;
     const cs2_ins = [_]qs.Tensor{ act_rot.t, w2, ms2, ws2, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, scores_flat, hot_meta.t };
     const cs2_outs = [_]qs.Tensor{y2_v1.t};
-    var v1_cs2 = try compileV1Custom(allocator, ctx, hyb.COLD_S2_BUNDLE.math_mode, "hint4l_moe_s2_reuse2_sorted_io_cold", hdr_cs2, v1_hint4l_moe_src, &cold_in_names, &.{"Y"}, &.{
+    var v1_cs2 = try compileV1Custom(allocator, ctx, modes.cold_s2, "hint4l_moe_s2_reuse2_sorted_io_cold", hdr_cs2, v1_hint4l_moe_src, &cold_in_names, &.{"Y"}, &.{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
@@ -512,7 +559,7 @@ fn runHybridCase(
     const hs2_in_names = [_][]const u8{ "ACT_ROT_SORTED", "W", "MS", "WS", "HOT_TILES", "HOT_META", "SORTED_PAIR", "SCORES", "Y_IN" };
     const hs2_ins = [_]qs.Tensor{ act_rot.t, w2, ms2, ws2, hot_tiles.t, hot_meta.t, sorted_pair.t, scores_flat, y2_v1.t };
     const hs2_outs = [_]qs.Tensor{sync2.t};
-    var v1_hs2 = try compileV1Custom(allocator, ctx, hyb.HOT_S2_BUNDLE.math_mode, "hint4l_moe_hot_s2_ws_bf16", hdr_hs2, v1_hint4l_moe_src, &hs2_in_names, &.{"SYNC"}, &.{
+    var v1_hs2 = try compileV1Custom(allocator, ctx, modes.hot_s2, "hint4l_moe_hot_s2_ws_bf16", hdr_hs2, v1_hint4l_moe_src, &hs2_in_names, &.{"SYNC"}, &.{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "N", .value = .{ .int = s2_n } },
         .{ .name = "K", .value = .{ .int = s2_k } },
@@ -838,10 +885,10 @@ fn runHybridCase(
                 } else {
                     insts[ord] = .{
                         .is_v2 = false, .copy_idx = job.copy_idx, .order_idx = ord,
-                        .p_cs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs1.gen.source, v1_cs1.gen.fn_name_z, hyb.COLD_S1_BUNDLE.math_mode, false, tag, "v1_cs1", job.copy_idx, ord),
-                        .p_hs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs1.gen.source, v1_hs1.gen.fn_name_z, hyb.HOT_S1_BUNDLE.math_mode, false, tag, "v1_hs1", job.copy_idx, ord),
-                        .p_cs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs2.gen.source, v1_cs2.gen.fn_name_z, hyb.COLD_S2_BUNDLE.math_mode, false, tag, "v1_cs2", job.copy_idx, ord),
-                        .p_hs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs2.gen.source, v1_hs2.gen.fn_name_z, hyb.HOT_S2_BUNDLE.math_mode, false, tag, "v1_hs2", job.copy_idx, ord),
+                        .p_cs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs1.gen.source, v1_cs1.gen.fn_name_z, modes.cold_s1, false, tag, "v1_cs1", job.copy_idx, ord),
+                        .p_hs1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs1.gen.source, v1_hs1.gen.fn_name_z, modes.hot_s1, false, tag, "v1_hs1", job.copy_idx, ord),
+                        .p_cs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_cs2.gen.source, v1_cs2.gen.fn_name_z, modes.cold_s2, false, tag, "v1_cs2", job.copy_idx, ord),
+                        .p_hs2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_hs2.gen.source, v1_hs2.gen.fn_name_z, modes.hot_s2, false, tag, "v1_hs2", job.copy_idx, ord),
                     };
                 }
             }
@@ -901,9 +948,9 @@ fn runHybridCase(
         }
 
         std.debug.print("  [HYBRID-ABBA] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht, m1, m2, m1 / m2 });
-        if (m1 / m2 < 0.98) {
-            std.debug.print("  [HYBRID-FAIL] {s} ratio={d:.3}x < 0.98x\n", .{ tag, m1 / m2 });
-            return error.HybridSpeedRegression;
+        _ = all_tracker.recordRow(row_line, tag, "hint4l_moe_hybrid_s1_s2", m1, m2, calls_weight);
+        if (is_served_shape) {
+            _ = served_tracker.recordRow(row_line, tag, "hint4l_moe_hybrid_s1_s2", m1, m2, calls_weight);
         }
     } else {
         std.debug.print("  [HYBRID-PARITY] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | y1+y2+out 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht });
@@ -911,6 +958,27 @@ fn runHybridCase(
 }
 
 fn runAll(do_timing: bool) !void {
+    // Derive served math mode directly from `tests/data/qwen4-served-dispatches.tsv` MATH_MODE column
+    // and assert every v2 bundle matches the recorded served mode (fail-closed).
+    const modes: ServedMathModes = .{
+        .cold_s1 = try lookupTsvMathMode("hint4l_moe_s1_sorted_out_cold"),
+        .hot_s1 = try lookupTsvMathMode("hint4l_moe_hot_s1_ws_bf16"),
+        .cold_s2 = try lookupTsvMathMode("hint4l_moe_s2_reuse2_sorted_io_cold"),
+        .hot_s2 = try lookupTsvMathMode("hint4l_moe_hot_s2_ws_bf16"),
+        .grp_s1 = try lookupTsvMathMode("hint4l_moe_grouped_gemv_fast"),
+        .grp_s2 = try lookupTsvMathMode("hint4l_moe_s2_reuse2"),
+    };
+    try std.testing.expectEqual(modes.cold_s1, hyb.COLD_S1_BUNDLE.math_mode);
+    try std.testing.expectEqual(modes.hot_s1, hyb.HOT_S1_BUNDLE.math_mode);
+    try std.testing.expectEqual(modes.cold_s2, hyb.COLD_S2_BUNDLE.math_mode);
+    try std.testing.expectEqual(modes.hot_s2, hyb.HOT_S2_BUNDLE.math_mode);
+    try std.testing.expectEqual(modes.grp_s1, grp.GROUPED_S1_BUNDLE.math_mode);
+    try std.testing.expectEqual(modes.grp_s2, grp.GROUPED_S2_BUNDLE.math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.cold_s1);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.hot_s1);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.cold_s2);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.hot_s2);
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -940,23 +1008,40 @@ fn runAll(do_timing: bool) !void {
     fillU64(ms2.slice(u64), 0x2002);
     fillF32(ws2.slice(f32), 0x2003, 0.008);
 
-    const cases = [_]struct { tag: []const u8, m: u32, mode: DistMode, oracle: bool, mutants: bool }{
-        .{ .tag = "edge_all_cold", .m = 17, .mode = .all_cold, .oracle = false, .mutants = false },
-        .{ .tag = "edge_all_hot", .m = 32, .mode = .all_hot, .oracle = false, .mutants = false },
-        .{ .tag = "edge_exact_64", .m = 48, .mode = .exact_64, .oracle = false, .mutants = false },
-        .{ .tag = "edge_multi_tail", .m = 64, .mode = .multi_tile_tail, .oracle = false, .mutants = false },
-        .{ .tag = "s62_m62_zipf", .m = 62, .mode = .zipf, .oracle = true, .mutants = true },
-        .{ .tag = "short_67_zipf", .m = 67, .mode = .zipf, .oracle = false, .mutants = false },
-        .{ .tag = "short_187_zipf", .m = 187, .mode = .zipf, .oracle = false, .mutants = false },
-        .{ .tag = "wave11_256_zipf", .m = 256, .mode = .zipf, .oracle = false, .mutants = false },
-        .{ .tag = "short_305_zipf", .m = 305, .mode = .zipf, .oracle = false, .mutants = false },
-        .{ .tag = "max_511_zipf", .m = 511, .mode = .zipf, .oracle = false, .mutants = false },
+    const cases = [_]struct {
+        row_line: u32,
+        tag: []const u8,
+        m: u32,
+        mode: DistMode,
+        calls: f64,
+        served: bool,
+        oracle: bool,
+        mutants: bool,
+    }{
+        // Exact served TSV shapes (L165..L168: M=32 max_ht=68 [80 calls], M=49 max_ht=104 [40 calls])
+        .{ .row_line = 165, .tag = "served_32_zipf", .m = 32, .mode = .zipf, .calls = 80.0, .served = true, .oracle = false, .mutants = false },
+        .{ .row_line = 166, .tag = "served_49_zipf", .m = 49, .mode = .zipf, .calls = 40.0, .served = true, .oracle = false, .mutants = false },
+        // Edge-case routing distributions + short-prompt sweep (M=17..511)
+        .{ .row_line = 167, .tag = "edge_all_cold", .m = 17, .mode = .all_cold, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "edge_all_hot", .m = 32, .mode = .all_hot, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "edge_exact_64", .m = 48, .mode = .exact_64, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "edge_multi_tail", .m = 64, .mode = .multi_tile_tail, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "s62_m62_zipf", .m = 62, .mode = .zipf, .calls = 40.0, .served = false, .oracle = true, .mutants = true },
+        .{ .row_line = 165, .tag = "short_67_zipf", .m = 67, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "short_187_zipf", .m = 187, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "wave11_256_zipf", .m = 256, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "short_305_zipf", .m = 305, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "max_511_zipf", .m = 511, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
     };
+
+    var served_tracker: harness.SpeedGateTracker = .{};
+    var all_tracker: harness.SpeedGateTracker = .{};
 
     for (cases) |cs| {
         try runHybridCase(
-            allocator, &ctx, h4_fast_hdr, cs.tag, cs.m, cs.mode,
-            cs.oracle, cs.mutants, do_timing,
+            allocator, &ctx, h4_fast_hdr, modes, cs.row_line, cs.tag, cs.m, cs.mode,
+            cs.calls, cs.served, cs.oracle, cs.mutants, do_timing,
+            &served_tracker, &all_tracker,
             w1.t, ms1.t, ws1.t, w2.t, ms2.t, ws2.t,
         );
     }
@@ -1013,7 +1098,7 @@ fn runAll(do_timing: bool) !void {
         const g_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" };
         const gs1_ins = [_]qs.Tensor{ g_x1.t, w1.t, ms1.t, ws1.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_dum.t };
         const gs1_outs = [_]qs.Tensor{gy1_v1.t};
-        var v1_gs1 = try compileV1Custom(allocator, &ctx, grp.GROUPED_S1_BUNDLE.math_mode, "hint4l_moe_grouped_gemv_fast", hdr_gs1, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
+        var v1_gs1 = try compileV1Custom(allocator, &ctx, modes.grp_s1, "hint4l_moe_grouped_gemv_fast", hdr_gs1, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .float32 } },
             .{ .name = "K", .value = .{ .int = hyb.S1_K } }, .{ .name = "N", .value = .{ .int = hyb.S1_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
             .{ .name = "IS_STAGE1", .value = .{ .int = 1 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 0 } }, .{ .name = "S2_ITERS", .value = .{ .int = 1 } },
@@ -1038,7 +1123,7 @@ fn runAll(do_timing: bool) !void {
         g_sc_flat.owner = g_sc.t.owner;
         const gs2_ins = [_]qs.Tensor{ g_act.t, w2.t, ms2.t, ws2.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_sc_flat };
         const gs2_outs = [_]qs.Tensor{gy2_v1.t};
-        var v1_gs2 = try compileV1Custom(allocator, &ctx, grp.GROUPED_S2_BUNDLE.math_mode, "hint4l_moe_s2_reuse2", hdr_gs2, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
+        var v1_gs2 = try compileV1Custom(allocator, &ctx, modes.grp_s2, "hint4l_moe_s2_reuse2", hdr_gs2, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = hyb.S2_K } }, .{ .name = "N", .value = .{ .int = hyb.S2_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
             .{ .name = "IS_STAGE1", .value = .{ .int = 0 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 1 } }, .{ .name = "S2_ITERS", .value = .{ .int = 2 } },
@@ -1150,8 +1235,8 @@ fn runAll(do_timing: bool) !void {
                     } else {
                         insts[ord] = .{
                             .is_v2 = false, .copy_idx = job.copy_idx, .order_idx = ord,
-                            .p1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs1.gen.source, v1_gs1.gen.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, false, gtag, "v1_gs1", job.copy_idx, ord),
-                            .p2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs2.gen.source, v1_gs2.gen.fn_name_z, grp.GROUPED_S2_BUNDLE.math_mode, false, gtag, "v1_gs2", job.copy_idx, ord),
+                            .p1 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs1.gen.source, v1_gs1.gen.fn_name_z, modes.grp_s1, false, gtag, "v1_gs1", job.copy_idx, ord),
+                            .p2 = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], v1_gs2.gen.source, v1_gs2.gen.fn_name_z, modes.grp_s2, false, gtag, "v1_gs2", job.copy_idx, ord),
                         };
                     }
                 }
@@ -1208,15 +1293,16 @@ fn runAll(do_timing: bool) !void {
                 m2 = medianUs(&v2_meds);
             }
             std.debug.print("  [GROUPED-ABBA] {s:18} M={d:2} (max_m=16) | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ gtag, gm, m1, m2, m1 / m2 });
-            if (m1 / m2 < 0.98) {
-                std.debug.print("  [GROUPED-FAIL] {s} ratio={d:.3}x < 0.98x\n", .{ gtag, m1 / m2 });
-                return error.GroupedSpeedRegression;
-            }
+            _ = all_tracker.recordRow(9, gtag, "hint4l_moe_grouped_s1_s2", m1, m2, 40.0);
         } else {
             std.debug.print("  [GROUPED-PARITY] M={d:2} (raised max_m=16) S1+S2 0-ULP PASS\n", .{gm});
         }
     }
-    std.debug.print("[HYBRID-GATE] ALL {d} hybrid + 4 grouped (M=13..16) shapes PASS (0-ULP vs v1 + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
+    if (do_timing) {
+        try served_tracker.finish(2, "pr62_hybrid_served_L165_L168");
+        try all_tracker.finish(cases.len + 4, "pr62_hybrid_all_plus_grouped_m13_16");
+    }
+    std.debug.print("[HYBRID-GATE] ALL {d} hybrid (incl. served M=32,49) + 4 grouped (M=13..16) shapes PASS (0-ULP vs v1 [TSV mlx_safe] + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
 }
 
 test "gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511" {

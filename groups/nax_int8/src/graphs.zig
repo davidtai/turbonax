@@ -4915,17 +4915,10 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = blk: {
         idx += 1;
     }
     for (EXTRA_GRAPHS) |eg| {
-        const rid = eg.single.id();
-        // Wave 11 Hybrid Hot/Cold MoE kernels match plugin `src/hint4l/moe.zig:4779,4902` -> `.fast`.
-        const is_hybrid_hot_cold =
-            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or
-            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16");
         entries[idx] = .{
             .graph = eg,
             .gemv_tile = null,
-            .math_mode = if (is_hybrid_hot_cold) "fast" else "mlx_safe",
+            .math_mode = "mlx_safe",
         };
         idx += 1;
     }

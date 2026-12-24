@@ -386,22 +386,15 @@ struct Hint4lMoeGroupedS1Core {
             const float t70 = simd_sum(a70);
             const float t71 = simd_sum(a71);
             if (lane == 0u) {
-                const size_t y0 = Store::out_row(p0 + 0u, id0) * size_t(N) + size_t(n0);
-                Y[y0] = bfloat(t00); Y[y0 + 1u] = bfloat(t01);
-                const size_t y1 = Store::out_row(p0 + 1u, id1) * size_t(N) + size_t(n0);
-                Y[y1] = bfloat(t10); Y[y1 + 1u] = bfloat(t11);
-                const size_t y2 = Store::out_row(p0 + 2u, id2) * size_t(N) + size_t(n0);
-                Y[y2] = bfloat(t20); Y[y2 + 1u] = bfloat(t21);
-                const size_t y3 = Store::out_row(p0 + 3u, id3) * size_t(N) + size_t(n0);
-                Y[y3] = bfloat(t30); Y[y3 + 1u] = bfloat(t31);
-                const size_t y4 = Store::out_row(p0 + 4u, id4) * size_t(N) + size_t(n0);
-                Y[y4] = bfloat(t40); Y[y4 + 1u] = bfloat(t41);
-                const size_t y5 = Store::out_row(p0 + 5u, id5) * size_t(N) + size_t(n0);
-                Y[y5] = bfloat(t50); Y[y5 + 1u] = bfloat(t51);
-                const size_t y6 = Store::out_row(p0 + 6u, id6) * size_t(N) + size_t(n0);
-                Y[y6] = bfloat(t60); Y[y6 + 1u] = bfloat(t61);
-                const size_t y7 = Store::out_row(p0 + 7u, id7) * size_t(N) + size_t(n0);
-                Y[y7] = bfloat(t70); Y[y7 + 1u] = bfloat(t71);
+                const uint ids_o[8] = { id0, id1, id2, id3, id4, id5, id6, id7 };
+                const float v0_o[8] = { t00, t10, t20, t30, t40, t50, t60, t70 };
+                const float v1_o[8] = { t01, t11, t21, t31, t41, t51, t61, t71 };
+#pragma clang loop unroll(full)
+                for (int oi = 0; oi < 8; ++oi) {
+                    const size_t y_out = Store::out_row(p0 + uint(oi), ids_o[oi]) * size_t(N) + size_t(n0);
+                    Y[y_out] = bfloat(v0_o[oi]);
+                    Y[y_out + 1u] = bfloat(v1_o[oi]);
+                }
             }
         }
 

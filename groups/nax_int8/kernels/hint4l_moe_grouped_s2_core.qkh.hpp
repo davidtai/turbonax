@@ -246,7 +246,8 @@ struct Hint4lMoeGroupedS2Core {
 #define H4_M17_S2R2_PAIR(P_IDX_)                                                    \
                 do {                                                                \
                     const uint p_cur_ = (P_IDX_);                                   \
-                    const uint x_row_ = Loader::is_sorted_x ? p_cur_ : SORTED_PAIR[p_cur_]; \
+                    const uint id_ = Loader::is_sorted_x ? 0u : SORTED_PAIR[p_cur_]; \
+                    const uint x_row_ = Loader::is_sorted_x ? p_cur_ : id_;         \
                     const device bfloat* xp_ = X_ROT + size_t(x_row_) * size_t(K) + x_off; \
                     float4 x0_, x1_, x2_, x3_;                                      \
                     load_x16_bf16(xp_, x0_, x1_, x2_, x3_);                         \
@@ -269,7 +270,6 @@ struct Hint4lMoeGroupedS2Core {
                         }                                                           \
                     } else {                                                        \
                         if (sub16 == 0u) {                                          \
-                            const uint id_ = SORTED_PAIR[p_cur_];                   \
                             v_ *= float(SCORES[id_]);                               \
                             Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_); \
                         }                                                           \
@@ -292,7 +292,8 @@ struct Hint4lMoeGroupedS2Core {
                 }
 #undef H4_M17_S2R2_PAIR
             } else if (p_idx < p_hi) {
-                const uint x_row = Loader::is_sorted_x ? p_idx : SORTED_PAIR[p_idx];
+                const uint id = Loader::is_sorted_x ? 0u : SORTED_PAIR[p_idx];
+                const uint x_row = Loader::is_sorted_x ? p_idx : id;
                 const device bfloat* xp = X_ROT + size_t(x_row) * size_t(K) + x_off;
                 const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
                 const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
@@ -312,7 +313,6 @@ struct Hint4lMoeGroupedS2Core {
                     }
                 } else {
                     if (sub16 == 0u) {
-                        const uint id = SORTED_PAIR[p_idx];
                         tot *= float(SCORES[id]);
                         Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
                     }

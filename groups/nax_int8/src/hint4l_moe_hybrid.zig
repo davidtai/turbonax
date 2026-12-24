@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed OpContract dispatchers & single-owner Domains for Wave 11 Hybrid Hot/Cold
-//! BF16 NAX HINT4L-G16 MoE (`1 <= M <= 511`, `T_HOT = 4`, `total_pairs <= 4096`):
-//!   - Cold Stage-1: `nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`
+//! BF16 NAX HINT4L-G16 MoE (`17 <= M <= 511`, `E == 256`, `T_HOT = 4`, `total_pairs <= 4088`):
+//!   - Cold Stage-1 (`L167`): `nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`
 //!     (`HINT4_MOE_MODE == 17`, `H4_COLD_OFFSET=1`, `H4_S1_OUT_SORTED=1`, `K=2048`, `N=1024`, `TG=(32,8,1)`)
-//!   - Hot Stage-1:  `nax_int8_hint4l_moe_hot_s1_ws_bf16`
+//!   - Hot Stage-1 (`L165`):  `nax_int8_hint4l_moe_hot_s1_ws_bf16`
 //!     (`HINT4_MOE_MODE == 24`, `BM_STEP=16`, `MAX_MSTEPS=4`, `BN=64`, `BK=64`, `NSG=4`, `SMEM=16384B`, `TG=(128,1,1)`)
-//!   - Cold Stage-2: `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16`
+//!   - Cold Stage-2 (`L168`): `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16`
 //!     (`HINT4_MOE_MODE == 17`, `H4_COLD_OFFSET=1`, `H4_S2_REUSE=2`, `H4_S2_OUT_SORTED=1`, `H4_S2_SORTED_X=1`, `K=512`, `N=2048`, `TG=(32,8,1)`)
-//!   - Hot Stage-2:  `nax_int8_hint4l_moe_hot_s2_ws_bf16`
+//!   - Hot Stage-2 (`L166`):  `nax_int8_hint4l_moe_hot_s2_ws_bf16`
 //!     (`HINT4_MOE_MODE == 25`, `DIRECT_X`, `w_tg[2]`, `BM_STEP=16`, `MAX_MSTEPS=4`, `BN=64`, `BK=64`, `NSG=4`, `SMEM=16384B`, `TG=(128,1,1)`)
 //!
-//! Ordering contract (Quicksilver single-CB concurrent encoder):
-//!   Cold S1 writes sorted rows `[EXP_OFF[num_hot], P)` and Hot S1 writes disjoint sorted rows
-//!   `[0, EXP_OFF[num_hot])` of the SAME `y1_sorted [P, 1024]` buffer, so they run concurrently
-//!   with zero dummy `SYNC` buffer; caller MUST place `enc.memoryBarrierBuffers()` before
-//!   `encodeSwigluRot`. Same disjoint-row property holds for Cold S2 + Hot S2 -> `y2_sorted [P, 2048]`
-//!   before `encodeSumTopkSharedInv`.
+//! Ordering contract (Quicksilver single-CommandBuffer encoder):
+//!   1. Caller MUST issue `enc.memoryBarrierBuffers()` between `encodeMoeGroupSmallMHybrid`
+//!      (producer of `active_exp`, `exp_off`, `num_active`, `sorted_pair`, `hot_tiles`, `hot_meta`)
+//!      and Cold S1 / Hot S1 (and before reading `x_rot` if written earlier in the same encoder).
+//!   2. Cold S1 writes sorted rows `[EXP_OFF[num_hot], P)` and Hot S1 writes disjoint sorted rows
+//!      `[0, EXP_OFF[num_hot])` of the SAME `y1_sorted [P, 1024]` buffer, with zero dummy `SYNC`
+//!      buffer (disjoint outputs allow either serial or concurrent dispatch without an intervening
+//!      barrier); caller MUST place `enc.memoryBarrierBuffers()` after both S1 kernels before
+//!      `encodeSwigluRot`.
+//!   3. Same disjoint-row property holds for Cold S2 + Hot S2 -> `y2_sorted [P, 2048]`, with
+//!      `enc.memoryBarrierBuffers()` after `encodeSwigluRot` and after both S2 kernels before
+//!      `encodeSumTopkSharedInv`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -47,13 +53,14 @@ pub const S2_COLD_N_BLOCKS: u32 = (S2_N + S2_COLD_SGS * (2 * S2_COLD_ITERS) - 1)
 pub const S2_HOT_BN: u32 = 64;
 pub const S2_HOT_N_TILES: u32 = S2_N / S2_HOT_BN; // 32
 
-pub const HYBRID_MAX_M: u32 = 511; // covers all 1..511 (total_pairs <= 4088 <= ROUTE_HYBRID_MAX_PAIRS)
+pub const HYBRID_MIN_M: u32 = 17; // plugin takes decode GEMV (1..3) / grouped (4..16) below 17
+pub const HYBRID_MAX_M: u32 = 511; // covers all 17..511 (total_pairs <= 4088 <= ROUTE_HYBRID_MAX_PAIRS)
 pub const HYBRID_T_HOT: u32 = graphs.ROUTE_HYBRID_T_HOT; // 4
 
 pub const Hint4lHybridDomain = struct {
-    min_m: u32 = 1,
+    min_m: u32 = HYBRID_MIN_M,
     max_m: u32 = HYBRID_MAX_M,
-    min_e: u32 = 1,
+    min_e: u32 = graphs.SUPPORTED_EXPERTS, // 256 (pinned to match hybridMaxHotTiles)
     max_e: u32 = graphs.SUPPORTED_EXPERTS, // 256
     x_align_bytes: usize = 16,
     w_align_bytes: usize = 16,
@@ -856,7 +863,7 @@ fn fakeFacts(shape: []const i32, dtype: op_contract.DType, buf_id: usize, byte_o
 }
 
 test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignment, and aliasing" {
-    for ([_]i32{ 1, 17, 62, 67, 187, 305, 511 }) |m| {
+    for ([_]i32{ 17, 32, 49, 62, 67, 187, 305, 511 }) |m| {
         const tp: i32 = m * 8;
         const mu: i32 = @min(tp, 256);
         const mht: i32 = @intCast(moe_route_gate.hybridMaxHotTiles(@intCast(tp)));
@@ -918,7 +925,83 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         _ = try op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &f_hs2, {});
     }
 
-    // Negative: M=512 out of domain, unaligned hot_tiles, aliased y
+    // Negative: M=16 below min_m=17 rejected on all 4 contracts
+    {
+        const tp16: i32 = 16 * 8;
+        const mu16: i32 = @min(tp16, 256);
+        const mht16: i32 = @intCast(moe_route_gate.hybridMaxHotTiles(@intCast(tp16)));
+        const low_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ 16, S1_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+            .active_exp = fakeFacts(&.{mu16}, .uint32, 5, 0),
+            .exp_off = fakeFacts(&.{mu16 + 1}, .uint32, 6, 0),
+            .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+            .sorted_pair = fakeFacts(&.{tp16}, .uint32, 8, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 9, 0),
+            .y = fakeFacts(&.{ tp16, S1_N }, .bfloat16, 10, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &low_cs1, {}));
+
+        const low_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ 16, S1_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+            .hot_tiles = fakeFacts(&.{ mht16, 4 }, .uint32, 5, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+            .sorted_pair = fakeFacts(&.{tp16}, .uint32, 7, 0),
+            .y = fakeFacts(&.{ tp16, S1_N }, .bfloat16, 8, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &low_hs1, {}));
+
+        const low_cs2: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ tp16, S2_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+            .active_exp = fakeFacts(&.{mu16}, .uint32, 5, 0),
+            .exp_off = fakeFacts(&.{mu16 + 1}, .uint32, 6, 0),
+            .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+            .sorted_pair = fakeFacts(&.{tp16}, .uint32, 8, 0),
+            .scores = fakeFacts(&.{ 16, 8 }, .bfloat16, 9, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 10, 0),
+            .y = fakeFacts(&.{ tp16, S2_N }, .bfloat16, 11, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &low_cs2, {}));
+
+        const low_hs2: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
+            .act_rot = fakeFacts(&.{ tp16, S2_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+            .hot_tiles = fakeFacts(&.{ mht16, 4 }, .uint32, 5, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+            .sorted_pair = fakeFacts(&.{tp16}, .uint32, 7, 0),
+            .scores = fakeFacts(&.{ 16, 8 }, .bfloat16, 8, 0),
+            .y = fakeFacts(&.{ tp16, S2_N }, .bfloat16, 9, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S2_CONTRACT, .metal, &low_hs2, {}));
+    }
+
+    // Negative: E != 256 rejected (pinned to match hybridMaxHotTiles)
+    {
+        const tp32: i32 = 32 * 8;
+        const bad_e: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ 32, S1_K }, .bfloat16, 1, 0),
+            .w = fakeFacts(&.{ 128, S1_N, S1_K / 2 }, .uint8, 2, 0),
+            .ms = fakeFacts(&.{ 128, S1_N, S1_NB }, .uint64, 3, 0),
+            .ws = fakeFacts(&.{ 128, S1_N, S1_NB }, .float32, 4, 0),
+            .hot_tiles = fakeFacts(&.{ @intCast(moe_route_gate.hybridMaxHotTiles(@intCast(tp32))), 4 }, .uint32, 5, 0),
+            .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+            .sorted_pair = fakeFacts(&.{tp32}, .uint32, 7, 0),
+            .y = fakeFacts(&.{ tp32, S1_N }, .bfloat16, 8, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_e, {}));
+    }
+
+    // Negative: M=512 out of domain, unaligned hot_tiles, aliased y (all 4 contracts)
     const bad_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
         .x_rot = fakeFacts(&.{ 512, S1_K }, .bfloat16, 1, 0),
         .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
@@ -942,6 +1025,47 @@ test "nax_int8/hint4l_moe_hybrid: Cold/Hot S1 & S2 contracts, boundaries, alignm
         .y = fakeFacts(&.{ 62 * 8, S1_N }, .bfloat16, 8, 0),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_align, {}));
+
+    const bad_alias_cs1: op_contract.Facts(Hint4lColdS1Arg) = .init(.{
+        .x_rot = fakeFacts(&.{ 62, S1_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+        .active_exp = fakeFacts(&.{256}, .uint32, 5, 0),
+        .exp_off = fakeFacts(&.{257}, .uint32, 6, 0),
+        .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+        .sorted_pair = fakeFacts(&.{62 * 8}, .uint32, 8, 0),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 9, 0),
+        .y = fakeFacts(&.{ 62 * 8, S1_N }, .bfloat16, 1, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S1_CONTRACT, .metal, &bad_alias_cs1, {}));
+
+    const bad_alias_hs1: op_contract.Facts(Hint4lHotS1Arg) = .init(.{
+        .x_rot = fakeFacts(&.{ 62, S1_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S1_N, S1_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S1_N, S1_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S1_N, S1_NB }, .float32, 4, 0),
+        .hot_tiles = fakeFacts(&.{ @intCast(moe_route_gate.hybridMaxHotTiles(62 * 8)), 4 }, .uint32, 5, 0),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 6, 0),
+        .sorted_pair = fakeFacts(&.{62 * 8}, .uint32, 7, 0),
+        .y = fakeFacts(&.{ 62 * 8, S1_N }, .bfloat16, 1, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_HOT_S1_CONTRACT, .metal, &bad_alias_hs1, {}));
+
+    const bad_alias_cs2: op_contract.Facts(Hint4lColdS2Arg) = .init(.{
+        .x_rot = fakeFacts(&.{ 62 * 8, S2_K }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 256, S2_N, S2_K / 2 }, .uint8, 2, 0),
+        .ms = fakeFacts(&.{ 256, S2_N, S2_NB }, .uint64, 3, 0),
+        .ws = fakeFacts(&.{ 256, S2_N, S2_NB }, .float32, 4, 0),
+        .active_exp = fakeFacts(&.{256}, .uint32, 5, 0),
+        .exp_off = fakeFacts(&.{257}, .uint32, 6, 0),
+        .num_active = fakeFacts(&.{1}, .uint32, 7, 0),
+        .sorted_pair = fakeFacts(&.{62 * 8}, .uint32, 8, 0),
+        .scores = fakeFacts(&.{ 62, 8 }, .bfloat16, 9, 0),
+        .hot_meta = fakeFacts(&.{2}, .uint32, 10, 0),
+        .y = fakeFacts(&.{ 62 * 8, S2_N }, .bfloat16, 1, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_COLD_S2_CONTRACT, .metal, &bad_alias_cs2, {}));
 
     const bad_alias: op_contract.Facts(Hint4lHotS2Arg) = .init(.{
         .act_rot = fakeFacts(&.{ 62 * 8, S2_K }, .bfloat16, 1, 0),

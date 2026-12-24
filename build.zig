@@ -898,6 +898,7 @@ pub fn build(b: *std.Build) void {
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    hybrid_moe_gate_mod.addAnonymousImport("served_dispatches_tsv", .{ .root_source_file = b.path("tests/data/qwen4-served-dispatches.tsv") });
 
     const hybrid_moe_parity_test = b.addTest(.{
         .name = "turbonax-hint4l-moe-hybrid-parity",
