@@ -31,11 +31,13 @@ pub const Error = error{
     UnvalidatedDispatch,
 } || op_contract.Error || qs.Error;
 
-pub const DynConvParams = extern struct { lb_len: u32 };
-pub const KvNormRopeParams = extern struct { eps_bits: u32, log_theta_bits: u32 };
-pub const QkvNormRopeParams = extern struct { q_len: u32, eps_bits: u32, log_theta_bits: u32 };
+pub const DynConvParams = graphs.DynConvGenericParams;
+pub const DynConvFixedParams = graphs.DynConvFixedParams;
+pub const KvNormRopeParams = graphs.KvNormRopeHostParams;
+pub const QkvNormRopeParams = graphs.QkvNormRopeHostParams;
+pub const SwigluParams = graphs.SwigluHostParams;
 pub const AttnPartParams = extern struct { q_len: u32, is_causal: u32 };
-pub const AttnMergeParams = extern struct { splits: u32, rows: u32 };
+pub const AttnMergeParams = graphs.AttnMergeHostParams;
 pub const EdgesProbsParams = extern struct { k_sel: u32, true_mass: u32 };
 pub const ScatterProbsParams = extern struct { k_sel: u32, vocab_size: u32 };
 pub const SampledSelectParams = extern struct { eff: u32, k_sel: u32, top_k: u32, true_mass: u32 };
@@ -326,6 +328,7 @@ const DYN_CONV_S1_LB8_CONTRACT = makeDummyContract(DynConvS1Arg, gen.dflash2_dyn
 
 pub fn validateDynConv(spec: DynConvSpec, x: Tensor, dyn_flat: Tensor, base: Tensor, res_opt: ?Tensor, y: Tensor) Error!void {
     if (spec.stage > 1 or spec.l_len == 0 or spec.lb_len == 0 or spec.l_len % spec.lb_len != 0) return error.InvalidShape;
+    _ = std.math.mul(u32, spec.l_len, graphs.SUPPORTED_HIDDEN) catch return error.InvalidShape;
     const h: usize = graphs.SUPPORTED_HIDDEN;
     const ks: usize = graphs.SUPPORTED_CONV_KS;
     const g: usize = graphs.SUPPORTED_CONV_GROUPS;
@@ -348,7 +351,8 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
     try validateDynConv(spec, x, dyn_flat, base, res_opt, y);
     const bundle = try dynConvBundleFor(spec.stage, spec.lb_len);
     try checkPso(pso, bundle, 256);
-    const gx: u32 = graphs.SUPPORTED_HIDDEN / 256; // 8 (exact for H=2048)
+    const total: u32 = std.math.mul(u32, spec.l_len, graphs.SUPPORTED_HIDDEN) catch return error.InvalidShape;
+    const gx: u32 = (total + 255) / 256;
     if (spec.stage == 0) {
         const facts: op_contract.Facts(DynConvS0Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .y = y.facts() });
         const v = switch (spec.lb_len) {
@@ -359,6 +363,7 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
             else => try op_contract.validate(&DYN_CONV_S0_CONTRACT, .metal, &facts, {}),
         };
         const root = graphs.graph_dflash2_dyn_conv_v2_s0_bf16.single;
+        const fixed_root = graphs.graph_dflash2_dyn_conv_v2_s0_lb2_bf16.single;
         comptime {
             for ([_]fusion.tree.Graph{
                 graphs.graph_dflash2_dyn_conv_v2_s0_lb2_bf16,
@@ -369,23 +374,27 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
                 if (bufSlot(fg.single, "x") != bufSlot(root, "x") or
                     bufSlot(fg.single, "dyn_flat") != bufSlot(root, "dyn_flat") or
                     bufSlot(fg.single, "base") != bufSlot(root, "base") or
-                    bufSlot(fg.single, "y") != bufSlot(root, "y"))
-                    @compileError("fixed-length dyn_conv s0 buffer slots diverged from generic graph");
+                    bufSlot(fg.single, "act") != bufSlot(root, "act") or
+                    paramsSlot(fg.single) != paramsSlot(fixed_root))
+                    @compileError("fixed-length dyn_conv s0 buffer/params slots diverged");
             }
         }
         try enc.bindPipeline(v.ticket(), pso);
         try enc.setTensorReadOnly(x, comptime bufSlot(root, "x"));
         try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
-        try enc.setTensor(y, comptime bufSlot(root, "y"));
+        try enc.setTensor(y, comptime bufSlot(root, "act"));
         switch (spec.lb_len) {
-            2, 3, 4, 8 => {},
+            2, 3, 4, 8 => {
+                const p: DynConvFixedParams = .{ .total_elems = total };
+                try enc.setValue(DynConvFixedParams, &p, comptime paramsSlot(fixed_root));
+            },
             else => {
-                const p: DynConvParams = .{ .lb_len = spec.lb_len };
+                const p: DynConvParams = .{ .total_elems = total, .lb_len = spec.lb_len };
                 try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
             },
         }
-        try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
     } else {
         const res = res_opt.?;
         const facts: op_contract.Facts(DynConvS1Arg) = .init(.{ .x = x.facts(), .dyn_flat = dyn_flat.facts(), .base = base.facts(), .res = res.facts(), .y = y.facts() });
@@ -397,6 +406,7 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
             else => try op_contract.validate(&DYN_CONV_S1_CONTRACT, .metal, &facts, {}),
         };
         const root = graphs.graph_dflash2_dyn_conv_v2_s1_bf16.single;
+        const fixed_root = graphs.graph_dflash2_dyn_conv_v2_s1_lb2_bf16.single;
         comptime {
             for ([_]fusion.tree.Graph{
                 graphs.graph_dflash2_dyn_conv_v2_s1_lb2_bf16,
@@ -408,8 +418,9 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
                     bufSlot(fg.single, "dyn_flat") != bufSlot(root, "dyn_flat") or
                     bufSlot(fg.single, "base") != bufSlot(root, "base") or
                     bufSlot(fg.single, "res") != bufSlot(root, "res") or
-                    bufSlot(fg.single, "y") != bufSlot(root, "y"))
-                    @compileError("fixed-length dyn_conv s1 buffer slots diverged from generic graph");
+                    bufSlot(fg.single, "act") != bufSlot(root, "act") or
+                    paramsSlot(fg.single) != paramsSlot(fixed_root))
+                    @compileError("fixed-length dyn_conv s1 buffer/params slots diverged");
             }
         }
         try enc.bindPipeline(v.ticket(), pso);
@@ -417,15 +428,18 @@ pub fn encodeDynConvWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: DynConvSpe
         try enc.setTensorReadOnly(dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensorReadOnly(base, comptime bufSlot(root, "base"));
         try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
-        try enc.setTensor(y, comptime bufSlot(root, "y"));
+        try enc.setTensor(y, comptime bufSlot(root, "act"));
         switch (spec.lb_len) {
-            2, 3, 4, 8 => {},
+            2, 3, 4, 8 => {
+                const p: DynConvFixedParams = .{ .total_elems = total };
+                try enc.setValue(DynConvFixedParams, &p, comptime paramsSlot(fixed_root));
+            },
             else => {
-                const p: DynConvParams = .{ .lb_len = spec.lb_len };
+                const p: DynConvParams = .{ .total_elems = total, .lb_len = spec.lb_len };
                 try enc.setValue(DynConvParams, &p, comptime paramsSlot(root));
             },
         }
-        try enc.launchThreadgroups(v.ticket(), .{ gx, spec.l_len, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -458,12 +472,23 @@ pub fn encodeKvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormR
     const facts: op_contract.Facts(KvNormRopeArg) = .init(.{ .kv = kv.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
     const v = try op_contract.validate(&KV_NORM_ROPE_CONTRACT, .metal, &facts, {});
     const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
-    const p: KvNormRopeParams = .{ .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
+    const p: KvNormRopeParams = .{
+        .hq = 0,
+        .hkv = graphs.SUPPORTED_HKV,
+        .seq_len = spec.b_len,
+        .head_dim = graphs.SUPPORTED_HEAD_DIM,
+        .pos_is_array = 0,
+        .trad = 0,
+        .eps = spec.eps,
+        .log_theta = log_theta,
+    };
     const root = graphs.graph_dflash2_kv_norm_rope_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
+    // HeadNormRopeCore dead-code-eliminates `q_norm` when `kKvOnly == 1`; bind `k_norm` into the unused slot.
+    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "q_norm"));
     try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
+    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "packed_in"));
     try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
     try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
     try enc.setValue(KvNormRopeParams, &p, comptime paramsSlot(root));
@@ -505,13 +530,22 @@ pub fn encodeQkvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: QkvNor
     const facts: op_contract.Facts(QkvNormRopeArg) = .init(.{ .qkv = qkv.facts(), .q_norm = q_norm.facts(), .k_norm = k_norm.facts(), .pos_arr = pos_arr.facts(), .q_out = q_out.facts(), .k_out = k_out.facts(), .v_out = v_out.facts() });
     const v = try op_contract.validate(&QKV_NORM_ROPE_CONTRACT, .metal, &facts, {});
     const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
-    const p: QkvNormRopeParams = .{ .q_len = spec.q_len, .eps_bits = @bitCast(spec.eps), .log_theta_bits = @bitCast(log_theta) };
+    const p: QkvNormRopeParams = .{
+        .hq = graphs.SUPPORTED_HQ,
+        .hkv = graphs.SUPPORTED_HKV,
+        .seq_len = spec.q_len,
+        .head_dim = graphs.SUPPORTED_HEAD_DIM,
+        .pos_is_array = 0,
+        .trad = 0,
+        .eps = spec.eps,
+        .log_theta = log_theta,
+    };
     const root = graphs.graph_dflash2_qkv_norm_rope_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(qkv, comptime bufSlot(root, "qkv"));
     try enc.setTensorReadOnly(q_norm, comptime bufSlot(root, "q_norm"));
     try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
+    try enc.setTensorReadOnly(qkv, comptime bufSlot(root, "packed_in"));
     try enc.setTensor(q_out, comptime bufSlot(root, "q_out"));
     try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
     try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
@@ -519,13 +553,14 @@ pub fn encodeQkvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: QkvNor
     try enc.launchThreadgroups(v.ticket(), .{ 1, spec.q_len, graphs.SUPPORTED_HQ + 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
 }
 
-// ── 4. Fused SwiGLU (L66) ──
+// ── 4. Fused SwiGLU (L66) on shared qs_cores::MapCore + drf04_hooks ──
 
 const SwigluArg = enum { gu, act };
 const SWIGLU_CONTRACT = makeDummyContract(SwigluArg, gen.dflash2_swiglu_bf16_metal_fn, .init(.{ .gu = roArg(.bfloat16), .act = woArg(.bfloat16) }));
 
 pub fn validateSwiglu(b_len: u32, gu: Tensor, act: Tensor) Error!void {
     if (b_len == 0) return error.InvalidShape;
+    _ = std.math.mul(u32, b_len, graphs.SUPPORTED_INTER) catch return error.InvalidShape;
     const inter: usize = graphs.SUPPORTED_INTER;
     const act_bytes = @as(usize, b_len) * inter * 2;
     try checkBuf(gu, .bfloat16, @as(usize, b_len) * 2 * inter * 2, 2);
@@ -538,17 +573,14 @@ pub fn encodeSwigluWithPso(enc: *qs.Encoder, pso: qs.Pipeline, b_len: u32, gu: T
     try checkPso(pso, swiglu_bundle, 256);
     const facts: op_contract.Facts(SwigluArg) = .init(.{ .gu = gu.facts(), .act = act.facts() });
     const v = try op_contract.validate(&SWIGLU_CONTRACT, .metal, &facts, {});
-    const gx: u32 = graphs.SUPPORTED_INTER / 256; // 24 (exact for I=6144)
+    const total: u32 = std.math.mul(u32, b_len, graphs.SUPPORTED_INTER) catch return error.InvalidShape;
+    const p: SwigluParams = .{ .total_elems = total, .inter = graphs.SUPPORTED_INTER };
     const root = graphs.graph_dflash2_swiglu_bf16.single;
-    comptime {
-        @setEvalBranchQuota(200_000);
-        if (fusion.params.deriveRootAbiLayout(root, .metal).hasParamsBinding())
-            @compileError("dflash2_swiglu_bf16 must have zero scalar params");
-    }
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(gu, comptime bufSlot(root, "gu"));
     try enc.setTensor(act, comptime bufSlot(root, "act"));
-    try enc.launchThreadgroups(v.ticket(), .{ gx, b_len, 1 }, .{ 256, 1, 1 });
+    try enc.setValue(SwigluParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
@@ -654,6 +686,7 @@ pub const AttnMergeSpec = struct { splits: u32, rows: u32 };
 pub fn validateAttnMerge(spec: AttnMergeSpec, part: Tensor, ml: Tensor, out: Tensor) Error!void {
     if (spec.splits < 2) return error.InvalidSplits;
     if (spec.rows == 0) return error.InvalidShape;
+    _ = std.math.mul(u32, spec.rows, graphs.SUPPORTED_HEAD_DIM) catch return error.InvalidShape;
     const d: usize = graphs.SUPPORTED_HEAD_DIM;
     const out_bytes = @as(usize, spec.rows) * d * 2;
     try checkBuf(part, .float32, @as(usize, spec.splits) * @as(usize, spec.rows) * d * 4, 4);
@@ -667,14 +700,15 @@ pub fn encodeAttnMergeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnMerg
     try checkPso(pso, attn_merge_bundle, 128);
     const facts: op_contract.Facts(AttnMergeArg) = .init(.{ .part = part.facts(), .ml = ml.facts(), .out = out.facts() });
     const v = try op_contract.validate(&ATTN_MERGE_CONTRACT, .metal, &facts, {});
-    const p: AttnMergeParams = .{ .splits = spec.splits, .rows = spec.rows };
+    const total: u32 = std.math.mul(u32, spec.rows, graphs.SUPPORTED_HEAD_DIM) catch return error.InvalidShape;
+    const p: AttnMergeParams = .{ .total_elems = total, .splits = spec.splits, .rows = spec.rows };
     const root = graphs.graph_dflash2_attn_merge_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(part, comptime bufSlot(root, "part"));
     try enc.setTensorReadOnly(ml, comptime bufSlot(root, "ml"));
-    try enc.setTensor(out, comptime bufSlot(root, "out"));
+    try enc.setTensor(out, comptime bufSlot(root, "act"));
     try enc.setValue(AttnMergeParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.rows, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(v.ticket(), .{ spec.rows, 1, 1 }, .{ 128, 1, 1 });
 }
 
 // ── 6. Selector: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174) ──
@@ -991,6 +1025,9 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 2 }, x, dyn, base, res, y));
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 7, .lb_len = 4, .stage = 0 }, x, dyn, base, null, y));
     try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 1 }, x, dyn, base, null, y));
+    try std.testing.expectError(error.InvalidShape, validateDynConv(.{ .l_len = 0x0040_0000, .lb_len = 0x0040_0000, .stage = 0 }, x, dyn, base, null, y));
+    try std.testing.expectError(error.InvalidShape, validateSwiglu(0x0010_0000, x, y));
+    try std.testing.expectError(error.InvalidShape, validateAttnMerge(.{ .splits = 2, .rows = 0x0400_0000 }, dummyTensor(16, 0, 2 * 128 * 128, .float32), dummyTensor(17, 0, 2 * 128 * 2, .float32), y));
     try std.testing.expectError(error.AliasedOutput, validateDynConv(.{ .l_len = 8, .lb_len = 8, .stage = 0 }, x, dyn, base, null, x));
 
     const q = dummyTensor(10, 0, 16 * 8 * 128, .bfloat16);
