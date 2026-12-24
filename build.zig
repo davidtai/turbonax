@@ -67,10 +67,16 @@ const v2_kernel_units = [_][]const u8{
     "groups/quant/kernels/quant_h256_hooks.qkh.hpp",
     "groups/quant/kernels/hint8_rot_core.qkh.hpp",
     "groups/quant/kernels/quant_b256_core.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_dyn_conv_v2_core.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_norm_rope_swiglu_core.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp",
+    "groups/dflash2/kernels/dflash2_kv_norm_rope_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
+};
+
+const qs_fusion_kernel_units = [_][]const u8{
+    "packages/groups/fusion/kernels/map_core.qkh.hpp",
+    "packages/groups/fusion/kernels/drf04_hooks.qkh.hpp",
+    "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -196,6 +202,7 @@ pub fn build(b: *std.Build) void {
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
     gen_cmd.addFileArg(b.path("src/mpp.metal"));
     for (v2_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
+    for (qs_fusion_kernel_units) |rel| gen_cmd.addFileArg(qs_dep.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
         .root_source_file = gen_out_dir.path(b, "turbonax_fusion_generated.zig"),
@@ -890,6 +897,30 @@ pub fn build(b: *std.Build) void {
     const run_pr15_gpu = b.addRunArtifact(pr15_abba_test);
     run_pr15_gpu.has_side_effects = true;
     gpu_pr15_gate_step.dependOn(&run_pr15_gpu.step);
+
+    const dflash2_kgdag_parity_test = b.addTest(.{
+        .name = "turbonax-dflash2-kgdag-parity",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-dflash2-kgdag-parity:"},
+    });
+    const dflash2_kgdag_abba_test = b.addTest(.{
+        .name = "turbonax-dflash2-kgdag-gate",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-dflash2-kgdag-abba:"},
+    });
+    const gpu_dflash2_kgdag_compile_step = b.step("gpu-dflash2-kgdag-compile", "Compile Family-C DFlash2 shared-KGDAG GPU parity and A/B/B/A gate");
+    gpu_dflash2_kgdag_compile_step.dependOn(&dflash2_kgdag_parity_test.step);
+    gpu_dflash2_kgdag_compile_step.dependOn(&dflash2_kgdag_abba_test.step);
+
+    const gpu_dflash2_kgdag_parity_step = b.step("gpu-dflash2-kgdag-parity", "Run Family-C DFlash2 0-ULP parity + generic L=5..7 + f64 SDPA oracle + 12 GPU mutants (no timing)");
+    const run_dflash2_kgdag_parity = b.addRunArtifact(dflash2_kgdag_parity_test);
+    run_dflash2_kgdag_parity.has_side_effects = true;
+    gpu_dflash2_kgdag_parity_step.dependOn(&run_dflash2_kgdag_parity.step);
+
+    const gpu_dflash2_kgdag_gate_step = b.step("gpu-dflash2-kgdag-gate", "Run Family-C DFlash2 1-process M5 Ultra A/B/B/A speed gate (394 served rows + L=5..7 generic probe)");
+    const run_dflash2_kgdag_gpu = b.addRunArtifact(dflash2_kgdag_abba_test);
+    run_dflash2_kgdag_gpu.has_side_effects = true;
+    gpu_dflash2_kgdag_gate_step.dependOn(&run_dflash2_kgdag_gpu.step);
 
     // Wave 11 Hybrid Hot/Cold BF16 NAX HINT4L MoE GPU parity & A/B/B/A gate (`1 <= M <= 511`, `T_HOT=4`)
     const hybrid_moe_gate_mod = b.createModule(.{

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Apple Metal 4.0 DFlash2 Split-K Attention Part (`L64`) & Merge (`L63`) Cores.
+// Composable Apple Metal 4.0 DFlash2 Split-K Attention Part (`L64`) & Single-Pass Core.
 //
-// Exact 0-ULP ports of:
-//   - `msv_q4dflash2_attn_part`  (`L64`, 2,389 calls): `D=128, HQ=16, HKV=2, BK=16`, SMEM `10,496 B`, TG `(256, 1, 1)`
-//   - `msv_q4dflash2_attn_merge` (`L63`, 2,389 calls): `D=128`, SMEM `0 B`, TG `(128, 1, 1)`
-// Zero user stack allocas.
+// Exact 0-ULP port of:
+//   - `msv_q4dflash2_attn_part` (`L64`, 2,389 calls) & single-pass fast path (`L371`):
+//     `D=128, HQ=16, HKV=2, BK=16`, SMEM `10,496 B`, TG `(256, 1, 1)`
+// Zero user stack allocas. (`dflash2_attn_merge_bf16` runs on shared `qs_cores::MapCore`
+// via `Dflash2AttnMergeLoader` in `dflash2_map_hooks.qkh.hpp`.)
 
 #ifndef QS_DFLASH2_ATTN_CORE_QKH_HPP
 #define QS_DFLASH2_ATTN_CORE_QKH_HPP
@@ -42,25 +43,6 @@ struct Dflash2AttnPartStore {
 };
 
 struct Dflash2AttnPartSpStore {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
-        ctx.qs__op_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
-        return v;
-    }
-};
-
-struct Dflash2AttnMergeLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_part[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx];
-    }
-};
-
-struct Dflash2AttnMergeStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     template <typename CtxT>
@@ -298,50 +280,6 @@ struct Dflash2AttnPartCore {
         (void)b;
         (void)p;
         (void)smem_raw;
-#endif
-    }
-};
-
-struct Dflash2AttnMergeCore {
-    template <typename Binding>
-    static constexpr qs_u32 smem_bytes() { return 0u; }
-
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
-        QS_METAL_MIN_ATTRS
-    ) {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-        using namespace metal;
-        constexpr int D = 128;
-        const int splits = int(p.qs__op_splits);
-        const int rows = int(p.qs__op_rows);
-        const int row = int(QS_BLOCK_IDX_Y());
-        const int col = int(uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID()));
-        if (row >= rows || col >= D) return;
-
-        float gmax = -1e38f;
-        for (int sp = 0; sp < splits; ++sp) {
-            const size_t ml_idx = (size_t(sp) * size_t(rows) + size_t(row)) * 2u;
-            if (b.qs__op_ml[ml_idx + 1u] > 0.0f) gmax = max(gmax, b.qs__op_ml[ml_idx]);
-        }
-        float num = 0.0f;
-        float den = 0.0f;
-        for (int sp = 0; sp < splits; ++sp) {
-            const size_t off = size_t(sp) * size_t(rows) + size_t(row);
-            const float s_sp = b.qs__op_ml[off * 2u + 1u];
-            if (s_sp > 0.0f) {
-                const float w = fast::exp2(b.qs__op_ml[off * 2u] - gmax);
-                num += b.qs__op_part[off * size_t(D) + size_t(col)] * w;
-                den += s_sp * w;
-            }
-        }
-        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
-        out[size_t(row) * size_t(D) + size_t(col)] = bfloat((den > 0.0f) ? (num / den) : 0.0f);
-#else
-        (void)b;
-        (void)p;
 #endif
     }
 };

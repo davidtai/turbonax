@@ -57,7 +57,8 @@ const served_dispatches_tsv = @embedFile("data/qwen4-served-dispatches.tsv");
 const PINNED_DFLASH2_SHA256 = "6fe27c1ab8af7634ec4c8b70482fa142bf90518e91cf01b32a8227e01d438265";
 const PINNED_DRAFT_OVERLAP_SHA256 = "02a2d4e5b1916add257debae567362bd7885c9bae395c4d202bdbad63acbda32";
 
-const EXPECTED_TIMED_ROWS: usize = 18 + 10 + 394 + 55; // 477 exact (row, shape) entries (77,175 served calls)
+const FAMILY_C_EXPECTED_TIMED_ROWS: usize = 394;
+const EXPECTED_TIMED_ROWS: usize = 18 + 10 + FAMILY_C_EXPECTED_TIMED_ROWS + 55; // 477 exact (row, shape) entries (77,175 served calls)
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
@@ -1495,6 +1496,80 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }
             }
         }
+
+        // Unserved adaptive draft widths L in {5, 6, 7} + multi-block (L=10, LB=5):
+        // Exercises the generic `dflash2_dyn_conv_v2_s{0,1}_bf16` MapCore bundles (0-ULP vs v1).
+        // When `do_timing == true`, prints informational v1 vs v2_generic timings (NOT booked in SpeedGateTracker)
+        // so M5 Ultra data decides whether fixed-L {5,6,7} specializations are warranted.
+        const GenericCase = struct { l: u32, lb: u32, tag: []const u8 };
+        const generic_cases = [_]GenericCase{
+            .{ .l = 5, .lb = 5, .tag = "dyn_gen_l5" },
+            .{ .l = 6, .lb = 6, .tag = "dyn_gen_l6" },
+            .{ .l = 7, .lb = 7, .tag = "dyn_gen_l7" },
+            .{ .l = 10, .lb = 5, .tag = "dyn_gen_l10_lb5" },
+        };
+        for (generic_cases) |gc| {
+            var x = try allocInput(ctx, &.{ 1, @intCast(gc.l), 2048 }, .bfloat16);
+            defer x.deinit();
+            var dyn = try allocInput(ctx, &.{ 1, @intCast(gc.l), 512 }, .bfloat16);
+            defer dyn.deinit();
+            var res = try allocInput(ctx, &.{ 1, @intCast(gc.l), 2048 }, .bfloat16);
+            defer res.deinit();
+            var y_v1 = try allocGuarded(ctx, &.{ 1, @intCast(gc.l), 2048 }, .bfloat16, false);
+            defer y_v1.deinit();
+            var y_v2 = try allocGuarded(ctx, &.{ 1, @intCast(gc.l), 2048 }, .bfloat16, true);
+            defer y_v2.deinit();
+            fillBf16(x.slice(u16), 0xC150 + gc.l * 7 + gc.lb, 0.5);
+            fillBf16(dyn.slice(u16), 0xC160 + gc.l * 7 + gc.lb, 0.25);
+            fillBf16(res.slice(u16), 0xC170 + gc.l * 7 + gc.lb, 0.5);
+
+            var x_v1 = try qs.Tensor.initContiguous(x.t.mtlBuf(), x.t.byteOffset(), x.t.hostPtr(), &.{ @intCast(gc.l / gc.lb), @intCast(gc.lb), 2048 }, .bfloat16);
+            x_v1.owner = x.t.owner;
+            const ins_mb = [_]qs.Tensor{ x_v1, dyn.t, base.t, res.t };
+            const outs = [_]qs.Tensor{y_v1.t};
+            inline for (.{ 0, 1 }) |st| {
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_dyn_conv_v2", "", src, &.{ "x", "dyn_flat", "base", "res" }, &.{"y"}, &.{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "H", .value = .{ .int = 2048 } },
+                    .{ .name = "KS", .value = .{ .int = 2 } },
+                    .{ .name = "GS", .value = .{ .int = 16 } },
+                    .{ .name = "STAGE", .value = .{ .int = st } },
+                }, &ins_mb, &outs);
+                defer v1.deinit(allocator);
+                const bundle = try dflash2.dynConvBundleFor(st, gc.lb);
+                const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
+                const spec: dflash2.DynConvSpec = .{ .l_len = gc.l, .lb_len = gc.lb, .stage = st };
+                const res_opt: ?qs.Tensor = if (st == 1) res.t else null;
+                try y_v1.gt.resetSentinel();
+                try y_v2.gt.resetSentinel();
+                _ = try dispatchV1Custom(ctx, &v1, &ins_mb, &outs, .{ gc.lb * 2048, gc.l / gc.lb, 1 }, .{ 256, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeDynConvWithPso(&enc, pso_v2, spec, x.t, dyn.t, base.t, res_opt, y_v2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = gc.tag, .v1 = y_v1.gt, .v2 = y_v2.gt }}, gc.tag);
+                if (do_timing and gc.l == gc.lb) {
+                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, l: u32 };
+                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
+                    const t = try runAbbaPair(
+                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins_mb, .outs = &outs, .l = gc.l },
+                        struct { fn f(c: V1C, tm: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }, tm); } }.f,
+                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
+                        struct { fn f(c: V2C, tm: bool) !f64 {
+                            var cb = try c.ctx.beginCommandBuffer(tm);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeDynConvWithPso(&enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y);
+                            enc.end();
+                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                        } }.f,
+                    );
+                    std.debug.print("  [DYN-CONV-GENERIC-PROBE] {s} stage={d} | v1={d:.2}us v2_gen={d:.2}us ratio={d:.3}x (unbooked info)\n", .{ gc.tag, st, t.v1_us, t.v2_us, t.v1_us / t.v2_us });
+                }
+            }
+        }
     }
 
     // 2. KV Norm+RoPE (L24): ALL 16 served B values at exact counts (sum = 8,977)
@@ -1730,8 +1805,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "qkv_rope_pos_shift",
                             .site_class = .indexing,
-                            .needle = "const float pos = float(b.qs__op_pos_arr[0] + t);",
-                            .replacement = "const float pos = float(b.qs__op_pos_arr[0] + t + 7);",
+                            .needle = "pos_i = b.qs__op_pos_arr[bi] + (qs_i32)t;",
+                            .replacement = "pos_i = b.qs__op_pos_arr[bi] + (qs_i32)t + 7;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
                         .unchanged_outputs = &.{2},
@@ -1822,8 +1897,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "swiglu_exp_sign",
                             .site_class = .sign_or_scale,
-                            .needle = "bfloat((g / (1.0f + exp(-g))) * u);",
-                            .replacement = "bfloat((g / (1.0f + exp(g))) * u);",
+                            .needle = "return (g / (1.0f + qs_exp_f32(-g))) * u;",
+                            .replacement = "return (g / (1.0f + qs_exp_f32(g))) * u;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     }},
@@ -2173,8 +2248,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .patch = .{
                             .name = "attn_merge_bias",
                             .site_class = .reduction,
-                            .needle = "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w;",
-                            .replacement = "num += b.qs__op_part[off * size_t(D) + size_t(col)] * w + 0.25f;",
+                            .needle = "num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w;",
+                            .replacement = "num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w + 0.25f;",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     }},
@@ -3453,10 +3528,34 @@ fn runAll(do_timing: bool) !void {
     if (first_err) |err| return err;
 }
 
+fn runFamilyCOnly(do_timing: bool) !void {
+    try verifyServedPluginDigests();
+
+    const allocator = std.heap.c_allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var tracker: harness.SpeedGateTracker = .{};
+    const tr_opt: ?*harness.SpeedGateTracker = if (do_timing) &tracker else null;
+
+    try runFamilyC(allocator, &ctx, do_timing, tr_opt);
+    if (do_timing) {
+        try tracker.finish(FAMILY_C_EXPECTED_TIMED_ROWS, "dflash2_kgdag");
+    }
+}
+
 test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 21 sentinel GPU mutants across all 4 families" {
     try runAll(false);
 }
 
 test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across 477 served (row, shape) entries" {
     try runAll(true);
+}
+
+test "gpu-dflash2-kgdag-parity: 0-ULP + f64 SDPA oracle + 12 sentinel GPU mutants across Family C (DFlash2)" {
+    try runFamilyCOnly(false);
+}
+
+test "gpu-dflash2-kgdag-abba: 0-ULP + 1-process M5 Ultra speed gate across 394 served DFlash2 (row, shape) entries" {
+    try runFamilyCOnly(true);
 }

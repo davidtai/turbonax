@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Composable C++14 / Metal 4.0 MapCore Loader Hooks for DFlash2 (`groups/dflash2/`):
+//   - `Dflash2DynConvV2*Loader`: Grouped Dynamic Convolution V2 (`L38` stage=0, `L39` stage=1,
+//     generic `lb_len` + served fixed-length `kFixedLb in {2, 3, 4, 8}`) on `qs_cores::MapCore`
+//     + `qs_hooks::StoreBf16HwElem` (`fusion/drf04_hooks.qkh.hpp`).
+//   - `Dflash2AttnMergeLoader`: Split-K Attention Merge (`L63`, `D=128`, sequential `fast::exp2`)
+//     on `qs_cores::MapCore` + `qs_hooks::StoreBf16HwElem` (`fusion/drf04_hooks.qkh.hpp`).
+//
+// Zero standalone cores, zero static SMEM, zero stack allocas, strictly C++14 / Metal 4.0 clean.
+
+#ifndef QS_DFLASH2_MAP_HOOKS_QKH_HPP
+#define QS_DFLASH2_MAP_HOOKS_QKH_HPP
+
+namespace qs_hooks {
+
+template <int kStageVal>
+struct Dflash2DynConvInitAcc {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float load(QS_CONST_REF(CtxT) ctx, qs_u32 idx) {
+        (void)ctx;
+        (void)idx;
+        return 0.0f;
+    }
+};
+
+template <>
+struct Dflash2DynConvInitAcc<1> {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float load(QS_CONST_REF(CtxT) ctx, qs_u32 idx) {
+        return qs_f32_from_bf16_hw(ctx.qs__op_res[(qs_u64)idx]);
+    }
+};
+
+template <int kFixedLbVal>
+struct Dflash2DynConvBlockPos {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 compute(qs_u32 t, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        const qs_u32 lb = (qs_u32)kFixedLbVal;
+        if (t < lb) return t;
+        return ((lb & (lb - 1u)) == 0u) ? (t & (lb - 1u)) : (t % lb);
+    }
+};
+
+template <>
+struct Dflash2DynConvBlockPos<0> {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 compute(qs_u32 t, QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 lb = ctx.qs__op_lb_len;
+        if (t < lb) return t;
+        return ((lb & (lb - 1u)) == 0u) ? (t & (lb - 1u)) : (t % lb);
+    }
+};
+
+template <int kStageVal, int kFixedLbVal = 0>
+struct Dflash2DynConvV2Loader {
+    static_assert(kStageVal == 0 || kStageVal == 1, "Dflash2DynConvV2Loader requires stage 0 or 1");
+    static_assert(kFixedLbVal >= 0, "Dflash2DynConvV2Loader requires non-negative fixed lb");
+    QS_STATIC_CONSTEXPR int kStage = kStageVal;
+    QS_STATIC_CONSTEXPR int kFixedLb = kFixedLbVal;
+    QS_STATIC_CONSTEXPR int kHidden = 2048;
+    QS_STATIC_CONSTEXPR int kKs = 2;
+    QS_STATIC_CONSTEXPR int kGs = 16;
+    QS_STATIC_CONSTEXPR int kGroups = kHidden / kGs; // 128
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 idx = ctx.col_idx;
+        const qs_u32 t = idx >> 11u;
+        const qs_u32 c = idx & 2047u;
+        const qs_u32 g = c >> 4u;
+        const qs_u32 pos = Dflash2DynConvBlockPos<kFixedLbVal>::compute(t, ctx);
+
+        float acc = Dflash2DynConvInitAcc<kStageVal>::load(ctx, idx);
+#pragma clang loop unroll(full)
+        for (int tap = 0; tap < kKs; ++tap) {
+            const float v = ((int)pos >= tap)
+                ? qs_f32_from_bf16_hw(ctx.qs__op_x[(qs_u64)((int)t - tap) * (qs_u64)kHidden + (qs_u64)c])
+                : 0.0f;
+            const float bv = qs_f32_from_bf16_hw(ctx.qs__op_base[(qs_u64)(kStageVal * kKs + tap) * (qs_u64)kHidden + (qs_u64)c]);
+            const float dv = qs_f32_from_bf16_hw(ctx.qs__op_dyn_flat[(qs_u64)(((int)t * 2 + kStageVal) * kKs + tap) * (qs_u64)kGroups + (qs_u64)g]);
+            acc += bv * v + dv * v;
+        }
+        return acc;
+    }
+};
+
+struct Dflash2DynConvV2S0Loader { typedef Dflash2DynConvV2Loader<0, 0> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S1Loader { typedef Dflash2DynConvV2Loader<1, 0> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S0Lb2Loader { typedef Dflash2DynConvV2Loader<0, 2> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S0Lb3Loader { typedef Dflash2DynConvV2Loader<0, 3> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S0Lb4Loader { typedef Dflash2DynConvV2Loader<0, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S0Lb8Loader { typedef Dflash2DynConvV2Loader<0, 8> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S1Lb2Loader { typedef Dflash2DynConvV2Loader<1, 2> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S1Lb3Loader { typedef Dflash2DynConvV2Loader<1, 3> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S1Lb4Loader { typedef Dflash2DynConvV2Loader<1, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Dflash2DynConvV2S1Lb8Loader { typedef Dflash2DynConvV2Loader<1, 8> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+
+struct Dflash2AttnMergeLoader {
+    QS_STATIC_CONSTEXPR qs_u32 kHeadDim = 128u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 row = ctx.col_idx >> 7u;
+        const qs_u32 col = ctx.col_idx & 127u;
+        const qs_u32 splits = ctx.qs__op_splits;
+        const qs_u32 rows = ctx.qs__op_rows;
+
+        float gmax = -1e38f;
+        for (qs_u32 sp = 0u; sp < splits; ++sp) {
+            const qs_u64 ml_idx = ((qs_u64)sp * (qs_u64)rows + (qs_u64)row) * 2ull;
+            if (ctx.qs__op_ml[ml_idx + 1ull] > 0.0f) {
+                gmax = qs_max_f32(gmax, ctx.qs__op_ml[ml_idx]);
+            }
+        }
+        float num = 0.0f;
+        float den = 0.0f;
+        for (qs_u32 sp = 0u; sp < splits; ++sp) {
+            const qs_u64 off = (qs_u64)sp * (qs_u64)rows + (qs_u64)row;
+            const float s_sp = ctx.qs__op_ml[off * 2ull + 1ull];
+            if (s_sp > 0.0f) {
+#if defined(__METAL_VERSION__)
+                const float w = metal::fast::exp2(ctx.qs__op_ml[off * 2ull] - gmax);
+#else
+                const float w = qs_exp2_f32(ctx.qs__op_ml[off * 2ull] - gmax);
+#endif
+                num += ctx.qs__op_part[off * 128ull + (qs_u64)col] * w;
+                den += s_sp * w;
+            }
+        }
+        return (den > 0.0f) ? (num / den) : 0.0f;
+    }
+};
+
+} // namespace qs_hooks
+
+#endif // QS_DFLASH2_MAP_HOOKS_QKH_HPP

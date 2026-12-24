@@ -266,60 +266,120 @@ fn makeSimpleMapGraph(
     };
 }
 
-// ── 1. DynConv V2 (L38 stage=0, L39 stage=1) ──
-pub const graph_dflash2_dyn_conv_v2_s0_bf16 = makeSimpleMapGraph(
+const COL_ONLY_CONTEXT: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+fn elemRoBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } },
+        .required = true,
+    };
+}
+
+fn makeSharedMapGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime in_ops: []const c.OperandDecl,
+    comptime in_vt: c.ValueType,
+) tree.Graph {
+    const map_contract = fusion.graphs.graph_smoke_map_identity.single.map.contract;
+    const tiles = map_contract.supported_tiles;
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = tiles,
+            .type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = in_ops,
+            .needs_context = COL_ONLY_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "dflash2/dflash2_map_hooks.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const in_slot: c.SlotContract = .{
+        .accepted_granularity = .element,
+        .accepted_tiles = tiles,
+        .accepted_type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    };
+    return .{
+        .single = .{
+            .map = .{
+                .id = id,
+                .contract = map_contract,
+                .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                .smem_bytes = 0,
+                .smem_decls = &.{},
+                .metal_attrs = .full,
+                .cpu_ref = refStub(id),
+                .impls = METAL_ONLY_BACKEND,
+                .slots = .{
+                    .in = &loader_node,
+                    .store = &fusion.graphs.node_store_bf16_hw_elem,
+                },
+                .slot_contracts = .{
+                    .in = in_slot,
+                    .store = fusion.graphs.graph_drf04_swiglu.single.map.slot_contracts.store,
+                },
+            },
+        },
+    };
+}
+
+fn cloneSharedMapWithId(comptime base: tree.MapCore, comptime id: []const u8) tree.Graph {
+    var m = base;
+    m.id = id;
+    return .{ .single = .{ .map = m } };
+}
+
+// ── 1. DynConv V2 (L38 stage=0, L39 stage=1) on shared qs_cores::MapCore + StoreBf16HwElem ──
+pub const graph_dflash2_dyn_conv_v2_s0_bf16 = makeSharedMapGraph(
     "dflash2_dyn_conv_v2_s0_bf16",
-    "dflash2/dflash2_dyn_conv_v2_core.qkh.hpp",
     "Dflash2DynConvV2S0Loader",
-    "Dflash2DynConvV2Store",
-    "Dflash2DynConvV2Core",
-    &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16) },
-    &.{woBuf("y", VT_BF16)},
-    &.{scalarU32("lb_len")},
-    0,
-    SUPPORTED_HIDDEN,
-    SUPPORTED_HIDDEN,
-    VT_BF16,
+    &.{ elemRoBuf("x", VT_BF16), elemRoBuf("dyn_flat", VT_BF16), elemRoBuf("base", VT_BF16), scalarU32("lb_len") },
     VT_BF16,
 );
 
-pub const graph_dflash2_dyn_conv_v2_s1_bf16 = makeSimpleMapGraph(
+pub const graph_dflash2_dyn_conv_v2_s1_bf16 = makeSharedMapGraph(
     "dflash2_dyn_conv_v2_s1_bf16",
-    "dflash2/dflash2_dyn_conv_v2_core.qkh.hpp",
     "Dflash2DynConvV2S1Loader",
-    "Dflash2DynConvV2Store",
-    "Dflash2DynConvV2Core",
-    &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16), roBuf("res", VT_BF16) },
-    &.{woBuf("y", VT_BF16)},
-    &.{scalarU32("lb_len")},
-    0,
-    SUPPORTED_HIDDEN,
-    SUPPORTED_HIDDEN,
-    VT_BF16,
+    &.{ elemRoBuf("x", VT_BF16), elemRoBuf("dyn_flat", VT_BF16), elemRoBuf("base", VT_BF16), elemRoBuf("res", VT_BF16), scalarU32("lb_len") },
     VT_BF16,
 );
 
-// Served fixed-length DynConv V2 specializations (`L in {2, 3, 4, 8}`, zero scalar params binding).
+// Served fixed-length DynConv V2 specializations (`L in {2, 3, 4, 8}`, MapCore `total_elems` only, no `lb_len`).
 fn makeDynConvFixedGraph(comptime id: []const u8, comptime loader_sym: []const u8, comptime stage: u32) tree.Graph {
     const in_ops: []const c.OperandDecl = if (stage == 0)
-        &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16) }
+        &.{ elemRoBuf("x", VT_BF16), elemRoBuf("dyn_flat", VT_BF16), elemRoBuf("base", VT_BF16) }
     else
-        &.{ roBuf("x", VT_BF16), roBuf("dyn_flat", VT_BF16), roBuf("base", VT_BF16), roBuf("res", VT_BF16) };
-    return makeSimpleMapGraph(
-        id,
-        "dflash2/dflash2_dyn_conv_v2_core.qkh.hpp",
-        loader_sym,
-        "Dflash2DynConvV2Store",
-        "Dflash2DynConvV2Core",
-        in_ops,
-        &.{woBuf("y", VT_BF16)},
-        &.{},
-        0,
-        SUPPORTED_HIDDEN,
-        SUPPORTED_HIDDEN,
-        VT_BF16,
-        VT_BF16,
-    );
+        &.{ elemRoBuf("x", VT_BF16), elemRoBuf("dyn_flat", VT_BF16), elemRoBuf("base", VT_BF16), elemRoBuf("res", VT_BF16) };
+    return makeSharedMapGraph(id, loader_sym, in_ops, VT_BF16);
 }
 
 pub const graph_dflash2_dyn_conv_v2_s0_lb2_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s0_lb2_bf16", "Dflash2DynConvV2S0Lb2Loader", 0);
@@ -331,10 +391,10 @@ pub const graph_dflash2_dyn_conv_v2_s1_lb3_bf16 = makeDynConvFixedGraph("dflash2
 pub const graph_dflash2_dyn_conv_v2_s1_lb4_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb4_bf16", "Dflash2DynConvV2S1Lb4Loader", 1);
 pub const graph_dflash2_dyn_conv_v2_s1_lb8_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb8_bf16", "Dflash2DynConvV2S1Lb8Loader", 1);
 
-// ── 2. KV Norm+RoPE (L24) ──
+// ── 2. KV Norm+RoPE (L24) on dedicated Dflash2KvNormRopeCore (thin 4-SG grid avoids HeadNormRopeCore overhead) ──
 pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     "dflash2_kv_norm_rope_bf16",
-    "dflash2/dflash2_norm_rope_swiglu_core.qkh.hpp",
+    "dflash2/dflash2_kv_norm_rope_core.qkh.hpp",
     "Dflash2KvNormRopeLoader",
     "Dflash2KvNormRopeStore",
     "Dflash2KvNormRopeCore",
@@ -348,38 +408,16 @@ pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     VT_BF16,
 );
 
-// ── 3. QKV Norm+RoPE (L65) ──
-pub const graph_dflash2_qkv_norm_rope_bf16 = makeSimpleMapGraph(
+// ── 3. QKV Norm+RoPE (L65) on shared qs_cores::HeadNormRopeCore AS-IS ──
+pub const graph_dflash2_qkv_norm_rope_bf16 = cloneSharedMapWithId(
+    fusion.graphs.graph_drf05_qkv_norm_rope.single.map,
     "dflash2_qkv_norm_rope_bf16",
-    "dflash2/dflash2_norm_rope_swiglu_core.qkh.hpp",
-    "Dflash2QkvNormRopeLoader",
-    "Dflash2QkvNormRopeStore",
-    "Dflash2QkvNormRopeCore",
-    &.{ roBuf("qkv", VT_BF16), roBuf("q_norm", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("pos_arr", VT_I32) },
-    &.{ woBuf("q_out", VT_BF16), woBuf("k_out", VT_BF16), woBuf("v_out", VT_BF16) },
-    &.{ scalarU32("q_len"), scalarU32("eps_bits"), scalarU32("log_theta_bits") },
-    0,
-    SUPPORTED_HEAD_DIM,
-    (SUPPORTED_HQ + 2 * SUPPORTED_HKV) * SUPPORTED_HEAD_DIM,
-    VT_BF16,
-    VT_BF16,
 );
 
-// ── 4. SwiGLU (L66) ──
-pub const graph_dflash2_swiglu_bf16 = makeSimpleMapGraph(
+// ── 4. SwiGLU (L66) on shared qs_cores::MapCore + drf04_hooks AS-IS ──
+pub const graph_dflash2_swiglu_bf16 = cloneSharedMapWithId(
+    fusion.graphs.graph_drf04_swiglu.single.map,
     "dflash2_swiglu_bf16",
-    "dflash2/dflash2_norm_rope_swiglu_core.qkh.hpp",
-    "Dflash2SwigluLoader",
-    "Dflash2SwigluStore",
-    "Dflash2SwigluCore",
-    &.{roBuf("gu", VT_BF16)},
-    &.{woBuf("act", VT_BF16)},
-    &.{},
-    0,
-    SUPPORTED_INTER,
-    2 * SUPPORTED_INTER,
-    VT_BF16,
-    VT_BF16,
 );
 
 // ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
@@ -415,21 +453,20 @@ pub const graph_dflash2_attn_part_sp_bf16 = makeSimpleMapGraph(
     VT_BF16,
 );
 
-pub const graph_dflash2_attn_merge_bf16 = makeSimpleMapGraph(
+// Split-K Attention Merge (L63) on shared qs_cores::MapCore + Dflash2AttnMergeLoader + StoreBf16HwElem.
+pub const graph_dflash2_attn_merge_bf16 = makeSharedMapGraph(
     "dflash2_attn_merge_bf16",
-    "dflash2/dflash2_attn_core.qkh.hpp",
     "Dflash2AttnMergeLoader",
-    "Dflash2AttnMergeStore",
-    "Dflash2AttnMergeCore",
-    &.{ roBuf("part", VT_F32), roBuf("ml", VT_F32) },
-    &.{woBuf("out", VT_BF16)},
-    &.{ scalarU32("splits"), scalarU32("rows") },
-    0,
-    SUPPORTED_HEAD_DIM,
-    SUPPORTED_HEAD_DIM,
+    &.{ elemRoBuf("part", VT_F32), elemRoBuf("ml", VT_F32), scalarU32("splits"), scalarU32("rows") },
     VT_F32,
-    VT_BF16,
 );
+
+// Single-source ABI-derived host Params types for all shared-core DFlash2 graphs.
+pub const DynConvGenericParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_bf16.single);
+pub const DynConvFixedParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_lb2_bf16.single);
+pub const QkvNormRopeHostParams = params.HostParamsType(graph_dflash2_qkv_norm_rope_bf16.single);
+pub const SwigluHostParams = params.HostParamsType(graph_dflash2_swiglu_bf16.single);
+pub const AttnMergeHostParams = params.HostParamsType(graph_dflash2_attn_merge_bf16.single);
 
 // ── 6. Selector Kernels: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174) ──
 pub const graph_dflash2_edges_probs_bf16 = makeSimpleMapGraph(
@@ -560,8 +597,20 @@ comptime {
         graph_dflash2_dyn_conv_v2_s1_lb8_bf16,
     };
     for (fixed_dyn_graphs) |g| {
-        if (params.deriveRootAbiLayout(g.single, .metal).hasParamsBinding()) {
-            @compileError("fixed-length dyn_conv graph must have zero scalar params binding");
+        if (params.deriveRootAbiLayout(g.single, .metal).params_size != @sizeOf(DynConvFixedParams)) {
+            @compileError("fixed-length dyn_conv graph must carry MapCore total_elems only (no lb_len)");
         }
+    }
+    if (params.deriveRootAbiLayout(graph_dflash2_dyn_conv_v2_s1_bf16.single, .metal).params_size != @sizeOf(DynConvGenericParams)) {
+        @compileError("generic dyn_conv s1 params size must match s0");
+    }
+    if (!@import("std").mem.eql(u8, graph_dflash2_swiglu_bf16.single.contract().cpp_symbol, "MapCore")) {
+        @compileError("dflash2_swiglu_bf16 must use shared MapCore");
+    }
+    if (!@import("std").mem.eql(u8, graph_dflash2_qkv_norm_rope_bf16.single.contract().cpp_symbol, "HeadNormRopeCore")) {
+        @compileError("dflash2_qkv_norm_rope_bf16 must use shared HeadNormRopeCore");
+    }
+    if (!@import("std").mem.eql(u8, graph_dflash2_attn_merge_bf16.single.contract().cpp_symbol, "MapCore")) {
+        @compileError("dflash2_attn_merge_bf16 must use shared MapCore");
     }
 }
