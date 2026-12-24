@@ -80,13 +80,40 @@ fn unitIncludeName(allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
     return allocator.dupe(u8, std.fs.path.basename(raw_path));
 }
 
-fn stripLocalIncludes(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+fn resolveLocalIncludes(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    units: []const LoadedUnit,
+    emitted: *std.ArrayList([]const u8),
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var it = std.mem.splitScalar(u8, src, '\n');
     while (it.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.startsWith(u8, trimmed, "#include \"")) continue;
+        if (std.mem.startsWith(u8, trimmed, "#include \"")) {
+            const rest = trimmed["#include \"".len..];
+            if (std.mem.indexOfScalar(u8, rest, '"')) |end_q| {
+                const inc = rest[0..end_q];
+                if (findUnit(units, inc)) |inc_src| {
+                    var seen = false;
+                    for (emitted.items) |prev| {
+                        if (std.mem.eql(u8, prev, inc)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        try emitted.append(allocator, inc);
+                        const nested = try resolveLocalIncludes(allocator, inc_src, units, emitted);
+                        defer allocator.free(nested);
+                        try out.appendSlice(allocator, nested);
+                        try out.append(allocator, '\n');
+                    }
+                }
+            }
+            continue;
+        }
         try out.appendSlice(allocator, line);
         try out.append(allocator, '\n');
     }
@@ -554,14 +581,16 @@ fn emitOneGraph(
         try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
         try msl.append(allocator, '\n');
     }
+    var emitted_includes: std.ArrayList([]const u8) = .empty;
+    defer emitted_includes.deinit(allocator);
     inline for (unique_headers) |hname| {
         const unit_src = findUnit(units, hname) orelse {
             std.debug.print("turbonax-fusion-gen: missing kernel header '{s}'\n", .{hname});
             return error.MissingKernelHeader;
         };
-        const stripped = try stripLocalIncludes(allocator, unit_src);
-        defer allocator.free(stripped);
-        try msl.appendSlice(allocator, stripped);
+        const resolved = try resolveLocalIncludes(allocator, unit_src, units, &emitted_includes);
+        defer allocator.free(resolved);
+        try msl.appendSlice(allocator, resolved);
         try msl.append(allocator, '\n');
     }
     try msl.appendSlice(allocator, hdr);
