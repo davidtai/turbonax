@@ -2551,7 +2551,7 @@ fn compileV1WyStateOutDirect(
         .source = v1_gdn_chunk_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = try harness.servedMathModeForBaseName("tnx_gdn_wy_state_out_fused_v6_dv8_smem"),
     };
     const targs = [_]qs.custom_kernel.TemplateBinding{
         .{ .name = "StT", .value = .{ .dtype = st_dt } },
@@ -2727,6 +2727,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .{ .name = "HAS_CONV_INIT", .value = .{ .int = 1 } },
             .{ .name = "WY_STEP2_NAX", .value = .{ .int = 0 } },
         };
+        const wp_mm = try harness.servedMathModeForKernelName("tnx_gdn_wy_prep_prework_fused_v6");
         var gen = try qs.custom_kernel.generateSource(allocator, .{
             .name = "tnx_gdn_wy_prep_prework_fused_v6",
             .input_names = &in_names,
@@ -2734,13 +2735,13 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .source = v1_gdn_chunk_src,
             .header = hdr,
             .atomic_outputs = false,
-            .math_mode = .mlx_safe,
+            .math_mode = wp_mm,
         }, &v1_ins, &v1_outs, &targs);
         defer gen.deinit(allocator);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = gen.fn_name_z,
             .msl_source = gen.source,
-            .math_mode = .mlx_safe,
+            .math_mode = wp_mm,
         });
 
         var cb = try ctx.beginCommandBuffer(false);
@@ -2810,6 +2811,8 @@ fn compileV1NormGateRot(
         .{ .name = "Z_STRIDE", .value = .{ .int = @intCast(z_stride) } },
         .{ .name = "EPS_BITS", .value = .{ .int = @intCast(eps_bits) } },
     };
+    // Unmapped non-served variant: read served sibling's TSV math_mode (never v2's mode).
+    const ngr_mm = try harness.servedMathModeForBaseName("tnx_gdn_norm_gate_quant_prefill");
     var gen = try qs.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_norm_gate_rot",
         .input_names = &in_names,
@@ -2817,13 +2820,13 @@ fn compileV1NormGateRot(
         .source = v1_epilogue_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = ngr_mm,
     }, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
         .msl_source = gen.source,
-        .math_mode = .mlx_safe,
+        .math_mode = ngr_mm,
     });
     return .{ .gen = gen, .pso = pso };
 }
@@ -3123,6 +3126,7 @@ fn compileV1Decode1Disp(
         .{ .name = "AOFF", .value = .{ .int = @intCast(a_off) } },
         .{ .name = "BOFF", .value = .{ .int = @intCast(b_off) } },
     };
+    const d1d_mm = try harness.servedMathModeForKernelName("tnx_gdn_decode_1disp_strided");
     var gen = try qs.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_decode_1disp_strided",
         .input_names = &in_names,
@@ -3130,7 +3134,7 @@ fn compileV1Decode1Disp(
         .source = v1_epilogue_src,
         .header = hdr,
         .atomic_outputs = false,
-        .math_mode = .mlx_safe,
+        .math_mode = d1d_mm,
     }, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |pipe| {
@@ -3139,7 +3143,7 @@ fn compileV1Decode1Disp(
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
         .msl_source = gen.source,
-        .math_mode = .mlx_safe,
+        .math_mode = d1d_mm,
     });
     return .{ .gen = gen, .pso = pso };
 }
@@ -3540,6 +3544,104 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
     if (run_timing and external_speed_gate == null) {
         try local_gate.finish(2, "GDN-DECODE-1DISP");
     }
+
+    // Signed-zero edge case: all-zero conv taps & state with negative conv weights.
+    // v1 accumulates `acc = 0.0f; acc += tap * w` -> +0.0 (0x0000); bare `acc = tap * w`
+    // would produce -0.0 (0x8000). Assert exact v1 == v2 bit parity on all 3 outputs.
+    try verifyDecode1DispZeroTapNegWeightEdge(allocator, &ctx);
+}
+
+fn verifyDecode1DispZeroTapNegWeightEdge(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+) !void {
+    const hv: usize = gdn.graphs.SUPPORTED_HV;
+    const c_dim: usize = gdn.graphs.SUPPORTED_CONV_DIM;
+    const tl: u32 = 1;
+    const qs_stride: u32 = gdn.decode_1disp.SERVED_QS_STRIDES[1]; // 12288 joined
+    const ab_stride: u32 = gdn.decode_1disp.SERVED_AB_LAYOUTS[1].ab_stride;
+    const a_off: u32 = gdn.decode_1disp.SERVED_AB_LAYOUTS[1].a_off;
+    const b_off: u32 = gdn.decode_1disp.SERVED_AB_LAYOUTS[1].b_off;
+    const z_off: u32 = gdn.decode_1disp.SERVED_Z_LAYOUTS[1].z_off;
+    const z_stride: u32 = gdn.decode_1disp.SERVED_Z_LAYOUTS[1].z_stride;
+    const eps_bits: u32 = gdn.graphs.SUPPORTED_EPS_BITS;
+    const eps_f32: f32 = @bitCast(eps_bits);
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkv = try arena.allocTensor(&.{ 1, 1, @intCast(qs_stride) }, .bfloat16);
+    const a_in = try arena.allocTensor(&.{ 1, 1, @intCast(ab_stride) }, .bfloat16);
+    const conv_st = try arena.allocTensor(&.{ 1, 3, @intCast(c_dim) }, .bfloat16);
+    const state_in = try arena.allocTensor(&.{ 1, @intCast(hv), 128, 128 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ @intCast(c_dim), 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+    const dt_bias = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+    const q_sc = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_sc = try arena.allocTensor(&.{1}, .bfloat16);
+    const parents = try arena.allocTensor(&.{1}, .int32);
+    parents.hostSlice(i32).?[0] = 0;
+    const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+
+    const xr1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv * 128) }, .bfloat16, false);
+    const co1 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
+    const so1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, .bfloat16, false);
+    const xr2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv * 128) }, .bfloat16, true);
+    const co2 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
+    const so2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, .bfloat16, true);
+
+    @memset(qkv.hostSlice(u16).?, 0x0000); // +0.0 taps
+    @memset(conv_st.hostSlice(u16).?, 0x0000); // +0.0 history taps
+    @memset(state_in.hostSlice(u16).?, 0x0000); // +0.0 recurrent state
+    @memset(conv_w.hostSlice(u16).?, f32ToBf16Bits(-0.25)); // all negative conv weights
+    fillDeterministicBf16Scale(a_in.hostSlice(u16).?, 7701, 0.8);
+    fillDeterministicBf16Range(a_log.hostSlice(u16).?, 7702, -2.5, -0.2);
+    fillDeterministicBf16Range(dt_bias.hostSlice(u16).?, 7703, -1.0, 1.0);
+    q_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / 128.0);
+    k_sc.hostSlice(u16).?[0] = f32ToBf16Bits(1.0 / @sqrt(128.0));
+    fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, 7704, 1.0);
+
+    const v1_ins = [_]qs.Tensor{ qkv, a_in, a_in, conv_st, state_in, conv_w, a_log, dt_bias, try scalarView(q_sc), try scalarView(k_sc), parents, qkv, norm_w };
+    const v1_outs = [_]qs.Tensor{ xr1.view, co1.view, so1.view };
+    var v1 = try compileV1Decode1Disp(allocator, ctx, .bfloat16, tl, qs_stride, ab_stride, a_off, b_off, z_off, z_stride, eps_bits, &v1_ins, &v1_outs, null);
+    defer v1.deinit(allocator);
+
+    const v2_spec: gdn.decode_1disp.Decode1DispSpec = .{
+        .qkv = qkv,
+        .a_in = a_in,
+        .b_in = a_in,
+        .conv_state = conv_st,
+        .state_in = state_in,
+        .conv_w = conv_w,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_sc,
+        .k_scale = k_sc,
+        .z_buf = qkv,
+        .norm_w = norm_w,
+        .x_rot = xr2.view,
+        .conv_out = co2.view,
+        .state_out = so2.view,
+        .a_off = a_off,
+        .b_off = b_off,
+        .z_off = z_off,
+        .eps = eps_f32,
+    };
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
+        _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, v2_spec);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const outs = [_]harness.OutputPair{
+        .{ .name = "x_rot", .v1 = xr1, .v2 = xr2 },
+        .{ .name = "conv_out", .v1 = co1, .v2 = co2 },
+        .{ .name = "state_out", .v1 = so1, .v2 = so2 },
+    };
+    try harness.verifyAllOutputsExact(&outs, "gdn_decode_1disp_zero_tap_neg_weight");
+    std.debug.print("  [GDN-1DISP-SIGNED-ZERO] TL=1 zero taps + negative conv_w (v1==v2 0-ULP incl. +0.0 sign bit) PASS\n", .{});
 }
 
 pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
@@ -3625,6 +3727,9 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
 
     // `#13` Decode GDN Norm-Gate-Rot (`gdn_norm_gate_rot_bf16`).
     try verifyNormGateRot(allocator, &ctx, run_timing, &new_speed_gate);
+
+    // Signed-zero edge case: all-zero conv taps & state with negative conv weights.
+    try verifyDecode1DispZeroTapNegWeightEdge(allocator, &ctx);
 
     if (run_timing) {
         try new_speed_gate.finish(3, "GDN-#12-#13");

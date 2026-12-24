@@ -42,7 +42,7 @@ pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 2064;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
-    math_mode: []const u8 = "mlx_safe",
+    served_base_name: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .int32, .uint32 };
@@ -523,24 +523,24 @@ pub const graph_dflash2_overlap_verdict_i32 = makeSimpleMapGraph(
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s0_bf16 },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb2_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb3_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb4_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb8_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb2_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb3_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb4_bf16 },
-    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb8_bf16 },
-    .{ .graph = graph_dflash2_kv_norm_rope_bf16 },
-    .{ .graph = graph_dflash2_qkv_norm_rope_bf16 },
-    .{ .graph = graph_dflash2_swiglu_bf16 },
-    .{ .graph = graph_dflash2_attn_part_bf16 },
-    .{ .graph = graph_dflash2_attn_part_sp_bf16 },
-    .{ .graph = graph_dflash2_attn_merge_bf16 },
-    .{ .graph = graph_dflash2_edges_probs_bf16 },
-    .{ .graph = graph_dflash2_scatter_probs_f32 },
-    .{ .graph = graph_dflash2_sampled_select_bf16 },
-    .{ .graph = graph_dflash2_overlap_verdict_i32 },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb2_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb3_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb4_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s0_lb8_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb2_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb3_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb4_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb8_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
+    .{ .graph = graph_dflash2_kv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_kv_norm_rope" },
+    .{ .graph = graph_dflash2_qkv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
+    .{ .graph = graph_dflash2_swiglu_bf16, .served_base_name = "msv_q4dflash2_swiglu" },
+    .{ .graph = graph_dflash2_attn_part_bf16, .served_base_name = "msv_q4dflash2_attn_part" },
+    .{ .graph = graph_dflash2_attn_part_sp_bf16, .served_base_name = "msv_q4dflash2_attn_sp" },
+    .{ .graph = graph_dflash2_attn_merge_bf16, .served_base_name = "msv_q4dflash2_attn_merge" },
+    .{ .graph = graph_dflash2_edges_probs_bf16, .served_base_name = "msv_q4dflash2_edges_probs" },
+    .{ .graph = graph_dflash2_scatter_probs_f32, .served_base_name = "msv_q4dflash2_scatter_probs" },
+    .{ .graph = graph_dflash2_sampled_select_bf16, .served_base_name = "msv_q4dflash2_sampled_select" },
+    .{ .graph = graph_dflash2_overlap_verdict_i32, .served_base_name = "msv_q4dflash2_overlap_verdict" },
 };
 
 comptime {

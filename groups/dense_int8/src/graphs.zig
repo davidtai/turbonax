@@ -57,7 +57,6 @@ pub const NARROW_SMEM_BYTES: u32 = (NARROW_NSG - 1) * NARROW_BM * NARROW_BN * 4;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
-    math_mode: []const u8 = "mlx_safe",
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .int32, .uint32 };

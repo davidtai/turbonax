@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion_gen = @import("turbonax_fusion_generated");
 const nax_int8 = @import("turbonax_nax_int8");
 const qsa = @import("turbonax_qsa");
 const qsa_gate = @import("qsa_served_gate.zig");
@@ -830,6 +831,17 @@ fn runOneRotRouterGateTimedUs(
 }
 
 test "host: generated served-dispatch table invariants and coverage accounting" {
+    // Every v2_graph mapped in the TSV-generated table must match turbonax_fusion_generated's
+    // emitted math_mode (single source of truth: tests/data/qwen4-served-dispatches.tsv).
+    var mapped_mm_checked: usize = 0;
+    for (table.ROWS) |row| {
+        const gid = row.v2_graph orelse continue;
+        const got = fusion_gen.mathModeForGraph(gid) orelse return error.MissingGeneratedGraphMathMode;
+        try std.testing.expectEqual(toQsMathMode(row.math_mode), got);
+        mapped_mm_checked += 1;
+    }
+    try std.testing.expect(mapped_mm_checked >= 140);
+
     var total_rows: usize = 0;
     var covered_rows: usize = 0;
     var gemv_rows: usize = 0;
@@ -1215,6 +1227,23 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         if (row.family == .hint8_gemv) covered_gemv_rows += 1;
         if (row.family == .moe_sum_topk_shared) covered_sum_topk_rows += 1;
         switch (row.family) {
+            // Families handled inline by this PR1 + QSA gate:
+            .hint8_gemv,
+            .moe_swiglu_rot,
+            .moe_sum_topk_shared,
+            .moe_group_small_m_desc,
+            .moe_rot_router_gate,
+            .qsa_prep_idx_q,
+            .qsa_kvstats_part,
+            .qsa_kvstats_merge,
+            .qsa_kvprep_256,
+            .qsa_score_i8,
+            .qsa_select_packed,
+            .qsa_prefill_nax_i8_paired,
+            .qsa_decode_parts,
+            .qsa_decode_merge,
+            => {},
+            // Families verified by their own dedicated GPU gates:
             .gdn_decode_replay,
             .gdn_decode_1disp_strided,
             .gdn_rot_and_ab,
@@ -1230,8 +1259,19 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             .dense_i8_narrow,
             .quant_rot,
             .moe_coop_b256,
+            .moe_router_softmax,
+            .moe_group_small_m_hybrid,
+            .moe_prefill_router_i8,
+            .moe_route_b256,
+            .moe_route_par,
+            .moe_det5_build_table,
+            .moe_det_i32_fin_det5,
+            .hint4l_moe_decode,
+            .qsa_qk_norm_rope_256,
+            .ple_layer2,
+            .builtin,
+            .other,
             => continue,
-            else => {},
         }
 
         var row_weighted_v1: f64 = 0.0;

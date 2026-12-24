@@ -5,6 +5,8 @@
 //
 // SERVED_RUNS: p01={'mode': 'p01', 'prompt_tokens': 17725, 'completion_tokens': 1024, 'finish_reason': 'length'} | short={'mode': 'short', 'prompt_tokens': 50, 'completion_tokens': 64, 'finish_reason': 'length'} | plg=14487ec6 | qs=124d398f | tnx=b163633d
 
+const std = @import("std");
+
 pub const RECORDED_ROW_COUNT: usize = 791;
 pub const MAX_COMPILED_BM: u32 = 12;
 pub const SUPPORTED_INTER: u32 = 512;
@@ -36331,3 +36333,88 @@ pub const ROWS = [_]DispatchRow{
         .v2_graph = null,
     },
 };
+
+pub const MathModeLookupError = error{
+    UnknownServedBaseName,
+    UnknownServedPipeline,
+    UnknownServedRecordLine,
+    EmptyLookupKey,
+    ConflictingServedMathMode,
+};
+
+pub fn mathModeName(m: MathMode) []const u8 {
+    return @tagName(m);
+}
+
+/// Look up the TSV `MATH_MODE` for a v2 graph ID across all served rows mapped to it.
+/// Returns `null` when no served TSV row is mapped to `v2_graph`; fails closed with
+/// `error.ConflictingServedMathMode` if two mapped rows disagree.
+pub fn mathModeForV2Graph(v2_graph: []const u8) MathModeLookupError!?MathMode {
+    if (v2_graph.len == 0) return error.EmptyLookupKey;
+    var found: ?MathMode = null;
+    for (ROWS) |row| {
+        const vg = row.v2_graph orelse continue;
+        if (!std.mem.eql(u8, vg, v2_graph)) continue;
+        if (found) |prev| {
+            if (prev != row.math_mode) return error.ConflictingServedMathMode;
+        } else {
+            found = row.math_mode;
+        }
+    }
+    return found;
+}
+
+/// Look up the TSV `MATH_MODE` for a served `BASE_NAME` across all recorded rows.
+/// Fails closed if the base name is absent or has conflicting modes (e.g. `<builtin>`).
+pub fn mathModeForBaseName(base_name: []const u8) MathModeLookupError!MathMode {
+    if (base_name.len == 0) return error.EmptyLookupKey;
+    var found: ?MathMode = null;
+    for (ROWS) |row| {
+        if (!std.mem.eql(u8, row.base_name, base_name)) continue;
+        if (found) |prev| {
+            if (prev != row.math_mode) return error.ConflictingServedMathMode;
+        } else {
+            found = row.math_mode;
+        }
+    }
+    return found orelse error.UnknownServedBaseName;
+}
+
+/// Look up the TSV `MATH_MODE` by exact recorded `PIPELINE` name.
+pub fn mathModeForPipeline(pipeline: []const u8) MathModeLookupError!MathMode {
+    if (pipeline.len == 0) return error.EmptyLookupKey;
+    var found: ?MathMode = null;
+    for (ROWS) |row| {
+        if (!std.mem.eql(u8, row.pipeline, pipeline)) continue;
+        if (found) |prev| {
+            if (prev != row.math_mode) return error.ConflictingServedMathMode;
+        } else {
+            found = row.math_mode;
+        }
+    }
+    return found orelse error.UnknownServedPipeline;
+}
+
+/// Look up the TSV `MATH_MODE` across all recorded rows whose `PIPELINE` begins with `prefix`.
+/// Used for >255-char custom kernel pipelines whose `BASE_NAME` column is `<builtin>`.
+pub fn mathModeForPipelinePrefix(prefix: []const u8) MathModeLookupError!MathMode {
+    if (prefix.len == 0) return error.EmptyLookupKey;
+    var found: ?MathMode = null;
+    for (ROWS) |row| {
+        if (!std.mem.startsWith(u8, row.pipeline, prefix)) continue;
+        if (found) |prev| {
+            if (prev != row.math_mode) return error.ConflictingServedMathMode;
+        } else {
+            found = row.math_mode;
+        }
+    }
+    return found orelse error.UnknownServedPipeline;
+}
+
+/// Look up the TSV `MATH_MODE` by 1-based TSV `record_line`.
+pub fn mathModeForRecordLine(record_line: u32) MathModeLookupError!MathMode {
+    for (ROWS) |row| {
+        if (row.record_line == record_line) return row.math_mode;
+    }
+    return error.UnknownServedRecordLine;
+}

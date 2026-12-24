@@ -2264,7 +2264,7 @@ fn runAllCoreMathGpuMutants(
             "L132_prefill_router",
             fusion_gen.nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal_fn,
             fusion_gen.nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16_metal_math_mode,
             &outs,
             &.{
                 .{
@@ -2385,7 +2385,7 @@ fn runAllCoreMathGpuMutants(
             if (cfg.sk == 4) "L300_splitn_gemm_sk4" else "L751_splitn_gemm_sk1",
             fn_z,
             msl,
-            .mlx_safe,
+            if (cfg.sk == 4) fusion_gen.nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4_metal_math_mode else fusion_gen.nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1_metal_math_mode,
             &outs,
             &.{
                 .{
@@ -2561,7 +2561,7 @@ fn runAllCoreMathGpuMutants(
             if (cfg.sk == 4) "L301_splitn_softmax_sk4" else "L752_splitn_softmax_sk1",
             fn_z,
             msl,
-            .mlx_safe,
+            if (cfg.sk == 4) fusion_gen.nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk4_bf16_metal_math_mode else fusion_gen.nax_int8_moe_router_splitn_softmax_i8_k2048_e256_k8_sk1_bf16_metal_math_mode,
             &outs,
             if (cfg.sk == 4) &cases_sk4 else &cases_sk1,
             .{ .logits = logits, .xq = xq, .xs = xs, .wsg = wsg, .inds = inds2.view, .sc = sc2.view, .sg = sg2.view, .p = .{ .m_rows = m }, .ticket = v52.ticket() },
@@ -2642,7 +2642,7 @@ fn runAllCoreMathGpuMutants(
             "L369_route_tiles_b256",
             fusion_gen.nax_int8_moe_route_tiles_b256_e256_k8_bm64_metal_fn,
             fusion_gen.nax_int8_moe_route_tiles_b256_e256_k8_bm64_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_tiles_b256_e256_k8_bm64_metal_math_mode,
             &outs,
             &.{
                 .{
@@ -2734,7 +2734,7 @@ fn runAllCoreMathGpuMutants(
             "L159_route_hist_b256",
             fusion_gen.nax_int8_moe_route_hist_b256_e256_ntg16_metal_fn,
             fusion_gen.nax_int8_moe_route_hist_b256_e256_ntg16_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_hist_b256_e256_ntg16_metal_math_mode,
             &outs8,
             &.{
                 .{
@@ -2819,7 +2819,7 @@ fn runAllCoreMathGpuMutants(
             "L160_route_scan_b256",
             fusion_gen.nax_int8_moe_route_scan_b256_e256_bm64_ntg16_metal_fn,
             fusion_gen.nax_int8_moe_route_scan_b256_e256_bm64_ntg16_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_scan_b256_e256_bm64_ntg16_metal_math_mode,
             &outs9,
             &.{
                 .{
@@ -2932,7 +2932,7 @@ fn runAllCoreMathGpuMutants(
                 "L161_route_scatter_b256",
                 fusion_gen.nax_int8_moe_route_scatter_b256_e256_k8_ntg16_metal_fn,
                 fusion_gen.nax_int8_moe_route_scatter_b256_e256_k8_ntg16_metal_msl,
-                .mlx_safe,
+                fusion_gen.nax_int8_moe_route_scatter_b256_e256_k8_ntg16_metal_math_mode,
                 &outs10,
                 &.{
                     .{
@@ -3050,7 +3050,7 @@ fn runAllCoreMathGpuMutants(
             "L303_route_par_fast_inv",
             fusion_gen.nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17_metal_fn,
             fusion_gen.nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17_metal_math_mode,
             &outs,
             &.{
                 .{
@@ -3150,7 +3150,7 @@ fn runAllCoreMathGpuMutants(
             "L313_route_par_pass1",
             fusion_gen.nax_int8_moe_route_par_pass1_e256_metal_fn,
             fusion_gen.nax_int8_moe_route_par_pass1_e256_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_par_pass1_e256_metal_math_mode,
             &outs38,
             &.{
                 .{
@@ -3253,7 +3253,7 @@ fn runAllCoreMathGpuMutants(
             "L314_route_par_pass2_inv",
             fusion_gen.nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17_metal_fn,
             fusion_gen.nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17_metal_msl,
-            .mlx_safe,
+            fusion_gen.nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17_metal_math_mode,
             &outs39,
             &.{
                 .{

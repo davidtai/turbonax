@@ -287,7 +287,7 @@ fn runV1VsV2Once(
         break :blk out_buf[0..1];
     };
 
-    var v1 = try compileV1QuantRot(allocator, ctx, base_name, recorded_pipeline, sp, k, .mlx_safe, v1_ins, v1_outs);
+    var v1 = try compileV1QuantRot(allocator, ctx, base_name, recorded_pipeline, sp, k, try harness.servedMathModeForBaseName(base_name), v1_ins, v1_outs);
     defer v1.deinit(allocator);
     const launch = v1ThreadsAndTg(sp.kind, m, k);
 
@@ -602,7 +602,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
         const y1 = try harness.allocGuardedTensor(arena, &.{ @intCast(m), @intCast(k) }, .bfloat16, false);
         const y2 = try harness.allocGuardedTensor(arena, &.{ @intCast(m), @intCast(k) }, .bfloat16, true);
         const sp: table.QuantRotSpec = .{ .kind = .hint8_rot, .out_dtype = "bfloat16", .k_tpl = 0, .v1_source = "src/w8a8/hint8_gemv.metal", .v1_defines = "#define HINT8_STEP 1\n", .v1_needs_sign_lut = false };
-        var v1 = try compileV1QuantRot(allocator, ctx, "tnx_hint8_rot_bf16", null, sp, k, .mlx_safe, &.{x}, &.{y1.view});
+        var v1 = try compileV1QuantRot(allocator, ctx, "tnx_hint8_rot_bf16", null, sp, k, try harness.servedMathModeForBaseName("tnx_hint8_rot_bf16"), &.{x}, &.{y1.view});
         defer v1.deinit(allocator);
         const l1 = v1ThreadsAndTg(.hint8_rot, m, k);
         {
@@ -797,7 +797,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             break :blk in_buf[0..1];
         };
         const v1_outs = [_]qs.Tensor{ q1.view, s1.view };
-        var v1 = try compileV1QuantRot(allocator, ctx, t.base, null, t.sp, t.k, .mlx_safe, v1_ins, &v1_outs);
+        var v1 = try compileV1QuantRot(allocator, ctx, t.base, null, t.sp, t.k, try harness.servedMathModeForBaseName(t.base), v1_ins, &v1_outs);
         defer v1.deinit(allocator);
         const l1 = v1ThreadsAndTg(t.kind, t.m, t.k);
         {

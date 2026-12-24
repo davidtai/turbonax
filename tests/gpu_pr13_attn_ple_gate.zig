@@ -416,7 +416,7 @@ fn verifyQk256Family(
 
         const v1_ins = [_]qs.Tensor{ q, k, k, qw, kw, kw, angles, eps_scalar };
         const v1_outs = [_]qs.Tensor{ oq1.view, ok1.view, ov_dummy };
-        var v1 = try compileV1Qk256(allocator, ctx, null, .mlx_safe, @intCast(seq), &v1_ins, &v1_outs);
+        var v1 = try compileV1Qk256(allocator, ctx, null, try harness.servedMathModeForBaseName("mlxserve_qk_norm_rope_256"), @intCast(seq), &v1_ins, &v1_outs);
         defer v1.deinit(allocator);
         _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, .{ (qk256.HQ + qk256.HK) * @as(u32, @intCast(seq)) * qk256.TG_THREADS, 1, 1 }, .{ qk256.TG_THREADS, 1, 1 }, false);
 

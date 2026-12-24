@@ -35,6 +35,59 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+pub const served_table = @import("generated_served_dispatch_table.zig");
+
+/// Convert a TSV-generated `served_table.MathMode` to `qs.MathMode`.
+pub fn toQsMathMode(m: served_table.MathMode) qs.MathMode {
+    return switch (m) {
+        .mlx_safe => .mlx_safe,
+        .fast => .fast,
+        .precise => .precise,
+    };
+}
+
+/// Look up the served `qs.MathMode` for a v2 graph ID from the TSV-generated table.
+/// Fails closed if the graph is absent from the TSV or has conflicting modes.
+pub fn servedMathModeForV2Graph(v2_graph: []const u8) !qs.MathMode {
+    const m = (try served_table.mathModeForV2Graph(v2_graph)) orelse return error.UnknownServedV2Graph;
+    return toQsMathMode(m);
+}
+
+/// Look up the served `qs.MathMode` for a TSV `BASE_NAME`.
+pub fn servedMathModeForBaseName(base_name: []const u8) !qs.MathMode {
+    return toQsMathMode(try served_table.mathModeForBaseName(base_name));
+}
+
+/// Look up the served `qs.MathMode` for an exact recorded TSV `PIPELINE`.
+pub fn servedMathModeForPipeline(pipeline: []const u8) !qs.MathMode {
+    return toQsMathMode(try served_table.mathModeForPipeline(pipeline));
+}
+
+/// Look up the served `qs.MathMode` across all recorded TSV rows matching `prefix`.
+pub fn servedMathModeForPipelinePrefix(prefix: []const u8) !qs.MathMode {
+    return toQsMathMode(try served_table.mathModeForPipelinePrefix(prefix));
+}
+
+/// Look up the served `qs.MathMode` by 1-based TSV `record_line`.
+pub fn servedMathModeForRecordLine(record_line: u32) !qs.MathMode {
+    return toQsMathMode(try served_table.mathModeForRecordLine(record_line));
+}
+
+/// Look up the served `qs.MathMode` for a custom-kernel base name, falling back to
+/// `"qs_ck_" ++ name ++ "_"` pipeline prefix for >255-char pipelines whose TSV
+/// `BASE_NAME` column is `"<builtin>"`. Fails closed if absent or conflicting.
+pub fn servedMathModeForKernelName(name: []const u8) !qs.MathMode {
+    if (served_table.mathModeForBaseName(name)) |m| {
+        return toQsMathMode(m);
+    } else |err| switch (err) {
+        error.UnknownServedBaseName => {
+            var pfx_buf: [256]u8 = undefined;
+            const pfx = std.fmt.bufPrint(&pfx_buf, "qs_ck_{s}_", .{name}) catch return error.UnknownServedPipeline;
+            return toQsMathMode(try served_table.mathModeForPipelinePrefix(pfx));
+        },
+        else => return err,
+    }
+}
 
 pub const GUARD_ELEMS: usize = 256;
 
@@ -1957,4 +2010,30 @@ test "host: classifyRowSpeed and SpeedGateTracker enforce weighted>=0.98x, row l
     _ = nan_t.recordRow(1, "zero_timer", "v2_zero", 0.0, 0.0, 10.0);
     try std.testing.expectEqual(@as(usize, 1), nan_t.failed_rows);
     try std.testing.expectError(error.SpeedGateRegression, nan_t.finish(1, "nan_test"));
+}
+
+test "host: single TSV-generated MATH_MODE reader positive and negative cases" {
+    // Positive: v2_graph, base_name, pipeline prefix (>255-char GDN), record_line, kernel name.
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForV2Graph("hc_l1_fast_write_inj_row1"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForBaseName("hint4l_moe_hot_s1_ws_bf16"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForBaseName("msv_q4dflash2_dyn_conv_v2"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForPipelinePrefix("qs_ck_tnx_gdn_verify_1disp_fused_ab_final_"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForKernelName("tnx_gdn_verify_1disp_fused_ab_final"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForKernelName("hint4l_moe_grouped_gemv_fast"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForRecordLine(16));
+    // Builtin fast/precise rows preserve their exact recorded TSV MATH_MODE.
+    try std.testing.expectEqual(qs.MathMode.fast, try servedMathModeForRecordLine(8));
+    try std.testing.expectEqual(qs.MathMode.precise, try servedMathModeForRecordLine(13));
+
+    // Negative fail-closed: empty keys, unknown names, conflicting `<builtin>`, missing line.
+    try std.testing.expectError(error.EmptyLookupKey, served_table.mathModeForV2Graph(""));
+    try std.testing.expectError(error.EmptyLookupKey, servedMathModeForBaseName(""));
+    try std.testing.expectError(error.EmptyLookupKey, servedMathModeForPipeline(""));
+    try std.testing.expectError(error.EmptyLookupKey, servedMathModeForPipelinePrefix(""));
+    try std.testing.expectError(error.UnknownServedV2Graph, servedMathModeForV2Graph("no_such_v2_graph"));
+    try std.testing.expectError(error.UnknownServedBaseName, servedMathModeForBaseName("no_such_base_name"));
+    try std.testing.expectError(error.UnknownServedPipeline, servedMathModeForKernelName("no_such_kernel"));
+    try std.testing.expectError(error.ConflictingServedMathMode, servedMathModeForBaseName("<builtin>"));
+    try std.testing.expectError(error.ConflictingServedMathMode, servedMathModeForKernelName("<builtin>"));
+    try std.testing.expectError(error.UnknownServedRecordLine, servedMathModeForRecordLine(0));
 }
