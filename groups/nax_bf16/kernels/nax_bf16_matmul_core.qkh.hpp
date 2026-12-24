@@ -178,95 +178,71 @@ struct NaxBf16MatmulCore {
             const device bfloat* x0 = x_base + static_cast<size_t>(y_row + r0) * static_cast<size_t>(K) + static_cast<size_t>(sc.x);
             const device bfloat* x1 = x_base + static_cast<size_t>(y_row + r1) * static_cast<size_t>(K) + static_cast<size_t>(sc.x);
 
-            metal::vec<float, 8> d0 = metal::vec<float, 8>(0.0f);
-            metal::vec<float, 8> d1 = metal::vec<float, 8>(0.0f);
-            metal::vec<float, 8> d2 = metal::vec<float, 8>(0.0f);
-            metal::vec<float, 8> d3 = metal::vec<float, 8>(0.0f);
-
-            metal::vec<bfloat, 4> ac0_0 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac0_1 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac0_2 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac0_3 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac1_0 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac1_1 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac1_2 = metal::vec<bfloat, 4>(bfloat(0.0f));
-            metal::vec<bfloat, 4> ac1_3 = metal::vec<bfloat, 4>(bfloat(0.0f));
+            metal::vec<float, 8> d[4];
+            for (int i = 0; i < 4; ++i) {
+                d[i] = metal::vec<float, 8>(0.0f);
+            }
+            metal::vec<bfloat, 4> a_cur[4][2];
+            metal::vec<bfloat, 4> a_next[4][2];
 
             {
                 auto w_reg0 = WeightLoader::template fetch<BM, BN, BK, NT>(w_state, b, 0);
                 WeightLoader::template store_tgp<BM, BN, BK, BK_PADDED, NT>(w_state, w_reg0, Ws);
             }
             if (rows > 0) {
-                ac0_0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + 0);
-                ac1_0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + 0);
-                ac0_1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + 16);
-                ac1_1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + 16);
-                ac0_2 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + 32);
-                ac1_2 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + 32);
-                ac0_3 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + 48);
-                ac1_3 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + 48);
+                for (int s = 0; s < 4; ++s) {
+                    a_cur[s][0] = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + s * 16);
+                    a_cur[s][1] = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + s * 16);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const int n_steps = k_end / static_cast<int>(BK);
             for (int it = 0; it < n_steps; ++it) {
                 const bool more = (it + 1) < n_steps;
-                auto w_nxt = WeightLoader::template fetch<BM, BN, BK, NT>(w_state, b, more ? (it + 1) : it);
+                typename WeightLoader::RegTile w_nxt;
+                if (more) {
+                    w_nxt = WeightLoader::template fetch<BM, BN, BK, NT>(w_state, b, it + 1);
+                }
 
                 if (rows > 0) {
-                    const int kn = (more ? (it + 1) : it) * static_cast<int>(BK);
-                    const metal::vec<bfloat, 4> an0_0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + kn + 0);
-                    const metal::vec<bfloat, 4> an1_0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + kn + 0);
-                    const metal::vec<bfloat, 4> an0_1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + kn + 16);
-                    const metal::vec<bfloat, 4> an1_1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + kn + 16);
-                    const metal::vec<bfloat, 4> an0_2 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + kn + 32);
-                    const metal::vec<bfloat, 4> an1_2 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + kn + 32);
-                    const metal::vec<bfloat, 4> an0_3 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + kn + 48);
-                    const metal::vec<bfloat, 4> an1_3 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + kn + 48);
+                    if (more) {
+                        const int kn = (it + 1) * static_cast<int>(BK);
+                        for (int s = 0; s < 4; ++s) {
+                            a_next[s][0] = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + kn + s * 16);
+                            a_next[s][1] = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + kn + s * 16);
+                        }
+                    }
 
                     const threadgroup bfloat* ws = Ws + (it & 1) * TILE_SIZE +
                         static_cast<size_t>(sc.y) * BK_PADDED + static_cast<size_t>(sc.x);
 
-                    #define QS_STAGED_MMA_STEP(S_OFF, A0, A1)                                            \
-                        do {                                                                             \
-                            const metal::vec<bfloat, 8> a_frag(                                          \
-                                (A0)[0], (A0)[1], (A0)[2], (A0)[3],                                      \
-                                (A1)[0], (A1)[1], (A1)[2], (A1)[3]                                       \
-                            );                                                                           \
-                            {                                                                            \
-                                const threadgroup bfloat* p0 = ws + (S_OFF);                             \
-                                const threadgroup bfloat* p1 = p0 + 16 * BK_PADDED;                      \
-                                const metal::vec<bfloat, 4> u00 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0); \
-                                const metal::vec<bfloat, 4> u01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0 + 8 * BK_PADDED); \
-                                const metal::vec<bfloat, 4> u10 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1); \
-                                const metal::vec<bfloat, 4> u11 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1 + 8 * BK_PADDED); \
-                                const metal::vec<bfloat, 8> b0(u00[0], u00[1], u00[2], u00[3], u01[0], u01[1], u01[2], u01[3]); \
-                                const metal::vec<bfloat, 8> b1(u10[0], u10[1], u10[2], u10[3], u11[0], u11[1], u11[2], u11[3]); \
-                                ::qs_nax_bf16_detail::Nax16x32Ops::mma_16x32x16_nt(d0, d1, a_frag, b0, b1); \
-                            }                                                                            \
-                            {                                                                            \
-                                const threadgroup bfloat* p0 = ws + 32 * BK_PADDED + (S_OFF);            \
-                                const threadgroup bfloat* p1 = p0 + 16 * BK_PADDED;                      \
-                                const metal::vec<bfloat, 4> u00 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0); \
-                                const metal::vec<bfloat, 4> u01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0 + 8 * BK_PADDED); \
-                                const metal::vec<bfloat, 4> u10 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1); \
-                                const metal::vec<bfloat, 4> u11 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1 + 8 * BK_PADDED); \
-                                const metal::vec<bfloat, 8> b0(u00[0], u00[1], u00[2], u00[3], u01[0], u01[1], u01[2], u01[3]); \
-                                const metal::vec<bfloat, 8> b1(u10[0], u10[1], u10[2], u10[3], u11[0], u11[1], u11[2], u11[3]); \
-                                ::qs_nax_bf16_detail::Nax16x32Ops::mma_16x32x16_nt(d2, d3, a_frag, b0, b1); \
-                            }                                                                            \
-                        } while (0)
+                    for (int s = 0; s < 4; ++s) {
+                        const metal::vec<bfloat, 4> a0 = a_cur[s][0];
+                        const metal::vec<bfloat, 4> a1 = a_cur[s][1];
+                        const metal::vec<bfloat, 8> a_frag(
+                            a0[0], a0[1], a0[2], a0[3],
+                            a1[0], a1[1], a1[2], a1[3]
+                        );
+                        for (int n = 0; n < 4; n += 2) {
+                            const threadgroup bfloat* p0 = ws + static_cast<size_t>(n) * (16u * BK_PADDED) + static_cast<size_t>(s * 16);
+                            const threadgroup bfloat* p1 = p0 + 16u * BK_PADDED;
+                            const metal::vec<bfloat, 4> u00 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0);
+                            const metal::vec<bfloat, 4> u01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0 + 8u * BK_PADDED);
+                            const metal::vec<bfloat, 4> u10 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1);
+                            const metal::vec<bfloat, 4> u11 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1 + 8u * BK_PADDED);
+                            const metal::vec<bfloat, 8> b0(u00[0], u00[1], u00[2], u00[3], u01[0], u01[1], u01[2], u01[3]);
+                            const metal::vec<bfloat, 8> b1(u10[0], u10[1], u10[2], u10[3], u11[0], u11[1], u11[2], u11[3]);
+                            ::qs_nax_bf16_detail::Nax16x32Ops::mma_16x32x16_nt(d[n], d[n + 1], a_frag, b0, b1);
+                        }
+                    }
 
-                    QS_STAGED_MMA_STEP(0, ac0_0, ac1_0);
-                    QS_STAGED_MMA_STEP(16, ac0_1, ac1_1);
-                    QS_STAGED_MMA_STEP(32, ac0_2, ac1_2);
-                    QS_STAGED_MMA_STEP(48, ac0_3, ac1_3);
-                    #undef QS_STAGED_MMA_STEP
-
-                    ac0_0 = an0_0; ac1_0 = an1_0;
-                    ac0_1 = an0_1; ac1_1 = an1_1;
-                    ac0_2 = an0_2; ac1_2 = an1_2;
-                    ac0_3 = an0_3; ac1_3 = an1_3;
+                    if (more) {
+                        for (int s = 0; s < 4; ++s) {
+                            a_cur[s][0] = a_next[s][0];
+                            a_cur[s][1] = a_next[s][1];
+                        }
+                    }
                 }
                 if (more) {
                     WeightLoader::template store_tgp<BM, BN, BK, BK_PADDED, NT>(
@@ -283,15 +259,15 @@ struct NaxBf16MatmulCore {
                 static_cast<size_t>(y_row + sm) * static_cast<size_t>(N) + static_cast<size_t>(y_col);
             const int cols = ALIGN_N ? static_cast<int>(BN) : (((N - y_col) < static_cast<int>(BN)) ? (N - y_col) : static_cast<int>(BN));
             if (rows == SM && cols == static_cast<int>(BN)) {
-                ::qs_nax_bf16_detail::Nax16x32Ops::store_frag(d0, y_out + 0, N, sc);
-                ::qs_nax_bf16_detail::Nax16x32Ops::store_frag(d1, y_out + 16, N, sc);
-                ::qs_nax_bf16_detail::Nax16x32Ops::store_frag(d2, y_out + 32, N, sc);
-                ::qs_nax_bf16_detail::Nax16x32Ops::store_frag(d3, y_out + 48, N, sc);
+                for (int n = 0; n < 4; ++n) {
+                    ::qs_nax_bf16_detail::Nax16x32Ops::store_frag(d[n], y_out + n * 16, N, sc);
+                }
             } else {
-                ::qs_nax_bf16_detail::Nax16x32Ops::store_frag_safe(d0, y_out + 0, N, sc, rows, cols - 0);
-                if (cols > 16) ::qs_nax_bf16_detail::Nax16x32Ops::store_frag_safe(d1, y_out + 16, N, sc, rows, cols - 16);
-                if (cols > 32) ::qs_nax_bf16_detail::Nax16x32Ops::store_frag_safe(d2, y_out + 32, N, sc, rows, cols - 32);
-                if (cols > 48) ::qs_nax_bf16_detail::Nax16x32Ops::store_frag_safe(d3, y_out + 48, N, sc, rows, cols - 48);
+                for (int n = 0; n < 4; ++n) {
+                    if (cols > n * 16) {
+                        ::qs_nax_bf16_detail::Nax16x32Ops::store_frag_safe(d[n], y_out + n * 16, N, sc, rows, cols - n * 16);
+                    }
+                }
             }
         } else {
             // ── General Single-Buffered TGP NAX Schedule (WM=2, WN=2, BM in {32, 64}, BN=64) ──
@@ -419,7 +395,7 @@ struct NaxBf16MatmulCore {
 };
 
 /// Composable Split-K F32 -> BF16 reduction core (matches `qs_mlx_gemm_splitk_accum_bf16_f32` 0-ULP).
-/// Grid: `(ceil(N / 32), M, 1)` threadgroups, TG: `(32, 1, 1)`.
+/// Grid: `(ceil(N / 32), ceil(M / 8), 1)` threadgroups, TG: `(32, 8, 1)` (256 threads / 8 simdgroups).
 struct NaxBf16SplitKAccumCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
@@ -434,7 +410,7 @@ struct NaxBf16SplitKAccumCore {
     ) {
 #if defined(__METAL_VERSION__)
         const qs_u32 col = QS_BLOCK_IDX_X() * 32u + QS_HW_LANE_ID();
-        const qs_u32 row = QS_BLOCK_IDX_Y();
+        const qs_u32 row = QS_BLOCK_IDX_Y() * 8u + QS_HW_WARP_ID();
         if (col >= p.qs__op_n_dim || row >= p.qs__op_m_dim) return;
 
         const size_t base = static_cast<size_t>(row) * static_cast<size_t>(p.qs__op_n_dim) + static_cast<size_t>(col);

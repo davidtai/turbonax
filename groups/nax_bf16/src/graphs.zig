@@ -58,6 +58,10 @@ pub const AffineFormat = struct {
         return if (self.bits == 6) 4 else 8 / self.bits;
     }
 
+    pub fn packFactor32(self: AffineFormat) u32 {
+        return if (self.bits == 6) 4 else 32 / self.bits;
+    }
+
     pub fn bytesPerPack8(self: AffineFormat) u32 {
         return if (self.bits == 6) 3 else 1;
     }

@@ -170,7 +170,7 @@ fn validateOperands(
     const k: u32 = @intCast(out.shape[1]);
     if ((k % fmt.group_size) != 0) return error.InvalidShape;
     if ((k * fmt.bits) % 32 != 0) return error.InvalidShape;
-    if ((k % fmt.packFactor8()) != 0) return error.InvalidShape;
+    if ((k % fmt.packFactor32()) != 0) return error.InvalidShape;
 
     if (out.shape[0] != tokens.shape[0]) return error.InvalidShape;
     if (w_q.shape[1] != @as(i32, @intCast(fmt.packedWordsPerRow(k)))) return error.InvalidShape;
@@ -191,7 +191,7 @@ fn validateOperands(
 
     try checkNoAlias(out, out_bytes, &.{ tokens, w_q, w_scales, w_biases });
 
-    const packs_per_row = k / fmt.packFactor8();
+    const packs_per_row = k / fmt.packFactor32();
     return .{
         .format = fmt,
         .m = m,
@@ -316,7 +316,7 @@ test "host: embed_gather valid plans and fail-closed refusals" {
     const out = dummyTensor2d(5, 0, 8, 2048, .bfloat16);
 
     const plan = try validateOperands(q8_g64, toks, w_q, w_s, w_b, out);
-    try std.testing.expectEqual(@as(u32, 16), plan.grid[0]); // 2048 / 128
+    try std.testing.expectEqual(@as(u32, 4), plan.grid[0]); // 512 uint32 packs / 128
     try std.testing.expectEqual(@as(u32, 8), plan.grid[1]);
 
     // Q6-G64 packs 4 values per thread -> 512 packs / 128 = 4 TGs along X

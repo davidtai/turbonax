@@ -64,8 +64,8 @@ struct MlxAffineEmbedGatherCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename qs_embed_unwrap_weight<typename Binding::in_t>::weight_t WL;
 
-        constexpr qs_u32 PACK_FACTOR = WL::pack_factor_8;
-        constexpr qs_u32 BYTES_PER_PACK = WL::bytes_per_pack_8;
+        constexpr qs_u32 PACK_FACTOR = WL::pack_factor_32;
+        constexpr qs_u32 BYTES_PER_PACK = WL::bytes_per_pack_32;
         constexpr qs_u32 GROUP_SIZE = WL::group_size;
 
         const qs_u32 row_m = QS_BLOCK_IDX_Y();

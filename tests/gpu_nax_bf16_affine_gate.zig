@@ -820,8 +820,8 @@ fn runCoreMutants(allocator: std.mem.Allocator, ctx: *qs.Context) !void {
                 .patch = .{
                     .name = "embed_gather_bias_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "out[0] = scale * d + bias;",
-                    .replacement = "out[0] = scale * d - bias;",
+                    .needle = "out[0] = scale * d.x + bias;",
+                    .replacement = "out[0] = scale * d.x - bias;",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             }},

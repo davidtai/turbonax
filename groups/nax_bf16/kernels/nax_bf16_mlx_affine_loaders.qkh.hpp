@@ -461,116 +461,81 @@ struct MlxAffineLoaderImpl {
         (void)BM;
     }
 
-    // ── 2. QMV Fast / General (zero-alloca SSA `QmvXRegs`, matching MLX `quantized.h:28-235`) ──
-    static QS_DEVICE QS_FORCEINLINE float4 load_qmv_quad(const device bfloat* x, thread float& sum) {
-        const float x0 = static_cast<float>(x[0]);
-        const float x1 = static_cast<float>(x[1]);
-        const float x2 = static_cast<float>(x[2]);
-        const float x3 = static_cast<float>(x[3]);
-        if constexpr (BITS == 4u) {
-            sum += x0 + x1 + x2 + x3;
-            return float4(x0, x1 / 16.0f, x2 / 256.0f, x3 / 4096.0f);
-        } else if constexpr (BITS == 6u) {
-            sum += x0 + x1 + x2 + x3;
-            return float4(x0, x1 / 64.0f, x2 / 16.0f, x3 / 4.0f);
-        } else {
-            sum += x0;
-            sum += x1;
-            sum += x2;
-            sum += x3;
-            return float4(x0, x1, x2, x3);
-        }
-    }
-
-    static QS_DEVICE QS_FORCEINLINE float qdot_qmv_quad(const device uint8_t* w, float4 xv) {
-        if constexpr (BITS == 4u) {
-            const uint16_t v = *reinterpret_cast<const device uint16_t*>(w);
-            return xv.x * static_cast<float>(v & 0x000Fu) +
-                xv.y * static_cast<float>(v & 0x00F0u) +
-                xv.z * static_cast<float>(v & 0x0F00u) +
-                xv.w * static_cast<float>(v & 0xF000u);
-        } else if constexpr (BITS == 6u) {
-            const uint8_t b0 = w[0];
-            const uint8_t b1 = w[1];
-            const uint8_t b2 = w[2];
-            float a = static_cast<float>(b0 & 0x3Fu) * xv.x;
-            a += static_cast<float>(b0 & 0xC0u) * xv.y;
-            a += static_cast<float>(b1 & 0x0Fu) * (xv.y * 256.0f);
-            a += static_cast<float>(b1 & 0xF0u) * xv.z;
-            a += static_cast<float>(b2 & 0x03u) * (xv.z * 256.0f);
-            a += static_cast<float>(b2 & 0xFCu) * xv.w;
-            return a;
-        } else {
-            float a = xv.x * static_cast<float>(w[0]);
-            a += xv.y * static_cast<float>(w[1]);
-            a += xv.z * static_cast<float>(w[2]);
-            a += xv.w * static_cast<float>(w[3]);
-            return a;
-        }
-    }
-
+    // ── 2. QMV Fast / General (rolled loop shape matching MLX `quantized.h:28-235`) ──
     template <qs_u32 VPT>
-    static QS_DEVICE QS_FORCEINLINE QmvXRegs load_vector_qmv(
+    static QS_DEVICE QS_FORCEINLINE void load_vector_qmv(
         const device bfloat* x,
+        thread float* x_thread,
         thread float& out_sum
     ) {
-        QmvXRegs xr;
-        xr.v0 = float4(0.0f);
-        xr.v1 = float4(0.0f);
-        xr.v2 = float4(0.0f);
-        xr.v3 = float4(0.0f);
         float sum = 0.0f;
-        xr.v0 = load_qmv_quad(x + 0, sum);
-        if constexpr (VPT >= 8u) xr.v1 = load_qmv_quad(x + 4, sum);
-        if constexpr (VPT >= 12u) xr.v2 = load_qmv_quad(x + 8, sum);
-        if constexpr (VPT >= 16u) xr.v3 = load_qmv_quad(x + 12, sum);
+        if constexpr (BITS == 4u) {
+            for (int i = 0; i < static_cast<int>(VPT); i += 4) {
+                const float x0 = static_cast<float>(x[i + 0]);
+                const float x1 = static_cast<float>(x[i + 1]);
+                const float x2 = static_cast<float>(x[i + 2]);
+                const float x3 = static_cast<float>(x[i + 3]);
+                sum += x0 + x1 + x2 + x3;
+                x_thread[i + 0] = x0;
+                x_thread[i + 1] = x1 / 16.0f;
+                x_thread[i + 2] = x2 / 256.0f;
+                x_thread[i + 3] = x3 / 4096.0f;
+            }
+        } else if constexpr (BITS == 6u) {
+            for (int i = 0; i < static_cast<int>(VPT); i += 4) {
+                const float x0 = static_cast<float>(x[i + 0]);
+                const float x1 = static_cast<float>(x[i + 1]);
+                const float x2 = static_cast<float>(x[i + 2]);
+                const float x3 = static_cast<float>(x[i + 3]);
+                sum += x0 + x1 + x2 + x3;
+                x_thread[i + 0] = x0;
+                x_thread[i + 1] = x1 / 64.0f;
+                x_thread[i + 2] = x2 / 16.0f;
+                x_thread[i + 3] = x3 / 4.0f;
+            }
+        } else {
+            for (int i = 0; i < static_cast<int>(VPT); ++i) {
+                const float xv = static_cast<float>(x[i]);
+                sum += xv;
+                x_thread[i] = xv;
+            }
+        }
         out_sum = sum;
-        return xr;
     }
 
     template <qs_u32 VPT>
     static QS_DEVICE QS_FORCEINLINE float qdot_qmv(
         const device uint8_t* w,
-        QmvXRegs xr,
+        const thread float* x_thread,
         float scale,
         float bias,
         float sum
     ) {
-        constexpr qs_u32 BYTES_PER_QUAD = (BITS == 6u) ? 3u : (BITS == 4u ? 2u : 4u);
         float accum = 0.0f;
-        if constexpr (BITS == 8u) {
-            accum += xr.v0.x * static_cast<float>(w[0]);
-            accum += xr.v0.y * static_cast<float>(w[1]);
-            accum += xr.v0.z * static_cast<float>(w[2]);
-            accum += xr.v0.w * static_cast<float>(w[3]);
-            if constexpr (VPT >= 8u) {
-                accum += xr.v1.x * static_cast<float>(w[4]);
-                accum += xr.v1.y * static_cast<float>(w[5]);
-                accum += xr.v1.z * static_cast<float>(w[6]);
-                accum += xr.v1.w * static_cast<float>(w[7]);
+        if constexpr (BITS == 4u) {
+            const device uint16_t* ws = reinterpret_cast<const device uint16_t*>(w);
+            for (int i = 0; i < static_cast<int>(VPT / 4u); ++i) {
+                accum +=
+                    (x_thread[4 * i] * static_cast<float>(ws[i] & 0x000Fu) +
+                     x_thread[4 * i + 1] * static_cast<float>(ws[i] & 0x00F0u) +
+                     x_thread[4 * i + 2] * static_cast<float>(ws[i] & 0x0F00u) +
+                     x_thread[4 * i + 3] * static_cast<float>(ws[i] & 0xF000u));
             }
         } else if constexpr (BITS == 6u) {
-            const uint8_t b0 = w[0], b1 = w[1], b2 = w[2];
-            accum += static_cast<float>(b0 & 0x3Fu) * xr.v0.x;
-            accum += static_cast<float>(b0 & 0xC0u) * xr.v0.y;
-            accum += static_cast<float>(b1 & 0x0Fu) * (xr.v0.y * 256.0f);
-            accum += static_cast<float>(b1 & 0xF0u) * xr.v0.z;
-            accum += static_cast<float>(b2 & 0x03u) * (xr.v0.z * 256.0f);
-            accum += static_cast<float>(b2 & 0xFCu) * xr.v0.w;
-            if constexpr (VPT >= 8u) {
-                const uint8_t c0 = w[3], c1 = w[4], c2 = w[5];
-                accum += static_cast<float>(c0 & 0x3Fu) * xr.v1.x;
-                accum += static_cast<float>(c0 & 0xC0u) * xr.v1.y;
-                accum += static_cast<float>(c1 & 0x0Fu) * (xr.v1.y * 256.0f);
-                accum += static_cast<float>(c1 & 0xF0u) * xr.v1.z;
-                accum += static_cast<float>(c2 & 0x03u) * (xr.v1.z * 256.0f);
-                accum += static_cast<float>(c2 & 0xFCu) * xr.v1.w;
+            for (int i = 0; i < static_cast<int>(VPT / 4u); ++i) {
+                const thread float* xt = x_thread + 4 * i;
+                const device uint8_t* wt = w + 3 * i;
+                accum += static_cast<float>(wt[0] & 0x3Fu) * xt[0];
+                accum += static_cast<float>(wt[0] & 0xC0u) * xt[1];
+                accum += static_cast<float>(wt[1] & 0x0Fu) * (xt[1] * 256.0f);
+                accum += static_cast<float>(wt[1] & 0xF0u) * xt[2];
+                accum += static_cast<float>(wt[2] & 0x03u) * (xt[2] * 256.0f);
+                accum += static_cast<float>(wt[2] & 0xFCu) * xt[3];
             }
         } else {
-            accum += qdot_qmv_quad(w + 0u * BYTES_PER_QUAD, xr.v0);
-            if constexpr (VPT >= 8u) accum += qdot_qmv_quad(w + 1u * BYTES_PER_QUAD, xr.v1);
-            if constexpr (VPT >= 12u) accum += qdot_qmv_quad(w + 2u * BYTES_PER_QUAD, xr.v2);
-            if constexpr (VPT >= 16u) accum += qdot_qmv_quad(w + 3u * BYTES_PER_QUAD, xr.v3);
+            for (int i = 0; i < static_cast<int>(VPT); ++i) {
+                accum += x_thread[i] * static_cast<float>(w[i]);
+            }
         }
         return scale * accum + sum * bias;
     }
@@ -605,8 +570,8 @@ struct MlxAffineLoaderImpl {
     }
 
     // ── 4. Row-Selective Embedding Gather Unpacker (matches MLX `affine_dequantize` bit-for-bit) ──
-    // Unpacks `pack_factor_8` elements from `bytes_per_pack_8` bytes at `w_byte` using
-    // MLX's exact `bfloat` `affine_dequantize` expression (`quantized.h:2909-2929`).
+    // Unpacks `pack_factor_32` elements (`Q8 -> 4` via `uint32_t`, `Q6 -> 4` via 3 bytes,
+    // `Q4 -> 8` via `uint32_t`) using MLX's exact `bfloat` `affine_dequantize` expression.
     static QS_DEVICE QS_FORCEINLINE void dequant_embed_pack(
         const device uint8_t* w_byte,
         bfloat scale,
@@ -622,12 +587,18 @@ struct MlxAffineLoaderImpl {
             out[2] = (((b1 >> 4) & 0x0fu) + ((b2 & 0x03u) << 4)) * scale + bias;
             out[3] = ((b2 >> 2) & 0x3fu) * scale + bias;
         } else if constexpr (BITS == 4u) {
-            const uint val = static_cast<uint>(w_byte[0]);
-            out[0] = scale * static_cast<uint8_t>(val & 0x0fu) + bias;
-            out[1] = scale * static_cast<uint8_t>((val >> 4) & 0x0fu) + bias;
+            const uint32_t word = *reinterpret_cast<const device uint32_t*>(w_byte);
+            #pragma clang loop unroll(full)
+            for (qs_u32 i = 0u; i < 8u; ++i) {
+                const uint8_t q = static_cast<uint8_t>((word >> (i * 4u)) & 0x0fu);
+                out[i] = scale * q + bias;
+            }
         } else if constexpr (BITS == 8u) {
-            const uint8_t d = w_byte[0];
-            out[0] = scale * d + bias;
+            const uchar4 d = as_type<uchar4>(*reinterpret_cast<const device uint32_t*>(w_byte));
+            out[0] = scale * d.x + bias;
+            out[1] = scale * d.y + bias;
+            out[2] = scale * d.z + bias;
+            out[3] = scale * d.w + bias;
         }
     }
 #endif
@@ -700,21 +671,22 @@ struct MlxAffineLoaderImpl {
         ImplT::template store_tgp<BM, BN, BK, SMB_STRIDE, NT>(st, reg, dst);                           \
     }                                                                                                  \
     template <qs_u32 VPT>                                                                              \
-    static QS_DEVICE QS_FORCEINLINE QmvXRegs load_vector_qmv(                                          \
+    static QS_DEVICE QS_FORCEINLINE void load_vector_qmv(                                              \
         const device bfloat* x,                                                                        \
+        thread float* x_thread,                                                                        \
         thread float& out_sum                                                                          \
     ) {                                                                                                \
-        return ImplT::template load_vector_qmv<VPT>(x, out_sum);                                       \
+        ImplT::template load_vector_qmv<VPT>(x, x_thread, out_sum);                                    \
     }                                                                                                  \
     template <qs_u32 VPT>                                                                              \
     static QS_DEVICE QS_FORCEINLINE float qdot_qmv(                                                    \
         const device uint8_t* w,                                                                       \
-        QmvXRegs xr,                                                                                   \
+        const thread float* x_thread,                                                                  \
         float scale,                                                                                   \
         float bias,                                                                                    \
         float sum                                                                                      \
     ) {                                                                                                \
-        return ImplT::template qdot_qmv<VPT>(w, xr, scale, bias, sum);                                 \
+        return ImplT::template qdot_qmv<VPT>(w, x_thread, scale, bias, sum);                           \
     }                                                                                                  \
     template <qs_u32 F_IDX>                                                                            \
     static QS_DEVICE QS_FORCEINLINE void dequant_nax_frag4_u4(                                         \

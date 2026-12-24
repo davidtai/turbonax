@@ -135,19 +135,20 @@ struct MlxAffineQmvFastCore {
             static_cast<size_t>(row_m) * static_cast<size_t>(N) +
             static_cast<size_t>(out_row);
 
-        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-        const int src1 = (1 < last_row) ? 1 : last_row;
-        const int src2 = (2 < last_row) ? 2 : last_row;
-        const int src3 = (3 < last_row) ? 3 : last_row;
+        float x_thread[VPT];
+        float result[RESULTS_PER_SG] = { 0.0f };
 
         const int aligned_end = (K / static_cast<int>(BLOCK_SIZE)) * static_cast<int>(BLOCK_SIZE);
         for (int k = 0; k < aligned_end; k += static_cast<int>(BLOCK_SIZE)) {
             float sum = 0.0f;
-            const auto xr = WL::template load_vector_qmv<VPT>(x, sum);
-            r0 += WL::template qdot_qmv<VPT>(ws + 0 * static_cast<size_t>(in_w), xr, static_cast<float>(scales[0]), static_cast<float>(biases[0]), sum);
-            r1 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src1) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), sum);
-            r2 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src2) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), sum);
-            r3 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src3) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), sum);
+            WL::template load_vector_qmv<VPT>(x, x_thread, sum);
+            for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+                const int r_idx = (row < last_row) ? row : last_row;
+                const device uint8_t* wl = ws + static_cast<size_t>(r_idx) * static_cast<size_t>(in_w);
+                const float sc = static_cast<float>(scales[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                const float bi = static_cast<float>(biases[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                result[row] += WL::template qdot_qmv<VPT>(wl, x_thread, sc, bi, sum);
+            }
             ws += static_cast<size_t>(BLOCK_SIZE / PACK_FACTOR) * static_cast<size_t>(BYTES_PER_PACK);
             scales += BLOCK_SIZE / GROUP_SIZE;
             biases += BLOCK_SIZE / GROUP_SIZE;
@@ -157,23 +158,22 @@ struct MlxAffineQmvFastCore {
         if (aligned_end < K) {
             if (aligned_end + static_cast<int>(simd_lid * VPT) < K) {
                 float sum = 0.0f;
-                const auto xr = WL::template load_vector_qmv<VPT>(x, sum);
-                r0 += WL::template qdot_qmv<VPT>(ws + 0 * static_cast<size_t>(in_w), xr, static_cast<float>(scales[0]), static_cast<float>(biases[0]), sum);
-                r1 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src1) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), sum);
-                r2 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src2) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), sum);
-                r3 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src3) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), sum);
+                WL::template load_vector_qmv<VPT>(x, x_thread, sum);
+                for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+                    const int r_idx = (row < last_row) ? row : last_row;
+                    const device uint8_t* wl = ws + static_cast<size_t>(r_idx) * static_cast<size_t>(in_w);
+                    const float sc = static_cast<float>(scales[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                    const float bi = static_cast<float>(biases[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                    result[row] += WL::template qdot_qmv<VPT>(wl, x_thread, sc, bi, sum);
+                }
             }
         }
 
-        r0 = metal::simd_sum(r0);
-        r1 = metal::simd_sum(r1);
-        r2 = metal::simd_sum(r2);
-        r3 = metal::simd_sum(r3);
-        if (simd_lid == 0u) {
-            if (0 <= last_row) y[0] = static_cast<bfloat>(r0);
-            if (1 <= last_row) y[1] = static_cast<bfloat>(r1);
-            if (2 <= last_row) y[2] = static_cast<bfloat>(r2);
-            if (3 <= last_row) y[3] = static_cast<bfloat>(r3);
+        for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+            result[row] = metal::simd_sum(result[row]);
+            if (simd_lid == 0u && row <= last_row) {
+                y[row] = static_cast<bfloat>(result[row]);
+            }
         }
 #else
         (void)b;
@@ -244,19 +244,20 @@ struct MlxAffineQmvGeneralCore {
             static_cast<size_t>(row_m) * static_cast<size_t>(N) +
             static_cast<size_t>(out_row);
 
-        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-        const int src1 = (1 < last_row) ? 1 : last_row;
-        const int src2 = (2 < last_row) ? 2 : last_row;
-        const int src3 = (3 < last_row) ? 3 : last_row;
+        float x_thread[VPT];
+        float result[RESULTS_PER_SG] = { 0.0f };
 
         const int n_full = K / static_cast<int>(BLOCK_SIZE);
         for (int bi = 0; bi < n_full; ++bi) {
             float sum = 0.0f;
-            const auto xr = WL::template load_vector_qmv<VPT>(x, sum);
-            r0 += WL::template qdot_qmv<VPT>(ws + 0 * static_cast<size_t>(in_w), xr, static_cast<float>(scales[0]), static_cast<float>(biases[0]), sum);
-            r1 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src1) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), sum);
-            r2 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src2) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), sum);
-            r3 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src3) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), sum);
+            WL::template load_vector_qmv<VPT>(x, x_thread, sum);
+            for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+                const int r_idx = (row < last_row) ? row : last_row;
+                const device uint8_t* wl = ws + static_cast<size_t>(r_idx) * static_cast<size_t>(in_w);
+                const float sc = static_cast<float>(scales[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                const float bi_v = static_cast<float>(biases[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                result[row] += WL::template qdot_qmv<VPT>(wl, x_thread, sc, bi_v, sum);
+            }
             ws += static_cast<size_t>(BLOCK_SIZE / PACK_FACTOR) * static_cast<size_t>(BYTES_PER_PACK);
             scales += BLOCK_SIZE / GROUP_SIZE;
             biases += BLOCK_SIZE / GROUP_SIZE;
@@ -265,22 +266,21 @@ struct MlxAffineQmvGeneralCore {
         const int rem_k = K - n_full * static_cast<int>(BLOCK_SIZE);
         if (rem_k > 0 && static_cast<int>(simd_lid * VPT) < rem_k) {
             float sum = 0.0f;
-            const auto xr = WL::template load_vector_qmv<VPT>(x, sum);
-            r0 += WL::template qdot_qmv<VPT>(ws + 0 * static_cast<size_t>(in_w), xr, static_cast<float>(scales[0]), static_cast<float>(biases[0]), sum);
-            r1 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src1) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src1) * static_cast<size_t>(in_g)]), sum);
-            r2 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src2) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src2) * static_cast<size_t>(in_g)]), sum);
-            r3 += WL::template qdot_qmv<VPT>(ws + static_cast<size_t>(src3) * static_cast<size_t>(in_w), xr, static_cast<float>(scales[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), static_cast<float>(biases[static_cast<size_t>(src3) * static_cast<size_t>(in_g)]), sum);
+            WL::template load_vector_qmv<VPT>(x, x_thread, sum);
+            for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+                const int r_idx = (row < last_row) ? row : last_row;
+                const device uint8_t* wl = ws + static_cast<size_t>(r_idx) * static_cast<size_t>(in_w);
+                const float sc = static_cast<float>(scales[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                const float bi_v = static_cast<float>(biases[static_cast<size_t>(r_idx) * static_cast<size_t>(in_g)]);
+                result[row] += WL::template qdot_qmv<VPT>(wl, x_thread, sc, bi_v, sum);
+            }
         }
 
-        r0 = metal::simd_sum(r0);
-        r1 = metal::simd_sum(r1);
-        r2 = metal::simd_sum(r2);
-        r3 = metal::simd_sum(r3);
-        if (simd_lid == 0u) {
-            if (0 <= last_row) y[0] = static_cast<bfloat>(r0);
-            if (1 <= last_row) y[1] = static_cast<bfloat>(r1);
-            if (2 <= last_row) y[2] = static_cast<bfloat>(r2);
-            if (3 <= last_row) y[3] = static_cast<bfloat>(r3);
+        for (int row = 0; row < static_cast<int>(RESULTS_PER_SG); ++row) {
+            result[row] = metal::simd_sum(result[row]);
+            if (simd_lid == 0u && row <= last_row) {
+                y[row] = static_cast<bfloat>(result[row]);
+            }
         }
 #else
         (void)b;

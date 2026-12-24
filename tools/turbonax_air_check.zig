@@ -255,13 +255,26 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
 });
 
-/// `nax_bf16_qmv_wide_*` keeps MLX `qmv_wide_impl`'s three small arrays (`xv`, `result`, `w_dq`)
-/// with its rolled loops; unrolling them away made the kernel 2-6x slower than stock's.
+/// `nax_bf16` MLX-affine cores keep MLX's rolled loop arrays so LLVM matches stock's compact AIR
+/// (unrolling them away inflated AIR 3-4x and caused 2-6x slowdowns on `qmv_wide`, 3-5% on `qmv_fast`,
+/// and 3-13% on staged/split-K `qmm`):
+///   - `nax_bf16_qmv_wide_*`: 3 (`xv`, `result`, `w_dq`)
+///   - `nax_bf16_qmv_fast_*` / `nax_bf16_qmv_q*`: 2 (`x_thread`, `result`)
+///   - `nax_bf16_qmm_*_staged_bf16` / `nax_bf16_qmm_*_splitk_f32`: 3 (`d[4]`, `a_cur[4][2]`, `a_next[4][2]`)
 const QMV_WIDE_PREFIX = "nax_bf16_qmv_wide_";
 const QMV_WIDE_ALLOCAS: usize = 3;
+const QMV_FAST_PREFIX = "nax_bf16_qmv_fast_";
+const QMV_GENERAL_PREFIX = "nax_bf16_qmv_q";
+const QMV_FAST_ALLOCAS: usize = 2;
+const QMM_NAX_PREFIX = "nax_bf16_qmm_q";
+const QMM_STAGED_ALLOCAS: usize = 3;
 
 fn stackAllocaBudget(id: []const u8) usize {
     if (std.mem.startsWith(u8, id, QMV_WIDE_PREFIX)) return QMV_WIDE_ALLOCAS;
+    if (std.mem.startsWith(u8, id, QMV_FAST_PREFIX) or std.mem.startsWith(u8, id, QMV_GENERAL_PREFIX)) return QMV_FAST_ALLOCAS;
+    if (std.mem.startsWith(u8, id, QMM_NAX_PREFIX) and (std.mem.endsWith(u8, id, "_staged_bf16") or std.mem.endsWith(u8, id, "_splitk_f32"))) {
+        return QMM_STAGED_ALLOCAS;
+    }
     return STACK_ALLOCA_BUDGETS.get(id) orelse 0;
 }
 

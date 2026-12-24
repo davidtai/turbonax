@@ -516,7 +516,7 @@ pub fn planAffineMatmul(
                     .bundle = sk_bundle,
                     .accum_bundle = splitk_accum_bundle,
                     .grid = .{ ceilDiv(n, graphs.QMM_NAX_BN), ceilDiv(m, graphs.QMM_NAX_BM), split_k },
-                    .tg = .{ 32, 1, 4 },
+                    .tg = .{ 128, 1, 1 },
                     .smem_bytes = graphs.QMM_NAX_STAGED_SMEM_BYTES,
                     .scratch_bytes = try splitKScratchBytes(split_k, m, n),
                 };
@@ -558,7 +558,7 @@ pub fn planAffineMatmul(
             .k = k,
             .bundle = bset.staged,
             .grid = .{ ceilDiv(n, graphs.QMM_NAX_BN), ceilDiv(m, graphs.QMM_NAX_BM), 1 },
-            .tg = .{ 32, 1, 4 },
+            .tg = .{ 128, 1, 1 },
             .smem_bytes = graphs.QMM_NAX_STAGED_SMEM_BYTES,
             .scratch_bytes = 0,
         };
@@ -730,7 +730,7 @@ fn encodeSplitKAccum(enc: *qs.Encoder, plan: AffineMatmulPlan, apso: qs.Pipeline
         .k_partitions = plan.split_k,
     };
     try enc.setValue(graphs.SplitKAccumParams, &p_acc, 2);
-    try enc.launchThreadgroups(va.ticket(), .{ ceilDiv(plan.n, 32), plan.m, 1 }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(va.ticket(), .{ ceilDiv(plan.n, 32), ceilDiv(plan.m, 8), 1 }, .{ 32, 8, 1 });
 }
 
 fn dispatchPlanWithPso(
@@ -752,7 +752,7 @@ fn dispatchPlanWithPso(
         .qmm_splitk => {
             const sc = scratch orelse return error.InsufficientScratch;
             const apso = accum_pso orelse return error.InvalidKernelId;
-            try checkPso(apso, splitk_accum_bundle, 32);
+            try checkPso(apso, splitk_accum_bundle, 256);
 
             const facts: op_contract.Facts(MatmulArg) = .init(.{
                 .x_in = x.facts(),
@@ -783,7 +783,7 @@ fn dispatchPlanWithPso(
         .qmm_splitk_stock => {
             const sc = scratch orelse return error.InsufficientScratch;
             const apso = accum_pso orelse return error.InvalidKernelId;
-            try checkPso(apso, splitk_accum_bundle, 32);
+            try checkPso(apso, splitk_accum_bundle, 256);
 
             const facts: op_contract.Facts(MatmulArg) = .init(.{
                 .x_in = x.facts(),
