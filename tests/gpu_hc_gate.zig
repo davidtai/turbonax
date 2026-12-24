@@ -28,6 +28,7 @@ const qs = @import("quicksilver");
 const hc = @import("turbonax_hc");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
+const harness = @import("gpu_gate_harness.zig");
 const v1_hc_src = @embedFile("v1_hc_metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 const v1_sign_lut = @import("v1_sign_lut");
@@ -1747,7 +1748,8 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             "#define MEGA_REGH 0\n#define HC_MODE 15\n#define HC_WITH_WRITE 0\n#define SPLIT_K_PART 1\n#define HC_WITH_INJ 0\n#define PART_F16 1\n#define HC15_DB2 0\n",
         });
         defer allocator.free(hdr);
-        const pd_mm = fusion_gen.hc_prefill_down_split_noinj_f16_metal_math_mode;
+        // Unmapped non-served no-inj variant: read served _inj sibling's TSV math_mode.
+        const pd_mm = try harness.servedMathModeForBaseName("tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_f16");
         const desc: qs.custom_kernel.KernelDesc = .{
             .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_f16",
             .input_names = &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w" },
@@ -1816,7 +1818,8 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             "#define HC_MODE 5\n#define HC_SUM_PARTIALS 1\n#define HC_WITH_INJ_PART 0\n#define PART_F16 1\n#define HC5_FAST 0\n",
         });
         defer allocator.free(hdr);
-        const sq_mm = fusion_gen.hc_silu_quant_rf_part_f16_metal_math_mode;
+        // Unmapped non-served no-inj variant: read served _inj sibling's TSV math_mode.
+        const sq_mm = try harness.servedMathModeForBaseName("tnx_hc_silu_quant_rf_part_inj_f16");
         const desc: qs.custom_kernel.KernelDesc = .{
             .name = "tnx_hc_silu_quant_rf_part_f16",
             .input_names = &.{"down_part"},

@@ -101,11 +101,7 @@ struct MoeCoopStage2Det5Store {
         float fv,
         bool hover
     ) {
-        // Bit-level overflow/NaN check: |fv| >= 32.0f (0x42000000), ±Inf (0x7F800000), or NaN (> 0x7F800000).
-        // Immune to -fmetal-math-mode=fast / -ffinite-math-only folding of metal::isnan().
-        const uint fv_abs_bits = as_type<uint>(fv) & 0x7FFFFFFFu;
-        const bool is_nan = fv_abs_bits > 0x7F800000u;
-        const bool is_ovf = hover || (fv_abs_bits >= 0x42000000u);
+        const bool is_ovf = hover || !(metal::abs(fv) < 32.0f);
         if (!metal::simd_any(is_ovf)) {
             metal::atomic_fetch_add_explicit(
                 y_ptr,
@@ -116,7 +112,7 @@ struct MoeCoopStage2Det5Store {
                 y_ptr,
                 int(metal::rint(fv * 4194304.0f)),
                 metal::memory_order_relaxed);
-        } else if (hover || is_nan) {
+        } else if (hover || metal::isnan(fv)) {
             device metal::atomic_uint* ovf_cnt = reinterpret_cast<device metal::atomic_uint*>(b.qs__op_ovf_cnt);
             metal::atomic_fetch_or_explicit(&ovf_cnt[0], 0x80000000u, metal::memory_order_relaxed);
         } else {
@@ -351,12 +347,10 @@ struct MoeCoopStage2Det5B256Core {
                             const float v1 = ot_row[32] * w_row;
                             const float v2 = ot_row[64] * w_row;
                             const float v3 = ot_row[96] * w_row;
-                            const uint b0 = as_type<uint>(v0) & 0x7FFFFFFFu;
-                            const uint b1 = as_type<uint>(v1) & 0x7FFFFFFFu;
-                            const uint b2 = as_type<uint>(v2) & 0x7FFFFFFFu;
-                            const uint b3 = as_type<uint>(v3) & 0x7FFFFFFFu;
-                            const uint bmax = metal::max(metal::max(b0, b1), metal::max(b2, b3));
-                            const bool any_ovf = hover || (bmax >= 0x42000000u);
+                            const float vmax = metal::max(
+                                metal::max(metal::abs(v0), metal::abs(v1)),
+                                metal::max(metal::abs(v2), metal::abs(v3)));
+                            const bool any_ovf = (!hover) && !(vmax < 32.0f);
                             if (!metal::simd_any(any_ovf)) {
                                 if (!hover) {
                                     metal::atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(v0 * 4194304.0f)), metal::memory_order_relaxed);

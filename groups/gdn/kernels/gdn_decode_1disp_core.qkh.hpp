@@ -375,17 +375,18 @@ struct GdnDecode1DispCore {
             float sumsq = 0.0f;
             auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
                 const metal::vec<bfloat, 4> cw = InLoader::loadConvW4(b, ch_base + i);
-                float acc = float(tap0[i]) * float(cw[0]);
-                acc = metal::fma(float(tap1[i]), float(cw[1]), acc);
-                acc = metal::fma(float(tap2[i]), float(cw[2]), acc);
-                acc = metal::fma(float(tap3[i]), float(cw[3]), acc);
+                float acc = 0.0f;
+                acc += float(tap0[i]) * float(cw[0]);
+                acc += float(tap1[i]) * float(cw[1]);
+                acc += float(tap2[i]) * float(cw[2]);
+                acc += float(tap3[i]) * float(cw[3]);
                 const bfloat conv = bfloat(acc);
                 const bfloat ac = bfloat(metal::fabs(float(conv)));
                 const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(ac))));
                 const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
                 const bfloat act_v = conv * sig;
                 const float vf = float(act_v);
-                sumsq = metal::fma(vf, vf, sumsq);
+                sumsq += vf * vf;
                 return act_v;
             };
             const bfloat act0 = conv_silu_lane(0u);
@@ -491,16 +492,18 @@ struct GdnDecode1DispCore {
             const metal::vec<bfloat, 4> vn1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem[t] + h_local * 128u + dv_base + 4u);
 
             auto step_row = [&](thread float4& st, float vt_r, uint r_off) __attribute__((always_inline)) {
-                st.x = st.x * g; float kv_mem = st.x * kk.x;
-                st.y = st.y * g; kv_mem = metal::fma(st.y, kk.y, kv_mem);
-                st.z = st.z * g; kv_mem = metal::fma(st.z, kk.z, kv_mem);
-                st.w = st.w * g; kv_mem = metal::fma(st.w, kk.w, kv_mem);
+                float kv_mem = 0.0f;
+                st.x = st.x * g; kv_mem += st.x * kk.x;
+                st.y = st.y * g; kv_mem += st.y * kk.y;
+                st.z = st.z * g; kv_mem += st.z * kk.z;
+                st.w = st.w * g; kv_mem += st.w * kk.w;
                 kv_mem = metal::simd_sum(kv_mem);
                 const float delta = (vt_r - kv_mem) * beta;
-                st.x = metal::fma(kk.x, delta, st.x); float out = st.x * qq.x;
-                st.y = metal::fma(kk.y, delta, st.y); out = metal::fma(st.y, qq.y, out);
-                st.z = metal::fma(kk.z, delta, st.z); out = metal::fma(st.z, qq.z, out);
-                st.w = metal::fma(kk.w, delta, st.w); out = metal::fma(st.w, qq.w, out);
+                float out = 0.0f;
+                st.x = st.x + kk.x * delta; out += st.x * qq.x;
+                st.y = st.y + kk.y * delta; out += st.y * qq.y;
+                st.z = st.z + kk.z * delta; out += st.z * qq.z;
+                st.w = st.w + kk.w * delta; out += st.w * qq.w;
                 out = metal::simd_sum(out);
                 if (lane == 0u) smem.v_smem[t][h_local * 128u + dv_base + r_off] = bfloat(out);
                 st = Store::roundState4(st);
@@ -581,7 +584,6 @@ struct GdnDecode1DispCore {
             float v7 = lane_val(yf7, nw1[3], z1[3], 7u);
 
             {
-#pragma clang fp reassociate(off)
                 const float t0 = v0 + v1; const float t1 = v0 - v1;
                 const float t2 = v2 + v3; const float t3 = v2 - v3;
                 const float t4 = v4 + v5; const float t5 = v4 - v5;
@@ -590,7 +592,6 @@ struct GdnDecode1DispCore {
                 v4 = t4; v5 = t5; v6 = t6; v7 = t7;
             }
             {
-#pragma clang fp reassociate(off)
                 const float t0 = v0 + v2; const float t2 = v0 - v2;
                 const float t1 = v1 + v3; const float t3 = v1 - v3;
                 const float t4 = v4 + v6; const float t6 = v4 - v6;
@@ -599,7 +600,6 @@ struct GdnDecode1DispCore {
                 v4 = t4; v5 = t5; v6 = t6; v7 = t7;
             }
             {
-#pragma clang fp reassociate(off)
                 const float t0 = v0 + v4; const float t4 = v0 - v4;
                 const float t1 = v1 + v5; const float t5 = v1 - v5;
                 const float t2 = v2 + v6; const float t6 = v2 - v6;

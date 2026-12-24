@@ -2273,7 +2273,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 fillF32(unary.slice(f32), 0xC702 + ec.r, 2.5);
                 for (unary.slice(f32)) |*uv| uv.* -= 3.5;
                 if (ec.r == 3) {
-                    // Exercise -INFINITY, NaN, and all-masked rows under .fast so any
+                    // Exercise -INFINITY, NaN, and all-masked rows under served mlx_safe so any
                     // broken isfinite() folding is caught fail-closed (v2 == v1 == 0.0f).
                     const us = unary.slice(f32);
                     us[1 * k_sel + 0] = -std.math.inf(f32);
@@ -2310,10 +2310,10 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             const ps = probs_v2.slice(f32);
                             for (0..k_sel) |pi| {
                                 const r1 = (1 * k_sel + pi) * k_sel;
-                                if (ps[r1 + 0] != 0.0 or ps[r1 + 1] != 0.0) return error.FastMathInfNanGuardBroken;
+                                if (ps[r1 + 0] != 0.0 or ps[r1 + 1] != 0.0) return error.EdgesProbsInfNanGuardBroken;
                                 const r2 = (2 * k_sel + pi) * k_sel;
                                 for (0..k_sel) |jj| {
-                                    if (ps[r2 + jj] != 0.0) return error.FastMathAllMaskedGuardBroken;
+                                    if (ps[r2 + jj] != 0.0) return error.EdgesProbsAllMaskedGuardBroken;
                                 }
                             }
                         }
