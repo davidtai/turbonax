@@ -56,6 +56,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
+    "groups/hc/kernels/hc_fwht256.qkh.hpp",
     "groups/hc/kernels/hc_l1_fast_core.qkh.hpp",
     "groups/hc/kernels/hc_l2_u2v_core.qkh.hpp",
     "groups/hc/kernels/hc_prefill_down_core.qkh.hpp",
