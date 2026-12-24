@@ -1030,6 +1030,45 @@ pub fn build(b: *std.Build) void {
     run_moe_inline_s1_gpu.has_side_effects = true;
     gpu_moe_inline_s1_gate_step.dependOn(&run_moe_inline_s1_gpu.step);
 
+    // Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`bm32` & `bm64`, M in 512..4096)
+    const moe_inline_s2_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_inline_s2_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+        },
+    });
+    moe_inline_s2_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    moe_inline_s2_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
+
+    const moe_inline_s2_parity_test = b.addTest(.{
+        .name = "turbonax-moe-inline-s2-parity",
+        .root_module = moe_inline_s2_gate_mod,
+        .filters = &.{"gpu-moe-inline-s2-parity:"},
+    });
+    const moe_inline_s2_abba_test = b.addTest(.{
+        .name = "turbonax-moe-inline-s2-gate",
+        .root_module = moe_inline_s2_gate_mod,
+        .filters = &.{"gpu-moe-inline-s2-gate:"},
+    });
+    const gpu_moe_inline_s2_compile_step = b.step("gpu-moe-inline-s2-compile", "Compile inline 4-bit Coop Stage-2 DET5 GPU parity, mutant, and A/B/B/A gate");
+    gpu_moe_inline_s2_compile_step.dependOn(&moe_inline_s2_parity_test.step);
+    gpu_moe_inline_s2_compile_step.dependOn(&moe_inline_s2_abba_test.step);
+
+    const gpu_moe_inline_s2_parity_step = b.step("gpu-moe-inline-s2-parity", "Run inline 4-bit Coop Stage-2 DET5 0-ULP GPU parity + edge rows + 2 GPU mutants (no timing)");
+    const run_moe_inline_s2_parity = b.addRunArtifact(moe_inline_s2_parity_test);
+    run_moe_inline_s2_parity.has_side_effects = true;
+    gpu_moe_inline_s2_parity_step.dependOn(&run_moe_inline_s2_parity.step);
+
+    const gpu_moe_inline_s2_gate_step = b.step("gpu-moe-inline-s2-gate", "Run inline 4-bit Coop Stage-2 DET5 M5 Ultra paired A/B/B/A timing gate (bm32 + bm64) + 0-ULP parity");
+    const run_moe_inline_s2_gpu = b.addRunArtifact(moe_inline_s2_abba_test);
+    run_moe_inline_s2_gpu.has_side_effects = true;
+    gpu_moe_inline_s2_gate_step.dependOn(&run_moe_inline_s2_gpu.step);
+
     // Parameterized MLX Affine BF16 Matmul + Row-Selective Embedding Gather GPU Parity & Speed Gate
     const nax_bf16_affine_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_nax_bf16_affine_gate.zig"),

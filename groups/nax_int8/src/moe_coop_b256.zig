@@ -143,6 +143,29 @@ pub const STAGE2_BM64_DOMAIN: CoopStage2Domain = .{
     .max_max_tiles = 8192,
 };
 
+/// Single-owner allowed domains for Inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`512..4096` rows).
+pub const STAGE2_HINT4L_BM32_DOMAIN: CoopStage2Domain = .{
+    .bm = 32,
+    .sub_n = 2,
+    .min_m = graphs.STAGE2_HINT4L_MIN_M,
+    .max_m = graphs.STAGE2_HINT4L_MAX_M,
+    .min_e = 1,
+    .max_e = graphs.SUPPORTED_EXPERTS,
+    .min_max_tiles = 1,
+    .max_max_tiles = 8192,
+};
+
+pub const STAGE2_HINT4L_BM64_DOMAIN: CoopStage2Domain = .{
+    .bm = 64,
+    .sub_n = 1,
+    .min_m = graphs.STAGE2_HINT4L_MIN_M,
+    .max_m = graphs.STAGE2_HINT4L_MAX_M,
+    .min_e = 1,
+    .max_e = graphs.SUPPORTED_EXPERTS,
+    .min_max_tiles = 1,
+    .max_max_tiles = 8192,
+};
+
 pub const Stage2BmVariant = enum(u8) { bm32, bm64 };
 
 fn bufSlot(comptime root: anytype, comptime name: []const u8) u32 {
@@ -976,6 +999,268 @@ pub fn encodeMoeCoopStage2Det5B256(
     return encodeMoeCoopStage2Det5B256WithPso(enc, pso, spec);
 }
 
+// ── 3b. Stage-2 DET5 Inline 4-bit HINT4L-G16 (`bm32` & `bm64`, zero unpack) ─
+
+pub const CoopStage2Det5Hint4lSpec = struct {
+    /// `[total_pairs, 512]` int8 (`total_pairs == M * 8`), 16-byte aligned.
+    act_q: qs.Tensor,
+    /// `[E, 2048, 256]` uint8 packed 4-bit HINT4L-G16 weights, 16-byte aligned.
+    w_dn_pack: qs.Tensor,
+    /// `[E, 2048, 2]` uint64 4-bit-per-16-col metadata bitmaps, 8-byte aligned.
+    ms_dn: qs.Tensor,
+    /// `[2, total_pairs]` f32.
+    act_s: qs.Tensor,
+    /// `[E, 2048, 2]` f32, 8-byte aligned (`float2` loads).
+    ws_dn: qs.Tensor,
+    /// `[max_tiles, 4]` u32, 16-byte aligned (`uint4` loads).
+    tiles: qs.Tensor,
+    /// `[1]` u32 (`constant`).
+    tcount: qs.Tensor,
+    /// `[total_pairs]` u32.
+    order: qs.Tensor,
+    /// `[total_pairs]` bf16.
+    scores: qs.Tensor,
+    /// `[M, 2048]` int32 (pre-zeroed atomic Q31.22 accumulator).
+    y: qs.Tensor,
+    /// `[262144]` u32 (pre-zeroed overflow index log).
+    ovf_idx: qs.Tensor,
+    /// `[262144]` int32 (pre-zeroed overflow hi-value log).
+    ovf_val: qs.Tensor,
+    /// `[1]` u32 (pre-zeroed overflow counter & NaN flag bit 31).
+    ovf_cnt: qs.Tensor,
+    variant: Stage2BmVariant,
+};
+
+pub const CoopStage2Det5Hint4lArg = enum(u8) {
+    act_q,
+    w_dn_pack,
+    ms_dn,
+    act_s,
+    ws_dn,
+    tiles,
+    tcount,
+    order,
+    scores,
+    y,
+    ovf_idx,
+    ovf_val,
+    ovf_cnt,
+};
+
+fn validateCoopStage2Hint4lDims(
+    facts: *const op_contract.Facts(CoopStage2Det5Hint4lArg),
+    variant: Stage2BmVariant,
+) op_contract.Error!op_contract.Need(CoopStage2Det5Hint4lArg, CoopStage2Det5Dims) {
+    const dom = switch (variant) {
+        .bm32 => STAGE2_HINT4L_BM32_DOMAIN,
+        .bm64 => STAGE2_HINT4L_BM64_DOMAIN,
+    };
+    const aqf = facts.get(.act_q) orelse return error.InvalidShape;
+    const wpf = facts.get(.w_dn_pack) orelse return error.InvalidShape;
+    const msf = facts.get(.ms_dn) orelse return error.InvalidShape;
+    const asf = facts.get(.act_s) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws_dn) orelse return error.InvalidShape;
+    const tlf = facts.get(.tiles) orelse return error.InvalidShape;
+    const tcf = facts.get(.tcount) orelse return error.InvalidShape;
+    const odf = facts.get(.order) orelse return error.InvalidShape;
+    const scf = facts.get(.scores) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+    const oif = facts.get(.ovf_idx) orelse return error.InvalidShape;
+    const ovf = facts.get(.ovf_val) orelse return error.InvalidShape;
+    const ocf = facts.get(.ovf_cnt) orelse return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(yf.shape[0]);
+    if (m < dom.min_m or m > dom.max_m) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(yf.shape[1]) != dom.n_out) return error.InvalidShape;
+    const total_pairs = std.math.mul(u32, m, dom.topk) catch return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(aqf.shape[0]) != total_pairs or
+        try op_contract.checkedPosDimU32(aqf.shape[1]) != dom.k_in)
+        return error.InvalidShape;
+
+    const e = try op_contract.checkedPosDimU32(wpf.shape[0]);
+    if (e < dom.min_e or e > dom.max_e) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(wpf.shape[1]) != dom.n_out or
+        try op_contract.checkedPosDimU32(wpf.shape[2]) != dom.k_in / 2)
+        return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(msf.shape[0]) != e or
+        try op_contract.checkedPosDimU32(msf.shape[1]) != dom.n_out or
+        try op_contract.checkedPosDimU32(msf.shape[2]) != S2_KG)
+        return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(asf.shape[0]) != S2_KG or
+        try op_contract.checkedPosDimU32(asf.shape[1]) != total_pairs)
+        return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(wsf.shape[0]) != e or
+        try op_contract.checkedPosDimU32(wsf.shape[1]) != dom.n_out or
+        try op_contract.checkedPosDimU32(wsf.shape[2]) != S2_KG)
+        return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(aqf, dom.mpp_align_bytes) or
+        !op_contract.isByteOffsetAligned(wpf, dom.mpp_align_bytes) or
+        !op_contract.isByteOffsetAligned(msf, 8) or
+        !op_contract.isByteOffsetAligned(wsf, dom.ws_dn_align_bytes) or
+        !op_contract.isByteOffsetAligned(tlf, dom.tiles_align_bytes))
+        return error.InvalidShape;
+
+    const max_tiles = try op_contract.checkedPosDimU32(tlf.shape[0]);
+    if (max_tiles < dom.min_max_tiles or max_tiles > dom.max_max_tiles) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(tlf.shape[1]) != 4) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(tcf.shape[0]) != 1) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(odf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(scf.shape[0]) != total_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(oif.shape[0]) != dom.max_ovf) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ovf.shape[0]) != dom.max_ovf) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(ocf.shape[0]) != 1) return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .m_rows = m,
+            .e_cnt = e,
+            .total_pairs = total_pairs,
+            .max_tiles = max_tiles,
+            .sub_n = dom.sub_n,
+        },
+        .elems = .init(.{
+            .act_q = @as(usize, total_pairs) * @as(usize, dom.k_in),
+            .w_dn_pack = @as(usize, e) * @as(usize, dom.n_out) * @as(usize, dom.k_in / 2),
+            .ms_dn = @as(usize, e) * @as(usize, dom.n_out) * @as(usize, S2_KG),
+            .act_s = @as(usize, S2_KG) * @as(usize, total_pairs),
+            .ws_dn = @as(usize, e) * @as(usize, dom.n_out) * @as(usize, S2_KG),
+            .tiles = @as(usize, max_tiles) * 4,
+            .tcount = 1,
+            .order = @as(usize, total_pairs),
+            .scores = @as(usize, total_pairs),
+            .y = @as(usize, m) * @as(usize, dom.n_out),
+            .ovf_idx = @as(usize, dom.max_ovf),
+            .ovf_val = @as(usize, dom.max_ovf),
+            .ovf_cnt = 1,
+        }),
+    };
+}
+
+pub const COOP_STAGE2_DET5_HINT4L_CONTRACT: op_contract.OpContract(CoopStage2Det5Hint4lArg, dispatch.Route, Stage2BmVariant, CoopStage2Det5Dims) = .{
+    .args = .init(.{
+        .act_q = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_dn_pack = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ms_dn = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.uint64), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .act_s = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ws_dn = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .tiles = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .tcount = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .order = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .scores = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ovf_idx = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ovf_val = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ovf_cnt = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32_metal_fn,
+        fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_fn,
+    } }),
+    .dims = validateCoopStage2Hint4lDims,
+};
+
+pub const COOP_STAGE2_HINT4L_BM32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32_metal_math_mode,
+};
+
+pub const COOP_STAGE2_HINT4L_BM64_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_fn,
+    .msl_source = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_msl,
+    .math_mode = fusion_gen.nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64_metal_math_mode,
+};
+
+pub fn encodeMoeCoopStage2Det5Hint4lB256WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: CoopStage2Det5Hint4lSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(CoopStage2Det5Hint4lArg) = .init(.{
+        .act_q = spec.act_q.facts(),
+        .w_dn_pack = spec.w_dn_pack.facts(),
+        .ms_dn = spec.ms_dn.facts(),
+        .act_s = spec.act_s.facts(),
+        .ws_dn = spec.ws_dn.facts(),
+        .tiles = spec.tiles.facts(),
+        .tcount = spec.tcount.facts(),
+        .order = spec.order.facts(),
+        .scores = spec.scores.facts(),
+        .y = spec.y.facts(),
+        .ovf_idx = spec.ovf_idx.facts(),
+        .ovf_val = spec.ovf_val.facts(),
+        .ovf_cnt = spec.ovf_cnt.facts(),
+    });
+    const v = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &facts, spec.variant);
+    const bundle = switch (spec.variant) {
+        .bm32 => COOP_STAGE2_HINT4L_BM32_BUNDLE,
+        .bm64 => COOP_STAGE2_HINT4L_BM64_BUNDLE,
+    };
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    const tg: [3]u32 = .{ S2_NT, 1, 1 };
+    if (pso.max_tg_threads < tg[0]) return error.OccupancyFloorFailed;
+    const grid: [3]u32 = .{ v.dims.max_tiles * v.dims.sub_n, S2_N_BLOCKS, 1 };
+    const p: graphs.MoeGroupSmallMParams = .{ .total_pairs = v.dims.total_pairs };
+    const root = graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64.single;
+    comptime {
+        const r32 = graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32.single;
+        const r64 = graphs.graph_nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64.single;
+        if (paramsSlot(r32) != paramsSlot(r64)) @compileError("Stage-2 HINT4L BM32/BM64 params slot mismatch");
+        for ([_][]const u8{ "act_q", "w_dn_pack", "ms_dn", "act_s", "ws_dn", "tiles", "tcount", "order", "scores", "y", "ovf_idx", "ovf_val", "ovf_cnt" }) |nm| {
+            if (bufSlot(r32, nm) != bufSlot(r64, nm)) @compileError("Stage-2 HINT4L BM32/BM64 buffer slot mismatch: " ++ nm);
+        }
+    }
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.act_q, comptime bufSlot(root, "act_q"));
+    try enc.setTensorReadOnly(spec.w_dn_pack, comptime bufSlot(root, "w_dn_pack"));
+    try enc.setTensorReadOnly(spec.ms_dn, comptime bufSlot(root, "ms_dn"));
+    try enc.setTensorReadOnly(spec.act_s, comptime bufSlot(root, "act_s"));
+    try enc.setTensorReadOnly(spec.ws_dn, comptime bufSlot(root, "ws_dn"));
+    try enc.setTensorReadOnly(spec.tiles, comptime bufSlot(root, "tiles"));
+    try enc.setTensorReadOnly(spec.tcount, comptime bufSlot(root, "tcount"));
+    try enc.setTensorReadOnly(spec.order, comptime bufSlot(root, "order"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+    try enc.setTensor(spec.ovf_idx, comptime bufSlot(root, "ovf_idx"));
+    try enc.setTensor(spec.ovf_val, comptime bufSlot(root, "ovf_val"));
+    try enc.setTensor(spec.ovf_cnt, comptime bufSlot(root, "ovf_cnt"));
+    try enc.setValue(graphs.MoeGroupSmallMParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+
+    return .{
+        .graph_name = graphNameFromBundle(bundle),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = if (spec.variant == .bm32) graphs.COOP_S2_HINT4L_BM32_SMEM_BYTES else graphs.COOP_S2_HINT4L_BM64_SMEM_BYTES,
+        },
+    };
+}
+
+pub fn encodeMoeCoopStage2Det5Hint4lB256(
+    dev: qs.Device,
+    pipelines: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: CoopStage2Det5Hint4lSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const bundle = switch (spec.variant) {
+        .bm32 => COOP_STAGE2_HINT4L_BM32_BUNDLE,
+        .bm64 => COOP_STAGE2_HINT4L_BM64_BUNDLE,
+    };
+    const pso = try pipelines.getOrCompileBundle(dev, bundle);
+    return encodeMoeCoopStage2Det5Hint4lB256WithPso(enc, pso, spec);
+}
+
 // ── Host Contract Boundary & Refusal Tests ──────────────────────────────────
 
 fn makeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byte_offset: usize) op_contract.ArgFacts {
@@ -1297,4 +1582,120 @@ test "host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refus
         .act_sw = makeFacts(&.{ dom.min_m * TOPK, INTER_DIM }, .bfloat16, 1, 0),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE1_HINT4L_CONTRACT, .metal, &bad_alias, {}));
+}
+
+test "host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for BM32 & BM64 and refuses one-past, alignment, dtype, aliasing" {
+    for ([_]Stage2BmVariant{ .bm32, .bm64 }) |variant| {
+        const dom = if (variant == .bm32) STAGE2_HINT4L_BM32_DOMAIN else STAGE2_HINT4L_BM64_DOMAIN;
+        try std.testing.expectEqual(@as(u32, 512), dom.min_m);
+        try std.testing.expectEqual(@as(u32, 4096), dom.max_m);
+        for ([_]struct { m: u32, e: u32, tiles: u32 }{
+            .{ .m = dom.min_m, .e = dom.min_e, .tiles = dom.min_max_tiles },
+            .{ .m = 1004, .e = dom.max_e, .tiles = 512 },
+            .{ .m = dom.max_m, .e = dom.max_e, .tiles = dom.max_max_tiles },
+        }) |tc| {
+            const tp: usize = @as(usize, tc.m) * TOPK;
+            const f = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+                .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, 0),
+                .w_dn_pack = makeFacts(&.{ tc.e, K_DIM, INTER_DIM / 2 }, .uint8, 2, 0),
+                .ms_dn = makeFacts(&.{ tc.e, K_DIM, S2_KG }, .uint64, 3, 0),
+                .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+                .ws_dn = makeFacts(&.{ tc.e, K_DIM, S2_KG }, .float32, 5, 0),
+                .tiles = makeFacts(&.{ tc.tiles, 4 }, .uint32, 6, 0),
+                .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+                .order = makeFacts(&.{tp}, .uint32, 8, 0),
+                .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+                .y = makeFacts(&.{ tc.m, K_DIM }, .int32, 10, 0),
+                .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+                .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+                .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+            });
+            const v = try op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &f, variant);
+            try std.testing.expectEqual(dom.sub_n, v.dims.sub_n);
+            try std.testing.expectEqual(tc.m, v.dims.m_rows);
+        }
+
+        // Refuse M < min_m (511) and M > max_m (4097).
+        for ([_]u32{ dom.min_m - 1, dom.max_m + 1 }) |bad_mv| {
+            const tp: usize = @as(usize, bad_mv) * TOPK;
+            const bad_m = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+                .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, 0),
+                .w_dn_pack = makeFacts(&.{ 256, K_DIM, INTER_DIM / 2 }, .uint8, 2, 0),
+                .ms_dn = makeFacts(&.{ 256, K_DIM, S2_KG }, .uint64, 3, 0),
+                .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+                .ws_dn = makeFacts(&.{ 256, K_DIM, S2_KG }, .float32, 5, 0),
+                .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, 0),
+                .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+                .order = makeFacts(&.{tp}, .uint32, 8, 0),
+                .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+                .y = makeFacts(&.{ bad_mv, K_DIM }, .int32, 10, 0),
+                .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+                .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+                .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_m, variant));
+        }
+
+        // Refuse misaligned operands (`act_q` 16B, `w_dn_pack` 16B, `ms_dn` 8B, `ws_dn` 8B, `tiles` 16B).
+        const tp: usize = @as(usize, dom.min_m) * TOPK;
+        for ([_]struct { aq: usize, wp: usize, ms: usize, ws: usize, tl: usize }{
+            .{ .aq = 8, .wp = 0, .ms = 0, .ws = 0, .tl = 0 },
+            .{ .aq = 0, .wp = 8, .ms = 0, .ws = 0, .tl = 0 },
+            .{ .aq = 0, .wp = 0, .ms = 4, .ws = 0, .tl = 0 },
+            .{ .aq = 0, .wp = 0, .ms = 0, .ws = 4, .tl = 0 },
+            .{ .aq = 0, .wp = 0, .ms = 0, .ws = 0, .tl = 4 },
+        }) |al| {
+            const bad_al = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+                .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, al.aq),
+                .w_dn_pack = makeFacts(&.{ 2, K_DIM, INTER_DIM / 2 }, .uint8, 2, al.wp),
+                .ms_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .uint64, 3, al.ms),
+                .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+                .ws_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .float32, 5, al.ws),
+                .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, al.tl),
+                .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+                .order = makeFacts(&.{tp}, .uint32, 8, 0),
+                .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+                .y = makeFacts(&.{ dom.min_m, K_DIM }, .int32, 10, 0),
+                .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+                .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+                .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_al, variant));
+        }
+
+        // Refuse wrong dtype (`int8` instead of `uint8` for `w_dn_pack`) and rw/ro aliasing (`y` == `act_q`).
+        const bad_dt = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+            .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, 0),
+            .w_dn_pack = makeFacts(&.{ 2, K_DIM, INTER_DIM / 2 }, .int8, 2, 0),
+            .ms_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .uint64, 3, 0),
+            .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+            .ws_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .float32, 5, 0),
+            .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, 0),
+            .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+            .order = makeFacts(&.{tp}, .uint32, 8, 0),
+            .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+            .y = makeFacts(&.{ dom.min_m, K_DIM }, .int32, 10, 0),
+            .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+            .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+            .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+        });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_dt, variant));
+
+        const bad_alias = op_contract.Facts(CoopStage2Det5Hint4lArg).init(.{
+            .act_q = makeFacts(&.{ tp, INTER_DIM }, .int8, 1, 0),
+            .w_dn_pack = makeFacts(&.{ 2, K_DIM, INTER_DIM / 2 }, .uint8, 2, 0),
+            .ms_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .uint64, 3, 0),
+            .act_s = makeFacts(&.{ S2_KG, tp }, .float32, 4, 0),
+            .ws_dn = makeFacts(&.{ 2, K_DIM, S2_KG }, .float32, 5, 0),
+            .tiles = makeFacts(&.{ 64, 4 }, .uint32, 6, 0),
+            .tcount = makeFacts(&.{1}, .uint32, 7, 0),
+            .order = makeFacts(&.{tp}, .uint32, 8, 0),
+            .scores = makeFacts(&.{tp}, .bfloat16, 9, 0),
+            .y = makeFacts(&.{ dom.min_m, K_DIM }, .int32, 1, 0),
+            .ovf_idx = makeFacts(&.{S2_MAX_OVF}, .uint32, 11, 0),
+            .ovf_val = makeFacts(&.{S2_MAX_OVF}, .int32, 12, 0),
+            .ovf_cnt = makeFacts(&.{1}, .uint32, 13, 0),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&COOP_STAGE2_DET5_HINT4L_CONTRACT, .metal, &bad_alias, variant));
+    }
 }
