@@ -99,6 +99,8 @@ const AirLintMetrics = struct {
     stdlib_define_count: usize = 0,
     fp_fast: usize = 0,
     fp_nonfast: usize = 0,
+    loop_coop_get_ptr_count: usize = 0,
+    scratch_coop_loop_get_ptr_count: usize = 0,
 };
 
 const AirLintDiagnostic = struct {
@@ -123,6 +125,7 @@ const AirLintError = error{
     UnintendedOutlinedFunction,
     StackAllocaBudgetExceeded,
     StackAllocaTypeMismatch,
+    ScratchCoopTensorInLoop,
     FastMathLeakInPreciseShader,
     FastMathMissingInFastShader,
 };
@@ -195,6 +198,29 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl6_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl7_bf16", 3 },
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
+    // Fixed float accumulator arrays, as v1 keeps them (the AIR keeps the alloca; a
+    // `cooperative_tensor<float>` instead costs an opaque `get_element_pointer` call per access):
+    // - `hc_prefill_*_down_split_*`: 1 `float acc[32]` (`src/qwen4/hc.metal`).
+    // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
+    // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
+    // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
+    .{ "hc_prefill_write_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_noinj_f16", 1 },
+    .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
+    .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", 2 },
+    .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s0_k1024_bf16", 2 },
+    .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", 2 },
+    .{ "dense_i8_narrow_16x64_sg4_bf16", 1 },
+    .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -212,6 +238,21 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
+    .{ "hc_prefill_write_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k512_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k1024_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s3_2d_k4096_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s0_k1024_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
+    .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
 });
 
 /// `nax_bf16_qmv_wide_*` keeps MLX `qmv_wide_impl`'s three small arrays (`xv`, `result`, `w_dq`)
@@ -2020,11 +2061,226 @@ fn classifyFpInstruction(raw_line: []const u8) FpOpClass {
     return .none;
 }
 
+fn isSsaNameChar(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '.' or ch == '-';
+}
+
+fn extractLeadingSsaDef(line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (trimmed.len < 2 or trimmed[0] != '%') return null;
+    var i: usize = 1;
+    while (i < trimmed.len and isSsaNameChar(trimmed[i])) : (i += 1) {}
+    if (i == 1) return null;
+    const after = std.mem.trimStart(u8, trimmed[i..], " \t");
+    if (!std.mem.startsWith(u8, after, "=")) return null;
+    return trimmed[0..i];
+}
+
+fn extractBbLabel(line: []const u8) ?[]const u8 {
+    if (line.len < 2) return null;
+    if (line[0] == ' ' or line[0] == '\t' or line[0] == ';' or line[0] == '%') return null;
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    if (colon == 0) return null;
+    for (line[0..colon]) |ch| {
+        if (!isSsaNameChar(ch)) return null;
+    }
+    return line[0..colon];
+}
+
+/// Extracts the first pointer SSA operand (`i8* ... %var` or `ptr ... %var`) inside a call's argument list.
+fn extractFirstPtrSsaArg(line: []const u8, after_marker: []const u8) ?[]const u8 {
+    const start_pos = std.mem.indexOf(u8, line, after_marker) orelse return null;
+    const args = line[start_pos + after_marker.len ..];
+    const ptr_markers = [_][]const u8{ "i8* ", "ptr " };
+    for (ptr_markers) |pm| {
+        if (std.mem.indexOf(u8, args, pm)) |pidx| {
+            var rest = args[pidx + pm.len ..];
+            while (rest.len > 0) {
+                rest = std.mem.trimStart(u8, rest, " \t");
+                if (rest.len == 0) break;
+                if (rest[0] == '%') {
+                    var i: usize = 1;
+                    while (i < rest.len and isSsaNameChar(rest[i])) : (i += 1) {}
+                    if (i > 1) return rest[0..i];
+                    break;
+                }
+                if (rest[0] == ',' or rest[0] == ')') break;
+                var end: usize = 0;
+                while (end < rest.len and rest[end] != ' ' and rest[end] != ',' and rest[end] != ')') : (end += 1) {}
+                rest = rest[end..];
+            }
+        }
+    }
+    return null;
+}
+
+fn extractBitcastSrcSsa(line: []const u8) ?[]const u8 {
+    const bc = std.mem.indexOf(u8, line, " = bitcast ") orelse return null;
+    const rest = line[bc + " = bitcast ".len ..];
+    const pct = std.mem.indexOfScalar(u8, rest, '%') orelse return null;
+    var i: usize = pct + 1;
+    while (i < rest.len and isSsaNameChar(rest[i])) : (i += 1) {}
+    if (i <= pct + 1) return null;
+    return rest[pct..i];
+}
+
+fn analyzeCoopTensorsInEntry(
+    entry_body: []const u8,
+    metrics: *AirLintMetrics,
+    first_scratch_out: *[]const u8,
+) void {
+    const MAX_BBS = 512;
+    const MAX_CTS = 64;
+    const MAX_PTRS = 256;
+
+    var bb_labels: [MAX_BBS][]const u8 = undefined;
+    var bb_in_loop: [MAX_BBS]bool = @splat(false);
+    var bb_count: usize = 1;
+    bb_labels[0] = "entry";
+
+    var ct_vars: [MAX_CTS][]const u8 = undefined;
+    var ct_is_hw: [MAX_CTS]bool = @splat(false);
+    var ct_count: usize = 0;
+
+    var ptr_names: [MAX_PTRS][]const u8 = undefined;
+    var ptr_ct_idx: [MAX_PTRS]u8 = undefined;
+    var ptr_count: usize = 0;
+
+    // Pass 1: discover BBs, backedges (loops), cooperative_tensor_init vars, and derived ptrs.
+    var cur_bb: usize = 0;
+    var it1 = std.mem.splitScalar(u8, entry_body, '\n');
+    while (it1.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (extractBbLabel(line)) |lbl| {
+            if (bb_count < MAX_BBS) {
+                cur_bb = bb_count;
+                bb_labels[bb_count] = lbl;
+                bb_count += 1;
+            }
+            continue;
+        }
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, trimmed, "br ")) {
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, trimmed, pos, "label %")) |lidx| {
+                const start = lidx + "label %".len;
+                var end = start;
+                while (end < trimmed.len and isSsaNameChar(trimmed[end])) : (end += 1) {}
+                const tgt = trimmed[start..end];
+                for (bb_labels[0..bb_count], 0..) |bl, bi| {
+                    if (bi <= cur_bb and std.mem.eql(u8, bl, tgt)) {
+                        for (bi .. cur_bb + 1) |k| bb_in_loop[k] = true;
+                        break;
+                    }
+                }
+                pos = end;
+            }
+        }
+        if (std.mem.indexOf(u8, line, "cooperative_tensor_init(") != null) {
+            if (extractFirstPtrSsaArg(line, "cooperative_tensor_init(")) |ct| {
+                var found = false;
+                for (ct_vars[0..ct_count]) |v| {
+                    if (std.mem.eql(u8, v, ct)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found and ct_count < MAX_CTS) {
+                    ct_vars[ct_count] = ct;
+                    ct_count += 1;
+                }
+            }
+        } else if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
+            if (extractLeadingSsaDef(line)) |ret_var| {
+                if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
+                    for (ct_vars[0..ct_count], 0..) |v, ci| {
+                        if (std.mem.eql(u8, v, ct) and ptr_count < MAX_PTRS) {
+                            ptr_names[ptr_count] = ret_var;
+                            ptr_ct_idx[ptr_count] = @intCast(ci);
+                            ptr_count += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (extractBitcastSrcSsa(line)) |src| {
+            if (extractLeadingSsaDef(line)) |dst| {
+                for (ptr_names[0..ptr_count], 0..) |pn, pi| {
+                    if (std.mem.eql(u8, pn, src) and ptr_count < MAX_PTRS) {
+                        ptr_names[ptr_count] = dst;
+                        ptr_ct_idx[ptr_count] = ptr_ct_idx[pi];
+                        ptr_count += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (ct_count == 0) return;
+
+    // Pass 2: mark any cooperative_tensor used by a hardware NAX op (run/load/store).
+    var it2 = std.mem.splitScalar(u8, entry_body, '\n');
+    while (it2.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.indexOf(u8, line, "run_cooperative") == null and
+            std.mem.indexOf(u8, line, "cooperative_tensor_load") == null and
+            std.mem.indexOf(u8, line, "cooperative_tensor_store") == null)
+        {
+            continue;
+        }
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, line, pos, '%')) |pidx| {
+            var end = pidx + 1;
+            while (end < line.len and isSsaNameChar(line[end])) : (end += 1) {}
+            const tok = line[pidx..end];
+            for (ct_vars[0..ct_count], 0..) |v, ci| {
+                if (std.mem.eql(u8, v, tok)) ct_is_hw[ci] = true;
+            }
+            for (ptr_names[0..ptr_count], 0..) |pn, pi| {
+                if (std.mem.eql(u8, pn, tok)) ct_is_hw[ptr_ct_idx[pi]] = true;
+            }
+            pos = end;
+        }
+    }
+
+    // Pass 3: count get_element_pointer calls inside loops (total and scratch-only).
+    cur_bb = 0;
+    var bb_cursor: usize = 1;
+    var it3 = std.mem.splitScalar(u8, entry_body, '\n');
+    while (it3.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (extractBbLabel(line) != null) {
+            if (bb_cursor < bb_count) {
+                cur_bb = bb_cursor;
+                bb_cursor += 1;
+            }
+            continue;
+        }
+        if (!bb_in_loop[cur_bb]) continue;
+        if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
+            metrics.loop_coop_get_ptr_count += 1;
+            if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
+                for (ct_vars[0..ct_count], 0..) |v, ci| {
+                    if (std.mem.eql(u8, v, ct) and !ct_is_hw[ci]) {
+                        metrics.scratch_coop_loop_get_ptr_count += 1;
+                        if (first_scratch_out.*.len == 0) {
+                            first_scratch_out.* = ct;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pure, allocation-free Metal 4.0 AIR linter for a single shader.
 /// Enforces:
 ///   - Exact kernel entry `@<fn_name>(` present.
 ///   - Zero unintended outlined functions outside Metal/MPP stdlib stubs.
 ///   - Non-MPP stack `alloca` count <= `stackAllocaBudget(id)` (default 0).
+///   - Zero scratch-only `cooperative_tensor_get_element_pointer` calls in loops (no allowlist).
 ///   - Fast-math integrity for `.precise`/`.mlx_safe` (zero `fast` FP ops) and `.fast`
 ///     (reject `fp_fast == 0 && fp_nonfast > 2`).
 fn lintShaderAir(
@@ -2039,13 +2295,19 @@ fn lintShaderAir(
     };
     var has_entry = false;
     var in_entry = false;
+    var entry_start: usize = 0;
+    var entry_end: usize = 0;
     var first_user_alloca: []const u8 = "";
     var first_alloca_type_mismatch: []const u8 = "";
+    var first_scratch_coop: []const u8 = "";
     var first_fast_leak: []const u8 = "";
     const pinned_alloca_type = stackAllocaPinnedType(id);
 
+    var line_offset: usize = 0;
     var lines = std.mem.splitScalar(u8, ir_text, '\n');
     while (lines.next()) |raw_line| {
+        const cur_offset = line_offset;
+        line_offset += raw_line.len + 1;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (std.mem.startsWith(u8, line, "define ")) {
             const sym = extractDefinedSymbol(line) orelse {
@@ -2055,6 +2317,8 @@ fn lintShaderAir(
             if (std.mem.eql(u8, sym, fn_name)) {
                 has_entry = true;
                 in_entry = true;
+                entry_start = @min(line_offset, ir_text.len);
+                entry_end = ir_text.len;
             } else {
                 in_entry = false;
                 if (!isAllowedStdlibDefine(sym)) {
@@ -2069,6 +2333,9 @@ fn lintShaderAir(
             continue;
         }
         if (std.mem.eql(u8, line, "}")) {
+            if (in_entry) {
+                entry_end = cur_offset;
+            }
             in_entry = false;
             continue;
         }
@@ -2110,6 +2377,10 @@ fn lintShaderAir(
         return error.MissingFunctionInIr;
     }
 
+    if (entry_start < entry_end) {
+        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop);
+    }
+
     if (metrics.user_alloca_count > metrics.user_alloca_budget) {
         if (diag_out) |d| {
             d.metrics = metrics;
@@ -2124,6 +2395,14 @@ fn lintShaderAir(
             d.setDetail(first_alloca_type_mismatch);
         }
         return error.StackAllocaTypeMismatch;
+    }
+
+    if (metrics.scratch_coop_loop_get_ptr_count > 0) {
+        if (diag_out) |d| {
+            d.metrics = metrics;
+            d.setDetail(first_scratch_coop);
+        }
+        return error.ScratchCoopTensorInLoop;
     }
 
     switch (math_mode) {
@@ -2716,6 +2995,7 @@ fn runAllShaderAirLint(
     var shaders_with_allocas: usize = 0;
     var total_user_allocas: usize = 0;
     var total_stdlib_defs: usize = 0;
+    var total_loop_coop_get_ptr: usize = 0;
 
     for (specs, outcomes) |spec, outcome| {
         if (outcome.err) |err| {
@@ -2739,6 +3019,15 @@ fn runAllShaderAirLint(
                 error.StackAllocaTypeMismatch => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): allowlisted stack alloca type drifted (got: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
+                error.ScratchCoopTensorInLoop => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): {d} scratch cooperative_tensor_get_element_pointer calls in loops (first: {s}; keep the values in a float[CAP] array instead of a cooperative_tensor that no NAX op uses)\n",
+                    .{
+                        spec.id,
+                        spec.math_mode.name(),
+                        outcome.diag.metrics.scratch_coop_loop_get_ptr_count,
+                        outcome.diag.detail(),
+                    },
                 ),
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
@@ -2771,6 +3060,7 @@ fn runAllShaderAirLint(
                 total_user_allocas += outcome.diag.metrics.user_alloca_count;
             }
             total_stdlib_defs += outcome.diag.metrics.stdlib_define_count;
+            total_loop_coop_get_ptr += outcome.diag.metrics.loop_coop_get_ptr_count;
         }
     }
 
@@ -2783,7 +3073,7 @@ fn runAllShaderAirLint(
     }
 
     std.debug.print(
-        "[turbonax-air-check] PASS (all-shaders): {d}/{d} shaders clean (0 warnings, 0 unintended outlines, {d} stdlib stubs, {d}/{d} shaders within allowlisted alloca budget [total={d}], fast-math verified; {d} workers, {d:.1} ms)\n",
+        "[turbonax-air-check] PASS (all-shaders): {d}/{d} shaders clean (0 warnings, 0 unintended outlines, {d} stdlib stubs, {d}/{d} shaders within allowlisted alloca budget [total={d}], loop_coop_get_ptr={d} [scratch=0], fast-math verified; {d} workers, {d:.1} ms)\n",
         .{
             specs.len,
             specs.len,
@@ -2791,6 +3081,7 @@ fn runAllShaderAirLint(
             shaders_with_allocas,
             specs.len,
             total_user_allocas,
+            total_loop_coop_get_ptr,
             num_workers,
             elapsed_ms,
         },
@@ -3207,5 +3498,75 @@ test "turbonax-air-check: missing kernel entry fails closed" {
     try std.testing.expectError(
         error.MissingFunctionInIr,
         lintShaderAir("demo", "qs_fus__demo", .fast, only_stdlib_ir, null),
+    );
+}
+
+test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_get_element_pointer in loops" {
+    // Clean case: %ct_hw is passed to run_cooperative via %p0 -> get_element_pointer inside loop is allowed.
+    const clean_hw_ir =
+        \\define void @qs_fus__demo_nax(i8 addrspace(1)* %x) #0 {
+        \\  %ct_hw = alloca i8, i64 %sz, align 4
+        \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_hw)
+        \\  %p0 = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_hw, i16 0)
+        \\  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2(i8* %p0)
+        \\  br label %loop
+        \\loop:
+        \\  %i = phi i16 [ 0, %entry ], [ %next, %loop ]
+        \\  %pe = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_hw, i16 %i)
+        \\  %next = add i16 %i, 1
+        \\  %done = icmp eq i16 %next, 32
+        \\  br i1 %done, label %exit, label %loop
+        \\exit:
+        \\  ret void
+        \\}
+        \\
+    ;
+    const ok_m = try lintShaderAir("demo_nax", "qs_fus__demo_nax", .mlx_safe, clean_hw_ir, null);
+    try std.testing.expectEqual(@as(usize, 1), ok_m.loop_coop_get_ptr_count);
+    try std.testing.expectEqual(@as(usize, 0), ok_m.scratch_coop_loop_get_ptr_count);
+
+    // Mutant 1: %ct_acc is initialized as cooperative_tensor<float> and indexed in a loop,
+    // NEVER passed to run_cooperative / load / store -> fails closed with ScratchCoopTensorInLoop.
+    const mutant_scratch_ir =
+        \\define void @qs_fus__demo_nax(i8 addrspace(1)* %x) #0 {
+        \\  %ct_acc = alloca i8, i64 %sz, align 4
+        \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc)
+        \\  br label %loop
+        \\loop:
+        \\  %i = phi i16 [ 0, %entry ], [ %next, %loop ]
+        \\  %pa = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc, i16 %i)
+        \\  %pb = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 32, i32 128, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc, i16 %i)
+        \\  %next = add i16 %i, 1
+        \\  %done = icmp eq i16 %next, 32
+        \\  br i1 %done, label %exit, label %loop
+        \\exit:
+        \\  ret void
+        \\}
+        \\
+    ;
+    var diag: AirLintDiagnostic = .{};
+    try std.testing.expectError(
+        error.ScratchCoopTensorInLoop,
+        lintShaderAir("demo_nax", "qs_fus__demo_nax", .mlx_safe, mutant_scratch_ir, &diag),
+    );
+    try std.testing.expectEqual(@as(usize, 2), diag.metrics.scratch_coop_loop_get_ptr_count);
+    try std.testing.expectEqualStrings("%ct_acc", diag.detail());
+
+    // Mutant 2: no shader has an allowlist, including the dense_int8 shaders that once carried the
+    // pattern: one scratch access in a loop fails.
+    const former_pin_ir =
+        \\define void @qs_fus__dense_i8_narrow_16x64_sg4_bf16(i8 addrspace(1)* %x) #0 {
+        \\  %ct_acc = alloca i8, i64 %sz, align 4
+        \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 64, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc)
+        \\  br label %loop
+        \\loop:
+        \\  %p1 = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 64, i32 256, i8 0, i8 1, i8 0, i32 0, i8* nonnull %ct_acc, i16 0)
+        \\  br label %loop
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.ScratchCoopTensorInLoop,
+        lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, former_pin_ir, null),
     );
 }

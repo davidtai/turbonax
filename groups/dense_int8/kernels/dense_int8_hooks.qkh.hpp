@@ -34,6 +34,18 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_dense_i8_held_mask(thread C& c, thread 
     for (short i = 0; i < CAP; i++) m |= (i < short(c.get_capacity()) && c.is_valid_element(i)) ? (1ul << i) : 0ul;
     return m;
 }
+
+/// Scale-fold accumulator shared by `DenseInt8FoldCore` and `DenseInt8NarrowCore`: one float per
+/// element, as v1 keeps it. A `cooperative_tensor<float>` here is never passed to a NAX op, so each
+/// `acc[i]` in the fold loop became an opaque `get_element_pointer` call.
+template <int CAP>
+using qs_dense_i8_acc = float[CAP];
+
+template <int CAP>
+static QS_DEVICE QS_FORCEINLINE void qs_dense_i8_acc_zero(thread qs_dense_i8_acc<CAP>& acc) {
+#pragma clang loop unroll(full)
+    for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
+}
 #endif
 
 /// Parameterized B256F block-major fold schedule & loader policy for `DenseInt8FoldCore`.
@@ -208,30 +220,40 @@ struct DenseFoldBf16Store {
         (void)a0;
         (void)b0;
         auto dT = op.template get_destination_cooperative_tensor<AT, BT, bfloat>();
-        if (all_held) {
-#pragma clang loop unroll(full)
-            for (short i_ = 0; i_ < CAP_V; ++i_) dT[i_] = bfloat(acc[i_]);
-        } else {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP_V, i_) dT[i_] = bfloat(acc[i_]);
-        }
-        if (over) {
-            TNX_FOR_HELD_V(dT, i_) dT[i_] = bfloat(TNX_NAN);
-        }
         device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
         if (rows == BM_V && cols == BN_V) {
+            if (all_held) {
+#pragma clang loop unroll(full)
+                for (short i_ = 0; i_ < CAP_V; ++i_) dT[i_] = bfloat(acc[i_]);
+            } else {
+#pragma clang loop unroll(full)
+                TNX_FOR_HELD_IN_V(hm, CAP_V, i_) dT[i_] = bfloat(acc[i_]);
+            }
+            if (over) {
+                TNX_FOR_HELD_V(dT, i_) dT[i_] = bfloat(TNX_NAN);
+            }
             tensor<device bfloat, extents<int32_t, BN_V, BM_V>, tensor_inline> tC(
                 y + size_t(m0) * size_t(n_cols) + size_t(n0),
                 extents<int32_t, BN_V, BM_V>(),
                 array<int32_t, 2>({1, n_cols})
             );
             dT.store(tC);
-        } else {
+        } else if (over) {
+            // Edge tile: dT only maps elements to (row, col); the values go straight from acc to y.
             TNX_FOR_HELD(dT, i_, r_, c_) {
                 const int n = n0 + c_;
                 const int m = m0 + r_;
                 if (m < m_rows && n < n_cols) {
-                    y[size_t(m) * size_t(n_cols) + size_t(n)] = dT[i_];
+                    y[size_t(m) * size_t(n_cols) + size_t(n)] = bfloat(TNX_NAN);
+                }
+            }
+        } else {
+#pragma clang loop unroll(full)
+            TNX_FOR_HELD_IN(hm, CAP_V, dT, i_, r_, c_) {
+                const int n = n0 + c_;
+                const int m = m0 + r_;
+                if (m < m_rows && n < n_cols) {
+                    y[size_t(m) * size_t(n_cols) + size_t(n)] = bfloat(acc[i_]);
                 }
             }
         }

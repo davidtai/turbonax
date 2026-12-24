@@ -6,7 +6,7 @@
 //   - Covers recorded served row `L188` (`tnx_gemm_i8_narrow_b256f_bmaj_bn64_sg4`, 82 calls)
 //     plus zero-copy block-major `xs [K/256, M]` variant via swappable `Binding::in_t`.
 //   - Zero direct buffer accesses in core; TG SRAM = (NSG - 1) * 16 * 64 * 4 = 12,288 B.
-//   - Zero stack allocas (uses MPP `cooperative_tensor<..., float>` accumulator).
+//   - Scale-fold accumulator is `qs_hooks::qs_dense_i8_acc<CAP>` (`float[CAP]`, as v1).
 
 #ifndef QS_DENSE_INT8_NARROW_CORE_QKH_HPP
 #define QS_DENSE_INT8_NARROW_CORE_QKH_HPP
@@ -93,15 +93,8 @@ struct DenseInt8NarrowCore {
         const int g0 = int(sg) * per;
         const int g1 = metal::min(nb, g0 + per);
 
-        auto acc = mm.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, float>();
-        if (all_held) {
-#pragma clang loop unroll(full)
-            for (short idx_ = 0; idx_ < CAP; ++idx_) acc[idx_] = 0.0f;
-        } else {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, CAP, idx_) acc[idx_] = 0.0f;
-        }
+        ::qs_hooks::qs_dense_i8_acc<CAP> acc;
+        ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
 
         for (int g = g0; g < g1; ++g) {
             for (int st = 0; st < 8; ++st) {
