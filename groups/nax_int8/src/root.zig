@@ -12,6 +12,7 @@ pub const moe_det5_finalize = @import("moe_det5_finalize.zig");
 pub const moe_coop_b256 = @import("moe_coop_b256.zig");
 pub const hint4l_moe_decode = @import("hint4l_moe_decode.zig");
 pub const hint4l_moe_grouped = @import("hint4l_moe_grouped.zig");
+pub const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
 pub const moe_dense_stage1 = @import("moe_dense_stage1.zig");
 pub const q2_lm_head = @import("q2_lm_head.zig");
 
@@ -44,6 +45,18 @@ pub const encodeHint4lMoeGroupedS2 = hint4l_moe_grouped.encodeHint4lMoeGroupedS2
 pub const encodeHint4lMoeGroupedS2WithPso = hint4l_moe_grouped.encodeHint4lMoeGroupedS2WithPso;
 pub const Hint4lGroupedS1Spec = hint4l_moe_grouped.Hint4lGroupedS1Spec;
 pub const Hint4lGroupedS2Spec = hint4l_moe_grouped.Hint4lGroupedS2Spec;
+pub const encodeHint4lMoeColdS1 = hint4l_moe_hybrid.encodeHint4lMoeColdS1;
+pub const encodeHint4lMoeColdS1WithPso = hint4l_moe_hybrid.encodeHint4lMoeColdS1WithPso;
+pub const encodeHint4lMoeHotS1 = hint4l_moe_hybrid.encodeHint4lMoeHotS1;
+pub const encodeHint4lMoeHotS1WithPso = hint4l_moe_hybrid.encodeHint4lMoeHotS1WithPso;
+pub const encodeHint4lMoeColdS2 = hint4l_moe_hybrid.encodeHint4lMoeColdS2;
+pub const encodeHint4lMoeColdS2WithPso = hint4l_moe_hybrid.encodeHint4lMoeColdS2WithPso;
+pub const encodeHint4lMoeHotS2 = hint4l_moe_hybrid.encodeHint4lMoeHotS2;
+pub const encodeHint4lMoeHotS2WithPso = hint4l_moe_hybrid.encodeHint4lMoeHotS2WithPso;
+pub const Hint4lColdS1Spec = hint4l_moe_hybrid.Hint4lColdS1Spec;
+pub const Hint4lHotS1Spec = hint4l_moe_hybrid.Hint4lHotS1Spec;
+pub const Hint4lColdS2Spec = hint4l_moe_hybrid.Hint4lColdS2Spec;
+pub const Hint4lHotS2Spec = hint4l_moe_hybrid.Hint4lHotS2Spec;
 pub const GroupSmallMSpec = moe_route_gate.GroupSmallMSpec;
 pub const GroupSmallMHybridSpec = moe_route_gate.GroupSmallMHybridSpec;
 pub const RotRouterGateSpec = moe_route_gate.RotRouterGateSpec;
@@ -92,6 +105,7 @@ test {
     _ = moe_coop_b256;
     _ = hint4l_moe_decode;
     _ = hint4l_moe_grouped;
+    _ = hint4l_moe_hybrid;
     _ = moe_dense_stage1;
     _ = q2_lm_head;
 }

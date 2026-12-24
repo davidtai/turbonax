@@ -29,6 +29,8 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/hint4l_moe_decode_s2_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp",
     "groups/nax_int8/kernels/hint4l_moe_grouped_s2_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
+    "groups/nax_int8/kernels/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
@@ -881,6 +883,46 @@ pub fn build(b: *std.Build) void {
     const run_pr15_gpu = b.addRunArtifact(pr15_abba_test);
     run_pr15_gpu.has_side_effects = true;
     gpu_pr15_gate_step.dependOn(&run_pr15_gpu.step);
+
+    // Wave 11 Hybrid Hot/Cold BF16 NAX HINT4L MoE GPU parity & A/B/B/A gate (`1 <= M <= 511`, `T_HOT=4`)
+    const hybrid_moe_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint4l_moe_hybrid_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
+    hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
+    hybrid_moe_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    hybrid_moe_gate_mod.addAnonymousImport("served_dispatches_tsv", .{ .root_source_file = b.path("tests/data/qwen4-served-dispatches.tsv") });
+
+    const hybrid_moe_parity_test = b.addTest(.{
+        .name = "turbonax-hint4l-moe-hybrid-parity",
+        .root_module = hybrid_moe_gate_mod,
+        .filters = &.{"gpu-hint4l-moe-hybrid-parity:"},
+    });
+    const hybrid_moe_abba_test = b.addTest(.{
+        .name = "turbonax-hint4l-moe-hybrid-gate",
+        .root_module = hybrid_moe_gate_mod,
+        .filters = &.{"gpu-hint4l-moe-hybrid-abba:"},
+    });
+    const gpu_hybrid_moe_compile_step = b.step("gpu-hint4l-moe-hybrid-compile", "Compile Wave 11 Hybrid Hot/Cold MoE GPU parity and A/B/B/A gate");
+    gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_parity_test.step);
+    gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_abba_test.step);
+
+    const gpu_hybrid_moe_parity_step = b.step("gpu-hint4l-moe-hybrid-parity", "Run Wave 11 Hybrid Hot/Cold MoE GPU 0-ULP parity + f64 oracle + 4 GPU mutants");
+    const run_hybrid_moe_parity = b.addRunArtifact(hybrid_moe_parity_test);
+    run_hybrid_moe_parity.has_side_effects = true;
+    gpu_hybrid_moe_parity_step.dependOn(&run_hybrid_moe_parity.step);
+
+    const gpu_hybrid_moe_gate_step = b.step("gpu-hint4l-moe-hybrid-gate", "Run Wave 11 Hybrid Hot/Cold MoE GPU 0-ULP parity + A/B/B/A timing gate");
+    const run_hybrid_moe_gpu = b.addRunArtifact(hybrid_moe_abba_test);
+    run_hybrid_moe_gpu.has_side_effects = true;
+    gpu_hybrid_moe_gate_step.dependOn(&run_hybrid_moe_gpu.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

@@ -417,7 +417,9 @@ fn emitOneGraph(
             if (std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s1_core.qkh.hpp") or
                 std.mem.eql(u8, hname, "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp") or
                 std.mem.eql(u8, hname, "nax_int8/hint4l_moe_grouped_s1_core.qkh.hpp") or
-                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp"))
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp") or
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp") or
+                std.mem.eql(u8, hname, "nax_int8/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp"))
             {
                 break :blk_h4 true;
             }
