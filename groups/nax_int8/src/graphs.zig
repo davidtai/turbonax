@@ -43,6 +43,10 @@ pub const SUPPORTED_TOPK: u32 = 8;
 pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = 1024;
 /// Single-owner served small-M hybrid route pair capacity for `MoeGroupSmallMHybridCore` (`L164`, matches v1 `MOE_ROUTE_MAX_PAIRS`).
 pub const ROUTE_HYBRID_MAX_PAIRS: u32 = 8192;
+/// Single-owner served domain bounds for Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`):
+/// bit-identical Path 3 (`512..4096` rows, `total_pairs == M * 8`) with existing Stage-2 DET5.
+pub const STAGE1_HINT4L_MIN_M: u32 = 512;
+pub const STAGE1_HINT4L_MAX_M: u32 = 4096;
 /// Single-owner served hot-expert threshold for `MoeGroupSmallMHybridCore` (`L164`, `T_HOT = 4`).
 pub const ROUTE_HYBRID_T_HOT: u32 = 4;
 /// Single-owner threadgroup shared-memory budget for `MoeGroupSmallMHybridCore` (`HINT4_MOE_MODE == 23`).
@@ -85,6 +89,8 @@ pub const COOP_S1_NSG: u32 = 8;
 pub const COOP_S1_FG: u32 = 256;
 pub const COOP_S1_BK: u32 = 128;
 pub const COOP_S1_SMEM_BYTES: u32 = COOP_S1_BM * COOP_S1_BK + COOP_S1_BM * 4 + (SUPPORTED_K_OUT / COOP_S1_FG) * (2 * COOP_S1_BN + COOP_S1_BM) * 4; // 14592 B
+/// Prefill Coop B256 Stage-1 inline 4-bit HINT4L-G16 (`f1`) SMEM adds `BN * BK` (8192 B) for `w_buf`.
+pub const COOP_S1_HINT4L_SMEM_BYTES: u32 = COOP_S1_SMEM_BYTES + COOP_S1_BN * COOP_S1_BK; // 22784 B
 /// Single-owner Prefill Coop B256 Stage-2 DET5 parameters (`L187` BM=32, `L213` BM=64).
 pub const COOP_S2_BM_IN: u32 = 64;
 pub const COOP_S2_BN: u32 = 128;
@@ -124,6 +130,8 @@ comptime {
         @compileError("ROUTE_SMALL_M_MAX_PAIRS must be in 1..4096");
     if (ROUTE_HYBRID_MAX_PAIRS == 0 or ROUTE_HYBRID_MAX_PAIRS > 8192)
         @compileError("ROUTE_HYBRID_MAX_PAIRS must be in 1..8192");
+    if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 4096)
+        @compileError("STAGE1_HINT4L_MIN_M..STAGE1_HINT4L_MAX_M must be a valid subrange of 1..4096");
     if (ROUTE_HYBRID_T_HOT == 0 or ROUTE_HYBRID_T_HOT > 64)
         @compileError("ROUTE_HYBRID_T_HOT must be in 1..64");
     if (ROUTE_HYBRID_SMEM_BYTES != 16384)
@@ -3196,6 +3204,65 @@ pub const node_coop_s1_splitw_loader: tree.KernelNode = tree.KernelNode.init(
     &node_coop_s1_split_w_hook,
 );
 
+pub const node_coop_s1_hint4l_hook: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_coop_s1_hint4l_hook",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_COOP_S1,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = COOP_S1_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "Stage1Hint4lWeightHook",
+        .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+    },
+    refCoopB256,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_coop_s1_hint4l_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_coop_s1_hint4l_loader",
+    .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_COOP_S1,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "xq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_gu_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ms_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "xs", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "ws_gu", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "tiles", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tcount", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .constant, .index_domain = .flat_param } }, .required = true },
+            .{ .name = "rmap", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = COOP_S1_BM,
+        .block_k = SUPPORTED_K_OUT,
+        .cpp_symbol = "MoeCoopStage1Hint4lLoader",
+        .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+    },
+    refCoopB256,
+    METAL_ONLY_BACKEND,
+    null,
+    &node_coop_s1_hint4l_hook,
+);
+
 pub const node_coop_s1_store: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_coop_s1_bf16_store",
     .{
@@ -3306,6 +3373,37 @@ pub const graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16: tree.Graph = .
             refCoopB256,
             METAL_ONLY_BACKEND,
             .{ .in = &node_coop_s1_splitw_loader, .store = &node_coop_s1_store },
+            MAP_SLOTS_COOP_S1,
+        ),
+    },
+};
+
+pub const graph_nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_COOP_S1,
+                .type_pairs = &.{.{ .in = VT_I8, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "m_rows", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = COOP_S1_BM,
+                .block_k = SUPPORTED_K_OUT,
+                .cpp_symbol = "MoeCoopStage1DirectB256Core",
+                .cpp_header = "nax_int8/moe_coop_stage1_b256_core.qkh.hpp",
+            },
+            COOP_B256_OPERAND_CONSTRAINTS,
+            COOP_S1_HINT4L_SMEM_BYTES,
+            refCoopB256,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_coop_s1_hint4l_loader, .store = &node_coop_s1_store },
             MAP_SLOTS_COOP_S1,
         ),
     },
@@ -4848,6 +4946,7 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_det_i32_fin_det5_k2048_v8_f32 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_direct_b256_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16 },
+    .{ .graph = graph_nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm32 },
     .{ .graph = graph_nax_int8_moe_coop_stage2_det5_rc_b256_bm64 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16 },

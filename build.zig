@@ -961,6 +961,42 @@ pub fn build(b: *std.Build) void {
     run_hybrid_moe_gpu.has_side_effects = true;
     gpu_hybrid_moe_gate_step.dependOn(&run_hybrid_moe_gpu.step);
 
+    // Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`, M in 512..4096)
+    const moe_inline_s1_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_inline_s1_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+
+    const moe_inline_s1_parity_test = b.addTest(.{
+        .name = "turbonax-moe-inline-s1-parity",
+        .root_module = moe_inline_s1_gate_mod,
+        .filters = &.{"gpu-moe-inline-s1-parity:"},
+    });
+    const moe_inline_s1_abba_test = b.addTest(.{
+        .name = "turbonax-moe-inline-s1-gate",
+        .root_module = moe_inline_s1_gate_mod,
+        .filters = &.{"gpu-moe-inline-s1-gate:"},
+    });
+    const gpu_moe_inline_s1_compile_step = b.step("gpu-moe-inline-s1-compile", "Compile inline 4-bit Coop Stage-1 (f1) GPU parity, mutant, and A/B/B/A gate");
+    gpu_moe_inline_s1_compile_step.dependOn(&moe_inline_s1_parity_test.step);
+    gpu_moe_inline_s1_compile_step.dependOn(&moe_inline_s1_abba_test.step);
+
+    const gpu_moe_inline_s1_parity_step = b.step("gpu-moe-inline-s1-parity", "Run inline 4-bit Coop Stage-1 (f1) 0-ULP GPU parity + 2 GPU mutants (no timing)");
+    const run_moe_inline_s1_parity = b.addRunArtifact(moe_inline_s1_parity_test);
+    run_moe_inline_s1_parity.has_side_effects = true;
+    gpu_moe_inline_s1_parity_step.dependOn(&run_moe_inline_s1_parity.step);
+
+    const gpu_moe_inline_s1_gate_step = b.step("gpu-moe-inline-s1-gate", "Run inline 4-bit Coop Stage-1 (f1) M5 Ultra paired A/B/B/A timing gate + 0-ULP parity");
+    const run_moe_inline_s1_gpu = b.addRunArtifact(moe_inline_s1_abba_test);
+    run_moe_inline_s1_gpu.has_side_effects = true;
+    gpu_moe_inline_s1_gate_step.dependOn(&run_moe_inline_s1_gpu.step);
+
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
