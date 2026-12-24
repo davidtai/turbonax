@@ -1069,6 +1069,45 @@ pub fn build(b: *std.Build) void {
     run_moe_inline_s2_gpu.has_side_effects = true;
     gpu_moe_inline_s2_gate_step.dependOn(&run_moe_inline_s2_gpu.step);
 
+    // Inline 4-bit HINT4L-G16 Coop Stage-1 (dual-wb) & Stage-2 (bm64) Crossover Gate (`M in 3402..8192`)
+    const moe_inline_crossover_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_inline_crossover_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+        },
+    });
+    moe_inline_crossover_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    moe_inline_crossover_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
+
+    const moe_inline_crossover_parity_test = b.addTest(.{
+        .name = "turbonax-moe-inline-crossover-parity",
+        .root_module = moe_inline_crossover_gate_mod,
+        .filters = &.{"gpu-moe-inline-crossover-parity:"},
+    });
+    const moe_inline_crossover_abba_test = b.addTest(.{
+        .name = "turbonax-moe-inline-crossover-gate",
+        .root_module = moe_inline_crossover_gate_mod,
+        .filters = &.{"gpu-moe-inline-crossover-gate:"},
+    });
+    const gpu_moe_inline_crossover_compile_step = b.step("gpu-moe-inline-crossover-compile", "Compile inline 4-bit S1 (dual-wb) & S2 (bm64) parity and crossover gate");
+    gpu_moe_inline_crossover_compile_step.dependOn(&moe_inline_crossover_parity_test.step);
+    gpu_moe_inline_crossover_compile_step.dependOn(&moe_inline_crossover_abba_test.step);
+
+    const gpu_moe_inline_crossover_parity_step = b.step("gpu-moe-inline-crossover-parity", "Run inline 4-bit S1 (dual-wb) & S2 (bm64) 0-ULP parity + boundaries + 3 S1 mutants (no timing)");
+    const run_moe_inline_crossover_parity = b.addRunArtifact(moe_inline_crossover_parity_test);
+    run_moe_inline_crossover_parity.has_side_effects = true;
+    gpu_moe_inline_crossover_parity_step.dependOn(&run_moe_inline_crossover_parity.step);
+
+    const gpu_moe_inline_crossover_gate_step = b.step("gpu-moe-inline-crossover-gate", "Run inline 4-bit S1 (dual-wb) & S2 (bm64) M5 Ultra crossover sweep (3402..8192 + captured 40L routing)");
+    const run_moe_inline_crossover_gpu = b.addRunArtifact(moe_inline_crossover_abba_test);
+    run_moe_inline_crossover_gpu.has_side_effects = true;
+    gpu_moe_inline_crossover_gate_step.dependOn(&run_moe_inline_crossover_gpu.step);
+
     // Parameterized MLX Affine BF16 Matmul + Row-Selective Embedding Gather GPU Parity & Speed Gate
     const nax_bf16_affine_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_nax_bf16_affine_gate.zig"),

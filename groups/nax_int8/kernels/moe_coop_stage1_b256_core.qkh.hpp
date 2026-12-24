@@ -113,9 +113,9 @@ struct Stage1SplitWeightHook {
 #endif
 };
 
-/// Swappable Stage-1 weight-source hook (HINT4L-G16 inline unpack, f1): reads packed 4-bit
-/// `w_gu_pack [E, 2*INTER, K/2] u8` + `ms_gu [E, 2*INTER, K/256] u64` and cooperatively unpacks
-/// one `BN x BK` (`64 x 128` = 8 KiB) `int8_t` tile into threadgroup SRAM for `matmul2d`.
+/// Swappable Stage-1 inline 4-bit HINT4L-G16 dual-`wb` weight hook (`30,976 B` SMEM <= 32 KiB):
+/// stages both Gate (`wb_g`) and Up (`wb_u`) `64 x 128` int8 tiles in threadgroup SRAM per `hk`
+/// half-step, cutting barriers 64 -> 32 and hoisting `ms_gu` once per `b_i` (0-ULP vs `L157`).
 struct Stage1Hint4lWeightHook {
     QS_STATIC_CONSTEXPR bool is_split_w = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
@@ -130,11 +130,12 @@ struct Stage1Hint4lWeightHook {
         threadgroup int8_t* wb,
         size_t row0,
         size_t row1,
+        ulong m64_0,
+        ulong m64_1,
         uint c_in_row,
         int b_i,
         int hk,
         int k_dim,
-        int kg,
         int bk
     ) {
         const size_t k_chunks16 = size_t(k_dim >> 4);
@@ -143,11 +144,9 @@ struct Stage1Hint4lWeightHook {
         const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_gu_pack);
 
         const uint2 pw0 = w_pack2[row0 * k_chunks16 + chunk_off];
-        const ulong m64_0 = b.qs__op_ms_gu[row0 * size_t(kg) + size_t(b_i)];
         const uint m4_0 = uint((m64_0 >> sh) & 0xFul);
 
         const uint2 pw1 = w_pack2[row1 * k_chunks16 + chunk_off];
-        const ulong m64_1 = b.qs__op_ms_gu[row1 * size_t(kg) + size_t(b_i)];
         const uint m4_1 = uint((m64_1 >> sh) & 0xFul);
 
         const size_t r0_local = size_t(row0 & 31u);
@@ -253,7 +252,11 @@ struct MoeCoopStage1DirectB256Core {
         constexpr int BK = TNX_COOP_S1_BK;
         constexpr int KG = TNX_SUPPORTED_K_OUT / TNX_COOP_S1_FG;
         constexpr qs_u32 base = qs_u32(BM * BK + BM * 4 + KG * (2 * BN + BM) * 4);
-        return WeightHook::uses_tgp_b ? (base + qs_u32(BN * BK)) : base;
+        if constexpr (!WeightHook::uses_tgp_b) {
+            return base;
+        } else {
+            return base + qs_u32(2 * BN * BK);
+        }
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -486,13 +489,16 @@ struct MoeCoopStage1DirectB256Core {
                 }
             }
         } else {
-            // Inline HINT4L-G16 -> threadgroup int8_t weight tile path (`Stage1Hint4lWeightHook`, f1).
+            // Inline HINT4L-G16 -> dual threadgroup int8_t weight tiles (`Stage1Hint4lWeightHook`, 30,976 B SMEM):
+            // stages both Gate (`wb_g`) and Up (`wb_u`) `64 x 128` tiles per `hk` half-step, cutting
+            // barriers 64 -> 32 and hoisting `ms_gu` once per `b_i` (0-ULP bit-identical with `L157`).
             threadgroup int8_t* xa = reinterpret_cast<threadgroup int8_t*>(smem);
             threadgroup uint* rmap_s = reinterpret_cast<threadgroup uint*>(smem + XA_BYTES);
             threadgroup float* sw0 = reinterpret_cast<threadgroup float*>(smem + XA_BYTES + RMAP_BYTES);
             threadgroup float* sw1 = sw0 + KG * BN;
             threadgroup float* sx = sw1 + KG * BN;
-            threadgroup int8_t* wb = reinterpret_cast<threadgroup int8_t*>(smem + SMEM);
+            threadgroup int8_t* wb_g = reinterpret_cast<threadgroup int8_t*>(smem + SMEM);
+            threadgroup int8_t* wb_u = wb_g + BN * BK;
 
             const int r0_ld = int(tid) / VEC_PER_ROW;
             const int k_ld = (int(tid) % VEC_PER_ROW) * 16;
@@ -500,7 +506,8 @@ struct MoeCoopStage1DirectB256Core {
             using a_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BM>, metal::tensor_inline>;
             using b_tg_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BN>, metal::tensor_inline>;
             a_tensor sXa(xa, metal::extents<int, BK, BM>(), metal::array<int, 2>({1, BK}));
-            b_tg_tensor sWb(wb, metal::extents<int, BK, BN>(), metal::array<int, 2>({1, BK}));
+            b_tg_tensor sWg(wb_g, metal::extents<int, BK, BN>(), metal::array<int, 2>({1, BK}));
+            b_tg_tensor sWu(wb_u, metal::extents<int, BK, BN>(), metal::array<int, 2>({1, BK}));
 
             constexpr auto desc_m = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<desc_m, execution_simdgroups<NSG>> op_m;
@@ -542,31 +549,30 @@ struct MoeCoopStage1DirectB256Core {
                 const int r = i % BM;
                 sx[b_i * BM + r] = b.qs__op_xs[size_t(b_i) * xs_rows + size_t(rmap_s[r])];
             }
-            *reinterpret_cast<threadgroup uint4*>(xa + size_t(r0_ld) * size_t(BK) + size_t(k_ld)) =
-                *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off0);
-            *reinterpret_cast<threadgroup uint4*>(xa + size_t(ROWS_PER_PASS + r0_ld) * size_t(BK) + size_t(k_ld)) =
-                *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off1);
-            WeightHook::unpack_tile(b, wb, gate_row0, gate_row1, c_in_row, 0, 0, K, KG, BK);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             for (int b_i = 0; b_i < KG; ++b_i) {
                 const threadgroup float* sxb = sx + b_i * BM;
                 const threadgroup float* sw0b = sw0 + b_i * BN;
                 const threadgroup float* sw1b = sw1 + b_i * BN;
+                const ulong m64_g0 = b.qs__op_ms_gu[gate_row0 * size_t(KG) + size_t(b_i)];
+                const ulong m64_g1 = b.qs__op_ms_gu[gate_row1 * size_t(KG) + size_t(b_i)];
+                const ulong m64_u0 = b.qs__op_ms_gu[up_row0 * size_t(KG) + size_t(b_i)];
+                const ulong m64_u1 = b.qs__op_ms_gu[up_row1 * size_t(KG) + size_t(b_i)];
 #pragma clang loop unroll(full)
                 for (int hk = 0; hk < 2; ++hk) {
                     const int k_off = b_i * FG + hk * BK;
                     if (b_i > 0 || hk > 0) {
                         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                        *reinterpret_cast<threadgroup uint4*>(xa + size_t(r0_ld) * size_t(BK) + size_t(k_ld)) =
-                            *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off0 + size_t(k_off));
-                        *reinterpret_cast<threadgroup uint4*>(xa + size_t(ROWS_PER_PASS + r0_ld) * size_t(BK) + size_t(k_ld)) =
-                            *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off1 + size_t(k_off));
-                        WeightHook::unpack_tile(b, wb, gate_row0, gate_row1, c_in_row, b_i, hk, K, KG, BK);
-                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
                     }
+                    *reinterpret_cast<threadgroup uint4*>(xa + size_t(r0_ld) * size_t(BK) + size_t(k_ld)) =
+                        *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off0 + size_t(k_off));
+                    *reinterpret_cast<threadgroup uint4*>(xa + size_t(ROWS_PER_PASS + r0_ld) * size_t(BK) + size_t(k_ld)) =
+                        *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off1 + size_t(k_off));
+                    WeightHook::unpack_tile(b, wb_g, gate_row0, gate_row1, m64_g0, m64_g1, c_in_row, b_i, hk, K, BK);
+                    WeightHook::unpack_tile(b, wb_u, up_row0, up_row1, m64_u0, m64_u1, c_in_row, b_i, hk, K, BK);
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-                    op_m.run(sXa, sWb, c0);
+                    op_m.run(sXa, sWg, c0);
                     if (b_i == 0 && hk == 0) {
                         if (hfull) {
 #pragma clang loop unroll(full)
@@ -593,11 +599,7 @@ struct MoeCoopStage1DirectB256Core {
                         }
                     }
 
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                    WeightHook::unpack_tile(b, wb, up_row0, up_row1, c_in_row, b_i, hk, K, KG, BK);
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-                    op_m.run(sXa, sWb, c0);
+                    op_m.run(sXa, sWu, c0);
                     if (b_i == 0 && hk == 0) {
                         if (hfull) {
 #pragma clang loop unroll(full)
