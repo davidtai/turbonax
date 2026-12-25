@@ -65,6 +65,7 @@ comptime {
 }
 
 const bf16_qsa_graphs = @import("bf16_qsa_graphs.zig");
+const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -2217,7 +2218,15 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w8_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
 };
 
-pub const GRAPHS = SERVED_GRAPHS ++ blk: {
+const OQ4E_ATTN_GRAPHS = [_]GraphEntry{
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_prep_qk_bf16 },
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16 },
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 },
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16 },
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16 },
+};
+
+pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ blk: {
     var out: [bf16_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
     for (bf16_qsa_graphs.GRAPHS, 0..) |e, i| {
         out[i] = .{
@@ -2446,6 +2455,11 @@ comptime {
         .{ .g = graph_qsa_tree_dec_solo_multiq_w5_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w6_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w8_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_prep_qk_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4ePrepQkParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaChainsParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaChainsParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

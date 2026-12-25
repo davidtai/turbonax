@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fail-closed OpContract dispatcher for oQ4e dense full-attention decode (`groups/qsa`):
+//!   - `encodeOq4ePrepQk`          (Q/K F32-scale RMSNorm + MRoPE + KV append + BF16 gate sigmoid)
+//!   - `encodeOq4eDenseSdpaGate`   (Plan 1 `< 1024` keys or Plan 2 `1024..16383` keys, 2 launches + barrier)
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const gen = @import("turbonax_fusion_generated");
+const og = @import("oq4e_attn_graphs.zig");
+
+const op_contract = qs.op_contract;
+
+pub const Route = enum(u8) { metal };
+pub const DispatchError = qs.Error || op_contract.Error || error{
+    UnsupportedPlan,
+    OccupancyFloorViolated,
+};
+
+pub const DispatchResult = struct {
+    grid: [3]u32,
+    tg: [3]u32,
+    max_tg_threads: u32,
+};
+
+pub const HQ: u32 = 16;
+pub const KH: u32 = 2;
+pub const GQA: u32 = HQ / KH; // 8
+pub const HEAD_DIM: u32 = 256;
+pub const ROTARY_DIM: u32 = 64;
+pub const TWO_PASS_KEYS: u32 = 1024;
+pub const TWO_PASS_MAX_KEYS: u32 = 16384;
+pub const TWO_PASS_BLOCKS: u32 = 128;
+
+pub const PrepQkSpec = struct {
+    q_proj: qs.Tensor, // [R, HQ * 2 * D] bf16
+    k_proj: qs.Tensor, // [R, KH * D] bf16
+    v_proj: qs.Tensor, // [R, KH * D] bf16
+    q_scale: qs.Tensor, // [D] f32 (`1 + q_norm.weight` in F32)
+    k_scale: qs.Tensor, // [D] f32 (`1 + k_norm.weight` in F32)
+    inv_freq: qs.Tensor, // [ROT/2] f32
+    queries: qs.Tensor, // [1, HQ, R, D] bf16
+    kv_k_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
+    kv_v_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
+    gate_sig: qs.Tensor, // [R, HQ * D] bf16
+    kv_pos: u32,
+    eps: f32 = 1e-6,
+};
+
+pub const DenseSdpaScratch = struct {
+    /// Plan 1: `[R * HQ * 32]` f32; Plan 2: `[R * HQ * 128]` f32.
+    maxs: qs.Tensor,
+    /// Plan 1: `[R * HQ * 32]` f32; Plan 2: `[R * HQ * 128]` f32.
+    sums: qs.Tensor,
+    /// Plan 1: `[R * HQ * D * 32]` f32 (unused in Plan 2).
+    p1_outs: ?qs.Tensor = null,
+    /// Plan 2: `[R * HQ * 128 * D]` bf16 (unused in Plan 1).
+    p2_partials: ?qs.Tensor = null,
+};
+
+pub const DenseSdpaGateSpec = struct {
+    queries: qs.Tensor, // [1, HQ, R, D] bf16
+    kv_k_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
+    kv_v_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
+    gate_sig: qs.Tensor, // [R, HQ * D] bf16
+    out: qs.Tensor, // [R, HQ * D] bf16
+    n_keys: u32,
+    scale: f32,
+    scratch: DenseSdpaScratch,
+};
+
+pub const DenseSdpaPlan = enum(u8) { plan1, plan2, split_p1_p2 };
+
+/// Returns the dense SDPA plan for rows seeing `first_keys..last_keys` keys:
+///   - `.plan1`: all rows `< 1024` keys
+///   - `.plan2`: all rows `1024..16383` keys
+///   - `.split_p1_p2`: rows straddle `1024` (`first_keys < 1024 <= last_keys < 16384`);
+///     executes Plan 1 on rows `< 1024` and Plan 2 on rows `>= 1024` so every row matches
+///     single-token decode bit-for-bit.
+///   - `null`: `last_keys >= 16384` (outside dense range; caller uses sparse QSA or fallback).
+pub fn selectDenseSdpaPlan(first_keys: u32, last_keys: u32) ?DenseSdpaPlan {
+    if (last_keys < TWO_PASS_KEYS) return .plan1;
+    if (first_keys >= TWO_PASS_KEYS and last_keys < TWO_PASS_MAX_KEYS) return .plan2;
+    if (first_keys < TWO_PASS_KEYS and last_keys >= TWO_PASS_KEYS and last_keys < TWO_PASS_MAX_KEYS) return .split_p1_p2;
+    return null;
+}
+
+pub fn allServedBundles() []const qs.KernelBundle {
+    const S = struct {
+        const list = [_]qs.KernelBundle{
+            .{ .fn_name_z = gen.qsa_oq4e_prep_qk_bf16_metal_fn, .msl_source = gen.qsa_oq4e_prep_qk_bf16_metal_msl, .math_mode = gen.qsa_oq4e_prep_qk_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_math_mode },
+        };
+    };
+    return &S.list;
+}
+
+fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
+    return comptime blk: {
+        const abi = fusion.params.deriveRootAbiLayout(root, .metal);
+        for (abi.buffers) |b| {
+            if (std.mem.eql(u8, b.name, name)) break :blk b.index;
+        }
+        @compileError("missing buffer slot: " ++ name);
+    };
+}
+
+fn paramsSlot(comptime root: fusion.tree.Root) u32 {
+    return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
+}
+
+// ── Prep Q/K OpContract ─────────────────────────────────────────────────────
+
+const PrepArg = enum(u8) { q_proj, k_proj, v_proj, q_scale, k_scale, inv_freq, queries, kv_k_cache, kv_v_cache, gate_sig };
+const PrepDims = struct { rows: u32, kv_max_seq: u32 };
+
+fn validatePrep(facts: *const op_contract.Facts(PrepArg), kv_pos: u32) op_contract.Error!op_contract.Need(PrepArg, PrepDims) {
+    const qf = facts.get(.q_proj) orelse return error.InvalidShape;
+    const kf = facts.get(.k_proj) orelse return error.InvalidShape;
+    const vf = facts.get(.v_proj) orelse return error.InvalidShape;
+    const qsf = facts.get(.q_scale) orelse return error.InvalidShape;
+    const ksf = facts.get(.k_scale) orelse return error.InvalidShape;
+    const invf = facts.get(.inv_freq) orelse return error.InvalidShape;
+    const oqf = facts.get(.queries) orelse return error.InvalidShape;
+    const kcf = facts.get(.kv_k_cache) orelse return error.InvalidShape;
+    const vcf = facts.get(.kv_v_cache) orelse return error.InvalidShape;
+    const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
+
+    const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
+    if (rows > 16) return error.InvalidShape;
+    if (qf.shape[1] != HQ * 2 * HEAD_DIM) return error.InvalidShape;
+    if (kf.shape[0] != rows or kf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;
+    if (vf.shape[0] != rows or vf.shape[1] != KH * HEAD_DIM) return error.InvalidShape;
+    if (qsf.shape[0] != HEAD_DIM or ksf.shape[0] != HEAD_DIM) return error.InvalidShape;
+    if (invf.shape[0] != ROTARY_DIM / 2) return error.InvalidShape;
+    if (oqf.shape[0] != 1 or oqf.shape[1] != HQ or oqf.shape[2] != rows or oqf.shape[3] != HEAD_DIM) return error.InvalidShape;
+    const kv_max_seq = try op_contract.checkedPosDimU32(kcf.shape[2]);
+    if (kcf.shape[0] != 1 or kcf.shape[1] != KH or kcf.shape[3] != HEAD_DIM) return error.InvalidShape;
+    if (vcf.shape[0] != 1 or vcf.shape[1] != KH or vcf.shape[2] != kv_max_seq or vcf.shape[3] != HEAD_DIM) return error.InvalidShape;
+    if (kv_pos + rows > kv_max_seq) return error.InvalidShape;
+    if (gf.shape[0] != rows or gf.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+
+    const kv_elems = try op_contract.checkedMulU64(KH * HEAD_DIM, kv_max_seq);
+    return .{
+        .dims = .{ .rows = rows, .kv_max_seq = kv_max_seq },
+        .elems = .init(.{
+            .q_proj = @as(u64, rows) * HQ * 2 * HEAD_DIM,
+            .k_proj = @as(u64, rows) * KH * HEAD_DIM,
+            .v_proj = @as(u64, rows) * KH * HEAD_DIM,
+            .q_scale = HEAD_DIM,
+            .k_scale = HEAD_DIM,
+            .inv_freq = ROTARY_DIM / 2,
+            .queries = @as(u64, rows) * HQ * HEAD_DIM,
+            .kv_k_cache = kv_elems,
+            .kv_v_cache = kv_elems,
+            .gate_sig = @as(u64, rows) * HQ * HEAD_DIM,
+        }),
+    };
+}
+
+fn roArg(dt: op_contract.DType, rank: u8) op_contract.ArgContract(Route) {
+    return .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(rank), .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+}
+fn woArg(dt: op_contract.DType, rank: u8) op_contract.ArgContract(Route) {
+    return .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(rank), .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+}
+
+const PREP_CONTRACT: op_contract.OpContract(PrepArg, Route, u32, PrepDims) = .{
+    .args = .init(.{
+        .q_proj = roArg(.bfloat16, 2),
+        .k_proj = roArg(.bfloat16, 2),
+        .v_proj = roArg(.bfloat16, 2),
+        .q_scale = roArg(.float32, 1),
+        .k_scale = roArg(.float32, 1),
+        .inv_freq = roArg(.float32, 1),
+        .queries = woArg(.bfloat16, 4),
+        .kv_k_cache = woArg(.bfloat16, 4),
+        .kv_v_cache = woArg(.bfloat16, 4),
+        .gate_sig = woArg(.bfloat16, 2),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_prep_qk_bf16_metal_fn} }),
+    .dims = validatePrep,
+};
+
+pub fn encodeOq4ePrepQk(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepQkSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(PrepArg) = .init(.{
+        .q_proj = spec.q_proj.facts(),
+        .k_proj = spec.k_proj.facts(),
+        .v_proj = spec.v_proj.facts(),
+        .q_scale = spec.q_scale.facts(),
+        .k_scale = spec.k_scale.facts(),
+        .inv_freq = spec.inv_freq.facts(),
+        .queries = spec.queries.facts(),
+        .kv_k_cache = spec.kv_k_cache.facts(),
+        .kv_v_cache = spec.kv_v_cache.facts(),
+        .gate_sig = spec.gate_sig.facts(),
+    });
+    const v = try op_contract.validate(&PREP_CONTRACT, .metal, &facts, spec.kv_pos);
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_prep_qk_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_prep_qk_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_prep_qk_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+
+    const root = og.graph_qsa_oq4e_prep_qk_bf16.single;
+    const p: og.AttnOq4ePrepQkParams = .{
+        .q_len = v.dims.rows,
+        .kv_pos = spec.kv_pos,
+        .kv_max_seq = v.dims.kv_max_seq,
+        .eps = spec.eps,
+    };
+    const grid: [3]u32 = .{ HQ + KH, v.dims.rows, 1 };
+    const tg: [3]u32 = .{ 64, 1, 1 };
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.q_proj, comptime bufSlot(root, "q_proj"));
+    try enc.setTensorReadOnly(spec.k_proj, comptime bufSlot(root, "k_proj"));
+    try enc.setTensorReadOnly(spec.v_proj, comptime bufSlot(root, "v_proj"));
+    try enc.setTensorReadOnly(spec.q_scale, comptime bufSlot(root, "q_scale"));
+    try enc.setTensorReadOnly(spec.k_scale, comptime bufSlot(root, "k_scale"));
+    try enc.setTensorReadOnly(spec.inv_freq, comptime bufSlot(root, "inv_freq"));
+    try enc.setTensor(spec.queries, comptime bufSlot(root, "queries"));
+    try enc.setTensor(spec.kv_k_cache, comptime bufSlot(root, "kv_k_cache"));
+    try enc.setTensor(spec.kv_v_cache, comptime bufSlot(root, "kv_v_cache"));
+    try enc.setTensor(spec.gate_sig, comptime bufSlot(root, "gate_sig"));
+    try enc.setValue(og.AttnOq4ePrepQkParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── Dense SDPA + Gate OpContracts (Plan 1 & Plan 2) ─────────────────────────
+
+const ChainsArg = enum(u8) { queries, keys, values, maxs, sums, third };
+const ChainsDims = struct { rows: u32, kv_max_seq: u32 };
+
+fn validateChains(comptime plan: DenseSdpaPlan) fn (*const op_contract.Facts(ChainsArg), u32) op_contract.Error!op_contract.Need(ChainsArg, ChainsDims) {
+    return struct {
+        fn run(facts: *const op_contract.Facts(ChainsArg), n_keys: u32) op_contract.Error!op_contract.Need(ChainsArg, ChainsDims) {
+            const qf = facts.get(.queries) orelse return error.InvalidShape;
+            const kf = facts.get(.keys) orelse return error.InvalidShape;
+            const vf = facts.get(.values) orelse return error.InvalidShape;
+            const rows = try op_contract.checkedPosDimU32(qf.shape[2]);
+            if (rows > 16 or qf.shape[0] != 1 or qf.shape[1] != HQ or qf.shape[3] != HEAD_DIM) return error.InvalidShape;
+            const kv_max_seq = try op_contract.checkedPosDimU32(kf.shape[2]);
+            if (kf.shape[0] != 1 or kf.shape[1] != KH or kf.shape[3] != HEAD_DIM) return error.InvalidShape;
+            if (vf.shape[0] != 1 or vf.shape[1] != KH or vf.shape[2] != kv_max_seq or vf.shape[3] != HEAD_DIM) return error.InvalidShape;
+            if (n_keys < rows or n_keys > kv_max_seq) return error.InvalidShape;
+
+            const blocks: u64 = if (plan == .plan1) 32 else TWO_PASS_BLOCKS;
+            const ms_need: u64 = @as(u64, rows) * HQ * blocks;
+            const third_need: u64 = ms_need * HEAD_DIM;
+            const kv_elems = try op_contract.checkedMulU64(KH * HEAD_DIM, kv_max_seq);
+            return .{
+                .dims = .{ .rows = rows, .kv_max_seq = kv_max_seq },
+                .elems = .init(.{
+                    .queries = @as(u64, rows) * HQ * HEAD_DIM,
+                    .keys = kv_elems,
+                    .values = kv_elems,
+                    .maxs = ms_need,
+                    .sums = ms_need,
+                    .third = third_need,
+                }),
+            };
+        }
+    }.run;
+}
+
+fn woAtLeast(dt: op_contract.DType) op_contract.ArgContract(Route) {
+    return .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.range(1, 4), .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null };
+}
+fn roAtLeast(dt: op_contract.DType) op_contract.ArgContract(Route) {
+    return .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.range(1, 4), .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null };
+}
+
+const P1_CHAINS_CONTRACT: op_contract.OpContract(ChainsArg, Route, u32, ChainsDims) = .{
+    .args = .init(.{
+        .queries = roArg(.bfloat16, 4),
+        .keys = roArg(.bfloat16, 4),
+        .values = roArg(.bfloat16, 4),
+        .maxs = woAtLeast(.float32),
+        .sums = woAtLeast(.float32),
+        .third = woAtLeast(.float32),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_fn} }),
+    .dims = validateChains(.plan1),
+};
+
+const P2_CHAINS_CONTRACT: op_contract.OpContract(ChainsArg, Route, u32, ChainsDims) = .{
+    .args = .init(.{
+        .queries = roArg(.bfloat16, 4),
+        .keys = roArg(.bfloat16, 4),
+        .values = roArg(.bfloat16, 4),
+        .maxs = woAtLeast(.float32),
+        .sums = woAtLeast(.float32),
+        .third = woAtLeast(.bfloat16),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn} }),
+    .dims = validateChains(.plan2),
+};
+
+const CombineArg = enum(u8) { maxs, sums, third, gate_sig, out };
+const CombineDims = struct { rows: u32 };
+
+fn validateCombine(comptime plan: DenseSdpaPlan) fn (*const op_contract.Facts(CombineArg), void) op_contract.Error!op_contract.Need(CombineArg, CombineDims) {
+    return struct {
+        fn run(facts: *const op_contract.Facts(CombineArg), _: void) op_contract.Error!op_contract.Need(CombineArg, CombineDims) {
+            const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
+            const of = facts.get(.out) orelse return error.InvalidShape;
+            const rows = try op_contract.checkedPosDimU32(gf.shape[0]);
+            if (rows > 16 or gf.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+            if (of.shape[0] != rows or of.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+            const blocks: u64 = if (plan == .plan1) 32 else TWO_PASS_BLOCKS;
+            const ms_need: u64 = @as(u64, rows) * HQ * blocks;
+            return .{
+                .dims = .{ .rows = rows },
+                .elems = .init(.{
+                    .maxs = ms_need,
+                    .sums = ms_need,
+                    .third = ms_need * HEAD_DIM,
+                    .gate_sig = @as(u64, rows) * HQ * HEAD_DIM,
+                    .out = @as(u64, rows) * HQ * HEAD_DIM,
+                }),
+            };
+        }
+    }.run;
+}
+
+const P1_COMBINE_CONTRACT: op_contract.OpContract(CombineArg, Route, void, CombineDims) = .{
+    .args = .init(.{
+        .maxs = roAtLeast(.float32),
+        .sums = roAtLeast(.float32),
+        .third = roAtLeast(.float32),
+        .gate_sig = roArg(.bfloat16, 2),
+        .out = woArg(.bfloat16, 2),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn} }),
+    .dims = validateCombine(.plan1),
+};
+
+const P2_COMBINE_CONTRACT: op_contract.OpContract(CombineArg, Route, void, CombineDims) = .{
+    .args = .init(.{
+        .maxs = roAtLeast(.float32),
+        .sums = roAtLeast(.float32),
+        .third = roAtLeast(.bfloat16),
+        .gate_sig = roArg(.bfloat16, 2),
+        .out = woArg(.bfloat16, 2),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_fn} }),
+    .dims = validateCombine(.plan2),
+};
+
+fn encodePlan1Slice(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DenseSdpaGateSpec,
+    slice_rows: u32,
+    slice_n_keys: u32,
+    row_off: u32,
+    total_rows: u32,
+) DispatchError!DispatchResult {
+    const outs = spec.scratch.p1_outs orelse return error.InvalidShape;
+    const c_facts: op_contract.Facts(ChainsArg) = .init(.{
+        .queries = spec.queries.facts(),
+        .keys = spec.kv_k_cache.facts(),
+        .values = spec.kv_v_cache.facts(),
+        .maxs = spec.scratch.maxs.facts(),
+        .sums = spec.scratch.sums.facts(),
+        .third = outs.facts(),
+    });
+    const vc = try op_contract.validate(&P1_CHAINS_CONTRACT, .metal, &c_facts, spec.n_keys);
+    const pso_c = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_math_mode,
+    });
+    if (pso_c.max_tg_threads < 128) return error.OccupancyFloorViolated;
+
+    const c_root = og.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16.single;
+    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
+        .rows = slice_rows,
+        .n_keys = slice_n_keys,
+        .kv_max_seq = vc.dims.kv_max_seq,
+        .h_total = HQ,
+        .scale = spec.scale,
+        .q_row_off = row_off,
+        .q_total_rows = total_rows,
+    };
+    const c_grid: [3]u32 = .{ 32, KH, slice_rows };
+    const c_tg: [3]u32 = .{ 128, 1, 1 };
+    try enc.bindPipeline(vc.ticket(), pso_c);
+    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
+    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
+    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
+    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
+    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
+    try enc.setTensor(outs, comptime bufSlot(c_root, "outs"));
+    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
+    try enc.launchThreadgroups(vc.ticket(), c_grid, c_tg);
+    enc.memoryBarrierBuffers();
+
+    const m_facts: op_contract.Facts(CombineArg) = .init(.{
+        .maxs = spec.scratch.maxs.facts(),
+        .sums = spec.scratch.sums.facts(),
+        .third = outs.facts(),
+        .gate_sig = spec.gate_sig.facts(),
+        .out = spec.out.facts(),
+    });
+    const vm = try op_contract.validate(&P1_COMBINE_CONTRACT, .metal, &m_facts, {});
+    const pso_m = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_math_mode,
+    });
+    if (pso_m.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+
+    const m_root = og.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single;
+    const mp: og.AttnOq4eDenseSdpaCombineParams = .{ .h_total = HQ, .out_row_off = row_off };
+    const m_grid: [3]u32 = .{ HQ, slice_rows, 1 };
+    const m_tg: [3]u32 = .{ 1024, 1, 1 };
+    try enc.bindPipeline(vm.ticket(), pso_m);
+    try enc.setTensorReadOnly(spec.scratch.maxs, comptime bufSlot(m_root, "maxs"));
+    try enc.setTensorReadOnly(spec.scratch.sums, comptime bufSlot(m_root, "sums"));
+    try enc.setTensorReadOnly(outs, comptime bufSlot(m_root, "outs"));
+    try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(m_root, "gate_sig"));
+    try enc.setTensor(spec.out, comptime bufSlot(m_root, "out"));
+    try enc.setValue(og.AttnOq4eDenseSdpaCombineParams, &mp, comptime paramsSlot(m_root));
+    try enc.launchThreadgroups(vm.ticket(), m_grid, m_tg);
+    return .{ .grid = m_grid, .tg = m_tg, .max_tg_threads = @min(pso_c.max_tg_threads, pso_m.max_tg_threads) };
+}
+
+fn encodePlan2Slice(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DenseSdpaGateSpec,
+    slice_rows: u32,
+    slice_n_keys: u32,
+    row_off: u32,
+    total_rows: u32,
+) DispatchError!DispatchResult {
+    const partials = spec.scratch.p2_partials orelse return error.InvalidShape;
+    const c_facts: op_contract.Facts(ChainsArg) = .init(.{
+        .queries = spec.queries.facts(),
+        .keys = spec.kv_k_cache.facts(),
+        .values = spec.kv_v_cache.facts(),
+        .maxs = spec.scratch.maxs.facts(),
+        .sums = spec.scratch.sums.facts(),
+        .third = partials.facts(),
+    });
+    const vc = try op_contract.validate(&P2_CHAINS_CONTRACT, .metal, &c_facts, spec.n_keys);
+    const pso_c = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_math_mode,
+    });
+    if (pso_c.max_tg_threads < 32 * GQA) return error.OccupancyFloorViolated;
+
+    const c_root = og.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16.single;
+    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
+        .rows = slice_rows,
+        .n_keys = slice_n_keys,
+        .kv_max_seq = vc.dims.kv_max_seq,
+        .h_total = HQ,
+        .scale = spec.scale,
+        .q_row_off = row_off,
+        .q_total_rows = total_rows,
+    };
+    const c_grid: [3]u32 = .{ KH, 1, TWO_PASS_BLOCKS * slice_rows };
+    const c_tg: [3]u32 = .{ 32, GQA, 1 };
+    try enc.bindPipeline(vc.ticket(), pso_c);
+    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
+    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
+    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
+    try enc.setTensor(partials, comptime bufSlot(c_root, "partials"));
+    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
+    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
+    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
+    try enc.launchThreadgroups(vc.ticket(), c_grid, c_tg);
+    enc.memoryBarrierBuffers();
+
+    const m_facts: op_contract.Facts(CombineArg) = .init(.{
+        .maxs = spec.scratch.maxs.facts(),
+        .sums = spec.scratch.sums.facts(),
+        .third = partials.facts(),
+        .gate_sig = spec.gate_sig.facts(),
+        .out = spec.out.facts(),
+    });
+    const vm = try op_contract.validate(&P2_COMBINE_CONTRACT, .metal, &m_facts, {});
+    const pso_m = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_math_mode,
+    });
+    if (pso_m.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+
+    const m_root = og.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16.single;
+    const mp: og.AttnOq4eDenseSdpaCombineParams = .{ .h_total = HQ, .out_row_off = row_off };
+    const m_grid: [3]u32 = .{ HQ, slice_rows, 1 };
+    const m_tg: [3]u32 = .{ 1024, 1, 1 };
+    try enc.bindPipeline(vm.ticket(), pso_m);
+    try enc.setTensorReadOnly(partials, comptime bufSlot(m_root, "partials"));
+    try enc.setTensorReadOnly(spec.scratch.sums, comptime bufSlot(m_root, "sums"));
+    try enc.setTensorReadOnly(spec.scratch.maxs, comptime bufSlot(m_root, "maxs"));
+    try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(m_root, "gate_sig"));
+    try enc.setTensor(spec.out, comptime bufSlot(m_root, "out"));
+    try enc.setValue(og.AttnOq4eDenseSdpaCombineParams, &mp, comptime paramsSlot(m_root));
+    try enc.launchThreadgroups(vm.ticket(), m_grid, m_tg);
+    return .{ .grid = m_grid, .tg = m_tg, .max_tg_threads = @min(pso_c.max_tg_threads, pso_m.max_tg_threads) };
+}
+
+/// Encodes Plan 1, Plan 2, or straddle-split Plan 1+2 dense SDPA + BF16 gate multiply.
+pub fn encodeOq4eDenseSdpaGate(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DenseSdpaGateSpec,
+) DispatchError!DispatchResult {
+    if (spec.queries.ndim != 4 or spec.queries.shape[2] <= 0) return error.InvalidShape;
+    const rows: u32 = @intCast(spec.queries.shape[2]);
+    if (spec.n_keys < rows) return error.InvalidShape;
+    const first_keys = spec.n_keys - rows + 1;
+    const plan = selectDenseSdpaPlan(first_keys, spec.n_keys) orelse return error.UnsupportedPlan;
+
+    return switch (plan) {
+        .plan1 => encodePlan1Slice(dev, cache, enc, spec, rows, spec.n_keys, 0, rows),
+        .plan2 => encodePlan2Slice(dev, cache, enc, spec, rows, spec.n_keys, 0, rows),
+        .split_p1_p2 => blk: {
+            const n_p1: u32 = TWO_PASS_KEYS - first_keys;
+            const n_p2: u32 = rows - n_p1;
+            const r1 = try encodePlan1Slice(dev, cache, enc, spec, n_p1, TWO_PASS_KEYS - 1, 0, rows);
+            enc.memoryBarrierBuffers();
+            const r2 = try encodePlan2Slice(dev, cache, enc, spec, n_p2, spec.n_keys, n_p1, rows);
+            break :blk .{ .grid = r2.grid, .tg = r2.tg, .max_tg_threads = @min(r1.max_tg_threads, r2.max_tg_threads) };
+        },
+    };
+}

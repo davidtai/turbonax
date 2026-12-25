@@ -70,6 +70,7 @@ pub const AffineFormat = struct {
 
 const oq4e = @import("oq4e_graphs.zig");
 pub const moe_decode = @import("moe_decode_graphs.zig");
+const row_exact = @import("row_exact_qmv_graphs.zig");
 
 pub const Bf16TileLayout = oq4e.Bf16TileLayout;
 pub const graph_nax_bf16_gemm_nt_bf16 = oq4e.graph_nax_bf16_gemm_nt_bf16;
@@ -481,7 +482,7 @@ const EMBED_GRAPHS = [_]GraphEntry{
 };
 
 pub const GRAPHS = EMBED_GRAPHS ++ blk: {
-    var out: [oq4e.GRAPHS.len + moe_decode.GRAPHS.len]GraphEntry = undefined;
+    var out: [oq4e.GRAPHS.len + moe_decode.GRAPHS.len + row_exact.ALL_GRAPHS.len]GraphEntry = undefined;
     for (oq4e.GRAPHS, 0..) |e, i| {
         out[i] = .{
             .graph = e.graph,
@@ -494,6 +495,11 @@ pub const GRAPHS = EMBED_GRAPHS ++ blk: {
             .graph = e.graph,
             .layout = null,
             .unserved_math_mode = e.math_mode,
+        };
+    }
+    for (row_exact.ALL_GRAPHS, 0..) |g, i| {
+        out[oq4e.GRAPHS.len + moe_decode.GRAPHS.len + i] = .{
+            .graph = g,
         };
     }
     break :blk out;

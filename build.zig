@@ -61,6 +61,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_bf16_core.qkh.hpp",
     "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp",
     "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
@@ -69,6 +70,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp",
     "groups/hc/kernels/hc_fwht256.qkh.hpp",
     "groups/hc/kernels/hc_l1_fast_core.qkh.hpp",
     "groups/hc/kernels/hc_l2_u2v_core.qkh.hpp",
@@ -98,6 +100,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp",
 };
 
 const qs_fusion_kernel_units = [_][]const u8{
@@ -1335,6 +1338,42 @@ pub fn build(b: *std.Build) void {
     const run_qsa_1m_test = b.addRunArtifact(qsa_1m_test);
     run_qsa_1m_test.has_side_effects = true;
     gpu_qsa_1m_test_step.dependOn(&run_qsa_1m_test.step);
+
+    // oQ4e Decode GDN + Full Attention + LM Head KGDAG Reference Parity & Speed Gate
+    const oq4e_gdn_attn_lm_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const oq4e_gdn_attn_lm_parity_test = b.addTest(.{
+        .name = "turbonax-oq4e-gdn-attn-lm-parity",
+        .root_module = oq4e_gdn_attn_lm_mod,
+        .filters = &.{"gpu-oq4e-gdn-attn-lm-parity:"},
+    });
+    const oq4e_gdn_attn_lm_gate_test = b.addTest(.{
+        .name = "turbonax-oq4e-gdn-attn-lm-gate",
+        .root_module = oq4e_gdn_attn_lm_mod,
+        .filters = &.{"gpu-oq4e-gdn-attn-lm-gate:"},
+    });
+    const gpu_oq4e_gdn_attn_lm_compile_step = b.step("gpu-oq4e-gdn-attn-lm-compile", "Compile oQ4e GDN/Attn/LM-head GPU parity and speed gate");
+    gpu_oq4e_gdn_attn_lm_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_parity_test, .{}).step);
+    gpu_oq4e_gdn_attn_lm_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_gate_test, .{}).step);
+
+    const gpu_oq4e_gdn_attn_lm_parity_step = b.step("gpu-oq4e-gdn-attn-lm-parity", "Run oQ4e GDN/Attn/LM-head 0-ULP GPU parity vs stock MLX 0.33.0 (1..16 rows)");
+    const run_oq4e_gdn_attn_lm_parity = b.addRunArtifact(oq4e_gdn_attn_lm_parity_test);
+    run_oq4e_gdn_attn_lm_parity.has_side_effects = true;
+    gpu_oq4e_gdn_attn_lm_parity_step.dependOn(&run_oq4e_gdn_attn_lm_parity.step);
+
+    const gpu_oq4e_gdn_attn_lm_gate_step = b.step("gpu-oq4e-gdn-attn-lm-gate", "Run oQ4e GDN/Attn/LM-head M5 Ultra A/B/B/A micro-speed gate (1..16 rows)");
+    const run_oq4e_gdn_attn_lm_gate = b.addRunArtifact(oq4e_gdn_attn_lm_gate_test);
+    run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
+    gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

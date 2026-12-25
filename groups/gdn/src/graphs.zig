@@ -68,6 +68,9 @@ pub const VERIFY_1DISP_TL5_SMEM_BYTES: u32 = 5 * DECODE_1DISP_ROW_SMEM_BYTES + V
 pub const VERIFY_1DISP_TL6_SMEM_BYTES: u32 = 6 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 6752
 pub const VERIFY_1DISP_TL7_SMEM_BYTES: u32 = 7 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 7792
 pub const VERIFY_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 8832
+pub const OQ4E_STEP_S1_SMEM_BYTES: u32 = ((1 * 1030 + 15) / 16) * 16; // 1040
+pub const OQ4E_STEP_S4_SMEM_BYTES: u32 = ((4 * 1030 + 15) / 16) * 16; // 4128
+pub const OQ4E_STEP_S16_SMEM_BYTES: u32 = ((16 * 1030 + 15) / 16) * 16; // 16480
 
 comptime {
     // Mirror v1 Metal static_asserts and host preconditions directly on the single-owner constants.
@@ -1357,6 +1360,152 @@ pub const graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16 =
 // Registered GDN graph table + ABI params structs
 // ============================================================================
 
+// ── oQ4e Single-Dispatch GDN Decode/Verify Step (`GdnOq4eDecodeStepCore`, S=1..16, F32 state) ──
+
+const OQ4E_STEP_TILES = [_]c.TileShape{
+    .{ .m = 1, .n = SUPPORTED_DV, .k = SUPPORTED_DK },
+};
+
+const OQ4E_STEP_HDR = "gdn/gdn_oq4e_decode_step_core.qkh.hpp";
+
+fn makeOq4eStepLoader(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &OQ4E_STEP_TILES,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "qkv", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "z_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "b_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "a_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "conv_state", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+                .{ .name = "a_log", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+                .{ .name = "dt_bias", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+                .{ .name = "state_in", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "norm_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            },
+            .needs_context = .{
+                .row_idx = false,
+                .col_idx = true,
+                .k_idx = false,
+                .batch_idx = false,
+                .group_idx = false,
+                .lane_idx = false,
+                .warp_idx = false,
+                .row_len = false,
+                .head_idx = false,
+            },
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = OQ4E_STEP_HDR,
+        },
+        refStub(sym),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+const node_gdn_oq4e_step_s1_loader = makeOq4eStepLoader("gdn_oq4e_step_s1_loader", "GdnOq4eStepS1Loader");
+const node_gdn_oq4e_step_s4_loader = makeOq4eStepLoader("gdn_oq4e_step_s4_loader", "GdnOq4eStepS4Loader");
+const node_gdn_oq4e_step_s16_loader = makeOq4eStepLoader("gdn_oq4e_step_s16_loader", "GdnOq4eStepS16Loader");
+
+const node_gdn_oq4e_step_store = tree.KernelNode.init(
+    "gdn_oq4e_step_f32_state_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &OQ4E_STEP_TILES,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "conv_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "state_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnOq4eStepF32StateStore",
+        .cpp_header = OQ4E_STEP_HDR,
+    },
+    refStub("GdnOq4eStepF32StateStore"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeOq4eStepGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime smem_bytes: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &OQ4E_STEP_TILES,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "s_steps", .spec = .scalar_u32, .required = true },
+                        .{ .name = "q_scale", .spec = .scalar_f32, .required = true },
+                        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_DK,
+                    .cpp_symbol = "GdnOq4eDecodeStepCore",
+                    .cpp_header = OQ4E_STEP_HDR,
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem_bytes,
+                refStub("GdnOq4eDecodeStepCore"),
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_gdn_oq4e_step_store },
+                makeMapSlots(&OQ4E_STEP_TILES, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_gdn_oq4e_decode_step_s1_f32 = makeOq4eStepGraph("gdn_oq4e_decode_step_s1_f32", &node_gdn_oq4e_step_s1_loader, OQ4E_STEP_S1_SMEM_BYTES);
+pub const graph_gdn_oq4e_decode_step_s4_f32 = makeOq4eStepGraph("gdn_oq4e_decode_step_s4_f32", &node_gdn_oq4e_step_s4_loader, OQ4E_STEP_S4_SMEM_BYTES);
+pub const graph_gdn_oq4e_decode_step_s16_f32 = makeOq4eStepGraph("gdn_oq4e_decode_step_s16_f32", &node_gdn_oq4e_step_s16_loader, OQ4E_STEP_S16_SMEM_BYTES);
+
+pub const Oq4eDecodeStepParams = extern struct {
+    s_steps: u32,
+    q_scale: f32,
+    eps: f32,
+};
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
     .{ .graph = graph_gdn_decode_1disp_strided_tl1_bf16, .served_pipeline_prefix = "qs_ck_tnx_gdn_decode_1disp_strided_" },
@@ -1390,6 +1539,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_f32_tail_init },
     .{ .graph = graph_gdn_norm_gate_rot_bf16 },
+    .{ .graph = graph_gdn_oq4e_decode_step_s1_f32 },
+    .{ .graph = graph_gdn_oq4e_decode_step_s4_f32 },
+    .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
 };
 
 pub const RotAndAbParams = extern struct {
@@ -1453,6 +1605,8 @@ comptime {
             @sizeOf(Decode1DispParams)
         else if (std.mem.startsWith(u8, rid, "gdn_verify_1disp_fused_ab_"))
             @sizeOf(Verify1DispParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_oq4e_decode_step_"))
+            @sizeOf(Oq4eDecodeStepParams)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {
