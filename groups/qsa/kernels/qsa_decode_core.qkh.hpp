@@ -84,6 +84,22 @@ struct QsaDecodeKvBf16Loader {
     QS_STATIC_CONSTEXPR int kCh = TNX_QSA_DECODE_CH;
     QS_STATIC_CONSTEXPR int kRatioDivCh = 1;
 
+    static QS_DEVICE QS_FORCEINLINE int row_idx_z(qs_u32) { return 0; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE bool row_oob(QS_PARAM_REF(Params), int) { return false; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE int resolve_k_len(QS_PARAM_REF(Params) p, int) { return (int)p.qs__op_k_len; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long bl_row_base(QS_PARAM_REF(Params), int) { return 0l; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long q_row_off(QS_PARAM_REF(Params), int) { return 0l; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE bool q_row_vec_ok(QS_PARAM_REF(Params)) { return true; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long out_row_idx(QS_PARAM_REF(Params), int, int head, int NS, int split) {
+        return (long)head * (long)NS + (long)split;
+    }
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_q[(size_t)ctx.col_idx];
@@ -182,6 +198,90 @@ struct QsaDecodeKvBf16Loader {
 #endif
 };
 
+// Batched linear-verify loader (`grid.z = M`, `1 <= M <= 8`): row `r` sees causal
+// `kL = p.qs__op_k_len + r` and reads its own `[1, M, KB]` block row and `[1, hq, M, 256]` Q row,
+// matching sequential `M=1` `QsaDecodeParts` + `QsaDecodeMerge` at 0-ULP while leaving `M=1` AIR untouched.
+struct QsaDecodeKvBf16BatchedLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR int kGqa = TNX_QSA_GQA_SERVED;
+    QS_STATIC_CONSTEXPR int kCh = TNX_QSA_DECODE_CH;
+    QS_STATIC_CONSTEXPR int kRatioDivCh = 1;
+
+    static QS_DEVICE QS_FORCEINLINE int row_idx_z(qs_u32 bz) { return (int)bz; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE bool row_oob(QS_PARAM_REF(Params) p, int row) {
+        return row >= (int)p.qs__op_m_rows;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE int resolve_k_len(QS_PARAM_REF(Params) p, int row) {
+        return (int)p.qs__op_k_len + row;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long bl_row_base(QS_PARAM_REF(Params) p, int row) {
+        return (long)row * (long)p.qs__op_bl_s1;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long q_row_off(QS_PARAM_REF(Params) p, int row) {
+        return (long)row * (long)p.qs__op_q_s2;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE bool q_row_vec_ok(QS_PARAM_REF(Params) p) {
+        return (((long)p.qs__op_q_s2) & 7l) == 0l;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long out_row_idx(QS_PARAM_REF(Params) p, int row, int head, int NS, int split) {
+        return ((long)row * (long)p.qs__op_hq + (long)head) * (long)NS + (long)split;
+    }
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return QsaDecodeKvBf16Loader::apply(ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE int load_block(QS_CONST_REF(Bindings) b, long idx) {
+        return QsaDecodeKvBf16Loader::load_block(b, idx);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE ::qs_qsa_decode_detail::F32x8 load_q_vec8(
+        QS_CONST_REF(Bindings) b, long q_base, long q_s3, bool q_vec, ushort lane
+    ) {
+        return QsaDecodeKvBf16Loader::load_q_vec8(b, q_base, q_s3, q_vec, lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_k_vec_fast(
+        QS_CONST_REF(Bindings) b, long k_base, int pos, long k_s2, ushort lane
+    ) {
+        return QsaDecodeKvBf16Loader::load_k_vec_fast(b, k_base, pos, k_s2, lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_v_vec_fast(
+        QS_CONST_REF(Bindings) b, long v_base, int pos, long v_s2, ushort lane
+    ) {
+        return QsaDecodeKvBf16Loader::load_v_vec_fast(b, v_base, pos, v_s2, lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_k_pack8(
+        QS_CONST_REF(Bindings) b, long k_base, int pos, long k_s2, long k_s3, bool k_vec, ushort lane
+    ) {
+        return QsaDecodeKvBf16Loader::load_k_pack8(b, k_base, pos, k_s2, k_s3, k_vec, lane);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_v_pack8(
+        QS_CONST_REF(Bindings) b, long v_base, int pos, long v_s2, long v_s3, bool v_vec, ushort lane
+    ) {
+        return QsaDecodeKvBf16Loader::load_v_pack8(b, v_base, pos, v_s2, v_s3, v_vec, lane);
+    }
+#endif
+};
+
 struct QsaDecodePartialStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
@@ -220,6 +320,16 @@ struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
     QS_STATIC_CONSTEXPR int kNs = (NS_VAL); \
+    static QS_DEVICE QS_FORCEINLINE int row_idx_y(qs_u32) { return 0; } \
+    template <typename Params> \
+    static QS_DEVICE QS_FORCEINLINE bool row_oob(QS_PARAM_REF(Params), int) { return false; } \
+    template <typename Params> \
+    static QS_DEVICE QS_FORCEINLINE int slot_idx(QS_PARAM_REF(Params), int head, int) { return head; } \
+    template <typename Params> \
+    static QS_DEVICE QS_FORCEINLINE long out_elem_idx(QS_PARAM_REF(Params), int head, int, int d) { \
+        return (long)head * 256l + (long)d; \
+    } \
+    static QS_DEVICE QS_FORCEINLINE bool skip_zero_tail(int, float) { return false; } \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
         return ctx.qs__op_pacc[(size_t)ctx.col_idx]; \
@@ -230,15 +340,53 @@ struct NAME { \
     } \
     template <typename Bindings> \
     static QS_DEVICE QS_FORCEINLINE const device float* pacc_col_ptr( \
-        QS_CONST_REF(Bindings) b, int head, int d \
+        QS_CONST_REF(Bindings) b, int slot, int d \
     ) { \
-        return reinterpret_cast<const device float*>(b.qs__op_pacc) + (long)head * (long)kNs * 256l + (long)d; \
+        return reinterpret_cast<const device float*>(b.qs__op_pacc) + (long)slot * (long)kNs * 256l + (long)d; \
     } \
 }
 
 QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs65Loader, TNX_QSA_DECODE_NS_65);
 QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs64Loader, TNX_QSA_DECODE_NS_64);
 #undef QS_DEFINE_QSA_DECODE_MERGE_LOADER
+
+// Batched merge loader (`grid = (hq, M, 1)`, `NS = 65`): merges `pacc[M, hq, 65, 256]` into
+// `out[1, hq, M, 256]`, skipping split 64 when `w == 0.0f` so `tail == 0` is 0-ULP bit-exact with `NS = 64`.
+struct QsaDecodeMergeNs65BatchedLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR int kNs = TNX_QSA_DECODE_NS_65;
+    static QS_DEVICE QS_FORCEINLINE int row_idx_y(qs_u32 by) { return (int)by; }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE bool row_oob(QS_PARAM_REF(Params) p, int row) {
+        return row >= (int)p.qs__op_m_rows;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE int slot_idx(QS_PARAM_REF(Params) p, int head, int row) {
+        return row * (int)p.qs__op_hq + head;
+    }
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE long out_elem_idx(QS_PARAM_REF(Params) p, int head, int row, int d) {
+        return ((long)head * (long)p.qs__op_m_rows + (long)row) * 256l + (long)d;
+    }
+    static QS_DEVICE QS_FORCEINLINE bool skip_zero_tail(int j, float w) {
+        return (j == 64) && (w == 0.0f);
+    }
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return QsaDecodeMergeNs65Loader::apply(ctx);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_pml(QS_CONST_REF(Bindings) b, long idx) {
+        return QsaDecodeMergeNs65Loader::load_pml(b, idx);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device float* pacc_col_ptr(
+        QS_CONST_REF(Bindings) b, int slot, int d
+    ) {
+        return QsaDecodeMergeNs65Loader::pacc_col_ptr(b, slot, d);
+    }
+};
 
 struct QsaDecodeMergeBf16Store {
     template <typename CtxT>
@@ -283,8 +431,11 @@ struct QsaDecodePartsCore {
         constexpr int CH = Loader::kCh;
         constexpr int RATIO_DIV_CH = Loader::kRatioDivCh;
 
+        const int row = Loader::row_idx_z(QS_BLOCK_IDX_Z());
+        if (Loader::row_oob(p, row)) return;
+
         const int ratio_v = (int)p.qs__op_ratio;
-        const int kL = (int)p.qs__op_k_len;
+        const int kL = Loader::resolve_k_len(p, row);
         const int KB = (int)p.qs__op_kb;
         const float scale_log2e = p.qs__op_scale * 1.44269504088896340736f;
         const int NS = (int)p.qs__op_ns;
@@ -294,12 +445,13 @@ struct QsaDecodePartsCore {
         const ushort lane = (ushort)QS_HW_LANE_ID();
         const int head = hk * GQA + (int)QS_HW_WARP_ID();
 
+        const long bl_base = Loader::bl_row_base(p, row);
         const long bl_s2 = (long)p.qs__op_bl_s2;
         int lo_b = 0;
         int hi_b = KB;
         while (lo_b < hi_b) {
             const int mid_b = (lo_b + hi_b) >> 1;
-            if (Loader::load_block(b, (long)mid_b * bl_s2) != 0x7fffffff) {
+            if (Loader::load_block(b, bl_base + (long)mid_b * bl_s2) != 0x7fffffff) {
                 lo_b = mid_b + 1;
             } else {
                 hi_b = mid_b;
@@ -322,10 +474,10 @@ struct QsaDecodePartsCore {
         const long v_s2 = (long)p.qs__op_v_s2;
         const long v_s3 = (long)p.qs__op_v_s3;
 
-        const long q_base = (long)head * q_s1;
+        const long q_base = (long)head * q_s1 + Loader::q_row_off(p, row);
         const long k_base = (long)hk * k_s1;
         const long v_base = (long)hk * v_s1;
-        const bool q_vec = ((reinterpret_cast<ulong>(b.qs__op_q) & 15ul) == 0ul) && (q_s3 == 1l) && ((q_s1 & 7l) == 0l);
+        const bool q_vec = ((reinterpret_cast<ulong>(b.qs__op_q) & 15ul) == 0ul) && (q_s3 == 1l) && ((q_s1 & 7l) == 0l) && Loader::q_row_vec_ok(p);
         const bool k_vec = ((reinterpret_cast<ulong>(b.qs__op_k) & 15ul) == 0ul) && (k_s3 == 1l) && ((k_s1 & 7l) == 0l) && ((k_s2 & 7l) == 0l);
         const bool v_vec = ((reinterpret_cast<ulong>(b.qs__op_v) & 15ul) == 0ul) && (v_s3 == 1l) && ((v_s1 & 7l) == 0l) && ((v_s2 & 7l) == 0l);
 
@@ -344,14 +496,14 @@ struct QsaDecodePartsCore {
             // while keeping 0-ULP bit-exact arithmetic with verbatim v1.
             if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec) {
                 const int blk_base = j_lo >> 2;
-                int bp0 = ((blk_base + 0) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 0) * bl_s2) * 4) : 0;
-                int bp1 = ((blk_base + 1) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 1) * bl_s2) * 4) : 0;
-                int bp2 = ((blk_base + 2) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 2) * bl_s2) * 4) : 0;
-                int bp3 = ((blk_base + 3) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 3) * bl_s2) * 4) : 0;
-                int bp4 = ((blk_base + 4) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 4) * bl_s2) * 4) : 0;
-                int bp5 = ((blk_base + 5) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 5) * bl_s2) * 4) : 0;
-                int bp6 = ((blk_base + 6) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 6) * bl_s2) * 4) : 0;
-                int bp7 = ((blk_base + 7) * 4 < sel_len) ? (Loader::load_block(b, (long)(blk_base + 7) * bl_s2) * 4) : 0;
+                int bp0 = ((blk_base + 0) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 0) * bl_s2) * 4) : 0;
+                int bp1 = ((blk_base + 1) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 1) * bl_s2) * 4) : 0;
+                int bp2 = ((blk_base + 2) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 2) * bl_s2) * 4) : 0;
+                int bp3 = ((blk_base + 3) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 3) * bl_s2) * 4) : 0;
+                int bp4 = ((blk_base + 4) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 4) * bl_s2) * 4) : 0;
+                int bp5 = ((blk_base + 5) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 5) * bl_s2) * 4) : 0;
+                int bp6 = ((blk_base + 6) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 6) * bl_s2) * 4) : 0;
+                int bp7 = ((blk_base + 7) * 4 < sel_len) ? (Loader::load_block(b, bl_base + (long)(blk_base + 7) * bl_s2) * 4) : 0;
 
                 for (int bi = 0; bi < CH / 8; ++bi) {
                     const int jb = j_lo + bi * 8;
@@ -431,7 +583,7 @@ struct QsaDecodePartsCore {
                         int pos_raw = 0;
                         if (j < sel_len) {
                             const int blk_idx = j / ratio_v;
-                            pos_raw = Loader::load_block(b, (long)blk_idx * bl_s2) * ratio_v + (j - blk_idx * ratio_v);
+                            pos_raw = Loader::load_block(b, bl_base + (long)blk_idx * bl_s2) * ratio_v + (j - blk_idx * ratio_v);
                         } else {
                             pos_raw = tail_start + (j - sel_len);
                         }
@@ -484,7 +636,7 @@ struct QsaDecodePartsCore {
             }
         }
 
-        const long row_out = (long)head * (long)NS + (long)split;
+        const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
 #else
         (void)b;
@@ -515,9 +667,11 @@ struct QsaDecodeMergeCore {
         constexpr int SLOTS = (NS + 31) / 32;
 
         const int head = (int)QS_BLOCK_IDX_X();
+        const int row = Loader::row_idx_y(QS_BLOCK_IDX_Y());
         const int d = (int)(QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         const ushort lane = (ushort)QS_HW_LANE_ID();
-        if (head >= (int)p.qs__op_hq) return;
+        if (head >= (int)p.qs__op_hq || Loader::row_oob(p, row)) return;
+        const int slot = Loader::slot_idx(p, head, row);
 
         threadgroup float* wts = reinterpret_cast<threadgroup float*>(smem);
         threadgroup float* zsum = wts + NS;
@@ -530,7 +684,7 @@ struct QsaDecodeMergeCore {
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = (int)lane + s_i * 32;
-                const long r_i = (long)head * (long)NS + (long)j;
+                const long r_i = (long)slot * (long)NS + (long)j;
                 const float mv = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
                 const float lv = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
                 ms[s_i] = mv;
@@ -552,11 +706,12 @@ struct QsaDecodeMergeCore {
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        const device float* pa = Loader::pacc_col_ptr(b, head, d);
+        const device float* pa = Loader::pacc_col_ptr(b, slot, d);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 #pragma clang loop unroll(full)
         for (int j = 0; j < NS; ++j) {
             const float w = wts[j];
+            if (Loader::skip_zero_tail(j, w)) continue;
             const float pv = pa[(long)j * 256l];
             if ((j & 3) == 0) a0 = metal::fma(w, pv, a0);
             else if ((j & 3) == 1) a1 = metal::fma(w, pv, a1);
@@ -565,7 +720,7 @@ struct QsaDecodeMergeCore {
         }
         const float denom = zsum[0];
         const float out_val = (denom > 0.0f) ? (((a0 + a1) + (a2 + a3)) / denom) : 0.0f;
-        Store::store_elem(b, (long)head * 256l + (long)d, out_val);
+        Store::store_elem(b, Loader::out_elem_idx(p, head, row, d), out_val);
 #else
         (void)b;
         (void)p;

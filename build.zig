@@ -1443,6 +1443,40 @@ pub fn build(b: *std.Build) void {
     run_qsa_1m_test.has_side_effects = true;
     gpu_qsa_1m_test_step.dependOn(&run_qsa_1m_test.step);
 
+    // Batched linear-verify sparse QSA decode (M=1..8) 0-ULP parity & paired A/B/B/A speed gate
+    const qsa_decode_batched_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_decode_batched_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_decode_batched_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-decode-batched-parity",
+        .root_module = qsa_decode_batched_mod,
+        .filters = &.{"gpu-qsa-decode-batched-parity:"},
+    });
+    const qsa_decode_batched_speed_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-decode-batched-speed",
+        .root_module = qsa_decode_batched_mod,
+        .filters = &.{"gpu-qsa-decode-batched-speed:"},
+    });
+    const gpu_qsa_decode_batched_compile_step = b.step("gpu-qsa-decode-batched-compile", "Compile batched QSA decode parity and speed gates without touching GPU");
+    gpu_qsa_decode_batched_compile_step.dependOn(&b.addInstallArtifact(qsa_decode_batched_parity_test, .{}).step);
+    gpu_qsa_decode_batched_compile_step.dependOn(&b.addInstallArtifact(qsa_decode_batched_speed_test, .{}).step);
+
+    const gpu_qsa_decode_batched_parity_step = b.step("gpu-qsa-decode-batched-parity", "Run batched linear-verify sparse QSA decode 0-ULP parity vs M=1");
+    const run_qsa_decode_batched_parity = b.addRunArtifact(qsa_decode_batched_parity_test);
+    run_qsa_decode_batched_parity.has_side_effects = true;
+    gpu_qsa_decode_batched_parity_step.dependOn(&run_qsa_decode_batched_parity.step);
+
+    const gpu_qsa_decode_batched_speed_step = b.step("gpu-qsa-decode-batched-speed", "Run batched linear-verify sparse QSA decode paired A/B/B/A M=1..8 micro-timing");
+    const run_qsa_decode_batched_speed = b.addRunArtifact(qsa_decode_batched_speed_test);
+    run_qsa_decode_batched_speed.has_side_effects = true;
+    gpu_qsa_decode_batched_speed_step.dependOn(&run_qsa_decode_batched_speed.step);
+
     // oQ4e Decode GDN + Full Attention + LM Head KGDAG Reference Parity & Speed Gate
     const oq4e_gdn_attn_lm_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_gate.zig"),
