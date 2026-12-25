@@ -1500,11 +1500,7 @@ pub const graph_gdn_oq4e_decode_step_s1_f32 = makeOq4eStepGraph("gdn_oq4e_decode
 pub const graph_gdn_oq4e_decode_step_s4_f32 = makeOq4eStepGraph("gdn_oq4e_decode_step_s4_f32", &node_gdn_oq4e_step_s4_loader, OQ4E_STEP_S4_SMEM_BYTES);
 pub const graph_gdn_oq4e_decode_step_s16_f32 = makeOq4eStepGraph("gdn_oq4e_decode_step_s16_f32", &node_gdn_oq4e_step_s16_loader, OQ4E_STEP_S16_SMEM_BYTES);
 
-pub const Oq4eDecodeStepParams = extern struct {
-    s_steps: u32,
-    q_scale: f32,
-    eps: f32,
-};
+pub const Oq4eDecodeStepParams = params.HostParamsType(graph_gdn_oq4e_decode_step_s1_f32.single);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
@@ -1544,47 +1540,19 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
 };
 
-pub const RotAndAbParams = extern struct {
-    m_rows: u32,
-};
+pub const RotAndAbParams = params.HostParamsType(graph_gdn_rot_and_ab_2048_32_bf16.single);
 
-pub const NormGateQuantParams = extern struct {
-    m_rows: u32,
-};
+pub const NormGateQuantParams = params.HostParamsType(graph_gdn_norm_gate_quant_prefill_rps1_bf16.single);
 
-pub const WyPrepParams = extern struct {
-    seq_len: u32,
-};
+pub const WyPrepParams = params.HostParamsType(graph_gdn_wy_prep_v6_bf16.single);
 
-pub const WyStateOutParams = extern struct {
-    n_chunks: u32,
-    seq_len: u32,
-};
+pub const WyStateOutParams = params.HostParamsType(graph_gdn_wy_state_out_v6_dv8_bf16_aligned.single);
 
-pub const NormGateRotParams = extern struct {
-    hv: u32,
-    z_off: u32,
-    z_stride: u32,
-    eps_bits: u32,
-};
+pub const NormGateRotParams = params.HostParamsType(graph_gdn_norm_gate_rot_bf16.single);
 
-pub const Decode1DispParams = extern struct {
-    qs_stride: u32,
-    ab_stride: u32,
-    a_off: u32,
-    b_off: u32,
-    z_off: u32,
-    z_stride: u32,
-    eps_bits: u32,
-};
+pub const Decode1DispParams = params.HostParamsType(graph_gdn_decode_1disp_strided_tl1_bf16.single);
 
-pub const Verify1DispParams = extern struct {
-    qs_stride: u32,
-    k_dim: u32,
-    z_off: u32,
-    z_stride: u32,
-    eps_bits: u32,
-};
+pub const Verify1DispParams = params.HostParamsType(graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single);
 
 comptime {
     for (GRAPHS) |entry| {

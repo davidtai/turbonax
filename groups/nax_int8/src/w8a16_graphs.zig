@@ -12,6 +12,7 @@ const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
+const params = fusion.params;
 
 pub const W8A16_B256_FG: u32 = 256;
 pub const W8A16_B256_MAX_M: u32 = 32;
@@ -20,19 +21,9 @@ pub const W8A16_HW_MIN_K: u32 = 64;
 pub const W8A16_HW_MAX_M: u32 = 16;
 pub const W8A16_MAX_K: u32 = 65536;
 
-pub const W8A16Params = extern struct {
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-};
+pub const W8A16Params = params.HostParamsType(graph_w8a16_b256_bm16_bn64_ks2_bf16.single);
 
-pub const W8A16Multi3Params = extern struct {
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-    n_split0: u32,
-    n_split1: u32,
-};
+pub const W8A16Multi3Params = params.HostParamsType(graph_w8a16_b256_m3_bm16_bn64_ks2_bf16.single);
 
 pub const GraphEntry = struct {
     graph: tree.Graph,

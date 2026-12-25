@@ -203,16 +203,10 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     }.run;
 }
 
-// ── Host parameter struct (ABI-verified at comptime in embed_gather.zig / affine_dequant.zig) ──
-pub const EmbedGatherParams = extern struct {
-    m_dim: u32,
-    vocab_dim: u32,
-    k_dim: u32,
-};
+// ── Host parameter structs (single-source ABI-derived from KGDAG graphs) ──
+pub const EmbedGatherParams = params.HostParamsType(graph_embed_q8_g64_bf16.single);
 
-pub const AffineDequantParams = extern struct {
-    total_packs16: u32,
-};
+pub const AffineDequantParams = params.HostParamsType(graph_dequant_q8_g64_bf16.single);
 
 const TILE_ROW = [_]c.TileShape{
     .{ .m = 1, .n = 32, .k = 32 },

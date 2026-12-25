@@ -2237,191 +2237,26 @@ pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ blk: {
     break :blk out;
 };
 
-// ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
+// ── Single-source ABI-derived host Params types ─────────────────────────────
 
-pub const PrepIdxQParams = extern struct {
-    n_q: u32,
-    rope_dims: u32,
-    rope_theta: f32,
-    eps: f32,
-    use_offset: u32,
-    offset: i32,
-    qk_s1: u32,
-    qk_s2: u32,
-    pos_s0: u32,
-};
-
-pub const KvStatsPartParams = extern struct {
-    hkv: u32,
-    k_len: u32,
-    n_splits: u32,
-    k_s1: u32,
-    k_s2: u32,
-    k_s3: u32,
-    v_s1: u32,
-    v_s2: u32,
-    v_s3: u32,
-};
-
-pub const KvStatsMergeParams = extern struct {
-    hkv: u32,
-    k_len: u32,
-    n_splits: u32,
-};
-
-pub const KvPrep256Params = extern struct {
-    hkv: u32,
-    kv_len: u32,
-    k_s1: u32,
-    k_s2: u32,
-    k_s3: u32,
-    v_s1: u32,
-    v_s2: u32,
-    v_s3: u32,
-    mu_s1: u32,
-    mu_s2: u32,
-    vm_s1: u32,
-    vm_s2: u32,
-};
-
-pub const ScoreI8Params = extern struct {
-    q_tot_rows: u32,
-    q_row_off: u32,
-    nb: u32,
-    rows: u32,
-    nsh: u32,
-    causal_off: i32,
-    causal_ratio: i32,
-};
-
-pub const SelectPackedParams = extern struct {
-    seq_len: u32,
-    nb: u32,
-    q_offset: i32,
-    ratio: u32,
-};
-
-pub const PrefillNaxI8PairedParams = extern struct {
-    q_len: u32,
-    offset: i32,
-    k_len: u32,
-    kb: u32,
-    scale: f32,
-    h_blk_stride: u32,
-    bl_s1: u32,
-    bl_s2: u32,
-    vm_s1: u32,
-    vm_s2: u32,
-};
-
-pub const DecodePartsParams = extern struct {
-    ratio: u32,
-    k_len: u32,
-    kb: u32,
-    scale: f32,
-    ns: u32,
-    bl_s2: u32,
-    q_s1: u32,
-    q_s3: u32,
-    k_s1: u32,
-    k_s2: u32,
-    k_s3: u32,
-    v_s1: u32,
-    v_s2: u32,
-    v_s3: u32,
-};
-
-pub const DecodeMergeParams = extern struct {
-    hq: u32,
-};
-
-pub const AttnGateMulQuantPrefillParams = extern struct {
-    m_rows: u32,
-    q_stride: u32,
-};
-
-pub const AttnPrefillQkvPrepQuantParams = extern struct {
-    seq_len: u32,
-    offset: i32,
-    rope_dims: u32,
-    rope_theta: f32,
-    eps: f32,
-    hq: u32,
-    hk: u32,
-    q_s1: u32,
-    q_s2: u32,
-    k_s1: u32,
-    k_s2: u32,
-    k_col_off: u32,
-    v_s1: u32,
-    v_s2: u32,
-    v_col_off: u32,
-    kv_cap: u32,
-    kv_write_off: u32,
-};
-
-pub const QkNormRope256Params = extern struct {
-    seq_len: u32,
-    eps_bits: u32,
-};
-
-pub const AttnGateMulRotParams = extern struct {
-    m_rows: u32,
-    q_stride: u32,
-};
-
-pub const AttnPrepJoinedParams = extern struct {
-    seq_len: u32,
-    eps_bits: u32,
-};
-
-pub const ScoreDecodeParams = extern struct {
-    n_q: u32,
-    nb_hist: u32,
-};
-
-pub const ScoreDecodeExtraParams = extern struct {
-    n_q: u32,
-    nb_hist: u32,
-    n_extra: u32,
-    ratio: u32,
-    n_htail: u32,
-    rope_dims: u32,
-    abs_blk0: i32,
-    rope_theta_bits: u32,
-    eps_bits: u32,
-};
-
-pub const SmallSMergeParams = extern struct {
-    q_len: u32,
-    n_splits: u32,
-};
-
-pub const TreeDecSoloMultiqParams = extern struct {
-    ratio: u32,
-    scale_bits: u32,
-    m_chunk: u32,
-    bl_s2: u32,
-    chunk_row0: u32,
-    row_off: u32,
-    q_len: u32,
-    p0: u32,
-    nb_blk_limit: u32,
-    nk_len: u32,
-    tree_mode: u32,
-    kb: u32,
-    q_st1: u32,
-    q_st2: u32,
-    nk_st1: u32,
-    nk_st2: u32,
-    nv_st1: u32,
-    nv_st2: u32,
-    hk_st1: u32,
-    hk_st2: u32,
-    hv_st1: u32,
-    hv_st2: u32,
-    n_splits: u32,
-};
+pub const PrepIdxQParams = params.HostParamsType(graph_qsa_prep_idx_q_bf16.single);
+pub const KvStatsPartParams = params.HostParamsType(graph_qsa_kvstats_part_bf16.single);
+pub const KvStatsMergeParams = params.HostParamsType(graph_qsa_kvstats_merge_f32.single);
+pub const KvPrep256Params = params.HostParamsType(graph_qsa_kvprep_256_blk_bf16.single);
+pub const ScoreI8Params = params.HostParamsType(graph_qsa_score_i8_nax_nsg4_f16.single);
+pub const SelectPackedParams = params.HostParamsType(graph_qsa_select_packed_f16_t512_k512_d8.single);
+pub const PrefillNaxI8PairedParams = params.HostParamsType(graph_qsa_prefill_nax_i8_paired_m11_bf16.single);
+pub const DecodePartsParams = params.HostParamsType(graph_qsa_decode_parts_gqa8_ch32_bf16.single);
+pub const DecodeMergeParams = params.HostParamsType(graph_qsa_decode_merge_ns65_bf16.single);
+pub const AttnGateMulQuantPrefillParams = params.HostParamsType(graph_qsa_attn_gate_mul_quant_prefill_bf16.single);
+pub const AttnPrefillQkvPrepQuantParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_quant_bf16.single);
+pub const QkNormRope256Params = params.HostParamsType(graph_qsa_qk_norm_rope_256_bf16.single);
+pub const AttnGateMulRotParams = params.HostParamsType(graph_qsa_attn_gate_mul_rot_bf16.single);
+pub const AttnPrepJoinedParams = params.HostParamsType(graph_qsa_attn_prep_joined_kraw_bf16.single);
+pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.single);
+pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
+pub const SmallSMergeParams = params.HostParamsType(graph_qsa_small_s_merge_bf16.single);
+pub const TreeDecSoloMultiqParams = params.HostParamsType(graph_qsa_tree_dec_solo_multiq_w2_bf16.single);
 
 comptime {
     const checks = [_]struct { g: tree.Graph, sz: usize }{

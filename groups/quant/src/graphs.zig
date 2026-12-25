@@ -145,9 +145,7 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     }.run;
 }
 
-pub const QuantParams = extern struct {
-    m_rows: u32,
-};
+pub const QuantParams = params.HostParamsType(graph_quant_hint8_rot_bf16.single);
 
 const TILES_QUANT = [_]c.TileShape{.{ .m = 1, .n = FWHT_BLOCK, .k = FWHT_BLOCK }};
 

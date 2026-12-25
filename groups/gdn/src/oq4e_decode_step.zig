@@ -14,11 +14,7 @@ pub const DispatchError = common.DispatchError;
 pub const DispatchResult = common.DispatchResult;
 pub const Route = enum(u8) { metal };
 
-pub const Oq4eDecodeStepParams = extern struct {
-    s_steps: u32,
-    q_scale: f32,
-    eps: f32,
-};
+pub const Oq4eDecodeStepParams = graphs.Oq4eDecodeStepParams;
 
 pub const Oq4eDecodeStepSpec = struct {
     qkv: qs.Tensor, // [S, 8192] bf16

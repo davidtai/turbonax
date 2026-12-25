@@ -169,23 +169,11 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     }.run;
 }
 
-pub const DenseFoldParams = extern struct {
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-};
+pub const DenseFoldParams = params.HostParamsType(graph_dense_i8_fold_128x64_sg8_s3_k512_bf16.single);
 
-pub const DenseNarrowParams = extern struct {
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-};
+pub const DenseNarrowParams = params.HostParamsType(graph_dense_i8_narrow_16x64_sg4_bf16.single);
 
-pub const DenseSplitKReduceParams = extern struct {
-    m_rows: u32,
-    n_cols: u32,
-    n_splits: u32,
-};
+pub const DenseSplitKReduceParams = params.HostParamsType(graph_dense_splitk_reduce_f32_bf16.single);
 
 const TILES_DENSE = [_]c.TileShape{.{ .m = 1, .n = FB_BLOCK, .k = FB_BLOCK }};
 

@@ -4846,33 +4846,13 @@ pub const Q2_RERANK_LSE_SMEM_BYTES: u32 = 2512;
 pub const Q2_RERANK_NOLSE_K16_SMEM_BYTES: u32 = 1152;
 pub const Q2_TOP_K_P1: u32 = 4;
 
-pub const Hint8ToQ2Params = extern struct {
-    n_rows: u32,
-    k_dim: u32,
-};
+pub const Hint8ToQ2Params = params.HostParamsType(graph_nax_int8_hint8_to_q2_g64.single);
 
-pub const Q2NaxSmallMParams = extern struct {
-    m_rows: u32,
-    k_dim: u32,
-    vocab: u32,
-    num_tgs: u32,
-    has_mask: u32,
-};
+pub const Q2NaxSmallMParams = params.HostParamsType(graph_nax_int8_q2_g64_nax_smallm_lse0_f16.single);
 
-pub const Q2GemvTop32Params = extern struct {
-    k_dim: u32,
-    vocab: u32,
-    num_tgs: u32,
-    has_mask: u32,
-};
+pub const Q2GemvTop32Params = params.HostParamsType(graph_nax_int8_q2_g64_gemv_top32_bm1_lse0_f16.single);
 
-pub const Q2RerankBlkParams = extern struct {
-    vocab: u32,
-    num_tgs: u32,
-    n_tot: u32,
-    k_dim: u32,
-    topk: u32,
-};
+pub const Q2RerankBlkParams = params.HostParamsType(graph_nax_int8_q2_top32_rerank_blk_lse_f16.single);
 
 fn q2RoBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
     return .{
@@ -5238,32 +5218,17 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
 
 pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = GRAPHS[0].graph;
 
-pub const GemvParams = extern struct {
-    m_dim: u32,
-    n_dim: u32,
-    k_dim: u32,
-};
+pub const GemvParams = params.HostParamsType(graph_nax_int8_gemv_i8_b256f_m1_bf16.single);
 
-pub const SwigluRotParams = extern struct {
-    m_rows: u32,
-};
+pub const SwigluRotParams = params.HostParamsType(graph_nax_int8_moe_swiglu_rot_512_bf16.single);
 
-pub const SumTopkParams = extern struct {
-    m_tokens: u32,
-};
+pub const SumTopkParams = params.HostParamsType(graph_nax_int8_moe_sum_topk_shared_v4_bf16.single);
 
-pub const MoeGroupSmallMParams = extern struct {
-    total_pairs: u32,
-};
+pub const MoeGroupSmallMParams = params.HostParamsType(graph_nax_int8_moe_group_small_m_desc_e256.single);
 
-pub const MoeRotRouterGateParams = extern struct {
-    m_rows: u32,
-};
+pub const MoeRotRouterGateParams = params.HostParamsType(graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16.single);
 
-pub const MoeCoopStage1SplitWParams = extern struct {
-    m_rows: u32,
-    e_half: u32,
-};
+pub const MoeCoopStage1SplitWParams = params.HostParamsType(graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16.single);
 
 comptime {
     @setEvalBranchQuota(200_000);

@@ -143,8 +143,6 @@ const QSRV_UNPACK_MSL: [:0]const u8 =
     \\}
 ;
 
-const QsrvUnpackParams = extern struct { total_rows: u32, k_dim: u32 };
-
 const CompiledV1Unpack = struct {
     gen: qs.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
@@ -240,7 +238,7 @@ fn encodeQsrvUnpack(
     total_rows: u32,
     k_dim: u32,
 ) !void {
-    const p: QsrvUnpackParams = .{ .total_rows = total_rows, .k_dim = k_dim };
+    const p: [2]u32 = .{ total_rows, k_dim };
     const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
     const chunks_per_tg: u64 = 256 * 32;
     const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
@@ -248,7 +246,7 @@ fn encodeQsrvUnpack(
     try enc.setTensorReadOnly(w_pack, 0);
     try enc.setTensorReadOnly(ms, 1);
     try enc.setTensor(q_out, 2);
-    try enc.setValue(QsrvUnpackParams, &p, 3);
+    try enc.setValue([2]u32, &p, 3);
     try enc.dispatchThreadgroups(.{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 

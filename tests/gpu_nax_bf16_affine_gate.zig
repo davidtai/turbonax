@@ -128,12 +128,15 @@ fn compileFreshRetryPipeline(
 
 // ── Stock MLX 0.33.0 Reference Arm (`qs.metal_units`, `.mlx_safe`) ──
 
-const StockSplitKAccumParams = extern struct {
-    k_partitions: i32,
-    partition_stride: i32,
-    ldd: i32,
-    m: i32,
-};
+const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+else
+    extern struct {
+        k_partitions: i32,
+        partition_stride: i32,
+        ldd: i32,
+        M: i32,
+    };
 
 const StockKernelSpec = struct {
     unit: qs.metal_units.UnitId,
@@ -229,7 +232,7 @@ fn encodeStockMatmulWithPso(
             .k_partitions = @intCast(spec.split_k),
             .partition_stride = @intCast(m * n),
             .ldd = @intCast(n),
-            .m = @intCast(m),
+            .M = @intCast(m),
         };
         enc.setPipeline(apso);
         try enc.setTensorReadOnly(dst, 0);
