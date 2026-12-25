@@ -2582,8 +2582,8 @@ fn runQsaKernelMutantTests(
             .{
                 .name = "decode_parts_blk_base_zero",
                 .site_class = .indexing,
-                .needle = "const int blk_base = j_lo >> 2;",
-                .replacement = "const int blk_base = 0;",
+                .needle = "if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec) {\n                const int blk_base = j_lo >> 2;",
+                .replacement = "if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec) {\n                const int blk_base = 0;",
             },
             &.{ .{ .name = "pacc", .v1 = pa_v1, .v2 = pa_v2 }, .{ .name = "pml", .v1 = pm_v1, .v2 = pm_v2 } },
             &.{.{ .output_idx = 0, .min_kills = 1 }},
@@ -2649,6 +2649,159 @@ fn runQsaKernelMutantTests(
         killed += 1;
     }
 
-    try std.testing.expectEqual(@as(usize, 9), killed);
-    std.debug.print("[QSA-KERNEL-MUTANTS] 9/9 QSA core-math GPU kernel-source mutants (dual-sentinel positive control + strict non-sentinel v1 kill + guards via gpu_gate_harness) PASS\n", .{});
+    // M10: QsaDecodePartsCore tree path (`qsa_decode_parts_tree_gqa8_ch32_bf16`) — core-math split-offset `blk_base = 0` via shared harness.
+    {
+        try arena.reset();
+        const row = try findRowByLine(262);
+        const p0: u32 = 2052; // hist_complete = 513, n_htail = 0
+        const m_rows: u32 = 3;
+        const max_k_len: u32 = p0 + 2; // max ancestor depth = 2 (rows 1 & 2)
+        const q_t = try arena.allocTensor(&.{ 1, 16, @intCast(m_rows), 256 }, .bfloat16);
+        const k_t = try arena.allocTensor(&.{ 1, 2, @intCast(p0), 256 }, .bfloat16);
+        const v_t = try arena.allocTensor(&.{ 1, 2, @intCast(p0), 256 }, .bfloat16);
+        const nk_t = try arena.allocTensor(&.{ 1, 2, @intCast(m_rows), 256 }, .bfloat16);
+        const nv_t = try arena.allocTensor(&.{ 1, 2, @intCast(m_rows), 256 }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(m_rows), 512 }, .int32);
+        const ancb = try arena.allocTensor(&.{@intCast(m_rows)}, .uint32);
+        fillBf16(q_t.hostSlice(u16).?, 11001);
+        fillBf16(k_t.hostSlice(u16).?, 11002);
+        fillBf16(v_t.hostSlice(u16).?, 11003);
+        fillBf16(nk_t.hostSlice(u16).?, 11004);
+        fillBf16(nv_t.hostSlice(u16).?, 11005);
+        fillSortedBlocksDense(blocks.hostSlice(i32).?, m_rows, 512, p0 / 4, @intCast(p0 - 1), 11006);
+        const ancs = [_]u32{ 0b001, 0b011, 0b101 }; // 0 -> 1, 0 -> 2
+        @memcpy(ancb.hostSlice(u32).?, &ancs);
+        const scale: f32 = 1.0 / 16.0;
+
+        // Materialized per-row v1 (`tnx_qsa_decode_parts`, NS=65) reference for every tree node.
+        const pa_v1 = try allocGuarded(arena, &.{ @intCast(m_rows), 16, 65, 256 }, .float32, 1);
+        const pm_v1 = try allocGuarded(arena, &.{ @intCast(m_rows), 16, 65, 2 }, .float32, 1);
+        const pa_v2 = try allocGuarded(arena, &.{ @intCast(m_rows), 16, 65, 256 }, .float32, 2);
+        const pm_v2 = try allocGuarded(arena, &.{ @intCast(m_rows), 16, 65, 2 }, .float32, 2);
+
+        const q_row = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const k_row = try arena.allocTensor(&.{ 1, 2, @intCast(max_k_len), 256 }, .bfloat16);
+        const v_row = try arena.allocTensor(&.{ 1, 2, @intCast(max_k_len), 256 }, .bfloat16);
+        const bl_row = try arena.allocTensor(&.{ 1, 1, 512 }, .int32);
+        const v1_params = try arena.allocTensor(&.{8}, .int32);
+        const pa_row = try arena.allocTensor(&.{ 16, 65, 256 }, .float32);
+        const pm_row = try arena.allocTensor(&.{ 16, 65, 2 }, .float32);
+
+        const ins_v1 = [_]qs.Tensor{ q_row, k_row, v_row, bl_row, v1_params };
+        const outs_v1 = [_]qs.Tensor{ pa_row, pm_row };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "GQA", .value = .{ .int = 8 } },
+            .{ .name = "CH", .value = .{ .int = 32 } },
+            .{ .name = "RATIO_DIV_CH", .value = .{ .int = 1 } },
+        };
+        var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "q", "k", "v", "blocks", "params" }, &.{ "pacc", "pml" }, &ins_v1, &outs_v1, &targs, false);
+        defer v1.deinit(allocator);
+
+        const q_src = q_t.hostSlice(u16).?;
+        const k_src = k_t.hostSlice(u16).?;
+        const v_src = v_t.hostSlice(u16).?;
+        const nk_src = nk_t.hostSlice(u16).?;
+        const nv_src = nv_t.hostSlice(u16).?;
+        const bl_src = blocks.hostSlice(i32).?;
+        const pa_dst = pa_v1.view.hostSlice(f32).?;
+        const pm_dst = pm_v1.view.hostSlice(f32).?;
+
+        for (0..m_rows) |r| {
+            for (0..16) |h| {
+                const s_off = (h * m_rows + r) * 256;
+                @memcpy(q_row.hostSlice(u16).?[h * 256 .. (h + 1) * 256], q_src[s_off .. s_off + 256]);
+            }
+            var depth: u32 = 0;
+            for (0..2) |hkv| {
+                const dst_base = hkv * max_k_len * 256;
+                const hist_base = hkv * p0 * 256;
+                @memcpy(k_row.hostSlice(u16).?[dst_base .. dst_base + p0 * 256], k_src[hist_base .. hist_base + p0 * 256]);
+                @memcpy(v_row.hostSlice(u16).?[dst_base .. dst_base + p0 * 256], v_src[hist_base .. hist_base + p0 * 256]);
+                var c_pos: u32 = 0;
+                for (0..m_rows) |bit| {
+                    if (((ancs[r] >> @intCast(bit)) & 1) != 0) {
+                        const c_src_off = (hkv * m_rows + bit) * 256;
+                        const c_dst_off = dst_base + (p0 + c_pos) * 256;
+                        @memcpy(k_row.hostSlice(u16).?[c_dst_off .. c_dst_off + 256], nk_src[c_src_off .. c_src_off + 256]);
+                        @memcpy(v_row.hostSlice(u16).?[c_dst_off .. c_dst_off + 256], nv_src[c_src_off .. c_src_off + 256]);
+                        c_pos += 1;
+                    }
+                }
+                depth = c_pos;
+            }
+            @memcpy(bl_row.hostSlice(i32).?, bl_src[r * 512 .. (r + 1) * 512]);
+            const k_len_r: u32 = p0 + depth;
+            const ps = v1_params.hostSlice(i32).?;
+            @memset(ps, 0);
+            ps[0] = @intCast(k_len_r - 1);
+            ps[1] = 4;
+            ps[2] = @intCast(k_len_r);
+            ps[3] = 512;
+            ps[4] = @bitCast(scale);
+            ps[5] = 65;
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 65 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            @memcpy(pa_dst[r * 16 * 65 * 256 .. (r + 1) * 16 * 65 * 256], pa_row.hostSlice(f32).?);
+            @memcpy(pm_dst[r * 16 * 65 * 2 .. (r + 1) * 16 * 65 * 2], pm_row.hostSlice(f32).?);
+        }
+
+        try runQsaHarnessMutant(
+            qsa.graphs.DecodePartsTreeParams,
+            allocator,
+            ctx,
+            "qsa_decode_parts_tree",
+            qsa.decode.DECODE_PARTS_TREE_BUNDLE,
+            .{
+                .name = "decode_parts_tree_blk_base_zero",
+                .site_class = .indexing,
+                .needle = "if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec && nk_vec && nv_vec) {\n                    const int blk_base = j_lo >> 2;",
+                .replacement = "if (RATIO_DIV_CH != 0 && ratio_v == 4 && k_vec && v_vec && nk_vec && nv_vec) {\n                    const int blk_base = 0;",
+            },
+            &.{ .{ .name = "pacc", .v1 = pa_v1, .v2 = pa_v2 }, .{ .name = "pml", .v1 = pm_v1, .v2 = pm_v2 } },
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ q_t, k_t, v_t, nk_t, nv_t, blocks, ancb },
+            &.{ pa_v2.view, pm_v2.view },
+            .{
+                .ratio = 4,
+                .p0 = p0,
+                .nk_len = m_rows,
+                .nb_blk_limit = p0 / 4,
+                .tree_mode = 1,
+                .kb = 512,
+                .scale = scale,
+                .ns = 65,
+                .m_rows = m_rows,
+                .hq = 16,
+                .bl_s1 = 512,
+                .bl_s2 = 1,
+                .q_s1 = m_rows * 256,
+                .q_s2 = 256,
+                .q_s3 = 1,
+                .k_s1 = p0 * 256,
+                .k_s2 = 256,
+                .k_s3 = 1,
+                .v_s1 = p0 * 256,
+                .v_s2 = 256,
+                .v_s3 = 1,
+                .nk_s1 = m_rows * 256,
+                .nk_s2 = 256,
+                .nk_s3 = 1,
+                .nv_s1 = m_rows * 256,
+                .nv_s2 = 256,
+                .nv_s3 = 1,
+            },
+            .{ 65, 2, m_rows },
+            .{ 256, 1, 1 },
+        );
+        killed += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 10), killed);
+    std.debug.print("[QSA-KERNEL-MUTANTS] 10/10 QSA core-math GPU kernel-source mutants (dual-sentinel positive control + strict non-sentinel v1 kill + guards via gpu_gate_harness) PASS\n", .{});
 }
