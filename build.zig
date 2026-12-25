@@ -92,6 +92,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
 };
@@ -1230,6 +1231,42 @@ pub fn build(b: *std.Build) void {
     const run_bf16_moe_det_gate = b.addRunArtifact(bf16_moe_det_gate_test);
     run_bf16_moe_det_gate.has_side_effects = true;
     gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
+
+    // MLX-Exact Two-Launch oQ4e MoE Decode (`M = 1..16`) GPU 0-ULP Parity, 6 Mutants & M5 Ultra Speed Gate
+    const oq4e_moe_decode_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_oq4e_moe_decode_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const oq4e_moe_decode_parity_test = b.addTest(.{
+        .name = "turbonax-oq4e-moe-decode-parity",
+        .root_module = oq4e_moe_decode_gate_mod,
+        .filters = &.{"oq4e moe decode parity:"},
+    });
+    const oq4e_moe_decode_speed_test = b.addTest(.{
+        .name = "turbonax-oq4e-moe-decode-speed",
+        .root_module = oq4e_moe_decode_gate_mod,
+        .filters = &.{"oq4e moe decode speed:"},
+    });
+    const install_oq4e_moe_decode_parity = b.addInstallArtifact(oq4e_moe_decode_parity_test, .{});
+    const gpu_oq4e_moe_decode_compile_step = b.step("gpu-oq4e-moe-decode-compile", "Compile MLX-exact two-launch oQ4e MoE decode GPU parity and speed binaries");
+    gpu_oq4e_moe_decode_compile_step.dependOn(&install_oq4e_moe_decode_parity.step);
+    gpu_oq4e_moe_decode_compile_step.dependOn(&oq4e_moe_decode_speed_test.step);
+
+    const gpu_oq4e_moe_decode_parity_step = b.step("gpu-oq4e-moe-decode-parity", "Run MLX-exact two-launch oQ4e MoE decode GPU 0-ULP parity, red-first, row invariance & 6 mutants");
+    const run_oq4e_moe_decode_parity = b.addRunArtifact(oq4e_moe_decode_parity_test);
+    run_oq4e_moe_decode_parity.has_side_effects = true;
+    gpu_oq4e_moe_decode_parity_step.dependOn(&run_oq4e_moe_decode_parity.step);
+
+    const gpu_oq4e_moe_decode_speed_step = b.step("gpu-oq4e-moe-decode-speed", "Run MLX-exact two-launch oQ4e MoE decode paired A/B/B/A M=1..16 speed sweep (boxtest M5 Ultra)");
+    const run_oq4e_moe_decode_speed = b.addRunArtifact(oq4e_moe_decode_speed_test);
+    run_oq4e_moe_decode_speed.has_side_effects = true;
+    gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
