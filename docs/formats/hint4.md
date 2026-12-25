@@ -171,3 +171,27 @@ YAQA (`--rounding yaqa --sketch <dir>`) rounds each expert against a Kronecker-f
 |---|---|
 | The quantizer's spec module gives HINT4XL a 128-value block when 256 does not divide K (`L4G16M8-H128-B128F`, `hint4l_block` in `tools/quantize/hint_spec.py`). The kernels on `main` take only 256-value blocks. | A kernel for the 128-value block, or a spec rule that refuses it. |
 | `main` has no kernel for 2-D (linear) HINT4 tensors. | Linear HINT4 kernels, or a statement that HINT4 is for expert banks only. |
+
+## Packed Streaming Format (HINT v2)
+
+All HINT4 formats share the unified **`hint-packed-streaming-v2`** container format defined normatively in
+[hint8.md, "HINT v2: Packed Streaming Format"](hint8.md#hint-v2-packed-streaming-format). Numerics, LUTs, codes,
+selectors, and scales are bit-identical to v1.
+
+For every routed MoE layer `L`, `model-layer-LL.safetensors` packs each expert's heavy HINT4 components contiguously
+inside `<prefix>.layers.{L}.mlp.switch_mlp[.g<G>].packed_experts` (`U8 [E, record_bytes]`, 16 KiB-aligned by default
+for single-read zero-copy `F_NOCACHE` and `O_DIRECT` + `io_uring`), while keeping the compact `F32` `.scales` tensors
+separate and 16 KiB-aligned after `packed_experts` so engines can keep all layers' scales resident in VRAM/Unified RAM:
+
+| Variant | Layout | Streamed inside `packed_experts` (64 B aligned per segment) | Separate resident `.scales` |
+|---|---|---|---|
+| HINT4M | `L4G32-H256-B256F` (`hint4l-g32`) | `codes` `U8 [N, K/2]`, `mscales` `U32 [N, K/256]` | `F32 [E, N, K/256]` |
+| HINT4L | `L4G16-H256-B256F` (`hint4l-g16`) | `codes` `U8 [N, K/2]`, `mscales` `U64 [N, K/256]` | `F32 [E, N, K/256]` |
+| HINT4-G8 | `L4G8-H256-B256F` (`hint4l-g8`) | `codes` `U8 [N, K/2]`, `mscales` `U64 [N, K/128]` | `F32 [E, N, K/256]` |
+| HINT4-G16B | `L4G16B-H256-B256F` (`hint4l-g16b`) | `codes` `U8 [N, K/2]`, `mscales` `U64 [N, K/256]`, `mbiases` `U32 [N, K/256]` | `F32 [E, N, K/256]` |
+| HINT4XL | `L4G16M8-H256-B256F` (`hint4l-g16-m8` / `hint4l-m8`) | `codes` `U8 [N, K/2]`, `mscales` `U8 [N, K/16]` | `F32 [E, N, K/256]` |
+
+Mixed packs (for example HINT8 trunk + HINT4L/HINT4XL experts, per-layer mixed HINT8/HINT4 formats, or rate-grouped
+layers) use the same shard layout and self-describing `__metadata__["packed_record_schema"]`. Convert any v1 pack with
+`tools/quantize/repack_hint_v2.py --in <v1> --out <v2> --verify`, or emit v2 directly with
+`tools/quantize/quantize_hint4l.py --format-version 2`.

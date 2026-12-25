@@ -1026,7 +1026,15 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
     if hessians is None and sketch_use is None and not no_hessians and not bool(a.dry_run):
         raise ValueError("no Hessian source. Refused: the standard recipe rounds by GPTQ on collect_h1.py's Hessians: "
                          "give --hessians <collect_h1.py --out>/h1, or --no-hessians to round RTN (experimental)")
-    return {
+    format_version = int(a.format_version)
+    if format_version not in (hint_spec.BLOCK_VERSION, hint_spec.BLOCK_VERSION_V2):
+        raise ValueError(f"--format-version {format_version!r}: must be 1 or 2")
+    record_align = int(a.record_align)
+    try:
+        hint_spec.validate_record_align(record_align)
+    except hint_spec.SpecError as exc:
+        raise ValueError(f"--record-align: {exc}") from exc
+    out = {
         "src": a.src,
         "dst": a.dst,
         "dry_run": bool(a.dry_run),
@@ -1064,6 +1072,11 @@ def convert_settings(args: argparse.Namespace, in_memory_sketch: bool = False) -
         "expert_h_shrink": bool(a.expert_h_shrink),
         "rtn_without_hessian": a.rtn_without_hessian,
     }
+    if format_version != hint_spec.BLOCK_VERSION:
+        out["format_version"] = format_version
+        out["record_align"] = record_align
+        out["trunk_per_layer"] = bool(a.trunk_per_layer)
+    return out
 
 
 def hint4l_group_lut(fmt: str, lut_npy: Optional[Path]) -> Tuple[int, np.ndarray, str]:
@@ -1301,99 +1314,139 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
     if dst is None:
         raise ValueError("--dst is required unless --dry-run or --oracle is set")
     admit(convert_peak_bytes(src_root, shards, by_file, st), f"convert {src}")
-    dst.mkdir(parents=True, exist_ok=True)
+    format_version = int(st.get("format_version", hint_spec.BLOCK_VERSION))
+    record_align = int(st.get("record_align", hint_spec.PAGE_BYTES))
+    trunk_per_layer = bool(st.get("trunk_per_layer", False))
+    work_dst = dst.parent / f".{dst.name}.v1_stage_{os.getpid()}" if format_version == hint_spec.BLOCK_VERSION_V2 else dst
+    if format_version == hint_spec.BLOCK_VERSION_V2 and work_dst.exists():
+        shutil.rmtree(work_dst)
+    work_dst.mkdir(parents=True, exist_ok=True)
 
-    new_wm: Dict[str, str] = {}
-    report_tensors: List[Dict[str, Any]] = []
-    counts = {"expert_hint4l": 0, "trunk_hint8": 0, "trunk_hint4l": 0, "skipped": 0}
-    total_src_bytes = 0
-    total_dst_bytes = 0
+    try:
+        new_wm: Dict[str, str] = {}
+        report_tensors: List[Dict[str, Any]] = []
+        counts = {"expert_hint4l": 0, "trunk_hint8": 0, "trunk_hint4l": 0, "skipped": 0}
+        total_src_bytes = 0
+        total_dst_bytes = 0
 
-    tasks = [
-        (
-            s_idx,
-            len(shards),
-            fname,
-            src_root / fname,
-            dst / (fname if not src.is_file() else "model.safetensors"),
-            sorted(by_file[fname]),
-            expert_format,
-            trunk_format,
-            include_vision,
-            include_pats,
-            exclude_pats,
-            passes,
-            alphas,
-            bf16_scales,
-            hessians,
-            chunk_rows,
-            verify,
-            gptq_damp,
-            actorder,
-            mixed_hint8_layers,
-            cd_iters,
-            emit_as_hint8,
-            lut_npy,
-            rounding,
-            sketch_path,
-            yaqa_row_block,
-            yaqa_damp_out,
-            sketch_use,
-            sketch_damp_out,
-            sketch_truncated_ok,
-            sketch_store,
-            shared_bank_hessian,
-            min_expert_tokens,
-            expert_h_shrink,
-            hint8_rounding,
-            rtn_without_hessian,
-        )
-        for s_idx, fname in enumerate(shards, 1)
-    ]
-
-    shard_results: List[Tuple[int, str, int, int, Dict[str, str], Dict[str, int], List[Dict[str, Any]], str]] = []
-    for t in tasks:
-        res = _convert_one_shard(*t)
-        shard_results.append(res)
-        print(res[7], flush=True)
-
-    for _s_idx, _fname, s_bytes, d_bytes, shard_wm, shard_counts, shard_rep, _msg in shard_results:
-        total_src_bytes += s_bytes
-        total_dst_bytes += d_bytes
-        new_wm.update(shard_wm)
-        for ck, cv in shard_counts.items():
-            counts[ck] += cv
-        report_tensors.extend(shard_rep)
-
-
-    if is_sharded:
-        (dst / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {
-                    "metadata": {
-                        "format": "hint8" if emit_as_hint8 else "hint4l",
-                        "trunk_format": trunk_format,
-                        "expert_format": expert_format,
-                        "emit_as_hint8": emit_as_hint8,
-                    },
-                    "weight_map": new_wm,
-                },
-                indent=2,
+        tasks = [
+            (
+                s_idx,
+                len(shards),
+                fname,
+                src_root / fname,
+                work_dst / (fname if not src.is_file() else "model.safetensors"),
+                sorted(by_file[fname]),
+                expert_format,
+                trunk_format,
+                include_vision,
+                include_pats,
+                exclude_pats,
+                passes,
+                alphas,
+                bf16_scales,
+                hessians,
+                chunk_rows,
+                verify,
+                gptq_damp,
+                actorder,
+                mixed_hint8_layers,
+                cd_iters,
+                emit_as_hint8,
+                lut_npy,
+                rounding,
+                sketch_path,
+                yaqa_row_block,
+                yaqa_damp_out,
+                sketch_use,
+                sketch_damp_out,
+                sketch_truncated_ok,
+                sketch_store,
+                shared_bank_hessian,
+                min_expert_tokens,
+                expert_h_shrink,
+                hint8_rounding,
+                rtn_without_hessian,
             )
-            + "\n"
-        )
+            for s_idx, fname in enumerate(shards, 1)
+        ]
 
-    cfg_path = src_root / "config.json"
-    if cfg_path.exists():
-        cfg = json.loads(cfg_path.read_text())
-        cfg["hint4l_quant"] = {
+        shard_results: List[Tuple[int, str, int, int, Dict[str, str], Dict[str, int], List[Dict[str, Any]], str]] = []
+        for t in tasks:
+            res = _convert_one_shard(*t)
+            shard_results.append(res)
+            print(res[7], flush=True)
+
+        for _s_idx, _fname, s_bytes, d_bytes, shard_wm, shard_counts, shard_rep, _msg in shard_results:
+            total_src_bytes += s_bytes
+            total_dst_bytes += d_bytes
+            new_wm.update(shard_wm)
+            for ck, cv in shard_counts.items():
+                counts[ck] += cv
+            report_tensors.extend(shard_rep)
+
+        if is_sharded:
+            (work_dst / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {
+                            "format": "hint8" if emit_as_hint8 else "hint4l",
+                            "trunk_format": trunk_format,
+                            "expert_format": expert_format,
+                            "emit_as_hint8": emit_as_hint8,
+                        },
+                        "weight_map": new_wm,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+        cfg_path = src_root / "config.json"
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text())
+            cfg["hint4l_quant"] = {
+                "trunk_format": trunk_format,
+                "expert_format": expert_format,
+                "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
+                "expert_layout": FORMAT_LAYOUTS.get(expert_format),
+                "emit_as_hint8": emit_as_hint8,
+                "hadamard": 256,
+                "block_size": 256,
+                "passes": passes,
+                "alphas": list(alphas),
+                "post_sweep": st["post_sweep"],
+                "bf16_scales": bf16_scales,
+                "gpu": True,
+                "hint8_scale": HINT8_SCALE_RULE,
+                "tool_commit": _tool_commit(),
+                "counts": counts,
+                "rounding": st["rounding_record"],
+                "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
+            }
+            if st["pack_name"]:
+                cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
+            if yaqa_info is not None:
+                cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
+            (work_dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+        for name in AUX_COPY_ITEMS:
+            sp = src_root / name
+            dp = work_dst / name
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                shutil.copy2(sp, dp, follow_symlinks=False)
+            elif sp.is_dir():
+                if dp.exists():
+                    shutil.rmtree(dp)
+                shutil.copytree(sp, dp)
+            elif sp.exists():
+                shutil.copy2(sp, dp)
+
+        report = {
             "trunk_format": trunk_format,
             "expert_format": expert_format,
-            "trunk_layout": FORMAT_LAYOUTS.get(trunk_format),
-            "expert_layout": FORMAT_LAYOUTS.get(expert_format),
-            "emit_as_hint8": emit_as_hint8,
-            "hadamard": 256,
-            "block_size": 256,
             "passes": passes,
             "alphas": list(alphas),
             "post_sweep": st["post_sweep"],
@@ -1404,50 +1457,37 @@ def convert(args: argparse.Namespace, sketch_store: Optional[SketchStore] = None
             "counts": counts,
             "rounding": st["rounding_record"],
             "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
+            "sketch_rounding": yaqa_info,
+            "hessian_policy": hessian_policy_summary(
+                report_tensors, hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink, rtn_without_hessian),
+            "src_bytes": total_src_bytes,
+            "dst_bytes": total_dst_bytes,
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "tensors": report_tensors,
         }
-        if st["pack_name"]:
-            cfg["hint4l_quant"]["pack_name"] = st["pack_name"]
-        if yaqa_info is not None:
-            cfg["hint4l_quant"]["sketch_rounding"] = yaqa_info
-        (dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+        if format_version == hint_spec.BLOCK_VERSION_V2:
+            report["format_version"] = format_version
+            report["record_align"] = record_align
+        (work_dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
 
-    for name in AUX_COPY_ITEMS:
-        sp = src_root / name
-        dp = dst / name
-        if sp.is_symlink():
-            if dp.exists() or dp.is_symlink():
-                dp.unlink()
-            shutil.copy2(sp, dp, follow_symlinks=False)
-        elif sp.is_dir():
-            if dp.exists():
-                shutil.rmtree(dp)
-            shutil.copytree(sp, dp)
-        elif sp.exists():
-            shutil.copy2(sp, dp)
+        if format_version == hint_spec.BLOCK_VERSION_V2:
+            import repack_hint_v2
 
-    report = {
-        "trunk_format": trunk_format,
-        "expert_format": expert_format,
-        "passes": passes,
-        "alphas": list(alphas),
-        "post_sweep": st["post_sweep"],
-        "bf16_scales": bf16_scales,
-        "gpu": True,
-        "hint8_scale": HINT8_SCALE_RULE,
-        "tool_commit": _tool_commit(),
-        "counts": counts,
-        "rounding": st["rounding_record"],
-        "hint8_rounding": hint8_rounding_summary(report_tensors, hessians, hint8_rounding),
-        "sketch_rounding": yaqa_info,
-        "hessian_policy": hessian_policy_summary(
-            report_tensors, hessians, shared_bank_hessian, min_expert_tokens, expert_h_shrink, rtn_without_hessian),
-        "src_bytes": total_src_bytes,
-        "dst_bytes": total_dst_bytes,
-        "elapsed_sec": round(time.perf_counter() - t0, 3),
-        "tensors": report_tensors,
-    }
-    (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    return report
+            v2_summary = repack_hint_v2.repack_v1_to_v2(
+                work_dst,
+                dst,
+                record_align=record_align,
+                trunk_per_layer=trunk_per_layer,
+                verify=verify,
+                verbose=True,
+            )
+            report["streaming_v2"] = v2_summary
+            (dst / "hint4l_report.json").write_text(json.dumps(report, indent=2) + "\n")
+
+        return report
+    finally:
+        if format_version == hint_spec.BLOCK_VERSION_V2 and work_dst.exists():
+            shutil.rmtree(work_dst, ignore_errors=True)
 
 
 def _f32_to_bf16_bytes(arr_f32: np.ndarray) -> bytes:
@@ -2011,6 +2051,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sketch-truncated-ok", action="store_true",
                     help="accept a TRUNCATED sketch store (yaqa_sketch.py run's crash fallback: down H_O at rank 256): "
                          "only to restart a quantize; the pack's marker records it")
+    ap.add_argument("--format-version", type=int, choices=(1, 2), default=1,
+                    help="HINT pack container schema version: 1 (default, legacy v1 layout) or 2 "
+                         "(hint-packed-streaming-v2: 16 KiB-aligned per-layer packed streaming shards)")
+    ap.add_argument("--record-align", type=int, default=hint_spec.PAGE_BYTES,
+                    help="With --format-version 2: per-expert record alignment in bytes (default: 16384; "
+                         "minimum 4096, multiple of 4096)")
+    ap.add_argument("--trunk-per-layer", action="store_true",
+                    help="With --format-version 2: split resident trunk tensors into model-trunk-LL.safetensors")
     ap.add_argument("--oracle", action="store_true", help="Run self-contained end-to-end safetensors + GPTQ oracle")
     return ap
 

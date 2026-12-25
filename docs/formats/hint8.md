@@ -190,3 +190,143 @@ converted tensors replace, and copies every other tensor byte for byte, with the
 maps every tensor to its shard. The writer writes `config.json` last, so a pack is whole only when that file exists.
 `pack/retrofit.zig` holds `I8-H256-RF` and `I8-H64-RF` test vectors with their codes, scales and digest, and
 `zig build test` checks them against the retrofit reference ("Retrofit sources").
+
+<a id="hint-v2-packed-streaming-format"></a>
+## HINT v2: Packed Streaming Format (`hint-packed-streaming-v2`)
+
+HINT v2 extends the HINT container format so large MoE checkpoints across the **entire HINT family** — `HINT8`,
+`HINT8-RF`, `HINT4M` (`L4G32`), `HINT4L` (`L4G16`, `L4G8`, `L4G16B`), `HINT4XL` (`L4G16-M8`), and mixed-format packs —
+stream natively from SSD with **100% zero-copy `F_NOCACHE` (macOS 16 KiB pages) and `O_DIRECT` + `io_uring` (Linux
+4 KiB blocks)**, with zero load-time repacking and zero sidecar files.
+
+### Numerics
+
+All quantization math (`I8-H<h>-B<b>F`, `I8-H<h>-RF`, `L4G32-H256-B256F`, `L4G16-H256-B256F`, `L4G8-H256-B256F`,
+`L4G16B-H256-B256F`, `L4G16M8-H<b>-B<b>F`, `splitmix64-fwht`, and the `F` quantizer `s = max(a / 127, 1e-20)`) is
+unchanged from v1. Unpacking any expert `e` from a v2 pack recovers the exact v1 `codes`, `mscales`, `mbiases`, and
+`scales` **bit for bit**.
+
+### Per-layer shard separation and the experts-only repack rule
+
+A v2 pack separates resident tensors from streamed routed experts at the shard boundary while enforcing the
+**experts-only repack rule**:
+
+- **Pure non-expert shards are preserved untouched:** Any source shard containing **zero routed expert tensors** (for
+  example dedicated `embed`, `vision`, `trunk`, or `engram` shards, or a `model-00001-of-0000N.safetensors` shard with
+  only embeddings/trunk) is hard-linked when on the same filesystem (else copied byte-for-byte) with its exact original
+  filename, original tensor names, and original bytes — never rewritten or re-sharded. Preserved non-expert shards do
+  not carry a `"hint_version": "2"` stamp and keep their original safetensors header alignment.
+- **Only shards containing routed experts are split/repacked:** Routed experts move into 16 KiB-aligned per-layer
+  `model-[mtp-]layer-LL.safetensors` shards; any non-routed tensors that happened to be mixed into a routed source shard
+  move into 16 KiB-aligned resident shard(s) (`model-globals.safetensors` / `model-trunk[-LL].safetensors`) with their
+  exact original tensor names and bytes.
+
+| Shard | `__metadata__.hint_layout` | Contents |
+|---|---|---|
+| Preserved pure non-expert shard (original filename) | _(untouched; no v2 stamp required)_ | Dedicated non-routed source shards (`embed`, `vision`, `trunk`, `engram`, etc.) preserved byte-for-byte / hard-linked. **Zero routed experts.** |
+| `model-globals.safetensors` | `"resident"` | Non-layer resident tensors split from mixed shards (embeddings, final norm, `lm_head`, vision tower). **Zero routed experts.** |
+| `model-trunk.safetensors` (or `model-trunk-LL.safetensors` with `--trunk-per-layer`) | `"resident"` | Per-layer resident trunk tensors split from mixed shards (attention, linear attention, norms, routers, shared experts, hyper-connections, dense MLPs, PLE). **Zero routed experts.** |
+| `model-layer-LL.safetensors` (`model-mtp-layer-LL.safetensors` for MTP layers) | `"packed_streaming"` | **Only routed experts** for MoE layer `L`: `packed_experts` first, then separate resident `.scales`, plus `__pad__.` alignment tensors. |
+
+Every repacked v2 shard carries `"hint_version": "2"`, `"hint_layout": "resident" | "packed_streaming"`, and
+`"page_bytes": "16384"` in its safetensors `__metadata__`. Routed shards strictly require `"hint_version": "2"`,
+`"hint_layout": "packed_streaming"`, `"page_bytes": "16384"`, `"record_align"`, and `"packed_record_schema"`.
+
+### 16 KiB alignment and `__pad__.` tensors
+
+- **Header space-padding:** Every repacked v2 shard (all routed shards and all emitted `"resident"` shards) pads its
+  JSON header with trailing ASCII spaces (`0x20`) so that `data_start = 8 + header_len` is an exact multiple of
+  `PAGE_BYTES = 16384` (16 KiB). Preserved untouched non-expert shards keep their original header alignment.
+- **Zero-gap `__pad__.` tensors:** In routed streaming shards, every `packed_experts` tensor and every separate `.scales`
+  tensor starts on a 16 KiB boundary of the file. Whenever the previous tensor does not end on a 16 KiB boundary, a
+  zero-filled `__pad__.<shard_stem>.<i>` (`U8`, 1-D, `1 <= len < 16384`, all bytes `0x00`) fills the gap so the
+  safetensors data section has zero gaps.
+- **Index rule:** `__pad__.` keys are listed in `model.safetensors.index.json` `weight_map` (standard safetensors
+  compatibility), strictly **excluded** from `metadata.total_size`, and skipped by v2 loaders.
+
+### Packed per-expert tensor (`packed_experts`) and separate resident `.scales`
+
+Inside `model-layer-LL.safetensors`, each routed expert bank (or rate group `.g<G>`) stores one contiguous packed tensor:
+
+```
+<prefix>.layers.{L}.mlp.switch_mlp[.g<G>].packed_experts    dtype = U8, shape = [E, record_bytes]
+```
+
+Each expert `e ∈ [0, E)` occupies one self-contained, zero-padded record of `record_bytes` bytes at file offset
+`data_start + tensor_offset + e * record_bytes`:
+
+1. **Canonical projection order:** split MoE uses `[gate_proj, up_proj, down_proj]` (or `[w1, w3, w2]`); fused MoE
+   (e.g. Qwen4) uses `[gate_up_proj, down_proj]` (or `[w13, w2]`); any additional projections follow lexicographically.
+2. **Canonical per-projection streamed components:** within each projection, heavy streamed tensors are packed in order
+   `codes` → optional `mscales` → optional `mbiases`, each starting on a `64`-byte boundary (`segment_align = 64`) with
+   zero bytes in any alignment gap:
+   - `HINT8` / `HINT8-RF`: `codes` (`I8 [N, K]`).
+   - `HINT4M` (`L4G32`): `codes` (`U8 [N, K/2]`), `mscales` (`U32 [N, K/256]`).
+   - `HINT4L` (`L4G16`): `codes` (`U8 [N, K/2]`), `mscales` (`U64 [N, K/256]`).
+   - `HINT4-G8` (`L4G8`): `codes` (`U8 [N, K/2]`), `mscales` (`U64 [N, K/128]`).
+   - `HINT4-G16B` (`L4G16B`): `codes` (`U8 [N, K/2]`), `mscales` (`U64 [N, K/256]`), `mbiases` (`U32 [N, K/256]`).
+   - `HINT4XL` (`L4G16-M8`): `codes` (`U8 [N, K/2]`), `mscales` (`U8 [N, K/16]`).
+3. **Record alignment:** `logical_bytes` is the end of the last segment; `record_bytes = align_up(logical_bytes,
+   record_align)` where `record_align` defaults to `16384` (configurable down to `4096`, must be a positive multiple of
+   `4096`). Tail bytes `[logical_bytes, record_bytes)` are strictly `0x00`. Because `data_start`, `tensor_offset`, and
+   `record_bytes` are aligned, **every `(layer, expert)` record loads in one single zero-copy `F_NOCACHE` or `O_DIRECT`
+   `io_uring` read**.
+4. **Separate resident `.scales`:** Compact `F32` scales (`<prefix>.layers.{L}.mlp.switch_mlp.<proj>[.g<G>].scales`,
+   `[E, N, K/b]` or `[E, N]` for `HINT8-RF`) are stored as separate 16 KiB-aligned tensors **after** `packed_experts` in
+   `model-layer-LL.safetensors`. Engines upload all layers' `.scales` once at startup into resident VRAM/Unified RAM
+   while streaming only `packed_experts`.
+5. **Self-describing schema (`packed_record_schema`):** Each routed shard's `__metadata__["packed_record_schema"]` JSON
+   names `version` (`2`), `format` (`"hint-packed-streaming-v2"`), `layer`, `tensor`, `num_experts`, `record_align`,
+   `segment_align`, `logical_bytes`, `record_bytes`, `scales_separate`, `segments` (each with `projection`, `component`,
+   `format`, `hint_format`, `dtype`, `shape`, `offset`, `length`), and `scales` (multi-group layers wrap per-group
+   objects in `"groups": [...]`). Zero-libc C/Zig/ASM loaders parse and stream any model with no hard-coded shapes.
+
+### `config.json` v2 marker (backward compatible)
+
+A v2 pack stamps `"version": 2` and a `"streaming"` object inside its existing HINT marker (`quantization_config` when
+`quant_method == "hint"`, `hint8_quant`, or `hint4l_quant`), written last so the pack is complete only once `config.json`
+exists:
+
+```json
+"version": 2,
+"streaming": {
+  "format": "hint-packed-streaming-v2",
+  "page_bytes": 16384,
+  "record_align": 16384,
+  "segment_align": 64,
+  "shard_layout": "per_layer",
+  "scales_separate": true,
+  "pad_prefix": "__pad__.",
+  "packed_record_schema": {
+    "uniform": true,
+    "layouts": [ ... ]
+  }
+}
+```
+
+v1 packs (`version: 1` or absent `version` and no `streaming` block) remain 100% unchanged.
+
+### Refusal rules
+
+A v2 validator (`tools/quantize/tests/v2_check.py`) and the MLX-free Zig pack reader (`src/pack/streaming_v2.zig`
+`StreamingPack.open`) refuse by name:
+
+- Missing or non-`2` `version`, missing or malformed `streaming` block, or invalid `record_align` (`< 4096` or not a
+  multiple of `4096`).
+- Any repacked v2 shard (routed or emitted `"resident"`) whose `data_start` is not a multiple of `16384`, or any
+  `packed_experts` / `.scales` tensor or expert record whose file offset is not aligned to `page_bytes` / `record_align`.
+- Missing or invalid `__metadata__["packed_record_schema"]` on a routed shard, or tensor/schema mismatch.
+- Mixed v1/v2 shards: any shard stamped with `hint_version != "2"`, any routed shard (`model-[mtp-]layer-LL.safetensors`)
+  missing `"hint_version": "2"` / `"hint_layout": "packed_streaming"`, or any unstamped/resident shard containing a
+  routed expert tensor. (Preserved pure non-expert shards with zero routed experts and no `hint_version` stamp are valid.)
+- Non-zero bytes in any `__pad__.` tensor or in intra-record / tail padding `[logical_bytes, record_bytes)`.
+- Any data gap in any shard, any `__pad__.` tensor included in `metadata.total_size`, or any routed expert tensor
+  present in a resident or preserved non-expert shard.
+
+### Tooling and Zig API
+
+- **Repack v1 → v2:** `tools/quantize/repack_hint_v2.py --in <v1_pack> --out <v2_pack> [--record-align 16384] [--trunk-per-layer] [--verify]` (and `--check` for read-only validation).
+- **Direct quantization to v2:** `tools/quantize/quantize_hint4l.py --format-version 2 [--record-align 16384] ...` (default `--format-version 1`).
+- **MLX-free Zig reader/writer (`src/pack/streaming_v2.zig`):** `parseStreaming`, `parsePackedRecordSchemas`,
+  `StreamingPack.open` / `.deinit` / `.expertSpan(layer, expert)` / `.expertSpanGroup(layer, group, expert)`,
+  `writeShardAligned`, `writeStreamingLayerShard`, and `writeStreamingResidentShard`.

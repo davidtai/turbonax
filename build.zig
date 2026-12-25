@@ -119,6 +119,29 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&b.addRunArtifact(t).step);
     }
 
+    // ── HINT v2 Packed Streaming Pack Reader/Writer (MLX-free, #122/#123) ──
+    const streaming_v2_mod = b.createModule(.{
+        .root_source_file = b.path("src/pack/streaming_v2.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const pack_v2_test = addStrictTest(b, .{
+        .name = "pack_v2_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/pack_v2_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "streaming_v2", .module = streaming_v2_mod }},
+        }),
+    });
+    const run_pack_v2 = b.addRunArtifact(pack_v2_test);
+    run_pack_v2.setCwd(b.path("."));
+    step.dependOn(&run_pack_v2.step);
+    const pack_v2_step = b.step("test-pack-v2", "Run MLX-free HINT v2 packed streaming pack tests (tests/pack_v2_test.zig)");
+    pack_v2_step.dependOn(&run_pack_v2.step);
+
     // ── v2 Composable KGDAG Build-Time Generation, AIR Lint, and PR 1 Harness ──
     const qs_dep = b.dependency("quicksilver", .{
         .target = target,
