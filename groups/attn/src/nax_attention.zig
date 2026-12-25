@@ -90,14 +90,12 @@ fn validateDenseNaxMeta(
     facts: *const op_contract.Facts(DenseNaxArg),
     meta: DenseNaxMeta,
 ) op_contract.Error!op_contract.Need(DenseNaxArg, DenseNaxDims) {
-    if (meta.B == 0 or meta.H == 0 or meta.HKV == 0 or meta.qL == 0 or meta.kL == 0) return error.InvalidShape;
+    // Match v1 `src/attention/nax_attention.zig:72`: causal only, qL > 8, kL >= qL.
+    if (meta.B == 0 or meta.H == 0 or meta.HKV == 0 or meta.qL <= 8 or meta.kL < meta.qL) return error.InvalidShape;
+    if (!meta.do_causal) return error.InvalidShape;
     if ((meta.H % meta.HKV) != 0) return error.InvalidShape;
     if (meta.DK != 128 and meta.DK != 192) return error.InvalidShape;
     if (meta.wn != 1 and meta.wn != 2) return error.InvalidShape;
-    if (meta.q_strides[0] < 0 or meta.q_strides[1] < 0 or meta.q_strides[2] < 0) return error.InvalidShape;
-    if (meta.k_strides[0] < 0 or meta.k_strides[1] < 0 or meta.k_strides[2] < 0) return error.InvalidShape;
-    if (meta.v_strides[0] < 0 or meta.v_strides[1] < 0 or meta.v_strides[2] < 0) return error.InvalidShape;
-    if (meta.o_strides[0] < 0 or meta.o_strides[1] < 0 or meta.o_strides[2] < 0) return error.InvalidShape;
     const wm: u32 = 4 / meta.wn;
     const bq: u32 = 16 * wm;
     const nq = common.ceilDivPos(meta.qL, bq);
@@ -111,6 +109,16 @@ fn validateDenseNaxMeta(
     const of = facts.get(.out) orelse return error.InvalidShape;
     if (qf.dtype != kf.dtype or qf.dtype != vf.dtype or qf.dtype != skf.dtype or qf.dtype != of.dtype) {
         return error.InvalidDType;
+    }
+
+    try common.checkStridedBuffer4(qf, .{ meta.B, meta.H, meta.qL, meta.DK }, .{ meta.q_strides[0], meta.q_strides[1], meta.q_strides[2], 1 });
+    try common.checkStridedBuffer4(kf, .{ meta.B, meta.HKV, meta.kL, meta.DK }, .{ meta.k_strides[0], meta.k_strides[1], meta.k_strides[2], 1 });
+    try common.checkStridedBuffer4(vf, .{ meta.B, meta.HKV, meta.kL, 128 }, .{ meta.v_strides[0], meta.v_strides[1], meta.v_strides[2], 1 });
+    if (meta.last_pass) {
+        try common.assertNonOverlappingOutput3(.{ meta.B, meta.H, meta.qL }, meta.o_strides, 128);
+        try common.checkStridedBuffer4(of, .{ meta.B, meta.H, meta.qL, 128 }, .{ meta.o_strides[0], meta.o_strides[1], meta.o_strides[2], 1 });
+    } else {
+        if (meta.o_strides[0] < 0 or meta.o_strides[1] < 0 or meta.o_strides[2] < 0) return error.InvalidShape;
     }
 
     const b_h = try op_contract.checkedMulU64(meta.B, meta.H);
@@ -339,6 +347,10 @@ fn validateDenseNax256Q8Meta(
     const of = facts.get(.out) orelse return error.InvalidShape;
     if (vf.dtype != skf.dtype or vf.dtype != of.dtype) return error.InvalidDType;
 
+    try common.checkStridedBuffer4(vf, .{ meta.B, meta.HKV, meta.kL, 256 }, .{ meta.v_strides[0], meta.v_strides[1], meta.v_strides[2], 1 });
+    try common.assertNonOverlappingOutput3(.{ meta.B, meta.H, meta.qL }, meta.o_strides, 256);
+    try common.checkStridedBuffer4(of, .{ meta.B, meta.H, meta.qL, 256 }, .{ meta.o_strides[0], meta.o_strides[1], meta.o_strides[2], 1 });
+
     const nq = common.ceilDivPos(meta.qL, 64);
     const nk = common.ceilDivPos(meta.kL, BK);
     const bh = try op_contract.checkedMulU64(meta.B, meta.H);
@@ -487,7 +499,27 @@ test "attn/nax_attention: passEdges matches v1 key-range pass split" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 256, 512, 768, 1024 }, passEdges(&buf, 8192, 1024, 0));
 }
 
-test "attn/nax_attention: negative contract rejects bad DK, WN, and small qL for 256q8" {
+comptime {
+    const dense_bufs = &[_][]const u8{ "q", "k", "v", "sinks", "state_in", "out", "state_out" };
+    const dense_ref = graphs.graph_attn_dense_nax_dk128_dv128_wn1_bf16.single;
+    for ([_]@TypeOf(dense_ref){
+        graphs.graph_attn_dense_nax_dk128_dv128_wn2_bf16.single,
+        graphs.graph_attn_dense_nax_dk192_dv128_wn1_bf16.single,
+        graphs.graph_attn_dense_nax_dk192_dv128_wn2_bf16.single,
+        graphs.graph_attn_dense_nax_dk128_dv128_wn1_f16.single,
+        graphs.graph_attn_dense_nax_dk128_dv128_wn2_f16.single,
+        graphs.graph_attn_dense_nax_dk192_dv128_wn1_f16.single,
+        graphs.graph_attn_dense_nax_dk192_dv128_wn2_f16.single,
+    }) |other| common.assertSameAbiSlots(dense_ref, other, dense_bufs);
+
+    common.assertSameAbiSlots(
+        graphs.graph_attn_dense_nax_256q8_wm4_bf16.single,
+        graphs.graph_attn_dense_nax_256q8_wm4_f16.single,
+        &.{ "qi", "ki", "qs", "ks", "v", "sinks", "state_in", "out", "state_out" },
+    );
+}
+
+test "attn/nax_attention: negative contract rejects bad DK, WN, kL<qL, qL<=8, non-causal, bad strides, and small qL for 256q8" {
     const dense_facts: op_contract.Facts(DenseNaxArg) = .init(.{
         .q = common.makeFakeFacts(&.{1 << 20}, .bfloat16, 1),
         .k = common.makeFakeFacts(&.{1 << 20}, .bfloat16, 2),
@@ -499,7 +531,11 @@ test "attn/nax_attention: negative contract rejects bad DK, WN, and small qL for
     });
     const base_meta: DenseNaxMeta = .{
         .B = 1, .H = 4, .HKV = 2, .DK = 192, .qL = 64, .kL = 64, .wn = 1, .scale = 0.0625, .window = 0,
-        .kb_begin = 0, .kb_end = 2, .q_strides = .{ 1, 1, 192 }, .k_strides = .{ 1, 1, 192 }, .v_strides = .{ 1, 1, 128 }, .o_strides = .{ 1, 128, 512 },
+        .kb_begin = 0, .kb_end = 2,
+        .q_strides = .{ 4 * 64 * 192, 64 * 192, 192 },
+        .k_strides = .{ 2 * 64 * 192, 64 * 192, 192 },
+        .v_strides = .{ 2 * 64 * 128, 64 * 128, 128 },
+        .o_strides = .{ 64 * 4 * 128, 128, 4 * 128 },
     };
     _ = try op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, base_meta);
     var bad_dk = base_meta;
@@ -508,6 +544,24 @@ test "attn/nax_attention: negative contract rejects bad DK, WN, and small qL for
     var bad_wn = base_meta;
     bad_wn.wn = 4;
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_wn));
+    var bad_kl = base_meta;
+    bad_kl.kL = 32;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_kl));
+    var bad_ql = base_meta;
+    bad_ql.qL = 8;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_ql));
+    var bad_causal = base_meta;
+    bad_causal.do_causal = false;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_causal));
+    var bad_oob_stride = base_meta;
+    bad_oob_stride.k_strides = .{ 2 * 64 * 192, 1 << 20, 192 };
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_oob_stride));
+    var bad_overlap_o = base_meta;
+    bad_overlap_o.o_strides = .{ 64 * 4 * 128, 0, 4 * 128 };
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_overlap_o));
+    var bad_overlap_o2 = base_meta;
+    bad_overlap_o2.o_strides = .{ 64 * 4 * 128, 64, 4 * 128 };
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &dense_facts, bad_overlap_o2));
 
     const q8_facts: op_contract.Facts(DenseNax256Q8Arg) = .init(.{
         .qi = common.makeFakeFacts(&.{1 << 20}, .int8, 1),
@@ -521,6 +575,9 @@ test "attn/nax_attention: negative contract rejects bad DK, WN, and small qL for
         .state_out = common.makeFakeFacts(&.{1 << 20}, .float32, 9),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_256Q8_CONTRACT, .metal, &q8_facts, .{
-        .B = 1, .H = 6, .HKV = 1, .qL = 16, .kL = 400, .scale = 0.0625, .v_strides = .{ 1, 1, 256 }, .o_strides = .{ 1, 256, 1536 },
+        .B = 1, .H = 6, .HKV = 1, .qL = 16, .kL = 400, .scale = 0.0625, .v_strides = .{ 400 * 256, 400 * 256, 256 }, .o_strides = .{ 16 * 6 * 256, 256, 6 * 256 },
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_256Q8_CONTRACT, .metal, &q8_facts, .{
+        .B = 1, .H = 6, .HKV = 1, .qL = 64, .kL = 400, .scale = 0.0625, .v_strides = .{ 400 * 256, 400 * 256, 1 << 20 }, .o_strides = .{ 64 * 6 * 256, 256, 6 * 256 },
     }));
 }

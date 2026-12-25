@@ -809,6 +809,7 @@ pub fn main(init: std.process.Init) !void {
             "};\n" ++
             "const GRAPH_MATH_MODES = [_]GraphMathModeEntry{\n",
     );
+    @setEvalBranchQuota(100_000);
     inline for (.{
         nax_int8_graphs.GRAPHS,
         qsa_graphs.GRAPHS,

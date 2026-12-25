@@ -75,6 +75,105 @@ pub fn packI64Hi(v: i64) u32 {
     return @truncate(@as(u64, @bitCast(v)) >> 32);
 }
 
+/// Minimum flat element span required by a 4-D strided access `[shape[0], shape[1], shape[2], shape[3]]`
+/// with non-negative element strides `strides`. Fails closed on zero dims, negative strides, or overflow.
+pub fn stridedSpan4(shape: [4]u32, strides: [4]i64) qs.op_contract.Error!u64 {
+    var max_off: u64 = 0;
+    inline for (0..4) |k| {
+        if (shape[k] == 0 or strides[k] < 0) return error.InvalidShape;
+        const term = try qs.op_contract.checkedMulU64(@as(u64, shape[k] - 1), @intCast(strides[k]));
+        max_off = std.math.add(u64, max_off, term) catch return error.InvalidShape;
+    }
+    return std.math.add(u64, max_off, 1) catch return error.InvalidShape;
+}
+
+/// Physical element span covered by `f`'s tensor view `[byte_offset, byte_hi)`.
+pub fn backingSpanElems(f: qs.op_contract.ArgFacts) qs.op_contract.Error!u64 {
+    const sp = try qs.op_contract.computeSpan(f);
+    if (sp.byte_lo < f.byte_offset or sp.byte_hi <= f.byte_offset) return error.InvalidShape;
+    const elem_bytes: u64 = f.dtype.byteSize();
+    if (elem_bytes == 0) return error.InvalidDType;
+    return (sp.byte_hi - f.byte_offset) / elem_bytes;
+}
+
+/// Verifies `f`'s physical span covers every element accessed by `(shape, strides)`.
+pub fn checkStridedBuffer4(f: qs.op_contract.ArgFacts, shape: [4]u32, strides: [4]i64) qs.op_contract.Error!void {
+    const req = try stridedSpan4(shape, strides);
+    const avail = try backingSpanElems(f);
+    if (avail < req) return error.InvalidShape;
+}
+
+/// Verifies a written 4-D output `[shape[0], shape[1], shape[2], inner_elems]` with unit inner stride
+/// and outer strides `strides` has zero overlapping addresses (refuses zero stride on any dim > 1
+/// and any overlapping/aliased outer strides).
+pub fn assertNonOverlappingOutput3(shape: [3]u32, strides: [3]i64, inner_elems: u32) qs.op_contract.Error!void {
+    if (inner_elems == 0) return error.InvalidShape;
+    const Axis = struct { len: u64, stride: u64 };
+    var active: [3]Axis = undefined;
+    var n: usize = 0;
+    inline for (0..3) |k| {
+        if (shape[k] == 0 or strides[k] < 0) return error.InvalidShape;
+        if (shape[k] > 1) {
+            if (strides[k] == 0) return error.InvalidShape;
+            active[n] = .{ .len = shape[k], .stride = @intCast(strides[k]) };
+            n += 1;
+        }
+    }
+    // Sort active axes by ascending stride (at most 3 elements).
+    for (0..n) |i| {
+        for (i + 1..n) |j| {
+            if (active[j].stride < active[i].stride) {
+                const tmp = active[i];
+                active[i] = active[j];
+                active[j] = tmp;
+            }
+        }
+    }
+    var min_next: u64 = inner_elems;
+    for (0..n) |i| {
+        if (active[i].stride < min_next) return error.InvalidShape;
+        min_next = try qs.op_contract.checkedMulU64(active[i].len, active[i].stride);
+    }
+}
+
+/// Comptime check asserting two KGDAG roots bind every named buffer and params at identical Metal slots.
+pub fn assertSameAbiSlots(
+    comptime ref_root: fusion.tree.Root,
+    comptime other_root: fusion.tree.Root,
+    comptime buf_names: []const []const u8,
+) void {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const ref_abi = fusion.params.deriveRootAbiLayout(ref_root, .metal);
+        const other_abi = fusion.params.deriveRootAbiLayout(other_root, .metal);
+        if (!ref_abi.hasParamsBinding() or !other_abi.hasParamsBinding()) {
+            @compileError("graph elides params binding between " ++ ref_root.id() ++ " and " ++ other_root.id());
+        }
+        if (ref_abi.params_buffer_index != other_abi.params_buffer_index) {
+            @compileError("ABI params slot drift between " ++ ref_root.id() ++ " and " ++ other_root.id());
+        }
+        for (buf_names) |name| {
+            var ref_idx: ?u32 = null;
+            for (ref_abi.buffers) |b| {
+                if (std.mem.eql(u8, b.name, name)) {
+                    ref_idx = b.index;
+                    break;
+                }
+            }
+            var other_idx: ?u32 = null;
+            for (other_abi.buffers) |b| {
+                if (std.mem.eql(u8, b.name, name)) {
+                    other_idx = b.index;
+                    break;
+                }
+            }
+            if (ref_idx == null or other_idx == null or ref_idx.? != other_idx.?) {
+                @compileError("ABI buffer slot drift for '" ++ name ++ "' between " ++ ref_root.id() ++ " and " ++ other_root.id());
+            }
+        }
+    }
+}
+
 pub fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     return comptime blk: {
         const abi = fusion.params.deriveRootAbiLayout(root, .metal);

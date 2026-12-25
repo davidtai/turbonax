@@ -91,16 +91,31 @@ fn validateQkvMpp(
     if (mpad == 0 or mpad > MAX_PADDED_ROWS) return error.InvalidShape;
 
     const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kqf = facts.get(.kq) orelse return error.InvalidShape;
     const kscf = facts.get(.ksc) orelse return error.InvalidShape;
     const kbif = facts.get(.kbi) orelse return error.InvalidShape;
+    const vqf = facts.get(.vq) orelse return error.InvalidShape;
     const vscf = facts.get(.vsc) orelse return error.InvalidShape;
     const vbif = facts.get(.vbi) orelse return error.InvalidShape;
     if (qf.dtype != kscf.dtype or qf.dtype != kbif.dtype or qf.dtype != vscf.dtype or qf.dtype != vbif.dtype) {
         return error.InvalidDType;
     }
+    // Single scale/bias stride pair requires matching layout between scale and bias views.
+    if (kscf.ndim == 4 and kbif.ndim == 4 and !std.mem.eql(i64, kscf.strides[0..4], kbif.strides[0..4])) {
+        return error.InvalidShape;
+    }
+    if (vscf.ndim == 4 and vbif.ndim == 4 and !std.mem.eql(i64, vscf.strides[0..4], vbif.strides[0..4])) {
+        return error.InvalidShape;
+    }
 
     const vpw: u32 = 32 / @as(u32, meta.bits);
     const ng: u32 = DK / meta.gs;
+    try common.checkStridedBuffer4(kqf, .{ 1, meta.h_kv, meta.t_k, DK / vpw }, .{ 0, meta.kq_sh, meta.kq_ss, 1 });
+    try common.checkStridedBuffer4(kscf, .{ 1, meta.h_kv, meta.t_k, ng }, .{ 0, meta.ks_sh, meta.ks_ss, 1 });
+    try common.checkStridedBuffer4(kbif, .{ 1, meta.h_kv, meta.t_k, ng }, .{ 0, meta.ks_sh, meta.ks_ss, 1 });
+    try common.checkStridedBuffer4(vqf, .{ 1, meta.h_kv, meta.t_k, DK / vpw }, .{ 0, meta.vq_sh, meta.vq_ss, 1 });
+    try common.checkStridedBuffer4(vscf, .{ 1, meta.h_kv, meta.t_k, ng }, .{ 0, meta.vs_sh, meta.vs_ss, 1 });
+    try common.checkStridedBuffer4(vbif, .{ 1, meta.h_kv, meta.t_k, ng }, .{ 0, meta.vs_sh, meta.vs_ss, 1 });
     const hkv_tk = try op_contract.checkedMulU64(meta.h_kv, meta.t_k);
     const ml_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.h_kv, meta.nsplit), mpad);
     return .{
@@ -263,6 +278,27 @@ pub fn allServedBundles() []const qs.KernelBundle {
     return &ALL_BUNDLES;
 }
 
+comptime {
+    const qkv_bufs = &[_][]const u8{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "m_out", "l_out", "o_out" };
+    const ref_r = graphs.graph_attn_qkv_mpp_b4_m8_bf16.single;
+    for ([_]@TypeOf(ref_r){
+        graphs.graph_attn_qkv_mpp_b4_m16_bf16.single, graphs.graph_attn_qkv_mpp_b4_m24_bf16.single,
+        graphs.graph_attn_qkv_mpp_b4_m32_bf16.single, graphs.graph_attn_qkv_mpp_b4_m40_bf16.single,
+        graphs.graph_attn_qkv_mpp_b4_m48_bf16.single, graphs.graph_attn_qkv_mpp_b4_m56_bf16.single,
+        graphs.graph_attn_qkv_mpp_b8_m8_bf16.single,  graphs.graph_attn_qkv_mpp_b8_m16_bf16.single,
+        graphs.graph_attn_qkv_mpp_b8_m24_bf16.single, graphs.graph_attn_qkv_mpp_b8_m32_bf16.single,
+        graphs.graph_attn_qkv_mpp_b8_m40_bf16.single, graphs.graph_attn_qkv_mpp_b8_m48_bf16.single,
+        graphs.graph_attn_qkv_mpp_b8_m56_bf16.single, graphs.graph_attn_qkv_mpp_b4_m8_f16.single,
+        graphs.graph_attn_qkv_mpp_b4_m16_f16.single,  graphs.graph_attn_qkv_mpp_b4_m24_f16.single,
+        graphs.graph_attn_qkv_mpp_b4_m32_f16.single,  graphs.graph_attn_qkv_mpp_b4_m40_f16.single,
+        graphs.graph_attn_qkv_mpp_b4_m48_f16.single,  graphs.graph_attn_qkv_mpp_b4_m56_f16.single,
+        graphs.graph_attn_qkv_mpp_b8_m8_f16.single,   graphs.graph_attn_qkv_mpp_b8_m16_f16.single,
+        graphs.graph_attn_qkv_mpp_b8_m24_f16.single,  graphs.graph_attn_qkv_mpp_b8_m32_f16.single,
+        graphs.graph_attn_qkv_mpp_b8_m40_f16.single,  graphs.graph_attn_qkv_mpp_b8_m48_f16.single,
+        graphs.graph_attn_qkv_mpp_b8_m56_f16.single,
+    }) |other| common.assertSameAbiSlots(ref_r, other, qkv_bufs);
+}
+
 test "attn/qkv_mpp: splits, paddedRows, and negative contract checks" {
     try std.testing.expectEqual(@as(u32, 2), splits(700));
     try std.testing.expectEqual(@as(u32, 11), splits(3000));
@@ -284,13 +320,23 @@ test "attn/qkv_mpp: splits, paddedRows, and negative contract checks" {
     });
     const base: QkvMppMeta = .{
         .h_kv = 4, .gqa = 6, .t_q = 4, .t_k = 700, .bits = 8, .gs = 64, .nsplit = 2, .scale = 0.0625,
-        .kq_sh = 1, .kq_ss = 64, .ks_sh = 1, .ks_ss = 4, .vq_sh = 1, .vq_ss = 64, .vs_sh = 1, .vs_ss = 4,
+        .kq_sh = 700 * 64, .kq_ss = 64, .ks_sh = 700 * 4, .ks_ss = 4, .vq_sh = 700 * 64, .vq_ss = 64, .vs_sh = 700 * 4, .vs_ss = 4,
     };
     _ = try op_contract.validate(&QKV_MPP_CONTRACT, .metal, &facts, base);
     var bad_mpad = base;
     bad_mpad.gqa = 8;
     bad_mpad.t_q = 8; // 64 > 56
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&QKV_MPP_CONTRACT, .metal, &facts, bad_mpad));
+    var bad_stride = base;
+    bad_stride.kq_sh = 1 << 22;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QKV_MPP_CONTRACT, .metal, &facts, bad_stride));
+    var diff_kbi_facts = facts;
+    var ksc4 = common.makeFakeFacts(&.{ 1, 4, 700, 4 }, .bfloat16, 3);
+    const kbi4 = common.makeFakeFacts(&.{ 1, 4, 700, 4 }, .bfloat16, 4);
+    ksc4.strides[1] = 800 * 4;
+    diff_kbi_facts.set(.ksc, ksc4);
+    diff_kbi_facts.set(.kbi, kbi4);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QKV_MPP_CONTRACT, .metal, &diff_kbi_facts, base));
     var bad_gs = base;
     bad_gs.gs = 48;
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&QKV_MPP_CONTRACT, .metal, &facts, bad_gs));

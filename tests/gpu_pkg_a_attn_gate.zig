@@ -37,6 +37,79 @@ fn bf16ToF32(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
 }
 
+fn f16ToF32(b: u16) f32 {
+    const h: f16 = @bitCast(b);
+    return @floatCast(h);
+}
+
+fn elemToF32(dt: qs.DType, b: u16) f32 {
+    return if (dt == .float16) f16ToF32(b) else bf16ToF32(b);
+}
+
+fn makeStridedView4(base: qs.Tensor, shape: [4]i32, strides: [4]i64) qs.Tensor {
+    var v = base;
+    v.ndim = 4;
+    v.shape = @splat(0);
+    v.strides = @splat(0);
+    for (0..4) |i| {
+        v.shape[i] = shape[i];
+        v.strides[i] = strides[i];
+    }
+    return v;
+}
+
+/// Ported verbatim from `src/attention/nax_attention.zig:tieBlocks`:
+/// fills `block`-element chunks with bf16 values whose int8 codes differ between `x / sc` and
+/// `x * (1 / sc)`, followed by one block below the `1e-6` scale floor.
+fn tieBlocks(rnd: std.Random, v: []f32, block: usize) void {
+    const n = v.len / block;
+    for (0..n - 1) |bi| {
+        const a: f32 = 1.0 + @as(f32, @floatFromInt(rnd.uintLessThan(u32, 64))) / 64.0;
+        const sc = a / 127.0;
+        const inv = 1.0 / sc;
+        const blk = v[bi * block ..][0..block];
+        @memset(blk, 0);
+        blk[0] = a;
+        var at: usize = 1;
+        var bits: u32 = 0x3c80_0000;
+        while (at < block and bits < @as(u32, @bitCast(a))) : (bits += 0x1_0000) {
+            const x: f32 = @bitCast(bits);
+            if (@round(x / sc) == @round(x * inv)) continue;
+            blk[at] = if (at % 2 == 0) x else -x;
+            at += 1;
+        }
+    }
+    for (v[(n - 1) * block ..][0..block]) |*x| x.* = rnd.floatNorm(f32) * 1e-8;
+}
+
+/// Ported verbatim from `src/attention/nax_attention.zig:quantPinInput`.
+fn quantPinInput(allocator: std.mem.Allocator, rnd: std.Random, h: usize, l: usize, d: usize, rows: usize, key: bool) ![]f32 {
+    const v = try allocator.alloc(f32, h * l * d);
+    for (v) |*x| x.* = rnd.floatNorm(f32) * 0.4;
+    const head = l * d;
+    if (!key) {
+        for (0..h) |hh| tieBlocks(rnd, v[hh * head ..][0 .. l / rows * rows * d], rows * d);
+        return v;
+    }
+    for (v[0..head], 0..) |*x, i| x.* += 2.0 * @as(f32, @floatFromInt(i % d)) / @as(f32, @floatFromInt(d)) - 1.0;
+    const half = v[head..][0 .. l / 2 * d];
+    tieBlocks(rnd, half[0 .. half.len / (rows * d) * rows * d], rows * d);
+    for (v[head + half.len ..][0..half.len], half) |*m, x| m.* = -x;
+    for (v[2 * head ..][0..head]) |*x| x.* = rnd.floatNorm(f32) * 1e-8;
+    return v;
+}
+
+/// FNV-1a 64-bit hash over `(i32(codes), f32(scales))` matching `src/attention/nax_attention.zig:quantHash`.
+fn quantHash(allocator: std.mem.Allocator, codes: []const i8, scales: []const f32) !u64 {
+    const c32 = try allocator.alloc(i32, codes.len);
+    defer allocator.free(c32);
+    for (codes, c32) |c, *dst| dst.* = c;
+    var hs = std.hash.Fnv1a_64.init();
+    hs.update(std.mem.sliceAsBytes(c32));
+    hs.update(std.mem.sliceAsBytes(scales));
+    return hs.final();
+}
+
 fn fillBf16(dst: []u16, seed: u64, amp: f32) void {
     for (dst, 0..) |*slot, i| {
         const r = harness.splitmix64(seed +% @as(u64, @intCast(i)));
@@ -171,11 +244,14 @@ fn runDenseNaxCase(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     arena: *qs.Arena,
+    b: u32,
     dk: u32,
     h: u32,
     hk: u32,
     ql: u32,
     kl: u32,
+    kv_cap: u32,
+    transposed_qkv: bool,
     window: u32,
     has_sinks: bool,
     wn: u32,
@@ -189,27 +265,77 @@ fn runDenseNaxCase(
     const bq: u32 = 16 * wm;
     const nq = (ql + bq - 1) / bq;
     const nk = (kl + 31) / 32;
+    const cap = @max(kv_cap, kl);
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
 
-    const q = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(ql), @intCast(dk) }, dt);
-    const k = try arena.allocTensor(&.{ 1, @intCast(hk), @intCast(kl), @intCast(dk) }, dt);
-    const v = try arena.allocTensor(&.{ 1, @intCast(hk), @intCast(kl), 128 }, dt);
+    const q = if (transposed_qkv) blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(ql), @intCast(h), @intCast(dk) }, dt);
+        fillFloat16OrBf16(raw, seed, 0.5);
+        break :blk makeStridedView4(
+            raw,
+            .{ @intCast(b), @intCast(h), @intCast(ql), @intCast(dk) },
+            .{ @intCast(@as(usize, ql) * h * dk), @intCast(dk), @intCast(@as(usize, h) * dk), 1 },
+        );
+    } else blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(h), @intCast(ql), @intCast(dk) }, dt);
+        fillFloat16OrBf16(raw, seed, 0.5);
+        break :blk raw;
+    };
+    const k = if (transposed_qkv) blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(cap), @intCast(hk), @intCast(dk) }, dt);
+        fillFloat16OrBf16(raw, seed + 1, 0.5);
+        break :blk makeStridedView4(
+            raw,
+            .{ @intCast(b), @intCast(hk), @intCast(kl), @intCast(dk) },
+            .{ @intCast(@as(usize, cap) * hk * dk), @intCast(dk), @intCast(@as(usize, hk) * dk), 1 },
+        );
+    } else if (cap > kl) blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(hk), @intCast(cap), @intCast(dk) }, dt);
+        fillFloat16OrBf16(raw, seed + 1, 0.5);
+        break :blk makeStridedView4(
+            raw,
+            .{ @intCast(b), @intCast(hk), @intCast(kl), @intCast(dk) },
+            .{ @intCast(@as(usize, hk) * cap * dk), @intCast(@as(usize, cap) * dk), @intCast(dk), 1 },
+        );
+    } else blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(hk), @intCast(kl), @intCast(dk) }, dt);
+        fillFloat16OrBf16(raw, seed + 1, 0.5);
+        break :blk raw;
+    };
+    const v = if (transposed_qkv) blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(cap), @intCast(hk), 128 }, dt);
+        fillFloat16OrBf16(raw, seed + 2, 0.5);
+        break :blk makeStridedView4(
+            raw,
+            .{ @intCast(b), @intCast(hk), @intCast(kl), 128 },
+            .{ @intCast(@as(usize, cap) * hk * 128), 128, @intCast(@as(usize, hk) * 128), 1 },
+        );
+    } else if (cap > kl) blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(hk), @intCast(cap), 128 }, dt);
+        fillFloat16OrBf16(raw, seed + 2, 0.5);
+        break :blk makeStridedView4(
+            raw,
+            .{ @intCast(b), @intCast(hk), @intCast(kl), 128 },
+            .{ @intCast(@as(usize, hk) * cap * 128), @intCast(@as(usize, cap) * 128), 128, 1 },
+        );
+    } else blk: {
+        const raw = try arena.allocTensor(&.{ @intCast(b), @intCast(hk), @intCast(kl), 128 }, dt);
+        fillFloat16OrBf16(raw, seed + 2, 0.5);
+        break :blk raw;
+    };
     const sinks = try arena.allocTensor(&.{@intCast(if (has_sinks) h else 1)}, dt);
-    fillFloat16OrBf16(q, seed, 0.5);
-    fillFloat16OrBf16(k, seed + 1, 0.5);
-    fillFloat16OrBf16(v, seed + 2, 0.5);
     fillFloat16OrBf16(sinks, seed + 3, 1.0);
 
     const multi_pass = (edges.len > 2);
-    const state_elems: usize = @as(usize, h) * @as(usize, nq) * @as(usize, bq) * 130;
+    const state_elems: usize = @as(usize, b) * @as(usize, h) * @as(usize, nq) * @as(usize, bq) * 130;
     const dummy_s_in = try arena.allocTensor(&.{1}, .float32);
     const dummy_s_out = try arena.allocTensor(&.{1}, .float32);
     const st_a_v1 = if (multi_pass) try arena.allocTensor(&.{@intCast(state_elems)}, .float32) else dummy_s_out;
     const st_b_v1 = if (multi_pass) try arena.allocTensor(&.{@intCast(state_elems)}, .float32) else dummy_s_out;
     const st_a_v2 = if (multi_pass) try arena.allocTensor(&.{@intCast(state_elems)}, .float32) else dummy_s_out;
     const st_b_v2 = if (multi_pass) try arena.allocTensor(&.{@intCast(state_elems)}, .float32) else dummy_s_out;
-    const out_v1_g = try harness.allocGuardedTensor(arena, &.{ 1, @intCast(ql), @intCast(h), 128 }, dt, false);
-    const out_v2_g = try harness.allocGuardedTensor(arena, &.{ 1, @intCast(ql), @intCast(h), 128 }, dt, true);
+    const out_v1_g = try harness.allocGuardedTensor(arena, &.{ @intCast(b), @intCast(ql), @intCast(h), 128 }, dt, false);
+    const out_v2_g = try harness.allocGuardedTensor(arena, &.{ @intCast(b), @intCast(ql), @intCast(h), 128 }, dt, true);
     const params_t = try arena.allocTensor(&.{16}, .int32);
     const dummy_o = try arena.allocTensor(&.{1}, dt);
 
@@ -227,7 +353,7 @@ fn runDenseNaxCase(
         const y2 = if (last) out_v2_g.view else dummy_o;
 
         const pvals = [16]i32{
-            1,                       @intCast(h),               @intCast(dk),             @intCast(ql),
+            @intCast(b),             @intCast(h),               @intCast(dk),             @intCast(ql),
             @intCast(kl),            @intCast(h / hk),          @bitCast(scale),          @intCast(nq),
             @intCast(nk),            @intCast(nq_aligned),      @intCast(nk_aligned),     @intCast(ql - nq_aligned * bq),
             @intCast(kl - nk_aligned * 32), @as(i32, @intCast(kl)) - @as(i32, @intCast(ql)), @intCast(kb_beg), @intCast(kb_end),
@@ -250,20 +376,20 @@ fn runDenseNaxCase(
         const outs_v1 = [_]qs.Tensor{ y1, cur_out_v1 };
         var v1c = try compileV1(allocator, ctx, "msv_nax_attn_dk_128", &.{ "q", "k", "v", "sinks", "state", "params" }, &.{ "out", "state_out" }, v1_nax_entry, v1_hdr, &ins_v1, &outs_v1, &targs);
         defer v1c.deinit(allocator);
-        try execV1(ctx, &v1c, &ins_v1, &outs_v1, .{ nq * 128, h, 1 }, .{ 128, 1, 1 });
+        try execV1(ctx, &v1c, &ins_v1, &outs_v1, .{ nq * 128, h, b }, .{ 128, 1, 1 });
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{
             .q = q, .k = k, .v = v, .sinks = sinks, .state_in = cur_in_v2, .out = y2, .state_out = cur_out_v2,
         }, .{
-            .B = 1, .H = h, .HKV = hk, .DK = dk, .qL = ql, .kL = kl, .wn = wn, .scale = scale, .window = window,
+            .B = b, .H = h, .HKV = hk, .DK = dk, .qL = ql, .kL = kl, .wn = wn, .scale = scale, .window = window,
             .do_causal = true, .has_sinks = has_sinks, .first_pass = first, .last_pass = last,
             .kb_begin = kb_beg, .kb_end = kb_end,
-            .q_strides = .{ @intCast(h * ql * dk), @intCast(ql * dk), @intCast(dk) },
-            .k_strides = .{ @intCast(hk * kl * dk), @intCast(kl * dk), @intCast(dk) },
-            .v_strides = .{ @intCast(hk * kl * 128), @intCast(kl * 128), 128 },
-            .o_strides = .{ @intCast(ql * h * 128), 128, @intCast(h * 128) },
+            .q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
+            .k_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
+            .v_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
+            .o_strides = .{ @intCast(@as(usize, ql) * h * 128), 128, @intCast(@as(usize, h) * 128) },
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -272,10 +398,10 @@ fn runDenseNaxCase(
         cur_in_v2 = cur_out_v2;
     }
 
-    try verifyGuardedExact("dense_nax", out_v1_g, out_v2_g, @as(usize, ql) * @as(usize, h) * 128);
+    try verifyGuardedExact("dense_nax", out_v1_g, out_v2_g, @as(usize, b) * @as(usize, ql) * @as(usize, h) * 128);
 }
 
-test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 + multi-pass + mutant)" {
+test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 + strided + B=2 + multi-pass + mutant)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -295,20 +421,30 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         .{ .h = 4, .hk = 4, .ql = 40, .kl = 40, .window = 8, .sinks = true },
         .{ .h = 32, .hk = 4, .ql = 700, .kl = 1300, .window = 513, .sinks = true },
     };
+    var case_count: usize = 0;
     for ([_]u32{ 128, 192 }) |dk| {
         for (cases, 0..) |cs, ci| {
             const nk = (cs.kl + 31) / 32;
             for ([_]u32{ 1, 2 }) |wn| {
-                try runDenseNaxCase(alloc, &ctx, &arena, dk, cs.h, cs.hk, cs.ql, cs.kl, cs.window, cs.sinks, wn, .bfloat16, &.{ 0, nk }, 100 + ci * 7 + dk + wn, v1_hdr);
+                try runDenseNaxCase(alloc, &ctx, &arena, 1, dk, cs.h, cs.hk, cs.ql, cs.kl, cs.kl, false, cs.window, cs.sinks, wn, .bfloat16, &.{ 0, nk }, 100 + ci * 7 + dk + wn, v1_hdr);
+                case_count += 1;
             }
         }
-        // FP16 coverage on ragged causal + windowed + sinks
-        try runDenseNaxCase(alloc, &ctx, &arena, dk, 8, 2, 200, 333, 128, true, 1, .float16, &.{ 0, 11 }, 500 + dk, v1_hdr);
-        try runDenseNaxCase(alloc, &ctx, &arena, dk, 8, 2, 200, 333, 128, true, 2, .float16, &.{ 0, 11 }, 600 + dk, v1_hdr);
+        // FP16 coverage + genuine transposed [B, L, H, D] & padded KV-cache views + B=2
+        for ([_]u32{ 1, 2 }) |wn| {
+            try runDenseNaxCase(alloc, &ctx, &arena, 2, dk, 8, 2, 100, 220, 320, true, 128, true, wn, .bfloat16, &.{ 0, 7 }, 400 + dk + wn, v1_hdr);
+            try runDenseNaxCase(alloc, &ctx, &arena, 2, dk, 8, 2, 100, 220, 320, false, 0, false, wn, .float16, &.{ 0, 7 }, 500 + dk + wn, v1_hdr);
+            try runDenseNaxCase(alloc, &ctx, &arena, 1, dk, 8, 2, 200, 333, 400, true, 128, true, wn, .float16, &.{ 0, 11 }, 600 + dk + wn, v1_hdr);
+            case_count += 3;
+        }
     }
-    // Multi-pass bit-exactness (WN=1 and WN=2, 3 passes [0,3,6,10])
-    try runDenseNaxCase(alloc, &ctx, &arena, 192, 4, 2, 100, 300, 0, false, 1, .bfloat16, &.{ 0, 3, 6, 10 }, 901, v1_hdr);
-    try runDenseNaxCase(alloc, &ctx, &arena, 192, 4, 2, 100, 300, 0, false, 2, .bfloat16, &.{ 0, 3, 6, 10 }, 902, v1_hdr);
+    // Multi-pass bit-exactness across dk128 + dk192, WN=1 + WN=2, bf16 + f16, sinks=true/false, B=2, strided views
+    try runDenseNaxCase(alloc, &ctx, &arena, 2, 128, 4, 2, 100, 300, 352, false, 0, true, 1, .bfloat16, &.{ 0, 3, 6, 10 }, 901, v1_hdr);
+    try runDenseNaxCase(alloc, &ctx, &arena, 1, 128, 4, 2, 100, 300, 352, true, 0, true, 2, .float16, &.{ 0, 3, 6, 10 }, 902, v1_hdr);
+    try runDenseNaxCase(alloc, &ctx, &arena, 1, 192, 4, 2, 100, 300, 300, false, 0, true, 1, .bfloat16, &.{ 0, 3, 6, 10 }, 903, v1_hdr);
+    try runDenseNaxCase(alloc, &ctx, &arena, 2, 192, 4, 2, 100, 300, 352, true, 0, false, 2, .bfloat16, &.{ 0, 3, 6, 10 }, 904, v1_hdr);
+    try runDenseNaxCase(alloc, &ctx, &arena, 1, 192, 4, 2, 100, 300, 300, false, 0, false, 1, .float16, &.{ 0, 3, 6, 10 }, 905, v1_hdr);
+    case_count += 5;
 
     // Deliberate GPU mutant: drop last key block in dk192_wn2 -> must diverge from v1!
     try arena.reset();
@@ -321,8 +457,8 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
     const sk = try arena.allocTensor(&.{1}, .bfloat16);
     const st_in = try arena.allocTensor(&.{1}, .float32);
     const st_out = try arena.allocTensor(&.{1}, .float32);
-    const y_ok = try arena.allocTensor(&.{ 1, 64, 4, 128 }, .bfloat16);
-    const y_mut = try arena.allocTensor(&.{ 1, 64, 4, 128 }, .bfloat16);
+    const y_ok_g = try harness.allocGuardedTensor(&arena, &.{ 1, 64, 4, 128 }, .bfloat16, false);
+    const y_mut_g = try harness.allocGuardedTensor(&arena, &.{ 1, 64, 4, 128 }, .bfloat16, true);
     fillBf16(q.hostSlice(u16).?, 777, 0.5);
     fillBf16(k.hostSlice(u16).?, 778, 0.5);
     fillBf16(v.hostSlice(u16).?, 779, 0.5);
@@ -335,7 +471,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sk, .state_in = st_in, .out = y_ok, .state_out = st_out }, meta);
+        _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sk, .state_in = st_in, .out = y_ok_g.view, .state_out = st_out }, meta);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -357,21 +493,19 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
         try enc.setTensorReadOnly(sk, comptime attn.common.bufSlot(root, "sinks"));
         try enc.setTensorReadOnly(st_in, comptime attn.common.bufSlot(root, "state_in"));
-        try enc.setTensor(y_mut, comptime attn.common.bufSlot(root, "out"));
+        try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
         try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
         try enc.setValue(attn.AttnDenseNaxParams, &p, comptime attn.common.paramsSlot(root));
         try enc.dispatchThreadgroups(.{ 2, 4, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
-    var killed: usize = 0;
-    for (y_ok.hostSlice(u16).?, y_mut.hostSlice(u16).?) |a, b| {
-        if (a != b) killed += 1;
-    }
+    const killed = try harness.assertGuardedEqualAndUntouched(y_ok_g, y_mut_g, "dense_nax_mut");
     try std.testing.expect(killed > 100);
-    std.debug.print("[pkg-a] 1. nax_attention dense: ALL 28 0-ULP cases PASS (bf16+f16+multi-pass), mutant killed ({d} diffs)\n", .{killed});
+    std.debug.print("[pkg-a] 1. nax_attention dense: ALL {d} 0-ULP cases PASS (bf16+f16+strided+B=2+multi-pass), mutant killed ({d} diffs)\n", .{ case_count, killed });
 
-    // Independent f64 causal+window+sinks oracle with sharp dominant keys (proves dropped key/sink caught).
+    // Independent f64 causal+window+sinks oracle tuned so dropping the last key, dropping the sink,
+    // AND widening the window by 1 key each shift the output by > 0.3 while the kernel matches f64.
     try arena.reset();
     {
         const h: u32 = 4;
@@ -387,21 +521,25 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         const sti = try arena.allocTensor(&.{1}, .float32);
         const sto = try arena.allocTensor(&.{1}, .float32);
         const out_f = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(h), 128 }, .bfloat16);
-        fillBf16(q_f.hostSlice(u16).?, 1901, 0.2);
-        fillBf16(k_f.hostSlice(u16).?, 1902, 0.2);
-        fillBf16(v_f.hostSlice(u16).?, 1903, 0.4);
-        // Plant sharp dominant key at the last key of each head so dropping it shifts output strongly.
+        fillBf16(q_f.hostSlice(u16).?, 1901, 0.05);
+        fillBf16(k_f.hostSlice(u16).?, 1902, 0.05);
+        fillBf16(v_f.hostSlice(u16).?, 1903, 0.3);
+        const k_lo_idx: usize = kl - win; // 64
         for (0..hk) |kh| {
-            const kbase = (kh * kl + (kl - 1)) * 128;
-            const vbase = (kh * kl + (kl - 1)) * 128;
+            // Dominant in-window last key (ki = kl - 1 = 95): score ~ 4.07, balanced with sink = 4.0.
+            const klast = (kh * kl + (kl - 1)) * 128;
+            // Dominant just-outside-window key (ki = k_lo - 1 = 63): score ~ 4.75, opposite V sign.
+            const kout = (kh * kl + (k_lo_idx - 1)) * 128;
             for (0..128) |d| {
-                k_f.hostSlice(u16).?[kbase + d] = harness.f32ToBf16Bits(2.5);
-                v_f.hostSlice(u16).?[vbase + d] = harness.f32ToBf16Bits(if (d % 2 == 0) 3.0 else -3.0);
+                k_f.hostSlice(u16).?[klast + d] = harness.f32ToBf16Bits(0.6);
+                v_f.hostSlice(u16).?[klast + d] = harness.f32ToBf16Bits(if (d % 2 == 0) 3.0 else -3.0);
+                k_f.hostSlice(u16).?[kout + d] = harness.f32ToBf16Bits(0.7);
+                v_f.hostSlice(u16).?[kout + d] = harness.f32ToBf16Bits(if (d % 2 == 0) -3.0 else 3.0);
             }
         }
         for (0..h) |hi| {
-            for (0..128) |d| q_f.hostSlice(u16).?[(hi * ql + (ql - 1)) * 128 + d] = harness.f32ToBf16Bits(2.5);
-            sk_f.hostSlice(u16).?[hi] = harness.f32ToBf16Bits(0.5);
+            for (0..128) |d| q_f.hostSlice(u16).?[(hi * ql + (ql - 1)) * 128 + d] = harness.f32ToBf16Bits(0.6);
+            sk_f.hostSlice(u16).?[hi] = harness.f32ToBf16Bits(4.0);
         }
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -423,6 +561,8 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         const c_pos: usize = kl - 1;
         var max_err: f64 = 0.0;
         var drop_last_err: f64 = 0.0;
+        var no_sink_err: f64 = 0.0;
+        var wider_win_err: f64 = 0.0;
         for (0..h) |hi| {
             const kh = hi / (h / hk);
             var scores_full: [96]f64 = undefined;
@@ -430,38 +570,63 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
             const sink_val: f64 = @floatCast(bf16ToF32(sk_f.hostSlice(u16).?[hi]));
             var m_full: f64 = sink_val;
             var m_drop: f64 = sink_val;
-            for (k_lo..kl) |ki| {
+            var m_nosink: f64 = -std.math.inf(f64);
+            var m_wide: f64 = sink_val;
+            for ((k_lo - 1)..kl) |ki| {
                 var dot: f64 = 0.0;
                 for (0..128) |d| {
                     dot += @as(f64, bf16ToF32(q_f.hostSlice(u16).?[(hi * ql + q_pos) * 128 + d])) *
                         @as(f64, bf16ToF32(k_f.hostSlice(u16).?[(kh * kl + ki) * 128 + d]));
                 }
                 scores_full[ki] = dot * @as(f64, scale);
-                if (scores_full[ki] > m_full) m_full = scores_full[ki];
-                if (ki + 1 < kl and scores_full[ki] > m_drop) m_drop = scores_full[ki];
+                if (scores_full[ki] > m_wide) m_wide = scores_full[ki];
+                if (ki >= k_lo) {
+                    if (scores_full[ki] > m_full) m_full = scores_full[ki];
+                    if (scores_full[ki] > m_nosink) m_nosink = scores_full[ki];
+                    if (ki + 1 < kl and scores_full[ki] > m_drop) m_drop = scores_full[ki];
+                }
             }
             var l_full: f64 = @exp(sink_val - m_full);
             var l_drop: f64 = @exp(sink_val - m_drop);
-            for (k_lo..kl) |ki| {
-                l_full += @exp(scores_full[ki] - m_full);
-                if (ki + 1 < kl) l_drop += @exp(scores_full[ki] - m_drop);
+            var l_nosink: f64 = 0.0;
+            var l_wide: f64 = @exp(sink_val - m_wide);
+            for ((k_lo - 1)..kl) |ki| {
+                l_wide += @exp(scores_full[ki] - m_wide);
+                if (ki >= k_lo) {
+                    l_full += @exp(scores_full[ki] - m_full);
+                    l_nosink += @exp(scores_full[ki] - m_nosink);
+                    if (ki + 1 < kl) l_drop += @exp(scores_full[ki] - m_drop);
+                }
             }
             for (0..128) |d| {
                 var acc_f: f64 = 0.0;
                 var acc_d: f64 = 0.0;
-                for (k_lo..kl) |ki| {
+                var acc_ns: f64 = 0.0;
+                var acc_w: f64 = 0.0;
+                for ((k_lo - 1)..kl) |ki| {
                     const vv: f64 = @floatCast(bf16ToF32(v_f.hostSlice(u16).?[(kh * kl + ki) * 128 + d]));
-                    acc_f += @exp(scores_full[ki] - m_full) * vv;
-                    if (ki + 1 < kl) acc_d += @exp(scores_full[ki] - m_drop) * vv;
+                    acc_w += @exp(scores_full[ki] - m_wide) * vv;
+                    if (ki >= k_lo) {
+                        acc_f += @exp(scores_full[ki] - m_full) * vv;
+                        acc_ns += @exp(scores_full[ki] - m_nosink) * vv;
+                        if (ki + 1 < kl) acc_d += @exp(scores_full[ki] - m_drop) * vv;
+                    }
                 }
                 const got: f64 = @floatCast(bf16ToF32(out_f.hostSlice(u16).?[(q_pos * h + hi) * 128 + d]));
                 max_err = @max(max_err, @abs(got - acc_f / l_full));
                 drop_last_err = @max(drop_last_err, @abs(got - acc_d / l_drop));
+                no_sink_err = @max(no_sink_err, @abs(got - acc_ns / l_nosink));
+                wider_win_err = @max(wider_win_err, @abs(got - acc_w / l_wide));
             }
         }
         try std.testing.expect(max_err < 0.025);
-        try std.testing.expect(drop_last_err > 1.0);
-        std.debug.print("[pkg-a] 1. f64 dominant-key oracle PASS (max_err={d:.5}, drop_last_ctrl={d:.3})\n", .{ max_err, drop_last_err });
+        try std.testing.expect(drop_last_err > 0.3);
+        try std.testing.expect(no_sink_err > 0.3);
+        try std.testing.expect(wider_win_err > 0.3);
+        std.debug.print(
+            "[pkg-a] 1. f64 sharp oracle PASS (max_err={d:.5}, drop_last={d:.3}, no_sink={d:.3}, wider_win={d:.3})\n",
+            .{ max_err, drop_last_err, no_sink_err, wider_win_err },
+        );
     }
 }
 
@@ -469,7 +634,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
 // 2. NAX 256-Q8 Prefill Attention (`bf16` + `f16` + mutant)
 // ══════════════════════════════════════════════════════════════════════════════
 
-test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
+test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + strided V + B=2 + mutant)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -481,37 +646,56 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const cases = [_]struct { ql: u32, kl: u32, dt: qs.DType }{
-        .{ .ql = 128, .kl = 512, .dt = .bfloat16 },
-        .{ .ql = 100, .kl = 300, .dt = .bfloat16 },
-        .{ .ql = 64, .kl = 64, .dt = .bfloat16 },
-        .{ .ql = 64, .kl = 300, .dt = .bfloat16 },
-        .{ .ql = 100, .kl = 300, .dt = .float16 },
+    const cases = [_]struct { b: u32, h: u32, hk: u32, ql: u32, kl: u32, kv_cap: u32, transposed_v: bool, dt: qs.DType }{
+        .{ .b = 1, .h = 6, .hk = 1, .ql = 128, .kl = 512, .kv_cap = 512, .transposed_v = false, .dt = .bfloat16 },
+        .{ .b = 1, .h = 6, .hk = 1, .ql = 100, .kl = 300, .kv_cap = 352, .transposed_v = false, .dt = .bfloat16 },
+        .{ .b = 1, .h = 6, .hk = 1, .ql = 64, .kl = 64, .kv_cap = 64, .transposed_v = false, .dt = .bfloat16 },
+        .{ .b = 2, .h = 24, .hk = 4, .ql = 100, .kl = 260, .kv_cap = 320, .transposed_v = true, .dt = .bfloat16 },
+        .{ .b = 1, .h = 6, .hk = 1, .ql = 100, .kl = 300, .kv_cap = 352, .transposed_v = false, .dt = .float16 },
+        .{ .b = 2, .h = 24, .hk = 4, .ql = 100, .kl = 260, .kv_cap = 320, .transposed_v = true, .dt = .float16 },
     };
 
     for (cases, 0..) |cs, ci| {
         try arena.reset();
-        const h: u32 = 6;
-        const hk: u32 = 1;
         const nq = (cs.ql + 63) / 64;
         const nk = (cs.kl + 31) / 32;
+        const cap = @max(cs.kv_cap, cs.kl);
         const scale: f32 = 1.0 / 16.0;
 
-        const q_dummy = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(cs.ql), 256 }, cs.dt);
-        const k_dummy = try arena.allocTensor(&.{ 1, @intCast(hk), @intCast(cs.kl), 256 }, cs.dt);
-        const v = try arena.allocTensor(&.{ 1, @intCast(hk), @intCast(cs.kl), 256 }, cs.dt);
-        const qi = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(cs.ql), 256 }, .int8);
-        const ki = try arena.allocTensor(&.{ 1, @intCast(hk), @intCast(cs.kl), 256 }, .int8);
-        const qs_t = try arena.allocTensor(&.{@intCast(h * nq)}, .float32);
-        const ks_t = try arena.allocTensor(&.{@intCast(hk * nk)}, .float32);
+        const q_dummy = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.h), @intCast(cs.ql), 256 }, cs.dt);
+        const k_dummy = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.hk), @intCast(cs.kl), 256 }, cs.dt);
+        const v = if (cs.transposed_v) blk: {
+            const raw = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cap), @intCast(cs.hk), 256 }, cs.dt);
+            fillFloat16OrBf16(raw, 2000 + ci * 11, 0.5);
+            break :blk makeStridedView4(
+                raw,
+                .{ @intCast(cs.b), @intCast(cs.hk), @intCast(cs.kl), 256 },
+                .{ @intCast(@as(usize, cap) * cs.hk * 256), 256, @intCast(@as(usize, cs.hk) * 256), 1 },
+            );
+        } else if (cap > cs.kl) blk: {
+            const raw = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.hk), @intCast(cap), 256 }, cs.dt);
+            fillFloat16OrBf16(raw, 2000 + ci * 11, 0.5);
+            break :blk makeStridedView4(
+                raw,
+                .{ @intCast(cs.b), @intCast(cs.hk), @intCast(cs.kl), 256 },
+                .{ @intCast(@as(usize, cs.hk) * cap * 256), @intCast(@as(usize, cap) * 256), 256, 1 },
+            );
+        } else blk: {
+            const raw = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.hk), @intCast(cs.kl), 256 }, cs.dt);
+            fillFloat16OrBf16(raw, 2000 + ci * 11, 0.5);
+            break :blk raw;
+        };
+        const qi = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.h), @intCast(cs.ql), 256 }, .int8);
+        const ki = try arena.allocTensor(&.{ @intCast(cs.b), @intCast(cs.hk), @intCast(cs.kl), 256 }, .int8);
+        const qs_t = try arena.allocTensor(&.{@intCast(cs.b * cs.h * nq)}, .float32);
+        const ks_t = try arena.allocTensor(&.{@intCast(cs.b * cs.hk * nk)}, .float32);
         const sk = try arena.allocTensor(&.{1}, cs.dt);
         const st_in = try arena.allocTensor(&.{1}, .float32);
         const st_out = try arena.allocTensor(&.{1}, .float32);
         const params_t = try arena.allocTensor(&.{16}, .int32);
-        const out_v1_g = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(cs.ql), @intCast(h), 256 }, cs.dt, false);
-        const out_v2_g = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(cs.ql), @intCast(h), 256 }, cs.dt, true);
+        const out_v1_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(cs.b), @intCast(cs.ql), @intCast(cs.h), 256 }, cs.dt, false);
+        const out_v2_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(cs.b), @intCast(cs.ql), @intCast(cs.h), 256 }, cs.dt, true);
 
-        fillFloat16OrBf16(v, 2000 + ci * 11, 0.5);
         fillI8(qi.hostSlice(i8).?, 2001 + ci * 11);
         fillI8(ki.hostSlice(i8).?, 2002 + ci * 11);
         fillF32Pos(qs_t.hostSlice(f32).?, 2003 + ci * 11, 0.005, 0.02);
@@ -520,8 +704,8 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
         const nq_al = cs.ql / 64;
         const nk_al = cs.kl / 32;
         const pvals = [16]i32{
-            1,                       @intCast(h),               256,                      @intCast(cs.ql),
-            @intCast(cs.kl),         @intCast(h / hk),          @bitCast(scale),          @intCast(nq),
+            @intCast(cs.b),          @intCast(cs.h),            256,                      @intCast(cs.ql),
+            @intCast(cs.kl),         @intCast(cs.h / cs.hk),    @bitCast(scale),          @intCast(nq),
             @intCast(nk),            @intCast(nq_al),           @intCast(nk_al),          @intCast(cs.ql - nq_al * 64),
             @intCast(cs.kl - nk_al * 32), @as(i32, @intCast(cs.kl)) - @as(i32, @intCast(cs.ql)), 0, @intCast(nk),
         };
@@ -537,21 +721,21 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
         const outs_v1 = [_]qs.Tensor{ out_v1_g.view, st_out };
         var v1c = try compileV1(alloc, &ctx, "msv_nax_attn_256_q8", &.{ "q", "k", "v", "sinks", "state", "params", "qi", "ki", "qs", "ks" }, &.{ "out", "state_out" }, v1_nax_256q8_entry, v1_hdr, &ins_v1, &outs_v1, &targs);
         defer v1c.deinit(alloc);
-        try execV1(&ctx, &v1c, &ins_v1, &outs_v1, .{ nq * 256, h, 1 }, .{ 256, 1, 1 });
+        try execV1(&ctx, &v1c, &ins_v1, &outs_v1, .{ nq * 256, cs.h, cs.b }, .{ 256, 1, 1 });
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         _ = try attn.nax_attention.encodeDenseNax256Q8(ctx.dev, &ctx.pipelines, &enc, .{
             .qi = qi, .ki = ki, .qs_buf = qs_t, .ks = ks_t, .v = v, .sinks = sk, .state_in = st_in, .out = out_v2_g.view, .state_out = st_out,
         }, .{
-            .B = 1, .H = h, .HKV = hk, .qL = cs.ql, .kL = cs.kl, .scale = scale,
-            .v_strides = .{ @intCast(hk * cs.kl * 256), @intCast(cs.kl * 256), 256 },
-            .o_strides = .{ @intCast(cs.ql * h * 256), 256, @intCast(h * 256) },
+            .B = cs.b, .H = cs.h, .HKV = cs.hk, .qL = cs.ql, .kL = cs.kl, .scale = scale,
+            .v_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
+            .o_strides = .{ @intCast(@as(usize, cs.ql) * cs.h * 256), 256, @intCast(@as(usize, cs.h) * 256) },
         });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try verifyGuardedExact("nax_256q8", out_v1_g, out_v2_g, @as(usize, cs.ql) * h * 256);
+        try verifyGuardedExact("nax_256q8", out_v1_g, out_v2_g, @as(usize, cs.b) * @as(usize, cs.ql) * cs.h * 256);
     }
     // Compiled GPU mutant: drop last key block in 256q8_wm4_bf16 -> must diverge.
     {
@@ -567,8 +751,8 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
         const sk = try arena.allocTensor(&.{1}, .bfloat16);
         const st_in = try arena.allocTensor(&.{1}, .float32);
         const st_out = try arena.allocTensor(&.{1}, .float32);
-        const y_ok = try arena.allocTensor(&.{ 1, 64, 6, 256 }, .bfloat16);
-        const y_mut = try arena.allocTensor(&.{ 1, 64, 6, 256 }, .bfloat16);
+        const y_ok_g = try harness.allocGuardedTensor(&arena, &.{ 1, 64, 6, 256 }, .bfloat16, false);
+        const y_mut_g = try harness.allocGuardedTensor(&arena, &.{ 1, 64, 6, 256 }, .bfloat16, true);
         fillI8(qi.hostSlice(i8).?, 2901);
         fillI8(ki.hostSlice(i8).?, 2902);
         fillF32Pos(qs_t.hostSlice(f32).?, 2903, 0.005, 0.02);
@@ -578,7 +762,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             _ = try attn.nax_attention.encodeDenseNax256Q8(ctx.dev, &ctx.pipelines, &enc, .{
-                .qi = qi, .ki = ki, .qs_buf = qs_t, .ks = ks_t, .v = v, .sinks = sk, .state_in = st_in, .out = y_ok, .state_out = st_out,
+                .qi = qi, .ki = ki, .qs_buf = qs_t, .ks = ks_t, .v = v, .sinks = sk, .state_in = st_in, .out = y_ok_g.view, .state_out = st_out,
             }, .{ .B = 1, .H = 6, .HKV = 1, .qL = 64, .kL = 128, .scale = 1.0 / 16.0, .v_strides = .{ 128 * 256, 128 * 256, 256 }, .o_strides = .{ 64 * 6 * 256, 256, 6 * 256 } });
             enc.end();
             _ = try cb.commitAndWait();
@@ -601,19 +785,16 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + mutant)" {
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(sk, comptime attn.common.bufSlot(root, "sinks"));
             try enc.setTensorReadOnly(st_in, comptime attn.common.bufSlot(root, "state_in"));
-            try enc.setTensor(y_mut, comptime attn.common.bufSlot(root, "out"));
+            try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
             try enc.setValue(attn.AttnDenseNax256Q8Params, &p, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 6, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var killed: usize = 0;
-        for (y_ok.hostSlice(u16).?, y_mut.hostSlice(u16).?) |a, b| {
-            if (a != b) killed += 1;
-        }
+        const killed = try harness.assertGuardedEqualAndUntouched(y_ok_g, y_mut_g, "nax_256q8_mut");
         try std.testing.expect(killed > 100);
-        std.debug.print("[pkg-a] 2. nax_attention 256q8: ALL 5 0-ULP cases PASS (bf16+f16), mutant killed ({d} diffs)\n", .{killed});
+        std.debug.print("[pkg-a] 2. nax_attention 256q8: ALL {d} 0-ULP cases PASS (bf16+f16+HKV>1+stridedV+B=2), mutant killed ({d} diffs)\n", .{ cases.len, killed });
     }
 }
 
@@ -630,6 +811,7 @@ fn runLaneCase(
     w: u32,
     total_keys: u32,
     cap: u32,
+    transposed_kv: bool,
     max_depth: u32,
     depths_slice: []const i32,
     paths_slice: []const i32,
@@ -641,17 +823,42 @@ fn runLaneCase(
     const cap_use = @max(cap, total_keys);
 
     const q = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(w), 256 }, .bfloat16);
-    const k_full = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(cap_use), 256 }, .bfloat16);
-    const v_full = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(cap_use), 256 }, .bfloat16);
     fillBf16(q.hostSlice(u16).?, seed, 0.8);
-    fillBf16(k_full.hostSlice(u16).?, seed + 1, 0.8);
-    fillBf16(v_full.hostSlice(u16).?, seed + 2, 0.8);
 
-    // Strided view of first total_keys rows
-    var k_view = k_full;
-    k_view.shape[2] = @intCast(total_keys);
-    var v_view = v_full;
-    v_view.shape[2] = @intCast(total_keys);
+    const k_view = if (transposed_kv) blk: {
+        const raw = try arena.allocTensor(&.{ 1, @intCast(cap_use), @intCast(hkv), 256 }, .bfloat16);
+        fillBf16(raw.hostSlice(u16).?, seed + 1, 0.8);
+        break :blk makeStridedView4(
+            raw,
+            .{ 1, @intCast(hkv), @intCast(total_keys), 256 },
+            .{ @intCast(@as(usize, cap_use) * hkv * 256), 256, @intCast(@as(usize, hkv) * 256), 1 },
+        );
+    } else blk: {
+        const raw = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(cap_use), 256 }, .bfloat16);
+        fillBf16(raw.hostSlice(u16).?, seed + 1, 0.8);
+        break :blk makeStridedView4(
+            raw,
+            .{ 1, @intCast(hkv), @intCast(total_keys), 256 },
+            .{ @intCast(@as(usize, hkv) * cap_use * 256), @intCast(@as(usize, cap_use) * 256), 256, 1 },
+        );
+    };
+    const v_view = if (transposed_kv) blk: {
+        const raw = try arena.allocTensor(&.{ 1, @intCast(cap_use), @intCast(hkv), 256 }, .bfloat16);
+        fillBf16(raw.hostSlice(u16).?, seed + 2, 0.8);
+        break :blk makeStridedView4(
+            raw,
+            .{ 1, @intCast(hkv), @intCast(total_keys), 256 },
+            .{ @intCast(@as(usize, cap_use) * hkv * 256), 256, @intCast(@as(usize, hkv) * 256), 1 },
+        );
+    } else blk: {
+        const raw = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(cap_use), 256 }, .bfloat16);
+        fillBf16(raw.hostSlice(u16).?, seed + 2, 0.8);
+        break :blk makeStridedView4(
+            raw,
+            .{ 1, @intCast(hkv), @intCast(total_keys), 256 },
+            .{ @intCast(@as(usize, hkv) * cap_use * 256), @intCast(@as(usize, cap_use) * 256), 256, 1 },
+        );
+    };
 
     const paths_t = try arena.allocTensor(&.{@intCast(w * plan.maxd)}, .int32);
     const depths_t = try arena.allocTensor(&.{@intCast(w)}, .int32);
@@ -732,21 +939,23 @@ fn runLaneCase(
     }
 
     // Run V2 pipeline in one CommandBuffer with buffer barriers
-    const k_sh: i64 = @intCast(@as(usize, cap_use) * 256);
-    const k_ss: i64 = 256;
+    const k_sh = k_view.strides[1];
+    const k_ss = k_view.strides[2];
+    const v_sh = v_view.strides[1];
+    const v_ss = v_view.strides[2];
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         if (plan.ca > 0) {
             _ = try attn.lane_attn.encodeLanePartial(ctx.dev, &ctx.pipelines, &enc, .{
                 .q = q, .k = k_view, .v = v_view, .po = poa_v2, .pm = pma_v2, .pl = pla_v2,
-            }, .{ .plan = plan, .scale = scale, .k_sh = k_sh, .k_ss = k_ss, .v_sh = k_sh, .v_ss = k_ss });
+            }, .{ .plan = plan, .scale = scale, .k_sh = k_sh, .k_ss = k_ss, .v_sh = v_sh, .v_ss = v_ss });
             enc.memoryBarrierBuffers();
         }
         _ = try attn.lane_attn.encodeLaneTail(ctx.dev, &ctx.pipelines, &enc, .{
             .q = q, .k = k_view, .v = v_view, .paths = paths_t, .depths = depths_t,
             .poa = poa_v2, .pma = pma_v2, .pla = pla_v2, .po = pob_v2, .pm = pmb_v2, .pl = plb_v2,
-        }, .{ .plan = plan, .scale = scale, .k_sh = k_sh, .k_ss = k_ss, .v_sh = k_sh, .v_ss = k_ss });
+        }, .{ .plan = plan, .scale = scale, .k_sh = k_sh, .k_ss = k_ss, .v_sh = v_sh, .v_ss = v_ss });
         enc.memoryBarrierBuffers();
         _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{
             .poa = poa_v2, .pma = pma_v2, .pla = pla_v2, .pob = pob_v2, .pmb = pmb_v2, .plb = plb_v2, .out = out_v2_g.view,
@@ -758,7 +967,7 @@ fn runLaneCase(
     try verifyGuardedExact("lane_attn", out_v1_g, out_v2_g, @as(usize, h) * w * 256);
 }
 
-test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + mutant)" {
+test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + trees + transposed KV + isolated mutants)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -767,7 +976,14 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    // Chains: W=16 at L in {24, 40, 300, 330, 600, 1100} with strided CAP=1536
+    // Serial decode W=1 (tail-only L=24, split partial+tail+merge L=1100, and transposed [1,cap,HKV,D] KV)
+    const w1_depths = [_]i32{0};
+    const w1_paths = [_]i32{0};
+    try runLaneCase(alloc, &ctx, &arena, 24, 4, 1, 24, 64, false, 0, &w1_depths, &w1_paths, 2901);
+    try runLaneCase(alloc, &ctx, &arena, 24, 4, 1, 1100, 1536, false, 0, &w1_depths, &w1_paths, 2902);
+    try runLaneCase(alloc, &ctx, &arena, 24, 4, 1, 600, 768, true, 0, &w1_depths, &w1_paths, 2903);
+
+    // Chains: W=16 at L in {24, 40, 300, 330, 600, 1100} with strided CAP=1536 (plus transposed KV at L=600)
     var chain_depths: [16]i32 = undefined;
     var chain_paths: [16 * 16]i32 = undefined;
     for (0..16) |r| {
@@ -775,8 +991,9 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
         for (0..16) |i| chain_paths[r * 16 + i] = @intCast(i);
     }
     for ([_]u32{ 24, 40, 300, 330, 600, 1100 }, 0..) |L, li| {
-        try runLaneCase(alloc, &ctx, &arena, 24, 4, 16, L, 1536, 15, &chain_depths, &chain_paths, 3000 + li * 13);
+        try runLaneCase(alloc, &ctx, &arena, 24, 4, 16, L, 1536, false, 15, &chain_depths, &chain_paths, 3000 + li * 13);
     }
+    try runLaneCase(alloc, &ctx, &arena, 24, 4, 16, 600, 768, true, 15, &chain_depths, &chain_paths, 3199);
 
     // Tree: W=6, MAXD=4 (0 root, 1&2 children of 0, 3 child of 1, 4 child of 2, 5 child of 3) at P in {10, 150, 1021}
     const parents = [_]i32{ -1, 0, 0, 1, 2, 3 };
@@ -792,9 +1009,11 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
         }
     }
     for ([_]u32{ 10, 150, 1021 }, 0..) |P, pi| {
-        try runLaneCase(alloc, &ctx, &arena, 24, 4, 6, P + 6, P + 6, 3, &t_depths, &t_paths, 3500 + pi * 17);
+        try runLaneCase(alloc, &ctx, &arena, 24, 4, 6, P + 6, P + 6, false, 3, &t_depths, &t_paths, 3500 + pi * 17);
     }
-    // Compiled GPU mutants for lane_partial, lane_tail, and lane_merge -> all 3 must diverge.
+
+    // Compiled GPU mutants for lane_partial, lane_tail, and lane_merge — strictly isolated output
+    // buffers so 3a and 3b NEVER overwrite clean pma/pla/pmb/plb consumed by 3c.
     {
         try arena.reset();
         const plan = try attn.lane_attn.LanePlan.init(24, 4, 16, 1100, 15);
@@ -811,29 +1030,38 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
 
         const pa_rows: usize = 4 * @as(usize, plan.ca) * plan.rp;
         const pb_rows: usize = 4 * @as(usize, plan.ncb) * 16 * 16;
-        const poa = try arena.allocTensor(&.{@intCast(pa_rows * 256)}, .float32);
-        const pma = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
-        const pla = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        // Clean golden intermediate & output buffers (never written by any mutant)
+        const poa_ok = try arena.allocTensor(&.{@intCast(pa_rows * 256)}, .float32);
+        const pma_ok = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        const pla_ok = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        const pob_ok = try arena.allocTensor(&.{@intCast(pb_rows * 256)}, .float32);
+        const pmb_ok = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const plb_ok = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const out_ok_g = try harness.allocGuardedTensor(&arena, &.{ 1, 24, 16, 256 }, .bfloat16, false);
+
+        // Dedicated mutant output buffers (3a, 3b, 3c fully disjoint)
         const poa_m = try arena.allocTensor(&.{@intCast(pa_rows * 256)}, .float32);
-        const pob = try arena.allocTensor(&.{@intCast(pb_rows * 256)}, .float32);
-        const pmb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
-        const plb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const pma_m = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+        const pla_m = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
         const pob_m = try arena.allocTensor(&.{@intCast(pb_rows * 256)}, .float32);
-        const out_ok = try arena.allocTensor(&.{ 1, 24, 16, 256 }, .bfloat16);
-        const out_m = try arena.allocTensor(&.{ 1, 24, 16, 256 }, .bfloat16);
+        const pmb_m = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const plb_m = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+        const out_ctrl_g = try harness.allocGuardedTensor(&arena, &.{ 1, 24, 16, 256 }, .bfloat16, true);
+        const out_m_g = try harness.allocGuardedTensor(&arena, &.{ 1, 24, 16, 256 }, .bfloat16, true);
         const sh: i64 = 1100 * 256;
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try attn.lane_attn.encodeLanePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .po = poa, .pm = pma, .pl = pla }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 });
+            _ = try attn.lane_attn.encodeLanePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .po = poa_ok, .pm = pma_ok, .pl = pla_ok }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 });
             enc.memoryBarrierBuffers();
-            _ = try attn.lane_attn.encodeLaneTail(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .paths = paths_t, .depths = depths_t, .poa = poa, .pma = pma, .pla = pla, .po = pob, .pm = pmb, .pl = plb }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 });
+            _ = try attn.lane_attn.encodeLaneTail(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .paths = paths_t, .depths = depths_t, .poa = poa_ok, .pma = pma_ok, .pla = pla_ok, .po = pob_ok, .pm = pmb_ok, .pl = plb_ok }, .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 });
             enc.memoryBarrierBuffers();
-            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{ .poa = poa, .pma = pma, .pla = pla, .pob = pob, .pmb = pmb, .plb = plb, .out = out_ok }, plan);
+            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{ .poa = poa_ok, .pma = pma_ok, .pla = pla_ok, .pob = pob_ok, .pmb = pmb_ok, .plb = plb_ok, .out = out_ok_g.view }, plan);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        // Mutant 3a: lane_partial drops a key
+
+        // Mutant 3a: lane_partial drops a key -> writes ONLY to poa_m/pma_m/pla_m
         const mp_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_partial_d256_bf16_metal_msl, "const float s0 = (base_key + 0 < n0) ? (S[base_i + 0] * p.qs__op_scale) : -INFINITY;", "const float s0 = (base_key + 16 < n0) ? (S[base_i + 0] * p.qs__op_scale) : -INFINITY;");
         defer alloc.free(mp_src);
         const mp_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = mp_src, .math_mode = .mlx_safe });
@@ -852,18 +1080,18 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensor(poa_m, comptime attn.common.bufSlot(root, "po"));
-            try enc.setTensor(pma, comptime attn.common.bufSlot(root, "pm"));
-            try enc.setTensor(pla, comptime attn.common.bufSlot(root, "pl"));
+            try enc.setTensor(pma_m, comptime attn.common.bufSlot(root, "pm"));
+            try enc.setTensor(pla_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLanePartialParams, &pp, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
         var kp: usize = 0;
-        for (poa.hostSlice(u32).?, poa_m.hostSlice(u32).?) |a, b| if (a != b) { kp += 1; };
+        for (poa_ok.hostSlice(u32).?, poa_m.hostSlice(u32).?) |a, b| if (a != b) { kp += 1; };
         try std.testing.expect(kp > 100);
 
-        // Mutant 3b: lane_tail drops last key
+        // Mutant 3b: lane_tail drops last key -> reads CLEAN poa_ok/pma_ok/pla_ok, writes ONLY to pob_m/pmb_m/plb_m
         const mt_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_tail_d256_bf16_metal_msl, "(base_key + 0 < lim) ? (v.x * p.qs__op_scale) : -INFINITY,", "(base_key + 1 < lim) ? (v.x * p.qs__op_scale) : -INFINITY,");
         defer alloc.free(mt_src);
         const mt_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = mt_src, .math_mode = .mlx_safe });
@@ -883,22 +1111,34 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(paths_t, comptime attn.common.bufSlot(root, "paths"));
             try enc.setTensorReadOnly(depths_t, comptime attn.common.bufSlot(root, "depths"));
-            try enc.setTensorReadOnly(poa, comptime attn.common.bufSlot(root, "poa"));
-            try enc.setTensorReadOnly(pma, comptime attn.common.bufSlot(root, "pma"));
-            try enc.setTensorReadOnly(pla, comptime attn.common.bufSlot(root, "pla"));
+            try enc.setTensorReadOnly(poa_ok, comptime attn.common.bufSlot(root, "poa"));
+            try enc.setTensorReadOnly(pma_ok, comptime attn.common.bufSlot(root, "pma"));
+            try enc.setTensorReadOnly(pla_ok, comptime attn.common.bufSlot(root, "pla"));
             try enc.setTensor(pob_m, comptime attn.common.bufSlot(root, "po"));
-            try enc.setTensor(pmb, comptime attn.common.bufSlot(root, "pm"));
-            try enc.setTensor(plb, comptime attn.common.bufSlot(root, "pl"));
+            try enc.setTensor(pmb_m, comptime attn.common.bufSlot(root, "pm"));
+            try enc.setTensor(plb_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLaneTailParams, &pt, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
         var kt_mut: usize = 0;
-        for (pob.hostSlice(u32).?, pob_m.hostSlice(u32).?) |a, b| if (a != b) { kt_mut += 1; };
+        for (pob_ok.hostSlice(u32).?, pob_m.hostSlice(u32).?) |a, b| if (a != b) { kt_mut += 1; };
         try std.testing.expect(kt_mut > 100);
 
-        // Mutant 3c: lane_merge skips last tail chunk
+        // Positive control before Mutant 3c: unmutated lane_merge on clean intermediates MUST match out_ok_g (0 diffs)
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.lane_attn.encodeLaneMerge(ctx.dev, &ctx.pipelines, &enc, .{
+                .poa = poa_ok, .pma = pma_ok, .pla = pla_ok, .pob = pob_ok, .pmb = pmb_ok, .plb = plb_ok, .out = out_ctrl_g.view,
+            }, plan);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try verifyGuardedExact("lane_merge_clean_ctrl", out_ok_g, out_ctrl_g, 24 * 16 * 256);
+
+        // Mutant 3c: lane_merge skips last tail chunk -> reads CLEAN poa_ok..plb_ok, must diverge from out_ok_g
         const mm_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, "for (int c = 0; c < p.qs__op_ncb; ++c)", "for (int c = 0; c + 1 < p.qs__op_ncb; ++c)");
         defer alloc.free(mm_src);
         const mm_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .msl_source = mm_src, .math_mode = .mlx_safe });
@@ -911,22 +1151,21 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (chains + trees + m
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             enc.setPipeline(mm_pso);
-            try enc.setTensorReadOnly(poa, comptime attn.common.bufSlot(root, "poa"));
-            try enc.setTensorReadOnly(pma, comptime attn.common.bufSlot(root, "pma"));
-            try enc.setTensorReadOnly(pla, comptime attn.common.bufSlot(root, "pla"));
-            try enc.setTensorReadOnly(pob, comptime attn.common.bufSlot(root, "pob"));
-            try enc.setTensorReadOnly(pmb, comptime attn.common.bufSlot(root, "pmb"));
-            try enc.setTensorReadOnly(plb, comptime attn.common.bufSlot(root, "plb"));
-            try enc.setTensor(out_m, comptime attn.common.bufSlot(root, "out"));
+            try enc.setTensorReadOnly(poa_ok, comptime attn.common.bufSlot(root, "poa"));
+            try enc.setTensorReadOnly(pma_ok, comptime attn.common.bufSlot(root, "pma"));
+            try enc.setTensorReadOnly(pla_ok, comptime attn.common.bufSlot(root, "pla"));
+            try enc.setTensorReadOnly(pob_ok, comptime attn.common.bufSlot(root, "pob"));
+            try enc.setTensorReadOnly(pmb_ok, comptime attn.common.bufSlot(root, "pmb"));
+            try enc.setTensorReadOnly(plb_ok, comptime attn.common.bufSlot(root, "plb"));
+            try enc.setTensor(out_m_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnLaneMergeParams, &pm, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 4, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var km: usize = 0;
-        for (out_ok.hostSlice(u16).?, out_m.hostSlice(u16).?) |a, b| if (a != b) { km += 1; };
+        const km = try harness.assertGuardedEqualAndUntouched(out_ok_g, out_m_g, "lane_merge_mut");
         try std.testing.expect(km > 100);
-        std.debug.print("[pkg-a] 3. lane_attn partial+tail+merge: ALL 9 chain+tree 0-ULP cases PASS, 3 mutants killed (p={d}, t={d}, m={d})\n", .{ kp, kt_mut, km });
+        std.debug.print("[pkg-a] 3. lane_attn partial+tail+merge: ALL 13 W=1/chain/tree/transposed 0-ULP cases PASS, 3 isolated mutants killed (p={d}, t={d}, m={d})\n", .{ kp, kt_mut, km });
     }
 }
 
@@ -942,6 +1181,7 @@ fn runQkvMppCase(
     gqa: u32,
     t_q: u32,
     t_k: u32,
+    kv_cap: u32,
     bits: u8,
     gs: u32,
     dt: qs.DType,
@@ -950,30 +1190,38 @@ fn runQkvMppCase(
     try arena.reset();
     const mpad = attn.qkv_mpp.paddedRows(gqa, t_q);
     const nsplit = attn.qkv_mpp.splits(t_k);
+    const cap = @max(kv_cap, t_k);
     const vpw: u32 = 32 / @as(u32, bits);
     const qwords: u32 = 256 / vpw;
     const ng: u32 = 256 / gs;
     const scale: f32 = 1.0 / 16.0;
 
     const q = try arena.allocTensor(&.{ @intCast(h_kv), @intCast(mpad), 256 }, dt);
-    const kq = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(qwords) }, .uint32);
-    const ksc = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, dt);
-    const kbi = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, dt);
-    const vq = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(qwords) }, .uint32);
-    const vsc = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, dt);
-    const vbi = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, dt);
+    const kq_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(qwords) }, .uint32);
+    const ksc_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(ng) }, dt);
+    const kbi_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(ng) }, dt);
+    const vq_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(qwords) }, .uint32);
+    const vsc_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(ng) }, dt);
+    const vbi_raw = try arena.allocTensor(&.{ 1, @intCast(h_kv), @intCast(cap), @intCast(ng) }, dt);
     const scl_t = try arena.allocTensor(&.{1}, .float32);
     const tk_t = try arena.allocTensor(&.{1}, .int32);
     scl_t.hostSlice(f32).?[0] = scale;
     tk_t.hostSlice(i32).?[0] = @intCast(t_k);
 
     fillFloat16OrBf16(q, seed, 0.5);
-    fillU32(kq.hostSlice(u32).?, seed + 1);
-    fillFloat16OrBf16(ksc, seed + 2, 0.05);
-    fillFloat16OrBf16(kbi, seed + 3, 0.05);
-    fillU32(vq.hostSlice(u32).?, seed + 4);
-    fillFloat16OrBf16(vsc, seed + 5, 0.05);
-    fillFloat16OrBf16(vbi, seed + 6, 0.05);
+    fillU32(kq_raw.hostSlice(u32).?, seed + 1);
+    fillFloat16OrBf16(ksc_raw, seed + 2, 0.05);
+    fillFloat16OrBf16(kbi_raw, seed + 3, 0.05);
+    fillU32(vq_raw.hostSlice(u32).?, seed + 4);
+    fillFloat16OrBf16(vsc_raw, seed + 5, 0.05);
+    fillFloat16OrBf16(vbi_raw, seed + 6, 0.05);
+
+    const kq = makeStridedView4(kq_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(qwords) }, .{ @intCast(@as(usize, h_kv) * cap * qwords), @intCast(@as(usize, cap) * qwords), @intCast(qwords), 1 });
+    const ksc = makeStridedView4(ksc_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, .{ @intCast(@as(usize, h_kv) * cap * ng), @intCast(@as(usize, cap) * ng), @intCast(ng), 1 });
+    const kbi = makeStridedView4(kbi_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, .{ @intCast(@as(usize, h_kv) * cap * ng), @intCast(@as(usize, cap) * ng), @intCast(ng), 1 });
+    const vq = makeStridedView4(vq_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(qwords) }, .{ @intCast(@as(usize, h_kv) * cap * qwords), @intCast(@as(usize, cap) * qwords), @intCast(qwords), 1 });
+    const vsc = makeStridedView4(vsc_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, .{ @intCast(@as(usize, h_kv) * cap * ng), @intCast(@as(usize, cap) * ng), @intCast(ng), 1 });
+    const vbi = makeStridedView4(vbi_raw, .{ 1, @intCast(h_kv), @intCast(t_k), @intCast(ng) }, .{ @intCast(@as(usize, h_kv) * cap * ng), @intCast(@as(usize, cap) * ng), @intCast(ng), 1 });
 
     const ml_elems: usize = @as(usize, h_kv) * nsplit * mpad;
     const m_v1 = try harness.allocGuardedTensor(arena, &.{ @intCast(h_kv), @intCast(nsplit), @intCast(mpad) }, .float32, false);
@@ -1005,10 +1253,10 @@ fn runQkvMppCase(
         .m_out = m_v2.view, .l_out = l_v2.view, .o_out = o_v2.view,
     }, .{
         .h_kv = h_kv, .gqa = gqa, .t_q = t_q, .t_k = t_k, .bits = bits, .gs = gs, .nsplit = nsplit, .scale = scale,
-        .kq_sh = @intCast(@as(usize, t_k) * qwords), .kq_ss = @intCast(qwords),
-        .ks_sh = @intCast(@as(usize, t_k) * ng), .ks_ss = @intCast(ng),
-        .vq_sh = @intCast(@as(usize, t_k) * qwords), .vq_ss = @intCast(qwords),
-        .vs_sh = @intCast(@as(usize, t_k) * ng), .vs_ss = @intCast(ng),
+        .kq_sh = kq.strides[1], .kq_ss = kq.strides[2],
+        .ks_sh = ksc.strides[1], .ks_ss = ksc.strides[2],
+        .vq_sh = vq.strides[1], .vq_ss = vq.strides[2],
+        .vs_sh = vsc.strides[1], .vs_ss = vsc.strides[2],
     });
     enc.end();
     _ = try cb.commitAndWait();
@@ -1018,7 +1266,7 @@ fn runQkvMppCase(
     try verifyGuardedExact("qkv_mpp.o", o_v1, o_v2, ml_elems * 256);
 }
 
-test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all v1 shapes + all MPAD/GS + bf16/f16)" {
+test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + strided cache + one-page-fewer + mutant)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -1027,61 +1275,98 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all v1 shapes + all MP
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    // All 4 v1 qkv_mpp.zig shapes + MPAD={32,40,48} + GS=256 + FP16
-    try runQkvMppCase(alloc, &ctx, &arena, 4, 6, 4, 700, 8, 64, .bfloat16, 4001); // MPAD=24
-    try runQkvMppCase(alloc, &ctx, &arena, 8, 2, 8, 3000, 4, 32, .bfloat16, 4002); // MPAD=16
-    try runQkvMppCase(alloc, &ctx, &arena, 4, 6, 1, 700, 4, 64, .bfloat16, 4003); // MPAD=8
-    try runQkvMppCase(alloc, &ctx, &arena, 2, 7, 8, 72, 8, 128, .bfloat16, 4004); // MPAD=56
-    try runQkvMppCase(alloc, &ctx, &arena, 2, 4, 8, 128, 4, 256, .bfloat16, 4005); // MPAD=32, GS=256
-    try runQkvMppCase(alloc, &ctx, &arena, 2, 5, 8, 128, 8, 64, .bfloat16, 4006); // MPAD=40
-    try runQkvMppCase(alloc, &ctx, &arena, 2, 6, 8, 128, 4, 64, .bfloat16, 4007); // MPAD=48
-    try runQkvMppCase(alloc, &ctx, &arena, 4, 6, 4, 700, 8, 64, .float16, 4008); // FP16 MPAD=24
-    try runQkvMppCase(alloc, &ctx, &arena, 2, 7, 8, 72, 4, 32, .float16, 4009); // FP16 MPAD=56
+    // Cover ALL 28/28 qkv_mpp graphs: BITS in {4, 8} x MPAD in {8, 16, 24, 32, 40, 48, 56} x {bf16, f16},
+    // exercising all 4 v1 shapes, all 4 GS in {32, 64, 128, 256} for both BITS=4 and BITS=8, and padded KV caches.
+    const mpad_geoms = [_]struct { h_kv: u32, gqa: u32, t_q: u32, t_k: u32, kv_cap: u32, gs: u32 }{
+        .{ .h_kv = 4, .gqa = 6, .t_q = 1, .t_k = 700, .kv_cap = 768, .gs = 64 }, // MPAD=8 (incl. b8_m8 & b4_m8)
+        .{ .h_kv = 8, .gqa = 2, .t_q = 8, .t_k = 3000, .kv_cap = 3000, .gs = 32 }, // MPAD=16
+        .{ .h_kv = 4, .gqa = 6, .t_q = 4, .t_k = 700, .kv_cap = 768, .gs = 64 }, // MPAD=24
+        .{ .h_kv = 2, .gqa = 4, .t_q = 8, .t_k = 128, .kv_cap = 192, .gs = 256 }, // MPAD=32, GS=256
+        .{ .h_kv = 2, .gqa = 5, .t_q = 8, .t_k = 128, .kv_cap = 160, .gs = 128 }, // MPAD=40, GS=128
+        .{ .h_kv = 2, .gqa = 6, .t_q = 8, .t_k = 128, .kv_cap = 128, .gs = 32 }, // MPAD=48, GS=32
+        .{ .h_kv = 2, .gqa = 7, .t_q = 8, .t_k = 72, .kv_cap = 128, .gs = 128 }, // MPAD=56, GS=128
+    };
+    var qkv_cases: usize = 0;
+    for ([_]u8{ 4, 8 }) |bits| {
+        for ([_]qs.DType{ .bfloat16, .float16 }) |dt| {
+            for (mpad_geoms, 0..) |g, gi| {
+                // Keep exact v1 tk=3000 on (b4, bf16, m16) and shorter tk=160 on other m16 variants to stay fast.
+                const tk_use: u32 = if (gi == 1 and !(bits == 4 and dt == .bfloat16)) 160 else g.t_k;
+                const cap_use: u32 = if (gi == 1 and !(bits == 4 and dt == .bfloat16)) 224 else g.kv_cap;
+                try runQkvMppCase(alloc, &ctx, &arena, g.h_kv, g.gqa, g.t_q, tk_use, cap_use, bits, g.gs, dt, 4000 + qkv_cases * 17);
+                qkv_cases += 1;
+            }
+        }
+    }
 
-    // Compiled GPU mutant: drop last page in qkv_mpp_b8_m24_bf16 -> must diverge.
+    // Planted "told one page fewer keys" (t_k - 32) check matching v1 `src/attention/qkv_mpp.zig:324`
+    // + Compiled GPU mutant dropping the last page in qkv_mpp_b8_m24_bf16.
     {
         try arena.reset();
         const mq_src = try patchSingleOccurrence(alloc, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, "for (int page = pb; page < pe; ++page)", "for (int page = pb; page + 1 < pe; ++page)");
         defer alloc.free(mq_src);
         const mq_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .msl_source = mq_src, .math_mode = .mlx_safe });
         const q = try arena.allocTensor(&.{ 4, 24, 256 }, .bfloat16);
-        const kq = try arena.allocTensor(&.{ 1, 4, 700, 64 }, .uint32);
-        const ksc = try arena.allocTensor(&.{ 1, 4, 700, 4 }, .bfloat16);
-        const kbi = try arena.allocTensor(&.{ 1, 4, 700, 4 }, .bfloat16);
-        const vq = try arena.allocTensor(&.{ 1, 4, 700, 64 }, .uint32);
-        const vsc = try arena.allocTensor(&.{ 1, 4, 700, 4 }, .bfloat16);
-        const vbi = try arena.allocTensor(&.{ 1, 4, 700, 4 }, .bfloat16);
+        const kq_raw = try arena.allocTensor(&.{ 1, 4, 768, 64 }, .uint32);
+        const ksc_raw = try arena.allocTensor(&.{ 1, 4, 768, 4 }, .bfloat16);
+        const kbi_raw = try arena.allocTensor(&.{ 1, 4, 768, 4 }, .bfloat16);
+        const vq_raw = try arena.allocTensor(&.{ 1, 4, 768, 64 }, .uint32);
+        const vsc_raw = try arena.allocTensor(&.{ 1, 4, 768, 4 }, .bfloat16);
+        const vbi_raw = try arena.allocTensor(&.{ 1, 4, 768, 4 }, .bfloat16);
+        fillBf16(q.hostSlice(u16).?, 4901, 0.5);
+        fillU32(kq_raw.hostSlice(u32).?, 4902);
+        fillBf16(ksc_raw.hostSlice(u16).?, 4903, 0.05);
+        fillBf16(kbi_raw.hostSlice(u16).?, 4904, 0.05);
+        fillU32(vq_raw.hostSlice(u32).?, 4905);
+        fillBf16(vsc_raw.hostSlice(u16).?, 4906, 0.05);
+        fillBf16(vbi_raw.hostSlice(u16).?, 4907, 0.05);
+
+        const kq = makeStridedView4(kq_raw, .{ 1, 4, 700, 64 }, .{ 4 * 768 * 64, 768 * 64, 64, 1 });
+        const ksc = makeStridedView4(ksc_raw, .{ 1, 4, 700, 4 }, .{ 4 * 768 * 4, 768 * 4, 4, 1 });
+        const kbi = makeStridedView4(kbi_raw, .{ 1, 4, 700, 4 }, .{ 4 * 768 * 4, 768 * 4, 4, 1 });
+        const vq = makeStridedView4(vq_raw, .{ 1, 4, 700, 64 }, .{ 4 * 768 * 64, 768 * 64, 64, 1 });
+        const vsc = makeStridedView4(vsc_raw, .{ 1, 4, 700, 4 }, .{ 4 * 768 * 4, 768 * 4, 4, 1 });
+        const vbi = makeStridedView4(vbi_raw, .{ 1, 4, 700, 4 }, .{ 4 * 768 * 4, 768 * 4, 4, 1 });
+
         const m_ok = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
         const l_ok = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
-        const o_ok = try arena.allocTensor(&.{ 4, 2, 24, 256 }, .float32);
+        const o_ok_g = try harness.allocGuardedTensor(&arena, &.{ 4, 2, 24, 256 }, .float32, false);
+        const m_sh = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
+        const l_sh = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
+        const o_sh_g = try harness.allocGuardedTensor(&arena, &.{ 4, 2, 24, 256 }, .float32, true);
         const m_m = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
         const l_m = try arena.allocTensor(&.{ 4, 2, 24 }, .float32);
-        const o_m = try arena.allocTensor(&.{ 4, 2, 24, 256 }, .float32);
-        fillBf16(q.hostSlice(u16).?, 4901, 0.5);
-        fillU32(kq.hostSlice(u32).?, 4902);
-        fillBf16(ksc.hostSlice(u16).?, 4903, 0.05);
-        fillBf16(kbi.hostSlice(u16).?, 4904, 0.05);
-        fillU32(vq.hostSlice(u32).?, 4905);
-        fillBf16(vsc.hostSlice(u16).?, 4906, 0.05);
-        fillBf16(vbi.hostSlice(u16).?, 4907, 0.05);
+        const o_m_g = try harness.allocGuardedTensor(&arena, &.{ 4, 2, 24, 256 }, .float32, true);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try attn.qkv_mpp.encodeQkvMpp(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .kq = kq, .ksc = ksc, .kbi = kbi, .vq = vq, .vsc = vsc, .vbi = vbi, .m_out = m_ok, .l_out = l_ok, .o_out = o_ok }, .{
+            _ = try attn.qkv_mpp.encodeQkvMpp(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .kq = kq, .ksc = ksc, .kbi = kbi, .vq = vq, .vsc = vsc, .vbi = vbi, .m_out = m_ok, .l_out = l_ok, .o_out = o_ok_g.view }, .{
                 .h_kv = 4, .gqa = 6, .t_q = 4, .t_k = 700, .bits = 8, .gs = 64, .nsplit = 2, .scale = 1.0 / 16.0,
-                .kq_sh = 700 * 64, .kq_ss = 64, .ks_sh = 700 * 4, .ks_ss = 4, .vq_sh = 700 * 64, .vq_ss = 64, .vs_sh = 700 * 4, .vs_ss = 4,
+                .kq_sh = 768 * 64, .kq_ss = 64, .ks_sh = 768 * 4, .ks_ss = 4, .vq_sh = 768 * 64, .vq_ss = 64, .vs_sh = 768 * 4, .vs_ss = 4,
             });
             enc.end();
             _ = try cb.commitAndWait();
         }
         {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.qkv_mpp.encodeQkvMpp(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .kq = kq, .ksc = ksc, .kbi = kbi, .vq = vq, .vsc = vsc, .vbi = vbi, .m_out = m_sh, .l_out = l_sh, .o_out = o_sh_g.view }, .{
+                .h_kv = 4, .gqa = 6, .t_q = 4, .t_k = 700 - attn.qkv_mpp.PAGE, .bits = 8, .gs = 64, .nsplit = 2, .scale = 1.0 / 16.0,
+                .kq_sh = 768 * 64, .kq_ss = 64, .ks_sh = 768 * 4, .ks_ss = 4, .vq_sh = 768 * 64, .vq_ss = 64, .vs_sh = 768 * 4, .vs_ss = 4,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const short_diffs = try harness.assertGuardedEqualAndUntouched(o_ok_g, o_sh_g, "qkv_mpp_one_page_fewer");
+        try std.testing.expect(short_diffs > 100);
+        {
             const root = attn.graphs.graph_attn_qkv_mpp_b8_m24_bf16.single;
             const pq: attn.AttnQkvMppParams = .{
                 .tk = 700, .gqa = 6, .tq = 4, .gs = 64, .nsplit = 2, .scale = 1.0 / 16.0,
-                .kq_sh_lo = 700 * 64, .kq_sh_hi = 0, .kq_ss_lo = 64, .kq_ss_hi = 0,
-                .ks_sh_lo = 700 * 4, .ks_sh_hi = 0, .ks_ss_lo = 4, .ks_ss_hi = 0,
-                .vq_sh_lo = 700 * 64, .vq_sh_hi = 0, .vq_ss_lo = 64, .vq_ss_hi = 0,
-                .vs_sh_lo = 700 * 4, .vs_sh_hi = 0, .vs_ss_lo = 4, .vs_ss_hi = 0,
+                .kq_sh_lo = 768 * 64, .kq_sh_hi = 0, .kq_ss_lo = 64, .kq_ss_hi = 0,
+                .ks_sh_lo = 768 * 4, .ks_sh_hi = 0, .ks_ss_lo = 4, .ks_ss_hi = 0,
+                .vq_sh_lo = 768 * 64, .vq_sh_hi = 0, .vq_ss_lo = 64, .vq_ss_hi = 0,
+                .vs_sh_lo = 768 * 4, .vs_sh_hi = 0, .vs_ss_lo = 4, .vs_ss_hi = 0,
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -1095,16 +1380,15 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all v1 shapes + all MP
             try enc.setTensorReadOnly(vbi, comptime attn.common.bufSlot(root, "vbi"));
             try enc.setTensor(m_m, comptime attn.common.bufSlot(root, "m_out"));
             try enc.setTensor(l_m, comptime attn.common.bufSlot(root, "l_out"));
-            try enc.setTensor(o_m, comptime attn.common.bufSlot(root, "o_out"));
+            try enc.setTensor(o_m_g.view, comptime attn.common.bufSlot(root, "o_out"));
             try enc.setValue(attn.AttnQkvMppParams, &pq, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 4, 2 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var kq_mut: usize = 0;
-        for (o_ok.hostSlice(u32).?, o_m.hostSlice(u32).?) |a, b| if (a != b) { kq_mut += 1; };
+        const kq_mut = try harness.assertGuardedEqualAndUntouched(o_ok_g, o_m_g, "qkv_mpp_mut");
         try std.testing.expect(kq_mut > 100);
-        std.debug.print("[pkg-a] 4. qkv_mpp: ALL 9 0-ULP cases PASS (all 7 MPADs, GS=32..256, BITS=4/8, bf16+f16), mutant killed ({d} diffs)\n", .{kq_mut});
+        std.debug.print("[pkg-a] 4. qkv_mpp: ALL {d}/28 graph 0-ULP cases PASS (strided KV, one-page-fewer={d} diffs), mutant killed ({d} diffs)\n", .{ qkv_cases, short_diffs, kq_mut });
     }
 }
 
@@ -1112,7 +1396,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all v1 shapes + all MP
 // 5. DiT / Shared INT8 Quant + Vprep + Flash-INT8 + Rule-7 QSA parity + Mutants
 // ══════════════════════════════════════════════════════════════════════════════
 
-test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-7 qsa parity + mutants" {
+test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + B=2) + vprep + flash_int8 + Rule-7 + mutants" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -1121,16 +1405,33 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    // 5a. All 6 QuantKind arms x {bf16, f16} + Rule-7 parity vs groups/qsa Int8RowQuantCore
-    const quant_cases = [_]struct { kind: attn.int8_attn.QuantKind, h: u32, l: u32, contig: bool, eps: f32, dt: qs.DType }{
-        .{ .kind = .q1_d128, .h = 4, .l = 96, .contig = true, .eps = 1e-20, .dt = .bfloat16 },
-        .{ .kind = .k32_d128_mean, .h = 3, .l = 600, .contig = true, .eps = 1e-20, .dt = .bfloat16 },
-        .{ .kind = .q16_d128_mul, .h = 4, .l = 200, .contig = false, .eps = 1e-6, .dt = .bfloat16 },
-        .{ .kind = .k32_d128_mul, .h = 4, .l = 300, .contig = false, .eps = 1e-6, .dt = .bfloat16 },
-        .{ .kind = .q64_d256, .h = 4, .l = 200, .contig = false, .eps = 1e-6, .dt = .bfloat16 },
-        .{ .kind = .k32_d256_mean, .h = 3, .l = 600, .contig = false, .eps = 1e-6, .dt = .bfloat16 },
-        .{ .kind = .q1_d128, .h = 4, .l = 96, .contig = true, .eps = 1e-20, .dt = .float16 },
-        .{ .kind = .k32_d256_mean, .h = 3, .l = 200, .contig = false, .eps = 1e-6, .dt = .float16 },
+    // 5a-1. ALL 12/12 int8_quant graphs (6 QuantKinds x {bf16, f16}) with genuine transposed [B, L, H, D]
+    // views on all strided arms, B=2 batch coverage, non-unit inner stride (cs=2), and Rule-7 QSA parity.
+    const quant_cases = [_]struct {
+        kind: attn.int8_attn.QuantKind,
+        b: u32,
+        h: u32,
+        l: u32,
+        contig: bool,
+        transposed: bool,
+        col_stride: u32,
+        eps: f32,
+        dt: qs.DType,
+    }{
+        .{ .kind = .q1_d128, .b = 1, .h = 4, .l = 96, .contig = true, .transposed = false, .col_stride = 1, .eps = 1e-20, .dt = .bfloat16 },
+        .{ .kind = .k32_d128_mean, .b = 2, .h = 3, .l = 600, .contig = true, .transposed = false, .col_stride = 1, .eps = 1e-20, .dt = .bfloat16 },
+        .{ .kind = .q16_d128_mul, .b = 2, .h = 4, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .bfloat16 },
+        .{ .kind = .q16_d128_mul, .b = 2, .h = 2, .l = 64, .contig = false, .transposed = false, .col_stride = 2, .eps = 1e-6, .dt = .bfloat16 },
+        .{ .kind = .k32_d128_mul, .b = 1, .h = 4, .l = 300, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .bfloat16 },
+        .{ .kind = .q64_d256, .b = 2, .h = 4, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .bfloat16 },
+        .{ .kind = .k32_d256_mean, .b = 1, .h = 3, .l = 600, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .bfloat16 },
+        // All 6 FP16 graphs
+        .{ .kind = .q1_d128, .b = 2, .h = 4, .l = 96, .contig = true, .transposed = false, .col_stride = 1, .eps = 1e-20, .dt = .float16 },
+        .{ .kind = .k32_d128_mean, .b = 1, .h = 3, .l = 200, .contig = true, .transposed = false, .col_stride = 1, .eps = 1e-20, .dt = .float16 },
+        .{ .kind = .q16_d128_mul, .b = 1, .h = 4, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .float16 },
+        .{ .kind = .k32_d128_mul, .b = 1, .h = 4, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .float16 },
+        .{ .kind = .q64_d256, .b = 1, .h = 4, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .float16 },
+        .{ .kind = .k32_d256_mean, .b = 1, .h = 3, .l = 200, .contig = false, .transposed = true, .col_stride = 1, .eps = 1e-6, .dt = .float16 },
     };
 
     for (quant_cases, 0..) |qc, qi| {
@@ -1138,19 +1439,39 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         const d = qc.kind.headDim();
         const rows = qc.kind.rowsPerBlock();
         const nb = (qc.l + rows - 1) / rows;
-        const blocks = qc.h * nb;
+        const blocks = qc.b * qc.h * nb;
         const sg: u32 = if (qc.contig) 8 else 1;
         const divide = (qc.kind == .q1_d128 or qc.kind == .k32_d128_mean);
 
-        const x = try arena.allocTensor(&.{ 1, @intCast(qc.h), @intCast(qc.l), @intCast(d) }, qc.dt);
-        const mean = try arena.allocTensor(&.{ 1, @intCast(qc.h), 1, @intCast(d) }, qc.dt);
+        const x = if (qc.transposed) blk: {
+            const raw = try arena.allocTensor(&.{ @intCast(qc.b), @intCast(qc.l), @intCast(qc.h), @intCast(d) }, qc.dt);
+            fillFloat16OrBf16(raw, 5000 + qi * 19, 1.0);
+            break :blk makeStridedView4(
+                raw,
+                .{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(d) },
+                .{ @intCast(@as(usize, qc.l) * qc.h * d), @intCast(d), @intCast(@as(usize, qc.h) * d), 1 },
+            );
+        } else if (qc.col_stride > 1) blk: {
+            const ds = d * qc.col_stride;
+            const raw = try arena.allocTensor(&.{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(ds) }, qc.dt);
+            fillFloat16OrBf16(raw, 5000 + qi * 19, 1.0);
+            break :blk makeStridedView4(
+                raw,
+                .{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(d) },
+                .{ @intCast(@as(usize, qc.h) * qc.l * ds), @intCast(@as(usize, qc.l) * ds), @intCast(ds), @intCast(qc.col_stride) },
+            );
+        } else blk: {
+            const raw = try arena.allocTensor(&.{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(d) }, qc.dt);
+            fillFloat16OrBf16(raw, 5000 + qi * 19, 1.0);
+            break :blk raw;
+        };
+        const mean = try arena.allocTensor(&.{ @intCast(qc.b), @intCast(qc.h), 1, @intCast(d) }, qc.dt);
         const eps_t = try allocScalarF32(&arena, qc.eps);
-        fillFloat16OrBf16(x, 5000 + qi * 19, 1.0);
         fillFloat16OrBf16(mean, 5001 + qi * 19, 0.5);
 
-        const q_v1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(qc.h), @intCast(qc.l), @intCast(d) }, .int8, false);
+        const q_v1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(d) }, .int8, false);
         const s_v1 = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, false);
-        const q_v2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(qc.h), @intCast(qc.l), @intCast(d) }, .int8, true);
+        const q_v2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(qc.b), @intCast(qc.h), @intCast(qc.l), @intCast(d) }, .int8, true);
         const s_v2 = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
 
         const ins_v1 = [_]qs.Tensor{ x, if (qc.kind.hasMean()) mean else x, eps_t };
@@ -1175,17 +1496,17 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
             _ = try attn.int8_attn.encodeInt8Quant(ctx.dev, &ctx.pipelines, &enc, .{
                 .x = x, .mean = if (qc.kind.hasMean()) mean else x, .q = q_v2.view, .scales = s_v2.view,
             }, .{
-                .kind = qc.kind, .B = 1, .H = qc.h, .L = qc.l, .contig = qc.contig, .eps = qc.eps,
-                .strides = .{ @intCast(qc.h * qc.l * d), @intCast(qc.l * d), @intCast(d), 1 },
+                .kind = qc.kind, .B = qc.b, .H = qc.h, .L = qc.l, .contig = qc.contig, .eps = qc.eps,
+                .strides = .{ x.strides[0], x.strides[1], x.strides[2], x.strides[3] },
             });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try verifyGuardedExact("int8_quant.q", q_v1, q_v2, @as(usize, qc.h) * qc.l * d);
+        try verifyGuardedExact("int8_quant.q", q_v1, q_v2, @as(usize, qc.b) * @as(usize, qc.h) * qc.l * d);
         try verifyGuardedExact("int8_quant.s", s_v1, s_v2, blocks);
 
         // Rule 7 check: compare against existing groups/qsa Int8RowQuantCore on (D=128, ROWS=1, bf16, contig)
-        if (qc.kind == .q1_d128 and qc.dt == .bfloat16) {
+        if (qc.kind == .q1_d128 and qc.dt == .bfloat16 and qc.b == 1) {
             const q_qsa = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(qc.h), @intCast(qc.l), @intCast(d) }, .int8, true);
             const s_qsa = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
             var cb = try ctx.beginCommandBuffer(false);
@@ -1200,7 +1521,204 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         }
     }
 
-    // 5b. V-prep (bf16 + f16)
+    // 5a-2. Exact v1 `caseQuantizersPinned` (`quantPinInput` + `tieBlocks` + `1e-8` scale floor + transposed [1,L,H,D] views),
+    // including exact FNV-1a 64-bit hashes on mean-free arms AND targeted DIVIDE-flip + scale-floor mutants.
+    {
+        var prng = std.Random.DefaultPrng.init(8128256);
+        const rnd = prng.random();
+        const pin_arms = [_]struct {
+            kind: attn.int8_attn.QuantKind,
+            d: u32,
+            h: u32,
+            l: u32,
+            rows: u32,
+            key: bool,
+            strided: bool,
+            eps: f32,
+            expected_hash: ?u64,
+        }{
+            .{ .kind = .q1_d128, .d = 128, .h = 4, .l = 96, .rows = 1, .key = false, .strided = false, .eps = 1e-20, .expected_hash = 4227379021708612929 },
+            .{ .kind = .k32_d128_mean, .d = 128, .h = 3, .l = 600, .rows = 32, .key = true, .strided = false, .eps = 1e-20, .expected_hash = null },
+            .{ .kind = .q64_d256, .d = 256, .h = 4, .l = 200, .rows = 64, .key = false, .strided = true, .eps = 1e-6, .expected_hash = 17875194357197419973 },
+            .{ .kind = .k32_d256_mean, .d = 256, .h = 3, .l = 600, .rows = 32, .key = true, .strided = true, .eps = 1e-6, .expected_hash = null },
+        };
+        var div_diffs_saved: usize = 0;
+        var fl_diffs_saved: usize = 0;
+        for (pin_arms, 0..) |pa, ai| {
+            try arena.reset();
+            const vals = try quantPinInput(alloc, rnd, pa.h, pa.l, pa.d, pa.rows, pa.key);
+            defer alloc.free(vals);
+            const contig = !pa.strided;
+            const sg: u32 = if (contig) 8 else 1;
+            const divide = (pa.kind == .q1_d128 or pa.kind == .k32_d128_mean);
+            const nb = (pa.l + pa.rows - 1) / pa.rows;
+            const blocks = pa.h * nb;
+
+            const x = if (pa.strided) blk: {
+                const raw = try arena.allocTensor(&.{ 1, @intCast(pa.l), @intCast(pa.h), @intCast(pa.d) }, .bfloat16);
+                const dst = raw.hostSlice(u16).?;
+                for (0..pa.h) |hh| {
+                    for (0..pa.l) |tt| {
+                        for (0..pa.d) |dd| {
+                            dst[(tt * pa.h + hh) * pa.d + dd] = harness.f32ToBf16Bits(vals[(hh * pa.l + tt) * pa.d + dd]);
+                        }
+                    }
+                }
+                break :blk makeStridedView4(
+                    raw,
+                    .{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) },
+                    .{ @intCast(@as(usize, pa.l) * pa.h * pa.d), @intCast(pa.d), @intCast(@as(usize, pa.h) * pa.d), 1 },
+                );
+            } else blk: {
+                const raw = try arena.allocTensor(&.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .bfloat16);
+                const dst = raw.hostSlice(u16).?;
+                for (vals, dst) |v_f, *slot| slot.* = harness.f32ToBf16Bits(v_f);
+                break :blk raw;
+            };
+            const mean = try arena.allocTensor(&.{ 1, @intCast(pa.h), 1, @intCast(pa.d) }, .bfloat16);
+            if (pa.key) {
+                const mdst = mean.hostSlice(u16).?;
+                for (0..pa.h) |hh| {
+                    for (0..pa.d) |dd| {
+                        var sum: f32 = 0.0;
+                        for (0..pa.l) |tt| {
+                            sum += bf16ToF32(harness.f32ToBf16Bits(vals[(hh * pa.l + tt) * pa.d + dd]));
+                        }
+                        mdst[hh * pa.d + dd] = harness.f32ToBf16Bits(sum / @as(f32, @floatFromInt(pa.l)));
+                    }
+                }
+            }
+            const eps_t = try allocScalarF32(&arena, pa.eps);
+            const q_v1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, false);
+            const s_v1 = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, false);
+            const q_v2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, true);
+            const s_v2 = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
+
+            const ins_v1 = [_]qs.Tensor{ x, if (pa.key) mean else x, eps_t };
+            const outs_v1 = [_]qs.Tensor{ q_v1.view, s_v1.view };
+            const targs = [_]qs.custom_kernel.TemplateBinding{
+                .{ .name = "SG", .value = .{ .int = @intCast(sg) } },
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "D", .value = .{ .int = @intCast(pa.d) } },
+                .{ .name = "ROWS", .value = .{ .int = @intCast(pa.rows) } },
+                .{ .name = "HAS_MEAN", .value = .{ .bool_ = pa.key } },
+                .{ .name = "DIVIDE", .value = .{ .bool_ = divide } },
+                .{ .name = "CONTIG", .value = .{ .bool_ = contig } },
+            };
+            const name = if (contig) "msv_int8_quant_rows_contig" else "msv_int8_quant_rows";
+            var v1c = try compileV1(alloc, &ctx, name, &.{ "x", "mean", "eps" }, &.{ "q", "scales" }, v1_i8_quant, "", &ins_v1, &outs_v1, &targs);
+            defer v1c.deinit(alloc);
+            try execV1(&ctx, &v1c, &ins_v1, &outs_v1, .{ ((blocks + sg - 1) / sg) * 32 * sg, 1, 1 }, .{ 32 * sg, 1, 1 });
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try attn.int8_attn.encodeInt8Quant(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x = x, .mean = if (pa.key) mean else x, .q = q_v2.view, .scales = s_v2.view,
+                }, .{
+                    .kind = pa.kind, .B = 1, .H = pa.h, .L = pa.l, .contig = contig, .eps = pa.eps,
+                    .strides = .{ x.strides[0], x.strides[1], x.strides[2], x.strides[3] },
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try verifyGuardedExact("quant_pin.q", q_v1, q_v2, @as(usize, pa.h) * pa.l * pa.d);
+            try verifyGuardedExact("quant_pin.s", s_v1, s_v2, blocks);
+            if (pa.expected_hash) |want_h| {
+                const got_h = try quantHash(alloc, q_v2.view.hostSlice(i8).?[0 .. @as(usize, pa.h) * pa.l * pa.d], s_v2.view.hostSlice(f32).?[0..blocks]);
+                try std.testing.expectEqual(want_h, got_h);
+            }
+
+            // Targeted DIVIDE-flip mutant (`y0 / sc` -> `y0 * inv`) on a `tieBlocks` input sized
+            // (H=8, L=256, D=128) so >100 tie elements actually flip between `x / sc` and `x * (1 / sc)`.
+            if (ai == 0) {
+                const mh: u32 = 8;
+                const ml: u32 = 256;
+                const mblocks: u32 = mh * ml;
+                var mprng = std.Random.DefaultPrng.init(8128256);
+                const mrnd = mprng.random();
+                const mvals = try quantPinInput(alloc, mrnd, mh, ml, 128, 1, false);
+                defer alloc.free(mvals);
+                const mx = try arena.allocTensor(&.{ 1, @intCast(mh), @intCast(ml), 128 }, .bfloat16);
+                for (mvals, mx.hostSlice(u16).?) |vf, *slot| slot.* = harness.f32ToBf16Bits(vf);
+                const q_div_ok = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(mh), @intCast(ml), 128 }, .int8, false);
+                const s_div_ok = try harness.allocGuardedTensor(&arena, &.{@intCast(mblocks)}, .float32, false);
+                const q_div_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(mh), @intCast(ml), 128 }, .int8, true);
+                const s_div_m = try harness.allocGuardedTensor(&arena, &.{@intCast(mblocks)}, .float32, true);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try attn.int8_attn.encodeInt8Quant(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x = mx, .mean = mx, .q = q_div_ok.view, .scales = s_div_ok.view,
+                    }, .{
+                        .kind = .q1_d128, .B = 1, .H = mh, .L = ml, .contig = true, .eps = pa.eps,
+                        .strides = .{ mx.strides[0], mx.strides[1], mx.strides[2], mx.strides[3] },
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const m_div_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);", "const float4 s0 = (!DIVIDE) ? (y0 / sc) : (y0 * inv);");
+                defer alloc.free(m_div_src);
+                const m_div_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .msl_source = m_div_src, .math_mode = .mlx_safe });
+                const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
+                const pq: attn.AttnInt8QuantParams = .{
+                    .B = 1, .H = mh, .L = ml, .sg_per_tg = 8, .contig = 1, .eps = pa.eps,
+                    .s0_lo = attn.common.packI64Lo(mx.strides[0]), .s0_hi = attn.common.packI64Hi(mx.strides[0]),
+                    .s1_lo = attn.common.packI64Lo(mx.strides[1]), .s1_hi = attn.common.packI64Hi(mx.strides[1]),
+                    .s2_lo = attn.common.packI64Lo(mx.strides[2]), .s2_hi = attn.common.packI64Hi(mx.strides[2]),
+                    .s3_lo = 1, .s3_hi = 0,
+                };
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                enc.setPipeline(m_div_pso);
+                try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "x"));
+                try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "mean"));
+                try enc.setTensor(q_div_m.view, comptime attn.common.bufSlot(root, "q"));
+                try enc.setTensor(s_div_m.view, comptime attn.common.bufSlot(root, "scales"));
+                try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
+                try enc.dispatchThreadgroups(.{ attn.common.ceilDivPos(mblocks, 8), 1, 1 }, .{ 256, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+                const div_diffs = try harness.assertGuardedEqualAndUntouched(q_div_ok, q_div_m, "quant_pin_divide_mut");
+                try std.testing.expect(div_diffs > 100);
+                div_diffs_saved = div_diffs;
+            }
+            // Targeted mutant on arm 2 (1e-8 tail block below 1e-6 scale floor): dropping max(..., eps) must alter every head's floor block scale.
+            if (ai == 2) {
+                const q_fl_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, true);
+                const s_fl_m = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
+                const m_fl_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q64_d256_bf16_metal_msl, "const float sc = max(amax, p.qs__op_eps) / 127.0f;", "const float sc = amax / 127.0f;");
+                defer alloc.free(m_fl_src);
+                const m_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q64_d256_bf16_metal_fn, .msl_source = m_fl_src, .math_mode = .mlx_safe });
+                const root = attn.graphs.graph_attn_int8_quant_q64_d256_bf16.single;
+                const pq: attn.AttnInt8QuantParams = .{
+                    .B = 1, .H = pa.h, .L = pa.l, .sg_per_tg = 1, .contig = 0, .eps = pa.eps,
+                    .s0_lo = attn.common.packI64Lo(x.strides[0]), .s0_hi = attn.common.packI64Hi(x.strides[0]),
+                    .s1_lo = attn.common.packI64Lo(x.strides[1]), .s1_hi = attn.common.packI64Hi(x.strides[1]),
+                    .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
+                    .s3_lo = 1, .s3_hi = 0,
+                };
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                enc.setPipeline(m_fl_pso);
+                try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
+                try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
+                try enc.setTensor(q_fl_m.view, comptime attn.common.bufSlot(root, "q"));
+                try enc.setTensor(s_fl_m.view, comptime attn.common.bufSlot(root, "scales"));
+                try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
+                try enc.dispatchThreadgroups(.{ blocks, 1, 1 }, .{ 32, 1, 1 });
+                enc.end();
+                _ = try cb.commitAndWait();
+                const fl_diffs = try harness.assertGuardedEqualAndUntouched(s_v1, s_fl_m, "quant_pin_floor_mut");
+                try std.testing.expectEqual(@as(usize, pa.h), fl_diffs);
+                fl_diffs_saved = fl_diffs;
+            }
+        }
+        std.debug.print("[pkg-a] 5a-2. quantPinInput 4/4 0-ULP + pinned FNV-1a PASS (div_mut={d} diffs, floor_mut={d} scale diffs)\n", .{ div_diffs_saved, fl_diffs_saved });
+    }
+
+    // 5b. V-prep (bf16 + f16) with actual per-channel `vm = max_t |v|` plus a planted zero channel
+    // (`v[0, 0, :, 0] = 0`, `vm[0, 0] = 0`) exercising the `max(vm, 1e-20f)` floor without NaN/Inf.
     for ([_]qs.DType{ .bfloat16, .float16 }, 0..) |dt, di| {
         try arena.reset();
         const kvh: u32 = 4;
@@ -1208,7 +1726,22 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         const v = try arena.allocTensor(&.{ 1, @intCast(kvh), @intCast(l), 128 }, dt);
         const vm = try arena.allocTensor(&.{ @intCast(kvh), 128 }, .float32);
         fillFloat16OrBf16(v, 5500 + di, 1.0);
-        fillF32Pos(vm.hostSlice(f32).?, 5501 + di, 0.5, 2.0);
+        const v_raw = v.hostSlice(u16).?;
+        // Plant all-zero channel (head 0, dim 0)
+        for (0..l) |t| v_raw[t * 128 + 0] = 0;
+        const vm_slice = vm.hostSlice(f32).?;
+        for (0..kvh) |kh| {
+            for (0..128) |dd| {
+                var mx: f32 = 0.0;
+                for (0..l) |t| {
+                    const a = @abs(elemToF32(dt, v_raw[(kh * l + t) * 128 + dd]));
+                    if (a > mx) mx = a;
+                }
+                vm_slice[kh * 128 + dd] = mx;
+            }
+        }
+        try std.testing.expectEqual(@as(f32, 0.0), vm_slice[0]);
+
         const vi_v1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(kvh), @intCast(l), 128 }, .int8, false);
         const vi_v2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(kvh), @intCast(l), 128 }, .int8, true);
 
@@ -1225,6 +1758,9 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         _ = try cb.commitAndWait();
 
         try verifyGuardedExact("int8_vprep", vi_v1, vi_v2, @as(usize, kvh) * l * 128);
+        // Zero channel must quantize cleanly to 0 across every row
+        const vi2_slice = vi_v2.view.hostSlice(i8).?;
+        for (0..l) |t| try std.testing.expectEqual(@as(i8, 0), vi2_slice[t * 128 + 0]);
     }
 
     // 5c. Flash-INT8 D=128 (all v1 int8_attn.zig shapes, bf16 + f16)
@@ -1279,14 +1815,14 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         // Mutant 5a: int8_quant rint -> trunc
         const x = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
         fillBf16(x.hostSlice(u16).?, 6901, 1.0);
-        const q_ok = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .int8);
+        const q_ok_g = try harness.allocGuardedTensor(&arena, &.{ 1, 4, 64, 128 }, .int8, false);
         const s_ok = try arena.allocTensor(&.{256}, .float32);
-        const q_mut = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .int8);
+        const q_mut_g = try harness.allocGuardedTensor(&arena, &.{ 1, 4, 64, 128 }, .int8, true);
         const s_mut = try arena.allocTensor(&.{256}, .float32);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try attn.int8_attn.encodeInt8Quant(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .mean = x, .q = q_ok, .scales = s_ok }, .{
+            _ = try attn.int8_attn.encodeInt8Quant(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .mean = x, .q = q_ok_g.view, .scales = s_ok }, .{
                 .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = true, .eps = 1e-20, .strides = .{ 4 * 64 * 128, 64 * 128, 128, 1 },
             });
             enc.end();
@@ -1306,26 +1842,25 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
             enc.setPipeline(m_q_pso);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
-            try enc.setTensor(q_mut, comptime attn.common.bufSlot(root, "q"));
+            try enc.setTensor(q_mut_g.view, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensor(s_mut, comptime attn.common.bufSlot(root, "scales"));
             try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var k_q: usize = 0;
-        for (q_ok.hostSlice(i8).?, q_mut.hostSlice(i8).?) |a, b| if (a != b) { k_q += 1; };
+        const k_q = try harness.assertGuardedEqualAndUntouched(q_ok_g, q_mut_g, "int8_quant_mut");
         try std.testing.expect(k_q > 100);
 
         // Mutant 5b: int8_vprep rint -> trunc
         const vm = try arena.allocTensor(&.{ 4, 128 }, .float32);
         fillF32Pos(vm.hostSlice(f32).?, 6902, 0.5, 2.0);
-        const vp_ok = try arena.allocTensor(&.{ 4, 64, 128 }, .int8);
-        const vp_mut = try arena.allocTensor(&.{ 4, 64, 128 }, .int8);
+        const vp_ok_g = try harness.allocGuardedTensor(&arena, &.{ 4, 64, 128 }, .int8, false);
+        const vp_mut_g = try harness.allocGuardedTensor(&arena, &.{ 4, 64, 128 }, .int8, true);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try attn.int8_attn.encodeInt8Vprep(ctx.dev, &ctx.pipelines, &enc, .{ .v = x, .vm = vm, .vi = vp_ok }, .{ .kvh = 4, .L = 64 });
+            _ = try attn.int8_attn.encodeInt8Vprep(ctx.dev, &ctx.pipelines, &enc, .{ .v = x, .vm = vm, .vi = vp_ok_g.view }, .{ .kvh = 4, .L = 64 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1340,14 +1875,13 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
             enc.setPipeline(m_v_pso);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
-            try enc.setTensor(vp_mut, comptime attn.common.bufSlot(root, "vi"));
+            try enc.setTensor(vp_mut_g.view, comptime attn.common.bufSlot(root, "vi"));
             try enc.setValue(attn.AttnInt8VprepParams, &pv, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var k_v: usize = 0;
-        for (vp_ok.hostSlice(i8).?, vp_mut.hostSlice(i8).?) |a, b| if (a != b) { k_v += 1; };
+        const k_v = try harness.assertGuardedEqualAndUntouched(vp_ok_g, vp_mut_g, "int8_vprep_mut");
         try std.testing.expect(k_v > 100);
 
         // Mutant 5c: flash_int8 drop last key block
@@ -1356,8 +1890,8 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         const vi = try arena.allocTensor(&.{ 1, 4, 128, 128 }, .int8);
         const qs_b = try arena.allocTensor(&.{256}, .float32);
         const ks_b = try arena.allocTensor(&.{16}, .float32);
-        const fo_ok = try arena.allocTensor(&.{ 64, 512 }, .bfloat16);
-        const fo_mut = try arena.allocTensor(&.{ 64, 512 }, .bfloat16);
+        const fo_ok_g = try harness.allocGuardedTensor(&arena, &.{ 64, 512 }, .bfloat16, false);
+        const fo_mut_g = try harness.allocGuardedTensor(&arena, &.{ 64, 512 }, .bfloat16, true);
         fillI8(qi.hostSlice(i8).?, 6910);
         fillI8(ki.hostSlice(i8).?, 6911);
         fillI8(vi.hostSlice(i8).?, 6912);
@@ -1367,7 +1901,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try attn.int8_attn.encodeFlashInt8D128(ctx.dev, &ctx.pipelines, &enc, .{ .qi = qi, .ki = ki, .vi = vi, .qs_buf = qs_b, .ks = ks_b, .vm = vm, .out = fo_ok }, .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale = sc });
+            _ = try attn.int8_attn.encodeFlashInt8D128(ctx.dev, &ctx.pipelines, &enc, .{ .qi = qi, .ki = ki, .vi = vi, .qs_buf = qs_b, .ks = ks_b, .vm = vm, .out = fo_ok_g.view }, .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale = sc });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1386,16 +1920,15 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant + vprep + flash_int8 + Rule-
             try enc.setTensorReadOnly(qs_b, comptime attn.common.bufSlot(root, "qs"));
             try enc.setTensorReadOnly(ks_b, comptime attn.common.bufSlot(root, "ks"));
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
-            try enc.setTensor(fo_mut, comptime attn.common.bufSlot(root, "out"));
+            try enc.setTensor(fo_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnFlashInt8D128Params, &pf, comptime attn.common.paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 4, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        var k_f: usize = 0;
-        for (fo_ok.hostSlice(u16).?, fo_mut.hostSlice(u16).?) |a, b| if (a != b) { k_f += 1; };
+        const k_f = try harness.assertGuardedEqualAndUntouched(fo_ok_g, fo_mut_g, "flash_int8_mut");
         try std.testing.expect(k_f > 100);
-        std.debug.print("[pkg-a] 5. dit/int8_attn: ALL 8 quant + Rule-7 QSA + 2 vprep + 5 flash_int8 0-ULP PASS, 3 mutants killed (q={d}, v={d}, f={d})\n", .{ k_q, k_v, k_f });
+        std.debug.print("[pkg-a] 5. dit/int8_attn: ALL 12/12 quant + 4 pinned (tieBlocks+floor) + Rule-7 QSA + 2 vprep (max|v|+zero ch) + 5 flash_int8 0-ULP PASS, 5 mutants killed (q={d}, v={d}, f={d}, div+floor)\n", .{ k_q, k_v, k_f });
     }
 }
 

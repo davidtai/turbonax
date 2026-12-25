@@ -14,6 +14,7 @@ const Route = common.Route;
 pub const D: u32 = 256;
 pub const CK: u32 = 512;
 pub const TK: u32 = 64;
+pub const MAX_ROWS: u32 = 16; // Matches v1 `row_attn.MAX_ROWS` (`src/attention/lane_attn.zig:21`).
 pub const TILES_PER_GROUP: u32 = 16;
 pub const TAIL_SG: u32 = 4;
 
@@ -31,7 +32,7 @@ pub const LanePlan = struct {
     maxd: u32,
 
     pub fn init(h: u32, hkv: u32, w: u32, total_keys: u32, max_depth: u32) op_contract.Error!LanePlan {
-        if (h == 0 or hkv == 0 or (h % hkv) != 0 or w == 0 or total_keys < w) return error.InvalidShape;
+        if (h == 0 or hkv == 0 or (h % hkv) != 0 or w == 0 or w > MAX_ROWS or total_keys < w) return error.InvalidShape;
         const gqa = h / hkv;
         if (gqa > 16) return error.InvalidShape;
         const p = total_keys - w;
@@ -54,6 +55,15 @@ pub const LanePlan = struct {
             .sg = sg,
             .maxd = max_depth + 1,
         };
+    }
+
+    /// Re-derives the plan from `(hkv, gqa, w, p, maxd)` and refuses any tampered or out-of-range fields.
+    pub fn verify(self: LanePlan) op_contract.Error!void {
+        if (self.maxd == 0) return error.InvalidShape;
+        const h = std.math.mul(u32, self.hkv, self.gqa) catch return error.InvalidShape;
+        const total_keys = std.math.add(u32, self.p, self.w) catch return error.InvalidShape;
+        const expected = try LanePlan.init(h, self.hkv, self.w, total_keys, self.maxd - 1);
+        if (!std.meta.eql(self, expected)) return error.InvalidShape;
     }
 };
 
@@ -82,10 +92,15 @@ pub const LanePartialBuffers = struct {
 pub const LanePartialArg = enum(u8) { q = 0, k = 1, v = 2, po = 3, pm = 4, pl = 5 };
 
 fn validateLanePartial(
-    _: *const op_contract.Facts(LanePartialArg),
+    facts: *const op_contract.Facts(LanePartialArg),
     meta: LanePartialMeta,
 ) op_contract.Error!op_contract.Need(LanePartialArg, void) {
+    try meta.plan.verify();
     if (meta.plan.ca == 0 or meta.plan.pt == 0 or meta.plan.sg == 0) return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    try common.checkStridedBuffer4(kf, .{ 1, meta.plan.hkv, meta.plan.pt, D }, .{ 0, meta.k_sh, meta.k_ss, 1 });
+    try common.checkStridedBuffer4(vf, .{ 1, meta.plan.hkv, meta.plan.pt, D }, .{ 0, meta.v_sh, meta.v_ss, 1 });
     const partial_rows = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ca), meta.plan.rp);
     const q_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.gqa), meta.plan.w), D);
     const kv_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.pt), D);
@@ -195,10 +210,16 @@ pub const LaneTailBuffers = struct {
 pub const LaneTailArg = enum(u8) { q = 0, k = 1, v = 2, paths = 3, depths = 4, poa = 5, pma = 6, pla = 7, po = 8, pm = 9, pl = 10 };
 
 fn validateLaneTail(
-    _: *const op_contract.Facts(LaneTailArg),
+    facts: *const op_contract.Facts(LaneTailArg),
     meta: LaneTailMeta,
 ) op_contract.Error!op_contract.Need(LaneTailArg, void) {
+    try meta.plan.verify();
     if (meta.plan.ncb == 0 or meta.plan.maxd == 0) return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const total_keys = meta.plan.p + meta.plan.w;
+    try common.checkStridedBuffer4(kf, .{ 1, meta.plan.hkv, total_keys, D }, .{ 0, meta.k_sh, meta.k_ss, 1 });
+    try common.checkStridedBuffer4(vf, .{ 1, meta.plan.hkv, total_keys, D }, .{ 0, meta.v_sh, meta.v_ss, 1 });
     const nb = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ncb), meta.plan.w), 16);
     const has_prefix = meta.plan.ca > 0 and meta.plan.pt > (meta.plan.pt / CK) * CK;
     const pa_rows = if (has_prefix) try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ca), meta.plan.rp) else 1;
@@ -206,8 +227,8 @@ fn validateLaneTail(
         .dims = {},
         .elems = .init(.{
             .q = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.gqa), meta.plan.w), D),
-            .k = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.p + meta.plan.w), D),
-            .v = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.p + meta.plan.w), D),
+            .k = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, total_keys), D),
+            .v = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, total_keys), D),
             .paths = try op_contract.checkedMulU64(meta.plan.w, meta.plan.maxd),
             .depths = meta.plan.w,
             .poa = if (has_prefix) try op_contract.checkedMulU64(pa_rows, D) else 1,
@@ -318,6 +339,7 @@ fn validateLaneMerge(
     _: *const op_contract.Facts(LaneMergeArg),
     plan: LanePlan,
 ) op_contract.Error!op_contract.Need(LaneMergeArg, void) {
+    try plan.verify();
     const ct = plan.pt / CK;
     const pa_rows = if (ct > 0) try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, @max(plan.ca, 1)), plan.rp) else 1;
     const pb_rows = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, plan.ncb), plan.w), 16);
@@ -415,4 +437,35 @@ test "attn/lane_attn: LanePlan geometry and negative rejection" {
     try std.testing.expectEqual(@as(u32, 96), plan.rp);
     try std.testing.expectError(error.InvalidShape, LanePlan.init(34, 2, 1, 100, 0));
     try std.testing.expectError(error.InvalidShape, LanePlan.init(24, 4, 16, 10, 15));
+    try std.testing.expectError(error.InvalidShape, LanePlan.init(24, 4, MAX_ROWS + 1, 100, 16));
+
+    // Validators must reject hand-built / tampered LanePlan and OOB KV strides.
+    const mfacts: op_contract.Facts(LaneMergeArg) = .init(.{
+        .poa = common.makeFakeFacts(&.{1 << 22}, .float32, 1),
+        .pma = common.makeFakeFacts(&.{1 << 22}, .float32, 2),
+        .pla = common.makeFakeFacts(&.{1 << 22}, .float32, 3),
+        .pob = common.makeFakeFacts(&.{1 << 22}, .float32, 4),
+        .pmb = common.makeFakeFacts(&.{1 << 22}, .float32, 5),
+        .plb = common.makeFakeFacts(&.{1 << 22}, .float32, 6),
+        .out = common.makeFakeFacts(&.{1 << 22}, .bfloat16, 7),
+    });
+    _ = try op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &mfacts, plan);
+    var bad_gqa = plan;
+    bad_gqa.gqa = 24;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &mfacts, bad_gqa));
+    var bad_rp = plan;
+    bad_rp.rp = 16;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &mfacts, bad_rp));
+
+    const pfacts: op_contract.Facts(LanePartialArg) = .init(.{
+        .q = common.makeFakeFacts(&.{1 << 22}, .bfloat16, 1),
+        .k = common.makeFakeFacts(&.{ 1, 4, 1024, 256 }, .bfloat16, 2),
+        .v = common.makeFakeFacts(&.{ 1, 4, 1024, 256 }, .bfloat16, 3),
+        .po = common.makeFakeFacts(&.{1 << 22}, .float32, 4),
+        .pm = common.makeFakeFacts(&.{1 << 22}, .float32, 5),
+        .pl = common.makeFakeFacts(&.{1 << 22}, .float32, 6),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_PARTIAL_CONTRACT, .metal, &pfacts, .{
+        .plan = plan, .scale = 0.0625, .k_sh = 2048 * 256, .k_ss = 256, .v_sh = 1024 * 256, .v_ss = 256,
+    }));
 }

@@ -88,6 +88,18 @@ fn validateInt8Quant(
     const blocks64 = try op_contract.checkedMulU64(bh, nb);
     if (blocks64 > std.math.maxInt(u32)) return error.InvalidShape;
     const elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(bh, meta.L), d);
+    try common.checkStridedBuffer4(xf, .{ meta.B, meta.H, meta.L, d }, meta.strides);
+    if (meta.contig) {
+        if (elems > std.math.maxInt(u32)) return error.InvalidShape;
+        if ((try op_contract.layoutOf(xf)) != .row_contiguous) return error.InvalidShape;
+        const exp_s2: i64 = @intCast(d);
+        const exp_s1: i64 = @intCast(try op_contract.checkedMulU64(meta.L, d));
+        const exp_s0: i64 = @intCast(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.H, meta.L), d));
+        if (meta.strides[3] != 1) return error.InvalidShape;
+        if (meta.L > 1 and meta.strides[2] != exp_s2) return error.InvalidShape;
+        if (meta.H > 1 and meta.strides[1] != exp_s1) return error.InvalidShape;
+        if (meta.B > 1 and meta.strides[0] != exp_s0) return error.InvalidShape;
+    }
     return .{
         .dims = .{
             .blocks = @intCast(blocks64),
@@ -393,7 +405,36 @@ pub fn allServedBundles() []const qs.KernelBundle {
     return &S.combined;
 }
 
-test "attn/int8_attn: negative contracts reject L < 32 and mismatched GQA" {
+comptime {
+    const q_bufs = &[_][]const u8{ "x", "mean", "q", "scales" };
+    const q_ref = graphs.graph_attn_int8_quant_q1_d128_bf16.single;
+    for ([_]@TypeOf(q_ref){
+        graphs.graph_attn_int8_quant_k32_d128_mean_bf16.single,
+        graphs.graph_attn_int8_quant_q16_d128_mul_bf16.single,
+        graphs.graph_attn_int8_quant_k32_d128_mul_bf16.single,
+        graphs.graph_attn_int8_quant_q64_d256_bf16.single,
+        graphs.graph_attn_int8_quant_k32_d256_mean_bf16.single,
+        graphs.graph_attn_int8_quant_q1_d128_f16.single,
+        graphs.graph_attn_int8_quant_k32_d128_mean_f16.single,
+        graphs.graph_attn_int8_quant_q16_d128_mul_f16.single,
+        graphs.graph_attn_int8_quant_k32_d128_mul_f16.single,
+        graphs.graph_attn_int8_quant_q64_d256_f16.single,
+        graphs.graph_attn_int8_quant_k32_d256_mean_f16.single,
+    }) |other| common.assertSameAbiSlots(q_ref, other, q_bufs);
+
+    common.assertSameAbiSlots(
+        graphs.graph_attn_int8_vprep_d128_bf16.single,
+        graphs.graph_attn_int8_vprep_d128_f16.single,
+        &.{ "v", "vm", "vi" },
+    );
+    common.assertSameAbiSlots(
+        graphs.graph_attn_flash_int8_d128_bf16.single,
+        graphs.graph_attn_flash_int8_d128_f16.single,
+        &.{ "qi", "ki", "vi", "qs", "ks", "vm", "out" },
+    );
+}
+
+test "attn/int8_attn: negative contracts reject L < 32, mismatched GQA, bad quant strides, and contig=true on strided x" {
     const facts: op_contract.Facts(FlashInt8Arg) = .init(.{
         .qi = common.makeFakeFacts(&.{1 << 20}, .int8, 1),
         .ki = common.makeFakeFacts(&.{1 << 20}, .int8, 2),
@@ -406,4 +447,25 @@ test "attn/int8_attn: negative contracts reject L < 32 and mismatched GQA" {
     _ = try op_contract.validate(&FLASH_INT8_CONTRACT, .metal, &facts, .{ .H = 8, .KVH = 2, .LQ = 100, .L = 333, .scale = 0.088 });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&FLASH_INT8_CONTRACT, .metal, &facts, .{ .H = 8, .KVH = 2, .LQ = 100, .L = 16, .scale = 0.088 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&FLASH_INT8_CONTRACT, .metal, &facts, .{ .H = 7, .KVH = 2, .LQ = 100, .L = 64, .scale = 0.088 }));
+
+    var x_trans = common.makeFakeFacts(&.{ 1, 4, 64, 128 }, .bfloat16, 1);
+    const trans_strides: [4]i64 = .{ 4 * 64 * 128, 128, 4 * 128, 1 }; // transposed [1, L, H, D]
+    @memcpy(x_trans.strides[0..4], &trans_strides);
+    const qfacts_strided: op_contract.Facts(Int8QuantArg) = .init(.{
+        .x = x_trans,
+        .mean = common.makeFakeFacts(&.{ 1, 4, 1, 128 }, .bfloat16, 2),
+        .q = common.makeFakeFacts(&.{ 1, 4, 64, 128 }, .int8, 3),
+        .scales = common.makeFakeFacts(&.{256}, .float32, 4),
+    });
+    // contig=false succeeds on transposed view; contig=true MUST be rejected.
+    _ = try op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
+        .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = false, .eps = 1e-20, .strides = trans_strides,
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
+        .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = true, .eps = 1e-20, .strides = trans_strides,
+    }));
+    // OOB padded stride MUST be rejected.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
+        .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = false, .eps = 1e-20, .strides = .{ 4 * 64 * 128, 1 << 20, 128, 1 },
+    }));
 }

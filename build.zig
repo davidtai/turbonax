@@ -189,7 +189,7 @@ pub fn build(b: *std.Build) void {
     const attn_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/attn/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
 

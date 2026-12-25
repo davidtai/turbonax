@@ -254,9 +254,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_gather_prefill_bf16", 2 },
     .{ "qsa_select_topk", 6 },
     // Package A NAX dense attention (`nax_attention.metal` verbatim MLX `NAXTile` + `<2 x float>`
-    // row accumulators; AGX lowers all tiles to registers with 0 B stack spills in Mach-O).
-    // All other 47 Package A shaders (`lane_*`, `qkv_mpp_*`, `int8_quant_*`, `int8_vprep_*`,
-    // `flash_int8_*`) enforce 0 stack allocas.
+    // mid-end AIR allocas; exact measured count per shader: 7 for all 8 dense NAX variants and
+    // 8 for both 256-Q8 variants). All other 47 Package A shaders (`lane_*`, `qkv_mpp_*`,
+    // `int8_quant_*`, `int8_vprep_*`, `flash_int8_*`) enforce 0 stack allocas.
     .{ "attn_dense_nax_dk128_dv128_wn1_bf16", 7 },
     .{ "attn_dense_nax_dk128_dv128_wn2_bf16", 7 },
     .{ "attn_dense_nax_dk192_dv128_wn1_bf16", 7 },
